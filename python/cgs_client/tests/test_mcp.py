@@ -1,0 +1,286 @@
+"""Standalone unit tests for `cgs_client.mcp` (stdio JSON-RPC 2.0 MCP server)."""
+
+from __future__ import annotations
+
+import http.server
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+
+from cgs_client import mcp
+from cgs_client.tools import ToolRegistry, halosight_tool
+
+
+class _MockHttpClient:
+    def __init__(self, routes: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]]) -> None:
+        self.routes = routes
+        self.calls: List[Tuple[str, str, Optional[Dict[str, Any]], Dict[str, str]]] = []
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        payload: Optional[Dict[str, Any]],
+        headers: Dict[str, str],
+        timeout_s: float,
+    ) -> Tuple[int, Dict[str, Any]]:
+        self.calls.append((method, url, payload, headers))
+        if (method, url) in self.routes:
+            return self.routes[(method, url)]
+        return 404, {"error": f"unmocked route {method} {url}"}
+
+
+def test_initialize_protocol_negotiation_ping_and_notification() -> None:
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=_MockHttpClient({}))
+
+    # Supported version is echoed back verbatim.
+    supported = mcp.SUPPORTED_PROTOCOL_VERSIONS[-1]
+    init_ok = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": supported},
+        }
+    )
+    assert init_ok is not None
+    assert init_ok["id"] == 1
+    assert init_ok["result"]["protocolVersion"] == supported
+    assert init_ok["result"]["serverInfo"]["name"] == "halosight-mcp"
+    assert "tools" in init_ok["result"]["capabilities"]
+
+    # Unsupported version falls back to MCP_PROTOCOL_VERSION.
+    init_fallback = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {"protocolVersion": "1999-01-01"},
+        }
+    )
+    assert init_fallback is not None
+    assert init_fallback["result"]["protocolVersion"] == mcp.MCP_PROTOCOL_VERSION
+
+    # Notification returns None; ping returns empty result object.
+    assert server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "ping"}) == {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {},
+    }
+
+
+def test_invalid_jsonrpc_envelope_and_confirmed_null_rejected() -> None:
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=_MockHttpClient({}))
+
+    bad_id = server.handle_message({"jsonrpc": "2.0", "id": {"nested": 1}, "method": "ping"})
+    assert bad_id is not None
+    assert bad_id["error"]["code"] == mcp.JSONRPC_INVALID_REQUEST
+
+    empty_method = server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "   "})
+    assert empty_method is not None
+    assert empty_method["error"]["code"] == mcp.JSONRPC_INVALID_REQUEST
+
+    bad_confirmed_null = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "save_artifact", "arguments": {"confirmed": None}},
+        }
+    )
+    assert bad_confirmed_null is not None
+    assert bad_confirmed_null["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+
+def test_tools_list_bridges_backend_and_filters_non_executable() -> None:
+    mock = _MockHttpClient(
+        {
+            ("GET", "http://127.0.0.1:8790/api/ai/tools"): (
+                200,
+                {
+                    "tools": [
+                        {
+                            "name": "raycast",
+                            "description": "Cast ray.",
+                            "read_only": True,
+                            "requires_confirmation": False,
+                            "executable": True,
+                            "input_schema": {"type": "object", "properties": {"impact_kpc": {"type": "number"}}},
+                        },
+                        {
+                            "name": "non_exec_tool",
+                            "description": "Manifest-only tool.",
+                            "executable": False,
+                            "input_schema": {"type": "object", "properties": {}},
+                        },
+                    ]
+                },
+            )
+        }
+    )
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", auth_token="tok", http_request=mock)
+    resp = server.handle_message({"jsonrpc": "2.0", "id": "list-1", "method": "tools/list"})
+    assert resp is not None
+    names = [t["name"] for t in resp["result"]["tools"]]
+    assert "raycast" in names
+    assert "non_exec_tool" not in names
+    assert mcp.BRIDGE_TOOL_NAMES.issubset(set(names))
+    assert mock.calls[0][3]["Authorization"] == "Bearer tok"
+
+
+def test_tools_call_strips_policy_override_and_enforces_user_tool_confirmation() -> None:
+    mock = _MockHttpClient(
+        {
+            ("GET", "http://127.0.0.1:8790/api/ai/tools"): (200, {"tools": []}),
+            ("POST", "http://127.0.0.1:8790/api/ai/execute"): (
+                200,
+                {"ok": True, "tool": "save_artifact", "result": {"saved": True}},
+            ),
+        }
+    )
+    reg = ToolRegistry()
+
+    @halosight_tool(name="mutating_sdk_tool", description="Write note.", read_only=False, registry=reg)
+    def mutating_sdk_tool(note: str) -> Dict[str, str]:
+        return {"note": note}
+
+    server = mcp.CgsMcpServer(
+        base_url="http://127.0.0.1:8790",
+        policy="ask",
+        http_request=mock,
+        user_tools_registry=reg,
+    )
+
+    blocked = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "mutating_sdk_tool", "arguments": {"note": "x"}},
+        }
+    )
+    assert blocked is not None
+    assert blocked["result"]["isError"] is True
+    assert blocked["result"]["structuredContent"]["requires_confirmation"] is True
+
+    allowed = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "mutating_sdk_tool", "arguments": {"note": "x", "confirmed": True}},
+        }
+    )
+    assert allowed is not None
+    assert allowed["result"]["isError"] is False
+    assert allowed["result"]["structuredContent"]["result"] == {"note": "x"}
+
+    # Untrusted `params.policy` cannot override server policy="ask".
+    backend_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "save_artifact",
+                "policy": "full_auto",
+                "arguments": {"name": "a.txt", "confirmed": True},
+            },
+        }
+    )
+    assert backend_resp is not None
+    assert backend_resp["result"]["isError"] is False
+    sent_payload = mock.calls[-1][2]
+    assert sent_payload is not None
+    assert sent_payload["policy"] == "ask"
+    assert sent_payload["confirmed"] is True
+
+
+def test_url_validation_redirect_guard_and_response_cap() -> None:
+    for bad in ("file:///etc/passwd", "http://user:pass@127.0.0.1:8790", "http://127.0.0.1:99999"):
+        with pytest.raises(ValueError):
+            mcp.validate_base_url(bad)
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/redirect-cross-host":
+                self.send_response(302)
+                self.send_header("Location", "http://example.invalid/leak")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, body = mcp.default_http_request(
+            "GET",
+            f"http://127.0.0.1:{port}/redirect-cross-host",
+            None,
+            {"Authorization": "Bearer secret"},
+            5.0,
+        )
+        assert status == 302
+        assert "Blocked cross-host redirect" in str(body.get("error", ""))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_run_stdio_and_module_entrypoint_smoke() -> None:
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=_MockHttpClient({}))
+    stdin = io.StringIO(
+        "\n".join(
+            [
+                "{not-json",
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            ]
+        )
+        + "\n"
+    )
+    stdout = io.StringIO()
+    assert server.run_stdio(stdin=stdin, stdout=stdout) == 0
+    lines = [json.loads(ln) for ln in stdout.getvalue().splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert lines[0]["error"]["code"] == mcp.JSONRPC_PARSE_ERROR
+    assert lines[1] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    payload = (
+        json.dumps({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"})
+        + "\n"
+    )
+    sdk_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{sdk_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else sdk_root
+    proc = subprocess.run(
+        [sys.executable, "-m", "cgs_client.mcp"],
+        input=payload,
+        text=True,
+        capture_output=True,
+        cwd=sdk_root,
+        env=env,
+        check=True,
+    )
+    sub_lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert len(sub_lines) == 2
+    assert sub_lines[0]["result"]["protocolVersion"] == mcp.MCP_PROTOCOL_VERSION
+    assert sub_lines[1]["result"] == {}

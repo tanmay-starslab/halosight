@@ -3040,6 +3040,11 @@ mod tests {
         let guis_dir = dir.join("site").join("rbcodes").join("GUIs");
         std::fs::create_dir_all(&guis_dir).unwrap();
         std::fs::write(
+            dir.join("site").join("numpy.py"),
+            "def asarray(x, dtype=None):\n    return [float(v) for v in x]\n",
+        )
+        .unwrap();
+        std::fs::write(
             dir.join("site").join("rbcodes").join("__init__.py"),
             "__version__ = '3.1.0-test'\n",
         )

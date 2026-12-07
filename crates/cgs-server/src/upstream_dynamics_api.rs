@@ -1159,7 +1159,12 @@ mod tests {
         assert_eq!(val2["count"], 1);
 
         // 3. Reject traversal & outside-root path
-        for bad_path in ["../../etc/passwd", "/etc/passwd"] {
+        let outside_existing = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/passwd"
+        };
+        for bad_path in ["../../etc/passwd", outside_existing] {
             let bad_req = Request::builder()
                 .method("POST")
                 .uri("/api/upstream-dynamics/load-ic")

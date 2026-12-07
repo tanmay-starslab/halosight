@@ -138,7 +138,8 @@ pub struct ActivatedPythonEnv {
 }
 
 fn inspect_python_env_dir(prefix: &Path) -> Option<ActivatedPythonEnv> {
-    let canonical = std::fs::canonicalize(prefix).ok()?;
+    let canonical =
+        crate::security::strip_windows_verbatim_prefix(std::fs::canonicalize(prefix).ok()?);
     if !canonical.is_dir() {
         return None;
     }
@@ -331,7 +332,7 @@ pub fn validate_confined_cwd(
             "Requested working directory '{label}' is not a directory."
         )));
     }
-    Ok(canonical)
+    Ok(crate::security::strip_windows_verbatim_prefix(canonical))
 }
 
 struct TerminalSessionInner {
@@ -660,7 +661,7 @@ impl TerminalState {
 
     /// Override default working directory.
     pub fn with_cwd_override(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd_override = Some(cwd.into());
+        self.cwd_override = Some(crate::security::strip_windows_verbatim_prefix(cwd.into()));
         self
     }
 
@@ -900,6 +901,37 @@ fn resolve_posix_shell_from(shell_env: Option<&str>) -> String {
     } else {
         "/bin/sh".to_string()
     }
+}
+
+/// Format a stateless `cmd.exe /C` command line passed via `CommandExt::raw_arg`.
+///
+/// Wraps the command in an outer quote pair without MSVC `\"` backslash escaping so
+/// embedded quotes (such as `cd /d "C:\..."` or `python -c "..."`) reach `cmd.exe` intact.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_windows_cmd_exec_raw_arg(command: &str) -> String {
+    let single_line = command
+        .replace('\0', "")
+        .replace("\r\n", " & ")
+        .replace('\n', " & ");
+    format!("\"{single_line}\"")
+}
+
+/// Format a stateful `cmd.exe /V:ON /C` wrapper passed via `CommandExt::raw_arg` that captures
+/// exit code and emits the post-execution `!CD!` sentinel without wrapping `command` in
+/// parentheses (avoiding `%PATH%` `(x86)` premature block termination) or MSVC `\"` escaping.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_windows_cmd_session_raw_arg(
+    command: &str,
+    marker_prefix: &str,
+    marker_suffix: &str,
+) -> String {
+    let single_line = command
+        .replace('\0', "")
+        .replace("\r\n", " & ")
+        .replace('\n', " & ");
+    format!(
+        "\"{single_line} & set __cgs_rc=!ERRORLEVEL! & echo. & echo {marker_prefix}!CD!{marker_suffix} & exit /B !__cgs_rc!\""
+    )
 }
 
 /// Returns true if an environment variable name looks like a secret/credential and should
@@ -1430,6 +1462,13 @@ pub async fn terminal_exec_handler(
         )
             .into_response();
     }
+    if command.contains('\0') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not contain NUL bytes." })),
+        )
+            .into_response();
+    }
     if command.len() > MAX_COMMAND_BYTES {
         return (
             StatusCode::BAD_REQUEST,
@@ -1473,7 +1512,10 @@ pub async fn terminal_exec_handler(
     let mut cmd = Command::new(&shell);
     #[cfg(windows)]
     {
-        cmd.arg("/C").arg(command);
+        use std::os::windows::process::CommandExt;
+        cmd.arg("/C");
+        cmd.as_std_mut()
+            .raw_arg(build_windows_cmd_exec_raw_arg(command));
     }
     #[cfg(not(windows))]
     {
@@ -2511,6 +2553,13 @@ pub async fn session_exec_handler(
         )
             .into_response();
     }
+    if command.contains('\0') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not contain NUL bytes." })),
+        )
+            .into_response();
+    }
     if command.len() > MAX_COMMAND_BYTES {
         return (
             StatusCode::BAD_REQUEST,
@@ -2679,10 +2728,13 @@ pub async fn session_exec_handler(
     let mut cmd = Command::new(&shell);
     #[cfg(windows)]
     {
-        let wrapped = format!(
-            "({command}) & set \"__cgs_rc=!ERRORLEVEL!\" & echo. & echo {marker_prefix}!CD!{marker_suffix} & exit /B !__cgs_rc!"
-        );
-        cmd.arg("/V:ON").arg("/C").arg(wrapped);
+        use std::os::windows::process::CommandExt;
+        cmd.arg("/V:ON").arg("/C");
+        cmd.as_std_mut().raw_arg(build_windows_cmd_session_raw_arg(
+            command,
+            &marker_prefix,
+            marker_suffix,
+        ));
     }
     #[cfg(not(windows))]
     {
@@ -3148,15 +3200,19 @@ mod tests {
         let state = test_state().with_terminal_enabled(true);
         let app = build_router(state);
 
+        let cmd = if cfg!(windows) {
+            r#"{"command":"(<nul set /p=hello-stdout)&(<nul set /p=hello-stderr>&2)&ver>nul"}"#
+        } else {
+            r#"{"command":"printf 'hello-stdout'; printf 'hello-stderr' >&2"}"#
+        };
+
         let resp = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/terminal/exec")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"command":"printf 'hello-stdout'; printf 'hello-stderr' >&2"}"#,
-                    ))
+                    .body(Body::from(cmd))
                     .unwrap(),
             )
             .await
@@ -3502,9 +3558,12 @@ mod tests {
         assert_eq!(cd_ok.status(), StatusCode::OK);
         let cd_ok_body = read_json(cd_ok).await;
         assert_eq!(cd_ok_body["exit_code"], 0);
+        let expected_nested = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&nested_sub).unwrap(),
+        );
         assert_eq!(
             PathBuf::from(cd_ok_body["cwd"].as_str().unwrap()),
-            std::fs::canonicalize(&nested_sub).unwrap()
+            expected_nested
         );
 
         // 5. Standalone `cd ../..` escaping allowed roots is rejected and cwd stays in `runs`
@@ -3529,10 +3588,15 @@ mod tests {
             .contains("outside allowed"));
         assert_eq!(
             PathBuf::from(cd_escape_body["cwd"].as_str().unwrap()),
-            std::fs::canonicalize(&nested_sub).unwrap()
+            expected_nested
         );
 
         // 6. Compound command escaping cwd keeps confined cwd and appends stderr warning
+        let escape_cmd = if cfg!(windows) {
+            format!("cd /d \"{}\" && echo ran", forbidden_sibling.display())
+        } else {
+            format!("cd '{}' && echo ran", forbidden_sibling.display())
+        };
         let compound_escape = app
             .clone()
             .oneshot(
@@ -3542,7 +3606,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
-                            "command": format!("cd '{}' && echo ran", forbidden_sibling.display()),
+                            "command": escape_cmd,
                         })
                         .to_string(),
                     ))
@@ -3559,7 +3623,9 @@ mod tests {
             .contains("outside allowed"));
         assert_eq!(
             PathBuf::from(compound_body["cwd"].as_str().unwrap()),
-            std::fs::canonicalize(&nested_sub).unwrap()
+            crate::security::strip_windows_verbatim_prefix(
+                std::fs::canonicalize(&nested_sub).unwrap()
+            )
         );
 
         // 7. Fetch buffered output via GET /output and clear via POST /clear
@@ -3656,15 +3722,18 @@ mod tests {
         let session_id = created["id"].as_str().unwrap().to_string();
         assert_eq!(created["active_env"], "mamba-astro");
 
+        let py_cmd = if cfg!(windows) {
+            r#"{"command":"echo %CONDA_DEFAULT_ENV%___%PATH%"}"#
+        } else {
+            r#"{"command":"printf '%s|%s' \"$CONDA_DEFAULT_ENV\" \"$PATH\""}"#
+        };
         let exec_resp = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/api/terminal/sessions/{session_id}/exec"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"command":"printf '%s|%s' \"$CONDA_DEFAULT_ENV\" \"$PATH\""}"#,
-                    ))
+                    .body(Body::from(py_cmd))
                     .unwrap(),
             )
             .await
@@ -3672,9 +3741,17 @@ mod tests {
         assert_eq!(exec_resp.status(), StatusCode::OK);
         let body = read_json(exec_resp).await;
         let out = body["stdout"].as_str().unwrap();
-        assert!(out.starts_with("mamba-astro|"), "unexpected stdout: {out}");
+        let expected_prefix = if cfg!(windows) {
+            "mamba-astro___"
+        } else {
+            "mamba-astro|"
+        };
+        assert!(out.starts_with(expected_prefix), "unexpected stdout: {out}");
+        let expected_bin = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&env_bin).unwrap(),
+        );
         assert!(
-            out.contains(&std::fs::canonicalize(&env_bin).unwrap().to_string_lossy().to_string()),
+            out.contains(&expected_bin.to_string_lossy().to_string()),
             "expected activated env bin dir in PATH: {out}"
         );
     }
@@ -4261,94 +4338,116 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Idle session -> interrupted: false
-        let idle_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(idle_resp.status(), StatusCode::OK);
-        let idle_body = read_json(idle_resp).await;
-        assert_eq!(idle_body["interrupted"], false);
-        assert_eq!(idle_body["signal"], "SIGINT");
-
-        // Launch a long-running sleep command
-        let exec_app = app.clone();
-        let exec_sid = session_id.clone();
-        let exec_handle = tokio::spawn(async move {
-            exec_app
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(r#"{"command":"sleep 30","timeout_secs":30}"#))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        });
-
-        // Wait until session reports running == true
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut is_running = false;
-        while Instant::now() < deadline {
-            let out = app
+        #[cfg(not(unix))]
+        {
+            let idle_resp = app
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .method(Method::GET)
-                        .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
                         .body(Body::empty())
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            let body = read_json(out).await;
-            if body["running"] == true {
-                is_running = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(idle_resp.status(), StatusCode::NOT_IMPLEMENTED);
+            let body = read_json(idle_resp).await;
+            assert_eq!(body["supported"], false);
+            assert_eq!(body["interrupted"], false);
         }
-        assert!(is_running, "expected session to enter running state");
 
-        // Interrupt via POST /api/terminal/sessions/{id}/interrupt (SIGINT)
-        let interrupt_started = Instant::now();
-        let int_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(int_resp.status(), StatusCode::OK);
-        let int_body = read_json(int_resp).await;
-        assert_eq!(int_body["interrupted"], true);
-        assert_eq!(int_body["signal"], "SIGINT");
+        #[cfg(unix)]
+        {
+            // Idle session -> interrupted: false
+            let idle_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(idle_resp.status(), StatusCode::OK);
+            let idle_body = read_json(idle_resp).await;
+            assert_eq!(idle_body["interrupted"], false);
+            assert_eq!(idle_body["signal"], "SIGINT");
 
-        let exec_resp = tokio::time::timeout(Duration::from_secs(5), exec_handle)
-            .await
-            .expect("sleep 30 should terminate promptly after SIGINT")
-            .unwrap();
-        assert_eq!(exec_resp.status(), StatusCode::OK);
-        let exec_body = read_json(exec_resp).await;
-        assert_eq!(exec_body["interrupted"], true);
-        assert_eq!(exec_body["timed_out"], false);
-        assert!(
-            interrupt_started.elapsed() < Duration::from_secs(5),
-            "SIGINT cancellation took too long"
-        );
+            // Launch a long-running sleep command
+            let exec_app = app.clone();
+            let exec_sid = session_id.clone();
+            let exec_handle = tokio::spawn(async move {
+                exec_app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"command":"sleep 30","timeout_secs":30}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+
+            // Wait until session reports running == true
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut is_running = false;
+            while Instant::now() < deadline {
+                let out = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let body = read_json(out).await;
+                if body["running"] == true {
+                    is_running = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(is_running, "expected session to enter running state");
+
+            // Interrupt via POST /api/terminal/sessions/{id}/interrupt (SIGINT)
+            let interrupt_started = Instant::now();
+            let int_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(int_resp.status(), StatusCode::OK);
+            let int_body = read_json(int_resp).await;
+            assert_eq!(int_body["interrupted"], true);
+            assert_eq!(int_body["signal"], "SIGINT");
+
+            let exec_resp = tokio::time::timeout(Duration::from_secs(5), exec_handle)
+                .await
+                .expect("sleep 30 should terminate promptly after SIGINT")
+                .unwrap();
+            assert_eq!(exec_resp.status(), StatusCode::OK);
+            let exec_body = read_json(exec_resp).await;
+            assert_eq!(exec_body["interrupted"], true);
+            assert_eq!(exec_body["timed_out"], false);
+            assert!(
+                interrupt_started.elapsed() < Duration::from_secs(5),
+                "SIGINT cancellation took too long"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4360,7 +4459,9 @@ mod tests {
         let worker_dir = slots_root.join("worker-75c");
         std::fs::create_dir_all(&ui_dir).unwrap();
         std::fs::create_dir_all(&worker_dir).unwrap();
-        let canon_worker_dir = std::fs::canonicalize(&worker_dir).unwrap();
+        let canon_worker_dir = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&worker_dir).unwrap(),
+        );
 
         let mut state = AppState::new(ui_dir, cache_dir);
         state.terminal = TerminalState::new().with_enabled_override(true);
@@ -4406,7 +4507,9 @@ mod tests {
         std::fs::create_dir_all(&ui_dir).unwrap();
         std::fs::create_dir_all(&slots_root).unwrap();
         std::fs::create_dir_all(&custom_worker_dir).unwrap();
-        let canon_worker_dir = std::fs::canonicalize(&custom_worker_dir).unwrap();
+        let canon_worker_dir = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&custom_worker_dir).unwrap(),
+        );
 
         let mut state = AppState::new(ui_dir, cache_dir);
         state.worker_runtime = crate::worker_runtime::WorkerRuntimeState::with_allowed_roots_for_test(
@@ -4781,7 +4884,6 @@ mod tests {
         std::fs::create_dir_all(&allowed).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
-        let canon_outside = std::fs::canonicalize(&outside).unwrap();
         let roots = vec![canon_allowed.clone()];
 
         // UNC, verbatim, and parent traversal must be rejected pre-canonicalize.
@@ -4802,6 +4904,7 @@ mod tests {
         // In-root symlink pointing outside must be rejected without leaking the resolved target path.
         #[cfg(unix)]
         {
+            let canon_outside = std::fs::canonicalize(&outside).unwrap();
             let link = canon_allowed.join("escape_link");
             std::os::unix::fs::symlink(&canon_outside, &link).unwrap();
             let err = validate_confined_cwd(&link, &roots)
@@ -4834,18 +4937,22 @@ mod tests {
         let canon_allowed = std::fs::canonicalize(&allowed_only).unwrap();
         let canon_disallowed = std::fs::canonicalize(&disallowed_dir).unwrap();
 
+        let clean_allowed = crate::security::strip_windows_verbatim_prefix(canon_allowed.clone());
+        let clean_disallowed =
+            crate::security::strip_windows_verbatim_prefix(canon_disallowed.clone());
+
         let mut state = AppState::new(ui_dir, cache_dir);
         state.worker_runtime =
             crate::worker_runtime::WorkerRuntimeState::with_allowed_roots_for_test(
-                canon_allowed.clone(),
-                vec![canon_allowed.clone()],
+                clean_allowed.clone(),
+                vec![clean_allowed.clone()],
                 60_000,
             );
         // No allowed_roots_override: TerminalState must strictly honor CGS_DATA_ROOTS.
         state.terminal = TerminalState::new()
             .with_enabled_override(true)
-            .with_cwd_override(canon_disallowed.clone())
-            .with_data_roots_env_override(canon_allowed.as_os_str());
+            .with_cwd_override(clean_disallowed.clone())
+            .with_data_roots_env_override(clean_allowed.as_os_str());
         assert_eq!(
             state.terminal.allowed_roots(),
             vec![canon_allowed.clone()],
@@ -4864,7 +4971,7 @@ mod tests {
                     .body(Body::from(
                         json!({
                             "command": "echo nope",
-                            "cwd": canon_disallowed.to_string_lossy(),
+                            "cwd": clean_disallowed.to_string_lossy(),
                         })
                         .to_string(),
                     ))
@@ -4883,7 +4990,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "cwd": canon_disallowed.to_string_lossy(),
+                            "cwd": clean_disallowed.to_string_lossy(),
                             "activate_env": false,
                         })
                         .to_string(),
@@ -4905,7 +5012,7 @@ mod tests {
                     .body(Body::from(
                         json!({
                             "command": "echo allowed_ok",
-                            "cwd": canon_allowed.to_string_lossy(),
+                            "cwd": clean_allowed.to_string_lossy(),
                         })
                         .to_string(),
                     ))
@@ -4924,7 +5031,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "cwd": canon_allowed.to_string_lossy(),
+                            "cwd": clean_allowed.to_string_lossy(),
                             "activate_env": false,
                         })
                         .to_string(),
@@ -5214,5 +5321,21 @@ mod tests {
         assert_eq!(body["timed_out"].as_bool(), Some(true));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_cmd_raw_arg_helpers_preserve_quotes_without_parentheses() {
+        let exec_raw = build_windows_cmd_exec_raw_arg("python3 -c \"print(1)\"\necho ok");
+        assert_eq!(exec_raw, "\"python3 -c \"print(1)\" & echo ok\"");
+        assert!(!exec_raw.contains("\\\""));
+
+        let session_raw = build_windows_cmd_session_raw_arg(
+            "cd /d \"C:\\tmp\\outside\" && echo ran",
+            "__CGS_CWD_1_1__",
+            "__END__",
+        );
+        assert!(session_raw.starts_with("\"cd /d \"C:\\tmp\\outside\" && echo ran & "));
+        assert!(!session_raw.starts_with("\"("));
+        assert!(!session_raw.contains("\\\""));
     }
 }

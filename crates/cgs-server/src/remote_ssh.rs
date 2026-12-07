@@ -1328,10 +1328,8 @@ pub fn compute_cache_max_mb(ram_gb: u32) -> u64 {
 /// Fresh 256-bit hex token the remote worker requires on every request (`CGS_AUTH_TOKEN`).
 fn generate_session_token() -> Result<String, String> {
     let mut buf = [0u8; 32];
-    let mut urandom = std::fs::File::open("/dev/urandom")
-        .map_err(|e| format!("failed opening /dev/urandom for session token: {e}"))?;
-    std::io::Read::read_exact(&mut urandom, &mut buf)
-        .map_err(|e| format!("failed reading session token from /dev/urandom: {e}"))?;
+    getrandom::fill(&mut buf)
+        .map_err(|e| format!("failed generating OS random session token: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -1339,10 +1337,8 @@ fn generate_session_token() -> Result<String, String> {
 /// `remote_port` is provided.
 fn generate_ephemeral_direct_port() -> Result<u16, String> {
     let mut buf = [0u8; 2];
-    let mut urandom = std::fs::File::open("/dev/urandom")
-        .map_err(|e| format!("failed opening /dev/urandom for remote port: {e}"))?;
-    std::io::Read::read_exact(&mut urandom, &mut buf)
-        .map_err(|e| format!("failed reading remote port from /dev/urandom: {e}"))?;
+    getrandom::fill(&mut buf)
+        .map_err(|e| format!("failed generating OS random remote port: {e}"))?;
     Ok(20000 + (u16::from_be_bytes(buf) % 40000))
 }
 

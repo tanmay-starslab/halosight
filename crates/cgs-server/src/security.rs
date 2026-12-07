@@ -294,11 +294,8 @@ pub fn allowed_data_roots_with_override(
                 }
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                push_canonical_dir(&mut roots, &mut seen, PathBuf::from(trimmed));
-            }
+        if let Some(home) = resolve_user_home_env() {
+            push_canonical_dir(&mut roots, &mut seen, PathBuf::from(home.trim()));
         }
         let scratch_root = Path::new("/scratch");
         if scratch_root.is_dir() {
@@ -317,9 +314,20 @@ pub fn allowed_data_roots_with_override(
 
 /// Returns `true` iff `canonical_path` is equal to or nested inside one of `allowed_roots`.
 pub fn is_within_allowed_roots(canonical_path: &Path, allowed_roots: &[PathBuf]) -> bool {
-    allowed_roots
-        .iter()
-        .any(|root| canonical_path.starts_with(root))
+    #[cfg(windows)]
+    {
+        let norm_path = strip_windows_verbatim_prefix(canonical_path.to_path_buf());
+        allowed_roots.iter().any(|root| {
+            let norm_root = strip_windows_verbatim_prefix(root.clone());
+            norm_path.starts_with(&norm_root)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        allowed_roots
+            .iter()
+            .any(|root| canonical_path.starts_with(root))
+    }
 }
 
 /// Returns `true` if `canon` points into a sensitive hidden directory or credential file
@@ -416,9 +424,48 @@ fn has_disallowed_windows_prefix(raw: &str, expanded: &Path) -> bool {
     false
 }
 
-/// Expand leading `~` or `~/...` against `$HOME`, rejecting empty inputs, NUL bytes,
-/// Windows UNC/verbatim/device prefixes, optional leading `-` (for CLI option-confusion
-/// defense), and `..` traversal components.
+/// Strip Windows verbatim disk prefix (`\\?\C:\...` -> `C:\...`) from an already
+/// canonicalized path while preserving `\\?\UNC\...` and non-Windows paths untouched.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut comps = path.components();
+        if let Some(Component::Prefix(prefix)) = comps.next() {
+            if let Prefix::VerbatimDisk(drive) = prefix.kind() {
+                let mut clean = PathBuf::from(format!("{}:", drive as char));
+                for c in comps {
+                    clean.push(c.as_os_str());
+                }
+                return clean;
+            }
+        }
+    }
+    path
+}
+
+pub(crate) fn resolve_user_home_env() -> Option<String> {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return Some(home);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return Some(profile);
+        }
+    }
+    None
+}
+
+fn resolve_home_dir_for_tilde() -> Result<String, String> {
+    resolve_user_home_env().ok_or_else(|| "HOME environment variable is not set".to_string())
+}
+
+/// Expand leading `~` or `~/...` against `$HOME` (or `%USERPROFILE%` on Windows), rejecting
+/// empty inputs, NUL bytes, Windows UNC/verbatim/device prefixes, optional leading `-` (for CLI
+/// option-confusion defense), and `..` traversal components.
 pub fn sanitize_and_expand_local_path(
     raw: &str,
     reject_leading_dash: bool,
@@ -435,13 +482,9 @@ pub fn sanitize_and_expand_local_path(
     }
 
     let expanded = if trimmed == "~" {
-        let home = std::env::var("HOME")
-            .map_err(|_| "HOME environment variable is not set".to_string())?;
-        PathBuf::from(home)
+        PathBuf::from(resolve_home_dir_for_tilde()?)
     } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var("HOME")
-            .map_err(|_| "HOME environment variable is not set".to_string())?;
-        PathBuf::from(home).join(rest)
+        PathBuf::from(resolve_home_dir_for_tilde()?).join(rest)
     } else {
         PathBuf::from(trimmed)
     };
@@ -1504,6 +1547,32 @@ mod tests {
                 err2.contains("Windows UNC, verbatim, or device prefixes"),
                 "expected pre-canonicalize rejection for {bad}, got: {err2}"
             );
+        }
+    }
+
+    #[test]
+    fn test_strip_windows_verbatim_prefix_preserves_normal_and_unc_paths() {
+        let normal = std::env::temp_dir().join("halosight_verbatim_check");
+        assert_eq!(strip_windows_verbatim_prefix(normal.clone()), normal);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\alice\data")),
+                PathBuf::from(r"C:\Users\alice\data")
+            );
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\file.h5")),
+                PathBuf::from(r"\\?\UNC\server\share\file.h5")
+            );
+            assert!(is_within_allowed_roots(
+                Path::new(r"C:\Users\alice\data\run1"),
+                &[PathBuf::from(r"\\?\C:\Users\alice\data")]
+            ));
+            assert!(is_within_allowed_roots(
+                Path::new(r"\\?\C:\Users\alice\data\run1"),
+                &[PathBuf::from(r"C:\Users\alice\data")]
+            ));
         }
     }
 

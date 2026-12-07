@@ -529,16 +529,14 @@ impl DerivedDiskCache {
 }
 
 fn is_disk_full_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::StorageFull {
-        return true;
-    }
     #[cfg(unix)]
     {
-        if err.raw_os_error() == Some(libc::ENOSPC) {
-            return true;
-        }
+        err.kind() == io::ErrorKind::StorageFull || err.raw_os_error() == Some(libc::ENOSPC)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        err.kind() == io::ErrorKind::StorageFull
+    }
 }
 
 struct DiskEntryMeta {

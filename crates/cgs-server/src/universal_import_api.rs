@@ -2347,22 +2347,25 @@ x,y,z,n_H,T_K,sfr_msun_yr
         );
 
         // Symlink escape inside DD0046/ must be blocked for directory, param, and .hierarchy
-        let secret = outside.join("secret.cpu");
-        std::fs::write(&secret, b"secret").unwrap();
-        let escape_link = dd_dir.join("DD0046.cpu0001");
-        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
-        assert!(
-            super::validate_import_path_with_roots(&dd_dir.to_string_lossy(), &roots).is_err(),
-            "DD0046/ with escaping symlink must be rejected"
-        );
-        assert!(
-            super::validate_import_path_with_roots(&param.to_string_lossy(), &roots).is_err(),
-            "DD0046 with escaping sibling symlink must be rejected"
-        );
-        assert!(
-            super::validate_import_path_with_roots(&hier.to_string_lossy(), &roots).is_err(),
-            "DD0046.hierarchy with escaping sibling symlink must be rejected"
-        );
+        #[cfg(unix)]
+        {
+            let secret = outside.join("secret.cpu");
+            std::fs::write(&secret, b"secret").unwrap();
+            let escape_link = dd_dir.join("DD0046.cpu0001");
+            std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+            assert!(
+                super::validate_import_path_with_roots(&dd_dir.to_string_lossy(), &roots).is_err(),
+                "DD0046/ with escaping symlink must be rejected"
+            );
+            assert!(
+                super::validate_import_path_with_roots(&param.to_string_lossy(), &roots).is_err(),
+                "DD0046 with escaping sibling symlink must be rejected"
+            );
+            assert!(
+                super::validate_import_path_with_roots(&hier.to_string_lossy(), &roots).is_err(),
+                "DD0046.hierarchy with escaping sibling symlink must be rejected"
+            );
+        }
 
         // End-to-end /api/import/inspect and /api/import/load on synthetic DD0001 when yt is available
         let python = std::env::var("CGS_PYTHON")

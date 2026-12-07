@@ -316,8 +316,15 @@ async fn phase_abc_cross_stack_security_and_lifecycle_contracts() {
     let state = AppState::new(ui_dir, cache_dir).with_auth_token("");
     let app = build_router(state);
 
-    // Path traversal guard on /api/upstream/browse
-    let (status, _err) = get_json(&app, "/api/upstream/browse?dir=/etc").await;
+    // Path traversal / outside-root guard on /api/upstream/browse
+    let outside_dir = if cfg!(windows) {
+        std::env::var("SystemRoot")
+            .unwrap_or_else(|_| "C:/Windows".to_string())
+            .replace('\\', "/")
+    } else {
+        "/etc".to_string()
+    };
+    let (status, _err) = get_json(&app, &format!("/api/upstream/browse?dir={outside_dir}")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // Cyclic DAG validation guard on /api/orchestrator/dags

@@ -808,3 +808,23 @@ def test_r30_derived_field_safety_center_units_nan_particles_annotations_and_con
     hdr.write_text("v2-changed\n", encoding="utf-8")
     key2 = synthetic_yt_worker._dataset_key(ds_dir)
     assert key1 != key2
+
+
+def test_worker_imports_and_reports_rss_without_unix_resource_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows lacks Unix `resource`; yt_workbench_worker must still start and answer status."""
+    monkeypatch.setitem(sys.modules, "resource", None)
+    reloaded = importlib.util.spec_from_file_location(
+        "yt_workbench_worker_no_resource",
+        SCRIPTS_DIR / "yt_workbench_worker.py",
+    )
+    assert reloaded is not None and reloaded.loader is not None
+    mod = importlib.util.module_from_spec(reloaded)
+    reloaded.loader.exec_module(mod)
+    assert mod.resource is None
+    assert mod._get_rss_mb() >= 0.0
+    worker = mod.YtWorkbenchWorker()
+    status = worker.handle_request({"id": "1", "op": "status"})
+    assert status["ok"] is True
+    assert "rss_mb" in status["result"] and isinstance(status["result"]["rss_mb"], float)

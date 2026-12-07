@@ -296,8 +296,9 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
             );
         }
 
-        // Validate generated bash script syntax directly with `bash -n` when bash is available
-        if shell == "bash" {
+        // Validate generated bash script syntax directly with `bash -n` on Unix hosts
+        // (on Windows, `bash` on PATH often resolves to the unconfigured WSL stub).
+        if shell == "bash" && cfg!(unix) {
             match Command::new("bash")
                 .arg("-n")
                 .stdin(Stdio::piped())
