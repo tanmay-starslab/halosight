@@ -2396,75 +2396,116 @@ pub fn compute_mhd_turbulence(cube: &MhdCube3D) -> TurbulenceResult {
     let (fvx, fvy, fvz) = (&fvx, &fvy, &fvz);
 
     let inv_n6 = 1.0 / ((total as f64) * (total as f64));
+    let half_inv_n6 = 0.5 * inv_n6;
     let n_shells = n / 2;
-    let mut eb_shell = vec![0.0_f64; n_shells + 1];
-    let mut ek_shell = vec![0.0_f64; n_shells + 1];
-    let mut ek_sol_shell = vec![0.0_f64; n_shells + 1];
-    let mut ek_comp_shell = vec![0.0_f64; n_shells + 1];
-    let mut counts = vec![0usize; n_shells + 1];
-
-    let mut total_eb_spectral = 0.0_f64;
-    let mut total_ek_sol = 0.0_f64;
-    let mut total_ek_comp = 0.0_f64;
-
+    let shell_len = n_shells + 1;
     let half_n = (n / 2) as isize;
-    for iz in 0..n {
-        let kz = if (iz as isize) <= half_n {
-            iz as f64
-        } else {
-            (iz as isize - n as isize) as f64
-        };
-        for iy in 0..n {
-            let ky = if (iy as isize) <= half_n {
-                iy as f64
+    let k_table: Vec<f64> = (0..n)
+        .map(|i| {
+            if (i as isize) <= half_n {
+                i as f64
             } else {
-                (iy as isize - n as isize) as f64
-            };
-            for ix in 0..n {
-                let kx = if (ix as isize) <= half_n {
-                    ix as f64
-                } else {
-                    (ix as isize - n as isize) as f64
-                };
-                let k2 = kx * kx + ky * ky + kz * kz;
-                let idx = (iz * n + iy) * n + ix;
+                (i as isize - n as isize) as f64
+            }
+        })
+        .collect();
 
-                let eb_mode =
-                    0.5 * (fbx[idx].norm_sq() + fby[idx].norm_sq() + fbz[idx].norm_sq()) * inv_n6;
-                total_eb_spectral += eb_mode;
+    struct SpectralAcc {
+        eb_shell: Vec<f64>,
+        ek_shell: Vec<f64>,
+        ek_sol_shell: Vec<f64>,
+        ek_comp_shell: Vec<f64>,
+        counts: Vec<usize>,
+        total_eb_spectral: f64,
+        total_ek_sol: f64,
+        total_ek_comp: f64,
+    }
+    let make_spectral_acc = || SpectralAcc {
+        eb_shell: vec![0.0_f64; shell_len],
+        ek_shell: vec![0.0_f64; shell_len],
+        ek_sol_shell: vec![0.0_f64; shell_len],
+        ek_comp_shell: vec![0.0_f64; shell_len],
+        counts: vec![0usize; shell_len],
+        total_eb_spectral: 0.0,
+        total_ek_sol: 0.0,
+        total_ek_comp: 0.0,
+    };
 
-                if k2 == 0.0 {
-                    continue;
-                }
+    // Parallel 3D spectral Helmholtz–Hodge shell accumulation using orthogonal norms:
+    // |c|^2 = |k . v_hat|^2 / k^2, |s|^2 = (|v_hat|^2 - |c|^2).max(0.0).
+    let spec = (0..n)
+        .into_par_iter()
+        .fold(make_spectral_acc, |mut acc, iz| {
+            let kz = k_table[iz];
+            let kz2 = kz * kz;
+            let iz_base = iz * n;
+            for iy in 0..n {
+                let ky = k_table[iy];
+                let kyz2 = kz2 + ky * ky;
+                let row_base = (iz_base + iy) * n;
+                for (ix, &kx) in k_table.iter().enumerate() {
+                    let k2 = kyz2 + kx * kx;
+                    let idx = row_base + ix;
 
-                let fx = fvx[idx];
-                let fy = fvy[idx];
-                let fz = fvz[idx];
-                let dot_re = (kx * fx.re + ky * fy.re + kz * fz.re) / k2;
-                let dot_im = (kx * fx.im + ky * fy.im + kz * fz.im) / k2;
-                let cx = C64::new(kx * dot_re, kx * dot_im);
-                let cy = C64::new(ky * dot_re, ky * dot_im);
-                let cz = C64::new(kz * dot_re, kz * dot_im);
-                let sx = fx.sub(cx);
-                let sy = fy.sub(cy);
-                let sz = fz.sub(cz);
+                    let eb_mode =
+                        (fbx[idx].norm_sq() + fby[idx].norm_sq() + fbz[idx].norm_sq())
+                            * half_inv_n6;
+                    acc.total_eb_spectral += eb_mode;
 
-                let ec_mode = 0.5 * (cx.norm_sq() + cy.norm_sq() + cz.norm_sq()) * inv_n6;
-                let es_mode = 0.5 * (sx.norm_sq() + sy.norm_sq() + sz.norm_sq()) * inv_n6;
-                total_ek_sol += es_mode;
-                total_ek_comp += ec_mode;
+                    if k2 == 0.0 {
+                        continue;
+                    }
 
-                let shell = k2.sqrt().round() as usize;
-                if shell >= 1 && shell <= n_shells {
-                    eb_shell[shell] += eb_mode;
-                    ek_shell[shell] += ec_mode + es_mode;
-                    ek_sol_shell[shell] += es_mode;
-                    ek_comp_shell[shell] += ec_mode;
-                    counts[shell] += 1;
+                    let fx = fvx[idx];
+                    let fy = fvy[idx];
+                    let fz = fvz[idx];
+                    let v_norm_sq = fx.norm_sq() + fy.norm_sq() + fz.norm_sq();
+                    let k_dot_re = kx * fx.re + ky * fy.re + kz * fz.re;
+                    let k_dot_im = kx * fx.im + ky * fy.im + kz * fz.im;
+                    let c_norm_sq = (k_dot_re * k_dot_re + k_dot_im * k_dot_im) / k2;
+                    let s_norm_sq = (v_norm_sq - c_norm_sq).max(0.0);
+
+                    let ec_mode = c_norm_sq * half_inv_n6;
+                    let es_mode = s_norm_sq * half_inv_n6;
+                    acc.total_ek_sol += es_mode;
+                    acc.total_ek_comp += ec_mode;
+
+                    let shell = k2.sqrt().round() as usize;
+                    if shell >= 1 && shell <= n_shells {
+                        acc.eb_shell[shell] += eb_mode;
+                        acc.ek_shell[shell] += ec_mode + es_mode;
+                        acc.ek_sol_shell[shell] += es_mode;
+                        acc.ek_comp_shell[shell] += ec_mode;
+                        acc.counts[shell] += 1;
+                    }
                 }
             }
-        }
-    }
+            acc
+        })
+        .reduce(make_spectral_acc, |mut a, b| {
+            for s in 0..shell_len {
+                a.eb_shell[s] += b.eb_shell[s];
+                a.ek_shell[s] += b.ek_shell[s];
+                a.ek_sol_shell[s] += b.ek_sol_shell[s];
+                a.ek_comp_shell[s] += b.ek_comp_shell[s];
+                a.counts[s] += b.counts[s];
+            }
+            a.total_eb_spectral += b.total_eb_spectral;
+            a.total_ek_sol += b.total_ek_sol;
+            a.total_ek_comp += b.total_ek_comp;
+            a
+        });
+
+    let SpectralAcc {
+        eb_shell,
+        ek_shell,
+        ek_sol_shell,
+        ek_comp_shell,
+        counts,
+        total_eb_spectral,
+        total_ek_sol,
+        total_ek_comp,
+    } = spec;
 
     // Fused parallel real-space Parseval check + physical energy densities, Mach numbers,
     // and 16-shell radial profile (reusing b2_ug, v2_cms, rho_cgs, p_th, and M_A per voxel).
@@ -2579,15 +2620,17 @@ pub fn compute_mhd_turbulence(cube: &MhdCube3D) -> TurbulenceResult {
                     acc.ma_sum += ma;
                     acc.ms_sum += ms;
 
-                    let r2 = x * x + yz2;
-                    if r2 < r_max_sq {
-                        let bi = ((r2.sqrt() * inv_dr).floor() as usize).min(N_RBINS - 1);
-                        acc.r_cnt[bi] += 1;
-                        acc.r_b2[bi] += b2_ug;
-                        acc.r_ub[bi] += ub;
-                        acc.r_uth[bi] += 1.5 * p_th;
-                        acc.r_uk[bi] += uk;
-                        acc.r_ma[bi] += ma;
+                    if yz2 < r_max_sq {
+                        let r2 = x * x + yz2;
+                        if r2 < r_max_sq {
+                            let bi = ((r2.sqrt() * inv_dr).floor() as usize).min(N_RBINS - 1);
+                            acc.r_cnt[bi] += 1;
+                            acc.r_b2[bi] += b2_ug;
+                            acc.r_ub[bi] += ub;
+                            acc.r_uth[bi] += 1.5 * p_th;
+                            acc.r_uk[bi] += uk;
+                            acc.r_ma[bi] += ma;
+                        }
                     }
                 }
             }
@@ -4261,6 +4304,82 @@ mod tests {
         for p in &pts {
             let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
             assert!((r - 5.0).abs() <= 1e-5, "RK4 circle drift: r={r}");
+        }
+    }
+
+    #[test]
+    fn test_w146_684_spectral_helmholtz_orthogonal_norms_parity() {
+        let snap = generate_demo_mhd_dynamo(4_000);
+        let cube = deposit_mhd_grid(&snap, 16, None);
+        let got = compute_mhd_turbulence(&cube);
+
+        // Verify Parseval identity and exact parity with explicit component Helmholtz-Hodge decomposition.
+        let n = cube.n;
+        let total = n * n * n;
+        let inv_n6 = 1.0 / ((total as f64) * (total as f64));
+        let (fbx, fby) = fft_3d_real_pair(&cube.bx_ug, &cube.by_ug, n);
+        let (fbz, fvx) = fft_3d_real_pair(&cube.bz_ug, &cube.vx_kms, n);
+        let (fvy, fvz) = fft_3d_real_pair(&cube.vy_kms, &cube.vz_kms, n);
+
+        let n_shells = n / 2;
+        let mut ref_eb = vec![0.0_f64; n_shells + 1];
+        let mut ref_ek_sol = vec![0.0_f64; n_shells + 1];
+        let mut ref_ek_comp = vec![0.0_f64; n_shells + 1];
+        let mut ref_total_eb = 0.0_f64;
+        let mut ref_total_sol = 0.0_f64;
+        let mut ref_total_comp = 0.0_f64;
+        let half_n = (n / 2) as isize;
+        for iz in 0..n {
+            let kz = if (iz as isize) <= half_n { iz as f64 } else { (iz as isize - n as isize) as f64 };
+            for iy in 0..n {
+                let ky = if (iy as isize) <= half_n { iy as f64 } else { (iy as isize - n as isize) as f64 };
+                for ix in 0..n {
+                    let kx = if (ix as isize) <= half_n { ix as f64 } else { (ix as isize - n as isize) as f64 };
+                    let k2 = kx * kx + ky * ky + kz * kz;
+                    let idx = (iz * n + iy) * n + ix;
+                    let eb_mode = 0.5 * (fbx[idx].norm_sq() + fby[idx].norm_sq() + fbz[idx].norm_sq()) * inv_n6;
+                    ref_total_eb += eb_mode;
+                    if k2 == 0.0 {
+                        continue;
+                    }
+                    let fx = fvx[idx];
+                    let fy = fvy[idx];
+                    let fz = fvz[idx];
+                    let dot_re = (kx * fx.re + ky * fy.re + kz * fz.re) / k2;
+                    let dot_im = (kx * fx.im + ky * fy.im + kz * fz.im) / k2;
+                    let cx = C64::new(kx * dot_re, kx * dot_im);
+                    let cy = C64::new(ky * dot_re, ky * dot_im);
+                    let cz = C64::new(kz * dot_re, kz * dot_im);
+                    let sx = fx.sub(cx);
+                    let sy = fy.sub(cy);
+                    let sz = fz.sub(cz);
+                    let ec = 0.5 * (cx.norm_sq() + cy.norm_sq() + cz.norm_sq()) * inv_n6;
+                    let es = 0.5 * (sx.norm_sq() + sy.norm_sq() + sz.norm_sq()) * inv_n6;
+                    ref_total_sol += es;
+                    ref_total_comp += ec;
+                    let shell = k2.sqrt().round() as usize;
+                    if shell >= 1 && shell <= n_shells {
+                        ref_eb[shell] += eb_mode;
+                        ref_ek_sol[shell] += es;
+                        ref_ek_comp[shell] += ec;
+                    }
+                }
+            }
+        }
+        let check_rel = |label: &str, a: f64, b: f64| {
+            let rel = (a - b).abs() / b.abs().max(1e-30);
+            assert!(rel <= 1e-12, "{label}: got {a} vs ref {b} (rel={rel:e})");
+        };
+        check_rel("total_eb_spectral", got.total_eb_spectral, ref_total_eb);
+        let ek_tot = (ref_total_sol + ref_total_comp).max(1e-30);
+        check_rel("solenoidal_fraction", got.solenoidal_fraction, ref_total_sol / ek_tot);
+        check_rel("compressive_fraction", got.compressive_fraction, ref_total_comp / ek_tot);
+        for bin in &got.bins {
+            let s = bin.k_index;
+            check_rel("e_b", bin.e_b, ref_eb[s]);
+            check_rel("e_k_sol", bin.e_k_sol, ref_ek_sol[s]);
+            check_rel("e_k_comp", bin.e_k_comp, ref_ek_comp[s]);
+            check_rel("e_k", bin.e_k, ref_ek_sol[s] + ref_ek_comp[s]);
         }
     }
 }
