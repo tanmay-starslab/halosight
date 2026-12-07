@@ -80,6 +80,34 @@ export interface PrimaryShortcutContext {
   editable: boolean;
   /** CGM (3D View) workspace is active. */
   cgm: boolean;
+  /** Focus is inside a terminal drawer, workbench panel, or xterm.js PTY shell. */
+  terminal?: boolean;
+}
+
+const TERMINAL_SHORTCUT_SELECTOR = '.terminal-drawer, .tw-panel, .xterm, .tw-pty';
+const PTY_SHELL_SELECTOR = '.xterm, .tw-pty';
+
+function matchesSelectorTarget(target: EventTarget | null, selector: string): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { closest?: (sel: string) => unknown };
+  if (typeof el.closest === 'function') {
+    try {
+      return Boolean(el.closest(selector));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** True when keyboard focus is inside any terminal drawer, workbench panel, or PTY shell. */
+export function isTerminalShortcutTarget(target: EventTarget | null): boolean {
+  return matchesSelectorTarget(target, TERMINAL_SHORTCUT_SELECTOR);
+}
+
+/** True when keyboard focus is inside the xterm.js interactive PTY shell host. */
+export function isPtyShellTarget(target: EventTarget | null): boolean {
+  return matchesSelectorTarget(target, PTY_SHELL_SELECTOR);
 }
 
 /**
@@ -93,6 +121,9 @@ export function primaryShortcutAction(
   e: ShortcutKeyLike,
   ctx: PrimaryShortcutContext,
 ): PrimaryShortcutAction | null {
+  if (ctx.terminal) {
+    return null;
+  }
   if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && (e.key === '`' || e.code === 'Backquote')) {
     return 'terminal';
   }

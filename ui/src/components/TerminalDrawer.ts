@@ -54,7 +54,11 @@ export interface TerminalDrawerOptions {
   apiBase?: string;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
+  /** Set false when ModalManager owns focus restoration on close. */
+  restoreFocusOnClose?: boolean;
 }
+
+export const MAX_TERMINAL_DRAWER_ENTRIES = 50;
 
 export const TERMINAL_PRESETS: readonly TerminalPreset[] = [
   { id: 'cgs-help', label: 'cgs --help', command: 'cgs --help' },
@@ -186,6 +190,7 @@ export class TerminalDrawer {
   private readonly apiBase: string;
   private readonly onNotify?: (message: string, sub?: string) => void;
   private readonly onClose?: () => void;
+  private readonly restoreFocusOnClose: boolean;
 
   private readonly statusPillEl: HTMLElement;
   private readonly metaEl: HTMLElement;
@@ -223,16 +228,22 @@ export class TerminalDrawer {
   private artifactAbortControllers = new Set<AbortController>();
   private statusSeq = 0;
   private execSeq = 0;
+  private entryCardMap = new Map<
+    string,
+    { el: HTMLElement; saveBtn: HTMLButtonElement; savedLabel?: string; isSaving: boolean }
+  >();
+  private emptyEl: HTMLElement | null = null;
 
   constructor(opts: TerminalDrawerOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
     this.onNotify = opts.onNotify;
     this.onClose = opts.onClose;
+    this.restoreFocusOnClose = opts.restoreFocusOnClose ?? true;
 
     this.el = document.createElement('section');
     this.el.className = 'terminal-drawer';
     this.el.setAttribute('role', 'dialog');
-    this.el.setAttribute('aria-modal', 'false');
+    this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-label', 'Local Terminal');
     this.el.hidden = true;
     this.el.tabIndex = -1;
@@ -505,20 +516,59 @@ export class TerminalDrawer {
     });
   }
 
+  private pushEntry(entry: TerminalEntry): void {
+    this.entries.push(entry);
+    if (this.entries.length > MAX_TERMINAL_DRAWER_ENTRIES) {
+      this.entries.splice(0, this.entries.length - MAX_TERMINAL_DRAWER_ENTRIES);
+    }
+  }
+
   private renderLog(): void {
-    this.logEl.innerHTML = '';
     if (this.clearBtnEl) this.clearBtnEl.disabled = this.entries.length === 0;
     if (this.entries.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'terminal-empty';
-      empty.textContent = this.status.enabled
+      for (const card of this.entryCardMap.values()) {
+        card.el.remove();
+      }
+      this.entryCardMap.clear();
+      if (!this.emptyEl) {
+        this.emptyEl = document.createElement('div');
+        this.emptyEl.className = 'terminal-empty';
+        this.logEl.appendChild(this.emptyEl);
+      }
+      this.emptyEl.textContent = this.status.enabled
         ? 'Select a preset or enter a command below to run it locally.'
         : 'Enable local terminal opt-in to run CLI commands and save outputs as artifacts.';
-      this.logEl.appendChild(empty);
       return;
     }
 
+    if (this.emptyEl) {
+      this.emptyEl.remove();
+      this.emptyEl = null;
+    }
+
+    const activeIds = new Set(this.entries.map((e) => e.id));
+    for (const [id, card] of this.entryCardMap.entries()) {
+      if (!activeIds.has(id)) {
+        card.el.remove();
+        this.entryCardMap.delete(id);
+      }
+    }
+
+    let appended = false;
     for (const entry of this.entries) {
+      const isSaving = this.savingEntryIds.has(entry.id);
+      const existing = this.entryCardMap.get(entry.id);
+      if (existing) {
+        if (existing.savedLabel !== entry.savedArtifactLabel || existing.isSaving !== isSaving) {
+          existing.savedLabel = entry.savedArtifactLabel;
+          existing.isSaving = isSaving;
+          existing.saveBtn.textContent =
+            entry.savedArtifactLabel ?? (isSaving ? 'Saving...' : 'Save as Artifact');
+          existing.saveBtn.disabled = Boolean(entry.savedArtifactLabel) || isSaving;
+        }
+        continue;
+      }
+
       const card = document.createElement('article');
       card.className = 'terminal-entry';
       card.dataset.entryId = entry.id;
@@ -555,7 +605,6 @@ export class TerminalDrawer {
         badges.appendChild(truncBadge);
       }
 
-      const isSaving = this.savingEntryIds.has(entry.id);
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
       saveBtn.className = 'terminal-btn terminal-btn-artifact';
@@ -591,10 +640,19 @@ export class TerminalDrawer {
         card.appendChild(errBox);
       }
 
+      this.entryCardMap.set(entry.id, {
+        el: card,
+        saveBtn,
+        savedLabel: entry.savedArtifactLabel,
+        isSaving,
+      });
       this.logEl.appendChild(card);
+      appended = true;
     }
 
-    this.logEl.scrollTop = this.logEl.scrollHeight;
+    if (appended) {
+      this.logEl.scrollTop = this.logEl.scrollHeight;
+    }
   }
 
   private abortPendingRequests(): void {
@@ -675,7 +733,7 @@ export class TerminalDrawer {
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
 
       if (!resp.ok) {
-        this.entries.push({
+        this.pushEntry({
           id,
           command: trimmed,
           cwd: this.status.cwd ?? '',
@@ -703,14 +761,14 @@ export class TerminalDrawer {
           timed_out: Boolean(data.timed_out),
           duration_ms: data.duration_ms ?? 0,
         };
-        this.entries.push(entry);
+        this.pushEntry(entry);
         if (this.autoSaveArtifacts && !entry.timed_out && entry.exit_code === 0) {
           void this.autoSaveEntryArtifact(entry);
         }
       }
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
-      this.entries.push({
+      this.pushEntry({
         id,
         command: trimmed,
         cwd: this.status.cwd ?? '',
@@ -804,18 +862,27 @@ export class TerminalDrawer {
     });
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     this.abortPendingRequests();
     if (!this.openState) return;
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('is-open');
     this.el.hidden = true;
-    this.onClose?.();
-    if (this.returnFocusEl && document.contains(this.returnFocusEl)) {
-      this.returnFocusEl.focus();
-    }
+    const focusTarget = this.returnFocusEl;
     this.returnFocusEl = null;
+    if (!opts?.silent) {
+      this.onClose?.();
+    }
+    if (
+      this.restoreFocusOnClose &&
+      !opts?.silent &&
+      opts?.restoreFocus !== false &&
+      focusTarget &&
+      document.contains(focusTarget)
+    ) {
+      focusTarget.focus();
+    }
   }
 
   isOpen(): boolean {
@@ -855,9 +922,15 @@ export class TerminalDrawer {
 
   destroy(): void {
     this.destroyed = true;
+    this.openState = false;
+    this.el.classList.remove('is-open');
+    this.el.hidden = true;
+    this.returnFocusEl = null;
     this.abortPendingRequests();
     this.focusTrap?.destroy();
     this.savingEntryIds.clear();
+    this.entryCardMap.clear();
+    this.emptyEl = null;
     this.unsubSettings?.();
     this.unsubSettings = null;
     this.el.remove();

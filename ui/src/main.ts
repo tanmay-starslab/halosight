@@ -163,6 +163,8 @@ import { installDocumentModalFocusTrap } from './lib/modalFocusTrap';
 import { uisfx } from './utils/uisfx';
 import {
   isMacPlatform,
+  isPtyShellTarget,
+  isTerminalShortcutTarget,
   isTypedCharChord,
   primaryShortcutAction,
   shortcutKey,
@@ -3343,6 +3345,31 @@ function bootstrap(): () => void {
   openDiskIsmLab = () => {
     void diskIsmModal.open();
   };
+  const terminalWorkbenchDrawer = createLazyModal(
+    'terminalWorkbenchDrawer',
+    () => import('./components/TerminalWorkbenchPanel'),
+    (m) =>
+      new m.TerminalWorkbenchDrawer({
+        apiBase: API_BASE,
+        onNotify: (title, sub) => showToast(title, sub),
+        onClose: () => {
+          modalManager.close('terminalWorkbenchDrawer', { silent: true });
+        },
+      }),
+    {
+      ...lazyModalBase,
+      nonExclusive: true,
+    },
+  );
+
+  const toggleTerminalWorkbenchDrawer = (): void => {
+    if (terminalWorkbenchDrawer.isOpen()) {
+      modalManager.close('terminalWorkbenchDrawer');
+      return;
+    }
+    void terminalWorkbenchDrawer.open();
+  };
+
   const agentDashboardModal = createLazyModal(
     'agentDashboard',
     () => import('./components/AgentDashboardModal'),
@@ -3350,6 +3377,7 @@ function bootstrap(): () => void {
       new m.AgentDashboardModal({
         apiBase: API_BASE,
         onNotify: (title, sub) => showToast(title, sub),
+        onToggleFloatingTerminal: () => toggleTerminalWorkbenchDrawer(),
       }),
     lazyModalBase,
   );
@@ -3446,6 +3474,10 @@ function bootstrap(): () => void {
       new m.TerminalDrawer({
         apiBase: API_BASE,
         onNotify: (msg, sub) => showToast(msg, sub),
+        restoreFocusOnClose: false,
+        onClose: () => {
+          modalManager.close('terminalDrawer', { silent: true });
+        },
       }),
     lazyModalBase,
   );
@@ -6131,11 +6163,14 @@ function bootstrap(): () => void {
         Boolean(target?.isContentEditable));
     const lowerKey = shortcutKey(e);
     const editable = isInput || isEditableShortcutTarget(e.target);
+    const terminalTarget = !e.fromIframe && isTerminalShortcutTarget(e.target);
+    const ptyShellTarget = !e.fromIframe && isPtyShellTarget(e.target);
 
     const primaryAction = primaryShortcutAction(e, {
       mac: IS_MAC_PLATFORM,
       editable,
       cgm: isCgmWorkspace,
+      terminal: terminalTarget,
     });
     // Explorer is a closed set: bound Research shortcuts do nothing there (controlRules.ts).
     if (
@@ -6216,7 +6251,7 @@ function bootstrap(): () => void {
     }
 
     if (e.key === 'Escape') {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || ptyShellTarget) return;
       if (modalManager.dismissTopOnEscape()) {
         consumeEscapeEvent(e);
         return;
@@ -6252,7 +6287,7 @@ function bootstrap(): () => void {
     const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
     // Typed key only: on QWERTZ Shift+Slash types '_'.
     const isQuestionKey = noCommandMods && e.key === '?';
-    if (isQuestionKey && !isInput && !menuOpen) {
+    if (isQuestionKey && !isInput && !terminalTarget && !menuOpen) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.getInstance()?.el);
@@ -6267,6 +6302,7 @@ function bootstrap(): () => void {
     if (
       isInput ||
       isEditableShortcutTarget(e.target) ||
+      terminalTarget ||
       modalManager.shouldSuppressGlobalShortcuts() ||
       hasOpenOverlay ||
       menuOpen ||

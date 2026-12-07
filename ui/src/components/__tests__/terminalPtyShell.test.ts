@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { TerminalWorkbenchPanel } from '../TerminalWorkbenchPanel';
+import { withDom } from '../../test/domHarness';
+import { AgentDashboardModal } from '../AgentDashboardModal';
+import { FloatingWindowManager } from '../FloatingWindowManager';
+import { TerminalWorkbenchDrawer, TerminalWorkbenchPanel } from '../TerminalWorkbenchPanel';
+import { ModalFocusTrap } from '../../lib/modalFocusTrap';
 import { buildPtySocketUrl, routeShellTab } from '../../lib/ptyTerminal';
+import { isPtyShellTarget, isTerminalShortcutTarget, primaryShortcutAction } from '../../lib/shortcutKeys';
 import { canInstallBackend, installBackendPackage, installFailureLine } from '../../lib/backendInstall';
 
 describe('PTY shell socket URL', () => {
@@ -244,5 +249,128 @@ describe('Terminal workbench shell mode', () => {
     } finally {
       (globalThis as Record<string, unknown>).document = prevDocument;
     }
+  });
+
+  it('shields Escape from ModalFocusTrap, AgentDashboardModal, FloatingWindowManager, and TerminalWorkbenchDrawer while PTY shell is active', async () => {
+    await withDom(async ({ document }) => {
+      const mgr = new FloatingWindowManager({
+        broadcastChannelFactory: () => null,
+        getViewport: () => ({ width: 1280, height: 800, topInset: 48, bottomInset: 56, sideInset: 12 }),
+        syncStore: false,
+      });
+
+      const fakeFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/terminal/sessions')) {
+          return new Response(
+            JSON.stringify({ enabled: true, requires_auth: false, loopback_bind: true, sessions: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, templates: [], dags: [], tasks: [], workers: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      let ptyDisposed = 0;
+      const mountFakeXterm = (host: HTMLElement) => {
+        const xterm = document.createElement('div');
+        xterm.className = 'xterm';
+        const textarea = document.createElement('textarea');
+        textarea.className = 'xterm-helper-textarea';
+        xterm.appendChild(textarea);
+        host.appendChild(xterm);
+        return {
+          textarea,
+          handle: {
+            focus: () => textarea.focus(),
+            dispose: () => {
+              ptyDisposed += 1;
+              xterm.remove();
+            },
+          },
+        };
+      };
+
+      // 1. AgentDashboardModal + ModalFocusTrap(onEscape) must NOT close on Escape inside PTY shell
+      const modal = new AgentDashboardModal({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+        floatingWindowManager: mgr,
+      });
+      document.body.appendChild(modal.el);
+      modal.open('terminal');
+      const termPanel = modal.getTerminalPanel()!;
+      await termPanel.refresh({ autoCreateIfEmpty: false });
+      const ptyHost = termPanel.el.querySelector<HTMLElement>('.tw-pty')!;
+      const fakeXterm1 = mountFakeXterm(ptyHost);
+      ptyHost.hidden = false;
+      fakeXterm1.textarea.focus();
+
+      let trapEscaped = 0;
+      const extraTrap = new ModalFocusTrap(modal.el, {
+        onEscape: () => {
+          trapEscaped += 1;
+        },
+      });
+      extraTrap.activate({ focusFirst: false });
+
+      fakeXterm1.textarea.dispatchEvent(
+        new globalThis.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+      assert.equal(modal.isOpen(), true, 'Escape inside PTY shell must not close AgentDashboardModal');
+      assert.equal(trapEscaped, 0, 'Escape inside PTY shell must not trigger ModalFocusTrap onEscape');
+      assert.equal(isPtyShellTarget(fakeXterm1.textarea), true);
+      assert.equal(isTerminalShortcutTarget(fakeXterm1.textarea), true);
+      assert.equal(
+        primaryShortcutAction(
+          { key: 'k', code: 'KeyK', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false },
+          { mac: false, editable: true, cgm: true, terminal: isTerminalShortcutTarget(fakeXterm1.textarea) },
+        ),
+        null,
+      );
+      extraTrap.destroy();
+
+      // 2. FloatingWindowManager must NOT close floated TerminalWorkbenchPanel on Escape inside PTY shell
+      termPanel.toggleFloatWindow();
+      assert.equal(termPanel.isFloated(), true);
+      fakeXterm1.textarea.dispatchEvent(
+        new globalThis.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+      assert.ok(mgr.getWindow('terminal-workbench'), 'Escape inside floated PTY shell must not close floating window');
+
+      // 3. TerminalWorkbenchDrawer drops ModalFocusTrap (aria-modal="false") and shields Escape during PTY shell
+      const drawer = new TerminalWorkbenchDrawer({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+      });
+      document.body.appendChild(drawer.el);
+      assert.equal(drawer.el.getAttribute('aria-modal'), 'false');
+      drawer.open();
+      await drawer.panel.refresh({ autoCreateIfEmpty: false });
+
+      // Tab must NOT be trapped inside aria-modal="false" drawer
+      const tabEv = new globalThis.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      drawer.el.dispatchEvent(tabEv);
+      assert.equal(tabEv.defaultPrevented, false, 'aria-modal="false" TerminalWorkbenchDrawer must not trap Tab');
+
+      const drawerPtyHost = drawer.panel.el.querySelector<HTMLElement>('.tw-pty')!;
+      const fakeXterm2 = mountFakeXterm(drawerPtyHost);
+      drawerPtyHost.hidden = false;
+      fakeXterm2.textarea.dispatchEvent(
+        new globalThis.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+      assert.equal(drawer.isOpen(), true, 'Escape inside drawer PTY shell must not close TerminalWorkbenchDrawer');
+
+      // Closing drawer normally works and cleans up open state
+      drawer.close();
+      assert.equal(drawer.isOpen(), false);
+      assert.equal(ptyDisposed, 0);
+
+      drawer.destroy();
+      modal.destroy();
+      mgr.dispose();
+    });
   });
 });

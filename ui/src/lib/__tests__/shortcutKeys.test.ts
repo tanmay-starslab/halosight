@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   isMacPlatform,
+  isPtyShellTarget,
+  isTerminalShortcutTarget,
   isTypedCharChord,
   primaryShortcutAction,
   shortcutKey,
@@ -162,6 +164,40 @@ describe('primaryShortcutAction in editable targets', () => {
     assert.equal(primaryShortcutAction(ev('y', 'KeyY', { ctrlKey: true }), other), null);
     assert.equal(primaryShortcutAction(ev('j', 'KeyJ', { ctrlKey: true }), other), null);
     assert.equal(primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), other), 'palette');
+  });
+
+  it('suppresses all global command chords inside terminal/PTY targets', () => {
+    const term = ctx({ editable: true, terminal: true });
+    for (const [key, code, shift] of [
+      ['k', 'KeyK', false],
+      ['o', 'KeyO', false],
+      ['s', 'KeyS', false],
+      [',', 'Comma', false],
+      ['E', 'KeyE', true],
+      ['L', 'KeyL', true],
+      ['J', 'KeyJ', true],
+      ['`', 'Backquote', false],
+      ['z', 'KeyZ', false],
+      ['b', 'KeyB', false],
+    ] as const) {
+      assert.equal(
+        primaryShortcutAction(ev(key, code, { ctrlKey: true, shiftKey: shift }), term),
+        null,
+        `Ctrl+${shift ? 'Shift+' : ''}${key} must reach terminal/PTY`,
+      );
+    }
+
+    const fakeClosest = (match: string | null) =>
+      ({
+        closest: (sel: string) => (match && sel.includes(match) ? {} : null),
+      }) as unknown as EventTarget;
+    assert.equal(isTerminalShortcutTarget(fakeClosest('.xterm')), true);
+    assert.equal(isTerminalShortcutTarget(fakeClosest('.tw-panel')), true);
+    assert.equal(isTerminalShortcutTarget(fakeClosest('.terminal-drawer')), true);
+    assert.equal(isTerminalShortcutTarget(fakeClosest(null)), false);
+    assert.equal(isPtyShellTarget(fakeClosest('.xterm')), true);
+    assert.equal(isPtyShellTarget(fakeClosest('.tw-pty')), true);
+    assert.equal(isPtyShellTarget(fakeClosest('.tw-panel')), false);
   });
 });
 
