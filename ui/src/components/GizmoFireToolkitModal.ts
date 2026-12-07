@@ -325,6 +325,21 @@ function ensureStyles(): void {
   align-items: center;
   gap: 8px;
 }
+.gizmo-fire-provenance-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.28);
+  color: #e0f2fe;
+  white-space: nowrap;
+}
+[data-theme="light"] .gizmo-fire-provenance-badge {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
+}
 .gizmo-fire-btn {
   background: var(--bg-surface-2, #1b263d);
   color: var(--text-primary, #e2e8f0);
@@ -740,6 +755,7 @@ export class GizmoFireToolkitModal {
             <p class="gizmo-fire-subtitle">Hopkins (2015) and Wetzel et al. (2023) dual-engine bursty SFH, CGM outflow, and KS depletion studio</p>
           </div>
           <div class="gizmo-fire-header-actions">
+            <span class="gizmo-fire-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical FIRE-2 feedback preview; switches to Real Upstream when gizmo_analysis executes">Analytical Preview</span>
             <button type="button" class="gizmo-fire-btn" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
             <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
             <button type="button" class="gizmo-fire-btn" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
@@ -1174,6 +1190,13 @@ export class GizmoFireToolkitModal {
         el.textContent = prov.badgeText;
         el.dataset.tooltip = prov.tooltip;
       }
+    }
+    const pillEl = this.overlay?.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pillEl) {
+      pillEl.textContent = upstreamExecuted
+        ? `Real Upstream${upstreamVersion ? ` (${upstreamVersion})` : ''}`
+        : 'Analytical Preview';
+      pillEl.dataset.tooltip = prov.tooltip;
     }
     this.realBridge?.setProvenance({
       upstreamExecuted,

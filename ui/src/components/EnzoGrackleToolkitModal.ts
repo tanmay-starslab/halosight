@@ -406,6 +406,7 @@ export class EnzoGrackleToolkitModal {
   private dialogEl!: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private statusEl!: HTMLElement;
+  private provenancePillEl!: HTMLElement;
   private engineEl!: HTMLElement;
   private realToolsBar: McmcSimRealToolsBar | null = null;
   private kpiEl!: HTMLElement;
@@ -557,6 +558,7 @@ export class EnzoGrackleToolkitModal {
             </div>
           </div>
           <div class="enzo-header-actions">
+            <span class="enzo-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical cooling and AMR preview; switches to Real Upstream when PyGrackle or yt executes">Analytical Preview</span>
             <button type="button" class="enzo-btn enzo-btn-primary" data-action="download-enzo">Export enzo.param</button>
             <button type="button" class="enzo-btn" data-action="download-grackle">Export run_grackle.py</button>
             <button type="button" class="enzo-btn" data-action="copy-bibtex">Copy BibTeX</button>
@@ -787,6 +789,7 @@ export class EnzoGrackleToolkitModal {
     this.dialogEl = this.el.querySelector('.enzo-card') as HTMLElement;
     this.canvas = this.el.querySelector('.enzo-canvas') as HTMLCanvasElement;
     this.statusEl = this.el.querySelector('[data-role="status"]') as HTMLElement;
+    this.provenancePillEl = this.el.querySelector('[data-role="provenance-pill"]') as HTMLElement;
     this.engineEl = this.el.querySelector('[data-role="engine-status"]') as HTMLElement;
     this.kpiEl = this.el.querySelector('[data-role="kpi-strip"]') as HTMLElement;
     this.speciesBodyEl = this.el.querySelector('[data-role="species-body"]') as HTMLElement;
@@ -886,6 +889,9 @@ export class EnzoGrackleToolkitModal {
         onUpstreamResult: (res) => {
           if (res.engine_mode === 'upstream' && res.result) {
             const eng = String(res.result.engine ?? 'upstream');
+            if (this.provenancePillEl) {
+              this.provenancePillEl.textContent = `Real Upstream (${eng})`;
+            }
             if (eng === 'pygrackle') {
               const medMu = Number(res.result.median_mu);
               const minTc = Number(res.result.min_cooling_time_myr);
@@ -898,11 +904,26 @@ export class EnzoGrackleToolkitModal {
               this.statusEl.textContent = `Upstream ${eng} completed`;
             }
             this.drawActiveCanvas();
-          } else if (res.warnings.length > 0) {
-            this.statusEl.textContent = `Analytical Preview: ${res.warnings[0]}`;
+          } else {
+            if (this.provenancePillEl) {
+              this.provenancePillEl.textContent = 'Analytical Preview';
+            }
+            if (res.warnings.length > 0) {
+              this.statusEl.textContent = `Analytical Preview: ${res.warnings[0]}`;
+            }
           }
         },
-        onStatusChanged: (_mode, _label, envReady) => {
+        onStatusChanged: (mode, label, envReady) => {
+          if (this.provenancePillEl) {
+            if (mode === 'upstream') {
+              const trimmed = label?.trim() ?? '';
+              this.provenancePillEl.textContent = trimmed
+                ? (/^Real\b/i.test(trimmed) ? trimmed : `Real ${trimmed}`)
+                : 'Real Upstream';
+            } else {
+              this.provenancePillEl.textContent = 'Analytical Preview';
+            }
+          }
           if (this.lastEnvReady !== envReady) {
             const wasKnown = this.lastEnvReady !== null;
             this.lastEnvReady = envReady;
@@ -1345,13 +1366,13 @@ export class EnzoGrackleToolkitModal {
       const ytTag = st.yt_available ? `yt ${st.yt_version ?? ''} detected` : 'yt not installed';
       this.engineEl.innerHTML = `
         <strong>Dual-Engine Status</strong>
-        <div>Native Rust Engine: Ready</div>
+        <div>Analytical Preview: Ready</div>
         <div>Exported script: ${escapeHtml(enzoTag)}, ${escapeHtml(grackleTag)}, ${escapeHtml(ytTag)}</div>
       `;
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
       if (this.statusAbort !== ctrl || !this.openFlag) return;
-      this.engineEl.textContent = 'Native Rust Engine: Ready (local bridge check unavailable)';
+      this.engineEl.textContent = 'Analytical Preview: Ready (local bridge check unavailable)';
     }
   }
 
