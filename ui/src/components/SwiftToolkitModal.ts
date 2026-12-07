@@ -226,6 +226,12 @@ interface SwiftKpiSummary {
 
 interface SwiftToolkitResponse {
   engine_mode?: string;
+  engine_used?: string;
+  upstream_package?: string;
+  upstream_version?: string;
+  compiled_swift_binary_used?: boolean;
+  provenance_note?: string;
+  env_group?: string | null;
   preset: SwiftPresetId;
   preset_label: string;
   hydro_scheme: string;
@@ -1365,6 +1371,7 @@ export class SwiftToolkitModal {
       const data = (await resp.json()) as SwiftToolkitResponse;
       if (gen !== this.runRequestGen || !this.isOpen) return;
       this.lastResult = data;
+      this.activeEngineMode = data.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
       this.lastError = null;
       this.updateKpis();
       this.renderStage();

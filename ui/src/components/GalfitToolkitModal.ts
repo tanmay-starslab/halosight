@@ -104,6 +104,13 @@ export interface GalfitRadialPoint {
 export interface GalfitToolkitResponse {
   preset_id: string;
   object_name: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_package?: string;
+  upstream_version?: string;
+  compiled_galfit_binary_used?: boolean;
+  provenance_note?: string;
+  env_group?: string | null;
   width: number;
   height: number;
   plate_scale_arcsec: number;
@@ -1285,6 +1292,7 @@ export class GalfitToolkitModal {
       const data = (await res.json()) as GalfitToolkitResponse;
       if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
       this.lastResult = data;
+      this.activeEngineMode = data.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
       this.setStatus(
         this.lastResult.fit_stats.converged
           ? `Converged (${this.lastResult.fit_stats.iterations} iter)`

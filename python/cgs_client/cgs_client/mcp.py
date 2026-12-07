@@ -201,6 +201,15 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "type": "object",
                     "description": "JSON request payload forwarded to the toolkit endpoint.",
                 },
+                "prefer_upstream": {
+                    "type": "boolean",
+                    "description": "When true, dispatch to the real uv-managed upstream Python package (e.g. pcigale, statmorph, swiftsimio) when installed.",
+                },
+                "engine_mode": {
+                    "type": "string",
+                    "enum": ["auto", "preview", "upstream"],
+                    "description": "Execution mode preference ('auto', 'preview', or 'upstream').",
+                },
             },
             "required": ["toolkit_id"],
         },
@@ -2301,6 +2310,10 @@ class CgsMcpServer:
                 payload = dict(raw_payload)
             else:
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_toolkit_run 'payload' must be an object")
+            if "prefer_upstream" in arguments and "prefer_upstream" not in payload:
+                payload["prefer_upstream"] = arguments["prefer_upstream"]
+            if "engine_mode" in arguments and "engine_mode" not in payload:
+                payload["engine_mode"] = arguments["engine_mode"]
             http_method = "POST"
             path = f"/api/toolkits/{slug}/run"
         elif tool_name == "halosight_pianistpy_run":

@@ -1227,13 +1227,22 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
     sersic_ellip = _safe_float(getattr(m, "sersic_ellip", None))
     sersic_q = (1.0 - sersic_ellip) if sersic_ellip is not None else None
 
+    statmorph_pkg = next((p for p in probe["packages"] if p["name"] == "statmorph"), None)
+    statmorph_version = statmorph_pkg.get("version") if statmorph_pkg else None
+
     return {
         "engine_mode": "upstream",
         "upstream_available": True,
+        "upstream_package": "statmorph",
+        "upstream_version": statmorph_version,
+        "compiled_galfit_binary_used": False,
         "env_group": "sed",
         "packages": probe["packages"],
         "warnings": warnings,
         "result": {
+            "engine": "statmorph",
+            "statmorph_version": statmorph_version,
+            "compiled_galfit_binary_used": False,
             "filename": display_name,
             "source": source_kind,
             "preset": preset_used if source_kind == "preset" else None,

@@ -73,6 +73,12 @@ interface CigaleEnergySummary {
 interface CigaleResponse {
   preset_id: string;
   preset_label: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_package?: string;
+  upstream_version?: string;
+  provenance_note?: string;
+  env_group?: string | null;
   dust_model: CigaleDustModelId;
   agn_model: CigaleAgnModelId;
   redshift: number;
@@ -1322,7 +1328,7 @@ export class CigaleToolkitModal {
       if (seq !== this.reqSeq || ctrl.signal.aborted || !this.openFlag) return;
       this.data = payload;
       this.upstreamResult = null;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = payload.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
       this.renderEngineBadge();
       this.renderResults();
       this.statusEl.textContent = `${payload.preset_label} (${payload.sed.length} grid points)`;

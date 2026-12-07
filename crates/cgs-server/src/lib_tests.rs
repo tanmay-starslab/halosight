@@ -9519,6 +9519,114 @@ with h5py.File(path, "w") as f:
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cigale_run_dispatches_managed_pcigale_upstream_and_preview_provenance() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        if std::env::var_os("CGS_PYTHON")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-cigale-upstream-mock-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs_root");
+        let env_ready_name = "aaaa1111bbbb2222-cccc3333dddd4444";
+        let venv_bin = envs_root
+            .join("envs")
+            .join("cigale")
+            .join(env_ready_name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let fake_py = venv_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            r#"#!/bin/sh
+cat <<'EOF'
+{"ok":true,"toolkit":"cigale","engine_mode":"upstream","package":"pcigale","version":"2025.1","summary":{"pcigale_check":"pcigale check passed","pcigale_run":"pcigale run completed","analysis_method":"savefluxes","redshift":0.05},"sed":[],"photometry":[]}
+EOF
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+        std::fs::write(
+            envs_root.join("envs").join("cigale").join("current"),
+            format!("{env_ready_name}\n"),
+        )
+        .unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = build_router(state);
+
+        // 1. Default /run returns honest Analytical Preview provenance
+        let preview_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": "star_forming_spiral" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let pbytes = preview_resp.into_body().collect().await.unwrap().to_bytes();
+        let pval: serde_json::Value = serde_json::from_slice(&pbytes).unwrap();
+        assert_eq!(pval["engine_mode"], "analytical_preview");
+        assert_eq!(
+            pval["engine_used"],
+            "Analytical Preview (cgs-core::cigale_toolkit)"
+        );
+
+        // 2. prefer_upstream=true dispatches to managed pcigale 2025.1
+        let up_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "star_forming_spiral",
+                            "prefer_upstream": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status(), StatusCode::OK);
+        let ubytes = up_resp.into_body().collect().await.unwrap().to_bytes();
+        let uval: serde_json::Value = serde_json::from_slice(&ubytes).unwrap();
+        assert_eq!(uval["engine_mode"], "upstream");
+        assert_eq!(uval["engine_used"], "upstream_pcigale (2025.1)");
+        assert_eq!(uval["upstream_package"], "pcigale");
+        assert_eq!(uval["upstream_version"], "2025.1");
+        assert_eq!(uval["upstream_result"]["package"], "pcigale");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn test_continuum_fit_enforces_max_iter_windows_and_sigma_clip_bounds() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cont-bounds");
