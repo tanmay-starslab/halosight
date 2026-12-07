@@ -304,10 +304,12 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
             assert tid in (
+                "bagpipes",
                 "camb-class",
                 "pyneb",
                 "rbcodes",
                 "ppxf",
+                "prospector",
                 "lenstronomy",
                 "radex",
                 "pyigm",
@@ -494,6 +496,141 @@ def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
     assert upstream_emcee_dynesty_worker.run_upstream_sampler({"data": [], "parameters": []})["ok"] is False
     assert callable(upstream_dsps_worker.run_upstream_dsps)
     assert callable(upstream_eazy_sextractor_worker.run_upstream_sep)
+
+
+def test_w155_bagpipes_prospector_upstream_wiring_and_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Wave 155 real uv-managed upstream wiring & honest provenance for bagpipes and prospector."""
+    import ast
+    import builtins
+    import toolkit_upstream_matrix as tm
+
+    rows = _matrix_rows()
+    for tid in ("bagpipes", "prospector"):
+        assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
+        assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    # Server routes, UPSTREAM_EXEC_BACKENDS, and CLI UPSTREAM_TOOLKIT_SLUGS parity
+    lib_src = SERVER_LIB_RS.read_text(encoding="utf-8")
+    assert '"/api/toolkits/bagpipes/upstream"' in lib_src
+    assert '"/api/toolkits/prospector/upstream"' in lib_src
+    assert "upstream_bagpipes_prospector_worker.py" in lib_src
+
+    exec_backends = set(_parse_rust_str_slice(BACKENDS_API_RS, "UPSTREAM_EXEC_BACKENDS"))
+    assert "bagpipes" in exec_backends
+    assert "prospector" in exec_backends
+
+    cli_src = (REPO_ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+    cli_up_block = cli_src.split("const UPSTREAM_TOOLKIT_SLUGS: &[&str] = &[", 1)[1].split("];", 1)[0]
+    cli_up_slugs = set(re.findall(r'"([a-z0-9-]+)"', cli_up_block))
+    assert "bagpipes" in cli_up_slugs
+    assert "prospector" in cli_up_slugs
+
+    worker_path = SCRIPTS_DIR / "upstream_bagpipes_prospector_worker.py"
+    assert worker_path.is_file()
+    ast.parse(worker_path.read_text(encoding="utf-8"))
+
+    import upstream_bagpipes_prospector_worker as bp_worker
+
+    # 1. Honest analytical_preview fallback when bagpipes / prospect are absent
+    real_import = builtins.__import__
+
+    def _block_sed_imports(name: str, *args: object, **kwargs: object) -> object:
+        if name == "bagpipes" or name == "prospect" or name.startswith("prospect."):
+            raise ImportError(f"simulated missing package {name}")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _block_sed_imports)
+    bp_missing = bp_worker.run_upstream_bagpipes({"redshift": 1.0})
+    assert bp_missing["ok"] is False
+    assert bp_missing["toolkit"] == "bagpipes"
+    assert bp_missing["engine_mode"] == "analytical_preview"
+
+    pr_missing = bp_worker.run_upstream_prospector({"redshift": 0.7})
+    assert pr_missing["ok"] is False
+    assert pr_missing["toolkit"] == "prospector"
+    assert pr_missing["engine_mode"] == "analytical_preview"
+
+    # 2. Upstream execution provenance contract with mocked bagpipes 1.4.1
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    import numpy as np
+
+    fake_pipes = types.ModuleType("bagpipes")
+    fake_pipes.__version__ = "1.4.1"
+
+    class _FakeSfh:
+        stellar_mass = 10.62
+        formed_mass = 10.80
+        sfr = 12.4
+        mass_weighted_age = 2.85
+
+    class _FakeModelGalaxy:
+        def __init__(self, components: dict, filt_list: list, spec_wavs: object, phot_units: str = "mujy") -> None:
+            self.sfh = _FakeSfh()
+            self.photometry = np.full(len(filt_list), 15.2, dtype=float)
+            wavs = np.asarray(spec_wavs, dtype=float)
+            self.spectrum = np.column_stack([wavs, np.full_like(wavs, 1e-18)])
+
+    fake_pipes.model_galaxy = _FakeModelGalaxy  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "bagpipes", fake_pipes)
+    monkeypatch.setattr(bp_worker, "_dist_version", lambda dist, mod: "1.4.1")
+
+    bp_ok = bp_worker.run_upstream_bagpipes({"redshift": 1.0, "sfh_kind": "dblplaw", "dust_law": "Salim"})
+    assert bp_ok["ok"] is True
+    assert bp_ok["engine_mode"] == "upstream"
+    assert bp_ok["engine_used"] == "upstream_bagpipes (1.4.1)"
+    assert bp_ok["version"] == "1.4.1"
+    assert bp_ok["summary"]["log10_mstar_msun"] == pytest.approx(10.62, rel=1e-4)
+    assert len(bp_ok["photometry"]) == len(bp_worker._STANDARD_FILTERS)
+    assert len(bp_ok["spectrum"]) > 10
+    assert "bagpipes 1.4.1" in bp_ok["provenance_note"]
+
+    # 3. Upstream execution provenance contract with mocked astro-prospector 1.4.1
+    fake_prospect = types.ModuleType("prospect")
+    fake_prospect.__version__ = "1.4.1"
+    fake_models = types.ModuleType("prospect.models")
+    fake_templates = types.ModuleType("prospect.models.templates")
+    fake_transforms = types.ModuleType("prospect.models.transforms")
+
+    class _FakeSpecModel:
+        def __init__(self, params: dict) -> None:
+            self.params = {
+                k: (v["init"] if isinstance(v, dict) and "init" in v else v)
+                for k, v in params.items()
+            }
+            self.free_params = ["zred", "logmass", "logzsol", "dust2"]
+            self.theta = np.array([0.7, 10.5, -0.2, 0.4], dtype=float)
+
+        def prior_product(self, theta: object) -> float:
+            return -2.35
+
+    fake_models.SpecModel = _FakeSpecModel  # type: ignore[attr-defined]
+    fake_models.transforms = fake_transforms  # type: ignore[attr-defined]
+    fake_templates.TemplateLibrary = {  # type: ignore[attr-defined]
+        "continuity_sfh": {
+            "zred": {"init": 0.5},
+            "logmass": {"init": 10.0},
+            "logzsol": {"init": 0.0},
+            "dust2": {"init": 0.2},
+            "logsfr_ratios": {"init": np.zeros(5), "N": 5},
+            "agebins": np.array([[0.0, 7.5], [7.5, 8.0], [8.0, 8.5], [8.5, 9.0], [9.0, 9.5], [9.5, 9.8]]),
+        },
+        "nebular": {"gas_logu": {"init": -2.0}, "gas_logz": {"init": 0.0}},
+    }
+    fake_transforms.logsfr_ratios_to_masses = lambda logmass, logsfr_ratios, agebins: np.full(6, 1e9)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "prospect", fake_prospect)
+    monkeypatch.setitem(sys.modules, "prospect.models", fake_models)
+    monkeypatch.setitem(sys.modules, "prospect.models.templates", fake_templates)
+    monkeypatch.setitem(sys.modules, "prospect.models.transforms", fake_transforms)
+
+    pr_ok = bp_worker.run_upstream_prospector({"redshift": 0.7, "sfh_model": "continuity_nonparametric"})
+    assert pr_ok["ok"] is True
+    assert pr_ok["engine_mode"] == "upstream"
+    assert pr_ok["engine_used"] == "upstream_prospector (1.4.1)"
+    assert pr_ok["version"] == "1.4.1"
+    assert pr_ok["free_params"] == ["zred", "logmass", "logzsol", "dust2"]
+    assert len(pr_ok["bin_masses_msun"]) == 6
+    assert "astro-prospector 1.4.1" in pr_ok["provenance_note"]
 
 
 def test_w155_msaexp_pianistpy_upstream_endpoint_wiring_and_workers() -> None:
