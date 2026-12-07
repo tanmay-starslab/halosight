@@ -9,6 +9,7 @@ import {
   DYNAMICS_PRESET_IDS,
   UpstreamDynamicsWorkbenchModal,
   defaultUpstreamDynamicsRequest,
+  dynamicsEnvGroupForEngine,
   formatDynamicsResultsCsv,
   resolveDynamicsPresetRequest,
 } from '../UpstreamDynamicsWorkbenchModal';
@@ -246,6 +247,68 @@ describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () 
 
         childTrap.destroy();
         childEl.remove();
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('maps engines to managed uv env groups and renders honest Analytical Preview badge with 1-click install', async () => {
+    assert.equal(dynamicsEnvGroupForEngine('galpy'), 'dyn');
+    assert.equal(dynamicsEnvGroupForEngine('gala'), 'dyn');
+    assert.equal(dynamicsEnvGroupForEngine('emcee'), 'cgm');
+    assert.equal(dynamicsEnvGroupForEngine('dynesty'), 'cgm');
+    assert.equal(dynamicsEnvGroupForEngine('galax'), 'jax');
+    assert.equal(dynamicsEnvGroupForEngine('agama'), null);
+
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/upstream-dynamics/status')) {
+          return new Response(
+            JSON.stringify({
+              python_version: '3.12.7',
+              any_upstream_installed: false,
+              libraries: [
+                { name: 'galpy', installed: false, version: null, role: 'Orbits', capabilities: [], install_hint: 'pip install galpy' },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            engine_requested: 'galpy',
+            engine_used: 'builtin_preview',
+            engine_mode: 'builtin_preview',
+            workflow: 'orbit',
+            fallback_reason: 'galpy not installed',
+            potential_profile: [],
+            orbits: [],
+            actions: [],
+            python_script: 'import galpy\n',
+            bibtex: '@article{Bovy2015}',
+            provenance: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const modal = new UpstreamDynamicsWorkbenchModal();
+        modal.open();
+        await new Promise((r) => setTimeout(r, 30));
+        const galpyBtn = document.querySelector<HTMLButtonElement>('[data-udw-engine="galpy"]');
+        galpyBtn?.click();
+        await new Promise((r) => setTimeout(r, 20));
+        const panelText = document.querySelector('.udw-panel')?.textContent ?? '';
+        assert.match(panelText, /Analytical Preview \(galpy\)/);
+        assert.doesNotMatch(panelText, /BUILTIN PREVIEW/);
+        const installBtn = document.querySelector<HTMLButtonElement>('#udw-install-env');
+        assert.ok(installBtn, 'expected 1-click uv install button for uninstalled galpy engine');
+        assert.match(installBtn.textContent ?? '', /Install galpy \(uv dyn\)/);
         modal.destroy();
       } finally {
         globalThis.fetch = origFetch;

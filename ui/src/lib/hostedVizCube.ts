@@ -54,8 +54,19 @@ export interface HostedVizManifest {
 
 type Rows = [Vec3, Vec3, Vec3];
 
+export interface HostedGasLevelInfo {
+  levelKey: string;
+  lodIndex: number;
+  halfKpc: number;
+  n: number;
+  voxelKpc: number;
+}
+
 /** Disk-frame rotation of every cube returned by `fetchHostedGasCube` (rows of R in d = R (x - c)). */
 export const hostedCubeFrame = new WeakMap<VolumeCube, Rows>();
+
+/** Manifest level key (e.g. 'L0'..'L4') of every cube returned by `fetchHostedGasCube`. */
+export const hostedCubeLevelKey = new WeakMap<VolumeCube, string>();
 
 export function hasHostedVizPack(obj: CosmicObject): boolean {
   return !obj.hdf5Path && !obj.id.startsWith('native-') && Boolean(obj.vizBaseUrl && obj.vizManifestUrl);
@@ -76,9 +87,65 @@ export const MAX_HOSTED_VIZ_DIM = 512;
 export const MAX_HOSTED_VIZ_GUNZIP_BYTES = 128 * 1024 * 1024;
 
 const manifestCache = new Map<string, Promise<HostedVizManifest>>();
+const resolvedManifestCache = new Map<string, HostedVizManifest>();
 
 export function clearHostedVizManifestCache(): void {
   manifestCache.clear();
+  resolvedManifestCache.clear();
+}
+
+/**
+ * Axis-to-velocity-cube mapping matching `ProjectionCamera::from_view_name` (`right × up = +los`):
+ * - `xy`: `los = +z` -> `+vz`, `sigvz`
+ * - `xz`: `los = -y` -> `-vy`, `sigvy`
+ * - `yz`: `los = +x` -> `+vx`, `sigvx`
+ */
+export function hostedAxisVelocityFields(axis: Map2DAxisId): {
+  velKey: 'vx' | 'vy' | 'vz';
+  sigKey: 'sigvx' | 'sigvy' | 'sigvz';
+  sign: 1 | -1;
+} {
+  if (axis === 'xz') return { velKey: 'vy', sigKey: 'sigvy', sign: -1 };
+  if (axis === 'yz') return { velKey: 'vx', sigKey: 'sigvx', sign: 1 };
+  return { velKey: 'vz', sigKey: 'sigvz', sign: 1 };
+}
+
+function manifestHasAllFields(m: HostedVizManifest, fieldKeys: readonly string[]): boolean {
+  for (const fk of fieldKeys) {
+    const entry = m.gas?.fields?.[fk];
+    if (!entry?.cubes) return false;
+    const hasCube = m.gas.levels.some((lk) => {
+      const lvl = m.levels?.[lk];
+      const spec = entry.cubes[lk];
+      return Boolean(lvl && (spec?.gz?.path || spec?.webp?.paths?.length));
+    });
+    if (!hasCube) return false;
+  }
+  return true;
+}
+
+/** Synchronous check against the already-loaded manifest cache (returns false if not loaded yet). */
+export function peekHostedManifestHasFields(obj: CosmicObject, fieldKeys: readonly string[]): boolean {
+  if (!hasHostedVizPack(obj) || !obj.vizManifestUrl) return false;
+  const m = resolvedManifestCache.get(obj.vizManifestUrl);
+  if (!m) return false;
+  return manifestHasAllFields(m, fieldKeys);
+}
+
+/** Check whether `obj`'s hosted `manifest_v2.json` lists usable cubes for all `fieldKeys`. */
+export async function hasHostedManifestFields(
+  obj: CosmicObject,
+  fieldKeys: readonly string[],
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!hasHostedVizPack(obj) || !obj.vizManifestUrl) return false;
+  try {
+    const m = await loadManifest(obj.vizManifestUrl, signal);
+    validateHostedManifestGalaxy(m, obj);
+    return manifestHasAllFields(m, fieldKeys);
+  } catch {
+    return false;
+  }
 }
 
 function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManifest> {
@@ -99,6 +166,7 @@ function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManife
         }
       }
       if (!m?.gas?.fields || !Array.isArray(m.gas.levels) || !m.levels) throw new Error('manifest has no gas cubes');
+      resolvedManifestCache.set(url, m);
       return m;
     })();
     task.catch(() => manifestCache.delete(url));
@@ -395,39 +463,145 @@ function readRows(m: HostedVizManifest): Rows {
 }
 
 /**
- * Fetch, verify (length n^3 and raw_sha256) and decode the coarsest-level gas cube of `fieldKey` (a manifest
- * `gas.fields` key, e.g. nH, OVI, T) for `obj`. Throws on any missing or corrupt piece; never synthesises data.
- * shortcut: always the coarsest level (whole halo); the finer zoom levels are not used for 2D maps yet.
+ * List all valid hosted gas levels available for `fieldKey` in `obj`'s manifest,
+ * sorted coarsest to finest (descending `halfKpc`).
  */
-export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, signal: AbortSignal): Promise<VolumeCube> {
-  const m = await loadManifest(obj.vizManifestUrl!, signal);
+export async function listHostedGasLevels(
+  obj: CosmicObject,
+  fieldKey: string,
+  signal: AbortSignal,
+): Promise<HostedGasLevelInfo[]> {
+  if (!obj.vizManifestUrl) return [];
+  const m = await loadManifest(obj.vizManifestUrl, signal);
   validateHostedManifestGalaxy(m, obj);
   const fieldEntry = m.gas.fields[fieldKey];
-  const fieldEncoding = fieldEntry?.encoding ?? m.encoding?.type ?? 'log10-u8';
-  if (fieldEntry && fieldEncoding !== 'log10-u8' && fieldEncoding !== 'log') {
-    throw new Error(`hosted ${fieldKey} cube has unsupported encoding '${fieldEncoding}' (expected log10-u8)`);
-  }
-  const fieldCubes = fieldEntry?.cubes;
-  let chosenIdx = -1;
-  let level: { half_kpc: number; n: number; voxel_kpc: number } | undefined;
-  let spec:
-    | { vmin: number; vmax: number; raw_bytes: number; raw_sha256?: string; gz?: { path: string }; webp?: { paths: string[] } }
-    | undefined;
+  if (!fieldEntry) return [];
+  const fieldEncoding = fieldEntry.encoding ?? m.encoding?.type ?? 'log10-u8';
+  if (fieldEncoding !== 'log10-u8' && fieldEncoding !== 'log') return [];
+  const fieldCubes = fieldEntry.cubes;
+  const out: HostedGasLevelInfo[] = [];
   for (let idx = 0; idx < m.gas.levels.length; idx++) {
     const lk = m.gas.levels[idx];
     const candLevel = m.levels[lk];
     const candSpec = fieldCubes?.[lk];
-    if (candLevel && (candSpec?.gz?.path || candSpec?.webp?.paths?.length)) {
-      const candValidHalf = Number.isFinite(candLevel.half_kpc) && candLevel.half_kpc > 0;
-      const curValidHalf = level ? Number.isFinite(level.half_kpc) && level.half_kpc > 0 : false;
-      if (!level || (candValidHalf && (!curValidHalf || candLevel.half_kpc > level.half_kpc))) {
-        chosenIdx = idx;
-        level = candLevel;
-        spec = candSpec;
+    if (!candLevel || !(candSpec?.gz?.path || candSpec?.webp?.paths?.length)) continue;
+    if (!Number.isFinite(candLevel.half_kpc) || candLevel.half_kpc <= 0) continue;
+    if (!Number.isInteger(candLevel.n) || candLevel.n < 1 || candLevel.n > MAX_HOSTED_VIZ_DIM) continue;
+    if (!Number.isFinite(candSpec.vmin) || !Number.isFinite(candSpec.vmax) || !(candSpec.vmax > candSpec.vmin)) continue;
+    const voxelKpc =
+      Number.isFinite(candLevel.voxel_kpc) && candLevel.voxel_kpc > 0
+        ? candLevel.voxel_kpc
+        : (2 * candLevel.half_kpc) / candLevel.n;
+    out.push({
+      levelKey: lk,
+      lodIndex: idx,
+      halfKpc: candLevel.half_kpc,
+      n: candLevel.n,
+      voxelKpc,
+    });
+  }
+  out.sort((a, b) => b.halfKpc - a.halfKpc);
+  return out;
+}
+
+/**
+ * Pick the finest nested hosted level `Lk` (k >= 1, finer than the coarsest level `levels[0]`)
+ * whose footprint `[-h_k, +h_k]^2` both contains the visible half-width (`visibleHalfKpc <= h_k`)
+ * and overlaps the visible viewport centered at `(centerOffsetX, centerOffsetY)` in kpc.
+ * Returns `null` when L0 should be displayed alone.
+ */
+export function selectHostedLevelForViewport(
+  levels: readonly HostedGasLevelInfo[],
+  visibleHalfKpc: number,
+  centerOffsetX = 0,
+  centerOffsetY = 0,
+): HostedGasLevelInfo | null {
+  if (
+    levels.length < 2 ||
+    !Number.isFinite(visibleHalfKpc) ||
+    visibleHalfKpc <= 0 ||
+    !Number.isFinite(centerOffsetX) ||
+    !Number.isFinite(centerOffsetY)
+  ) {
+    return null;
+  }
+  // Ensure coarsest-to-finest ordering even if caller did not sort.
+  const sorted = [...levels].sort((a, b) => b.halfKpc - a.halfKpc);
+  let best: HostedGasLevelInfo | null = null;
+  for (let i = 1; i < sorted.length; i++) {
+    const lv = sorted[i];
+    if (!(lv.halfKpc > 0) || !(lv.halfKpc < sorted[0].halfKpc)) continue;
+    // Visible half-width fits inside level Lk (allow tiny floating-point tolerance).
+    if (visibleHalfKpc > lv.halfKpc * (1 + 1e-6)) continue;
+    // Visible viewport overlaps Lk's [-h_k, +h_k]^2 footprint.
+    const overlapsX = Math.abs(centerOffsetX) - visibleHalfKpc < lv.halfKpc;
+    const overlapsY = Math.abs(centerOffsetY) - visibleHalfKpc < lv.halfKpc;
+    if (overlapsX && overlapsY) {
+      best = lv;
+    }
+  }
+  return best;
+}
+
+/**
+ * Fetch, verify (length n^3 and raw_sha256) and decode a hosted gas cube of `fieldKey` (a manifest
+ * `gas.fields` key, e.g. nH, OVI, T) for `obj`. When `levelKey` is omitted, selects the coarsest
+ * available level (whole halo, L0); when provided, fetches that specific nested level (L1–L4).
+ * Throws on any missing or corrupt piece; never synthesises data.
+ */
+export async function fetchHostedGasCube(
+  obj: CosmicObject,
+  fieldKey: string,
+  signal: AbortSignal,
+  levelKey?: string,
+): Promise<VolumeCube> {
+  const m = await loadManifest(obj.vizManifestUrl!, signal);
+  validateHostedManifestGalaxy(m, obj);
+  const fieldEntry = m.gas.fields[fieldKey];
+  const fieldEncoding = fieldEntry?.encoding ?? m.encoding?.type ?? 'log10-u8';
+  const isLinearEncoding = fieldEncoding === 'linear' || fieldEncoding === 'linear-u8';
+  if (fieldEntry && !isLinearEncoding && fieldEncoding !== 'log10-u8' && fieldEncoding !== 'log') {
+    throw new Error(
+      `hosted ${fieldKey} cube has unsupported encoding '${fieldEncoding}' (expected log10-u8 or linear)`,
+    );
+  }
+  const fieldCubes = fieldEntry?.cubes;
+  let chosenIdx = -1;
+  let chosenKey = '';
+  let level: { half_kpc: number; n: number; voxel_kpc: number } | undefined;
+  let spec:
+    | { vmin: number; vmax: number; raw_bytes: number; raw_sha256?: string; gz?: { path: string }; webp?: { paths: string[] } }
+    | undefined;
+  if (levelKey !== undefined) {
+    const idx = m.gas.levels.indexOf(levelKey);
+    const candLevel = m.levels[levelKey];
+    const candSpec = fieldCubes?.[levelKey];
+    if (idx >= 0 && candLevel && (candSpec?.gz?.path || candSpec?.webp?.paths?.length)) {
+      chosenIdx = idx;
+      chosenKey = levelKey;
+      level = candLevel;
+      spec = candSpec;
+    }
+  } else {
+    for (let idx = 0; idx < m.gas.levels.length; idx++) {
+      const lk = m.gas.levels[idx];
+      const candLevel = m.levels[lk];
+      const candSpec = fieldCubes?.[lk];
+      if (candLevel && (candSpec?.gz?.path || candSpec?.webp?.paths?.length)) {
+        const candValidHalf = Number.isFinite(candLevel.half_kpc) && candLevel.half_kpc > 0;
+        const curValidHalf = level ? Number.isFinite(level.half_kpc) && level.half_kpc > 0 : false;
+        if (!level || (candValidHalf && (!curValidHalf || candLevel.half_kpc > level.half_kpc))) {
+          chosenIdx = idx;
+          chosenKey = lk;
+          level = candLevel;
+          spec = candSpec;
+        }
       }
     }
   }
-  if (!level || !spec) throw new Error(`no hosted ${fieldKey} cube`);
+  if (!level || !spec) {
+    throw new Error(levelKey !== undefined ? `no hosted ${fieldKey} cube at level ${levelKey}` : `no hosted ${fieldKey} cube`);
+  }
   const n = level.n;
   if (!Number.isInteger(n) || n < 1 || n > MAX_HOSTED_VIZ_DIM) {
     throw new Error(`hosted ${fieldKey} cube has invalid dimension n=${n}`);
@@ -486,8 +660,10 @@ export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, si
     source: 'hf-cloud',
     // Hosted tng50-viz/2 packs on Hugging Face are precomputed with CLOUDY c17.03 / FG11.
     ionizationModel: 'c17-fg11',
+    isLinear: isLinearEncoding,
   };
   hostedCubeFrame.set(cube, rows);
+  if (chosenKey) hostedCubeLevelKey.set(cube, chosenKey);
   return cube;
 }
 
