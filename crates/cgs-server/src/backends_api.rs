@@ -44,6 +44,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "voigtfit",
     "rbcodes",
     "msaexp",
+    "pianistpy",
     "grizli",
     "ppxf",
     "bagpipes",
