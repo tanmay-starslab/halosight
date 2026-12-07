@@ -323,6 +323,8 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "galpy-gala",
                 "halox",
                 "linetools",
+                "pynbody-tangos",
+                "trident-yt",
                 "voigtfit",
             ), (
                 f"{tid}: unexpected non-native-Rust endpoint claim in TOOLKIT_UPSTREAM_MATRIX.md"
@@ -490,3 +492,47 @@ def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
     assert upstream_emcee_dynesty_worker.run_upstream_sampler({"data": [], "parameters": []})["ok"] is False
     assert callable(upstream_dsps_worker.run_upstream_dsps)
     assert callable(upstream_eazy_sextractor_worker.run_upstream_sep)
+
+
+def test_w155_pynbody_and_trident_upstream_endpoint_wiring() -> None:
+    """Verify Wave 155 real uv-managed upstream wiring for pynbody-tangos and trident-yt."""
+    import ast
+    import toolkit_upstream_matrix as tm
+
+    w155_toolkits = ("pynbody-tangos", "trident-yt")
+    rows = _matrix_rows()
+    for tid in w155_toolkits:
+        assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
+        assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    # Server routes expose dedicated /upstream endpoints
+    lib_src = SERVER_LIB_RS.read_text(encoding="utf-8")
+    for tid in w155_toolkits:
+        assert f'"/api/toolkits/{tid}/upstream"' in lib_src, f"Missing /api/toolkits/{tid}/upstream route in lib.rs"
+
+    # Rust handlers use shared hardened helpers from PR #2109
+    server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
+    for filename, toolkit_flag in (
+        ("pynbody_toolkit_api.rs", '"pynbody"'),
+        ("trident_yt_api.rs", '"trident-yt"'),
+    ):
+        text = (server_src / filename).read_text(encoding="utf-8")
+        assert "prefer_upstream_from_request" in text, f"{filename} missing prefer_upstream_from_request"
+        assert "run_managed_python_worker_value" in text, f"{filename} missing run_managed_python_worker_value"
+        assert '"upstream_wave3d_worker.py"' in text, f"{filename} missing upstream_wave3d_worker.py"
+        assert toolkit_flag in text, f"{filename} missing toolkit flag {toolkit_flag}"
+        assert "Analytical Preview" in text, f"{filename} missing explicit Analytical Preview provenance"
+
+    # CLI parity for --upstream and payload keys
+    cli_src = (REPO_ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+    up_block = cli_src.split("const UPSTREAM_TOOLKIT_SLUGS: &[&str] = &[", 1)[1].split("];", 1)[0]
+    for tid in w155_toolkits:
+        assert f'"{tid}"' in up_block, f"{tid} missing from CLI UPSTREAM_TOOLKIT_SLUGS"
+
+    # Worker script parses cleanly and reports pynbody_version + yt_version + trident_version
+    worker_path = SCRIPTS_DIR / "upstream_wave3d_worker.py"
+    worker_src = worker_path.read_text(encoding="utf-8")
+    ast.parse(worker_src)
+    assert '"pynbody_version"' in worker_src
+    assert '"yt_version"' in worker_src
+    assert '"trident_version"' in worker_src

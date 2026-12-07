@@ -2290,6 +2290,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(pynbody_toolkit_api::pynbody_status_handler),
         )
         .route(
+            "/api/toolkits/pynbody-tangos/upstream",
+            post(pynbody_toolkit_api::pynbody_upstream_handler),
+        )
+        .route(
             "/api/toolkits/rockstar/run",
             post(rockstar_toolkit_api::rockstar_toolkit_run_handler),
         )
@@ -2590,6 +2594,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
+        )
+        .route(
+            "/api/toolkits/trident-yt/upstream",
+            post(trident_yt_api::trident_yt_upstream_handler),
         )
         // Phase B1: Full Native yt Workbench GUI
         .route(

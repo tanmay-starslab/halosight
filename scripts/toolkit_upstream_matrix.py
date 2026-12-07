@@ -57,6 +57,7 @@ ENDPOINT_UPSTREAM = {
     "phoebe": "engine_used=\"upstream_phoebe\" / engine_mode=\"upstream\" via POST /api/toolkits/phoebe/run when phoebe is installed and engine_mode is auto or upstream (scripts/upstream_phoebe_worker.py)",
     "ppxf": "engine_mode=\"upstream\" via POST /api/toolkits/ppxf/run when ppxf is installed and engine_mode is auto or upstream (scripts/upstream_ppxf_worker.py)",
     "pyigm": "upstream_pyigm (<ver>) via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
+    "pynbody-tangos": "upstream_pynbody (<ver>) via POST /api/toolkits/pynbody-tangos/upstream or POST /api/toolkits/pynbody-tangos/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_wave3d_worker.py)",
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream / external_pyneb (crates/cgs-server/src/pyneb_toolkit_api.rs)",
     "radex": "engine_used=\"upstream_pythonradex\" / engine_mode=\"upstream\" via POST /api/toolkits/radex/run when pythonradex is installed and engine_mode is auto or upstream (scripts/upstream_radex_worker.py)",
     "rbcodes": "python_rbcodes_bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
@@ -64,6 +65,7 @@ ENDPOINT_UPSTREAM = {
                "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
     "rebound": "execution_mode=\"upstream\" via POST /api/toolkits/rebound/run when rebound is installed and engine_mode is auto or upstream (scripts/upstream_rebound_worker.py)",
     "rockstar": "engine_used=\"upstream\" via POST /api/toolkits/rockstar/upstream or POST /api/toolkits/rockstar/run when backend mode is Upstream or prefer_upstream=true (scripts/upstream_rockstar_worker.py)",
+    "trident-yt": "upstream_yt / upstream_yt+trident (<ver>) via POST /api/toolkits/trident-yt/upstream or POST /api/toolkits/trident-yt/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_wave3d_worker.py)",
     "voigtfit": "upstream_voigtfit (<ver>) via POST /api/toolkits/voigtfit/upstream or POST /api/toolkits/voigtfit/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (crates/cgs-server/src/voigtfit_toolkit_api.rs)",
 }
 
@@ -199,6 +201,7 @@ def _endpoints(server: str) -> dict:
         "phoebe": {"engine_mode": "auto"},
         "ppxf": {"engine_mode": "auto"},
         "pyigm": {"prefer_upstream": True},
+        "pynbody-tangos": {"prefer_upstream": True},
         "pyneb": {"engine_mode": "external_pyneb"},
         "radex": {"engine_mode": "auto"},
         "rbcodes": {
@@ -207,6 +210,7 @@ def _endpoints(server: str) -> dict:
         },
         "rebound": {"engine_mode": "auto"},
         "rockstar": {"prefer_upstream": True},
+        "trident-yt": {"prefer_upstream": True},
         "voigtfit": {"prefer_upstream": True},
     }
     out = {}
@@ -297,9 +301,9 @@ def render(obs: dict, date: str) -> str:
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
-        "  20 toolkits (`camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galpy-gala`, `grizli`, `halotools`,",
-        "  `halox`, `lenstronomy`, `linetools`, `phoebe`, `ppxf`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`,",
-        "  and `voigtfit`) can hand the computation to the uv-managed upstream package directly.",
+        "  22 toolkits (`camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galpy-gala`, `grizli`, `halotools`,",
+        "  `halox`, `lenstronomy`, `linetools`, `phoebe`, `ppxf`, `pyigm`, `pynbody-tangos`, `pyneb`, `radex`, `rbcodes`,",
+        "  `rebound`, `rockstar`, `trident-yt`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
         "",

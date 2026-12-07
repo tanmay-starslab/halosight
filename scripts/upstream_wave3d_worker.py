@@ -1526,8 +1526,13 @@ def _run_pynbody(params: dict[str, Any], file_path: str | None) -> dict[str, Any
         except Exception as exc:
             warnings.append(f"tangos merger-tree query skipped: {exc}")
 
+    pynbody_ver = getattr(pynbody, "__version__", None)
+    if not isinstance(pynbody_ver, str) or not pynbody_ver.strip():
+        pynbody_ver = probe_package("pynbody", "pynbody").get("version")
+
     return {
         "engine": "pynbody+tangos" if tangos_executed else "pynbody",
+        "pynbody_version": pynbody_ver,
         "preset_id": preset_id,
         "alignment": align_mode,
         "alignment_method": alignment_method,
