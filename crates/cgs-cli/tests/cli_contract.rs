@@ -619,3 +619,31 @@ fn powderday_cli_subflags_status_and_invalid_preset() {
     let bad_out = cgs(&["powderday", "--preset", "nonexistent_preset_xyz", "--json"]);
     assert_ne!(code(&bad_out), 0, "expected invalid preset to fail");
 }
+
+#[test]
+fn raycast_json_reports_hi_model_and_source() {
+    let out_default = cgs(&["raycast", "--demo-cells", "2000", "--json"]);
+    assert_eq!(code(&out_default), 0, "{}", text(&out_default.stderr));
+    let j_default: serde_json::Value =
+        serde_json::from_slice(&out_default.stdout).expect("raycast json");
+    assert_eq!(j_default["hi_model"], "snapshot");
+    assert_eq!(j_default["hi_source"], "cloudy_table");
+    assert_eq!(j_default["abundance_source"], "solar_scaled_Z");
+
+    let out_cloudy = cgs(&[
+        "raycast",
+        "--demo-cells",
+        "2000",
+        "--hi-model",
+        "cloudy",
+        "--json",
+    ]);
+    assert_eq!(code(&out_cloudy), 0, "{}", text(&out_cloudy.stderr));
+    let j_cloudy: serde_json::Value =
+        serde_json::from_slice(&out_cloudy.stdout).expect("raycast cloudy json");
+    assert_eq!(j_cloudy["hi_model"], "cloudy");
+    assert_eq!(j_cloudy["hi_source"], "cloudy_table");
+
+    let out_bad = cgs(&["raycast", "--hi-model", "invalid", "--json"]);
+    assert_ne!(code(&out_bad), 0, "invalid --hi-model must fail");
+}

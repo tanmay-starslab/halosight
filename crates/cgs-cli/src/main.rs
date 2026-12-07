@@ -251,6 +251,10 @@ enum Commands {
         /// Continuum signal-to-noise ratio per resolution element (FWHM = c/R).
         #[arg(long, default_value_t = 30.0, allow_negative_numbers = true)]
         snr: f64,
+        /// H I neutral-fraction source: 'snapshot' (use snapshot x_HI when present, CLOUDY fallback)
+        /// or 'cloudy' (force CLOUDY ionization table even when snapshot x_HI is present).
+        #[arg(long, default_value = "snapshot", value_parser = ["snapshot", "cloudy"])]
+        hi_model: String,
         /// Run multi-component Voigt fitting.
         #[arg(long, default_value_t = false)]
         fit: bool,
@@ -1740,7 +1744,13 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
             elapsed_ms: body.get("elapsed_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
             model: "",
             model_label: "",
-            hi_source: "",
+            hi_source: match body.get("hi_source").and_then(|v| v.as_str()) {
+                Some(cgs_core::snapshot::HI_SOURCE_SNAPSHOT) => {
+                    cgs_core::snapshot::HI_SOURCE_SNAPSHOT
+                }
+                Some(cgs_core::snapshot::HI_SOURCE_CLOUDY) => cgs_core::snapshot::HI_SOURCE_CLOUDY,
+                _ => "",
+            },
             uvb_warning: body
                 .get("uvb_warning")
                 .and_then(|v| v.as_str())
@@ -3614,6 +3624,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             hubble_flow,
             resolving_power,
             snr,
+            hi_model,
             fit,
             json,
             latex,
@@ -3628,6 +3639,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } = resolve_raycast_geometry(&origin, &direction, length, p0.as_deref(), p1.as_deref())?;
             validate_raycast_params(dir, ray_length, step_kpc, resolving_power, snr)
                 .map_err(CliError::Usage)?;
+            let hi_model_enum = cgs_core::HiModel::from_name(&hi_model).ok_or_else(|| {
+                CliError::Usage(format!(
+                    "Invalid --hi-model '{hi_model}': expected 'snapshot' or 'cloudy'"
+                ))
+            })?;
             let snap = load_snap(&snapshot, demo_cells)?;
             let idx = SpatialIndex::build(&snap);
             let ray = RaySpec {
@@ -3639,7 +3655,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 redshift: Some(snap.meta.redshift),
                 hubble_flow,
             };
-            let rc = idx.cast_ray(&snap, &ray);
+            let rc = idx.cast_ray_with_hi_model(&snap, &ray, hi_model_enum);
+            let hi_source = snap.hi_source_for(hi_model_enum);
+            let abundance_source = snap.abundance_source();
             if rc.samples.is_empty() {
                 eprintln!("warning: the sightline crosses no gas cells; every column is zero");
             }
@@ -3709,6 +3727,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     ray_meta["p1_kpc"] = serde_json::json!(b);
                 }
                 payload["ray"] = ray_meta;
+                payload["hi_model"] = serde_json::json!(hi_model_enum.canonical_name());
+                payload["hi_source"] = serde_json::json!(hi_source);
+                payload["abundance_source"] = serde_json::json!(abundance_source);
                 payload["engine"] = serde_json::json!({
                     "kind": "builtin",
                     "package": "halosight-cgs-core",
@@ -8959,19 +8980,30 @@ mod tests {
 
     #[test]
     fn test_raycast_new_flags_and_json_nulls_zero_column_sentinels() {
-        let cli = Cli::try_parse_from(["cgs", "raycast", "--num-samples", "256", "--hubble-flow"])
-            .expect("parse raycast with num-samples and hubble-flow");
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "--num-samples",
+            "256",
+            "--hubble-flow",
+            "--hi-model",
+            "cloudy",
+        ])
+        .expect("parse raycast with num-samples, hubble-flow, and hi-model");
         match cli.command {
             Commands::Raycast {
                 num_samples,
                 hubble_flow,
+                hi_model,
                 ..
             } => {
                 assert_eq!(num_samples, 256);
                 assert!(hubble_flow);
+                assert_eq!(hi_model, "cloudy");
             }
             _ => panic!("expected Raycast"),
         }
+        assert!(Cli::try_parse_from(["cgs", "raycast", "--hi-model", "invalid"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "raycast", "--num-samples", "0"]).is_err());
 
         let snap = GasSnapshot::generate_synthetic_cgm(256, 42);

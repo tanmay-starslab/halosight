@@ -442,6 +442,43 @@ pub const ABUNDANCE_SOURCE_TRACKED: &str = "tracked_element_fractions";
 /// `abundance_source` value: metals from solar ratios scaled by the cell's `Z / Z_sun`.
 pub const ABUNDANCE_SOURCE_SOLAR_SCALED: &str = "solar_scaled_Z";
 
+/// Explicit neutral-hydrogen (`H I`) modeling mode for sightline ray-casting and spectra (#1494).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HiModel {
+    /// Use the snapshot's own `x_HI` (`NeutralHydrogenAbundance`) when present (except synthetic
+    /// demos and eEOS star-forming cells), falling back to the selected CLOUDY table otherwise.
+    #[default]
+    Snapshot,
+    /// Force the selected CLOUDY ionization table for H I even when the snapshot carries `x_HI`.
+    Cloudy,
+}
+
+impl HiModel {
+    /// Parse `"snapshot"` or `"cloudy"` (case-insensitive, trimmed).
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "snapshot" | "snapshot_x_hi" | "native" => Some(Self::Snapshot),
+            "cloudy" | "cloudy_table" | "table" => Some(Self::Cloudy),
+            _ => None,
+        }
+    }
+
+    /// Canonical CLI/API identifier (`"snapshot"` or `"cloudy"`).
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::Cloudy => "cloudy",
+        }
+    }
+}
+
+impl std::fmt::Display for HiModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.canonical_name())
+    }
+}
+
 /// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes,
 /// rays and spectra, `n_e`).
 ///
@@ -957,14 +994,15 @@ impl GasSnapshot {
 
     /// All 16 ion densities [cm^-3] of cell `i` at `redshift`: the one per-cell rule of rays,
     /// compound rays and surveys. The pre-sliced `lut` when given (its own model and redshift),
-    /// else the CLOUDY c17.03 / FG11 table at `redshift`; then snapshot H I, then tracked metal
-    /// abundances.
+    /// else the CLOUDY c17.03 / FG11 table at `redshift`; then snapshot H I (when `hi_model` is
+    /// [`HiModel::Snapshot`]), then tracked metal abundances.
     #[inline]
-    pub fn cell_ion_densities(
+    pub fn cell_ion_densities_with_hi_model(
         &self,
         i: usize,
         redshift: f64,
         lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+        hi_model: HiModel,
     ) -> [f64; crate::ionization::NUM_IONS] {
         let nh = self.nh_cm3[i] as f64;
         let temp = self.temp_k[i] as f64;
@@ -973,9 +1011,23 @@ impl GasSnapshot {
             Some(lut) => lut.all_16_ion_densities(nh, temp, z_met),
             None => crate::ionization::all_16_ion_densities(nh, temp, z_met, redshift),
         };
-        self.apply_snapshot_hi(i, &mut dens);
+        if hi_model == HiModel::Snapshot {
+            self.apply_snapshot_hi(i, &mut dens);
+        }
         self.apply_tracked_abundances(i, &mut dens);
         dens
+    }
+
+    /// All 16 ion densities [cm^-3] of cell `i` at `redshift` using the default
+    /// [`HiModel::Snapshot`] H I rule.
+    #[inline]
+    pub fn cell_ion_densities(
+        &self,
+        i: usize,
+        redshift: f64,
+        lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+    ) -> [f64; crate::ionization::NUM_IONS] {
+        self.cell_ion_densities_with_hi_model(i, redshift, lut, HiModel::Snapshot)
     }
 
     /// Where metal abundances come from: [`ABUNDANCE_SOURCE_TRACKED`] when the snapshot carries
@@ -997,6 +1049,14 @@ impl GasSnapshot {
             HI_SOURCE_SNAPSHOT
         } else {
             HI_SOURCE_CLOUDY
+        }
+    }
+
+    /// Effective `hi_source` label when evaluating sightlines under `hi_model`.
+    pub fn hi_source_for(&self, hi_model: HiModel) -> &'static str {
+        match hi_model {
+            HiModel::Cloudy => HI_SOURCE_CLOUDY,
+            HiModel::Snapshot => self.hi_source(),
         }
     }
 

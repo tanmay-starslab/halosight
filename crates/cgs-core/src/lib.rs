@@ -934,9 +934,9 @@ pub use xrism_sz::{
     XRISM_RESOLVE_FWHM_EV, XRISM_T_CMB_K,
 };
 pub use snapshot::{
-    BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,
-    CGS1_FLAG_BFIELD, CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE, CGS1_FLAG_SFR,
-    CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
+    BlackHoleParticles, GasSnapshot, HiModel, SimFormat, SnapshotError, SnapshotMeta,
+    StarParticles, CGS1_FLAG_BFIELD, CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE,
+    CGS1_FLAG_SFR, CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
 };
 pub use stretch::{
     apply_contrast_bias, asinh_stretch, compute_stretch_limits, histogram_equalize, log_stretch,
