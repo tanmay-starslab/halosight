@@ -1084,6 +1084,28 @@ export class ArepoSublinkToolkitModal {
       const data = (await res.json()) as ArepoSublinkResponse;
       if (!this.openFlag || seq !== this.reqSeq) return;
       this.lastResponse = data;
+      const anyUpstream = Boolean(
+        this.lastStatus?.arepo_available || this.lastStatus?.illustris_python_available,
+      );
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: 'AREPO / illustris_python',
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion:
+          this.lastStatus?.illustris_python_version ?? this.lastStatus?.arepo_version ?? null,
+        envGroup: 'cgm',
+      });
+      const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+      if (pillEl) {
+        pillEl.textContent = 'Analytical Preview';
+        pillEl.dataset.tooltip = prov.tooltip;
+      }
+      this.realBridge?.setProvenance({
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion:
+          this.lastStatus?.illustris_python_version ?? this.lastStatus?.arepo_version ?? null,
+      });
       this.renderKpis(data);
       this.renderMergersTable(data);
       this.renderExportPreview();

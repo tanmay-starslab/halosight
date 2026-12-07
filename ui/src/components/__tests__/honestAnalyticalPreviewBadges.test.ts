@@ -199,4 +199,13 @@ describe('Wave 157 Honest Analytical Preview Header Provenance Pills (7 remainin
       'EnzoGrackleToolkitModal must distinguish Real Upstream when PyGrackle/yt executes',
     );
   });
+
+  it('resets ArepoSublinkToolkitModal header pill back to Analytical Preview when recomputing analytical model', () => {
+    const arepoSrc = readComponent('ArepoSublinkToolkitModal.ts');
+    assert.match(
+      arepoSrc,
+      /private async runModel\(\): Promise<void>[\s\S]*?\[data-role="provenance-pill"\][\s\S]*?pillEl\.textContent = 'Analytical Preview';/,
+      'ArepoSublinkToolkitModal.runModel() must reset provenance-pill back to Analytical Preview',
+    );
+  });
 });
