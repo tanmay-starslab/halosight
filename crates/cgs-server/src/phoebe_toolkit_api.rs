@@ -11,14 +11,15 @@
 
 use crate::{resolve_python_executable, AppState};
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::phoebe_toolkit::{
-    compute_observed_comparison, detect_phoebe_bridge_with_python, parse_observed_phoebe_table,
-    run_phoebe_toolkit, PhoebeRunRequest, PhoebeRunResponse,
+    compute_observed_comparison, detect_phoebe_bridge_with_python,
+    detect_phoebe_bridge_with_python_refresh, parse_observed_phoebe_table, run_phoebe_toolkit,
+    PhoebeRunRequest, PhoebeRunResponse,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -204,14 +205,28 @@ async fn invoke_phoebe_worker(
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PhoebeStatusQuery {
+    #[serde(default)]
+    pub refresh: Option<bool>,
+}
+
 /// `GET /api/toolkits/phoebe/status`
-pub async fn phoebe_status_handler(State(state): State<AppState>) -> Response {
+pub async fn phoebe_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<PhoebeStatusQuery>,
+) -> Response {
     let (python_exe, env_group) = state
         .envs
         .toolkit_python("phoebe", resolve_python_executable);
     let env_group_owned = env_group.map(str::to_string);
+    let force_refresh = query.refresh.unwrap_or(false);
     match tokio::task::spawn_blocking(move || {
-        detect_phoebe_bridge_with_python(Some(&python_exe), env_group_owned.as_deref())
+        detect_phoebe_bridge_with_python_refresh(
+            Some(&python_exe),
+            env_group_owned.as_deref(),
+            force_refresh,
+        )
     })
     .await
     {
@@ -527,12 +542,18 @@ pub async fn phoebe_run_handler(
                 && up.rv2_kms.len() == response.rv_curve.len() =>
         {
             for (i, pt) in response.light_curve.iter_mut().enumerate() {
+                let noise = pt.obs_flux - pt.flux_norm;
                 pt.flux_norm = up.flux_norm[i];
                 pt.delta_mag = up.delta_mag[i];
+                pt.obs_flux = (up.flux_norm[i] + noise).max(1e-6);
             }
             for (i, pt) in response.rv_curve.iter_mut().enumerate() {
+                let n1 = pt.obs_rv1_kms - pt.rv1_kms;
+                let n2 = pt.obs_rv2_kms - pt.rv2_kms;
                 pt.rv1_kms = up.rv1_kms[i];
                 pt.rv2_kms = up.rv2_kms[i];
+                pt.obs_rv1_kms = up.rv1_kms[i] + n1;
+                pt.obs_rv2_kms = up.rv2_kms[i] + n2;
             }
             response.derived.primary_eclipse_depth = up.primary_eclipse_depth;
             response.derived.secondary_eclipse_depth = up.secondary_eclipse_depth;
@@ -726,10 +747,10 @@ mod tests {
         assert!(run_obs_val["observed_comparison"]["lc_reduced_chi2"].is_number());
         assert!(run_obs_val["observed_comparison"]["rv_reduced_chi2"].is_number());
 
-        // 4. GET /api/toolkits/phoebe/status returns safe path-free bridge status
+        // 4. GET /api/toolkits/phoebe/status?refresh=true returns safe path-free bridge status
         let status_req = Request::builder()
             .method("GET")
-            .uri("/api/toolkits/phoebe/status")
+            .uri("/api/toolkits/phoebe/status?refresh=true")
             .body(Body::empty())
             .unwrap();
         let status_resp = app.oneshot(status_req).await.unwrap();
@@ -739,6 +760,7 @@ mod tests {
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status_val["toolkit_id"], "phoebe");
         assert_eq!(status_val["native_available"], true);
+        assert_eq!(status_val["probe_cached"], false);
         assert_eq!(status_val["install_command"], "pip install phoebe");
         assert!(!status_text.contains("python_executable"));
 

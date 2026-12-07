@@ -278,7 +278,8 @@ def test_phoebe_worker_isolates_stdout_and_sanitizes_nan(tmp_path: Path) -> None
     assert "CHATTY_PHOEBE_IMPORT" in proc.stderr
     assert "CHATTY_PHOEBE_COMPUTE" in proc.stderr
     data = _strict_loads(proc.stdout)
-    assert data["engine_mode"] == "upstream_phoebe"
+    assert data["engine_mode"] == "upstream"
+    assert data["engine_used"] == "upstream_phoebe"
     assert all(isinstance(v, float) for v in data["flux_norm"])
     assert all(isinstance(v, float) for v in data["rv1_kms"])
     assert all(isinstance(v, float) for v in data["rv2_kms"])

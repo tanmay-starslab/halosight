@@ -2200,6 +2200,21 @@ pub fn generate_run_phoebe_py(
         ),
     };
 
+    let ecc_lines = match cfg.morphology {
+        BinaryMorphology::Contact => {
+            "# Contact binaries are circularized (ecc@binary is constrained to 0)".to_string()
+        }
+        _ => format!(
+            "b.set_value('ecc@binary', {:.5})\nb.set_value('per0@binary', {:.3})",
+            cfg.eccentricity, cfg.omega_deg
+        ),
+    };
+    let irrad_method = if cfg.include_reflection {
+        "horvat"
+    } else {
+        "none"
+    };
+
     format!(
         r#"#!/usr/bin/env python3
 """Reproducible PHOEBE 2.4+ Eclipsing Binary script exported by HaloSight.
@@ -2215,8 +2230,7 @@ b.set_value('period@binary', {period:.6})
 b.set_value('q@binary', {q:.5})
 b.set_value('sma@binary', {sma:.5})
 b.set_value('incl@binary', {incl:.3})
-b.set_value('ecc@binary', {ecc:.5})
-b.set_value('per0@binary', {omega:.3})
+{ecc_lines}
 b.set_value('vgamma@system', {gamma:.3})
 
 # Component parameters
@@ -2241,7 +2255,7 @@ b.set_value('ld_func@secondary@lc01', 'quadratic')
 b.set_value('ld_coeffs@secondary@lc01', [{u21:.4}, {u22:.4}])
 
 # Run forward synthesis
-b.run_compute(irrad_method='horvat', model='{target}_model')
+b.run_compute(irrad_method='{irrad_method}', model='{target}_model')
 b.save('{target}_phoebe.bundle')
 print('Computed PHOEBE model for {target}: a={sma:.3} Rsun, K1={k1:.2} km/s, K2={k2:.2} km/s')
 "#,
@@ -2254,8 +2268,7 @@ print('Computed PHOEBE model for {target}: a={sma:.3} Rsun, K1={k1:.2} km/s, K2=
         q = cfg.mass_ratio_q,
         sma = derived.semi_major_axis_rsun,
         incl = cfg.inclination_deg,
-        ecc = cfg.eccentricity,
-        omega = cfg.omega_deg,
+        ecc_lines = ecc_lines,
         gamma = cfg.gamma_kms,
         t1 = cfg.teff1_k,
         t2 = cfg.teff2_k,
@@ -2268,6 +2281,7 @@ print('Computed PHOEBE model for {target}: a={sma:.3} Rsun, K1={k1:.2} km/s, K2=
         u12 = cfg.ld1_u2,
         u21 = cfg.ld2_u1,
         u22 = cfg.ld2_u2,
+        irrad_method = irrad_method,
         k1 = derived.k1_kms,
         k2 = derived.k2_kms,
     )
@@ -2391,10 +2405,12 @@ print(json.dumps({
 
 /// Detect optional local Python `phoebe` installation using a resolved/managed Python
 /// interpreter with a 60s TTL cache (keyed by interpreter + env_group) and `<= 3s` timeout.
+/// When `force_refresh` is true, bypasses the TTL cache (e.g. after 1-click env install).
 /// Never exposes `sys.executable` or any host filesystem paths.
-pub fn detect_phoebe_bridge_with_python(
+pub fn detect_phoebe_bridge_with_python_refresh(
     python_exe: Option<&str>,
     env_group: Option<&str>,
+    force_refresh: bool,
 ) -> PhoebeBridgeStatus {
     let exe = python_exe
         .map(str::trim)
@@ -2403,12 +2419,14 @@ pub fn detect_phoebe_bridge_with_python(
     let group_owned = env_group.map(str::to_string);
 
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ref cached_exe, ref cached_grp, ts, ref cached_status)) = *guard {
-            if cached_exe == exe && cached_grp == &group_owned && ts.elapsed() < PROBE_CACHE_TTL {
-                let mut out = cached_status.clone();
-                out.probe_cached = true;
-                return out;
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ref cached_exe, ref cached_grp, ts, ref cached_status)) = *guard {
+                if cached_exe == exe && cached_grp == &group_owned && ts.elapsed() < PROBE_CACHE_TTL {
+                    let mut out = cached_status.clone();
+                    out.probe_cached = true;
+                    return out;
+                }
             }
         }
     }
@@ -2452,6 +2470,15 @@ pub fn detect_phoebe_bridge_with_python(
         *guard = Some((exe.to_string(), group_owned, Instant::now(), status.clone()));
     }
     status
+}
+
+/// Detect optional local Python `phoebe` installation using a resolved/managed Python
+/// interpreter (cached for 60s).
+pub fn detect_phoebe_bridge_with_python(
+    python_exe: Option<&str>,
+    env_group: Option<&str>,
+) -> PhoebeBridgeStatus {
+    detect_phoebe_bridge_with_python_refresh(python_exe, env_group, false)
 }
 
 /// Detect optional local Python `phoebe` installation using the default `python3` interpreter.
@@ -3065,5 +3092,21 @@ mod tests {
             cmp_bad.rv_reduced_chi2
         );
         assert!((res_bad.derived.lc_reduced_chi2 - cmp_bad.lc_reduced_chi2.unwrap()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_run_phoebe_py_respects_contact_morphology_and_reflection_flag() {
+        let mut contact_req = PhoebeRunRequest::from_preset("contact_wuma");
+        contact_req.include_reflection = false;
+        let res = run_phoebe_toolkit(&contact_req).expect("contact run");
+        assert!(res.run_phoebe_py.contains("contact_binary=True"));
+        assert!(!res.run_phoebe_py.contains("b.set_value('ecc@binary'"));
+        assert!(!res.run_phoebe_py.contains("b.set_value('per0@binary'"));
+        assert!(res.run_phoebe_py.contains("irrad_method='none'"));
+
+        let detached_req = PhoebeRunRequest::from_preset("eccentric_eb");
+        let res_det = run_phoebe_toolkit(&detached_req).expect("detached run");
+        assert!(res_det.run_phoebe_py.contains("b.set_value('ecc@binary'"));
+        assert!(res_det.run_phoebe_py.contains("irrad_method='horvat'"));
     }
 }

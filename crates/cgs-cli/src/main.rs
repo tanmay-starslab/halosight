@@ -2928,6 +2928,7 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
         ]),
         "phoebe" => Some(&[
             "preset",
+            "engine_mode",
             "target_name",
             "morphology",
             "passband",
@@ -2957,6 +2958,9 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "lc_noise_ppm",
             "rv_noise_kms",
             "seed",
+            "observed_lc",
+            "observed_rv",
+            "observed_dataset_name",
         ]),
         "pianistpy" => Some(&[
             "preset_id",
