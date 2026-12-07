@@ -1783,7 +1783,7 @@ def _write_minimal_radmc3d_inputs(tmp: Path, p: Dict[str, Any]) -> None:
         encoding="utf-8",
     )
 
-    t_star = max(float(p.get("t_eff_k", 5800.0)), 1500.0)
+    t_star = max(float(p.get("bb_temp_k", p.get("t_eff_k", 5800.0))), 1500.0)
     (tmp / "stars.inp").write_text(
         f"2\n1 {n_lam}\n"
         "6.96e10 1.98847e33 0.0 0.0 0.0\n"
@@ -1823,35 +1823,44 @@ def _try_run_real_radmc3d(
         tmp = Path(tmpdir)
         # Case A: User supplied a real RADMC-3D spectrum.out file -> parse with radmc3dPy.analyze.readSpectrum
         if observed_spectrum_text and observed_spectrum_text.strip() and radmc_py_ok:
-            import radmc3dPy  # type: ignore
+            try:
+                import radmc3dPy  # type: ignore
 
-            spec_file = tmp / "spectrum.out"
-            spec_file.write_text(observed_spectrum_text, encoding="utf-8")
-            spec_arr = radmc3dPy.analyze.readSpectrum(fname=str(spec_file))
-            rows = _parse_radmc3d_spectrum_rows(spec_arr)
-            if rows:
-                ver = str(getattr(radmc3dPy, "__version__", radmc_py_ver or "installed"))
-                return (
-                    f"radmc3dPy {ver}",
-                    rows,
-                    f"Parsed {len(rows)} wavelength points from user spectrum.out via radmc3dPy {ver}.",
-                )
+                spec_file = tmp / "spectrum.out"
+                spec_file.write_text(observed_spectrum_text, encoding="utf-8")
+                spec_arr = radmc3dPy.analyze.readSpectrum(fname=str(spec_file))
+                rows = _parse_radmc3d_spectrum_rows(spec_arr)
+                if rows:
+                    ver = str(getattr(radmc3dPy, "__version__", radmc_py_ver or "installed"))
+                    return (
+                        f"radmc3dPy {ver}",
+                        rows,
+                        f"Parsed {len(rows)} wavelength points from user spectrum.out via radmc3dPy {ver}.",
+                    )
+            except Exception:
+                pass
 
         # Case B: radmc3d binary is available -> run real radmc3d mctherm + sed in isolated TemporaryDirectory
         if radmc_bin_ok and radmc_bin_full:
-            (tmp / "radmc3d.inp").write_text(deck_text, encoding="utf-8")
+            setup_done = False
             if radmc_py_ok:
-                import radmc3dPy  # type: ignore
-
-                old_cwd = os.getcwd()
                 try:
-                    os.chdir(tmpdir)
-                    radmc3dPy.analyze.writeDefaultParfile("ppdisk")
-                    radmc3dPy.setup.problemSetupDust("ppdisk", binary=False)
-                finally:
-                    os.chdir(old_cwd)
-            else:
+                    import radmc3dPy  # type: ignore
+
+                    old_cwd = os.getcwd()
+                    try:
+                        os.chdir(tmpdir)
+                        radmc3dPy.analyze.writeDefaultParfile("ppdisk")
+                        radmc3dPy.setup.problemSetupDust("ppdisk", binary=False)
+                        setup_done = True
+                    finally:
+                        os.chdir(old_cwd)
+                except Exception:
+                    setup_done = False
+            if not setup_done:
                 _write_minimal_radmc3d_inputs(tmp, p)
+            # Write the validated/edited radmc3d.inp AFTER problemSetupDust so it is never overwritten.
+            (tmp / "radmc3d.inp").write_text(deck_text, encoding="utf-8")
 
             therm_res = _run_isolated_subprocess(
                 [radmc_bin_full, "mctherm"],
