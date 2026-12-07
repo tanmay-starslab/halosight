@@ -3980,6 +3980,91 @@ export async function computeVelocityXcorr(params: {
 
 
 /**
+ * Cosmological flat-LCDM parameters returned by `/api/raycast/compound`.
+ */
+export interface CompoundRayCosmology {
+  h0_kms_mpc: number;
+  omega_m: number;
+  omega_l: number;
+}
+
+/**
+ * Typed response summary from `POST /api/raycast/compound`, preserving `provenanceCapsule`,
+ * `anomalies`, and `cosmology` so the Spectra pane can surface compound-ray LUT clamping notices.
+ */
+export interface CompoundRayApiResponse {
+  z_start: number;
+  z_end: number;
+  total_length_kpc: number;
+  delta_x: number;
+  num_segments: number;
+  provenanceCapsule: SightlineProvenanceCapsule | null;
+  anomalies: SightlineAnomalyFlag[];
+  cosmology: CompoundRayCosmology | null;
+  raw: Record<string, unknown>;
+}
+
+export async function castCompoundRay(params: {
+  z_start: number;
+  z_end?: number;
+  n_segments?: number;
+  seed?: number;
+  model?: string;
+  signal?: AbortSignal;
+}): Promise<CompoundRayApiResponse> {
+  const qs = params.model ? `?model=${encodeURIComponent(params.model)}` : '';
+  const res = await fetch(`${API_BASE}/api/raycast/compound${qs}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      z_start: params.z_start,
+      ...(params.z_end !== undefined ? { z_end: params.z_end } : {}),
+      ...(params.n_segments !== undefined ? { n_segments: params.n_segments } : {}),
+      ...(params.seed !== undefined ? { seed: params.seed } : {}),
+    }),
+    signal: params.signal,
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error || `Compound raycast failed (${res.status})`);
+  }
+  const json = (await res.json()) as Record<string, unknown>;
+  const provenanceCapsule =
+    json.provenance && typeof json.provenance === 'object'
+      ? (json.provenance as SightlineProvenanceCapsule)
+      : null;
+  const anomalies = Array.isArray(json.anomalies)
+    ? (json.anomalies as SightlineAnomalyFlag[])
+    : [];
+  const rawCosmo =
+    json.cosmology && typeof json.cosmology === 'object'
+      ? (json.cosmology as Record<string, unknown>)
+      : null;
+  const cosmology: CompoundRayCosmology | null =
+    rawCosmo &&
+    Number.isFinite(Number(rawCosmo.h0_kms_mpc)) &&
+    Number.isFinite(Number(rawCosmo.omega_m)) &&
+    Number.isFinite(Number(rawCosmo.omega_l))
+      ? {
+          h0_kms_mpc: Number(rawCosmo.h0_kms_mpc),
+          omega_m: Number(rawCosmo.omega_m),
+          omega_l: Number(rawCosmo.omega_l),
+        }
+      : null;
+  return {
+    z_start: Number(json.z_start ?? params.z_start),
+    z_end: Number(json.z_end ?? params.z_end ?? 0),
+    total_length_kpc: Number(json.total_length_kpc ?? 0),
+    delta_x: Number(json.delta_x ?? 0),
+    num_segments: Number(json.num_segments ?? 0),
+    provenanceCapsule,
+    anomalies,
+    cosmology,
+    raw: json,
+  };
+}
+
+/**
  * Fold any sky-plane azimuthal angle (deg) into [0, 90] where
  * 0 deg = major axis (disk plane) and 90 deg = minor axis (bipolar outflow).
  */

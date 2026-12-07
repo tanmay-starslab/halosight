@@ -319,9 +319,10 @@ pub use derived_cache::{
     sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,
 };
 pub use diagnostics::{
-    flag_compound_ray_anomalies, flag_compound_ray_anomalies_with_model, flag_sightline_anomalies,
-    flag_sightline_anomalies_with_model, AnomalyFlag, AnomalyKind, AnomalySeverity,
-    ProvenanceCapsule, SightlineDiagnostics,
+    compute_ray_lut_out_of_range, flag_compound_ray_anomalies,
+    flag_compound_ray_anomalies_with_model, flag_sightline_anomalies,
+    flag_sightline_anomalies_with_model, lut_boundary_anomaly, AnomalyFlag, AnomalyKind,
+    AnomalySeverity, LutOutOfRange, LutOutOfRangeAcc, ProvenanceCapsule, SightlineDiagnostics,
 };
 pub use dm_halos::{
     analyze_dm_halos, bic_evidence_label, build_di_cintio14_curve, build_dutton_maccio14_curve,

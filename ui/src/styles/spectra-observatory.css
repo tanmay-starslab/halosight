@@ -933,8 +933,34 @@
       background: rgba(154, 101, 8, 0.10);
       color: #78350f;
     }
-    .spectra-anomaly-chip[hidden] {
+    .spectra-anomaly-chip[hidden],
+    .spectra-lut-clamp-notice[hidden] {
       display: none !important;
+    }
+    .spectra-lut-clamp-notice {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      background: rgba(56, 189, 248, 0.12);
+      color: var(--text-primary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .spectra-lut-clamp-notice.is-warn {
+      border-color: rgba(217, 164, 65, 0.56);
+      background: rgba(217, 164, 65, 0.16);
+      color: var(--accent-text);
+    }
+    [data-theme='light'] .spectra-lut-clamp-notice.is-warn {
+      border-color: rgba(154, 101, 8, 0.48);
+      background: rgba(154, 101, 8, 0.12);
+      color: #78350f;
     }
     .spectra-retry-bar {
       position: absolute;

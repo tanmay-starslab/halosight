@@ -7039,6 +7039,8 @@ with h5py.File(path, "w") as f:
         // z = 0.25..0.6 sits inside the CLOUDY table, so no redshift clamp is reported.
         assert_eq!(j["provenance"]["lut_z_clamped"], false);
         assert!(j["provenance"]["lut_clamped_fraction"].is_number());
+        assert_eq!(j["provenance"]["lut_out_of_range"]["z_clamped"], false);
+        assert!(j["provenance"]["lut_out_of_range"]["frac_path_any"].is_number());
         // The demo snapshot has no header cosmology: Planck 2018 fallback, reported as used.
         assert_eq!(j["cosmology"]["h0_kms_mpc"].as_f64(), Some(67.36));
 
@@ -7061,6 +7063,8 @@ with h5py.File(path, "w") as f:
             serde_json::from_slice(&resp_hi.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(jh["provenance"]["lut_z_clamped"], true);
+        assert_eq!(jh["provenance"]["lut_out_of_range"]["z_clamped"], true);
+        assert!((jh["provenance"]["lut_out_of_range"]["frac_path_z"].as_f64().unwrap() - 1.0).abs() < 1e-5);
         assert!(jh["anomalies"]
             .as_array()
             .unwrap()
