@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_call: # release.yml runs the full suite before building installers
 
@@ -34,15 +33,15 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Setup Python for the HDF5 bridge
+      - name: Setup Python for the HDF5 and yt bridges
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: .github/workflows/ci.yml
+          cache-dependency-path: .github/requirements/rust.txt
 
-      - name: Install HDF5 bridge dependencies
-        run: python -m pip install numpy h5py scipy "yt>=4.3,<5"
+      - name: Install HDF5 and yt bridge dependencies
+        run: python -m pip install -r .github/requirements/rust.txt
 
       - name: Run cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -95,10 +94,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: .github/workflows/ci.yml
+          cache-dependency-path: .github/requirements/python.txt
 
       - name: Install dependencies
-        run: python -m pip install numpy h5py scipy matplotlib pytest pyyaml "yt>=4.3,<5" "PyNeb==1.1.32"
+        run: python -m pip install -r .github/requirements/python.txt
 
       - name: Run pytest
         run: python -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
@@ -133,13 +132,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: .github/workflows/ci.yml
+          cache-dependency-path: |
+            .github/requirements/python-sdk-*.txt
+            python/cgs_client/pyproject.toml
 
       - name: Install SDK test & build tools
         run: |
-          python -m pip install --upgrade pip build pytest
-          if [ "${{ matrix.python-version }}" != "3.9" ]; then
-            python -m pip install numpy h5py mypy
+          if [ "${{ matrix.python-version }}" = "3.9" ]; then
+            python -m pip install -r .github/requirements/python-sdk-base.txt
+          else
+            python -m pip install -r .github/requirements/python-sdk-typed.txt
           fi
 
       - name: Verify standalone pytest collection and run SDK tests
@@ -153,17 +155,24 @@ jobs:
         if: matrix.python-version != '3.9'
         run: python -m mypy --strict python/cgs_client/cgs_client
 
-      - name: Build sdist/wheel and verify isolated package install
+      - name: Build sdist/wheel and verify isolated wheel & sdist installs + halosight-mcp
         run: |
           python -m build --outdir "${RUNNER_TEMP}/cgs-dist" python/cgs_client
-          python -m venv "${RUNNER_TEMP}/cgs-smoke"
-          "${RUNNER_TEMP}/cgs-smoke/bin/pip" install --no-cache-dir "${RUNNER_TEMP}"/cgs-dist/*.whl
-          "${RUNNER_TEMP}/cgs-smoke/bin/python" - <<'PY'
+          for kind in wheel sdist; do
+            VENV="${RUNNER_TEMP}/cgs-smoke-${kind}"
+            python -m venv "${VENV}"
+            if [ "${kind}" = "wheel" ]; then
+              "${VENV}/bin/pip" install --no-cache-dir "${RUNNER_TEMP}"/cgs-dist/*.whl
+            else
+              "${VENV}/bin/pip" install --no-cache-dir "${RUNNER_TEMP}"/cgs-dist/*.tar.gz
+            fi
+            "${VENV}/bin/python" - <<'PY'
           import os
           import pathlib
           os.chdir(os.environ["RUNNER_TEMP"])
           import cgs_client
           from cgs_client import CgsClient, HaloSightWidget, ToolRegistry, halosight_tool
+          from cgs_client.mcp import CgsMcpServer, MCP_PROTOCOL_VERSION
           assert (pathlib.Path(cgs_client.__file__).resolve().parent / "py.typed").is_file()
           reg = ToolRegistry()
           @halosight_tool(registry=reg)
@@ -171,7 +180,37 @@ jobs:
               return {"x": x}
           assert reg.call("ping", {"x": 2}) == {"x": 2}
           assert isinstance(CgsClient("http://127.0.0.1:8790").embed(), HaloSightWidget)
+          assert CgsMcpServer(base_url="http://127.0.0.1:8790").handle_message(
+              {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+          ) == {"jsonrpc": "2.0", "id": 1, "result": {}}
+          assert MCP_PROTOCOL_VERSION
           PY
+            "${VENV}/bin/python" - "${VENV}/bin/halosight-mcp" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          mcp_bin = sys.argv[1]
+          payload = (
+              json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})
+              + "\n"
+              + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+              + "\n"
+          )
+          proc = subprocess.run(
+              [mcp_bin],
+              input=payload,
+              text=True,
+              capture_output=True,
+              cwd=os.environ["RUNNER_TEMP"],
+              check=True,
+          )
+          lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+          assert len(lines) == 2
+          assert lines[0]["result"]["serverInfo"]["name"] == "halosight-mcp"
+          assert lines[1]["result"] == {}
+          PY
+          done
 
   grizli-signatures:
     name: Grizli API Signature Parity
@@ -185,10 +224,10 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: .github/workflows/ci.yml
+          cache-dependency-path: .github/requirements/grizli.txt
 
       - name: Install grizli and pytest
-        run: python -m pip install "numpy<2" "grizli==1.14.3" pytest
+        run: python -m pip install -r .github/requirements/grizli.txt
 
       - name: Bind exported grizli calls via inspect.signature
         env:
@@ -206,7 +245,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: "22"
           cache: npm
@@ -263,7 +302,7 @@ jobs:
           print("OK: docs-site/{index.html,styles.css,docs.js} exist and have zero external CDN/asset references")
           PY
 
-      - name: Upload built UI bundle for browser smoke
+      - name: Upload built UI bundle for browser smoke & desktop checks
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ui-e2e-bundle
@@ -274,7 +313,7 @@ jobs:
     name: UI Browser Smoke & A11y
     needs: [ui]
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -297,7 +336,7 @@ jobs:
         run: cargo build --locked --bin cgs-server
 
       - name: Setup Node.js for axe-core
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: "22"
 
@@ -306,11 +345,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: .github/workflows/ci.yml
+          cache-dependency-path: .github/requirements/ui-e2e.txt
 
       - name: Install Playwright, NumPy, headless Chromium & axe-core
         run: |
-          python -m pip install numpy playwright pytest
+          python -m pip install -r .github/requirements/ui-e2e.txt
           python -m playwright install --with-deps chromium-headless-shell
           npm --prefix "${RUNNER_TEMP}/axe" install --no-save axe-core@4.10.2
           echo "AXE_JS_PATH=${RUNNER_TEMP}/axe/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
@@ -318,29 +357,30 @@ jobs:
       - name: Run Playwright script unit tests
         run: python -m pytest -q scripts/tests/test_tooltip_sweep.py scripts/tests/test_e2e_a11y_smoke.py
 
-      - name: Run headless Playwright E2E, a11y/contrast & tooltip smoke
+      - name: Run headless Playwright E2E, a11y/contrast & expanded tooltip smoke
         run: |
-          set -euo pipefail
-          CGS_BIND=127.0.0.1:8790 CGS_UI_DIR=ui/dist CGS_PORTALS_DIR=portals CGS_SNAPSHOT=demo-cgm ./target/debug/cgs-server >/tmp/cgs-server-e2e.log 2>&1 &
-          SERVER_PID=$!
-          trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8790/api/health >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.5
-          done
-          python3 scripts/verify_live_e2e.py --url http://127.0.0.1:8790
-          python3 scripts/e2e_smoke_qa.py --url http://127.0.0.1:8790 --offline
-          python3 scripts/e2e_a11y_smoke.py --url http://127.0.0.1:8790
-          python3 scripts/tooltip_sweep.py --url http://127.0.0.1:8790 --only "^(tab:spectra|menu:file)$" --max-anchors 12
+          bash scripts/ci_e2e_with_server.sh -- bash -c '
+            python3 scripts/verify_live_e2e.py --url http://127.0.0.1:8790 &&
+            python3 scripts/e2e_smoke_qa.py --url http://127.0.0.1:8790 --offline &&
+            python3 scripts/e2e_a11y_smoke.py --url http://127.0.0.1:8790 &&
+            python3 scripts/tooltip_sweep.py --url http://127.0.0.1:8790 --only "^(tab:(spectra|studio)|menu:(file|help)|settings:(appearance|data_hpc)|explorer-mode)$"
+          '
 
   tauri:
     name: Tauri Desktop Check & Tests
+    needs: [ui]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Download built UI bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ui-e2e-bundle
+          path: ui/dist
+
+      - name: Verify Tauri frontendDist and bundled resource paths
+        run: python3 scripts/release_checks.py tauri-resources --conf src-tauri/tauri.conf.json
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -360,13 +400,119 @@ jobs:
             . -> target
             src-tauri -> src-tauri/target
 
-      - name: Ensure frontendDist directory exists for tauri::generate_context
-        run: |
-          mkdir -p ui/dist
-          test -f ui/dist/index.html || printf '<!doctype html><html><body></body></html>\n' > ui/dist/index.html
-
       - name: Run cargo clippy on src-tauri
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run cargo test on src-tauri
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  cross-platform:
+    name: Cross-Platform Rust & Tauri (${{ matrix.os }})
+    needs: [ui]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download built UI bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ui-e2e-bundle
+          path: ui/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            src-tauri -> src-tauri/target
+
+      - name: Setup Python for HDF5 and NumPy bridges
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements/cross-platform.txt
+
+      - name: Install cross-platform Python bridge dependencies
+        run: python -m pip install -r .github/requirements/cross-platform.txt
+
+      - name: Ensure python3 alias on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pyDir = Split-Path (Get-Command python).Source
+          if (-not (Test-Path "$pyDir\python3.exe")) {
+            Copy-Item "$pyDir\python.exe" "$pyDir\python3.exe"
+          }
+
+      - name: Run cargo clippy on workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run cargo clippy on src-tauri
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run cargo test on workspace
+        run: cargo test --locked --workspace
+
+      - name: Run cargo test on src-tauri
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  security-audit:
+    name: Supply-Chain & Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Cargo Deny (Workspace)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ./Cargo.toml
+          arguments: ""
+          command: check
+          command-arguments: advisories licenses sources
+
+      - name: Cargo Deny (Tauri Desktop)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ./src-tauri/Cargo.toml
+          arguments: ""
+          command: check
+          command-arguments: advisories licenses sources
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Audit npm dependencies
+        working-directory: ui
+        run: npm audit --audit-level=high
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements/audit.txt
+
+      - name: Audit Python dependencies & SDK
+        run: |
+          python -m pip install -r .github/requirements/audit.txt
+          for req in .github/requirements/rust.txt .github/requirements/python.txt .github/requirements/python-sdk-typed.txt .github/requirements/ui-e2e.txt .github/requirements/audit.txt; do
+            python -m pip_audit -r "$req" --progress-spinner off
+          done
+          python -m pip_audit ./python/cgs_client --progress-spinner off

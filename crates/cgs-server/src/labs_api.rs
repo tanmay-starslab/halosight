@@ -1713,7 +1713,7 @@ def run_script(action, inputs, options):
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let pid = pid.expect("slow job started");
+        let _pid = pid.expect("slow job started");
         let (code, _) = call(
             &app,
             "POST",
@@ -1728,8 +1728,8 @@ def run_script(action, inputs, options):
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
             // SAFETY: signal 0 only checks whether the pid still exists.
-            let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
-            assert!(!alive, "cancelled job left process {pid} behind");
+            let alive = unsafe { libc::kill(_pid as i32, 0) } == 0;
+            assert!(!alive, "cancelled job left process {_pid} behind");
         }
 
         // a record left "running" by a previous server process reads back as interrupted

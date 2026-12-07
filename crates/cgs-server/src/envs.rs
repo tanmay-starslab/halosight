@@ -956,22 +956,22 @@ impl EnvsManager {
     }
 
     fn root_is_safe_to_execute(&self) -> bool {
-        let Some(root) = self.root.as_deref() else {
+        let Some(_root) = self.root.as_deref() else {
             return false;
         };
         #[cfg(unix)]
-        if let Ok(mode) = dir_mode(root) {
+        if let Ok(mode) = dir_mode(_root) {
             if mode & 0o002 != 0 {
                 tracing::warn!(
                     "Ignoring world-writable environments root: {}",
-                    root.display()
+                    _root.display()
                 );
                 return false;
             }
             if self.shared && (mode & 0o020 != 0) {
                 tracing::warn!(
                     "Ignoring group-writable shared environments root: {} (expected 0750 or 2750)",
-                    root.display()
+                    _root.display()
                 );
                 return false;
             }

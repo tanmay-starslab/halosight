@@ -602,12 +602,15 @@ fn validate_cache_path_no_symlink(
     }
     let canonical_root = std::fs::canonicalize(cache_root)?;
 
-    let rel = path.strip_prefix(cache_root).map_err(|_| {
-        Error::new(
-            ErrorKind::PermissionDenied,
-            "HF cache path escapes cache root",
-        )
-    })?;
+    let rel = path
+        .strip_prefix(cache_root)
+        .or_else(|_| path.strip_prefix(&canonical_root))
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                "HF cache path escapes cache root",
+            )
+        })?;
     let file_name = rel.file_name().ok_or_else(|| {
         Error::new(ErrorKind::InvalidInput, "HF cache path has no file name")
     })?;
@@ -5650,6 +5653,40 @@ mod tests {
         assert_eq!(fin_bytes, b"HEAD_TAIL");
 
         slow_srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_cache_path_accepts_canonical_root_prefix_and_rejects_outside() {
+        let uniq = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-r25-canon-root-{uniq}"));
+        let cache_root = root.join("cache");
+        std::fs::create_dir_all(&cache_root).unwrap();
+        let canonical_root = std::fs::canonicalize(&cache_root).unwrap();
+        let meta_via_canon = canonical_root.join("cgm/.catalog.json.cgs-meta.json");
+
+        let confined = validate_cache_path_no_symlink(&cache_root, &meta_via_canon, true)
+            .expect("canonical-root-prefixed sidecar must stay confined");
+        assert!(confined.starts_with(&canonical_root));
+        write_hf_meta_confined(
+            &cache_root,
+            &confined,
+            &HfCacheMeta {
+                etag: Some("\"canon-v1\"".to_string()),
+                last_modified: None,
+            },
+        )
+        .expect("write_hf_meta_confined must accept canonicalized path");
+        let loaded = read_hf_meta_confined(&cache_root, &cache_root.join("cgm/.catalog.json.cgs-meta.json"))
+            .expect("sidecar written via canonical prefix must be readable via cache_root");
+        assert_eq!(loaded.etag.as_deref(), Some("\"canon-v1\""));
+
+        let outside = canonical_root.parent().unwrap().join("escape.json");
+        assert!(validate_cache_path_no_symlink(&cache_root, &outside, false).is_err());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

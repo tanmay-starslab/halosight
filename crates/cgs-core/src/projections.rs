@@ -374,6 +374,10 @@ pub struct ProjectionBundleResult {
     pub t_sl_global_kev: f64,
     pub maps: Vec<ProjectedMap>,
     pub elapsed_ms: f64,
+    /// Per-axis path-weighted CLOUDY LUT out-of-range clamp fractions when any requested map in
+    /// the projection bundle queries the CLOUDY ionization table (`None` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_out_of_range: Option<crate::diagnostics::LutOutOfRange>,
 }
 
 /// Scale-invariant $O(N)$ percentile limits working accurately across arbitrary physical
@@ -607,6 +611,7 @@ pub fn project_multi_messenger_maps_with(
         y500_3d: f64,
         tsl_num_global: f64,
         tsl_den_global: f64,
+        lut_acc: crate::diagnostics::LutOutOfRangeAcc,
     }
 
     let make_acc = || ThreadAcc {
@@ -617,10 +622,11 @@ pub fn project_multi_messenger_maps_with(
         y500_3d: 0.0,
         tsl_num_global: 0.0,
         tsl_den_global: 0.0,
+        lut_acc: crate::diagnostics::LutOutOfRangeAcc::new(),
     };
 
     // Pre-slice 4D CLOUDY LUT once at snapshot redshift for any requested ion / H I column maps
-    let cloudy_lut = {
+    let (cloudy_lut, uses_cloudy_lut) = {
         let mut ions = Vec::new();
         for &kind in &maps_req {
             match kind {
@@ -635,14 +641,19 @@ pub fn project_multi_messenger_maps_with(
                 _ => {}
             }
         }
+        let uses = !ions.is_empty()
+            && !(ions.as_slice() == [IonId::HI] && snapshot.hi_source() == "snapshot_x_HI");
         if ions.is_empty() {
-            None
+            (None, false)
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z,
-                cfg.ionization_model,
-                &ions,
-            ))
+            (
+                Some(crate::ionization::FixedRedshiftCloudyLut::new(
+                    z,
+                    cfg.ionization_model,
+                    &ions,
+                )),
+                uses,
+            )
         }
     };
 
@@ -983,6 +994,11 @@ pub fn project_multi_messenger_maps_with(
                 }
             }
 
+            if uses_cloudy_lut && !a.stencil.is_empty() {
+                a.lut_acc
+                    .push(vol_kpc3.cbrt(), z, nh_raw, temp_raw, z_met_raw);
+            }
+
             let vals_slice = &vals[..n_slots];
             for &(p_idx, w) in &a.stencil {
                 let dst = &mut a.grids[p_idx * n_slots..(p_idx + 1) * n_slots];
@@ -1002,6 +1018,9 @@ pub fn project_multi_messenger_maps_with(
             a.y500_3d += b.y500_3d;
             a.tsl_num_global += b.tsl_num_global;
             a.tsl_den_global += b.tsl_den_global;
+            if uses_cloudy_lut {
+                a.lut_acc.merge(b.lut_acc);
+            }
             a
         })
         .unwrap_or_else(make_acc);
@@ -1094,6 +1113,8 @@ pub fn project_multi_messenger_maps_with(
         t_sl_global_kev,
         maps: out_maps,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        lut_out_of_range: uses_cloudy_lut
+            .then(|| acc.lut_acc.finish(acc.lut_acc.is_z_outside(z))),
     }
 }
 
@@ -2343,5 +2364,43 @@ mod tests {
             err.to_ascii_lowercase().contains("budget") || err.to_ascii_lowercase().contains("limit") || err.to_ascii_lowercase().contains("exceed"),
             "unexpected budget error message: {err}"
         );
+    }
+
+    #[test]
+    fn test_projection_bundle_reports_lut_out_of_range_when_cloudy_used() {
+        let mut snap = build_uniform_slab_snapshot(6, 6, 4, 20.0, 10.0, 1e-9, 1e-9, 1e5, 0.3, 0.0);
+        snap.meta.redshift = 3.5;
+
+        // Pure non-CLOUDY projection (FRB DM) must leave lut_out_of_range as None
+        let dm_bundle = project_multi_messenger_maps(
+            &snap,
+            &ProjectionConfig {
+                maps: vec![ProjectionMapKind::FrbDm],
+                size: 32,
+                half_extent_kpc: 25.0,
+                camera: ProjectionCamera::from_view_name(&snap, "xy"),
+                ionization_model: IonizationModel::Cloudy17Fg11,
+            },
+        );
+        assert!(dm_bundle.lut_out_of_range.is_none());
+
+        // Ion column projection must report z_clamped and frac_path_nh_low == 1.0
+        let ovi_bundle = project_multi_messenger_maps(
+            &snap,
+            &ProjectionConfig {
+                maps: vec![ProjectionMapKind::IonColumn(IonId::OVI)],
+                size: 32,
+                half_extent_kpc: 25.0,
+                camera: ProjectionCamera::from_view_name(&snap, "xy"),
+                ionization_model: IonizationModel::Cloudy17Fg11,
+            },
+        );
+        let oor = ovi_bundle
+            .lut_out_of_range
+            .expect("ion projection must populate lut_out_of_range");
+        assert!(oor.z_clamped);
+        assert!((oor.frac_path_z - 1.0).abs() < 1e-5);
+        assert!((oor.frac_path_nh_low - 1.0).abs() < 1e-5);
+        assert!((oor.frac_path_any - 1.0).abs() < 1e-5);
     }
 }

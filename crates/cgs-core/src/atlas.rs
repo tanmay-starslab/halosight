@@ -1364,6 +1364,7 @@ mod tests {
                 + data_marker.len();
             let data_end = html[data_start..]
                 .find(";\n")
+                .or_else(|| html[data_start..].find(";\r\n"))
                 .map(|i| data_start + i)
                 .expect("const DATA terminator not found");
             let portal_data: serde_json::Value =

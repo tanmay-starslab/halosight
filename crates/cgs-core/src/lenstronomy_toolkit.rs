@@ -2643,6 +2643,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn r8_bridge_probe_detects_managed_dyn_python() {
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -2651,15 +2652,15 @@ mod tests {
         ));
         let bin_dir = tmp_dir.join("dyn").join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let py_path = bin_dir.join("python");
-        std::fs::write(&py_path, "#!/bin/sh\necho 1.14.3\n").unwrap();
-        #[cfg(unix)]
-        {
+        let py_path = {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&py_path).unwrap().permissions();
+            let p = bin_dir.join("python");
+            std::fs::write(&p, "#!/bin/sh\necho 1.14.3\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
             perms.set_mode(0o755);
-            std::fs::set_permissions(&py_path, perms).unwrap();
-        }
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
         let status = detect_local_lenstronomy_bridge_with_python(Some(
             py_path.to_str().unwrap(),
         ));

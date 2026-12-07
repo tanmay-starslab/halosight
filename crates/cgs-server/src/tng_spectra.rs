@@ -5125,6 +5125,8 @@ with h5py.File({:?}, "w") as f:
         assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
 
         // Non-HDF5 local file rejected
+        let non_hdf5_file = cache_dir.join("not_hdf5.txt");
+        std::fs::write(&non_hdf5_file, "plain text").unwrap();
         let r2 = app
             .clone()
             .oneshot(
@@ -5132,7 +5134,9 @@ with h5py.File({:?}, "w") as f:
                     .method("POST")
                     .uri("/api/tng/spectra/load-local")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({"path": "/etc/passwd"}).to_string()))
+                    .body(Body::from(
+                        json!({"path": non_hdf5_file.to_string_lossy()}).to_string(),
+                    ))
                     .unwrap(),
             )
             .await

@@ -1745,6 +1745,9 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
                 .get("uvb_warning")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string),
+            lut_out_of_range: body
+                .get("lut_out_of_range")
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
         };
         let bytes = cgs_core::maps::export_field_map_fits(&field_map);
         std::fs::write(path, &bytes).map_err(|e| {
@@ -1950,12 +1953,15 @@ impl PrivateTempDir {
                 ^ attempt;
             let candidate = base.join(format!("{prefix}{pid}-{hash:016x}"));
 
-            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
             match builder.create(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -3277,8 +3283,7 @@ fn build_pianistpy_request(
     Ok(req)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn cli_entry() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) if e.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
@@ -3294,7 +3299,18 @@ async fn main() -> ExitCode {
         Err(e) => e.exit(),
     };
     let json_mode = cli.wants_json();
-    match run(cli).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to initialize async runtime: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match rt.block_on(Box::pin(run(cli))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let code: u8 = match err {
@@ -3314,6 +3330,22 @@ async fn main() -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+fn main() -> ExitCode {
+    // Windows defaults the main OS thread stack to 1 MiB, which overflows in debug builds
+    // when parsing `Commands` and driving the multi-subcommand async dispatch future.
+    #[cfg(windows)]
+    {
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("cgs-main".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(cli_entry)
+        {
+            return handle.join().unwrap_or_else(|_| ExitCode::from(1));
+        }
+    }
+    cli_entry()
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {

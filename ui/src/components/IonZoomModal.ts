@@ -70,6 +70,7 @@ import {
   type OffscreenStaticLayer,
   type RafScheduler,
 } from '../utils/canvasPerf';
+import { formatLutOutOfRangeAxes } from '../lib/lutClampNotice';
 import type {
   IonSpectrum,
   SightlineAnomalyFlag,
@@ -4976,8 +4977,16 @@ export class IonZoomModal {
         spec.ionId.toLowerCase().includes(a.ion.toLowerCase()),
     );
     const isSynthCap = Boolean(cap && /^synthetic$/i.test(cap.snapshot_format));
+    const lutAxes = cap ? formatLutOutOfRangeAxes(cap.lut_out_of_range) : [];
+    const lutTip = cap
+      ? lutAxes.length > 0
+        ? `${((cap.lut_out_of_range?.frac_path_any ?? cap.lut_clamped_fraction) * 100).toFixed(1)}% path (${lutAxes.join(', ')})`
+        : cap.lut_z_clamped
+          ? `${(cap.lut_clamped_fraction * 100).toFixed(1)}% (z-clamped)`
+          : `${(cap.lut_clamped_fraction * 100).toFixed(1)}%`
+      : '';
     const provTag = cap
-      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)} | CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
+      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)} | CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${escapeHtml(lutTip)}">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
       : '';
     const anomalyTag =
       matchingAnomalies.length > 0

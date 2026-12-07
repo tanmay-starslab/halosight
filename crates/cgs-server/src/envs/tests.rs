@@ -238,9 +238,10 @@ fn a_toolkit_runs_in_its_group_env_only_once_installed() {
     let py = |id: &str| m.managed_python_for_toolkit(id);
     assert_eq!(py("linetools"), None, "not installed");
     let name = format!("{}-{}", lock_hash("a"), lock_hash("b"));
-    let env = root.join("envs/cgm").join(&name);
+    let group_dir = root.join("envs").join("cgm");
+    let env = group_dir.join(&name);
     std::fs::create_dir_all(venv_python(&env).parent().unwrap()).unwrap();
-    std::fs::write(root.join("envs/cgm/current"), &name).unwrap();
+    std::fs::write(group_dir.join("current"), &name).unwrap();
     assert_eq!(py("linetools"), None, "no interpreter yet");
     std::fs::write(venv_python(&env), "").unwrap();
     assert_eq!(py("linetools.lists"), Some(("cgm", venv_python(&env))));
@@ -607,6 +608,7 @@ fn uv_pins_cover_every_desktop_target_with_a_sha256() {
     assert_eq!(uv_pin_for("1.0\nnot-hex  uv-x.zip\n", "uv-x.zip"), None);
 }
 
+#[cfg(unix)]
 fn test_pin(bytes: &[u8], asset: &str, url: String) -> UvPin {
     UvPin {
         version: "9.9.9".into(),

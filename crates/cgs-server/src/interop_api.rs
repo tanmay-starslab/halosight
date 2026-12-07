@@ -181,6 +181,10 @@ pub struct TridentLoadResponse {
     pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
     pub multi_messenger: MultiMessengerIntegrals,
+    pub lut_clamped_fraction: f32,
+    pub lut_z_clamped: bool,
+    pub lut_out_of_range: cgs_core::LutOutOfRange,
+    pub anomalies: Vec<cgs_core::AnomalyFlag>,
 }
 
 /// `POST /api/trident/load-lightray`
@@ -285,6 +289,19 @@ pub async fn trident_load_lightray_handler(
         let redshift = payload.redshift;
 
         let rc = trident_lightray_to_raycast(&payload, model)?;
+        let mut lut_acc = cgs_core::LutOutOfRangeAcc::new();
+        let fallback_z = lut_acc.is_z_outside(redshift);
+        for cell in &rc.samples {
+            lut_acc.push(cell.dl_kpc, redshift, cell.nh_cm3, cell.temp_k, cell.z_zsun);
+        }
+        let lut_clamped_fraction = lut_acc.cell_clamped_fraction(fallback_z);
+        let lut_out_of_range = lut_acc.finish(fallback_z);
+        let lut_z_clamped = lut_out_of_range.z_clamped;
+        let anomalies: Vec<cgs_core::AnomalyFlag> =
+            cgs_core::lut_boundary_anomaly(&lut_out_of_range, lut_clamped_fraction, model)
+                .into_iter()
+                .collect();
+
         let t_voigt = Instant::now();
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
         let spectra = attach_kinematics(raw_spectra, &synthesis);
@@ -308,6 +325,10 @@ pub async fn trident_load_lightray_handler(
             los_profile: rc.los_profile,
             spectra,
             multi_messenger: rc.multi_messenger,
+            lut_clamped_fraction,
+            lut_z_clamped,
+            lut_out_of_range,
+            anomalies,
         })
     })
     .await;
@@ -933,6 +954,51 @@ mod tests {
         assert_eq!(json["spectra"].as_array().unwrap().len(), 16);
         assert_eq!(json["los_profile"].as_array().unwrap().len(), 5);
         assert!(json["column_densities_cm2"][11].as_f64().unwrap() > 1e14);
+        assert_eq!(json["lut_z_clamped"], false);
+        assert_eq!(json["lut_out_of_range"]["z_clamped"], false);
+        assert_eq!(json["lut_out_of_range"]["frac_path_any"], 0.0);
+        assert!(json["anomalies"].as_array().unwrap().is_empty());
+
+        // 1b. Out-of-range redshift + low-nH Trident LightRay must report lut_out_of_range & anomaly
+        let clamped_body = serde_json::json!({
+            "payload": {
+                "source_path": "clamped_ray.h5",
+                "layout": "trident_grid",
+                "redshift": 3.6,
+                "dl_kpc": [8.0, 2.0],
+                "nh_cm3": [1e-9, 1e-3],
+                "temp_k": [1e5, 1e5],
+                "z_zsun": [0.3, 0.3],
+                "v_los_kms": [0.0, 10.0],
+                "precomputed_ions": {}
+            },
+            "model": "c17-fg11"
+        });
+        let resp_clamped = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/trident/load-lightray")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(clamped_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clamped.status(), StatusCode::OK);
+        let cb = resp_clamped.into_body().collect().await.unwrap().to_bytes();
+        let cj: serde_json::Value = serde_json::from_slice(&cb).unwrap();
+        assert_eq!(cj["lut_z_clamped"], true);
+        assert_eq!(cj["lut_out_of_range"]["z_clamped"], true);
+        assert!((cj["lut_out_of_range"]["frac_path_nh_low"].as_f64().unwrap() - 0.8).abs() < 1e-5);
+        assert!((cj["lut_out_of_range"]["frac_path_any"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!(cj["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "LutBoundaryClamped"));
 
         // 2. Loading from a local .json file must expose only the filename in `source`
         let filename = format!(

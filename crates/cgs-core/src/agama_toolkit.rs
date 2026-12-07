@@ -1917,8 +1917,8 @@ pub fn resolve_agama_python_candidates_from_env(
             push_unique(base.to_string_lossy().into_owned());
             continue;
         }
-        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
-            let candidate = base.join(rel);
+        for (dir, exe) in [("bin", "python3"), ("bin", "python"), ("Scripts", "python.exe")] {
+            let candidate = base.join(dir).join(exe);
             if candidate.is_file() {
                 push_unique(candidate.to_string_lossy().into_owned());
                 break;
