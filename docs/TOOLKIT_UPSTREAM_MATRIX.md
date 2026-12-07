@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  20 toolkits (`camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `phoebe`, `ppxf`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.
+  22 toolkits (`bagpipes`, `camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `phoebe`, `ppxf`, `prospector`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -26,7 +26,7 @@ installed and are not verified.
 | agama | not installed | native Rust | dynamics agama orbit | builtin_preview |
 | arepo-sublink | not installed | native Rust | none | - |
 | athena | not installed | native Rust | none | - |
-| bagpipes | bagpipes 1.4.1 | native Rust | sed bagpipes | builtin_preview |
+| bagpipes | bagpipes 1.4.1 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | sed bagpipes | builtin_preview |
 | camb-class | camb 2.0.5 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | cosmo_igm camb-class | upstream (2.0.5) |
 | cigale | not installed | native Rust | none | - |
 | cloudy | not installed | native Rust | rt cloudy | builtin_preview |
@@ -51,7 +51,7 @@ installed and are not verified.
 | pianistpy | pianistpy 1.0.2 | native Rust | none | - |
 | powderday | not installed | native Rust | rt powderday | builtin_preview |
 | ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
-| prospector | astro-prospector 1.4.1 | native Rust | sed prospector | builtin_preview |
+| prospector | astro-prospector 1.4.1 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | sed prospector | builtin_preview |
 | pyigm | not installed | native Rust or upstream (JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | cosmo_igm pyigm | analytical_preview |
 | pynbody-tangos | pynbody 2.8.0 | native Rust | wave3d pynbody | analytical_preview |
 | pyneb | PyNeb 1.1.32 | native Rust or upstream (observed `external_pyneb`) | rt pyneb | upstream (1.1.32) |
@@ -84,6 +84,7 @@ Installed here but the workbench route did not execute it:
 
 Endpoint upstream conditions:
 
+- bagpipes: `upstream_bagpipes (<ver>)` via `POST /api/toolkits/bagpipes/upstream` or `POST /api/toolkits/bagpipes/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/lib.rs`, `scripts/upstream_bagpipes_prospector_worker.py`)
 - camb-class: `engine_mode="upstream"` via `POST /api/toolkits/camb-class/upstream` or `POST /api/toolkits/camb-class/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/camb_class_toolkit_api.rs`)
 - colossus: `upstream_colossus (<ver>)` via `POST /api/toolkits/colossus/upstream` or `POST /api/toolkits/colossus/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/colossus_toolkit_api.rs`)
 - dsps: `upstream_dsps (<ver>)` via `POST /api/toolkits/dsps/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/dsps_toolkit_api.rs`, `scripts/upstream_dsps_worker.py`)
@@ -97,6 +98,7 @@ Endpoint upstream conditions:
 - linetools: `upstream_linetools (<ver>)` via `POST /api/toolkits/linetools/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/linetools_toolkit_api.rs`, `scripts/upstream_spec_worker.py`)
 - phoebe: `engine_used="upstream_phoebe"` / `engine_mode="upstream"` via `POST /api/toolkits/phoebe/run` when `phoebe` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/phoebe_toolkit_api.rs`)
 - ppxf: `engine_mode="upstream"` via `POST /api/toolkits/ppxf/run` when `ppxf` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lib.rs`)
+- prospector: `upstream_prospector (<ver>)` via `POST /api/toolkits/prospector/upstream` or `POST /api/toolkits/prospector/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/lib.rs`, `scripts/upstream_bagpipes_prospector_worker.py`)
 - pyigm: `upstream_pyigm (<ver>)` via `POST /api/toolkits/pyigm/upstream` or `POST /api/toolkits/pyigm/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/pyigm_toolkit_api.rs`)
 - pyneb: `external_pyneb` when PyNeb is installed and mode is `external_pyneb` / `Upstream` (`crates/cgs-server/src/pyneb_toolkit_api.rs`)
 - radex: `engine_used="upstream_pythonradex"` / `engine_mode="upstream"` via `POST /api/toolkits/radex/run` when `pythonradex` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/radex_toolkit_api.rs`)

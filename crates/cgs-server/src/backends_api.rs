@@ -46,6 +46,8 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "msaexp",
     "grizli",
     "ppxf",
+    "bagpipes",
+    "prospector",
     "dsps",
     "lenstronomy",
     "phoebe",
@@ -1624,25 +1626,27 @@ mod tests {
         assert_eq!(yt_after.engine, "builtin_rust");
 
         // An installed package with no execution path is never reported as the upstream engine.
-        let mut bagpipes_resp = yt_overlaid;
-        bagpipes_resp
+        let mut mesa_resp = yt_overlaid;
+        mesa_resp
             .packages
             .iter_mut()
-            .find(|p| p.id == "bagpipes")
+            .find(|p| p.id == "mesa")
             .unwrap()
             .installed = true;
-        let mut bagpipes_modes = BTreeMap::new();
-        bagpipes_modes.insert("bagpipes".to_string(), BackendExecutionMode::Upstream);
-        let bagpipes_overlaid = apply_modes_overlay(bagpipes_resp, &bagpipes_modes);
-        let bagpipes = bagpipes_overlaid
+        let mut mesa_modes = BTreeMap::new();
+        mesa_modes.insert("mesa".to_string(), BackendExecutionMode::Upstream);
+        let mesa_overlaid = apply_modes_overlay(mesa_resp, &mesa_modes);
+        let mesa = mesa_overlaid
             .packages
             .iter()
-            .find(|p| p.id == "bagpipes")
+            .find(|p| p.id == "mesa")
             .unwrap();
-        assert!(!bagpipes.upstream_exec);
-        assert_eq!(bagpipes.effective_mode, "preview");
-        assert_eq!(bagpipes.engine, "builtin_rust");
+        assert!(!mesa.upstream_exec);
+        assert_eq!(mesa.effective_mode, "preview");
+        assert_eq!(mesa.engine, "builtin_rust");
         assert!(UPSTREAM_EXEC_BACKENDS.contains(&"ppxf"));
+        assert!(UPSTREAM_EXEC_BACKENDS.contains(&"bagpipes"));
+        assert!(UPSTREAM_EXEC_BACKENDS.contains(&"prospector"));
         assert!(UPSTREAM_EXEC_BACKENDS
             .iter()
             .all(|id| is_known_backend_id(id)));

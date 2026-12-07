@@ -8025,6 +8025,89 @@ with h5py.File(path, "w") as f:
     }
 
     #[tokio::test]
+    async fn test_bagpipes_upstream_route_and_prefer_upstream_provenance() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-bagpipes-upstream");
+        let app = build_router(state);
+
+        // Non-object payload rejected on /upstream
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/bagpipes/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("[1,2,3]"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let bad_bytes = bad.into_body().collect().await.unwrap().to_bytes();
+        let bad_json: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert_eq!(bad_json["ok"], false);
+        assert_eq!(bad_json["engine_mode"], "analytical_preview");
+
+        // Valid /upstream call reports honest provenance (upstream if installed, else analytical_preview 400)
+        let up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/bagpipes/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "redshift": 1.0, "sfh_kind": "dblplaw" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let up_status = up.status();
+        let up_bytes = up.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+        if up_status == StatusCode::OK {
+            assert_eq!(up_json["ok"], true);
+            assert_eq!(up_json["engine_mode"], "upstream");
+            assert!(up_json["engine_used"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("upstream_bagpipes"));
+        } else {
+            assert_eq!(up_status, StatusCode::BAD_REQUEST);
+            assert_eq!(up_json["ok"], false);
+            assert_eq!(up_json["engine_mode"], "analytical_preview");
+        }
+
+        // /run with prefer_upstream=true in Auto mode succeeds with honest engine_mode
+        let run_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/bagpipes/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset_id": "quiescent_z1",
+                            "prefer_upstream": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_bytes = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let run_json: serde_json::Value = serde_json::from_slice(&run_bytes).unwrap();
+        let mode = run_json["engine_mode"].as_str().unwrap_or("");
+        assert!(
+            mode == "upstream" || mode == "analytical_preview",
+            "unexpected bagpipes engine_mode: {mode}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_xspec_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-xspec");
         let app = build_router(state);
@@ -8894,6 +8977,87 @@ with h5py.File(path, "w") as f:
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let parsed: cgs_core::ProspectorRunResponse = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.photometry.iter().filter(|b| b.is_observed).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_prospector_upstream_route_and_prefer_upstream_provenance() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-prospector-upstream");
+        let app = build_router(state);
+
+        // Non-object payload rejected on /upstream
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("[1,2,3]"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let bad_bytes = bad.into_body().collect().await.unwrap().to_bytes();
+        let bad_json: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert_eq!(bad_json["ok"], false);
+        assert_eq!(bad_json["engine_mode"], "analytical_preview");
+
+        // Valid /upstream call reports honest provenance (upstream if installed, else analytical_preview 400)
+        let up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "redshift": 0.7, "sfh_model": "continuity_nonparametric" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let up_status = up.status();
+        let up_bytes = up.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+        if up_status == StatusCode::OK {
+            assert_eq!(up_json["ok"], true);
+            assert_eq!(up_json["engine_mode"], "upstream");
+            assert!(up_json["engine_used"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("upstream_prospector"));
+        } else {
+            assert_eq!(up_status, StatusCode::BAD_REQUEST);
+            assert_eq!(up_json["ok"], false);
+            assert_eq!(up_json["engine_mode"], "analytical_preview");
+        }
+
+        // /run with prefer_upstream=true in Auto mode succeeds with honest engine_mode
+        let run_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "highz_starburst",
+                            "prefer_upstream": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_bytes = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let run_json: serde_json::Value = serde_json::from_slice(&run_bytes).unwrap();
+        assert_eq!(run_json["toolkit_id"], "prospector");
+        let mode = run_json["engine_mode"].as_str().unwrap_or("");
+        assert!(!mode.is_empty());
     }
 
     #[tokio::test]

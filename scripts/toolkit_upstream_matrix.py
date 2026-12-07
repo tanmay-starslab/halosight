@@ -43,6 +43,7 @@ TOOLKITS = {
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
+    "bagpipes": "upstream_bagpipes (<ver>) via POST /api/toolkits/bagpipes/upstream or POST /api/toolkits/bagpipes/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_bagpipes_prospector_worker.py)",
     "camb-class": "engine_mode=\"upstream\" via POST /api/toolkits/camb-class/upstream or POST /api/toolkits/camb-class/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
     "colossus": "upstream_colossus (<ver>) via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
     "dsps": "upstream_dsps (<ver>) via POST /api/toolkits/dsps/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dsps_worker.py)",
@@ -56,6 +57,7 @@ ENDPOINT_UPSTREAM = {
     "linetools": "upstream_linetools (<ver>) via POST /api/toolkits/linetools/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_spec_worker.py)",
     "phoebe": "engine_used=\"upstream_phoebe\" / engine_mode=\"upstream\" via POST /api/toolkits/phoebe/run when phoebe is installed and engine_mode is auto or upstream (scripts/upstream_phoebe_worker.py)",
     "ppxf": "engine_mode=\"upstream\" via POST /api/toolkits/ppxf/run when ppxf is installed and engine_mode is auto or upstream (scripts/upstream_ppxf_worker.py)",
+    "prospector": "upstream_prospector (<ver>) via POST /api/toolkits/prospector/upstream or POST /api/toolkits/prospector/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_bagpipes_prospector_worker.py)",
     "pyigm": "upstream_pyigm (<ver>) via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream / external_pyneb (crates/cgs-server/src/pyneb_toolkit_api.rs)",
     "radex": "engine_used=\"upstream_pythonradex\" / engine_mode=\"upstream\" via POST /api/toolkits/radex/run when pythonradex is installed and engine_mode is auto or upstream (scripts/upstream_radex_worker.py)",
@@ -186,6 +188,7 @@ def _endpoints(server: str) -> dict:
     keep = [i for i, w in enumerate(full["wave_a"]) if 1530.0 <= w < 1560.0]  # stay under the point cap
     spec = {k: [full[k][i] for i in keep] for k in ("wave_a", "flux", "err")}
     bodies = {
+        "bagpipes": {"prefer_upstream": True},
         "camb-class": {"prefer_upstream": True},
         "colossus": {"prefer_upstream": True},
         "dsps": {"prefer_upstream": True},
@@ -198,6 +201,7 @@ def _endpoints(server: str) -> dict:
         "linetools": {"prefer_upstream": True},
         "phoebe": {"engine_mode": "auto"},
         "ppxf": {"engine_mode": "auto"},
+        "prospector": {"prefer_upstream": True},
         "pyigm": {"prefer_upstream": True},
         "pyneb": {"engine_mode": "external_pyneb"},
         "radex": {"engine_mode": "auto"},
