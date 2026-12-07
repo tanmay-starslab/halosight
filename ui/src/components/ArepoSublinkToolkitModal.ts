@@ -409,6 +409,7 @@ export class ArepoSublinkToolkitModal {
             </div>
           </div>
           <div class="arepo-header-actions">
+            <span class="arepo-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical Voronoi and merger-tree preview; switches to Real Upstream when illustris_python executes">Analytical Preview</span>
             <button type="button" class="arepo-btn arepo-btn-primary" data-action="download-param">Export param_arepo.txt</button>
             <button type="button" class="arepo-btn" data-action="download-sublink">Export run_sublink.py</button>
             <button type="button" class="arepo-btn" data-action="copy-bibtex">Copy BibTeX</button>
@@ -938,6 +939,11 @@ export class ArepoSublinkToolkitModal {
           : 'illustris_python offline';
         el.textContent = `${prov.modeLabel} | ${arepoTag} | ${pyTag}`;
       }
+      const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+      if (pillEl) {
+        pillEl.textContent = 'Analytical Preview';
+        pillEl.dataset.tooltip = prov.tooltip;
+      }
       this.realBridge?.setProvenance({
         upstreamExecuted: false,
         upstreamDetected: anyUpstream,
@@ -1017,6 +1023,10 @@ export class ArepoSublinkToolkitModal {
         if (statusEl) {
           statusEl.textContent = `Upstream | illustris_python${ver ? ` ${ver}` : ''} executed groupcat.${method}`;
         }
+        const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+        if (pillEl) {
+          pillEl.textContent = `Real Upstream (illustris_python${ver ? ` ${ver}` : ''})`;
+        }
         if (resultEl) {
           const preview =
             typeof finalPayload.result === 'string'
@@ -1079,6 +1089,28 @@ export class ArepoSublinkToolkitModal {
       const data = (await res.json()) as ArepoSublinkResponse;
       if (!this.openFlag || seq !== this.reqSeq) return;
       this.lastResponse = data;
+      const anyUpstream = Boolean(
+        this.lastStatus?.arepo_available || this.lastStatus?.illustris_python_available,
+      );
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: 'AREPO / illustris_python',
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion:
+          this.lastStatus?.illustris_python_version ?? this.lastStatus?.arepo_version ?? null,
+        envGroup: 'cgm',
+      });
+      const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+      if (pillEl) {
+        pillEl.textContent = 'Analytical Preview';
+        pillEl.dataset.tooltip = prov.tooltip;
+      }
+      this.realBridge?.setProvenance({
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion:
+          this.lastStatus?.illustris_python_version ?? this.lastStatus?.arepo_version ?? null,
+      });
       this.renderKpis(data);
       this.renderMergersTable(data);
       this.renderExportPreview();

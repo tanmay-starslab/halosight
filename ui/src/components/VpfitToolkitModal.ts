@@ -216,6 +216,21 @@ function ensureVpfitStyles(): void {
   font-size: var(--fs-xs);
   color: var(--text-muted);
 }
+.vpfit-provenance-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.28);
+  color: #e0f2fe;
+  white-space: nowrap;
+}
+[data-theme="light"] .vpfit-provenance-badge {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
+}
 .vpfit-controls {
   display: flex;
   align-items: center;
@@ -563,6 +578,7 @@ export class VpfitToolkitModal {
         <header class="vpfit-header">
           <div class="vpfit-title-group">
             <h2 id="vpfit-modal-title" class="vpfit-title">VPFIT / VoigtFit Absorber Studio</h2>
+            <span class="vpfit-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical Voigt profile preview; switches to Real Upstream when VoigtFit executes">Analytical Preview</span>
             <span class="vpfit-cite-tag">Carswell &amp; Webb (2014) | Krogager (2018)</span>
           </div>
           <div class="vpfit-controls">
@@ -1126,6 +1142,11 @@ export class VpfitToolkitModal {
 
   private syncEngineButtons(): void {
     const prov = this.currentProvenance();
+    const pill = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pill) {
+      pill.textContent = prov.mode === 'upstream' ? prov.badgeText : 'Analytical Preview';
+      pill.dataset.tooltip = prov.tooltip;
+    }
     const installBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-install-env]');
     const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-run-upstream]');
     if (installBtn) {

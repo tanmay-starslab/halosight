@@ -219,6 +219,19 @@ pub mod cosmo_igm_upstream {
         packages: HashMap<String, Option<String>>,
     }
 
+    /// Pass Python's `-I` (isolated mode) only when running inside a HaloSight-managed `uv`
+    /// virtualenv (`managed_group.is_some()`). When falling back to the host interpreter
+    /// (`managed_group.is_none()`), omit `-I` so user site-packages (`pip install --user`,
+    /// common on shared/HPC clusters) remain discoverable — matching `envs::isolate_managed_python`,
+    /// `backends_api`, and `trident_yt_api::detect_local_engine_status_for_python_async`.
+    fn python_isolation_args(managed_group: Option<&str>) -> &'static [&'static str] {
+        if managed_group.is_some() {
+            &["-I"]
+        } else {
+            &[]
+        }
+    }
+
     /// Probe a set of Python packages inside the toolkit's managed `uv` environment (or the
     /// fallback server interpreter when no managed env is installed yet). Never exposes host paths.
     pub async fn probe_managed_packages(
@@ -249,11 +262,13 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         );
 
         let mut cmd = tokio::process::Command::new(&python_exe);
-        cmd.args(["-I", "-c", &probe_code])
+        cmd.args(python_isolation_args(managed_group))
+            .args(["-c", &probe_code])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        crate::upstream_runner::configure_sanitized_python_env(&mut cmd);
         crate::envs::isolate_managed_python(&mut cmd, managed_group);
 
         let parsed: Option<RawProbeOutput> = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await
@@ -343,7 +358,7 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             .toolkit_python(toolkit_id, crate::resolve_python_executable);
 
         let mut cmd = tokio::process::Command::new(&python_exe);
-        cmd.arg("-I")
+        cmd.args(python_isolation_args(managed_group))
             .arg(&script)
             .args(["--toolkit", toolkit_id])
             .stdin(Stdio::piped())
@@ -570,7 +585,7 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             .toolkit_python(toolkit_id, crate::resolve_python_executable);
 
         let mut cmd = tokio::process::Command::new(&python_exe);
-        cmd.arg("-I")
+        cmd.args(python_isolation_args(managed_group))
             .arg(&script)
             .args(extra_args)
             .stdin(Stdio::piped())
@@ -955,6 +970,13 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 "nonexistent package must probe as None"
             );
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn python_isolation_args_only_isolates_managed_uv_envs() {
+            assert_eq!(super::python_isolation_args(Some("cgm")), &["-I"]);
+            assert_eq!(super::python_isolation_args(Some("sed")), &["-I"]);
+            assert!(super::python_isolation_args(None).is_empty());
         }
 
         #[test]

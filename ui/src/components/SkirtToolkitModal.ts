@@ -442,6 +442,7 @@ export class SkirtToolkitModal {
   private kpiStripEl!: HTMLElement;
   private hoverReadoutEl!: HTMLElement;
   private statusEl!: HTMLElement;
+  private provenancePillEl!: HTMLElement;
   private engineStatusEl!: HTMLElement;
   private realBridge: RealDataBridgeBarHandle | null = null;
   private codePreEl!: HTMLElement;
@@ -532,7 +533,7 @@ export class SkirtToolkitModal {
         <header class="skirt-header">
           <div class="skirt-title-row">
             <h2 class="skirt-title">SKIRT / RADMC-3D 3D Dust Radiative Transfer</h2>
-            <span class="skirt-badge">SKIRT 9 / RADMC-3D</span>
+            <span class="skirt-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical 3D dust RT preview; switches to Real Upstream when local RADMC-3D runs">Analytical Preview</span>
             <span class="skirt-val" data-role="status">Ready</span>
           </div>
           <div class="skirt-header-actions">
@@ -699,7 +700,7 @@ export class SkirtToolkitModal {
               </div>
             </div>
             <div class="skirt-pane" data-pane="export">
-              <div class="skirt-hover-bar" data-role="engine-status">Native Rust 3D RT preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
+              <div class="skirt-hover-bar" data-role="engine-status">Analytical Preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
               <div class="skirt-code-bar">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   <button type="button" class="skirt-btn" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
@@ -723,6 +724,7 @@ export class SkirtToolkitModal {
     this.kpiStripEl = this.el.querySelector('[data-role="kpi-strip"]') as HTMLElement;
     this.hoverReadoutEl = this.el.querySelector('[data-role="hover-readout"]') as HTMLElement;
     this.statusEl = this.el.querySelector('[data-role="status"]') as HTMLElement;
+    this.provenancePillEl = this.el.querySelector('[data-role="provenance-pill"]') as HTMLElement;
     this.engineStatusEl = this.el.querySelector('[data-role="engine-status"]') as HTMLElement;
     this.codePreEl = this.el.querySelector('[data-role="code-pre"]') as HTMLElement;
     this.optCanvas = this.el.querySelector('[data-canvas="optical"]') as HTMLCanvasElement;
@@ -1215,11 +1217,21 @@ export class SkirtToolkitModal {
       const noteSuffix = this.upstreamRunNote ? ` | ${this.upstreamRunNote}` : '';
       this.engineStatusEl.textContent =
         `${prov.modeLabel} | ${skirtTag} | ${radmcTag}${noteSuffix}`;
+      if (this.provenancePillEl) {
+        this.provenancePillEl.textContent = this.upstreamExecuted
+          ? `Real Upstream (${this.upstreamVersion ?? 'RADMC-3D'})`
+          : 'Analytical Preview';
+        this.provenancePillEl.dataset.tooltip = prov.tooltip;
+      }
       this.realBridge?.setProvenance({
         upstreamExecuted: this.upstreamExecuted,
         upstreamDetected: anyCli,
         upstreamVersion: this.upstreamVersion,
       });
+    } else if (this.provenancePillEl) {
+      this.provenancePillEl.textContent = this.upstreamExecuted
+        ? `Real Upstream (${this.upstreamVersion ?? 'RADMC-3D'})`
+        : 'Analytical Preview';
     }
   }
 
