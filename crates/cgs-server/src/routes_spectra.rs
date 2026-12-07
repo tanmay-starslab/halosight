@@ -1572,6 +1572,12 @@ fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
             ));
         }
     }
+    if !synth.redshift.is_finite() || synth.redshift < 0.0 {
+        return Err(format!(
+            "synthesis.redshift must be a finite non-negative number, got {}",
+            synth.redshift
+        ));
+    }
     Ok(())
 }
 
@@ -2869,7 +2875,7 @@ pub(crate) async fn spectrum_get_handler(
         synth.resolving_power = Some(r);
     }
     synth.lsf = q.lsf;
-    if let Some(z) = q.z_obs.filter(|v| v.is_finite() && *v >= 0.0) {
+    if let Some(z) = q.z_obs {
         synth.redshift = z;
     }
     if let Some(snr) = q.snr {

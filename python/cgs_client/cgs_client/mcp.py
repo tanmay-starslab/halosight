@@ -408,10 +408,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "halosight_grizli_run": {
         "name": "halosight_grizli_run",
         "description": (
-            "Run HaloSight's synthetic slitless grism forward model (not upstream grizli) for JWST "
-            "NIRISS/NIRCam WFSS & HST WFC3: multi-PA 2D beams, contamination subtraction, template p(z) "
-            "fit and line fluxes measured from the fit, plus a run_grizli.py export, via "
-            "POST /api/toolkits/grizli/run."
+            "Run grizli slitless grism redshift & line analysis via POST /api/toolkits/grizli/run. "
+            "Supply a confined *.beams.fits path (`beams_fits_path`) to execute real upstream grizli "
+            "(multifit.MultiBeam + fit_redshift); omit it to run HaloSight's Analytical Preview "
+            "(synthetic multi-PA grism forward model) with a run_grizli.py export."
         ),
         "read_only": True,
         "requires_confirmation": False,
@@ -419,6 +419,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "input_schema": {
             "type": "object",
             "properties": {
+                "beams_fits_path": {
+                    "type": "string",
+                    "description": "Optional confined server path to a *.beams.fits file for real upstream grizli MultiBeam execution.",
+                },
                 "preset_id": {"type": "string", "description": "Preset ID (niriss_glass_z185, nircam_fresco_z52, nircam_eiger_z61, hst_wfc3_g141_z135)."},
                 "grism": {
                     "type": "string",

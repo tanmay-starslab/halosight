@@ -687,3 +687,69 @@ test('R33: parsePopoutWindowFromSearch, resolvePopoutWindowRoute, and buildMainW
   assert.equal(parsed.searchParams.get('theme'), 'dark');
   assert.equal(parsed.hash, '#s=1');
 });
+
+test('R18: popOut and popOutToolkit treat WebView2 null return as opened in Tauri runtime without blocking browser detection', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    const router = new WorkspaceRouter({ initialWorkspace: 'cgm', autoConnect: false });
+
+    // 1. Standard browser: window.open returning null means pop-up blocked.
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        href: 'http://127.0.0.1:8787/',
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        search: '',
+        hash: '',
+      },
+      open: () => null,
+    };
+    assert.equal(router.popOut('spectra').opened, false);
+    assert.equal(router.popOutToolkit('cloudy').opened, false);
+
+    // 2. Windows WebView2 Tauri runtime (http://tauri.localhost + __TAURI_INTERNALS__):
+    //    window.open returns null synchronously due to wry GetDeferral, but pop-out opens.
+    (globalThis as { window?: unknown }).window = {
+      __TAURI_INTERNALS__: {},
+      location: {
+        href: 'http://tauri.localhost/',
+        protocol: 'http:',
+        hostname: 'tauri.localhost',
+        search: '',
+        hash: '',
+      },
+      open: () => null,
+    };
+    const wsRes = router.popOut('spectra');
+    assert.equal(wsRes.opened, true);
+    assert.equal(new URL(wsRes.url).searchParams.get('workspace'), 'spectra');
+    assert.equal(new URL(wsRes.url).searchParams.get('popout'), '1');
+
+    const tkRes = router.popOutToolkit('cloudy');
+    assert.equal(tkRes.opened, true);
+    assert.equal(new URL(tkRes.url).searchParams.get('toolkit'), 'cloudy');
+
+    // 3. Throwing window.open still reports opened: false even in Tauri runtime.
+    (globalThis as { window?: unknown }).window = {
+      __TAURI_INTERNALS__: {},
+      location: {
+        href: 'http://tauri.localhost/',
+        protocol: 'http:',
+        hostname: 'tauri.localhost',
+        search: '',
+        hash: '',
+      },
+      open: () => {
+        throw new Error('blocked');
+      },
+    };
+    assert.equal(router.popOut('spectra').opened, false);
+    assert.equal(router.popOutToolkit('cloudy').opened, false);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});

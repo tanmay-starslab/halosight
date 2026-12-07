@@ -2265,6 +2265,21 @@ def _patch_cigale_ini(
     return "\n".join(out_lines) + "\n", analysis_method
 
 
+_CIGALE_METRIC_PREFIXES = (
+    "best.",
+    "bayes.",
+    "sfh.",
+    "stellar.",
+    "dust.",
+    "agn.",
+    "attenuation.",
+    "nebular.",
+    "radio.",
+    "universe.",
+    "xray.",
+)
+
+
 def _extract_cigale_outputs(out_dir: str) -> tuple[dict[str, Any], list[dict[str, float]], list[dict[str, Any]]]:
     """Read real upstream pcigale results from `out/results.fits` and `out/*_best_model.fits`."""
     metrics: dict[str, Any] = {}
@@ -2287,7 +2302,7 @@ def _extract_cigale_outputs(out_dir: str) -> tuple[dict[str, Any], list[dict[str
                         val = val.item()
                     if isinstance(val, (int, float)) and math.isfinite(float(val)):
                         fval = float(val)
-                        if col.startswith("best.") or col.startswith("bayes."):
+                        if col.startswith(_CIGALE_METRIC_PREFIXES):
                             metrics[col] = fval
                         elif "." in col and not col.endswith("_err"):
                             photometry.append({"band": col, "f_nu_mjy": fval})

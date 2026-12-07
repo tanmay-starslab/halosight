@@ -348,3 +348,10 @@ def test_raycast_two_point_populates_full_synthesis_config_and_validates() -> No
             }
         )
         assert err is not None and err["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+
+def test_grizli_mcp_tool_exposes_upstream_beams_fits_path() -> None:
+    tool = mcp.BRIDGE_TOOL_SPECS["halosight_grizli_run"]
+    props = tool["input_schema"]["properties"]
+    assert "beams_fits_path" in props
+    assert "upstream grizli" in tool["description"].lower()

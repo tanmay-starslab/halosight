@@ -9,12 +9,18 @@ import {
   gasAtlasToRaw,
   formatHostedImpactKpc,
   gunzipIfNeeded,
+  hasHostedManifestFields,
+  hostedAxisVelocityFields,
   hostedCubeFrame,
   projectHostedRayTo2D,
   sha256Hex,
   sha256Js,
 } from '../hostedVizCube';
-import { computeVolumeProjection2D } from '../volume2dProjection';
+import {
+  computeVolumeProjection2D,
+  computeVolumePvSlice,
+  computeVolumeVelSigma2D,
+} from '../volume2dProjection';
 import { hostedEntryInclinationDeg, hostedSelectionRay, selectHostedSightlineEntry } from '../../api/client';
 import type { CosmicObject } from '../../types';
 
@@ -346,9 +352,13 @@ describe('R13 Finding 1, 5 & 7: hostedVizCube manifest validation, HTTP sha256 f
       badBounds.gas.fields.nH.cubes.L4.vmax = -7;
       await assert.rejects(() => runWithManifest('m_bounds.json', badBounds), /vmax/i);
 
-      // encoding: 'linear' must not be decoded as log10-u8
+      // encoding: 'linear' decodes with isLinear=true, while unknown encodings are rejected
+      const linearCube = await runWithManifest('m_linear.json', { ...validManifest(), targetField: 'vx' });
+      assert.equal(linearCube.isLinear, true);
+      const badEncoding = validManifest();
+      badEncoding.gas.fields.vx.encoding = 'float16';
       await assert.rejects(
-        () => runWithManifest('m_linear.json', { ...validManifest(), targetField: 'vx' }),
+        () => runWithManifest('m_bad_enc.json', { ...badEncoding, targetField: 'vx' }),
         /encoding/i,
       );
     } finally {
@@ -442,6 +452,164 @@ describe('R13 Finding 1, 5 & 7: hostedVizCube manifest validation, HTTP sha256 f
         () => projectHostedRayTo2D([0, 0, -10], [0, 0, 10], [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 'xy', bad),
         /mapHalfKpc/i,
       );
+    }
+  });
+
+  it('decodes linear velocity/dispersion cubes and computes mass-weighted v_los, velsigma_los, and PV (#1496)', async () => {
+    clearHostedVizManifestCache();
+    assert.deepEqual(hostedAxisVelocityFields('xy'), { velKey: 'vz', sigKey: 'sigvz', sign: 1 });
+    assert.deepEqual(hostedAxisVelocityFields('xz'), { velKey: 'vy', sigKey: 'sigvy', sign: -1 });
+    assert.deepEqual(hostedAxisVelocityFields('yz'), { velKey: 'vx', sigKey: 'sigvx', sign: 1 });
+
+    // 4x4x4 cube with rotating disk velocity vx/vy/vz (data-driven ±1500 km/s), sigvz, rho, OVIII, Pth, K
+    const n = 4;
+    const rawVz = new Uint8Array(n * n * n);
+    const rawSig = new Uint8Array(n * n * n);
+    const rawRho = new Uint8Array(n * n * n);
+    const vCap = 1500;
+    const rhoLo = 2.0;
+    const rhoHi = 8.0;
+
+    for (let k = 0; k < n; k++) {
+      for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+          const idx = (k * n + j) * n + i;
+          // Left half recedes at -400 km/s, right half approaches at +400 km/s; upper z adds shear ±100 km/s
+          const vBase = i < n / 2 ? -400 : 400;
+          const vShear = k < n / 2 ? -100 : 100;
+          const vVal = vBase + vShear;
+          const qv = 1 + Math.round(((vVal + vCap) / (2 * vCap)) * 254);
+          rawVz[idx] = qv;
+          // Within-voxel dispersion = 60 km/s
+          const qs = 1 + Math.round((60 / vCap) * 254);
+          rawSig[idx] = qs;
+          // Uniform rho = 10^5 Msun/kpc^3
+          const qr = 1 + Math.round(((5.0 - rhoLo) / (rhoHi - rhoLo)) * 254);
+          rawRho[idx] = qr;
+        }
+      }
+    }
+
+    const [gzVz, gzSig, gzRho, shaVz, shaSig, shaRho] = await Promise.all([
+      gzip(rawVz),
+      gzip(rawSig),
+      gzip(rawRho),
+      sha256(rawVz),
+      sha256(rawSig),
+      sha256(rawRho),
+    ]);
+
+    const obj = {
+      id: 'icm-tngc_test',
+      rawId: 'tngc_test',
+      name: 'TNG-Cluster Test',
+      scale: 'ICM',
+      suite: 'TNG-Cluster',
+      redshift: 0,
+      boxSize: 2,
+      unit: 'Mpc',
+      vizBaseUrl: 'https://huggingface.co/datasets/tanmay-starslab/test-1496/resolve/main/viz/',
+      vizManifestUrl: 'https://huggingface.co/datasets/tanmay-starslab/test-1496/resolve/main/viz/manifest_v2.json',
+    } as CosmicObject;
+
+    const manifest = {
+      schema: 'tng50-viz/2',
+      frame: { rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+      levels: { L0: { half_kpc: 400, n, voxel_kpc: 200 } },
+      gas: {
+        levels: ['L0'],
+        fields: {
+          rho: { encoding: 'log10-u8', cubes: { L0: { vmin: rhoLo, vmax: rhoHi, raw_bytes: rawRho.length, raw_sha256: shaRho, gz: { path: 'rho.gz' } } } },
+          vz: { encoding: 'linear', cubes: { L0: { vmin: -vCap, vmax: vCap, raw_bytes: rawVz.length, raw_sha256: shaVz, gz: { path: 'vz.gz' } } } },
+          sigvz: { encoding: 'linear', cubes: { L0: { vmin: 0, vmax: vCap, raw_bytes: rawSig.length, raw_sha256: shaSig, gz: { path: 'sigvz.gz' } } } },
+        },
+      },
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('manifest_v2.json')) return new Response(JSON.stringify(manifest));
+        if (u.includes('sigvz.gz')) return new Response(gzSig);
+        if (u.includes('rho.gz')) return new Response(gzRho);
+        if (u.includes('vz.gz')) return new Response(gzVz);
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+
+      const sig = new AbortController().signal;
+      assert.equal(await hasHostedManifestFields(obj, ['rho', 'vz', 'sigvz'], sig), true);
+      assert.equal(await hasHostedManifestFields(obj, ['rho', 'vy', 'sigvy'], sig), false);
+
+      const [rhoCube, vzCube, sigCube] = await Promise.all([
+        fetchHostedGasCube(obj, 'rho', sig),
+        fetchHostedGasCube(obj, 'vz', sig),
+        fetchHostedGasCube(obj, 'sigvz', sig),
+      ]);
+      assert.equal(rhoCube.isLinear, false);
+      assert.equal(vzCube.isLinear, true);
+      assert.equal(sigCube.isLinear, true);
+
+      // 1. Mass-weighted v_los projection along xy (+vz): left half = -400 km/s, right half = +400 km/s
+      const vMap = computeVolumeProjection2D(
+        vzCube.data, n, n, n, 'xy', 'density_weighted', 200,
+        [vzCube.minVal, vzCube.maxVal],
+        rhoCube.data,
+        { weightPhysicalRange: [rhoCube.minVal, rhoCube.maxVal], isLogField: false, valueScale: 1 },
+      );
+      const qStep = (2 * vCap) / 254;
+      assert.ok(Math.abs(vMap.values[0] - (-400)) <= qStep, `left v_los=${vMap.values[0]}`);
+      assert.ok(Math.abs(vMap.values[n - 1] - 400) <= qStep, `right v_los=${vMap.values[n - 1]}`);
+
+      // Verify xz sign flip (valueScale: -1)
+      const vMapFlipped = computeVolumeProjection2D(
+        vzCube.data, n, n, n, 'xy', 'density_weighted', 200,
+        [vzCube.minVal, vzCube.maxVal],
+        rhoCube.data,
+        { weightPhysicalRange: [rhoCube.minVal, rhoCube.maxVal], isLogField: false, valueScale: -1 },
+      );
+      assert.ok(Math.abs(vMapFlipped.values[0] - 400) <= qStep);
+
+      // 2. Law of total variance for velsigma_los: sqrt(shear^2 + sig_vox^2) = sqrt(100^2 + 60^2) = 116.62 km/s
+      const expectedSig = Math.hypot(100, 60);
+      const sigMap = computeVolumeVelSigma2D(
+        vzCube.data, sigCube.data, rhoCube.data, n, n, n, 'xy',
+        [vzCube.minVal, vzCube.maxVal],
+        [sigCube.minVal, sigCube.maxVal],
+        [rhoCube.minVal, rhoCube.maxVal],
+      );
+      assert.ok(
+        Math.abs(sigMap.values[0] - expectedSig) <= qStep,
+        `expected total sigma_los=${expectedSig.toFixed(2)}, got ${sigMap.values[0].toFixed(2)}`,
+      );
+
+      // 3. Hosted-cube PV slit across x (left -400 km/s -> right +400 km/s)
+      const pv = computeVolumePvSlice({
+        rhoCube: rhoCube.data,
+        velCube: vzCube.data,
+        sigCube: sigCube.data,
+        nx: n,
+        ny: n,
+        nz: n,
+        axis: 'xy',
+        halfExtentKpc: 400,
+        rhoRange: [rhoCube.minVal, rhoCube.maxVal],
+        velRange: [vzCube.minVal, vzCube.maxVal],
+        sigRange: [sigCube.minVal, sigCube.maxVal],
+        velSign: 1,
+        slit: { x0: 0, y0: 2, x1: 4, y1: 2, width_px: 2 },
+        mapWidth: n,
+        mapHeight: n,
+      });
+      assert.equal(pv.n_vel, 64);
+      assert.ok(pv.vmax > 0, 'PV diagram must have positive mass flux in Msun/(kpc km/s)');
+      const leftCentroids = pv.v_centroid_kms.slice(0, Math.floor(pv.n_pos / 3)).filter((v): v is number => v !== null);
+      const rightCentroids = pv.v_centroid_kms.slice(Math.ceil((2 * pv.n_pos) / 3)).filter((v): v is number => v !== null);
+      assert.ok(leftCentroids.length > 0 && leftCentroids.every((v) => v < -200), `left PV centroids=${leftCentroids}`);
+      assert.ok(rightCentroids.length > 0 && rightCentroids.every((v) => v > 200), `right PV centroids=${rightCentroids}`);
+    } finally {
+      globalThis.fetch = origFetch;
+      clearHostedVizManifestCache();
     }
   });
 });
