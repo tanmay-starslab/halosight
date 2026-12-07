@@ -170,3 +170,31 @@ def test_run_pyigm_missing_package_fails_honestly() -> None:
     assert payload["ok"] is False
     assert payload["engine_mode"] == "analytical_preview"
     assert "pyigm" in payload["error"].lower()
+
+
+def test_run_pyigm_rejects_invalid_bounds_and_handles_string_bool_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_pyigm validates numeric bounds and safely parses string/bool values in uploaded_rows."""
+    _install_fake_pyigm(monkeypatch)
+    worker = _load_worker()
+
+    with pytest.raises(SystemExit):
+        worker.run_pyigm({"redshift": 99.0})
+    with pytest.raises(SystemExit):
+        worker.run_pyigm({"log_nhi_min": 20.0, "log_nhi_max": 20.1})
+    with pytest.raises(SystemExit):
+        worker.run_pyigm({"dpl_beta_1": 2.5, "dpl_beta_2": 2.0})
+    with pytest.raises(SystemExit):
+        worker.run_pyigm({"z_min": 3.0, "z_max": 2.0})
+
+    res = worker.run_pyigm(
+        {
+            "redshift": 2.4,
+            "uploaded_rows": [
+                {"log_nhi": "17.8", "z": "2.4", "r_over_rvir": "0.5"},
+                {"log_nhi": True, "z": False},
+            ],
+        }
+    )
+    assert res["ok"] is True
+    assert res["summary"]["uploaded_evaluated"] == 1
+    assert abs(res["uploaded_results"][0]["log_nhi"] - 17.8) < 1e-9

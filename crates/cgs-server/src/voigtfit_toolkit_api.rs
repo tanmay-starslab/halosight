@@ -14,7 +14,7 @@ use axum::{
     Json,
 };
 use cgs_core::voigtfit_toolkit::{
-    detect_local_voigtfit_bridge_with_python, run_upstream_voigtfit_comparison,
+    detect_local_voigtfit_bridge_with_python, run_upstream_voigtfit_comparison_with_python,
     run_voigtfit_toolkit, VoigtfitToolkitRequest, VoigtfitToolkitResult,
 };
 
@@ -63,17 +63,27 @@ pub async fn voigtfit_run_handler(Json(req): Json<VoigtfitToolkitRequest>) -> Re
 }
 
 /// `POST /api/toolkits/voigtfit/upstream`
-pub async fn voigtfit_upstream_handler(Json(req): Json<VoigtfitToolkitRequest>) -> Response {
+pub async fn voigtfit_upstream_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoigtfitToolkitRequest>,
+) -> Response {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("voigtfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
     let res = tokio::task::spawn_blocking(move || -> Result<VoigtfitToolkitResult, (StatusCode, String)> {
         let mut native = run_voigtfit_toolkit(&req).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let comparison = run_upstream_voigtfit_comparison(&native).map_err(|e| {
-            let status = if e.contains("not installed") {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            (status, e)
-        })?;
+        let comparison =
+            run_upstream_voigtfit_comparison_with_python(&native, managed_py.as_deref()).map_err(
+                |e| {
+                    let status = if e.contains("not installed") {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    (status, e)
+                },
+            )?;
         native.upstream_comparison = Some(comparison);
         Ok(native)
     })

@@ -10,7 +10,11 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  formatEngineProvenance,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+} from '../lib/toolkitRealTools';
 export type VoigtfitLsfMode = 'gaussian' | 'cos_g130m_lp4' | 'cos_g160m_lp4';
 
 export interface VoigtfitComponentInput {
@@ -1083,6 +1087,9 @@ export class VoigtfitToolkitModal {
   private supportedLines: VoigtfitLineSpec[] = [...DEFAULT_VOIGTFIT_LINES];
   private observedSourceLabel: string | null = null;
   private pythonVoigtfitAvailable = false;
+  private pythonVoigtfitVersion: string | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private installBusy = false;
   private selectedLineIdx = 0;
   private exportTab: ExportTab = 'latex';
   private runController: AbortController | null = null;
@@ -1182,7 +1189,8 @@ export class VoigtfitToolkitModal {
             <p class="vf-tk-subtitle">Tied-kinematics multi-ion Faddeeva Voigt synthesis, thermal/turbulent b decomposition, and Levenberg-Marquardt fitting</p>
           </div></div>
           <div class="vf-tk-header-actions">
-            <span id="vf-tk-bridge-badge" class="vf-tk-badge" data-tooltip="Native Rust Faddeeva + LM engine status and optional local Python VoigtFit bridge">Native Rust Engine</span>
+            <span id="vf-tk-bridge-badge" class="vf-tk-badge" data-tooltip="Built-in Rust Faddeeva + LM Analytical Preview and optional upstream Python VoigtFit bridge">Analytical Preview</span>
+            <button type="button" id="vf-install-env" class="vf-tk-btn" style="display:none;" data-tooltip="Install the managed uv cgm environment with VoigtFit">Install cgm env (uv)</button>
             <button type="button" id="vf-tk-popout" class="vf-tk-btn" data-tooltip="Open VoigtFit in a dedicated browser window">Pop Out</button>
             <button type="button" id="vf-tk-close" class="vf-tk-btn" aria-label="Close VoigtFit modal" data-tooltip="Close VoigtFit">Close</button>
           </div>
@@ -1390,6 +1398,11 @@ export class VoigtfitToolkitModal {
       uisfx.play('click');
       this.readInputsIntoRequest();
       void this.runFit(true);
+    });
+
+    backdrop.querySelector('#vf-install-env')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.installManagedEnv();
     });
 
     const uploadInput = backdrop.querySelector<HTMLInputElement>('#vf-upload-input');
@@ -1771,8 +1784,8 @@ export class VoigtfitToolkitModal {
       if (!res.ok) return;
       const data = (await res.json()) as VoigtfitBridgeStatus;
       if (gen !== this.statusRequestGen) return;
-      const badge = this.q<HTMLSpanElement>('#vf-tk-bridge-badge');
       this.pythonVoigtfitAvailable = Boolean(data.python_voigtfit_available);
+      this.pythonVoigtfitVersion = data.python_voigtfit_version ?? null;
       const upBtn = this.q<HTMLButtonElement>('#vf-run-upstream');
       if (upBtn) {
         upBtn.disabled = !this.pythonVoigtfitAvailable;
@@ -1780,20 +1793,62 @@ export class VoigtfitToolkitModal {
           'data-tooltip',
           this.pythonVoigtfitAvailable
             ? `Run local Python VoigtFit ${data.python_voigtfit_version ?? ''} on the exact same data and compare`
-            : 'Python VoigtFit is not detected locally (pip install VoigtFit)',
+            : 'Python VoigtFit is not detected locally (install managed cgm env via uv or pip install VoigtFit)',
         );
       }
-      if (badge) {
-        if (data.python_voigtfit_available) {
-          badge.classList.add('bridge-ready');
-          setDetectedOnlyBadge(badge, `VoigtFit ${data.python_voigtfit_version ?? ''}`);
-        } else {
-          badge.classList.remove('bridge-ready');
-          badge.textContent = 'Native Rust Engine';
-        }
-      }
+      this.renderBridgeBadge();
     } catch {
       // Aborted or offline
+    }
+  }
+
+  private renderBridgeBadge(): void {
+    const badge = this.q<HTMLSpanElement>('#vf-tk-bridge-badge');
+    const installBtn = this.q<HTMLButtonElement>('#vf-install-env');
+    const prov = formatEngineProvenance({
+      toolkitName: 'VoigtFit',
+      packageLabel: 'VoigtFit',
+      envGroup: 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: this.pythonVoigtfitAvailable,
+      upstreamVersion:
+        this.lastResult?.upstream_comparison?.python_voigtfit_version ?? this.pythonVoigtfitVersion,
+    });
+    if (badge) {
+      badge.classList.toggle('bridge-ready', prov.isUpstream || prov.upstreamInstalled);
+      badge.textContent = prov.badgeText;
+      badge.setAttribute('data-tooltip', prov.tooltip);
+    }
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-flex' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const installBtn = this.q<HTMLButtonElement>('#vf-install-env');
+    const badge = this.q<HTMLSpanElement>('#vf-tk-bridge-badge');
+    const errBox = this.q<HTMLDivElement>('#vf-error');
+    if (installBtn) installBtn.disabled = true;
+    if (errBox) errBox.style.display = 'none';
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'cgm',
+      onProgress: (txt) => {
+        if (badge) badge.textContent = `Installing cgm: ${txt.slice(0, 48)}`;
+      },
+    });
+    this.installBusy = false;
+    if (installBtn) installBtn.disabled = false;
+    if (res.ok) {
+      await this.fetchBridgeStatus();
+    } else {
+      if (errBox) {
+        errBox.textContent = `Managed cgm env install failed: ${res.error ?? 'Unknown error'}`;
+        errBox.style.display = 'block';
+      }
+      this.renderBridgeBadge();
     }
   }
 
@@ -1831,6 +1886,10 @@ export class VoigtfitToolkitModal {
         return;
       }
       this.lastResult = payload as VoigtfitToolkitResult;
+      this.activeEngineMode = this.lastResult.upstream_comparison
+        ? 'upstream'
+        : 'analytical_preview';
+      this.renderBridgeBadge();
       if (Array.isArray(this.lastResult.supported_lines) && this.lastResult.supported_lines.length > 0) {
         this.supportedLines = this.lastResult.supported_lines;
         this.renderLinePicker();

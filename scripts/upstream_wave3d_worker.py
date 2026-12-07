@@ -935,8 +935,16 @@ def _run_linetools(params: dict[str, Any], file_path: str | None) -> dict[str, A
 
     preset_id = str(params.get("preset_id") or "cos_halos_lstar")
     z_abs = _safe_float(params.get("z_abs", params.get("redshift")), 0.226)
-    v_min = _safe_float(params.get("v_min_kms", params.get("vmin")), -150.0)
-    v_max = _safe_float(params.get("v_max_kms", params.get("vmax")), 150.0)
+    v_min = _safe_float(
+        params.get("v_min_kms", params.get("v_int_min_kms", params.get("vmin"))),
+        -150.0,
+    )
+    v_max = _safe_float(
+        params.get("v_max_kms", params.get("v_int_max_kms", params.get("vmax"))),
+        150.0,
+    )
+    if v_min >= v_max:
+        raise ValueError(f"v_min_kms ({v_min}) must be strictly less than v_max_kms ({v_max}).")
     v_window = max(abs(v_min), abs(v_max), _safe_float(params.get("v_window_kms"), 350.0))
     resolving_power = _safe_float(params.get("resolving_power"), 18000.0)
     snr = _safe_float(params.get("snr"), 24.0)

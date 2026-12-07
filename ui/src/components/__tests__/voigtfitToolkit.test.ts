@@ -138,6 +138,14 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.match(modalSrc, /abortPendingRequests\(\)/);
     assert.match(modalSrc, /\[data-theme="light"\]\s+\.vf-tk-badge\s*\{/);
     assert.match(modalSrc, /\[data-theme="light"\]\s+\.vf-tk-code\s*\{/);
+    assert.ok(
+      !modalSrc.includes('Native Rust Engine'),
+      'VoigtfitToolkitModal must label built-in Rust kernel as Analytical Preview, never Native Rust Engine',
+    );
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /#vf-install-env/);
   });
 
   it('is registered in toolkitRegistry, toolkitGlassIcons, LabsHubModal, CommandPalette, and main.ts', () => {
