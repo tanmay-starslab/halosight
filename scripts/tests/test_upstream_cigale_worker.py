@@ -222,3 +222,36 @@ def test_cigale_followed_by_astropy_test_in_same_pytest_process() -> None:
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "2 passed" in proc.stdout
+
+
+def test_extract_cigale_outputs_separates_savefluxes_metrics_from_photometry(
+    tmp_path: Path,
+) -> None:
+    """In savefluxes mode, physical properties without best./bayes. prefixes must land in metrics, not photometry."""
+    astropy_table = pytest.importorskip("astropy.table")
+    mod = _load_worker()
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    tbl = astropy_table.Table(
+        {
+            "id": [0],
+            "sfh.sfr": [12.4],
+            "stellar.m_star": [3.5e10],
+            "dust.luminosity": [1.8e37],
+            "agn.fracAGN": [0.15],
+            "galex.FUV": [0.042],
+            "sdss.gp": [0.85],
+            "sdss.gp_err": [0.04],
+        }
+    )
+    tbl.write(out_dir / "results.fits", overwrite=True)
+
+    metrics, _sed, photometry = mod._extract_cigale_outputs(str(out_dir))
+    assert metrics["sfh.sfr"] == pytest.approx(12.4)
+    assert metrics["stellar.m_star"] == pytest.approx(3.5e10)
+    assert metrics["dust.luminosity"] == pytest.approx(1.8e37)
+    assert metrics["agn.fracAGN"] == pytest.approx(0.15)
+    bands = {p["band"] for p in photometry}
+    assert bands == {"galex.FUV", "sdss.gp"}
+

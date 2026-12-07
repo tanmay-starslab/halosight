@@ -1966,11 +1966,22 @@ def test_mcp_envs_labs_two_point_raycast_and_fits_exports_parity() -> None:
         assert res is not None and res["result"]["isError"] is False, f"{tool_name} failed: {res}"
         assert mock_http.calls[-1][1].endswith(expected_path)
 
-    # Verify two-point raycast geometry sent to /api/raycast
+    # Verify two-point raycast geometry and full SynthesisConfig sent to /api/raycast
     _, _, sent_ray, _ = mock_http.calls[-1]
     assert sent_ray["ray"]["origin_kpc"] == [0.0, 0.0, -100.0]
     assert sent_ray["ray"]["direction"] == [0.0, 0.0, 1.0]
     assert sent_ray["ray"]["length_kpc"] == 200.0
+    for synth_key in (
+        "v_min_kms",
+        "v_max_kms",
+        "num_pixels",
+        "b_turb_kms",
+        "resolving_power",
+        "snr",
+        "noise_seed",
+        "run_voigt_fit",
+    ):
+        assert synth_key in sent_ray["synthesis"], f"missing {synth_key} in /api/raycast synthesis payload"
 
     # 3. Mutating envs/labs tools require confirmation under auto_readonly
     calls_before = len(mock_http.calls)

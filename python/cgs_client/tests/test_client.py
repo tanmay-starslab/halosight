@@ -1484,3 +1484,120 @@ def test_r12_validation_and_codec_hardening(monkeypatch: pytest.MonkeyPatch) -> 
         frame = c.get_frame(nx=2, ny=2, as_numpy=False)
     assert isinstance(frame, CgsResponse)
     assert frame["value"] == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_sdk_parity_envs_labs_exports_two_point_raycast_and_params() -> None:
+    """Verify Wave 149 CgsClient parity methods, query params, validation, and Jupyter titles."""
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[Any, ...]] = []
+
+    def fake_json(method: str, path: str, body: Any = None, query: Any = None, binary: bool = False) -> dict[str, Any]:
+        calls.append(("json", method, path, body, query, binary))
+        return {"ok": True}
+
+    def fake_bytes(
+        method: str,
+        path: str,
+        body: Any = None,
+        query: Any = None,
+        accept: str = "application/octet-stream",
+    ) -> bytes:
+        calls.append(("bytes", method, path, body, query, accept))
+        return b"SIMPLE  =                    T"
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_json), mock.patch.object(
+        c, "_request_bytes", side_effect=fake_bytes
+    ):
+        # upstream_dynamics_status(refresh=...)
+        c.upstream_dynamics_status()
+        assert calls[-1] == ("json", "GET", "/api/upstream-dynamics/status", None, None, False)
+        c.upstream_dynamics_status(refresh=True)
+        assert calls[-1] == ("json", "GET", "/api/upstream-dynamics/status", None, {"refresh": "true"}, False)
+
+        # agent_plan_and_run(task_id=...)
+        c.agent_plan_and_run("resume job", task_id="task-42", confirmed=True)
+        assert calls[-1][2] == "/api/ai/agent/plan-and-run"
+        assert calls[-1][3]["task_id"] == "task-42"
+        with pytest.raises(ValueError, match="Invalid task_id"):
+            c.agent_plan_and_run("bad", task_id="../escape")
+
+        # raycast_two_point
+        c.raycast_two_point([-100.0, 20.0, 0.0], [100.0, 20.0, 0.0], snr=25.0, binary=True)
+        assert calls[-1][1:3] == ("POST", "/api/raycast")
+        assert calls[-1][5] is True
+        body = calls[-1][3]
+        assert body["ray"]["origin_kpc"] == [-100.0, 20.0, 0.0]
+        assert body["ray"]["direction"] == [1.0, 0.0, 0.0]
+        assert body["ray"]["length_kpc"] == 200.0
+        assert body["synthesis"]["snr"] == 25.0
+        assert body["synthesis"]["num_pixels"] == 601
+        with pytest.raises(ValueError, match="distinct points"):
+            c.raycast_two_point([1.0, 2.0, 3.0], [1.0, 2.0, 3.0])
+
+        # Managed uv environments
+        c.envs_status()
+        assert calls[-1] == ("json", "GET", "/api/envs", None, None, False)
+        c.envs_status(sizes=True)
+        assert calls[-1] == ("json", "GET", "/api/envs", None, {"sizes": 1}, False)
+        c.envs_action("cgm", "install")
+        assert calls[-1] == ("json", "POST", "/api/envs/cgm/install", {}, None, False)
+        with pytest.raises(ValueError, match="Invalid envs action"):
+            c.envs_action("cgm", "destroy")
+        with pytest.raises(ValueError, match="Invalid toolkit_id"):
+            c.envs_action("../etc", "install")
+        c.cancel_envs_op("op-123")
+        assert calls[-1] == ("json", "POST", "/api/envs/ops/op-123/cancel", {}, None, False)
+        with pytest.raises(ValueError, match="Invalid op_id"):
+            c.cancel_envs_op("../bad")
+
+        # Manifest-backed real-tool labs
+        c.labs_list()
+        assert calls[-1] == ("json", "GET", "/api/labs", None, None, False)
+        c.labs_list("pyneb")
+        assert calls[-1] == ("json", "GET", "/api/labs/pyneb", None, None, False)
+        c.lab_run("pyneb", "diagnose", inputs={"lines": "example"}, timeout_s=30)
+        assert calls[-1][1:3] == ("POST", "/api/labs/run")
+        assert calls[-1][3] == {
+            "toolkit": "pyneb",
+            "action": "diagnose",
+            "inputs": {"lines": "example"},
+            "timeout_s": 30,
+        }
+        c.lab_jobs()
+        assert calls[-1] == ("json", "GET", "/api/labs/jobs", None, None, False)
+        c.lab_jobs("lab-abc-1")
+        assert calls[-1] == ("json", "GET", "/api/labs/jobs/lab-abc-1", None, None, False)
+        c.cancel_lab_job("lab-abc-1")
+        assert calls[-1] == ("json", "POST", "/api/labs/jobs/lab-abc-1/cancel", {}, None, False)
+        with pytest.raises(ValueError, match="must start with 'lab-'"):
+            c.lab_jobs("not-a-lab")
+        with pytest.raises(ValueError, match="must start with 'lab-'"):
+            c.cancel_lab_job("not-a-lab")
+
+        # FITS & spectrum exports
+        out2d = c.export_fits_2d(field="nH", nx=16, ny=16)
+        assert out2d.startswith(b"SIMPLE")
+        assert calls[-1] == ("bytes", "POST", "/api/export/fits-2d", {"field": "nH", "nx": 16, "ny": 16}, None, "application/fits")
+        out3d = c.export_fits_cube(field="T", grid_n=8)
+        assert out3d.startswith(b"SIMPLE")
+        assert calls[-1] == ("bytes", "POST", "/api/export/fits-cube", {"field": "T", "grid_n": 8}, None, "application/fits")
+        c.export_spectrum(fmt="ascii", vel_kms=[-10.0, 10.0], flux=[1.0, 0.8])
+        assert calls[-1] == (
+            "bytes",
+            "POST",
+            "/api/spectrum/export",
+            {"vel_kms": [-10.0, 10.0], "flux": [1.0, 0.8], "format": "ascii"},
+            None,
+            "text/plain",
+        )
+        c.export_spectrum(fmt="fits", vel_kms=[-10.0, 10.0], flux=[1.0, 0.8])
+        assert calls[-1][5] == "application/fits"
+        with pytest.raises(ValueError, match="Unsupported spectrum export format"):
+            c.export_spectrum(fmt="csv", vel_kms=[-10.0, 10.0], flux=[1.0, 0.8])
+
+    # Jupyter title inference for /api/analysis/radial-profiles, /api/envs, /api/labs
+    from cgs_client.jupyter import CgsResponse
+
+    assert "HaloSight Radial Profiles" in CgsResponse({"bins": []}, endpoint="/api/analysis/radial-profiles")._repr_html_()
+    assert "HaloSight Managed Environments" in CgsResponse({"groups": []}, endpoint="/api/envs")._repr_html_()
+    assert "HaloSight Real-Tool Labs" in CgsResponse({"labs": []}, endpoint="/api/labs")._repr_html_()
