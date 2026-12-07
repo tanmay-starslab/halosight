@@ -2417,13 +2417,48 @@ class CgsMcpServer:
                 "direction": [dx / seg_len, dy / seg_len, dz / seg_len],
                 "length_kpc": seg_len,
             }
-            if "redshift" in arguments:
-                ray_obj["redshift"] = arguments["redshift"]
-            synth: Dict[str, Any] = {}
+            if "redshift" in arguments and arguments["redshift"] is not None:
+                raw_z = arguments["redshift"]
+                if (
+                    isinstance(raw_z, bool)
+                    or not isinstance(raw_z, (int, float))
+                    or not math.isfinite(float(raw_z))
+                    or float(raw_z) < 0.0
+                ):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_raycast_two_point 'redshift' must be a finite non-negative number",
+                    )
+                ray_obj["redshift"] = float(raw_z)
+            snr_val: Optional[float] = 30.0
             if "snr" in arguments:
-                synth["snr"] = arguments["snr"]
-            if "run_voigt_fit" in arguments:
-                synth["run_voigt_fit"] = bool(arguments["run_voigt_fit"])
+                raw_snr = arguments["snr"]
+                if raw_snr is None:
+                    snr_val = None
+                elif (
+                    isinstance(raw_snr, bool)
+                    or not isinstance(raw_snr, (int, float))
+                    or not math.isfinite(float(raw_snr))
+                    or float(raw_snr) <= 0.0
+                ):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_raycast_two_point 'snr' must be a finite positive number",
+                    )
+                else:
+                    snr_val = float(raw_snr)
+            synth: Dict[str, Any] = {
+                "v_min_kms": -600.0,
+                "v_max_kms": 600.0,
+                "num_pixels": 601,
+                "b_turb_kms": 5.0,
+                "resolving_power": 20000.0,
+                "snr": snr_val,
+                "noise_seed": 2026,
+                "run_voigt_fit": bool(arguments.get("run_voigt_fit", False)),
+            }
             payload = {
                 "ray": ray_obj,
                 "synthesis": synth,
