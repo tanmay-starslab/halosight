@@ -194,8 +194,8 @@ class TestDocsAccuracy(unittest.TestCase):
         rust_tests = 0
         for rs in (ROOT / "crates").rglob("*.rs"):
             rust_tests += len(re.findall(r"#\[(?:tokio::)?test\]", rs.read_text(encoding="utf-8", errors="replace")))
-        self.assertGreaterEqual(rust_tests, 2000)
-        self.assertIn("`2,000+` Rust unit, physics, and full-observatory API contract tests", paper)
+        self.assertGreaterEqual(rust_tests, 3800)
+        self.assertIn("`3,800+` Rust unit, physics, and full-observatory API contract tests", paper)
 
         ts_tests = 0
         for ts in (ROOT / "ui" / "src").rglob("*.test.ts"):
@@ -203,8 +203,8 @@ class TestDocsAccuracy(unittest.TestCase):
                 continue
             cleaned = _strip_ts_comments(ts.read_text(encoding="utf-8", errors="replace"))
             ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
-        self.assertGreaterEqual(ts_tests, 900)
-        self.assertIn("`900+` TypeScript unit tests", paper)
+        self.assertGreaterEqual(ts_tests, 2500)
+        self.assertIn("`2,500+` TypeScript unit tests", paper)
         ui_audit_count = _ui_audit_invariant_count()
         self.assertIn(f"{ui_audit_count}-invariant static UI/README audits", paper)
 
@@ -448,28 +448,19 @@ class TestDocsAccuracy(unittest.TestCase):
             self.assertIn(tk, tm.ENDPOINT_UPSTREAM)
             self.assertIn(tk, rendered_matrix)
 
-        # All upstream-capable /api/toolkits/<slug>/run endpoints must be listed in docs/API.md & docs-site/index.html
-        upstream_run_toolkits = (
-            "pyneb",
-            "rbcodes",
-            "lenstronomy",
-            "ppxf",
-            "radex",
-            "phoebe",
-            "colossus",
-            "pyigm",
-            "rebound",
-            "grizli",
-            "powderday",
-            "camb-class",
-            "rockstar",
-            "rascas",
-        )
+        # All 35 direct uv-managed upstream toolkits (+ powderday/rascas) must be listed in docs/API.md & docs-site/index.html
+        upstream_run_toolkits = tuple(sorted(tm.ENDPOINT_UPSTREAM.keys())) + ("powderday", "rascas")
+        self.assertEqual(len(tm.ENDPOINT_UPSTREAM), 35)
         api_tk_block = api_md.split("## 3C. Dual-Engine Astronomy Toolkits", 1)[1].split("## 4.", 1)[0]
         docs_tk_block = docs_html.split('id="dual-engine-toolkits"', 1)[1].split('<div class="table-wrap">', 1)[0]
         for tk in upstream_run_toolkits:
             self.assertIn(f"`{tk}`", api_tk_block, f"Missing upstream-capable /run toolkit '{tk}' in docs/API.md 3C")
             self.assertIn(f"<code>{tk}</code>", docs_tk_block, f"Missing upstream-capable /run toolkit '{tk}' in docs-site")
+        for tk in sorted(tm.ENDPOINT_UPSTREAM.keys()):
+            self.assertIn(f"`{tk}`", guide_md, f"Missing direct-upstream toolkit '{tk}' in docs/GUIDE.md")
+        self.assertIn("35/46 toolkits", api_tk_block)
+        self.assertIn("35/46 toolkits", guide_md)
+        self.assertIn("35/46 toolkits", docs_tk_block)
 
         # CLOUDY c17.03 / c23.01 model parameter parity in docs/API.md Section 2
         self.assertNotIn("## 2. Physics, CLOUDY c17.03 & Kinematics Endpoints", api_md)
