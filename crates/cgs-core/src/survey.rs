@@ -1930,6 +1930,7 @@ mod tests {
             frac: 0.8,
             velocity_res_kms: 10.0,
             log_n_min: None,
+            salsa_compat: false,
         };
         let cfg = SurveyAbsorberCatalogConfig {
             survey: SurveyConfig {
