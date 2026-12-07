@@ -259,11 +259,20 @@ pub struct PhaseSpaceResult {
 /// Compute exact NFW gravitational-potential escape velocity $v_{\rm esc}(r) = \sqrt{2|\Phi_{\rm NFW}(r)|}$ [km/s],
 /// strictly monotonically decreasing with radius $r > 0$.
 pub fn nfw_escape_velocity_kms(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64, c200c: f64) -> f64 {
-    let x = (r_kpc / r200c_kpc.max(1.0)).max(1.0e-4);
+    if !r_kpc.is_finite()
+        || !m200c_msun.is_finite()
+        || !r200c_kpc.is_finite()
+        || !c200c.is_finite()
+        || m200c_msun <= 0.0
+    {
+        return 0.0;
+    }
+    let r200_safe = r200c_kpc.max(1.0);
+    let x = (r_kpc / r200_safe).max(1.0e-4);
     let c = c200c.clamp(1.5, 25.0);
     let f_c = (1.0 + c).ln() - c / (1.0 + c);
     // |Phi_NFW(r)| = (G * M200c / (R200c * f(c))) * ln(1 + c * x) / x
-    let phi_abs = (G_KPC_KMS2_PER_MSUN * m200c_msun / (r200c_kpc.max(1.0) * f_c))
+    let phi_abs = (G_KPC_KMS2_PER_MSUN * m200c_msun / (r200_safe * f_c))
         * (1.0 + c * x).ln()
         / x;
     (2.0 * phi_abs.max(0.0)).sqrt()
@@ -278,19 +287,37 @@ pub fn build_nfw_caustic_curve(
     n_points: usize,
 ) -> Vec<CausticPoint> {
     let n = n_points.max(12);
-    let inv_sig = 1.0 / sigma_v_kms.max(50.0);
+    let sig_safe = if sigma_v_kms.is_finite() {
+        sigma_v_kms.max(50.0)
+    } else {
+        50.0
+    };
+    let inv_sig = 1.0 / sig_safe;
     let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
     let inv_n_minus_1 = 1.0 / ((n - 1) as f64);
-    let r200_safe = r200c_kpc.max(1.0);
+    let r200_safe = if r200c_kpc.is_finite() {
+        r200c_kpc.max(1.0)
+    } else {
+        1.0
+    };
     let inv_r200_safe = 1.0 / r200_safe;
-    let c = c200c.clamp(1.5, 25.0);
+    let c = if c200c.is_finite() {
+        c200c.clamp(1.5, 25.0)
+    } else {
+        5.0
+    };
+    let m_safe = if m200c_msun.is_finite() && m200c_msun > 0.0 {
+        m200c_msun
+    } else {
+        0.0
+    };
     let f_c = (1.0 + c).ln() - c / (1.0 + c);
-    let two_phi0 = 2.0 * G_KPC_KMS2_PER_MSUN * m200c_msun / (r200_safe * f_c);
+    let two_phi0 = 2.0 * G_KPC_KMS2_PER_MSUN * m_safe / (r200_safe * f_c);
     let mut pts = Vec::with_capacity(n);
     for i in 0..n {
         let t = (i as f64) * inv_n_minus_1;
         let r_over_r200 = 0.04 + t * (3.0 - 0.04);
-        let r_kpc = r_over_r200 * r200c_kpc;
+        let r_kpc = r_over_r200 * r200_safe;
         let x = (r_kpc * inv_r200_safe).max(1.0e-4);
         let v_esc_kms = (two_phi0 * (1.0 + c * x).ln() / x).max(0.0).sqrt();
         let v_esc_over_sigma = v_esc_kms * inv_sig;

@@ -345,9 +345,17 @@ pub fn cooling_lambda_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     const INV_055: f64 = 1.0 / 0.55;
     const INV_045: f64 = 1.0 / 0.45;
 
-    let t = temp_k.max(100.0);
+    let t = if temp_k.is_finite() {
+        temp_k.clamp(100.0, 1.0e12)
+    } else {
+        100.0
+    };
     let log_t = t.log10();
-    let z = z_zsun.clamp(1e-4, 10.0);
+    let z = if z_zsun.is_finite() {
+        z_zsun.clamp(1e-4, 10.0)
+    } else {
+        1e-4
+    };
 
     let d1 = (log_t - 4.25) * INV_028;
     let d2 = (log_t - 4.95) * INV_035;
@@ -375,9 +383,29 @@ pub fn evaluate_cell_field(
     vz_kms: f64,
     redshift: f64,
 ) -> f64 {
-    let nh = nh_cm3.max(1e-12);
-    let t = temp_k.max(10.0);
-    let z = z_zsun.max(1e-6);
+    let nh = if nh_cm3.is_finite() {
+        nh_cm3.clamp(1e-12, 1e20)
+    } else {
+        1e-12
+    };
+    let t = if temp_k.is_finite() {
+        temp_k.clamp(10.0, 1e12)
+    } else {
+        10.0
+    };
+    let z = if z_zsun.is_finite() {
+        z_zsun.clamp(1e-6, 1e6)
+    } else {
+        1e-6
+    };
+    let vx_kms = if vx_kms.is_finite() { vx_kms } else { 0.0 };
+    let vy_kms = if vy_kms.is_finite() { vy_kms } else { 0.0 };
+    let vz_kms = if vz_kms.is_finite() { vz_kms } else { 0.0 };
+    let redshift = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
 
     match field {
         VolumeField::NH => nh.log10(),
@@ -479,12 +507,35 @@ pub fn evaluate_cell_linear_snapshot_with_lut(
     redshift: f64,
     cloudy_lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
 ) -> f64 {
-    let nh = (snapshot.nh_cm3[cid] as f64).max(1e-12);
-    let t = (snapshot.temp_k[cid] as f64).max(10.0);
-    let z = (snapshot.metallicity_zsun[cid] as f64).max(1e-6);
-    let vx_kms = snapshot.vx_kms[cid] as f64;
-    let vy_kms = snapshot.vy_kms[cid] as f64;
-    let vz_kms = snapshot.vz_kms[cid] as f64;
+    let nh_raw = snapshot.nh_cm3[cid] as f64;
+    let t_raw = snapshot.temp_k[cid] as f64;
+    let z_raw = snapshot.metallicity_zsun[cid] as f64;
+    let nh = if nh_raw.is_finite() {
+        nh_raw.clamp(1e-12, 1e20)
+    } else {
+        1e-12
+    };
+    let t = if t_raw.is_finite() {
+        t_raw.clamp(10.0, 1e12)
+    } else {
+        10.0
+    };
+    let z = if z_raw.is_finite() {
+        z_raw.clamp(1e-6, 1e6)
+    } else {
+        1e-6
+    };
+    let vx_raw = snapshot.vx_kms[cid] as f64;
+    let vy_raw = snapshot.vy_kms[cid] as f64;
+    let vz_raw = snapshot.vz_kms[cid] as f64;
+    let vx_kms = if vx_raw.is_finite() { vx_raw } else { 0.0 };
+    let vy_kms = if vy_raw.is_finite() { vy_raw } else { 0.0 };
+    let vz_kms = if vz_raw.is_finite() { vz_raw } else { 0.0 };
+    let redshift = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
 
     match field {
         VolumeField::Bmag => snapshot.b_mag_ug(cid).max(1e-6),
@@ -546,9 +597,29 @@ fn evaluate_cell_linear(
     x_hi: f64,
     redshift: f64,
 ) -> f64 {
-    let nh = nh_cm3.max(1e-12);
-    let t = temp_k.max(10.0);
-    let z = z_zsun.max(1e-6);
+    let nh = if nh_cm3.is_finite() {
+        nh_cm3.clamp(1e-12, 1e20)
+    } else {
+        1e-12
+    };
+    let t = if temp_k.is_finite() {
+        temp_k.clamp(10.0, 1e12)
+    } else {
+        10.0
+    };
+    let z = if z_zsun.is_finite() {
+        z_zsun.clamp(1e-6, 1e6)
+    } else {
+        1e-6
+    };
+    let vx_kms = if vx_kms.is_finite() { vx_kms } else { 0.0 };
+    let vy_kms = if vy_kms.is_finite() { vy_kms } else { 0.0 };
+    let vz_kms = if vz_kms.is_finite() { vz_kms } else { 0.0 };
+    let redshift = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
     match field {
         VolumeField::NH => nh,
         VolumeField::T => t,

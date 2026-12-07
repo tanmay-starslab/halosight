@@ -452,7 +452,11 @@ impl EmissivityGridCoord {
                 log_eps += self.d_z;
             }
         }
-        log_eps.max(EPS_NEGLIGIBLE)
+        if log_eps.is_finite() {
+            log_eps.clamp(EPS_NEGLIGIBLE, 300.0)
+        } else {
+            EPS_NEGLIGIBLE
+        }
     }
 }
 
@@ -482,10 +486,10 @@ pub fn log10_emissivity(line_idx: usize, log_nh: f64, log_z_sun: f64, log_t: f64
 #[inline]
 pub fn emissivity_cgs(line_idx: usize, log_nh: f64, log_z_sun: f64, log_t: f64) -> f64 {
     let log_eps = log10_emissivity(line_idx, log_nh, log_z_sun, log_t);
-    if log_eps <= EPS_NEGLIGIBLE + 0.5 {
+    if !log_eps.is_finite() || log_eps <= EPS_NEGLIGIBLE + 0.5 {
         0.0
     } else {
-        (log_eps * std::f64::consts::LN_10).exp()
+        (log_eps.min(300.0) * std::f64::consts::LN_10).exp()
     }
 }
 
