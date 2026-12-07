@@ -533,6 +533,18 @@ function generateTabId(): string {
   return `cgs-tab-${Date.now().toString(36)}-${rand}`;
 }
 
+function isExplicitTauriDesktopWindow(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as Record<string, unknown>;
+  const loc = window.location as Partial<Location> | undefined;
+  return (
+    '__TAURI_INTERNALS__' in win ||
+    '__TAURI__' in win ||
+    loc?.protocol === 'tauri:' ||
+    loc?.hostname === 'tauri.localhost'
+  );
+}
+
 export class WorkspaceRouter {
   private active: WorkspaceId;
   private activeToolkit: string | null;
@@ -762,6 +774,11 @@ export class WorkspaceRouter {
         }
         return { url, opened: true };
       }
+      // On Windows WebView2 (wry NewWindowRequested deferral), window.open returns null
+      // synchronously even when Tauri's on_new_window handler spawns the pop-out window.
+      if (isExplicitTauriDesktopWindow()) {
+        return { url, opened: true };
+      }
       return { url, opened: false };
     } catch {
       return { url, opened: false };
@@ -782,6 +799,10 @@ export class WorkspaceRouter {
         } catch {
           // ignore restricted opener setter errors
         }
+        return { url, opened: true };
+      }
+      // Same Windows WebView2 deferral semantics as popOut().
+      if (isExplicitTauriDesktopWindow()) {
         return { url, opened: true };
       }
       return { url, opened: false };

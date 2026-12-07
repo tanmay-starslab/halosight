@@ -1304,11 +1304,16 @@ export class GrizliToolkitModal {
 
     const zf = this.result.redshift_fit;
     const zKpi =
-      zf.n_lines_detected > 0
+      this.result.engine_mode === 'upstream' || zf.n_lines_detected > 0
         ? `${zf.z_map.toFixed(4)} (+${zf.z_err_plus.toFixed(4)}/-${zf.z_err_minus.toFixed(4)})`
         : 'No line detected';
+    const disperserLabel = this.result.disperser || this.result.instrument || 'MultiBeam';
+    const disperserKpi =
+      this.result.spectral_r > 0
+        ? `${disperserLabel} (R ~ ${Math.round(this.result.spectral_r)})`
+        : disperserLabel;
     kpiRow.innerHTML = `
-      <div class="hs-grizli-kpi" data-tooltip="Needs one line at S/N 5 or more; below that the p(z) peak is noise">
+      <div class="hs-grizli-kpi" data-tooltip="Needs one line at S/N 5 or more in synthetic preview; upstream grizli reports MultiBeam fit_redshift z_MAP">
         <div class="hs-grizli-kpi-label">Recovered z_MAP</div>
         <div class="hs-grizli-kpi-val" data-role="zmap-kpi">${zKpi}</div>
       </div>
@@ -1322,7 +1327,7 @@ export class GrizliToolkitModal {
       </div>
       <div class="hs-grizli-kpi">
         <div class="hs-grizli-kpi-label">Disperser Mode</div>
-        <div class="hs-grizli-kpi-val">${this.result.disperser} (R ~ ${Math.round(this.result.spectral_r)})</div>
+        <div class="hs-grizli-kpi-val">${disperserKpi}</div>
       </div>
     `;
 

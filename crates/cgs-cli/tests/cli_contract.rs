@@ -647,3 +647,265 @@ fn raycast_json_reports_hi_model_and_source() {
     let out_bad = cgs(&["raycast", "--hi-model", "invalid", "--json"]);
     assert_ne!(code(&out_bad), 0, "invalid --hi-model must fail");
 }
+
+#[test]
+fn survey_cast_and_absorber_catalog_json_csv_and_export_contract() {
+    let base = std::env::temp_dir().join(format!(
+        "cgs-cli-survey-contract-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    // 1. Monte Carlo sightline survey with --model c23-fg20 + --out CSV + --json
+    let survey_csv = base.join("survey.csv");
+    let out = cgs(&[
+        "survey",
+        "--demo-cells",
+        "512",
+        "--n-rays",
+        "6",
+        "--b-min",
+        "10",
+        "--b-max",
+        "120",
+        "--seed",
+        "7",
+        "--model",
+        "c23-fg20",
+        "--out",
+        survey_csv.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("survey json");
+    assert_eq!(v["n_rays"], 6);
+    assert_eq!(v["model"], "c23-fg20");
+    assert_eq!(v["engine"]["kind"], "builtin");
+    assert_eq!(v["exported"]["format"], "CSV");
+    let csv_body = std::fs::read_to_string(&survey_csv).expect("read survey csv");
+    assert!(csv_body.starts_with("id,orientation,b_kpc,"), "{csv_body}");
+    assert_eq!(csv_body.lines().count(), 7);
+
+    // 2. SPICE absorber catalog (--absorbers --ions HI,OVI --json + --csv)
+    let abs_out = cgs(&[
+        "survey",
+        "--demo-cells",
+        "512",
+        "--n-rays",
+        "6",
+        "--seed",
+        "7",
+        "--absorbers",
+        "--ions",
+        "HI,OVI",
+        "--radial-bins",
+        "3",
+        "--json",
+    ]);
+    assert_eq!(code(&abs_out), 0, "{}", text(&abs_out.stderr));
+    let av: serde_json::Value = serde_json::from_slice(&abs_out.stdout).expect("absorbers json");
+    assert_eq!(av["engine"]["kind"], "builtin");
+    assert!(av["catalog"].is_array());
+
+    let abs_csv = cgs(&[
+        "survey",
+        "--demo-cells",
+        "512",
+        "--n-rays",
+        "4",
+        "--absorbers",
+        "--ions",
+        "HI",
+        "--csv",
+    ]);
+    assert_eq!(code(&abs_csv), 0, "{}", text(&abs_csv.stderr));
+    assert!(text(&abs_csv.stdout).contains("ion"), "{}", text(&abs_csv.stdout));
+
+    // 3. Invalid bounds exit with usage code 2 and JSON envelope
+    let bad = cgs(&[
+        "survey",
+        "--demo-cells",
+        "256",
+        "--b-min",
+        "100",
+        "--b-max",
+        "50",
+        "--json",
+    ]);
+    assert_eq!(code(&bad), 2, "{}", text(&bad.stderr));
+    let env: serde_json::Value = serde_json::from_slice(&bad.stderr).expect("error envelope");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["exit_code"], 2);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn inspect_real_cgs_snap_and_missing_file_contract() {
+    let base = std::env::temp_dir().join(format!(
+        "cgs-cli-inspect-contract-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    let snap = cgs_core::GasSnapshot::generate_synthetic_cgm(256, 42);
+    let snap_path = base.join("halo.cgs-snap");
+    std::fs::write(&snap_path, snap.to_cgs1_bytes().expect("cgs1 bytes")).expect("write snap");
+
+    let out = cgs(&["inspect", snap_path.to_str().unwrap(), "--json"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect json");
+    assert!(v.is_object(), "expected JSON object: {v}");
+
+    let txt = cgs(&["inspect", snap_path.to_str().unwrap()]);
+    assert_eq!(code(&txt), 0, "{}", text(&txt.stderr));
+    assert!(text(&txt.stdout).contains("Snapshot:"), "{}", text(&txt.stdout));
+
+    let missing = cgs(&["inspect", "/nonexistent/halosight-missing.cgs-snap", "--json"]);
+    assert_eq!(code(&missing), 1, "{}", text(&missing.stderr));
+    let env: serde_json::Value = serde_json::from_slice(&missing.stderr).expect("error envelope");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["exit_code"], 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn voxelize_full_fields_raycast_model_absorbers_maps_exported_backends_mode_and_toolkit_upstream() {
+    let base = std::env::temp_dir().join(format!(
+        "cgs-cli-full-parity-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    // 1. Voxelize ion field (OVI) with --model c23-fg20, --center, --out FITS, --json
+    let cube_fits = base.join("ovi_cube.fits");
+    let vox = cgs(&[
+        "voxelize",
+        "--demo-cells",
+        "512",
+        "--field",
+        "OVI",
+        "--model",
+        "c23-fg20",
+        "--center",
+        "10,-5,2",
+        "--resolution",
+        "16",
+        "--out",
+        cube_fits.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&vox), 0, "{}", text(&vox.stderr));
+    let vj: serde_json::Value = serde_json::from_slice(&vox.stdout).expect("vox json");
+    assert_eq!(vj["field"], "OVI");
+    assert_eq!(vj["model"], "c23-fg20");
+    assert_eq!(vj["center_kpc"], serde_json::json!([10.0, -5.0, 2.0]));
+    assert_eq!(vj["exported"]["format"], "FITS 4.0 WCS (3D)");
+    assert!(std::fs::read(&cube_fits)
+        .expect("read fits")
+        .starts_with(b"SIMPLE  =                    T"));
+
+    // Also test Mach field
+    let vox_mach = cgs(&[
+        "voxelize",
+        "--demo-cells",
+        "256",
+        "--field",
+        "Mach",
+        "--resolution",
+        "16",
+        "--json",
+    ]);
+    assert_eq!(code(&vox_mach), 0, "{}", text(&vox_mach.stderr));
+    let vmj: serde_json::Value = serde_json::from_slice(&vox_mach.stdout).expect("mach json");
+    assert_eq!(vmj["field"], "Mach");
+
+    // 2. Raycast with --model c23-fg20 and --absorbers
+    let rc = cgs(&[
+        "raycast",
+        "--demo-cells",
+        "512",
+        "--model",
+        "c23-fg20",
+        "--absorbers",
+        "--json",
+    ]);
+    assert_eq!(code(&rc), 0, "{}", text(&rc.stderr));
+    let rcj: serde_json::Value = serde_json::from_slice(&rc.stdout).expect("raycast json");
+    assert_eq!(rcj["model"], "c23-fg20");
+    assert!(rcj["absorbers"].is_array());
+
+    // Radial-stats with --model c23-fg20
+    let rs = cgs(&[
+        "radial-stats",
+        "--demo-cells",
+        "512",
+        "--rays-per-bin",
+        "2",
+        "--bins",
+        "0,100,200",
+        "--model",
+        "c23-fg20",
+        "--json",
+    ]);
+    assert_eq!(code(&rs), 0, "{}", text(&rs.stderr));
+
+    // 3. Maps --out --json reports exported metadata
+    let map_json_out = base.join("map.json");
+    let mp = cgs(&[
+        "maps",
+        "--demo-cells",
+        "256",
+        "--n-pix",
+        "16",
+        "--out",
+        map_json_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&mp), 0, "{}", text(&mp.stderr));
+    let mpj: serde_json::Value = serde_json::from_slice(&mp.stdout).expect("maps json");
+    assert_eq!(mpj["exported"]["format"], "JSON");
+
+    // 4. Backends --set and --reset persist in isolated CGS_CACHE_DIR
+    let cache_dir = base.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let set_out = Command::new(env!("CARGO_BIN_EXE_cgs"))
+        .args(["backends", "--set", "pyneb=preview", "--json"])
+        .env("CGS_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("backends --set");
+    assert_eq!(code(&set_out), 0, "{}", text(&set_out.stderr));
+    let sj: serde_json::Value = serde_json::from_slice(&set_out.stdout).expect("set json");
+    assert_eq!(sj["ok"], true);
+    assert_eq!(sj["modes"]["pyneb"], "preview");
+
+    let reset_out = Command::new(env!("CARGO_BIN_EXE_cgs"))
+        .args(["backends", "--reset", "--json"])
+        .env("CGS_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("backends --reset");
+    assert_eq!(code(&reset_out), 0, "{}", text(&reset_out.stderr));
+    let rj: serde_json::Value = serde_json::from_slice(&reset_out.stdout).expect("reset json");
+    assert_eq!(rj["ok"], true);
+    assert!(rj["modes"].as_object().is_some_and(|m| m.is_empty()));
+
+    // 5. Toolkit list --json exposes upstream_toolkits, and unsupported --upstream exits 2
+    let tlist = cgs(&["toolkit", "list", "--json"]);
+    assert_eq!(code(&tlist), 0, "{}", text(&tlist.stderr));
+    let tlj: serde_json::Value = serde_json::from_slice(&tlist.stdout).expect("toolkit list json");
+    assert!(tlj["upstream_toolkits"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == "pyigm")));
+
+    let bad_up = cgs(&["toolkit", "grizli", "--upstream", "--json"]);
+    assert_eq!(code(&bad_up), 2, "{}", text(&bad_up.stderr));
+    let bue: serde_json::Value = serde_json::from_slice(&bad_up.stderr).expect("error envelope");
+    assert_eq!(bue["ok"], false);
+    assert_eq!(bue["exit_code"], 2);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

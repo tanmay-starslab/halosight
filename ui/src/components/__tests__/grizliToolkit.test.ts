@@ -120,5 +120,7 @@ describe('grizli Toolkit UI & wiring', () => {
     assert.ok(src.includes("backdrop.querySelector('.hs-grizli-window')"));
     assert.ok(src.includes('Synthetic forward model'));
     assert.equal(src.includes('Rust Native Grism Engine'), false);
+    assert.ok(src.includes("this.result.engine_mode === 'upstream'"), 'Upstream grizli z_MAP must display even for continuum-break galaxies');
+    assert.ok(src.includes('this.result.spectral_r > 0'), 'Avoid rendering (R ~ 0) for upstream MultiBeam disperser KPI');
   });
 });

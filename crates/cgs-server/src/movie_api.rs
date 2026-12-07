@@ -348,7 +348,8 @@ pub async fn movie_frame_handler(Query(q): Query<FrameQuery>, body: Bytes) -> Re
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
-            return bad(status, &format!("Cannot prepare {}: {e}", dir.display()));
+            let label = crate::api_helpers::sanitized_file_label(&dir);
+            return bad(status, &format!("Cannot prepare movie job '{label}': {e}"));
         }
         Err(e) => {
             rollback_frame_bytes(&q.job, q.index, body_len, prev_len);
@@ -359,7 +360,8 @@ pub async fn movie_frame_handler(Query(q): Query<FrameQuery>, body: Bytes) -> Re
     let path = dir.join(format!("frame_{:05}.png", q.index));
     if let Err(e) = tokio::fs::write(&path, &body).await {
         rollback_frame_bytes(&q.job, q.index, body_len, prev_len);
-        return bad(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot write {}: {e}", path.display()));
+        let label = crate::api_helpers::sanitized_file_label(&path);
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot write movie frame '{label}': {e}"));
     }
     Json(serde_json::json!({ "ok": true, "index": q.index })).into_response()
 }

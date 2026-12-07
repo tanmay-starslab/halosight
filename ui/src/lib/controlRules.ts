@@ -315,3 +315,22 @@ export function isShortcutLabelResearchOnly(label: string): boolean {
   const ctx: PrimaryShortcutContext = { mac: false, editable: false, cgm: true };
   return isResearchOnlyShortcut(ev, primaryShortcutAction(ev, ctx), ctx);
 }
+
+/**
+ * Native OS menu bar actions (src-tauri/src/main.rs) that belong to Research mode only
+ * and must be ignored while Explorer mode is active (matching handleGlobalShortcut).
+ */
+export const RESEARCH_ONLY_NATIVE_MENU_ACTIONS: ReadonlySet<string> = new Set([
+  'menu:open-hdf5',
+  'menu:export-figure',
+  'menu:session',
+  'menu:layout-split',
+  'menu:layout-3d',
+  'menu:layout-spectra',
+  'menu:tab-analysis',
+]);
+
+/** True when a native Tauri menu action must not run while Explorer mode is active. */
+export function isResearchOnlyNativeMenuAction(actionId: string): boolean {
+  return RESEARCH_ONLY_NATIVE_MENU_ACTIONS.has(actionId);
+}
