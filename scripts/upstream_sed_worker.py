@@ -3255,6 +3255,15 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     else:
         fallback_reason = f"Upstream package '{engine}' is not installed in this Python environment."
 
+    if bool(payload.get("strict_upstream", False)):
+        return {
+            "ok": False,
+            "engine": engine,
+            "engine_mode": "analytical_preview",
+            "fallback_reason": fallback_reason,
+            "error": fallback_reason,
+        }
+
     # Explicit Analytical Preview fallback (never labelled upstream).
     engine_mode = "analytical_preview"
 

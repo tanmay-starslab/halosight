@@ -2925,6 +2925,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "custom_wave_um",
             "custom_flux_ujy",
             "custom_err_ujy",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "phoebe" => Some(&[
             "preset",
@@ -2976,6 +2978,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "n_radial",
             "n_particles",
             "seed",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "powderday" => Some(&[
             "preset_id",
