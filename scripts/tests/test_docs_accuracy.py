@@ -377,9 +377,9 @@ class TestDocsAccuracy(unittest.TestCase):
         for cli_name in cli_names:
             self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")
 
-        # 3. All 49 unique MCP server tools
+        # 3. All 56 unique MCP server tools
         mcp_tools = _mcp_tools()
-        self.assertEqual(len(mcp_tools), 49)
+        self.assertEqual(len(mcp_tools), 56)
         for tool in mcp_tools:
             self.assertIn(f"`{tool}`", api_md, f"Missing MCP tool '{tool}' in docs/API.md")
 
@@ -802,7 +802,7 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("normalizeSearchText", docs_js)
         self.assertIn("search: (query) => searchEntries(query, searchIndex)", docs_js)
 
-        # Verify CLI (31) and MCP (49) parity, internal #anchor targets, unique IDs, and session bundle attribution
+        # Verify CLI (31) and MCP (56) parity, internal #anchor targets, unique IDs, and session bundle attribution
         cli_names = _cli_subcommands()
         self.assertEqual(len(cli_names), 31)
         self.assertIn("cgs-cli (31 Subcommands)", index_html)
@@ -812,11 +812,11 @@ class TestDocsAccuracy(unittest.TestCase):
             self.assertIn(f'<span class="tag">{cli_name}</span>', index_html, f"Missing CLI tag '{cli_name}' in docs-site/index.html")
 
         mcp_tools = _mcp_tools()
-        self.assertEqual(len(mcp_tools), 49)
-        self.assertIn("MCP Server (49 Tools)", index_html)
-        self.assertIn('<div class="stat-value">49</div>', index_html)
-        self.assertIn("49 HaloSight MCP tools", index_html)
-        self.assertIn("All 49 MCP server tools", index_html)
+        self.assertEqual(len(mcp_tools), 56)
+        self.assertIn("MCP Server (56 Tools)", index_html)
+        self.assertIn('<div class="stat-value">56</div>', index_html)
+        self.assertIn("56 HaloSight MCP tools", index_html)
+        self.assertIn("All 56 MCP server tools", index_html)
         for tool in mcp_tools:
             self.assertIn(f'<span class="tag">{tool}</span>', index_html, f"Missing MCP tag '{tool}' in docs-site/index.html")
 
