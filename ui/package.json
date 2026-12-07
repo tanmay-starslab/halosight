@@ -12,7 +12,7 @@
     "build:tooltip": "node scripts/build-standalone-tooltip.mjs"
   },
   "devDependencies": {
-    "esbuild": "^0.25.12",
+    "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
