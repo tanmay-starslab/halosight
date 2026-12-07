@@ -786,6 +786,8 @@ def test_w157_simreaders_and_agama_upstream_wiring_and_workers(
             assert "run_managed_python_worker_value" in text, f"{filename} missing run_managed_python_worker_value"
         else:
             assert "engine_mode" in text, "gizmo_fire_toolkit_api.rs must support engine_mode"
+        if filename == "agama_toolkit_api.rs":
+            assert '"potential_components"' in text, "agama_toolkit_api.rs must send potential_components to dynamics worker"
 
     # CLI allowed payload keys parity
     cli_src = (REPO_ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
@@ -854,3 +856,41 @@ def test_w157_simreaders_and_agama_upstream_wiring_and_workers(
     assert ramses_ok["result"]["levelmin"] == 6
     assert ramses_ok["result"]["levelmax"] == 12
     assert ramses_ok["result"]["redshift"] == pytest.approx(1.0, rel=1e-6)
+
+    # Mocked real upstream execution contract for arepo-sublink snapshot (reads HDF5 Header + illustris_python.snapshot.loadSubset)
+    h5py = pytest.importorskip("h5py")
+    import numpy as np
+
+    arepo_snap = tmp_path / "snap_099.0.hdf5"
+    with h5py.File(arepo_snap, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.5
+        hdr.attrs["BoxSize"] = 35000.0
+        hdr.attrs["HubbleParam"] = 0.6774
+        hdr.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int64)
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Masses", data=np.array([0.01, 0.02, 0.03, 0.04], dtype=np.float64))
+
+    fake_il = types.ModuleType("illustris_python")
+    fake_il_snap = types.ModuleType("illustris_python.snapshot")
+    fake_il_snap.loadSubset = lambda base, snap, ptype, fields=None: np.array([0.01, 0.02, 0.03, 0.04])  # type: ignore[attr-defined]
+    fake_il.snapshot = fake_il_snap  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "illustris_python", fake_il)
+    monkeypatch.setitem(sys.modules, "illustris_python.snapshot", fake_il_snap)
+    monkeypatch.setattr(
+        sim_worker,
+        "probe_toolkit",
+        lambda tk: {
+            "toolkit": tk,
+            "env_group": "cgm",
+            "upstream_available": True,
+            "packages": [{"name": "illustris_python", "installed": True, "version": "1.1.1"}],
+        },
+    )
+    arepo_ok = sim_worker.run_arepo_sublink(arepo_snap, arepo_snap.name, {"snap_num": 99})
+    assert arepo_ok["engine_mode"] == "upstream"
+    assert arepo_ok["upstream_version"] == "1.1.1"
+    assert arepo_ok["result"]["dataset_kind"] == "snapshot"
+    assert arepo_ok["result"]["redshift"] == pytest.approx(0.5, rel=1e-6)
+    assert arepo_ok["result"]["n_gas_cells"] == 4
+    assert arepo_ok["result"]["total_gas_mass_msun"] > 0.0

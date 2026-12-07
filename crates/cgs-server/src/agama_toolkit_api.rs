@@ -79,7 +79,7 @@ fn agama_upstream_worker_payload(req: &AgamaToolkitRequest) -> Value {
         "workflow": "orbit",
         "t_max_gyr": 0.5,
         "n_steps": req.n_radial.clamp(16, 128),
-        "components": components,
+        "potential_components": components,
     })
 }
 
@@ -185,6 +185,9 @@ pub async fn agama_run_handler(
                 }
                 if let Some(prof) = val.get("potential_profile") {
                     out_obj.insert("upstream_potential_profile".to_string(), prof.clone());
+                }
+                if let Some(summary) = val.get("summary") {
+                    out_obj.insert("upstream_summary".to_string(), summary.clone());
                 }
             }
         } else if backend_pref == BackendExecutionMode::Upstream {

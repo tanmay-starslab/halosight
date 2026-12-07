@@ -2488,22 +2488,20 @@ def run_arepo_sublink(file_path: Path | None, filename: str | None, params: dict
                 except Exception:
                     pass
         else:
-            hdr = il.snapshot.loadHeader(str(tmp_root), snap_num)
-            redshift = _safe_float(hdr.get("Redshift"))
-            box_size_ckpc_h = _safe_float(hdr.get("BoxSize"))
-            hubble_param = _safe_float(hdr.get("HubbleParam")) or 0.6774
-            p_nums = hdr.get("NumPart_Total", hdr.get("NumPart_ThisFile"))
+            with h5py.File(file_path, "r") as h5:
+                hdr_attrs = dict(h5["Header"].attrs) if "Header" in h5 else {}
+            redshift = _safe_float(hdr_attrs.get("Redshift"))
+            box_size_ckpc_h = _safe_float(hdr_attrs.get("BoxSize"))
+            hubble_param = _safe_float(hdr_attrs.get("HubbleParam")) or 0.6774
+            p_nums = hdr_attrs.get("NumPart_Total", hdr_attrs.get("NumPart_ThisFile"))
             if p_nums is not None and len(p_nums) > 0:
                 n_gas_cells = int(p_nums[0])
             unit_msun = 1.0e10 / max(hubble_param, 1e-3)
             if n_gas_cells > 0:
-                try:
-                    masses = il.snapshot.loadSubset(str(tmp_root), snap_num, "gas", fields=["Masses"])
-                    arr = np.asarray(masses, dtype=np.float64)
-                    if arr.size > 0:
-                        total_gas_mass_msun = _safe_float(float(np.nansum(arr)) * unit_msun)
-                except Exception:
-                    pass
+                masses = il.snapshot.loadSubset(str(tmp_root), snap_num, "gas", fields=["Masses"])
+                arr = np.asarray(masses, dtype=np.float64)
+                if arr.size > 0:
+                    total_gas_mass_msun = _safe_float(float(np.nansum(arr)) * unit_msun)
 
     ver = il_pkg.get("version") or "installed"
     return {

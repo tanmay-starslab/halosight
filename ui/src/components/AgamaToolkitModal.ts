@@ -1459,10 +1459,26 @@ export class AgamaToolkitModal {
         return;
       }
       this.result = data as AgamaToolkitResponse;
-      this.activeEngineMode =
-        data?.engine_mode === 'upstream' || data?.upstream_executed
-          ? 'upstream'
-          : 'analytical_preview';
+      if (data?.engine_mode === 'upstream' || data?.upstream_executed) {
+        this.upstreamResult = {
+          engine_mode: 'upstream',
+          engine_used: typeof data.engine_used === 'string' ? data.engine_used : 'agama',
+          upstream_version: typeof data.upstream_version === 'string' ? data.upstream_version : null,
+          orbits: Array.isArray(data.upstream_orbits) ? data.upstream_orbits : undefined,
+          actions: Array.isArray(data.upstream_actions) ? data.upstream_actions : undefined,
+          potential_profile: Array.isArray(data.upstream_potential_profile)
+            ? data.upstream_potential_profile
+            : undefined,
+          summary:
+            data.upstream_summary && typeof data.upstream_summary === 'object'
+              ? data.upstream_summary
+              : undefined,
+        };
+        this.activeEngineMode = 'upstream';
+      } else {
+        this.upstreamResult = null;
+        this.activeEngineMode = 'analytical_preview';
+      }
       this.renderBridgeBadge();
       this.updateSummaryUi();
       this.renderCanvas();
