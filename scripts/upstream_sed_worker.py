@@ -1846,7 +1846,13 @@ def run_bagpipes_upstream(
     waves_a = waves_um * 1e4
 
     sfh_key = "delayed" if sfh_model.strip().lower() in ("delayed", "delayed_tau") else "exponential"
-    dust_type = dust_law if dust_law in ("Calzetti", "Cardelli", "CF00", "Salim") else "Calzetti"
+    dust_law_map = {
+        "calzetti": "Calzetti",
+        "cardelli": "Cardelli",
+        "cf00": "CF00",
+        "salim": "Salim",
+    }
+    dust_type = dust_law_map.get(dust_law.strip().lower(), "Calzetti")
     z_lo, z_hi = priors["z"]
     age_lo, age_hi = priors["log_age_gyr"]
     z_eff_hi = _effective_z_upper(z_lo, z_hi, age_lo)

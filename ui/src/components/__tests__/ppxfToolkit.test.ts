@@ -112,4 +112,15 @@ describe('PpxfToolkitModal presets, accessibility, and Dual-Engine invariants', 
     assert.ok(uvTicks.length >= 3);
     assert.ok(uvTicks.every((t) => t >= 1200 && t <= 1600));
   });
+
+  it('wires 1-click uv install for ppxf env, FITS upload, and CSV export in PpxfToolkitModal', () => {
+    const modalSrc = uiSrc('components/PpxfToolkitModal.ts');
+    assert.match(modalSrc, /data-ppxf-install/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall\(/);
+    assert.match(modalSrc, /envGroup:\s*'ppxf'/);
+    assert.match(modalSrc, /accept="\.fits,\.fit,/);
+    assert.match(modalSrc, /parseUploadedToolkitFile\(/);
+    assert.match(modalSrc, /data-dl-csv/);
+    assert.match(modalSrc, /exportToolkitCsv\(/);
+  });
 });

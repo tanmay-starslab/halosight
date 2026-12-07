@@ -1234,6 +1234,23 @@ export class CigaleToolkitModal {
   }
 
   private exportCsv(): void {
+    if (this.activeEngineMode === 'upstream' && this.upstreamResult?.sed?.length) {
+      exportToolkitCsv(
+        `cigale_${this.params.preset}_upstream_sed.csv`,
+        ['lambda_obs_um', 'f_nu_mjy', 'nu_l_nu_total_lsun', 'source'],
+        this.upstreamResult.sed.map((pt) => [
+          pt.lambda_obs_um,
+          pt.f_nu_mjy,
+          pt.nu_l_nu_total_lsun ?? '',
+          'upstream_pcigale',
+        ]),
+      );
+      this.opts.onNotify?.(
+        'Exported Upstream CIGALE SED CSV',
+        `${this.upstreamResult.sed.length} wavelength points`,
+      );
+      return;
+    }
     if (!this.data) return;
     exportToolkitCsv(
       `cigale_${this.params.preset}_sed.csv`,
