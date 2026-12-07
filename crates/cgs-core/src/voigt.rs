@@ -75,6 +75,9 @@ fn weideman_table() -> &'static WeidemanCoeffs {
 ///    40-term rational expansion in the core ($< 10^{-12}$ accuracy everywhere in the upper half-plane).
 #[inline]
 pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
+    if !a.is_finite() || !u.is_finite() {
+        return 0.0;
+    }
     let a = a.abs();
     let u = u.abs();
     if a == 0.0 {
@@ -241,13 +244,16 @@ fn voigt_gh8_batch4(u: [f64; 4], a: f64) -> [f64; 4] {
 ///    $< 10^{-12}$ accuracy across the entire $(x, a)$ plane).
 #[inline]
 pub fn voigt_profile_batch4(xs: [f64; 4], a: f64) -> [f64; 4] {
+    if !a.is_finite() {
+        return [0.0; 4];
+    }
     let a = a.abs();
     if a == 0.0 {
         return [
-            (-xs[0] * xs[0]).exp(),
-            (-xs[1] * xs[1]).exp(),
-            (-xs[2] * xs[2]).exp(),
-            (-xs[3] * xs[3]).exp(),
+            if xs[0].is_finite() { (-xs[0] * xs[0]).exp() } else { 0.0 },
+            if xs[1].is_finite() { (-xs[1] * xs[1]).exp() } else { 0.0 },
+            if xs[2].is_finite() { (-xs[2] * xs[2]).exp() } else { 0.0 },
+            if xs[3].is_finite() { (-xs[3] * xs[3]).exp() } else { 0.0 },
         ];
     }
 
@@ -346,11 +352,15 @@ pub fn voigt_profile_slice(xs: &[f64], a: f64, out: &mut [f64]) {
     if n == 0 {
         return;
     }
+    if !a.is_finite() {
+        out[..n].fill(0.0);
+        return;
+    }
     let a = a.abs();
     if a == 0.0 {
         for i in 0..n {
             let x = xs[i];
-            out[i] = (-x * x).exp();
+            out[i] = if x.is_finite() { (-x * x).exp() } else { 0.0 };
         }
         return;
     }
@@ -1639,7 +1649,14 @@ pub fn snr_per_pixel(snr_res: f64, dv_kms: f64, resolving_power: Option<f64>) ->
 /// the per-resolution-element value instead.
 pub fn apply_photon_noise(flux: &[f64], snr: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
     let mut rng = SplitMix64::new(seed);
-    let inv_snr = 1.0 / snr.clamp(1e-3, 1e4);
+    let snr_safe = if snr.is_finite() {
+        snr.clamp(1e-3, 1e4)
+    } else if snr.is_infinite() && snr.is_sign_positive() {
+        1e4
+    } else {
+        1e-3
+    };
+    let inv_snr = 1.0 / snr_safe;
     const SIGMA_BG_SQ: f64 = 0.15 * 0.15;
     // Normalise so the continuum (F = 1) gets exactly sigma = 1/snr: S/N is defined on the
     // continuum, and the background floor only shapes how sigma falls inside absorption.
@@ -1647,8 +1664,9 @@ pub fn apply_photon_noise(flux: &[f64], snr: f64, seed: u64) -> (Vec<f64>, Vec<f
     let mut noisy = Vec::with_capacity(flux.len());
     let mut errs = Vec::with_capacity(flux.len());
     for &f in flux {
-        let sigma = ((f.max(0.0) + SIGMA_BG_SQ) * inv_norm).sqrt() * inv_snr;
-        let val = f + rng.next_gaussian() * sigma;
+        let f_safe = if f.is_finite() { f } else { 0.0 };
+        let sigma = ((f_safe.max(0.0) + SIGMA_BG_SQ) * inv_norm).sqrt() * inv_snr;
+        let val = f_safe + rng.next_gaussian() * sigma;
         noisy.push(val);
         errs.push(sigma);
     }

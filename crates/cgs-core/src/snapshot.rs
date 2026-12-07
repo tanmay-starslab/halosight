@@ -1246,8 +1246,16 @@ impl GasSnapshot {
 
     #[inline]
     fn electron_density_from_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
-        let nh = (self.nh_cm3[i] as f64).max(0.0);
-        nh * (1.0 - x_hi).max(1.0e-4) * crate::profiles::NE_OVER_NH_IONIZED
+        let nh_raw = self.nh_cm3[i] as f64;
+        if !nh_raw.is_finite() || nh_raw <= 0.0 {
+            return 0.0;
+        }
+        let x_safe = if x_hi.is_finite() {
+            x_hi.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        nh_raw * (1.0 - x_safe).max(1.0e-4) * crate::profiles::NE_OVER_NH_IONIZED
     }
 
     /// Physical magnetic field vector `[Bx, By, Bz]` [uG] for cell `i` (`[0, 0, 0]` if absent).

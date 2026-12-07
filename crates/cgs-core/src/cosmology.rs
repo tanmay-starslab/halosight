@@ -142,8 +142,12 @@ impl FlatLcdmCosmology {
     /// Dimensionless squared Hubble parameter $E^2(z) = (H(z)/H_0)^2 = \Omega_m (1+z)^3 + \Omega_\Lambda$.
     #[inline]
     pub fn e_z_sq(self, z: f64) -> f64 {
+        if !z.is_finite() || !self.omega_m.is_finite() || !self.omega_l.is_finite() {
+            return 0.0;
+        }
         let zp1 = 1.0 + z.max(0.0);
-        self.omega_m * zp1 * zp1 * zp1 + self.omega_l
+        let val = self.omega_m * zp1 * zp1 * zp1 + self.omega_l;
+        if val.is_finite() { val } else { 0.0 }
     }
 
     /// Dimensionless Hubble parameter $E(z) = H(z) / H_0 = \sqrt{\Omega_m (1+z)^3 + \Omega_\Lambda}$.
@@ -163,7 +167,8 @@ impl FlatLcdmCosmology {
     /// redshift-invariant Hubble distance `c / H0` hoisted by the caller.
     #[inline]
     fn luminosity_distance_kernel(self, z: f64, hubble_distance_mpc: f64) -> f64 {
-        if !hubble_distance_mpc.is_finite()
+        if !z.is_finite()
+            || !hubble_distance_mpc.is_finite()
             || hubble_distance_mpc <= 0.0
             || !self.omega_m.is_finite()
             || !self.omega_l.is_finite()
@@ -216,6 +221,13 @@ impl FlatLcdmCosmology {
     /// Redshift-invariant prefactors of [`Self::cosmic_age_gyr`].
     #[inline]
     fn cosmic_age_kernel(self) -> CosmicAgeKernel {
+        if !self.h0_kms_mpc.is_finite()
+            || self.h0_kms_mpc <= 0.0
+            || !self.omega_m.is_finite()
+            || !self.omega_l.is_finite()
+        {
+            return CosmicAgeKernel::Empty;
+        }
         if self.omega_l > 0.0 && self.omega_m > 0.0 {
             let sqrt_ol = self.omega_l.sqrt();
             CosmicAgeKernel::Lcdm {
@@ -303,6 +315,9 @@ impl FlatLcdmCosmology {
     #[inline]
     pub fn r200c_kpc(self, m200c_msun: f64, z: f64) -> f64 {
         const THREE_OVER_800PI: f64 = 3.0 / (4.0 * std::f64::consts::PI * 200.0);
+        if !m200c_msun.is_finite() || !z.is_finite() {
+            return 0.0;
+        }
         let m = m200c_msun.max(1.0);
         let rho_c = self.rho_crit_msun_kpc3(z);
         if !rho_c.is_finite() || rho_c <= 0.0 {
@@ -331,6 +346,9 @@ impl FlatLcdmCosmology {
     pub fn r_vir_bryan_norman_kpc(self, m_vir_msun: f64, z: f64) -> f64 {
         const THREE_OVER_4PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
         const EIGHTEEN_PI2: f64 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
+        if !m_vir_msun.is_finite() || !z.is_finite() {
+            return 0.0;
+        }
         let m = m_vir_msun.max(1.0);
         let zp1 = 1.0 + z.max(0.0);
         let om_z_num = self.omega_m * zp1 * zp1 * zp1;
@@ -357,6 +375,9 @@ impl FlatLcdmCosmology {
     /// ($\Delta = 200\,\rho_{\mathrm{crit}}(z)$, $\mu = 0.59$).
     #[inline]
     pub fn t200c_k(self, m200c_msun: f64, z: f64) -> f64 {
+        if !m200c_msun.is_finite() || !z.is_finite() {
+            return 0.0;
+        }
         let m = m200c_msun.max(1.0);
         let r200 = self.r200c_kpc(m, z).max(1.0e-6);
         let v200_sq = (G_KPC_KMS2_MSUN * m) / r200;
@@ -368,6 +389,9 @@ impl FlatLcdmCosmology {
     /// ($\Delta = \Delta_{\mathrm{vir}}(z)\,\rho_{\mathrm{crit}}(z)$, $\mu = 0.59$).
     #[inline]
     pub fn t_vir_bryan_norman_k(self, m_vir_msun: f64, z: f64) -> f64 {
+        if !m_vir_msun.is_finite() || !z.is_finite() {
+            return 0.0;
+        }
         let m = m_vir_msun.max(1.0);
         let rvir = self.r_vir_bryan_norman_kpc(m, z).max(1.0e-6);
         let vvir_sq = (G_KPC_KMS2_MSUN * m) / rvir;
@@ -392,6 +416,9 @@ enum CosmicAgeKernel {
 impl CosmicAgeKernel {
     #[inline]
     fn eval(self, z: f64) -> f64 {
+        if !z.is_finite() {
+            return 0.0;
+        }
         let zp1 = 1.0 + z.max(0.0);
         let a_3_2 = 1.0 / (zp1 * zp1.sqrt());
         match self {
