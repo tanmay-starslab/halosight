@@ -19,6 +19,7 @@ import {
   effectiveFpsCap,
   effectiveRendererPreference,
   headerViewTooltips,
+  isResearchOnlyNativeMenuAction,
   isResearchOnlyShortcut,
   isShortcutLabelResearchOnly,
   scaleHasHostHalo,
@@ -362,5 +363,44 @@ describe('controlRules: command palette context table', () => {
     assert.ok(!src.includes('Guided 3D Discovery'));
     // both run sites go through runItem (switch to Research for non-Explorer items)
     assert.equal((src.match(/item\.run\(\)/g) ?? []).length, 1, 'only runItem may call item.run()');
+  });
+});
+
+describe('controlRules: native OS menu Explorer-mode guard', () => {
+  it('blocks Research-only native menu actions in Explorer mode and allows Explorer-safe ones', () => {
+    for (const id of [
+      'menu:open-hdf5',
+      'menu:export-figure',
+      'menu:session',
+      'menu:layout-split',
+      'menu:layout-3d',
+      'menu:layout-spectra',
+      'menu:tab-analysis',
+    ]) {
+      assert.equal(isResearchOnlyNativeMenuAction(id), true, `${id} must be blocked in Explorer`);
+    }
+    for (const id of [
+      'menu:toggle-theme',
+      'menu:toggle-perf-hud',
+      'menu:scale-ism',
+      'menu:scale-cgm',
+      'menu:scale-icm',
+      'menu:scale-igm',
+      'menu:docs',
+      'menu:help',
+      'menu:updater',
+    ]) {
+      assert.equal(isResearchOnlyNativeMenuAction(id), false, `${id} must stay allowed in Explorer`);
+    }
+  });
+
+  it('handleNativeMenuAction enforces isResearchOnlyNativeMenuAction before dispatching', () => {
+    const main = readUi('main.ts');
+    const handlerStart = main.indexOf('const handleNativeMenuAction = (actionId: string) => {');
+    assert.ok(handlerStart > 0, 'handleNativeMenuAction must exist in ui/src/main.ts');
+    const snippet = main.slice(handlerStart, handlerStart + 450);
+    const guardIdx = snippet.indexOf('isResearchOnlyNativeMenuAction(actionId)');
+    const switchIdx = snippet.indexOf('switch (actionId)');
+    assert.ok(guardIdx > 0 && switchIdx > 0 && guardIdx < switchIdx);
   });
 });
