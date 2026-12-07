@@ -4021,8 +4021,23 @@ input[type='range']::-webkit-slider-thumb:hover {
     display: none;
   }
 
+  .status-bar .status-group-center {
+    gap: 2px;
+  }
+
+  .status-bar .status-group-center .sb-icon-btn {
+    min-width: 28px;
+    width: 28px;
+    padding: 0 4px;
+  }
+
+  .status-bar .status-group-center .sb-icon {
+    margin-right: 0;
+  }
+
   .status-bar .sb-icon-btn,
-  .status-bar .sb-activity-btn {
+  .status-bar .sb-activity-btn,
+  .status-bar .status-group-right .sb-activity-btn {
     padding: 0 4px;
   }
 
