@@ -662,6 +662,7 @@ export class CigaleToolkitModal {
             </div>
           </div>
           <div class="cigale-header-actions">
+            <span class="cigale-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical UV-to-radio SED preview; switches to Real Upstream when pcigale executes">Analytical Preview</span>
             <button type="button" class="cigale-btn" data-action="install-env" style="display:none;">Install pcigale</button>
             <button type="button" class="cigale-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
             <button type="button" class="cigale-btn cigale-btn-primary" data-action="download-ini">Export pcigale.ini</button>
@@ -1099,6 +1100,15 @@ export class CigaleToolkitModal {
     const prov = this.currentProvenance();
     this.engineEl.textContent = prov.badgeText;
     this.engineEl.dataset.tooltip = prov.tooltip;
+    const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pillEl) {
+      const ver = this.upstreamResult?.version ?? this.engineStatus?.external_version ?? null;
+      pillEl.textContent =
+        this.activeEngineMode === 'upstream'
+          ? `Real Upstream (pcigale${ver ? ` ${ver}` : ''})`
+          : 'Analytical Preview';
+      pillEl.dataset.tooltip = prov.tooltip;
+    }
     const installBtn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
     const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
     if (installBtn) {

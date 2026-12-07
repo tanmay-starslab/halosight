@@ -356,6 +356,21 @@ function injectStyles(): void {
   align-items: center;
   gap: 8px;
 }
+.swt-provenance-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.28);
+  color: #e0f2fe;
+  white-space: nowrap;
+}
+[data-theme="light"] .swt-provenance-badge {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
+}
 .swt-btn {
   appearance: none;
   border: 1px solid var(--border-strong);
@@ -813,6 +828,7 @@ export class SwiftToolkitModal {
             <span class="swt-subtitle">EAGLE-XL, COLIBRE, and FLAMINGO baryon fraction, GSMF, SFRD(z), and SPHENIX phase diagnostics</span>
           </div>
           <div class="swt-header-actions">
+            <span class="swt-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical SPH preview; switches to Real Upstream when swiftsimio executes">Analytical Preview</span>
             <button type="button" class="swt-btn" data-swt-action="popout" aria-label="Open SWIFT studio in pop-out window">Pop Out</button>
             <button type="button" class="swt-btn swt-btn-primary" data-swt-action="run" aria-label="Recompute SWIFT model">Run Model</button>
             <button type="button" class="swt-btn" data-swt-action="close" aria-label="Close SWIFT studio">Close</button>
@@ -1384,15 +1400,24 @@ export class SwiftToolkitModal {
 
   private updateBridgeSummary(): void {
     const el = this.backdrop?.querySelector<HTMLElement>('[data-swt-bridge-summary]');
-    if (!el) return;
+    const pillEl = this.backdrop?.querySelector<HTMLElement>('[data-role="provenance-pill"]');
     if (this.activeEngineMode === 'upstream' && this.upstreamResult?.result) {
       const ver =
         typeof this.upstreamResult.result.upstream_version === 'string'
           ? this.upstreamResult.result.upstream_version
           : this.bridgeStatus?.swiftsimio_version ?? '';
-      el.textContent = `Upstream (swiftsimio${ver ? ` ${ver}` : ''})`;
+      if (pillEl) {
+        pillEl.textContent = `Real Upstream (swiftsimio${ver ? ` ${ver}` : ''})`;
+      }
+      if (el) {
+        el.textContent = `Upstream (swiftsimio${ver ? ` ${ver}` : ''})`;
+      }
       return;
     }
+    if (pillEl) {
+      pillEl.textContent = 'Analytical Preview';
+    }
+    if (!el) return;
     const s = this.bridgeStatus;
     if (s?.external_bridge_ready) {
       setDetectedOnlyBadge(el, `swiftsimio ${s.swiftsimio_version ?? ''}`);
