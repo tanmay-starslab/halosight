@@ -1599,6 +1599,7 @@ export class AnalysisView {
               type="button"
               class="analysis-chip"
               data-compare-pin
+              aria-label="Pin Ref"
               data-tip-title="Pin Analysis Reference"
               data-tip="Pin the current halo's radial profile and covering fraction to compare across galaxies or suites."
               data-tip-shortcut="P"
