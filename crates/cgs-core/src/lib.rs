@@ -175,7 +175,11 @@ pub mod xray_binary;
 pub mod xrism_sz;
 pub mod xspec_toolkit;
 
-pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, LogNMin, SpiceConfig};
+pub use absorbers::{
+    default_log_n_min, spice_extract, spice_extract_ions, spice_extract_ions_with_report,
+    spice_extract_with_report, Absorber, LogNMin, NonFiniteCellPolicy, SpiceConfig,
+    SpiceExtractReport,
+};
 pub use adaptive_svo::{
     build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
     GhostApronBrick, IgmZoomLodPlan, IgmZoomRequest, RefinementHotspot, RefinementMode,
@@ -321,8 +325,9 @@ pub use derived_cache::{
 pub use diagnostics::{
     compute_ray_lut_out_of_range, flag_compound_ray_anomalies,
     flag_compound_ray_anomalies_with_model, flag_sightline_anomalies,
-    flag_sightline_anomalies_with_model, lut_boundary_anomaly, AnomalyFlag, AnomalyKind,
-    AnomalySeverity, LutOutOfRange, LutOutOfRangeAcc, ProvenanceCapsule, SightlineDiagnostics,
+    flag_sightline_anomalies_with_model, lut_boundary_anomaly, spice_non_finite_anomaly,
+    AnomalyFlag, AnomalyKind, AnomalySeverity, LutOutOfRange, LutOutOfRangeAcc, ProvenanceCapsule,
+    SightlineDiagnostics,
 };
 pub use dm_halos::{
     analyze_dm_halos, bic_evidence_label, build_di_cintio14_curve, build_dutton_maccio14_curve,

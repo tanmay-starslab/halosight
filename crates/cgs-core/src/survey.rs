@@ -9,7 +9,7 @@
 //! 3D ray endpoints `(p0_kpc, p1_kpc)` for direct 3D viewport rendering and instant jump-to-ray
 //! 16-ion Voigt spectrum synthesis.
 
-use crate::absorbers::{spice_extract, Absorber, SpiceConfig};
+use crate::absorbers::{spice_extract_with_report, Absorber, SpiceConfig};
 use crate::ionization::{
     IonId, IonizationModel, ALL_IONS, NUM_IONS,
 };
@@ -568,6 +568,10 @@ pub struct SurveyAbsorberCatalogResult {
     /// Path-weighted per-axis CLOUDY LUT out-of-range clamp fractions aggregated across all rays.
     #[serde(default)]
     pub lut_out_of_range: crate::diagnostics::LutOutOfRange,
+    /// Total cell-ion samples skipped by SPICE across all survey rays due to non-finite
+    /// (`NaN`/`Inf`) ion density, path length, or column product.
+    #[serde(default)]
+    pub spice_non_finite_cells_skipped: usize,
 }
 
 /// Precomputed `ln(k!)` for `k = 0..=301`, used to evaluate exact Poisson upper tails
@@ -1423,6 +1427,7 @@ pub fn cast_survey_absorber_catalog(
             delta_x_total: 0.0,
             kinematic_alignments: Vec::new(),
             lut_out_of_range: empty_acc.finish(z_clamped),
+            spice_non_finite_cells_skipped: 0,
         };
     }
 
@@ -1434,7 +1439,7 @@ pub fn cast_survey_absorber_catalog(
 
     // Parallelize across sightlines via Rayon; extract SPICE absorbers per ion inside each ray
     // to preserve deterministic ordering with zero nested thread contention.
-    let per_ray_abs: Vec<(SurveyRayAbsorbers, crate::diagnostics::LutOutOfRangeAcc)> = plan
+    let per_ray_abs: Vec<(SurveyRayAbsorbers, crate::diagnostics::LutOutOfRangeAcc, usize)> = plan
         .ray_plans
         .into_par_iter()
         .map(|rp| {
@@ -1495,8 +1500,11 @@ pub fn cast_survey_absorber_catalog(
             }
 
             let mut absorbers = Vec::new();
+            let mut ray_non_finite_cells_skipped = 0usize;
             for &ion in &target_ions {
-                absorbers.extend(spice_extract(&samples, ion, &spice));
+                let report = spice_extract_with_report(&samples, ion, &spice);
+                ray_non_finite_cells_skipped += report.non_finite_cells_skipped;
+                absorbers.extend(report.absorbers);
             }
 
             let has_gas_coverage = covered_path_kpc > 0.0;
@@ -1523,15 +1531,18 @@ pub fn cast_survey_absorber_catalog(
                     absorbers,
                 },
                 lut_acc,
+                ray_non_finite_cells_skipped,
             )
         })
         .collect();
 
     let mut rays = Vec::with_capacity(per_ray_abs.len());
     let mut survey_lut_acc = crate::diagnostics::LutOutOfRangeAcc::new();
-    for (r, acc) in per_ray_abs {
+    let mut spice_non_finite_cells_skipped = 0usize;
+    for (r, acc, skipped) in per_ray_abs {
         rays.push(r);
         survey_lut_acc.merge(acc);
+        spice_non_finite_cells_skipped += skipped;
     }
     let lut_out_of_range = survey_lut_acc.finish(survey_lut_acc.is_z_outside(z_red));
 
@@ -1733,13 +1744,14 @@ pub fn cast_survey_absorber_catalog(
         delta_x_total,
         kinematic_alignments,
         lut_out_of_range,
+        spice_non_finite_cells_skipped,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::absorbers::{default_log_n_min, LogNMin};
+    use crate::absorbers::{default_log_n_min, spice_extract, LogNMin};
     use crate::kinematics::fold_azimuth_deg;
     use crate::math_util::norm3;
 
@@ -1931,6 +1943,7 @@ mod tests {
             velocity_res_kms: 10.0,
             log_n_min: None,
             salsa_compat: false,
+            ..Default::default()
         };
         let cfg = SurveyAbsorberCatalogConfig {
             survey: SurveyConfig {

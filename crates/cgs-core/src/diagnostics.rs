@@ -318,6 +318,35 @@ pub fn lut_boundary_anomaly(
     })
 }
 
+/// Build an [`AnomalyFlag`] of kind [`AnomalyKind::NonFiniteIonDensity`] when SPICE
+/// absorber extraction skips one or more cells with non-finite (`NaN`/`Inf`) ion density,
+/// path length, or column product.
+pub fn spice_non_finite_anomaly(
+    non_finite_cells_skipped: usize,
+    policy: crate::absorbers::NonFiniteCellPolicy,
+) -> Option<AnomalyFlag> {
+    if non_finite_cells_skipped == 0 {
+        return None;
+    }
+    let handling = match policy {
+        crate::absorbers::NonFiniteCellPolicy::Bridge => {
+            "masked with zero column and bridged across clouds (affected absorber columns are lower bounds)"
+        }
+        crate::absorbers::NonFiniteCellPolicy::Split => {
+            "masked with zero column and left unbridged (clouds adjacent to bad cells are split)"
+        }
+    };
+    Some(AnomalyFlag {
+        kind: AnomalyKind::NonFiniteIonDensity,
+        severity: AnomalySeverity::Warning,
+        ion: None,
+        metric_value: Some(non_finite_cells_skipped as f64),
+        summary: format!(
+            "SPICE skipped {non_finite_cells_skipped} cell-ion sample(s) with non-finite (NaN/Inf) ion density or path length; {handling}"
+        ),
+    })
+}
+
 /// Typed scientific provenance capsule attached to `/api/ray/cast`, `/api/spectrum`, and
 /// `/api/raycast/compound` responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +398,7 @@ pub enum AnomalyKind {
     HighVelocityCloud,
     VoigtPoorFit,
     LutBoundaryClamped,
+    NonFiniteIonDensity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1472,6 +1502,26 @@ mod tests {
         assert!(!z_oor.z_clamped);
         assert!((z_oor.frac_path_nh_low - 0.5).abs() < 1e-6);
         assert!((z_oor.frac_path_any - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_spice_non_finite_anomaly_reports_warning_when_cells_skipped() {
+        use crate::absorbers::NonFiniteCellPolicy;
+
+        assert!(spice_non_finite_anomaly(0, NonFiniteCellPolicy::Bridge).is_none());
+        let bridged = spice_non_finite_anomaly(3, NonFiniteCellPolicy::Bridge)
+            .expect("expected warning flag when cells skipped");
+        assert_eq!(bridged.kind, AnomalyKind::NonFiniteIonDensity);
+        assert_eq!(bridged.severity, AnomalySeverity::Warning);
+        assert_eq!(bridged.metric_value, Some(3.0));
+        assert!(bridged.summary.contains("3 cell-ion sample(s)"));
+        assert!(bridged.summary.contains("lower bounds"));
+
+        let split = spice_non_finite_anomaly(2, NonFiniteCellPolicy::Split)
+            .expect("expected warning flag in split mode");
+        assert_eq!(split.kind, AnomalyKind::NonFiniteIonDensity);
+        assert_eq!(split.metric_value, Some(2.0));
+        assert!(split.summary.contains("unbridged"));
     }
 
     #[test]
