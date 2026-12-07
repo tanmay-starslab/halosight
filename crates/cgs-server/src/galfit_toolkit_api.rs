@@ -70,15 +70,25 @@ fn build_galfit_worker_payload(
         ),
         None => (serde_json::Value::Null, serde_json::Value::Null),
     };
+    let mut params = serde_json::json!({
+        "preset": req.preset.as_deref().unwrap_or("exp_disk_n1"),
+        "psf_fwhm_px": req.psf_fwhm_px,
+        "snr": req.snr,
+        "gain": raw.get("gain").and_then(|v| v.as_f64()),
+    });
+    if image_path.is_none() {
+        if let (Some(img), Some(w), Some(h)) = (&req.image, req.width, req.height) {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("inline_image".to_string(), serde_json::json!(img));
+                obj.insert("width".to_string(), serde_json::json!(w));
+                obj.insert("height".to_string(), serde_json::json!(h));
+            }
+        }
+    }
     serde_json::json!({
         "file_path": file_path_val,
         "filename": filename_val,
-        "params": {
-            "preset": req.preset.as_deref().unwrap_or("exp_disk_n1"),
-            "psf_fwhm_px": req.psf_fwhm_px,
-            "snr": req.snr,
-            "gain": raw.get("gain").and_then(|v| v.as_f64()),
-        },
+        "params": params,
     })
 }
 

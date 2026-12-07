@@ -231,6 +231,7 @@ interface SwiftToolkitResponse {
   upstream_version?: string;
   compiled_swift_binary_used?: boolean;
   provenance_note?: string;
+  upstream_result?: Record<string, unknown>;
   env_group?: string | null;
   preset: SwiftPresetId;
   preset_label: string;
@@ -1371,7 +1372,19 @@ export class SwiftToolkitModal {
       const data = (await resp.json()) as SwiftToolkitResponse;
       if (gen !== this.runRequestGen || !this.isOpen) return;
       this.lastResult = data;
-      this.activeEngineMode = data.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
+      if (data.engine_mode === 'upstream' && data.upstream_result) {
+        this.activeEngineMode = 'upstream';
+        this.upstreamResult = {
+          engine_mode: 'upstream',
+          upstream_available: true,
+          env_group: data.env_group ?? 'cgm',
+          packages: [],
+          warnings: [],
+          result: data.upstream_result,
+        };
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+      }
       this.lastError = null;
       this.updateKpis();
       this.renderStage();

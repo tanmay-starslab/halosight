@@ -78,6 +78,7 @@ interface CigaleResponse {
   upstream_package?: string;
   upstream_version?: string;
   provenance_note?: string;
+  upstream_result?: CigaleUpstreamResult;
   env_group?: string | null;
   dust_model: CigaleDustModelId;
   agn_model: CigaleAgnModelId;
@@ -1327,8 +1328,13 @@ export class CigaleToolkitModal {
       const payload = (await resp.json()) as CigaleResponse;
       if (seq !== this.reqSeq || ctrl.signal.aborted || !this.openFlag) return;
       this.data = payload;
-      this.upstreamResult = null;
-      this.activeEngineMode = payload.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
+      if (payload.engine_mode === 'upstream' && payload.upstream_result) {
+        this.upstreamResult = payload.upstream_result;
+        this.activeEngineMode = 'upstream';
+      } else {
+        this.upstreamResult = null;
+        this.activeEngineMode = 'analytical_preview';
+      }
       this.renderEngineBadge();
       this.renderResults();
       this.statusEl.textContent = `${payload.preset_label} (${payload.sed.length} grid points)`;

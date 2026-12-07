@@ -1104,9 +1104,31 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
     img = None
 
     if file_path is None or not filename:
-        source_kind = "preset"
-        img, preset_used = _synthesize_galfit_preset_image(params)
-        display_name = f"preset:{preset_used}"
+        inline_img = params.get("inline_image")
+        if isinstance(inline_img, list) and inline_img:
+            try:
+                w = int(params.get("width") or 0)
+                h = int(params.get("height") or 0)
+            except (TypeError, ValueError):
+                w, h = 0, 0
+            if w < 8 or h < 8 or w * h != len(inline_img) or len(inline_img) > MAX_FITS_PIXELS:
+                return {
+                    "engine_mode": "analytical_preview",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": [
+                        "Invalid inline_image dimensions for upstream statmorph (expected rectangular >= 8x8 with width * height == len(inline_image))."
+                    ],
+                    "result": None,
+                }
+            source_kind = "inline_image"
+            img = np.asarray(inline_img, dtype=float).reshape((h, w))
+            display_name = "inline_image"
+        else:
+            source_kind = "preset"
+            img, preset_used = _synthesize_galfit_preset_image(params)
+            display_name = f"preset:{preset_used}"
     else:
         display_name = filename
         ext = Path(filename).suffix.lower()
