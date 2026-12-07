@@ -94,11 +94,47 @@ pub async fn pynbody_status_handler(
 /// `POST /api/toolkits/pynbody-tangos/run`
 pub async fn pynbody_run_handler(
     State(state): State<AppState>,
-    Json(req): Json<PynbodyToolkitRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Response {
+    if !raw.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "pynbody-tangos request body must be a JSON object" })),
+        )
+            .into_response();
+    }
+
     let mode = match state.backends.mode_for("pynbody-tangos") {
-        BackendExecutionMode::Auto => state.backends.mode_for("pynbody"),
+        BackendExecutionMode::Auto => match state.backends.mode_for("pynbody") {
+            BackendExecutionMode::Auto => state.backends.mode_for("tangos"),
+            other => other,
+        },
         other => other,
+    };
+
+    let want_upstream = match mode {
+        BackendExecutionMode::Preview => false,
+        BackendExecutionMode::Upstream => true,
+        BackendExecutionMode::Auto => {
+            raw.get("prefer_upstream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || raw
+                    .get("engine_mode")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("upstream"))
+        }
+    };
+
+    let req = match serde_json::from_value::<PynbodyToolkitRequest>(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Invalid pynbody-tangos request payload: {e}") })),
+            )
+                .into_response();
+        }
     };
 
     if mode == BackendExecutionMode::Upstream {
@@ -132,24 +168,105 @@ pub async fn pynbody_run_handler(
         }
     }
 
+    let req_for_worker = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<PynbodyToolkitResponse, String> {
         run_pynbody_toolkit(&req)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
+    let payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("pynbody/Tangos toolkit worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if want_upstream {
+        let worker_payload = serde_json::json!({
+            "file_path": null,
+            "params": {
+                "halo_id": req_for_worker.halo_id,
+                "alignment": req_for_worker.alignment,
+                "log_m200_msun": req_for_worker.log_m200_msun,
+                "log_mstar_msun": req_for_worker.log_mstar_msun,
+                "bulge_fraction": req_for_worker.bulge_fraction,
+                "disk_scale_kpc": req_for_worker.disk_scale_kpc,
+                "gas_fraction": req_for_worker.gas_fraction,
+                "sigma_gas_kms": req_for_worker.sigma_gas_kms,
+                "n_radial_bins": req_for_worker.n_radial_bins,
+            },
+        });
+        match crate::wave3d_realtools_api::run_wave3d_worker(
+            &state,
+            "pynbody",
+            "run",
+            &worker_payload,
+            60,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("pynbody/Tangos toolkit worker failed: {e}") })),
-        )
-            .into_response(),
+        .await
+        {
+            Ok(worker_out) if worker_out["engine_mode"] == "upstream" => {
+                if let Ok(mut out_val) = serde_json::to_value(&payload) {
+                    if let Some(obj) = out_val.as_object_mut() {
+                        obj.insert(
+                            "engine_mode".to_string(),
+                            serde_json::Value::String("upstream".to_string()),
+                        );
+                        let eng = worker_out["result"]["engine"]
+                            .as_str()
+                            .unwrap_or("pynbody");
+                        obj.insert(
+                            "engine_used".to_string(),
+                            serde_json::Value::String(format!("upstream_{eng}")),
+                        );
+                        obj.insert(
+                            "upstream_result".to_string(),
+                            worker_out["result"].clone(),
+                        );
+                    }
+                    return (StatusCode::OK, Json(out_val)).into_response();
+                }
+            }
+            Ok(worker_out) if mode == BackendExecutionMode::Upstream => {
+                let reason = worker_out["warnings"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| worker_out["error"].as_str())
+                    .unwrap_or("pynbody upstream execution failed");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": format!("Upstream pynbody execution did not succeed in 'upstream' mode: {reason}")
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) if mode == BackendExecutionMode::Upstream => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": format!("Upstream pynbody worker failed in 'upstream' mode: {err}")
+                    })),
+                )
+                    .into_response();
+            }
+            _ => {}
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 #[cfg(test)]
