@@ -332,9 +332,14 @@ describe('PhoebeToolkitModal (Dual-Engine Eclipsing Binary Studio)', () => {
     assert.ok(rocheCsv.includes('lobe2,1.250000,0.000000'));
   });
 
-  it('enforces honest engine label, upload/export controls, morphology disabling, error clearing, and full scatter rendering', () => {
+  it('enforces honest engine label, 1-click uv install, upload/export controls, morphology disabling, error clearing, and full scatter rendering', () => {
     const code = readSrc('components/PhoebeToolkitModal.ts');
     assert.ok(!code.includes('PHOEBE detected'), 'must not claim PHOEBE detected when native Rust ran');
+    assert.ok(!code.includes('setDetectedOnlyBadge'), 'PHOEBE executes real upstream and must not use detected-only badge');
+    assert.ok(!code.includes('>Native Rust Engine<'), 'initial badge must be explicitly labelled Analytical Preview');
+    assert.ok(code.includes('phoebe-install-env-btn'), 'must expose 1-click uv install button');
+    assert.ok(code.includes('triggerToolkitEnvInstall'), 'must wire triggerToolkitEnvInstall for dyn env');
+    assert.ok(code.includes("'?refresh=true'"), 'must force-refresh bridge status after 1-click env install');
     assert.ok(code.includes('/api/toolkits/phoebe/upload'));
     assert.ok(code.includes('phoebe-engine-mode'));
     assert.ok(code.includes('phoebe-export-lc-rv-csv'));

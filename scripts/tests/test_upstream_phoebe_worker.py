@@ -115,7 +115,7 @@ def test_upstream_phoebe_worker_invokes_phoebe_bundle_contract(monkeypatch):
     for morph in ("detached", "semi_detached", "contact"):
         calls.clear()
         out = mod.run_upstream_phoebe(_sample_payload(morph))
-        assert out["engine_mode"] == "upstream_phoebe"
+        assert out["engine_mode"] == "upstream"
         assert out["engine_used"] == "upstream_phoebe"
         assert out["upstream_version"] == "2.5.4"
         assert "2.5.4" in out["engine_label"]
@@ -124,8 +124,18 @@ def test_upstream_phoebe_worker_invokes_phoebe_bundle_contract(monkeypatch):
         assert len(out["rv2_kms"]) == 21
         assert out["primary_eclipse_depth"] > 0.20
         assert out["secondary_eclipse_depth"] > 0.08
+        assert ("set_value", "ld_mode@primary@rv01", "manual") in calls
+        assert ("set_value", "ld_mode@secondary@rv01", "manual") in calls
         assert ("run_compute", "horvat", "halosight_model") in calls
         if morph == "semi_detached":
             assert ("add_constraint", "semidetached", "secondary") in calls
         if morph == "contact":
             assert ("flip_constraint", "fillout_factor@contact_envelope", "requiv@primary") in calls
+
+    # Contact binary with fillout_factor=0.0 clamps to positive envelope value
+    calls.clear()
+    zero_contact = _sample_payload("contact")
+    zero_contact["roche"]["fillout_factor"] = 0.0
+    mod.run_upstream_phoebe(zero_contact)
+    fillout_calls = [v for op, k, v in calls if op == "set_value" and k == "fillout_factor@contact_envelope"]
+    assert fillout_calls and fillout_calls[-1] > 0.0

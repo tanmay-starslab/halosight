@@ -142,7 +142,7 @@ def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
     elif morphology == "semi_detached":
         b.set_value("requiv@primary", r1_rsun)
     elif morphology == "contact":
-        b.set_value("fillout_factor@contact_envelope", fillout_factor)
+        b.set_value("fillout_factor@contact_envelope", max(fillout_factor, 1e-3))
 
     _set_if_present(b, "irrad_frac_refl_bol@primary", albedo1)
     _set_if_present(b, "irrad_frac_refl_bol@secondary", albedo2)
@@ -168,6 +168,12 @@ def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
     _set_if_present(b, "ld_mode@secondary@lc01", "manual")
     _set_if_present(b, "ld_func@secondary@lc01", "quadratic")
     _set_if_present(b, "ld_coeffs@secondary@lc01", [ld2_u1, ld2_u2])
+    _set_if_present(b, "ld_mode@primary@rv01", "manual")
+    _set_if_present(b, "ld_func@primary@rv01", "quadratic")
+    _set_if_present(b, "ld_coeffs@primary@rv01", [ld1_u1, ld1_u2])
+    _set_if_present(b, "ld_mode@secondary@rv01", "manual")
+    _set_if_present(b, "ld_func@secondary@rv01", "quadratic")
+    _set_if_present(b, "ld_coeffs@secondary@rv01", [ld2_u1, ld2_u2])
     _set_if_present(b, "ld_mode_bol@primary", "manual")
     _set_if_present(b, "ld_mode_bol@secondary", "manual")
 
@@ -222,7 +228,7 @@ def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
 
     version = str(getattr(phoebe, "__version__", "unknown"))
     return {
-        "engine_mode": "upstream_phoebe",
+        "engine_mode": "upstream",
         "engine_used": "upstream_phoebe",
         "engine_label": f"Upstream PHOEBE {version} (Python)",
         "upstream_version": version,

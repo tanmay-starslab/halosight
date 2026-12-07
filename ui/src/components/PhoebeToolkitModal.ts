@@ -7,7 +7,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
 export type PhoebeEngineMode = 'auto' | 'upstream' | 'preview';
@@ -543,8 +543,10 @@ export class PhoebeToolkitModal {
   private activeTab: PhoebeTabId = 'lc_rv';
   private config: PhoebeRunConfig = { ...PHOEBE_PRESETS.detached_kepler.config };
   private lastResult: PhoebeRunResponse | null = null;
+  private bridgeStatus: PhoebeBridgeStatus | null = null;
   private runAbortController: AbortController | null = null;
   private bridgeAbortController: AbortController | null = null;
+  private installAbortController: AbortController | null = null;
   private runRequestGen = 0;
   private debounceTimer: number | null = null;
   private isOpen = false;
@@ -668,6 +670,8 @@ export class PhoebeToolkitModal {
     this.runAbortController = null;
     this.bridgeAbortController?.abort();
     this.bridgeAbortController = null;
+    this.installAbortController?.abort();
+    this.installAbortController = null;
   }
 
   private attachKeyHandler(): void {
@@ -740,8 +744,9 @@ export class PhoebeToolkitModal {
             <h2 id="phoebe-modal-title" style="margin:0;font-size:1.08rem;">PHOEBE Eclipsing Binary Studio</h2>
             <p style="margin:2px 0 0;font-size:0.78rem;opacity:0.78;">Roche-potential binary geometry, quadratic limb-darkened light curves, and Keplerian RVs</p>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span id="phoebe-bridge-badge" aria-live="polite" style="font-size:0.74rem;padding:4px 8px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);">Native Rust Engine</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="phoebe-bridge-badge" aria-live="polite" style="font-size:0.74rem;padding:4px 8px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);">Analytical Preview (Native Rust)</span>
+            <button type="button" id="phoebe-install-env-btn" class="btn-secondary" hidden aria-label="Install upstream PHOEBE via managed uv environment" style="min-height:24px;font-size:0.74rem;padding:4px 8px;">Install PHOEBE (uv)</button>
             <button type="button" id="phoebe-popout-btn" class="btn-secondary" aria-label="Open PHOEBE Studio in a new tab" style="font-size:0.76rem;padding:5px 10px;">Pop Out</button>
             <button type="button" id="phoebe-close-btn" class="modal-close-btn" aria-label="Close PHOEBE Studio">&times;</button>
           </div>
@@ -917,6 +922,10 @@ export class PhoebeToolkitModal {
 
     this.overlay.querySelector('#phoebe-close-btn')?.addEventListener('click', () => {
       this.close();
+    });
+
+    this.overlay.querySelector('#phoebe-install-env-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
     });
 
     this.overlay.querySelector('#phoebe-popout-btn')?.addEventListener('click', () => {
@@ -1203,26 +1212,68 @@ export class PhoebeToolkitModal {
     });
   }
 
-  private async fetchBridgeStatus(): Promise<void> {
+  private async fetchBridgeStatus(refresh = false): Promise<void> {
     this.bridgeAbortController?.abort();
     const controller = new AbortController();
     this.bridgeAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/phoebe/status`, {
+      const qs = refresh ? '?refresh=true' : '';
+      const resp = await fetch(`${API_BASE}/api/toolkits/phoebe/status${qs}`, {
         signal: controller.signal,
       });
       if (!resp.ok) return;
       const status = (await resp.json()) as PhoebeBridgeStatus;
+      this.bridgeStatus = status;
       const badge = this.overlay?.querySelector<HTMLElement>('#phoebe-bridge-badge');
+      const installBtn = this.overlay?.querySelector<HTMLButtonElement>('#phoebe-install-env-btn');
       if (badge) {
         if (status.phoebe_available) {
-          setDetectedOnlyBadge(badge, `PHOEBE ${status.phoebe_version ?? ''}`);
+          const ver = status.phoebe_version ? ` ${status.phoebe_version}` : '';
+          badge.textContent = `Upstream PHOEBE${ver} Ready`;
+          badge.dataset.tooltip = status.message;
         } else {
           badge.textContent = 'Analytical Preview (Native Rust)';
+          badge.dataset.tooltip =
+            status.message || 'Upstream PHOEBE not installed; use Install PHOEBE (uv) for real upstream execution.';
         }
+      }
+      if (installBtn) {
+        installBtn.hidden = status.phoebe_available;
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    this.installAbortController?.abort();
+    const controller = new AbortController();
+    this.installAbortController = controller;
+    const installBtn = this.overlay?.querySelector<HTMLButtonElement>('#phoebe-install-env-btn');
+    const statusLine = this.overlay?.querySelector<HTMLElement>('#phoebe-status-line');
+    if (installBtn) installBtn.disabled = true;
+    try {
+      const res = await triggerToolkitEnvInstall({
+        envGroup: this.bridgeStatus?.env_group ?? 'dyn',
+        apiBase: API_BASE,
+        signal: controller.signal,
+        onProgress: (msg) => {
+          if (statusLine) statusLine.textContent = msg;
+        },
+      });
+      if (res.cancelled || !this.isOpen) return;
+      if (res.ok) {
+        this.callbacks.onNotify?.(
+          'Managed env ready',
+          "Installed HaloSight 'dyn' environment with upstream PHOEBE",
+        );
+        await this.fetchBridgeStatus(true);
+        void this.runModel();
+      } else if (statusLine) {
+        statusLine.textContent = `Install failed: ${res.error ?? "Could not install managed 'dyn' environment"}`;
+      }
+    } finally {
+      if (installBtn) installBtn.disabled = false;
     }
   }
 
