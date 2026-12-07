@@ -21,6 +21,7 @@ import {
 } from '../state/settingsStore';
 import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { isPtyShellTarget } from '../lib/shortcutKeys';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { isSlurmTargetedNode, type DagNodeHandoffTarget } from './AstroOrcaPanel';
@@ -896,6 +897,7 @@ export class AgentDashboardModal {
   private readonly windowManager?: FloatingWindowManager;
   private terminalPanel: TerminalWorkbenchPanel | null = null;
   private floatingTerminalDrawer: TerminalWorkbenchDrawer | null = null;
+  private floatingTerminalTransition = false;
 
   private toolAllowlist: Record<AiToolId, boolean>;
   private openState = false;
@@ -1282,6 +1284,7 @@ export class AgentDashboardModal {
     this.el.addEventListener('keydown', (ev) => {
       if (!this.openState) return;
       if (ev.key === 'Escape') {
+        if (isPtyShellTarget(ev.target)) return;
         consumeEscapeEvent(ev);
         this.close();
         return;
@@ -1427,8 +1430,9 @@ export class AgentDashboardModal {
     }
     this.clusterPanel?.unmount();
     this.workerPanel?.unmount();
-    if (!this.terminalPanel?.isFloated()) {
+    if (!this.floatingTerminalTransition && !this.terminalPanel?.isFloated()) {
       this.terminalPanel?.pausePolling();
+      this.terminalPanel?.closeShell();
     }
     this.abortActiveRequests();
     this.refreshSeq += 1;
@@ -1502,13 +1506,23 @@ export class AgentDashboardModal {
         floatingWindowManager: this.windowManager,
         onNotify: this.onNotify,
         onBeforeFloat: () => {
-          if (this.openState) {
-            this.close({ silent: true, restoreFocus: false });
+          this.floatingTerminalTransition = true;
+          try {
+            if (this.openState) {
+              this.close({ silent: true, restoreFocus: false });
+            }
+          } finally {
+            this.floatingTerminalTransition = false;
           }
         },
         onFloatChange: (floated) => {
-          if (!floated && this.openState && !this.destroyed && this.activeTab === 'terminal') {
-            this.renderBody();
+          if (!floated && !this.destroyed) {
+            if (this.openState && this.activeTab === 'terminal') {
+              this.renderBody();
+            } else if (!this.openState) {
+              this.terminalPanel?.pausePolling();
+              this.terminalPanel?.closeShell();
+            }
           }
         },
         onToggleFloatingDrawer: () => this.toggleFloatingTerminal(),

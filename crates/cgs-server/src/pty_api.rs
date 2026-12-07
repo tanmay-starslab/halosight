@@ -60,10 +60,13 @@ impl Drop for PtySlot {
     }
 }
 
-/// A running shell on a pseudo-terminal. Dropping it kills the shell's process group.
+/// A running shell on a pseudo-terminal. Dropping it kills the shell's process group (Unix)
+/// or Job Object process tree (Windows ConPTY).
 pub struct PtyShell {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
+    #[cfg(windows)]
+    job_guard: crate::security::ChildProcessGroupGuard,
 }
 
 impl PtyShell {
@@ -85,6 +88,8 @@ impl Drop for PtyShell {
         if let Some(pid) = self.child.process_id() {
             hangup_then_kill_group(pid);
         }
+        #[cfg(windows)]
+        self.job_guard.kill_now();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -169,6 +174,8 @@ pub fn spawn_pty(cmd: CommandBuilder, cols: u16, rows: u16) -> Result<(PtyShell,
         .map_err(|e| format!("Could not start the shell: {e}"))?;
     // Drop our copy of the slave so the reader sees EOF once the shell exits.
     drop(pair.slave);
+    #[cfg(windows)]
+    let job_guard = crate::security::ChildProcessGroupGuard::new(child.process_id());
     let reader = pair
         .master
         .try_clone_reader()
@@ -177,6 +184,8 @@ pub fn spawn_pty(cmd: CommandBuilder, cols: u16, rows: u16) -> Result<(PtyShell,
         PtyShell {
             master: pair.master,
             child,
+            #[cfg(windows)]
+            job_guard,
         },
         reader,
     ))
@@ -246,11 +255,61 @@ pub async fn pty_ws_handler(
 /// Maximum queued stdin frames buffered between the WebSocket and PTY writer thread.
 pub const PTY_INPUT_QUEUE_CAP: usize = 64;
 
+#[cfg(test)]
 fn enqueue_pty_input(
     tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
     bytes: Vec<u8>,
 ) -> Result<(), std::sync::mpsc::TrySendError<Vec<u8>>> {
     tx.try_send(bytes)
+}
+
+/// Forward a stdin frame into the bounded PTY writer channel, applying WebSocket backpressure
+/// (stopping further `socket.recv()` reads) while continuing to drain PTY output and honoring shutdown.
+async fn send_pty_input_with_backpressure(
+    in_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    mut bytes: Vec<u8>,
+    out_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    socket: &mut WebSocket,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    loop {
+        match in_tx.try_send(bytes) {
+            Ok(()) => return true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                bytes = returned;
+                tokio::select! {
+                    biased;
+                    _ = AppState::wait_for_shutdown(shutdown_rx) => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            socket.send(Message::Close(None)),
+                        )
+                        .await;
+                        return false;
+                    }
+                    out = out_rx.recv() => match out {
+                        Some(out_bytes) => {
+                            if socket.send(Message::Binary(out_bytes.into())).await.is_err() {
+                                return false;
+                            }
+                        }
+                        None => {
+                            let _ = socket.send(Message::Close(None)).await;
+                            return false;
+                        }
+                    },
+                    permit = in_tx.reserve() => match permit {
+                        Ok(permit) => {
+                            permit.send(bytes);
+                            return true;
+                        }
+                        Err(_) => return false,
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn run_pty_socket(
@@ -283,11 +342,11 @@ async fn run_pty_socket(
         }
     });
     // PTY writes can block while the shell is not reading; keep them off the async runtime
-    // with a bounded queue so a stalled PTY child cannot cause unbounded memory growth.
-    let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAP);
+    // with a bounded queue so WebSocket backpressure pauses reads without dropping keystrokes.
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAP);
     let writer = Arc::new(std::sync::Mutex::new(writer));
     std::thread::spawn(move || {
-        while let Ok(bytes) = in_rx.recv() {
+        while let Some(bytes) = in_rx.blocking_recv() {
             let Ok(mut w) = writer.lock() else { break };
             if w.write_all(&bytes).and_then(|_| w.flush()).is_err() {
                 break;
@@ -319,16 +378,26 @@ async fn run_pty_socket(
             },
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Binary(bytes))) => {
-                    match enqueue_pty_input(&in_tx, bytes.to_vec()) {
-                        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                    if !send_pty_input_with_backpressure(
+                        &in_tx,
+                        bytes.to_vec(),
+                        &mut out_rx,
+                        &mut socket,
+                        &mut shutdown_rx,
+                    ).await {
+                        break;
                     }
                 }
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientFrame>(text.as_str()) {
                     Ok(ClientFrame::Input { d }) => {
-                        match enqueue_pty_input(&in_tx, d.into_bytes()) {
-                            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                        if !send_pty_input_with_backpressure(
+                            &in_tx,
+                            d.into_bytes(),
+                            &mut out_rx,
+                            &mut socket,
+                            &mut shutdown_rx,
+                        ).await {
+                            break;
                         }
                     }
                     Ok(ClientFrame::Resize { c, r }) => {
@@ -556,5 +625,68 @@ mod tests {
             matches!(overflow, Err(std::sync::mpsc::TrySendError::Full(_))),
             "enqueue beyond PTY_INPUT_QUEUE_CAP must fail with TrySendError::Full, got {overflow:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn pty_websocket_delivers_burst_input_above_queue_cap_without_drops() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let state = app_state().with_terminal_enabled(true).with_auth_token("pty-burst");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::build_router(state)).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/terminal/pty?token=pty-burst&cols=120&rows=30"
+        ))
+        .await
+        .unwrap();
+
+        // Send > PTY_INPUT_QUEUE_CAP (64) distinct frames in a burst; none may be silently dropped.
+        let frame_count = PTY_INPUT_QUEUE_CAP + 24;
+        ws.send(WsMsg::Text(r#"{"t":"i","d":"cat\n"}"#.into()))
+            .await
+            .unwrap();
+        for idx in 0..frame_count {
+            let payload = json!({ "t": "i", "d": format!("F_{idx:03}\n") }).to_string();
+            ws.send(WsMsg::Text(payload.into())).await.unwrap();
+        }
+        ws.send(WsMsg::Text(r#"{"t":"i","d":"BURST_DONE\n"}"#.into()))
+            .await
+            .unwrap();
+
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        while !seen.contains("BURST_DONE") {
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(WsMsg::Binary(b)))) => seen.push_str(&String::from_utf8_lossy(&b)),
+                Ok(Some(Ok(_))) => {}
+                other => panic!("stream ended early ({other:?}); seen len={}", seen.len()),
+            }
+        }
+        for idx in 0..frame_count {
+            let marker = format!("F_{idx:03}");
+            assert!(
+                seen.contains(&marker),
+                "frame {marker} was dropped under burst load above PTY_INPUT_QUEUE_CAP"
+            );
+        }
+
+        // Ctrl+D exits cat, then exit closes shell cleanly.
+        ws.send(WsMsg::Text(r#"{"t":"i","d":"\u0004exit\n"}"#.into()))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(msg) = ws.next().await {
+                if matches!(msg, Ok(WsMsg::Close(_)) | Err(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+        server.abort();
     }
 }

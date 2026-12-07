@@ -1176,10 +1176,13 @@ fn decode_utf8_incremental(tail: &mut Vec<u8>, incoming: &[u8]) -> String {
     out
 }
 
+const SENTINEL_TAIL_CAP: usize = 8192;
+
 /// Read up to `limit` bytes from an async reader while incrementally publishing
 /// decoded chunks to `session`'s bounded ring buffer. When `sentinel` is `Some((prefix, suffix))`,
 /// holds back any trailing suffix that could be part of the CWD sentinel so the marker never
-/// leaks into the ring buffer.
+/// leaks into the ring buffer, and continues scanning past `limit` so the trailing CWD sentinel
+/// is still extracted after truncated output.
 async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
@@ -1187,10 +1190,11 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     command_id: u64,
     stream: &'static str,
     sentinel: Option<(String, String)>,
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, bool, Option<PathBuf>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
+    let mut overflow_started = false;
     let mut utf8_tail: Vec<u8> = Vec::new();
     let mut pending = String::new();
     let mut sentinel_seen = false;
@@ -1247,11 +1251,43 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
                             push_to_ring(decoded);
                         }
                     }
-                    if n > remaining {
-                        truncated = true;
-                    }
-                } else {
+                }
+                if n > take {
                     truncated = true;
+                    if let Some((ref marker_prefix, _)) = sentinel {
+                        overflow_started = true;
+                        let overflow_decoded =
+                            decode_utf8_incremental(&mut utf8_tail, &chunk[take..n]);
+                        if !overflow_decoded.is_empty() {
+                            if !sentinel_seen {
+                                pending.push_str(&overflow_decoded);
+                                if let Some(pos) = pending.find(marker_prefix.as_str()) {
+                                    pending.drain(..pos);
+                                    sentinel_seen = true;
+                                } else {
+                                    let hold = hold_with_nl
+                                        .as_deref()
+                                        .map(|h| longest_prefix_overlap(&pending, h))
+                                        .unwrap_or(0)
+                                        .max(longest_prefix_overlap(&pending, marker_prefix));
+                                    let drop_len = pending.len().saturating_sub(hold);
+                                    if drop_len > 0 {
+                                        pending.drain(..drop_len);
+                                    }
+                                }
+                            } else if pending.len() < SENTINEL_TAIL_CAP {
+                                let avail = SENTINEL_TAIL_CAP - pending.len();
+                                let mut take_chars = 0;
+                                for ch in overflow_decoded.chars() {
+                                    if take_chars + ch.len_utf8() > avail {
+                                        break;
+                                    }
+                                    take_chars += ch.len_utf8();
+                                }
+                                pending.push_str(&overflow_decoded[..take_chars]);
+                            }
+                        }
+                    }
                 }
             }
             Err(_) => break,
@@ -1261,23 +1297,27 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     if !utf8_tail.is_empty() {
         let flushed = String::from_utf8_lossy(&utf8_tail).into_owned();
         if sentinel.is_some() {
-            pending.push_str(&flushed);
-        } else {
+            if !overflow_started || sentinel_seen || pending.len() < SENTINEL_TAIL_CAP {
+                pending.push_str(&flushed);
+            }
+        } else if !truncated {
             push_to_ring(flushed);
         }
     }
 
+    let mut parsed_cwd = None;
     if let Some((ref marker_prefix, ref marker_suffix)) = sentinel {
         if !pending.is_empty() {
-            let (tail_clean, _) =
+            let (tail_clean, extracted) =
                 extract_cwd_sentinel(&pending, marker_prefix, marker_suffix);
-            if !tail_clean.is_empty() {
+            parsed_cwd = extracted;
+            if !overflow_started && !tail_clean.is_empty() {
                 push_to_ring(tail_clean);
             }
         }
     }
 
-    (buf, truncated)
+    (buf, truncated, parsed_cwd)
 }
 
 /// RAII guard that resets session running state if `session_exec_handler` is dropped
@@ -2758,7 +2798,7 @@ pub async fn session_exec_handler(
                 )
                 .await
             }
-            None => (Vec::new(), false),
+            None => (Vec::new(), false, None),
         }
     });
     let stderr_session = Arc::clone(&session);
@@ -2775,7 +2815,7 @@ pub async fn session_exec_handler(
                 )
                 .await
             }
-            None => (Vec::new(), false),
+            None => (Vec::new(), false, None),
         }
     });
 
@@ -2816,7 +2856,7 @@ pub async fn session_exec_handler(
     } else {
         Duration::from_secs(2)
     };
-    let ((mut stdout_bytes, stdout_trunc), (mut stderr_bytes, stderr_trunc)) =
+    let ((mut stdout_bytes, stdout_trunc, stdout_parsed_cwd), (mut stderr_bytes, stderr_trunc, _)) =
         match tokio::time::timeout(drain_budget, async {
             let (out, err) = tokio::join!(stdout_task, stderr_task);
             (out.unwrap_or_default(), err.unwrap_or_default())
@@ -2827,7 +2867,7 @@ pub async fn session_exec_handler(
             Err(_) => {
                 guard.kill_group();
                 guard.abort_readers();
-                ((Vec::new(), false), (Vec::new(), false))
+                ((Vec::new(), false, None), (Vec::new(), false, None))
             }
         };
 
@@ -2850,8 +2890,9 @@ pub async fn session_exec_handler(
     }
 
     let raw_stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let (stdout_clean, maybe_new_cwd) =
+    let (stdout_clean, buf_parsed_cwd) =
         extract_cwd_sentinel(&raw_stdout, &marker_prefix, marker_suffix);
+    let maybe_new_cwd = stdout_parsed_cwd.or(buf_parsed_cwd);
     let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -5212,6 +5253,108 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = read_json(resp).await;
         assert_eq!(body["timed_out"].as_bool(), Some(true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_exec_updates_cwd_across_gt_512kib_stdout() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-big-cwd");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        let work = root.join("work");
+        let sub = work.join("sub_after_big_output");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let canon_work = std::fs::canonicalize(&work).unwrap();
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_work.clone())
+            .with_allowed_roots_override(vec![canon_work.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "cwd": canon_work.to_string_lossy(),
+                            "activate_env": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"].as_str().unwrap().to_string();
+
+        // Emit >600 KiB of stdout before changing directory so the CWD sentinel arrives past MAX_OUTPUT_BYTES.
+        let cmd = format!(
+            "head -c 600000 /dev/zero | tr '\\0' 'x'; cd '{}'",
+            canon_sub.to_string_lossy()
+        );
+        let exec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "command": cmd }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_body = read_json(exec_resp).await;
+        assert_eq!(exec_body["truncated"].as_bool(), Some(true));
+        let stdout = exec_body["stdout"].as_str().unwrap_or("");
+        assert!(stdout.len() <= MAX_OUTPUT_BYTES);
+        assert!(
+            !stdout.contains("__CGS_CWD_"),
+            "CWD sentinel must not leak into stdout"
+        );
+        assert_eq!(
+            exec_body["cwd"].as_str(),
+            Some(canon_sub.to_string_lossy().as_ref()),
+            "session cwd must still update after >512 KiB stdout"
+        );
+
+        let out_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_resp.status(), StatusCode::OK);
+        let out_body = read_json(out_resp).await;
+        assert_eq!(
+            out_body["cwd"].as_str(),
+            Some(canon_sub.to_string_lossy().as_ref())
+        );
+        let chunks = out_body["chunks"].as_array().unwrap();
+        assert!(
+            chunks
+                .iter()
+                .all(|c| !c["text"].as_str().unwrap_or("").contains("__CGS_CWD_")),
+            "CWD sentinel must not leak into ring buffer chunks"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
