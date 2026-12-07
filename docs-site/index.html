@@ -136,7 +136,7 @@
           <li><a class="toc-link" href="#sdk-cli-mcp-api">SDK, CLI, MCP &amp; REST API</a></li>
           <li><a class="toc-link toc-sub" href="#python-sdk">Python SDK &amp; JupyterLab</a></li>
           <li><a class="toc-link toc-sub" href="#cgs-cli">cgs-cli (33 Subcommands)</a></li>
-          <li><a class="toc-link toc-sub" href="#mcp-server">MCP Server (49 Tools)</a></li>
+          <li><a class="toc-link toc-sub" href="#mcp-server">MCP Server (56 Tools)</a></li>
           <li><a class="toc-link toc-sub" href="#rest-api">REST API Reference</a></li>
         </ul>
       </div>
@@ -174,7 +174,7 @@
               <div class="stat-label">cgs-cli Subcommands</div>
             </div>
             <div class="stat-card">
-              <div class="stat-value">49</div>
+              <div class="stat-value">56</div>
               <div class="stat-label">MCP Agent Tools</div>
             </div>
             <div class="stat-card">
@@ -854,7 +854,7 @@ cgs orchestrator</code></pre>
         </section>
 
         <!-- SECTION 6: PYTHON SDK, CLI, MCP SERVER & REST API -->
-        <section id="sdk-cli-mcp-api" class="doc-section" data-keywords="python sdk cgs_client jupyterlab widget cgs-cli 33 subcommands completions mcp server 49 tools rest api reference websocket json-rpc">
+        <section id="sdk-cli-mcp-api" class="doc-section" data-keywords="python sdk cgs_client jupyterlab widget cgs-cli 33 subcommands completions mcp server 56 tools rest api reference websocket json-rpc">
           <h2>6. Python SDK, <code>cgs-cli</code>, MCP Server &amp; REST API</h2>
 
           <h3 id="python-sdk">Python SDK (<code>cgs_client</code>) &amp; JupyterLab Widget</h3>
@@ -907,15 +907,19 @@ cgs raycast --snapshot demo-cgm --origin 25,0,-200 --direction 0,0,1 --length 40
 cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
           </div>
 
-          <h3 id="mcp-server">Model Context Protocol (MCP) Server (49 Tools)</h3>
+          <h3 id="mcp-server">Model Context Protocol (MCP) Server (56 Tools)</h3>
           <p>
-            Run <code>python3 scripts/cgs_mcp_server.py</code> to expose all <strong>49 HaloSight MCP tools</strong> over stdio
+            Run <code>python3 scripts/cgs_mcp_server.py</code> to expose all <strong>56 HaloSight MCP tools</strong> over stdio
             JSON-RPC to Claude Desktop, Claude Code, Cursor, or custom scientific agents:
           </p>
-          <div class="tag-list" aria-label="All 49 MCP server tools">
+          <div class="tag-list" aria-label="All 56 MCP server tools">
+            <span class="tag">halosight_health</span><span class="tag">halosight_obs_surveys</span>
             <span class="tag">halosight_agent_plan_and_run</span><span class="tag">halosight_ai_tasks</span>
             <span class="tag">halosight_ai_task_cancel</span><span class="tag">halosight_backends_status</span>
             <span class="tag">halosight_cluster_status</span><span class="tag">halosight_orchestrator_templates</span>
+            <span class="tag">halosight_orchestrator_dags</span><span class="tag">halosight_orchestrator_dag_create</span>
+            <span class="tag">halosight_orchestrator_dag_run</span><span class="tag">halosight_orchestrator_dag_approve</span>
+            <span class="tag">halosight_orchestrator_dag_cancel</span>
             <span class="tag">halosight_yt_workbench_status</span><span class="tag">halosight_upstream_spec_status</span>
             <span class="tag">halosight_upstream_rt_status</span><span class="tag">halosight_upstream_dynamics_status</span>
             <span class="tag">halosight_upstream_sed_status</span><span class="tag">halosight_envs_status</span>

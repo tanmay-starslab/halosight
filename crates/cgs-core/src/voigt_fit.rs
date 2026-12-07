@@ -1887,6 +1887,15 @@ fn clamp_comp(c: &mut CompState, v_lo: f64, v_hi: f64) {
 
 /// Run the Damped Levenberg-Marquardt Multi-Component & Joint-Multiplet Voigt Fitter.
 pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
+    fit_voigt_lm_with_max_components(req, None)
+}
+
+/// Run the Damped Levenberg-Marquardt Voigt Fitter with an optional cap on the number of
+/// auto-seeded or initial velocity components (`1..=MAX_VOIGT_COMPONENTS`).
+pub fn fit_voigt_lm_with_max_components(
+    req: &VoigtLmRequest,
+    max_components: Option<usize>,
+) -> Result<VoigtLmResult, String> {
     if req.transitions.is_empty() {
         return Err("At least one transition spectrum is required for Voigt fitting".into());
     }
@@ -1923,12 +1932,18 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         return Err("Transition velocity grids do not form a finite velocity range".into());
     }
 
+    let component_cap = max_components
+        .map(|k| k.clamp(1, MAX_VOIGT_COMPONENTS))
+        .unwrap_or(MAX_VOIGT_COMPONENTS);
+    let auto_seed_cap = max_components
+        .map(|k| k.clamp(1, MAX_VOIGT_COMPONENTS))
+        .unwrap_or(4);
     let mut guesses: Vec<VoigtComponentGuess> = if req.initial_components.is_empty() {
-        auto_seed_components(&transitions[0], 4)
+        auto_seed_components(&transitions[0], auto_seed_cap)
     } else {
         req.initial_components
             .iter()
-            .take(MAX_VOIGT_COMPONENTS)
+            .take(component_cap)
             .cloned()
             .collect()
     };

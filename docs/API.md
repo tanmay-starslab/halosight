@@ -183,16 +183,16 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 `CgsClient` exposes **108 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), managed-env & real-tool lab helpers (`envs_status`, `envs_action`, `cancel_envs_op`, `labs_list`, `lab_run`, `lab_jobs`, `cancel_lab_job`), FITS/spectrum export & two-point raycast helpers (`export_fits_2d`, `export_fits_cube`, `export_spectrum`, `raycast_two_point`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
-### MCP Server (`scripts/cgs_mcp_server.py`, 49 Tools)
+### MCP Server (`scripts/cgs_mcp_server.py`, 56 Tools)
 
-`scripts/cgs_mcp_server.py` exposes **49 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
+`scripts/cgs_mcp_server.py` exposes **56 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
 
 | Category | MCP Tools |
 | :--- | :--- |
-| **Agent &amp; Task Orchestration (3)** | `halosight_agent_plan_and_run`, `halosight_ai_tasks`, `halosight_ai_task_cancel` |
-| **Phase A/B/C Backends, HPC, Orchestrator &amp; Upstream Status (8)** | `halosight_backends_status`, `halosight_cluster_status`, `halosight_orchestrator_templates`, `halosight_yt_workbench_status`, `halosight_upstream_spec_status`, `halosight_upstream_rt_status`, `halosight_upstream_dynamics_status`, `halosight_upstream_sed_status` |
+| **Agent &amp; Task Orchestration (8)** | `halosight_agent_plan_and_run`, `halosight_ai_tasks`, `halosight_ai_task_cancel`, `halosight_orchestrator_dags`, `halosight_orchestrator_dag_create`, `halosight_orchestrator_dag_run`, `halosight_orchestrator_dag_approve`, `halosight_orchestrator_dag_cancel` |
+| **Phase A/B/C Backends, Health, HPC, Orchestrator &amp; Upstream Status (9)** | `halosight_health`, `halosight_backends_status`, `halosight_cluster_status`, `halosight_orchestrator_templates`, `halosight_yt_workbench_status`, `halosight_upstream_spec_status`, `halosight_upstream_rt_status`, `halosight_upstream_dynamics_status`, `halosight_upstream_sed_status` |
 | **Managed Envs &amp; Real-Tool Labs (7)** | `halosight_envs_status`, `halosight_envs_action`, `halosight_envs_op_cancel`, `halosight_labs_list`, `halosight_lab_run`, `halosight_lab_job_status`, `halosight_lab_job_cancel` |
-| **Observational Archives &amp; JWST Nebular (4)** | `halosight_obs_archive_catalog`, `halosight_obs_archive_fetch`, `halosight_jwst_nebular_presets`, `halosight_jwst_nebular_analyze` |
+| **Observational Surveys, Archives &amp; JWST Nebular (5)** | `halosight_obs_surveys`, `halosight_obs_archive_catalog`, `halosight_obs_archive_fetch`, `halosight_jwst_nebular_presets`, `halosight_jwst_nebular_analyze` |
 | **CAMELS, 2D/3D Maps, Sightlines &amp; FITS Exports (9)** | `halosight_camels_analyze`, `halosight_camels_export`, `halosight_maps_render`, `halosight_maps_fits`, `halosight_maps_panel_grid`, `halosight_export_fits_2d`, `halosight_export_fits_cube`, `halosight_spectrum_export`, `halosight_raycast_two_point` |
 | **Generic Dual-Engine Toolkits (2)** | `halosight_toolkit_status`, `halosight_toolkit_run` |
 | **Dedicated Toolkit Runners (16)** | `halosight_agama_run`, `halosight_dsps_run`, `halosight_galapy_run`, `halosight_galax_run`, `halosight_grizli_run`, `halosight_halox_run`, `halosight_linetools_run`, `halosight_msaexp_run`, `halosight_pianistpy_run`, `halosight_powderday_run`, `halosight_pyigm_run`, `halosight_rascas_run`, `halosight_rbcodes_run`, `halosight_smart_run`, `halosight_thor_run`, `halosight_voigtfit_run` |
