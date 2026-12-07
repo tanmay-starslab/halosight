@@ -3,13 +3,18 @@
  * projection takes 1.5 to 2.2 s, which froze the UI). Loaded by `volume2dProjectionClient.ts`.
  * Cubes stay resident here (small LRU mirrored by the client), so an axis or mode change posts no cube.
  */
-import { computeVolumeProjection2D, type VolumeCubeData } from '../lib/volume2dProjection';
+import {
+  computeNestedVolumeProjection2D,
+  computeVolumeProjection2D,
+  type VolumeCubeData,
+} from '../lib/volume2dProjection';
 import {
   RESIDENT_CUBES,
   type CubeRef,
+  type NestedProjection2DArgs,
   type Projection2DArgs,
-  type Projection2DRequest,
   type Projection2DResponse,
+  type Projection2DWorkerMessage,
 } from './volume2dProjectionProtocol';
 
 const resident = new Map<number, VolumeCubeData>();
@@ -24,16 +29,27 @@ function take(ref: CubeRef): VolumeCubeData {
 }
 
 const scope = self as unknown as {
-  onmessage: ((ev: MessageEvent<Projection2DRequest>) => void) | null;
+  onmessage: ((ev: MessageEvent<Projection2DWorkerMessage>) => void) | null;
   postMessage: (msg: Projection2DResponse, transfer?: Transferable[]) => void;
 };
 
 scope.onmessage = (ev) => {
-  const { id, cube, weight, args } = ev.data;
+  const msg = ev.data;
+  const { id } = msg;
   try {
-    const a = [...args] as Projection2DArgs;
-    a[0] = take(cube);
-    a[8] = weight ? take(weight) : null;
+    if (msg.kind === 'nested') {
+      const a = [...msg.args] as NestedProjection2DArgs;
+      a[0] = take(msg.coarseCube);
+      a[6] = take(msg.fineCube);
+      a[14] = msg.coarseWeight ? take(msg.coarseWeight) : null;
+      a[15] = msg.fineWeight ? take(msg.fineWeight) : null;
+      const result = computeNestedVolumeProjection2D(...a);
+      scope.postMessage({ id, ok: true, result }, [result.values.buffer]);
+      return;
+    }
+    const a = [...msg.args] as Projection2DArgs;
+    a[0] = take(msg.cube);
+    a[8] = msg.weight ? take(msg.weight) : null;
     const result = computeVolumeProjection2D(...a);
     scope.postMessage({ id, ok: true, result }, [result.values.buffer]);
   } catch (err) {

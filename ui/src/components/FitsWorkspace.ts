@@ -47,6 +47,7 @@ import {
 } from '../lib/fitsWorkspaceSync';
 import {
   clampSliceIndex,
+  computeNestedVolumeSlice2D,
   computeVolumePvSlice,
   computeVolumeSlice2D,
   computeVolumeVelSigma2D,
@@ -57,6 +58,7 @@ import {
 import {
   cancelVolume2DProjection,
   disposeVolume2DProjection,
+  projectNestedVolume2DOffThread,
   projectVolume2DOffThread,
 } from '../workers/volume2dProjectionClient';
 import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
@@ -77,8 +79,12 @@ import {
   hasHostedVizPack,
   hostedAxisVelocityFields,
   hostedCubeFrame,
+  hostedCubeLevelKey,
+  listHostedGasLevels,
   peekHostedManifestHasFields,
   projectHostedRayTo2D,
+  selectHostedLevelForViewport,
+  type HostedGasLevelInfo,
 } from '../lib/hostedVizCube';
 import { store } from '../state/store';
 import type { CosmicObject, FieldId, VolumeCube } from '../types';
@@ -217,6 +223,143 @@ export function computeFitsCanvasHudLayout(
     colorbarGroupRect,
     scalebarRect,
   };
+}
+
+export interface Map2DViewport {
+  /** Zoom factor >= 1.0 (1.0 = full map fits in mapRect). */
+  zoom: number;
+  /** Pan center in normalized map coordinates [0, 1] (0.5, 0.5 = map center). */
+  centerX: number;
+  centerY: number;
+}
+
+export const DEFAULT_MAP_2D_VIEWPORT: Readonly<Map2DViewport> = Object.freeze({
+  zoom: 1,
+  centerX: 0.5,
+  centerY: 0.5,
+});
+
+export function clampMap2DViewport(vp: Map2DViewport, maxZoom = 512): Map2DViewport {
+  const safeMax = Number.isFinite(maxZoom) && maxZoom >= 1 ? maxZoom : 512;
+  const zoom = Number.isFinite(vp.zoom) ? Math.max(1, Math.min(safeMax, vp.zoom)) : 1;
+  const halfSpan = 0.5 / zoom;
+  const rawCx = Number.isFinite(vp.centerX) ? vp.centerX : 0.5;
+  const rawCy = Number.isFinite(vp.centerY) ? vp.centerY : 0.5;
+  const centerX = Math.max(halfSpan, Math.min(1 - halfSpan, rawCx));
+  const centerY = Math.max(halfSpan, Math.min(1 - halfSpan, rawCy));
+  return { zoom, centerX, centerY };
+}
+
+/**
+ * Compute the zoomed & panned destination rect for the full base map given the
+ * fixed viewport clip rect `mapRect`.
+ */
+export function computeViewMapRect(
+  mapRect: FitsCanvasRect,
+  vp?: Map2DViewport | null,
+): FitsCanvasRect {
+  const zoom = vp && Number.isFinite(vp.zoom) && vp.zoom > 1 ? vp.zoom : 1;
+  if (zoom <= 1.0001) return { ...mapRect };
+  const w = mapRect.w * zoom;
+  const h = mapRect.h * zoom;
+  const x = mapRect.x + mapRect.w * 0.5 - vp!.centerX * w;
+  const y = mapRect.y + mapRect.h * 0.5 - vp!.centerY * h;
+  return { x, y, w, h };
+}
+
+/**
+ * Zoom `vp` by `factor` anchored at canvas CSS pixel `(cursorX, cursorY)` so the map point
+ * under the cursor remains stationary.
+ */
+export function zoomMap2DViewportAt(
+  vp: Map2DViewport,
+  mapRect: FitsCanvasRect,
+  cursorX: number,
+  cursorY: number,
+  factor: number,
+  maxZoom = 512,
+): Map2DViewport {
+  if (!Number.isFinite(factor) || factor <= 0 || mapRect.w <= 0 || mapRect.h <= 0) {
+    return clampMap2DViewport(vp, maxZoom);
+  }
+  const cur = clampMap2DViewport(vp, maxZoom);
+  const view = computeViewMapRect(mapRect, cur);
+  const nx = (cursorX - view.x) / Math.max(1e-9, view.w);
+  const ny = (cursorY - view.y) / Math.max(1e-9, view.h);
+  const nextZoom = Math.max(1, Math.min(Math.max(1, maxZoom), cur.zoom * factor));
+  const nextW = mapRect.w * nextZoom;
+  const nextH = mapRect.h * nextZoom;
+  const nextCenterX = nx + (mapRect.x + mapRect.w * 0.5 - cursorX) / nextW;
+  const nextCenterY = ny + (mapRect.y + mapRect.h * 0.5 - cursorY) / nextH;
+  return clampMap2DViewport({ zoom: nextZoom, centerX: nextCenterX, centerY: nextCenterY }, maxZoom);
+}
+
+/** Pan `vp` by `(dxPx, dyPx)` canvas CSS pixels (dragging right moves the image right -> centerX decreases). */
+export function panMap2DViewportBy(
+  vp: Map2DViewport,
+  mapRect: FitsCanvasRect,
+  dxPx: number,
+  dyPx: number,
+  maxZoom = 512,
+): Map2DViewport {
+  const cur = clampMap2DViewport(vp, maxZoom);
+  if (cur.zoom <= 1.0001 || mapRect.w <= 0 || mapRect.h <= 0) return cur;
+  const viewW = mapRect.w * cur.zoom;
+  const viewH = mapRect.h * cur.zoom;
+  return clampMap2DViewport(
+    {
+      zoom: cur.zoom,
+      centerX: cur.centerX - dxPx / viewW,
+      centerY: cur.centerY - dyPx / viewH,
+    },
+    maxZoom,
+  );
+}
+
+/**
+ * Compute the destination rect of a centered nested level `Lk` (half-extent `fineHalfKpc`)
+ * inside the base `L0` map's `viewMapRect` (half-extent `coarseHalfKpc`).
+ */
+export function computeFootprintRect(
+  viewMapRect: FitsCanvasRect,
+  fineHalfKpc: number,
+  coarseHalfKpc: number,
+): FitsCanvasRect {
+  const ratio =
+    Number.isFinite(fineHalfKpc) && Number.isFinite(coarseHalfKpc) && coarseHalfKpc > 0
+      ? Math.max(0, Math.min(1, fineHalfKpc / coarseHalfKpc))
+      : 1;
+  const w = viewMapRect.w * ratio;
+  const h = viewMapRect.h * ratio;
+  return {
+    x: viewMapRect.x + (viewMapRect.w - w) * 0.5,
+    y: viewMapRect.y + (viewMapRect.h - h) * 0.5,
+    w,
+    h,
+  };
+}
+
+/**
+ * Draw `img` nominally mapped to `destRect`, cropped cleanly to `clipRect` via 9-arg `drawImage`
+ * so deep zoom (e.g. 300x for L4) never passes huge off-screen coordinates to the canvas backend.
+ */
+export function drawImageCroppedToRect(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLCanvasElement,
+  destRect: FitsCanvasRect,
+  clipRect: FitsCanvasRect,
+): void {
+  if (destRect.w <= 0 || destRect.h <= 0 || img.width <= 0 || img.height <= 0) return;
+  const ix0 = Math.max(clipRect.x, destRect.x);
+  const iy0 = Math.max(clipRect.y, destRect.y);
+  const ix1 = Math.min(clipRect.x + clipRect.w, destRect.x + destRect.w);
+  const iy1 = Math.min(clipRect.y + clipRect.h, destRect.y + destRect.h);
+  if (ix1 <= ix0 || iy1 <= iy0) return;
+  const sx = ((ix0 - destRect.x) / destRect.w) * img.width;
+  const sy = ((iy0 - destRect.y) / destRect.h) * img.height;
+  const sw = ((ix1 - ix0) / destRect.w) * img.width;
+  const sh = ((iy1 - iy0) / destRect.h) * img.height;
+  ctx.drawImage(img, sx, sy, sw, sh, ix0, iy0, ix1 - ix0, iy1 - iy0);
 }
 
 /**
@@ -613,6 +756,7 @@ function ensureFitsWorkspaceStyles(): void {
       border: 1px solid var(--border-hairline);
       background: var(--canvas-bg, #171717);
       box-shadow: none;
+      touch-action: none;
     }
     [data-theme='light'] .cgs-fits-canvas {
       background: var(--canvas-bg, #f4f4f4);
@@ -829,6 +973,7 @@ export class FitsWorkspace {
   /** Shown instead of a map when the selected object has no map for this field. */
   private noMapText: string | null = null;
   private detachCanvas: (() => void) | null = null;
+  private detachViewport: (() => void) | null = null;
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
   private fetchAbort: AbortController | null = null;
@@ -843,6 +988,32 @@ export class FitsWorkspace {
   private rafId: number | null = null;
   private destroyed = false;
   private ds9LoadGen = 0;
+  private viewport: Map2DViewport = { ...DEFAULT_MAP_2D_VIEWPORT };
+  private hostedLevels: { objId: string; field: Map2DFieldId; levels: HostedGasLevelInfo[] } | null = null;
+  private fineOverlay: {
+    objId: string;
+    field: Map2DFieldId;
+    axis: Map2DAxisId;
+    mode: Volume2DDisplayMode;
+    sliceIndex?: number;
+    levelKey: string;
+    halfExtentKpc: number;
+    coarseHalfKpc: number;
+    width: number;
+    height: number;
+    values: Float64Array;
+    yUp: boolean;
+    fineCube: VolumeCube;
+    fineWeightCube: VolumeCube | null;
+  } | null = null;
+  private fineRasterCache: {
+    overlay: NonNullable<FitsWorkspace['fineOverlay']>;
+    key: string;
+    canvas: HTMLCanvasElement;
+  } | null = null;
+  private fineLevelAbort: AbortController | null = null;
+  private fineLevelTimer: ReturnType<typeof setTimeout> | null = null;
+  private fineGen = 0;
   private rasterCache: {
     map: Map2DDescriptor;
     key: string;
@@ -896,6 +1067,10 @@ export class FitsWorkspace {
           if (res.changed) needsFetch = true;
         }
         if (changed.has('activeObject') || changed.has('activeScale') || changed.has('engineMode')) {
+          if (changed.has('activeObject')) {
+            this.resetViewport(false);
+            this.hostedLevels = null;
+          }
           needsFetch = true;
         }
         if (changed.has('cloudyModel') && !this.loadedFits && isIon2DField(this.syncCtrl.getSnapshot().field)) {
@@ -1071,7 +1246,14 @@ export class FitsWorkspace {
     bodyEl.appendChild(this.inspector.drawerEl);
     this.el.appendChild(this.inspector.ds9OverlayEl);
 
-    this.detachCanvas = this.inspector.attachCanvas(this.canvasEl, (w, h) => this.computeMapRect(w, h));
+    this.detachCanvas = this.inspector.attachCanvas(
+      this.canvasEl,
+      (w, h) => this.computeMapRect(w, h),
+      undefined,
+      undefined,
+      (w, h) => this.computeViewMapRectForCanvas(w, h),
+    );
+    this.detachViewport = this.attachViewportGestures();
 
     this.syncBtnEl.addEventListener('click', () => {
       uisfx.play('select');
@@ -1754,6 +1936,8 @@ export class FitsWorkspace {
         return false;
       }
       this.stopLoading();
+      this.resetViewport(false);
+      this.hostedLevels = null;
       this.needsRefresh = false;
       this.loadedFits = parsed;
       this.syncCtrl.onFitsLoaded(file.name);
@@ -1838,8 +2022,497 @@ export class FitsWorkspace {
   private stopLoading(): void {
     this.fetching = false;
     ++this.projGen;
+    this.cancelFineLevelWork();
     cancelVolume2DProjection();
     this.setLoading(false);
+  }
+
+  private cancelFineLevelWork(): void {
+    if (this.fineLevelTimer !== null) {
+      clearTimeout(this.fineLevelTimer);
+      this.fineLevelTimer = null;
+    }
+    this.fineLevelAbort?.abort();
+    this.fineLevelAbort = null;
+    ++this.fineGen;
+  }
+
+  private clearFineOverlay(redraw = false): void {
+    this.cancelFineLevelWork();
+    const had = this.fineOverlay !== null;
+    this.fineOverlay = null;
+    this.fineRasterCache = null;
+    if (redraw && had && this.active) {
+      this.redrawCanvas();
+    }
+  }
+
+  private getMaxZoom(): number {
+    const levels = this.hostedLevels?.levels;
+    if (levels && levels.length >= 2) {
+      const coarseHalf = levels[0].halfKpc;
+      const finestHalf = levels[levels.length - 1].halfKpc;
+      if (coarseHalf > 0 && finestHalf > 0 && finestHalf < coarseHalf) {
+        return Math.max(32, Math.min(4096, Math.ceil((coarseHalf / finestHalf) * 4)));
+      }
+    }
+    return 64;
+  }
+
+  getViewport(): Readonly<Map2DViewport> {
+    return this.viewport;
+  }
+
+  resetViewport(redraw = true): void {
+    this.viewport = { ...DEFAULT_MAP_2D_VIEWPORT };
+    this.clearFineOverlay(false);
+    if (this.canvasEl) {
+      this.canvasEl.style.cursor = '';
+    }
+    if (redraw && this.active) {
+      this.redrawCanvas();
+    }
+  }
+
+  private computeViewMapRectForCanvas(w: number, h: number): FitsCanvasRect {
+    return computeViewMapRect(this.computeMapRect(w, h), this.viewport);
+  }
+
+  private attachViewportGestures(): () => void {
+    const canvas = this.canvasEl;
+    const touchPts = new Map<number, { x: number; y: number }>();
+    let pinchPrevDist = 0;
+    let pinchPrevMid: { x: number; y: number } | null = null;
+    let mousePanId: number | null = null;
+    let mousePanPrev: { x: number; y: number } | null = null;
+
+    const getLocalPos = (ev: MouseEvent | PointerEvent | WheelEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        rect,
+        x: ev.clientX - rect.left,
+        y: ev.clientY - rect.top,
+      };
+    };
+
+    const inRect = (x: number, y: number, r: FitsCanvasRect) =>
+      x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+
+    const updateCursor = (mx?: number, my?: number, mapRect?: FitsCanvasRect) => {
+      if (mousePanId !== null) {
+        canvas.style.cursor = 'grabbing';
+        return;
+      }
+      if (
+        this.viewport.zoom > 1.001 &&
+        this.inspector.getTool() === 'cursor' &&
+        mx !== undefined &&
+        my !== undefined &&
+        mapRect &&
+        inRect(mx, my, mapRect)
+      ) {
+        canvas.style.cursor = 'grab';
+      } else if (canvas.style.cursor === 'grab' || canvas.style.cursor === 'grabbing') {
+        canvas.style.cursor = '';
+      }
+    };
+
+    const applyViewport = (next: Map2DViewport, debounceMs = 120) => {
+      const changed =
+        Math.abs(next.zoom - this.viewport.zoom) > 1e-6 ||
+        Math.abs(next.centerX - this.viewport.centerX) > 1e-6 ||
+        Math.abs(next.centerY - this.viewport.centerY) > 1e-6;
+      if (!changed) return;
+      this.viewport = next;
+      if (next.zoom <= 1.001) {
+        this.clearFineOverlay(false);
+      } else {
+        this.scheduleHostedLevelSync(debounceMs);
+      }
+      if (this.active) {
+        this.redrawCanvas();
+      }
+    };
+
+    const onWheel = (ev: WheelEvent) => {
+      if (!this.currentMap) return;
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (!inRect(x, y, mapRect)) return;
+      ev.preventDefault();
+      const rawDy =
+        ev.deltaMode === 1 ? ev.deltaY * 16 : ev.deltaMode === 2 ? ev.deltaY * 240 : ev.deltaY;
+      const coeff = ev.ctrlKey ? 0.01 : 0.0022;
+      const factor = Math.max(0.5, Math.min(2.0, Math.exp(-rawDy * coeff)));
+      const next = zoomMap2DViewportAt(this.viewport, mapRect, x, y, factor, this.getMaxZoom());
+      applyViewport(next, 120);
+      updateCursor(x, y, mapRect);
+    };
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (!this.currentMap) return;
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (ev.pointerType === 'touch') {
+        if (!inRect(x, y, mapRect) && touchPts.size === 0) return;
+        touchPts.set(ev.pointerId, { x, y });
+        if (touchPts.size === 2) {
+          const pts = Array.from(touchPts.values());
+          pinchPrevDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          pinchPrevMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+          mousePanId = null;
+          mousePanPrev = null;
+          ev.preventDefault();
+        }
+        return;
+      }
+      const canPan =
+        this.viewport.zoom > 1.001 &&
+        inRect(x, y, mapRect) &&
+        (ev.button === 1 || (ev.button === 0 && this.inspector.getTool() === 'cursor'));
+      if (canPan) {
+        mousePanId = ev.pointerId;
+        mousePanPrev = { x, y };
+        canvas.setPointerCapture?.(ev.pointerId);
+        updateCursor(x, y, mapRect);
+        if (ev.button === 1) ev.preventDefault();
+      }
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (ev.pointerType === 'touch' && touchPts.has(ev.pointerId)) {
+        touchPts.set(ev.pointerId, { x, y });
+        if (touchPts.size === 2 && pinchPrevMid) {
+          ev.preventDefault();
+          const pts = Array.from(touchPts.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+          let next = this.viewport;
+          if (pinchPrevDist > 4 && dist > 4) {
+            const factor = Math.max(0.5, Math.min(2.0, dist / pinchPrevDist));
+            next = zoomMap2DViewportAt(next, mapRect, mid.x, mid.y, factor, this.getMaxZoom());
+          }
+          next = panMap2DViewportBy(next, mapRect, mid.x - pinchPrevMid.x, mid.y - pinchPrevMid.y, this.getMaxZoom());
+          pinchPrevDist = dist;
+          pinchPrevMid = mid;
+          applyViewport(next, 140);
+        }
+        return;
+      }
+      if (mousePanId === ev.pointerId && mousePanPrev) {
+        const dx = x - mousePanPrev.x;
+        const dy = y - mousePanPrev.y;
+        mousePanPrev = { x, y };
+        const next = panMap2DViewportBy(this.viewport, mapRect, dx, dy, this.getMaxZoom());
+        applyViewport(next, 120);
+        return;
+      }
+      updateCursor(x, y, mapRect);
+    };
+
+    const endPointer = (ev: PointerEvent) => {
+      if (ev.pointerType === 'touch') {
+        touchPts.delete(ev.pointerId);
+        if (touchPts.size < 2) {
+          pinchPrevDist = 0;
+          pinchPrevMid = null;
+        }
+      }
+      if (mousePanId === ev.pointerId) {
+        mousePanId = null;
+        mousePanPrev = null;
+        const { rect, x, y } = getLocalPos(ev);
+        if (rect.width > 0 && rect.height > 0) {
+          updateCursor(x, y, this.computeMapRect(rect.width, rect.height));
+        } else {
+          canvas.style.cursor = '';
+        }
+      }
+    };
+
+    const onDblClick = (ev: MouseEvent) => {
+      if (!this.currentMap || this.viewport.zoom <= 1.001) return;
+      if (this.inspector.getTool() === 'polygon') return;
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (!inRect(x, y, mapRect)) return;
+      ev.preventDefault();
+      this.resetViewport(true);
+    };
+
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', endPointer);
+    canvas.addEventListener('pointercancel', endPointer);
+    canvas.addEventListener('dblclick', onDblClick);
+
+    return () => {
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', endPointer);
+      canvas.removeEventListener('pointercancel', endPointer);
+      canvas.removeEventListener('dblclick', onDblClick);
+    };
+  }
+
+  private scheduleHostedLevelSync(delayMs = 120): void {
+    if (this.destroyed || this.loadedFits) return;
+    if (this.fineLevelTimer !== null) {
+      clearTimeout(this.fineLevelTimer);
+      this.fineLevelTimer = null;
+    }
+    if (delayMs <= 0) {
+      void this.syncHostedFineLevel();
+      return;
+    }
+    this.fineLevelTimer = setTimeout(() => {
+      this.fineLevelTimer = null;
+      void this.syncHostedFineLevel();
+    }, delayMs);
+  }
+
+  private async getOrFetchHostedLevelCube(
+    obj: CosmicObject,
+    field: FieldId,
+    levelKey: string,
+    signal: AbortSignal,
+  ): Promise<VolumeCube> {
+    const cacheKey = `${obj.id}:${field}:hosted:${levelKey}`;
+    const cached = this.volumeCubeCache.get(cacheKey);
+    if (cached) {
+      this.volumeCubeCache.delete(cacheKey);
+      this.volumeCubeCache.set(cacheKey, cached);
+      return cached;
+    }
+    const cube = await fetchHostedGasCube(obj, field, signal, levelKey);
+    if (cube.source !== 'synthetic') {
+      this.volumeCubeCache.set(cacheKey, cube);
+      while (this.volumeCubeCache.size > 8) {
+        const oldestKey = this.volumeCubeCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.volumeCubeCache.delete(oldestKey);
+      }
+    }
+    return cube;
+  }
+
+  private async syncHostedFineLevel(): Promise<void> {
+    if (this.destroyed || this.loadedFits) return;
+    const st = store.get();
+    const obj = st.activeObject;
+    const snap = this.syncCtrl.getSnapshot();
+    const field = snap.field;
+    const axis = snap.axis;
+    const mode = this.ytMode;
+    const coarseCube = this.activeVolumeCube;
+    if (
+      !coarseCube ||
+      !hasHostedVizPack(obj) ||
+      this.activeVolumeMeta?.objId !== obj.id ||
+      this.activeVolumeMeta?.field !== field ||
+      !this.currentMap
+    ) {
+      this.clearFineOverlay(true);
+      return;
+    }
+    const volField = map2DFieldToVolumeField(field);
+    if (!volField) {
+      this.clearFineOverlay(true);
+      return;
+    }
+
+    let levels =
+      this.hostedLevels && this.hostedLevels.objId === obj.id && this.hostedLevels.field === field
+        ? this.hostedLevels.levels
+        : null;
+    if (!levels) {
+      try {
+        const ac = new AbortController();
+        levels = await listHostedGasLevels(obj, volField, ac.signal);
+        this.hostedLevels = { objId: obj.id, field, levels };
+      } catch {
+        return;
+      }
+    }
+    if (levels.length < 2) {
+      this.clearFineOverlay(true);
+      return;
+    }
+
+    const coarseHalfKpc = this.currentMap.halfExtentKpc;
+    const visibleHalfKpc = coarseHalfKpc / Math.max(1, this.viewport.zoom);
+    const centerOffsetX = (2 * this.viewport.centerX - 1) * coarseHalfKpc;
+    const centerOffsetY = (1 - 2 * this.viewport.centerY) * coarseHalfKpc;
+    const target = selectHostedLevelForViewport(levels, visibleHalfKpc, centerOffsetX, centerOffsetY);
+    if (!target || target.levelKey === hostedCubeLevelKey.get(coarseCube)) {
+      this.clearFineOverlay(true);
+      return;
+    }
+
+    const [cNx, cNy, cNz] = coarseCube.dims ?? [coarseCube.dim, coarseCube.dim, coarseCube.dim];
+    const coarseDepth = axis === 'xy' ? cNz : axis === 'xz' ? cNy : cNx;
+    const sliceIdx =
+      mode === 'slice'
+        ? clampSliceIndex(Math.round(this.sliceOffsetFrac * Math.max(0, coarseDepth - 1)), coarseDepth)
+        : undefined;
+
+    if (
+      this.fineOverlay &&
+      this.fineOverlay.objId === obj.id &&
+      this.fineOverlay.field === field &&
+      this.fineOverlay.axis === axis &&
+      this.fineOverlay.mode === mode &&
+      this.fineOverlay.levelKey === target.levelKey &&
+      this.fineOverlay.sliceIndex === sliceIdx
+    ) {
+      return;
+    }
+
+    const gen = ++this.fineGen;
+    this.fineLevelAbort?.abort();
+    const ctrl = new AbortController();
+    this.fineLevelAbort = ctrl;
+
+    const isWeighted = mode === 'density_weighted';
+    const needSeparateWeight = isWeighted && volField !== 'nH';
+    let fineCube: VolumeCube;
+    let fineWeightCube: VolumeCube | null = null;
+    try {
+      if (needSeparateWeight) {
+        const [fc, fw] = await Promise.all([
+          this.getOrFetchHostedLevelCube(obj, volField, target.levelKey, ctrl.signal),
+          this.getOrFetchHostedLevelCube(obj, 'nH', target.levelKey, ctrl.signal).catch(() => null),
+        ]);
+        fineCube = fc;
+        fineWeightCube = fw;
+      } else {
+        fineCube = await this.getOrFetchHostedLevelCube(obj, volField, target.levelKey, ctrl.signal);
+        fineWeightCube = isWeighted ? fineCube : null;
+      }
+    } catch {
+      return;
+    }
+    if (ctrl.signal.aborted || gen !== this.fineGen || this.destroyed || this.loadedFits) return;
+    if (isWeighted && !fineWeightCube) return;
+
+    const [fNx, fNy, fNz] = fineCube.dims ?? [fineCube.dim, fineCube.dim, fineCube.dim];
+    const kpcScale = unitToKpcFactor(getCanonicalUnit(obj));
+    const fineHalfKpc = Math.max(1e-9, fineCube.halfExtent * kpcScale);
+    const coarseRange: [number, number] = [coarseCube.minVal, coarseCube.maxVal];
+    const fineRange: [number, number] = [fineCube.minVal, fineCube.maxVal];
+
+    let res: Volume2DResult | null;
+    if (mode === 'slice') {
+      res = computeNestedVolumeSlice2D(
+        coarseDepth,
+        coarseHalfKpc,
+        sliceIdx ?? Math.floor(coarseDepth / 2),
+        fineCube.data,
+        fNx,
+        fNy,
+        fNz,
+        fineHalfKpc,
+        axis,
+        fineRange,
+      );
+      if (!res) {
+        // Slice plane lies outside [-fineHalfKpc, +fineHalfKpc]: show L0 cleanly without stale fine overlay.
+        this.fineOverlay = null;
+        this.fineRasterCache = null;
+        if (this.active) this.redrawCanvas();
+        return;
+      }
+    } else {
+      const coarseWeightCube = isWeighted
+        ? volField === 'nH'
+          ? coarseCube
+          : this.activeWeightCube
+        : null;
+      if (isWeighted && !coarseWeightCube) return;
+
+      this.projInFlight++;
+      this.syncLoading();
+      try {
+        res = await projectNestedVolume2DOffThread(
+          [
+            coarseCube.data,
+            cNx,
+            cNy,
+            cNz,
+            coarseHalfKpc,
+            coarseRange,
+            fineCube.data,
+            fNx,
+            fNy,
+            fNz,
+            fineHalfKpc,
+            fineRange,
+            axis,
+            mode,
+            coarseWeightCube ? coarseWeightCube.data : null,
+            fineWeightCube ? fineWeightCube.data : null,
+            {
+              coarseWeightPhysicalRange: coarseWeightCube
+                ? [coarseWeightCube.minVal, coarseWeightCube.maxVal]
+                : coarseRange,
+              fineWeightPhysicalRange: fineWeightCube
+                ? [fineWeightCube.minVal, fineWeightCube.maxVal]
+                : fineRange,
+            },
+          ],
+          ctrl.signal,
+        );
+      } catch {
+        return;
+      } finally {
+        this.projInFlight--;
+        this.syncLoading();
+      }
+    }
+
+    const snapNow = this.syncCtrl.getSnapshot();
+    if (
+      ctrl.signal.aborted ||
+      gen !== this.fineGen ||
+      this.destroyed ||
+      this.loadedFits ||
+      this.activeVolumeCube !== coarseCube ||
+      this.ytMode !== mode ||
+      snapNow.field !== field ||
+      snapNow.axis !== axis ||
+      store.get().activeObject.id !== obj.id
+    ) {
+      return;
+    }
+
+    this.fineOverlay = {
+      objId: obj.id,
+      field,
+      axis,
+      mode,
+      sliceIndex: sliceIdx,
+      levelKey: target.levelKey,
+      halfExtentKpc: fineHalfKpc,
+      coarseHalfKpc,
+      width: res.width,
+      height: res.height,
+      values: res.values,
+      yUp: true,
+      fineCube,
+      fineWeightCube,
+    };
+    this.fineRasterCache = null;
+    if (this.active) {
+      this.redrawCanvas();
+    }
   }
 
   private setLoading(next: boolean): void {
@@ -1901,7 +2574,7 @@ export class FitsWorkspace {
     }
     if (cube.source !== 'synthetic') {
       this.volumeCubeCache.set(cacheKey, cube);
-      while (this.volumeCubeCache.size > 5) {
+      while (this.volumeCubeCache.size > 8) {
         const oldestKey = this.volumeCubeCache.keys().next().value;
         if (oldestKey === undefined) break;
         this.volumeCubeCache.delete(oldestKey);
@@ -1925,7 +2598,7 @@ export class FitsWorkspace {
     const cube = await fetchHostedGasCube(obj, fieldKey, signal);
     if (cube.source !== 'synthetic') {
       this.volumeCubeCache.set(cacheKey, cube);
-      while (this.volumeCubeCache.size > 5) {
+      while (this.volumeCubeCache.size > 8) {
         const oldestKey = this.volumeCubeCache.keys().next().value;
         if (oldestKey === undefined) break;
         this.volumeCubeCache.delete(oldestKey);
@@ -2062,6 +2735,16 @@ export class FitsWorkspace {
     this.activeWeightCube = weightCube;
     this.activeSigmaCube = sigmaCube;
     this.activeVolumeMeta = { objId: obj.id, field, dim, source: cube.source };
+    if (
+      this.fineOverlay &&
+      (this.fineOverlay.objId !== obj.id ||
+        this.fineOverlay.field !== field ||
+        this.fineOverlay.axis !== axis ||
+        this.fineOverlay.mode !== mode ||
+        this.fineOverlay.sliceIndex !== (mode === 'slice' ? res.sliceIndex : undefined))
+    ) {
+      this.clearFineOverlay(false);
+    }
     this.syncCtrl.setDataSource('volume-cube');
     const canComputeHostedPv =
       hasHostedVizPack(obj) && peekHostedManifestHasFields(obj, ['rho', axisVel.velKey, axisVel.sigKey]);
@@ -2128,6 +2811,24 @@ export class FitsWorkspace {
     if (this.active) {
       this.redrawCanvas();
       this.inspector.redrawInspectorCanvases();
+    }
+    if (hasHostedVizPack(obj)) {
+      const volField = map2DFieldToVolumeField(field);
+      if (volField) {
+        const ac = new AbortController();
+        void listHostedGasLevels(obj, volField, ac.signal)
+          .then((levels) => {
+            if (this.destroyed) return;
+            this.hostedLevels = { objId: obj.id, field, levels };
+            if (this.viewport.zoom > 1.001) {
+              this.scheduleHostedLevelSync(0);
+            }
+          })
+          .catch(() => {});
+      }
+    } else {
+      this.hostedLevels = null;
+      this.clearFineOverlay(false);
     }
   }
 
@@ -2392,6 +3093,8 @@ export class FitsWorkspace {
     this.activeWeightCube = null;
     this.activeSigmaCube = null;
     this.activeVolumeMeta = null;
+    this.hostedLevels = null;
+    this.resetViewport(false);
     this.syncCtrl.setDataSource('backend-demo');
     this.currentMap = null;
     this.noMapText = `No ${fieldLabel} map for this object`;
@@ -2424,6 +3127,21 @@ export class FitsWorkspace {
     return this.currentMap;
   }
 
+  private getActiveFineOverlay(desc: Map2DDescriptor): NonNullable<FitsWorkspace['fineOverlay']> | null {
+    const zoom = this.viewport?.zoom ?? 1;
+    if (!this.fineOverlay || desc !== this.currentMap || zoom <= 1.001) return null;
+    const snap = this.syncCtrl.getSnapshot();
+    if (
+      this.fineOverlay.objId !== store.get().activeObject.id ||
+      this.fineOverlay.field !== snap.field ||
+      this.fineOverlay.axis !== snap.axis ||
+      this.fineOverlay.mode !== this.ytMode
+    ) {
+      return null;
+    }
+    return this.fineOverlay;
+  }
+
   private getProvenanceBadgeText(desc: Map2DDescriptor): string {
     const snap = this.syncCtrl?.getSnapshot();
     if (!snap) return desc.volumeProvenance ?? '';
@@ -2431,14 +3149,22 @@ export class FitsWorkspace {
       return `FITS: ${snap.loadedFitsPath ?? 'local'}`;
     }
     if (snap.dataSource === 'volume-cube') {
-      return (
+      const base =
         desc.volumeProvenance ??
         formatVolume2DProvenance(
           this.activeVolumeMeta?.dim ?? 256,
           this.ytMode,
           this.activeVolumeMeta?.source ?? 'hf-cloud',
-        )
-      );
+        );
+      const fine = this.getActiveFineOverlay(desc);
+      if (!fine) return base;
+      const coarseKey =
+        (this.activeVolumeCube ? hostedCubeLevelKey.get(this.activeVolumeCube) : undefined) ?? 'L0';
+      const levelTag =
+        fine.mode === 'slice'
+          ? fine.levelKey
+          : `${coarseKey}+${fine.levelKey} (±${formatPhysicalLength(fine.coarseHalfKpc, 'kpc', true)})`;
+      return `${base} | ${levelTag}`;
     }
     if (snap.dataSource === 'live-backend') return desc.volumeProvenance ?? 'Live Backend Projection';
     if (snap.dataSource === 'backend-demo') return desc.volumeProvenance ?? 'Backend Demo Projection';
@@ -2572,8 +3298,9 @@ export class FitsWorkspace {
     const { scalebarRect, mapRect, compact } = layout;
     const padX = 7;
     if (scalebarRect.h < 18 || scalebarRect.w < padX * 2 + 18) return;
+    const visibleHalfKpc = desc.halfExtentKpc / Math.max(1, this.viewport?.zoom ?? 1);
     const metrics = computeNicePhysicalScalebar(
-      desc.halfExtentKpc,
+      visibleHalfKpc,
       mapRect.w,
       scalebarRect.w - padX * 2,
     );
@@ -2690,7 +3417,9 @@ export class FitsWorkspace {
   private drawSightlineOverlay(
     ctx: CanvasRenderingContext2D,
     mapRect: { x: number; y: number; w: number; h: number },
+    clipRect?: { x: number; y: number; w: number; h: number },
   ): void {
+    const clip = clipRect ?? mapRect;
     if (!this.syncCtrl.isLiveSynced() || !this.currentMap) return;
     const st = store.get();
     const obj = st.activeObject;
@@ -2740,7 +3469,7 @@ export class FitsWorkspace {
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
     ctx.clip();
 
     // Projected 3D ray trajectory line across the active 2D plane
@@ -2817,15 +3546,21 @@ export class FitsWorkspace {
     const foreshortened = proj.bNorm > 1e-4 && Math.abs(proj.bProjNorm - proj.bNorm) > 0.02;
     const tagName = rayLabels(store.get().activeObject.scale).mapTag;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const reticleVisible =
+      proj.inBounds &&
+      rx >= clip.x &&
+      rx <= clip.x + clip.w &&
+      ry >= clip.y &&
+      ry <= clip.y + clip.h;
     const layout = layoutSightlineTag({
       tagName,
       bText,
       bProjText,
       foreshortened,
-      inBounds: proj.inBounds,
+      inBounds: reticleVisible,
       rx,
       ry,
-      mapRect,
+      mapRect: clip,
       measureWidth: (text) => measureMathText(ctx, text).width,
     });
     const { lines, tx, ty, boxW, boxH, padX, lineH } = layout;
@@ -2987,17 +3722,87 @@ export class FitsWorkspace {
         }
       }
 
+      const viewMapRect = computeViewMapRect(mapRect, this.viewport);
       if (offscreen) {
+        const fine = this.getActiveFineOverlay(desc);
+        const isZoomed = (this.viewport?.zoom ?? 1) > 1.001;
+        ctx.save();
+        if (
+          (isZoomed || fine) &&
+          typeof ctx.beginPath === 'function' &&
+          typeof ctx.rect === 'function' &&
+          typeof ctx.clip === 'function'
+        ) {
+          ctx.beginPath();
+          ctx.rect(mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+          ctx.clip();
+        }
         ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+        if (isZoomed) {
+          drawImageCroppedToRect(ctx, offscreen, viewMapRect, mapRect);
+        } else {
+          ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+        }
+
+        // Composite finer hosted level Lk strictly within its [-h_k, +h_k]^2 footprint over L0,
+        // using L0's exact StretchContext so there is zero color seam at the level boundary.
+        const baseStretch = this.rasterCache?.map === desc ? this.rasterCache.stretchCtx : null;
+        if (fine && baseStretch && isValidImageDataDimensions(fine.width, fine.height)) {
+          let fineCanvas: HTMLCanvasElement | null = null;
+          if (
+            this.fineRasterCache &&
+            this.fineRasterCache.overlay === fine &&
+            this.fineRasterCache.key === cacheKey
+          ) {
+            fineCanvas = this.fineRasterCache.canvas;
+          } else {
+            const table = lut(cmapName);
+            const fc = document.createElement('canvas');
+            fc.width = fine.width;
+            fc.height = fine.height;
+            const fctx = fc.getContext('2d');
+            if (fctx) {
+              const img = fctx.createImageData(fine.width, fine.height);
+              const data = img.data;
+              for (let iy = 0; iy < fine.height; iy++) {
+                const srcRow = fine.yUp ? fine.height - 1 - iy : iy;
+                for (let ix = 0; ix < fine.width; ix++) {
+                  const val = fine.values[srcRow * fine.width + ix];
+                  const pxIdx = (iy * fine.width + ix) * 4;
+                  if (!Number.isFinite(val)) {
+                    data[pxIdx] = 12;
+                    data[pxIdx + 1] = 16;
+                    data[pxIdx + 2] = 24;
+                    data[pxIdx + 3] = 255;
+                  } else {
+                    const u = evalStretchValue(baseStretch, val);
+                    const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+                    data[pxIdx] = table[lutIdx];
+                    data[pxIdx + 1] = table[lutIdx + 1];
+                    data[pxIdx + 2] = table[lutIdx + 2];
+                    data[pxIdx + 3] = 255;
+                  }
+                }
+              }
+              fctx.putImageData(img, 0, 0);
+              fineCanvas = fc;
+              this.fineRasterCache = { overlay: fine, key: cacheKey, canvas: fc };
+            }
+          }
+          if (fineCanvas) {
+            const footprintRect = computeFootprintRect(viewMapRect, fine.halfExtentKpc, desc.halfExtentKpc);
+            drawImageCroppedToRect(ctx, fineCanvas, footprintRect, mapRect);
+          }
+        }
+        ctx.restore();
       }
 
       ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(255,255,255,0.18)';
       ctx.lineWidth = 1;
       ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
 
-      this.drawSightlineOverlay(ctx, mapRect);
-      this.inspector.drawMapOverlays(ctx, mapRect, desc);
+      this.drawSightlineOverlay(ctx, viewMapRect, mapRect);
+      this.inspector.drawMapOverlays(ctx, viewMapRect, desc, mapRect);
 
       const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;
       const cbHi = this.rasterCache?.map === desc ? this.rasterCache.stretchHi : 1;
@@ -3013,8 +3818,12 @@ export class FitsWorkspace {
   destroy(): void {
     this.destroyed = true;
     this.fetchAbort?.abort();
+    this.cancelFineLevelWork();
     disposeVolume2DProjection();
     this.rasterCache = null;
+    this.fineOverlay = null;
+    this.fineRasterCache = null;
+    this.hostedLevels = null;
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
     this.activeSigmaCube = null;
@@ -3028,6 +3837,8 @@ export class FitsWorkspace {
     this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
+    this.detachViewport?.();
+    this.detachViewport = null;
     this.detachCanvas?.();
     this.ro?.disconnect();
     disconnectSwipePillIndicator(this.axisGroupEl);

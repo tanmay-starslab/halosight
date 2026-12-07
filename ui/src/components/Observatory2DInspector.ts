@@ -1108,6 +1108,7 @@ export class Observatory2DInspector {
     getMapRect: (cssW: number, cssH: number) => MapRect,
     onCursorClick?: (norm: { nx: number; ny: number }) => void,
     onCanvasFocus?: () => void,
+    getViewMapRect?: (cssW: number, cssH: number) => MapRect,
   ): () => void {
     let dragging = false;
     let startPix: [number, number] | null = null;
@@ -1122,10 +1123,11 @@ export class Observatory2DInspector {
       if (rect.width <= 0 || rect.height <= 0) return null;
       const mx = ev.clientX - rect.left;
       const my = ev.clientY - rect.top;
-      const m = getMapRect(rect.width, rect.height);
-      if (!clampToBounds && (mx < m.x || mx > m.x + m.w || my < m.y || my > m.y + m.h)) return null;
-      const nx = Math.max(0, Math.min(1, (mx - m.x) / m.w));
-      const ny = Math.max(0, Math.min(1, (my - m.y) / m.h));
+      const clip = getMapRect(rect.width, rect.height);
+      if (!clampToBounds && (mx < clip.x || mx > clip.x + clip.w || my < clip.y || my > clip.y + clip.h)) return null;
+      const view = getViewMapRect ? getViewMapRect(rect.width, rect.height) : clip;
+      const nx = Math.max(0, Math.min(1, (mx - view.x) / Math.max(1e-9, view.w)));
+      const ny = Math.max(0, Math.min(1, (my - view.y) / Math.max(1e-9, view.h)));
       const px = nx * map.width;
       const py = map.yUp ? (1 - ny) * map.height : ny * map.height;
       return { nx, ny, px, py };
@@ -1248,13 +1250,15 @@ export class Observatory2DInspector {
     ctx: CanvasRenderingContext2D,
     mapRect: MapRect,
     map: Map2DDescriptor,
+    clipRect?: MapRect,
   ): void {
     const { x, y, w, h } = mapRect;
+    const clip = clipRect ?? mapRect;
     const isLight = store.get().theme === 'light';
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(x, y, w, h);
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
     ctx.clip();
 
     const isBlinking = this.blinkCtrl?.isActive() ?? false;
@@ -1277,10 +1281,10 @@ export class Observatory2DInspector {
       ctx.setLineDash([4, 3]);
       ctx.lineWidth = 1.25;
       ctx.beginPath();
-      ctx.moveTo(x, fy);
-      ctx.lineTo(x + w, fy);
-      ctx.moveTo(fx, y);
-      ctx.lineTo(fx, y + h);
+      ctx.moveTo(clip.x, fy);
+      ctx.lineTo(clip.x + clip.w, fy);
+      ctx.moveTo(fx, clip.y);
+      ctx.lineTo(fx, clip.y + clip.h);
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#f5b841';
@@ -1309,7 +1313,7 @@ export class Observatory2DInspector {
       if (isActive && (reg.kind === 'circle' || reg.kind === 'annulus')) {
         const phot = this.lastPhotometry ?? this.computeActivePhotometry(map, reg);
         if (phot) {
-          this.drawAperturePhotometryOverlay(ctx, mapRect, reg, phot, toCanvas, scaleX, scaleY, isLight);
+          this.drawAperturePhotometryOverlay(ctx, clip, reg, phot, toCanvas, scaleX, scaleY, isLight);
         }
       }
     });
@@ -1325,8 +1329,8 @@ export class Observatory2DInspector {
       const tw = ctx.measureText(badgeLabel).width;
       const bw = tw + 12;
       const bh = 16;
-      const bx = x + w - bw - 8;
-      const by = y + (this.showWcsGrid ? 20 : 8);
+      const bx = clip.x + clip.w - bw - 8;
+      const by = clip.y + (this.showWcsGrid ? 20 : 8);
       ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
       ctx.beginPath();
       ctx.roundRect(bx, by, bw, bh, 4);
