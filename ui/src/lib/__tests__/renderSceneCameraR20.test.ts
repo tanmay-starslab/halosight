@@ -55,16 +55,8 @@ import {
   createViewerParityMethods,
   // @ts-expect-error -- plain JS shared portal module
 } from '../../../../portals/cgm/js/renderStudioCompat.js';
-import {
-  cameraDistanceForScale,
-  loadedToScene,
-  runSvoZoomLadder,
-  stepFocus,
-  stepToLodBricks,
-  zoomPlanProblem,
-  buildSvoZoomPlanRequest,
-  // @ts-expect-error -- plain JS shared portal module
-} from '../../../../portals/shared/js/svo_zoom_ladder.js';
+// @ts-expect-error -- plain JS shared portal module
+import * as svoZoom from '../../../../portals/shared/js/svo_zoom_ladder.js';
 
 const REPO_ROOT = resolve(process.cwd(), '..');
 const readRepo = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), 'utf8');
@@ -501,15 +493,7 @@ describe('R20 #1868 render.scene.camera behavioral verification', () => {
           ],
         }),
       }),
-      svoZoom: {
-        buildSvoZoomPlanRequest,
-        zoomPlanProblem,
-        loadedToScene,
-        cameraDistanceForScale,
-        runSvoZoomLadder,
-        stepToLodBricks,
-        stepFocus,
-      },
+      svoZoom,
     };
     const scriptBody = `
       ${unifiedSrc.slice(startIdx, endIdx)}
@@ -558,7 +542,7 @@ describe('R20 #1868 render.scene.camera behavioral verification', () => {
     ctl.minDistance = 15;
     cam.position.set(0, 0, 520);
     await exportsObj.runSvoZoom3D({});
-    const expectedFinestDist = cameraDistanceForScale(0.25, 22);
+    const expectedFinestDist = svoZoom.cameraDistanceForScale(0.25, 22);
     assert.ok(
       Math.abs(cam.position.distanceTo(ctl.target) - expectedFinestDist) < 1e-4,
       `runSvoZoom3D must reach finest SVO step (${expectedFinestDist}) without ctl.update() clamping to 15`,

@@ -1602,6 +1602,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn svo_zoom_plan_tng50_1_igm_box_51_7_mpc_multishard_and_rotated_frame() {
+        use cgs_core::io::{morton3_from_pos, BrickDirectory, SpatialBrick, HDF5_SIGNATURE};
+        use cgs_core::snapshot::GasSnapshot;
+        use std::io::Write;
+
+        let state = test_state();
+        let dir = state.cache.root().join("tng50_1_igm_box");
+        std::fs::create_dir_all(&dir).unwrap();
+        for idx in 0..8u32 {
+            let mut f = std::fs::File::create(dir.join(format!("snap_099.{idx}.hdf5"))).unwrap();
+            f.write_all(HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+        }
+
+        // Build a real-scale TNG50-1 51.7 Mpc IGM box (half-extent = 25,850 kpc, z = 0)
+        // with a 45-deg rotated disk frame and a file-frame box center at [25850, 25850, 25850] kpc.
+        let half_box_kpc: f64 = 25_850.0;
+        let mut snap = GasSnapshot::load_preset("demo-igm", Some(16_384)).unwrap();
+        let raw_max = snap
+            .x_kpc
+            .iter()
+            .chain(&snap.y_kpc)
+            .chain(&snap.z_kpc)
+            .fold(1.0f32, |m, &v| m.max(v.abs()));
+        let scale_to_tng50 = (half_box_kpc as f32) / raw_max;
+        for i in 0..snap.len() {
+            snap.x_kpc[i] *= scale_to_tng50;
+            snap.y_kpc[i] *= scale_to_tng50;
+            snap.z_kpc[i] *= scale_to_tng50;
+            snap.hsml_kpc[i] *= scale_to_tng50;
+        }
+        snap.meta.name = "TNG50-1 IGM Cosmic Web (51.7 Mpc)".to_string();
+        snap.meta.redshift = 0.0;
+        let offset = [half_box_kpc, half_box_kpc, half_box_kpc];
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        snap.meta.center_kpc = offset;
+        snap.meta.xhat = [c, c, 0.0];
+        snap.meta.yhat = [-c, c, 0.0];
+        snap.meta.lhat = [0.0, 0.0, 1.0];
+
+        // 8 octant shards partitioning the [0, 51700]^3 kpc TNG50-1 file-frame box.
+        let lo = [0.0f64, 0.0, 0.0];
+        let hi = [2.0 * half_box_kpc, 2.0 * half_box_kpc, 2.0 * half_box_kpc];
+        let f32s = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
+        let mut bricks = Vec::with_capacity(8);
+        for oct in 0..8u32 {
+            let ox = (oct & 1) as f64;
+            let oy = ((oct >> 1) & 1) as f64;
+            let oz = ((oct >> 2) & 1) as f64;
+            let bmin = [ox * half_box_kpc, oy * half_box_kpc, oz * half_box_kpc];
+            let bmax = [
+                (ox + 1.0) * half_box_kpc,
+                (oy + 1.0) * half_box_kpc,
+                (oz + 1.0) * half_box_kpc,
+            ];
+            let mid = [
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ];
+            bricks.push(SpatialBrick {
+                key: morton3_from_pos(f32s(mid), f32s(lo), f32s(hi)),
+                shard_idx: oct,
+                cell_offset: 0,
+                cell_count: 2048,
+                bbox_min: f32s(bmin),
+                bbox_max: f32s(bmax),
+            });
+        }
+        BrickDirectory::new(f32s(lo), f32s(hi), 8, bricks)
+            .write_to_file(&dir.join("snap_099.cgs-idx"))
+            .unwrap();
+
+        let source = dir.to_string_lossy().to_string();
+        state.load_snapshot_blocking(snap, source.clone());
+        let app = build_router(state);
+
+        // Target an embedded off-center galaxy halo well inside one octant in the file frame.
+        // Loaded target = [12000, 0, 10000] -> file frame = offset + [12000*c, 12000*c, 10000]
+        // = [34335.3, 34335.3, 35850.0] (strictly inside octant 7: x,y,z > 25850).
+        let target = [12_000.0, 0.0, 10_000.0];
+        let expected_file_target = [
+            offset[0] + target[0] * c,
+            offset[1] + target[0] * c,
+            offset[2] + target[2],
+        ];
+
+        let (status, val) = post_zoom_plan(
+            app.clone(),
+            json!({
+                "field": "nH",
+                "max_depth": 4,
+                "brick_size": 8,
+                "vram_budget_mb": 128.0,
+                "target_kpc": target,
+                "steps": 6
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{val}");
+        assert_no_nan_or_inf(&val);
+        let plan: SvoZoomPlanResponse = serde_json::from_value(val).unwrap();
+
+        assert!(
+            plan.domain_half_size_kpc >= 25_000.0,
+            "TNG50-1 IGM box must have >= 25 Mpc half-extent, got {}",
+            plan.domain_half_size_kpc
+        );
+        assert_eq!(plan.source_shard_count, 8);
+        assert_eq!(plan.steps.len(), 6);
+        assert!(
+            plan.steps[0].plan.zoom_scale_kpc >= 25_000.0,
+            "widest rung must start at Mpc IGM scale, got {}",
+            plan.steps[0].plan.zoom_scale_kpc
+        );
+        assert!((plan.steps[5].plan.zoom_scale_kpc - 25.0).abs() < 1e-6);
+
+        let wide_shards = plan.steps[0]
+            .shards
+            .as_ref()
+            .expect("TNG50-1 wide rung must report shard selection");
+        assert_eq!(wide_shards.total_shards, 8);
+        assert_eq!(wide_shards.selected_shards.len(), 8);
+
+        let deep_shards = plan.steps[5]
+            .shards
+            .as_ref()
+            .expect("TNG50-1 galaxy rung must report shard selection");
+        assert_eq!(deep_shards.selected_shards, vec![7]);
+        assert_eq!(deep_shards.skipped_shards, 7);
+
+        let deep_crop = plan.steps[5]
+            .crop_request
+            .as_ref()
+            .expect("25 kpc galaxy rung on 51.7 Mpc IGM sample must emit crop_request");
+        assert_eq!(deep_crop.path, source);
+        for i in 0..3 {
+            assert!(
+                (deep_crop.center_kpc[i] - expected_file_target[i]).abs() < 1e-6,
+                "crop center[{i}] mismatch: got {}, expected {}",
+                deep_crop.center_kpc[i],
+                expected_file_target[i]
+            );
+        }
+
+        // Verify POST /api/volume/svo-bricks works at IGM scale in the loaded frame.
+        let bricks_req = Request::builder()
+            .method("POST")
+            .uri("/api/volume/svo-bricks")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "field": "nH",
+                    "max_depth": 4,
+                    "brick_size": 8,
+                    "vram_budget_mb": 128.0,
+                    "max_bricks_returned": 16,
+                    "include_voxels_u8": false,
+                    "camera": {
+                        "position_kpc": [target[0], target[1], target[2] + 75_000.0],
+                        "forward": [0.0, 0.0, -1.0],
+                        "up": [0.0, 1.0, 0.0],
+                        "fov_y_deg": 38.0,
+                        "aspect": 1.333,
+                        "near_kpc": 10.0,
+                        "far_kpc": 200_000.0
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let bricks_resp = app.oneshot(bricks_req).await.unwrap();
+        assert_eq!(bricks_resp.status(), StatusCode::OK);
+        let bricks_body = axum::body::to_bytes(bricks_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let bricks_json: serde_json::Value = serde_json::from_slice(&bricks_body).unwrap();
+        assert!(bricks_json["domain_half_size_kpc"].as_f64().unwrap() >= 25_000.0);
+        assert!(!bricks_json["bricks"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn svo_cache_key_distinguishes_object_box_size_and_scale() {
         let app = build_router(test_state());
 

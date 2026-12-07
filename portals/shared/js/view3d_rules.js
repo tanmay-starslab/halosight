@@ -80,7 +80,6 @@ export function view3dControlRules(f) {
     webgpu: !f.webgpuSupported ? "WebGPU unavailable on this GPU"
       : f.mode !== "integral" || vel ? "WebGPU renders integral scalar maps only"
       : f.projection === "ortho" ? "WebGPU needs the perspective camera"
-      : f.webgpuFrameRotated ? "WebGPU cannot draw the disk frame yet"
       : !f.webgpuBricks ? "Turn on adaptive LOD bricks first" : null,
   };
   for (const [layer, spec] of Object.entries(EXPLORER_LAYERS)) {

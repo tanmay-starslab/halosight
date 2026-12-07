@@ -1432,33 +1432,110 @@ function finiteNumberOr(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function normalizeFrameAxis(a) {
+  if (!Array.isArray(a) || a.length !== 3) return null;
+  const x = Number(a[0]), y = Number(a[1]), z = Number(a[2]);
+  const len = Math.hypot(x, y, z);
+  if (!Number.isFinite(len) || len <= 1e-12) return null;
+  return [x / len, y / len, z / len];
+}
+
+/**
+ * Transform a 3-vector from scene space into the loaded-snapshot (disk) frame
+ * (`xhat, yhat, Lhat` orthonormal basis; inverse of Three.js `makeBasis(xhat, yhat, Lhat)`).
+ * Returns the input unchanged when `frame` is absent or incomplete.
+ */
+export function sceneToLoaded(vec, frame) {
+  const vx = finiteNumberOr(vec?.[0], 0);
+  const vy = finiteNumberOr(vec?.[1], 0);
+  const vz = finiteNumberOr(vec?.[2], 0);
+  const x = normalizeFrameAxis(frame?.xhat);
+  const y = normalizeFrameAxis(frame?.yhat);
+  const l = normalizeFrameAxis(frame?.Lhat);
+  if (!x || !y || !l) return [vx, vy, vz];
+  return [
+    vx * x[0] + vy * x[1] + vz * x[2],
+    vx * y[0] + vy * y[1] + vz * y[2],
+    vx * l[0] + vy * l[1] + vz * l[2],
+  ];
+}
+
 /**
  * Extract normalized WebGPU camera state from a Three.js viewer without falsy-zero coercion.
  * Preserves valid 0 components such as face-on `camera.up.y === 0` or side-on `camera.position.z === 0`.
+ *
+ * When `opts.frame` (`{ xhat, yhat, Lhat }`) is provided, transforms position, target, and up
+ * from scene space into the loaded (disk) frame so SVO brick selection (`POST /api/volume/svo-bricks`)
+ * and WGSL brick-atlas raymarching match the WebGL2 volume mesh on tilted snapshots.
+ * When `opts.domainCenterKpc` is provided, shifts position and target relative to the SVO domain center
+ * before normalizing by `domainHalfSizeKpc`.
  */
-export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200, out = null) {
+export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200, out = null, opts = null) {
   const rawDomHalf = finiteNumberOr(domainHalfSizeKpc, 200);
   const domHalf = Math.max(1e-3, rawDomHalf > 0 ? rawDomHalf : 200);
+  const frame = opts && opts.frame ? opts.frame : null;
+  const fx = normalizeFrameAxis(frame?.xhat);
+  const fy = normalizeFrameAxis(frame?.yhat);
+  const fl = normalizeFrameAxis(frame?.Lhat);
+  const hasFrame = Boolean(fx && fy && fl);
+  const rawCenter = opts && Array.isArray(opts.domainCenterKpc) && opts.domainCenterKpc.length === 3
+    ? opts.domainCenterKpc
+    : null;
+  const dcx = rawCenter ? finiteNumberOr(rawCenter[0], 0) : 0;
+  const dcy = rawCenter ? finiteNumberOr(rawCenter[1], 0) : 0;
+  const dcz = rawCenter ? finiteNumberOr(rawCenter[2], 0) : 0;
+
   const cam = viewer?.camera;
   let cx = 0, cy = 0.6, cz = 2.7;
   let tx = 0, ty = 0, tz = 0;
   let ux = 0, uy = 1, uz = 0;
   let fovDeg = 38;
   if (cam && cam.position) {
-    cx = finiteNumberOr(cam.position.x, 0) / domHalf;
-    cy = finiteNumberOr(cam.position.y, 0) / domHalf;
-    cz = finiteNumberOr(cam.position.z, domHalf * 2.7) / domHalf;
+    const px = finiteNumberOr(cam.position.x, 0);
+    const py = finiteNumberOr(cam.position.y, 0);
+    const pz = finiteNumberOr(cam.position.z, domHalf * 2.7);
+    if (hasFrame) {
+      cx = (px * fx[0] + py * fx[1] + pz * fx[2] - dcx) / domHalf;
+      cy = (px * fy[0] + py * fy[1] + pz * fy[2] - dcy) / domHalf;
+      cz = (px * fl[0] + py * fl[1] + pz * fl[2] - dcz) / domHalf;
+    } else {
+      cx = (px - dcx) / domHalf;
+      cy = (py - dcy) / domHalf;
+      cz = (pz - dcz) / domHalf;
+    }
     const tgt = viewer?.controls?.target;
     if (tgt) {
-      tx = finiteNumberOr(tgt.x, 0) / domHalf;
-      ty = finiteNumberOr(tgt.y, 0) / domHalf;
-      tz = finiteNumberOr(tgt.z, 0) / domHalf;
+      const tpx = finiteNumberOr(tgt.x, 0);
+      const tpy = finiteNumberOr(tgt.y, 0);
+      const tpz = finiteNumberOr(tgt.z, 0);
+      if (hasFrame) {
+        tx = (tpx * fx[0] + tpy * fx[1] + tpz * fx[2] - dcx) / domHalf;
+        ty = (tpx * fy[0] + tpy * fy[1] + tpz * fy[2] - dcy) / domHalf;
+        tz = (tpx * fl[0] + tpy * fl[1] + tpz * fl[2] - dcz) / domHalf;
+      } else {
+        tx = (tpx - dcx) / domHalf;
+        ty = (tpy - dcy) / domHalf;
+        tz = (tpz - dcz) / domHalf;
+      }
+    } else if (dcx !== 0 || dcy !== 0 || dcz !== 0) {
+      tx = -dcx / domHalf;
+      ty = -dcy / domHalf;
+      tz = -dcz / domHalf;
     }
     const up = cam.up;
     if (up) {
-      ux = finiteNumberOr(up.x, 0);
-      uy = finiteNumberOr(up.y, 1);
-      uz = finiteNumberOr(up.z, 0);
+      const upx = finiteNumberOr(up.x, 0);
+      const upy = finiteNumberOr(up.y, 1);
+      const upz = finiteNumberOr(up.z, 0);
+      if (hasFrame) {
+        ux = upx * fx[0] + upy * fx[1] + upz * fx[2];
+        uy = upx * fy[0] + upy * fy[1] + upz * fy[2];
+        uz = upx * fl[0] + upy * fl[1] + upz * fl[2];
+      } else {
+        ux = upx;
+        uy = upy;
+        uz = upz;
+      }
     }
     const rawFov = finiteNumberOr(cam.fov, 38);
     fovDeg = rawFov > 0 ? rawFov : 38;
