@@ -1172,3 +1172,48 @@ def test_nautilus_sampler_and_null_muv_tolerance(monkeypatch: pytest.MonkeyPatch
     assert mod._compute_muv_from_curve(0.5, nir_only_curve) is None
 
 
+def test_bagpipes_dust_law_case_insensitive_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify lowercase dust_law='salim' from UI modal normalizes to BAGPIPES 'Salim' instead of falling back to Calzetti."""
+    import types
+    import numpy as np
+
+    seen_dust_types: list[str] = []
+
+    class FakeModelGalaxy:
+        def __init__(self, comp, filt_list=None, spec_wavs=None):
+            seen_dust_types.append(comp["dust"]["type"])
+            n_f = len(filt_list) if filt_list else 0
+            self.photometry = np.full(n_f, 1e-19, dtype=float)
+            self.wavelengths = np.geomspace(1000.0, 40000.0, 60)
+            self.spectrum_full = np.full(60, 1e-19, dtype=float)
+
+    fake_pipes = types.ModuleType("bagpipes")
+    fake_pipes.__version__ = "1.2.0-fake"
+    fake_pipes.model_galaxy = FakeModelGalaxy
+    monkeypatch.setitem(sys.modules, "bagpipes", fake_pipes)
+    monkeypatch.setitem(sys.modules, "nautilus", None)
+    monkeypatch.setitem(sys.modules, "pymultinest", None)
+
+    mod = _load_worker_module()
+    pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.25, "err_ujy": 0.02},
+        {"label": "F200W", "wave_um": 1.989, "flux_ujy": 0.45, "err_ujy": 0.03},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.65, "err_ujy": 0.04},
+    ]
+    out = mod.handle_run(
+        {
+            "engine": "bagpipes",
+            "sampler": "builtin_affine_mcmc",
+            "dust_law": "salim",
+            "points": pts,
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 7,
+        }
+    )
+    assert out["engine_mode"] == "upstream"
+    assert len(seen_dust_types) > 0
+    assert all(dt == "Salim" for dt in seen_dust_types)
+
+
+

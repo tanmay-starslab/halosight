@@ -293,11 +293,17 @@ pub struct HalotoolsSummary {
     pub uploaded_chi2: Option<f64>,
 }
 
+fn default_halotools_engine_mode() -> String {
+    "analytical_preview".to_string()
+}
+
 /// Full response payload returned by `run_halotools_toolkit`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HalotoolsResult {
     pub request: HalotoolsRequest,
     pub presets: Vec<HodPresetMeta>,
+    #[serde(default = "default_halotools_engine_mode")]
+    pub engine_mode: String,
     #[serde(default)]
     pub engine_used: String,
     pub summary: HalotoolsSummary,
@@ -1628,6 +1634,7 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     Ok(HalotoolsResult {
         request: req.clone(),
         presets,
+        engine_mode: default_halotools_engine_mode(),
         engine_used: "native_rust (Analytical Preview)".to_string(),
         summary,
         hod_curve,

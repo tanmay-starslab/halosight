@@ -475,6 +475,14 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             self.assertEqual(res_preset["result"]["preset"], "devaucouleurs_n4")
             self.assertEqual(recorded_calls[-1]["gain"], 250.0)
 
+            # 2d. Empty statmorph.source_morphology return falls back cleanly instead of IndexError
+            fake_statmorph.source_morphology = lambda img_arr, segmap, **kwargs: []  # type: ignore[attr-defined]
+            res_empty = w.run_galfit(None, None, {"preset": "exp_disk_n1"})
+            self.assertEqual(res_empty["engine_mode"], "analytical_preview")
+            self.assertTrue(res_empty["upstream_available"])
+            self.assertIsNone(res_empty["result"])
+            self.assertTrue(any("no valid source morphologies" in msg for msg in res_empty["warnings"]))
+
     def test_eazy_sextractor_fits_passes_rms_deblend_and_kron_params(self) -> None:
         """Verify run_eazy_sextractor forwards 2D bkg.rms(), deblend_cont, and kron_k to sep."""
         import importlib.util

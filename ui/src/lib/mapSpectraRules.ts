@@ -28,7 +28,7 @@ export interface Maps2DFacts {
   /** A real simulation or FITS map is shown (not null, not the procedural placeholder). */
   hasRealMap: boolean;
   loadedFits: boolean;
-  pvSource: 'snapshot' | 'ifu' | 'none' | null;
+  pvSource: 'snapshot' | 'ifu' | 'hosted-cube' | 'none' | null;
   pvNoneReason?: string | null;
   /** meta.extensive of the selected field (densities and columns). */
   fieldExtensive: boolean;

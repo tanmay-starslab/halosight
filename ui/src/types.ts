@@ -344,6 +344,8 @@ export interface VolumeCube {
   ionizationModel?: string;
   /** H I source (`snapshot_x_HI` or `cloudy_table`) reported by the server. */
   hiSource?: string;
+  /** True when voxel values represent linear physical quantities (e.g. velocity in km/s) rather than log10. */
+  isLinear?: boolean;
 }
 
 export interface MultiLevelVolume {

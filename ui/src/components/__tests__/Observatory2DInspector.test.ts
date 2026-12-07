@@ -518,4 +518,69 @@ describe('Observatory2DInspector: PV Diagram Axis Mapping & Async State Hardenin
       }
     });
   });
+
+  it('pvSource=hosted-cube computes PV client-side without hitting /api/regions/pv-slice (#1496)', async () => {
+    await withDom(async () => {
+      const pvFetchUrls: string[] = [];
+      let hostedCalls = 0;
+      const pvEvents: Array<PvSlicePayload | null> = [];
+      const mockPv: PvSlicePayload = {
+        n_pos: 4,
+        n_vel: 3,
+        offset_px: [0, 3, 6, 9],
+        offset_kpc: [-15, -5, 5, 15],
+        offset_arcsec: [-15, -5, 5, 15],
+        velocity_kms: [-200, 0, 200],
+        values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        v_centroid_kms: [-150, -50, 50, 150],
+        vmin: 1,
+        vmax: 12,
+        slit_length_px: 9,
+        slit_length_kpc: 30,
+        slit_pa_deg: 90,
+        width_px: 3,
+      };
+      const map: Map2DDescriptor = {
+        ...makeMap(),
+        pvSource: 'hosted-cube',
+        computeHostedPv: async () => {
+          hostedCalls++;
+          return {
+            cube_name: 'TNG50 488530 (hosted xy)',
+            flux_unit: 'Msun / (kpc km/s)',
+            pv: mockPv,
+            elapsed_ms: 4.2,
+          };
+        },
+      };
+
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: unknown) => {
+        const u = String(url);
+        if (u.includes('pv-slice')) pvFetchUrls.push(u);
+        return new Response('{}', { status: 500 });
+      }) as typeof fetch;
+
+      const insp = new Observatory2DInspector({
+        scopeId: 'test-hosted-pv',
+        enablePvSlit: true,
+        isHostOpen: () => true,
+        getActiveMap: () => map,
+        onRedraw: () => {},
+        onPvChange: (pv) => pvEvents.push(pv),
+      });
+
+      try {
+        insp.addRegion({ kind: 'slit', x0: 1, y0: 4, x1: 10, y1: 4, width_px: 3 });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(hostedCalls, 1, 'computeHostedPv must be called once');
+        assert.equal(pvFetchUrls.length, 0, 'hosted-cube PV must never hit /api/regions/pv-slice or demo snapshot');
+        assert.deepEqual(insp.getLastPv(), mockPv);
+        assert.equal(pvEvents[pvEvents.length - 1]?.slit_length_kpc, 30);
+      } finally {
+        globalThis.fetch = origFetch;
+        insp.destroy();
+      }
+    });
+  });
 });
