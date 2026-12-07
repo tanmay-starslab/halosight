@@ -1456,9 +1456,81 @@ fn fallback_native_bridge_status(
         unyt_version: None,
         swift_binary_available,
         swift_binary_name,
-        external_bridge_ready: swift_binary_available,
+        external_bridge_ready: false,
         install_command: "pip install swiftsimio".to_string(),
     }
+}
+
+fn is_swift_language_compiler_banner(banner: &str) -> bool {
+    let lower = banner.to_ascii_lowercase();
+    lower.contains("apple swift")
+        || lower.contains("swiftlang")
+        || lower.contains("swift-driver")
+        || lower.contains("swift.org")
+        || lower.contains("target:")
+        || lower.contains("xcode-select")
+}
+
+fn is_cosmological_swift_banner(banner: &str) -> bool {
+    let lower = banner.to_ascii_lowercase();
+    lower.contains("swiftsim")
+        || lower.contains("cosmolog")
+        || lower.contains("hydrodynam")
+        || lower.contains("swift - ")
+}
+
+fn probe_swift_version_banner(path: &std::path::Path) -> Option<String> {
+    let mut cmd = Command::new(path);
+    cmd.arg("--version");
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        Duration::from_millis(750),
+        4096,
+        4096,
+    )
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Some(format!("{stdout}\n{stderr}"))
+}
+
+/// Discover a cosmological SWIFT (`swiftsim`) binary via `SWIFT_EXE` or `PATH`,
+/// rejecting the Swift programming-language compiler (e.g. Apple Swift / Swiftly).
+fn probe_cosmological_swift_binary() -> Option<std::path::PathBuf> {
+    // 1. Explicit SWIFT_EXE override (still reject the Swift language compiler).
+    if let Ok(raw) = std::env::var("SWIFT_EXE") {
+        if let Some(p) = crate::subprocess_probe::probe_external_binary_with_env(
+            Some(&raw),
+            std::env::var_os("PATH").as_deref(),
+            &[],
+        ) {
+            let banner = probe_swift_version_banner(&p).unwrap_or_default();
+            if !is_swift_language_compiler_banner(&banner) {
+                return Some(p);
+            }
+        }
+    }
+    // 2. PATH lookup: `swift_mpi` is specific to swiftsim, whereas bare `swift`
+    //    must positively identify as the cosmological simulator (not Apple/Swiftly compiler).
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            for bin in ["swift_mpi", "swift"] {
+                let cand = dir.join(bin);
+                if !crate::subprocess_probe::is_executable_file(&cand) {
+                    continue;
+                }
+                let banner = probe_swift_version_banner(&cand).unwrap_or_default();
+                if is_swift_language_compiler_banner(&banner) {
+                    continue;
+                }
+                if bin == "swift" && !is_cosmological_swift_banner(&banner) {
+                    continue;
+                }
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn apply_python_env_isolation(cmd: &mut Command, isolate_managed: bool) {
@@ -1559,10 +1631,7 @@ pub fn detect_swift_bridge_status_for_python(
         }
     }
 
-    let resolved_swift = crate::subprocess_probe::probe_external_binary(
-        Some("SWIFT_EXE"),
-        &["swift", "swift_mpi"],
-    );
+    let resolved_swift = probe_cosmological_swift_binary();
     let swift_binary_available = resolved_swift.is_some();
     let swift_binary_name = resolved_swift
         .as_deref()
@@ -1651,8 +1720,7 @@ print(json.dumps({"swiftsimio": pkg_ver("swiftsimio"), "velociraptor": pkg_ver("
                 unyt_version,
                 swift_binary_available,
                 swift_binary_name,
-                external_bridge_ready: swift_binary_available
-                    || (swiftsimio_available && unyt_available),
+                external_bridge_ready: swiftsimio_available && unyt_available,
                 install_command: "pip install swiftsimio".to_string(),
             }
         }
@@ -2292,7 +2360,24 @@ mod tests {
         );
         assert!(st_ok.swift_binary_available);
         assert_eq!(st_ok.swift_binary_name.as_deref(), Some("swift_mpi"));
-        assert!(st_ok.external_bridge_ready);
+        assert!(!st_ok.external_bridge_ready);
+
+        // Reject the Apple / Swiftly Swift programming-language compiler
+        let fake_compiler = tmp.join("swift");
+        std::fs::write(
+            &fake_compiler,
+            "#!/bin/sh\necho 'Swift version 6.2.4 (swift-6.2.4-RELEASE)'\necho 'Target: x86_64-unknown-linux-gnu'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("SWIFT_EXE", &fake_compiler);
+        let st_compiler = detect_swift_bridge_status_for_python(
+            Some(("/nonexistent/python", true)),
+            Some(&key),
+            false,
+        );
+        assert!(!st_compiler.swift_binary_available);
+        assert!(st_compiler.swift_binary_name.is_none());
 
         let missing = tmp.join("missing_swift");
         std::env::set_var("SWIFT_EXE", &missing);
@@ -2301,10 +2386,8 @@ mod tests {
             Some(&key),
             false,
         );
-        if crate::subprocess_probe::probe_external_binary(None, &["swift", "swift_mpi"]).is_none() {
-            assert!(!st_missing.swift_binary_available);
-            assert!(st_missing.swift_binary_name.is_none());
-        }
+        assert!(!st_missing.swift_binary_available);
+        assert!(st_missing.swift_binary_name.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -909,6 +909,46 @@ def _is_executable_file(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
+def _probe_binary_banner(binary_path: str) -> str:
+    try:
+        proc = subprocess.run(
+            [binary_path, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=0.75,
+            check=False,
+        )
+        return f"{proc.stdout}\n{proc.stderr}".strip()
+    except Exception:
+        return ""
+
+
+def _is_swift_language_compiler(banner: str) -> bool:
+    lower = banner.lower()
+    return any(
+        tok in lower
+        for tok in ("apple swift", "swiftlang", "swift-driver", "swift.org", "target:", "xcode-select")
+    )
+
+
+def _is_cosmological_swift(banner: str) -> bool:
+    lower = banner.lower()
+    return any(tok in lower for tok in ("swiftsim", "cosmolog", "hydrodynam", "swift - "))
+
+
+def _validate_binary_identity(spec: BackendSpec, binary_path: str, *, from_env: bool) -> bool:
+    if spec.id != "swift":
+        return True
+    banner = _probe_binary_banner(binary_path)
+    if _is_swift_language_compiler(banner):
+        return False
+    base = os.path.basename(binary_path).lower()
+    if not from_env and base == "swift" and not _is_cosmological_swift(banner):
+        return False
+    return True
+
+
 def _resolve_binary_executable(spec: BackendSpec) -> tuple[str | None, str | None]:
     """Locate a compiled external binary via env-var overrides, env bin dirs (e.g. HEADAS), or PATH."""
     env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
@@ -917,10 +957,12 @@ def _resolve_binary_executable(spec: BackendSpec) -> tuple[str | None, str | Non
         if not env_val:
             continue
         if _is_executable_file(env_val):
-            return env_val, _probe_binary_version(env_val) or "installed"
+            if _validate_binary_identity(spec, env_val, from_env=True):
+                return env_val, _probe_binary_version(env_val) or "installed"
+            continue
         if os.path.sep not in env_val and (os.altsep is None or os.altsep not in env_val):
             resolved = shutil.which(env_val)
-            if resolved:
+            if resolved and _validate_binary_identity(spec, resolved, from_env=True):
                 return resolved, _probe_binary_version(resolved) or "installed"
 
     bin_names = spec.binary_names or ((spec.id,) if spec.kind == "binary" else ())
@@ -930,12 +972,12 @@ def _resolve_binary_executable(spec: BackendSpec) -> tuple[str | None, str | Non
             continue
         for bin_name in bin_names:
             candidate = os.path.join(root, "bin", bin_name)
-            if _is_executable_file(candidate):
+            if _is_executable_file(candidate) and _validate_binary_identity(spec, candidate, from_env=True):
                 return candidate, _probe_binary_version(candidate) or "installed"
 
     for bin_name in bin_names:
         found = shutil.which(bin_name)
-        if found:
+        if found and _validate_binary_identity(spec, found, from_env=False):
             return found, _probe_binary_version(found) or "installed"
 
     return None, None

@@ -1350,7 +1350,7 @@ fn native_only_bridge_status(
         h5py_available: false,
         gizmo_binary_available,
         gizmo_binary_name,
-        external_bridge_ready: gizmo_binary_available,
+        external_bridge_ready: false,
         env_group: env_group.map(str::to_string),
         install_command: GIZMO_INSTALL_CMD.to_string(),
     }
@@ -1487,7 +1487,7 @@ pub fn detect_gizmo_fire_bridge_with_python(
                 h5py_available: h5py_avail,
                 gizmo_binary_available,
                 gizmo_binary_name,
-                external_bridge_ready: gizmo_binary_available || (gizmo_avail && studio_avail),
+                external_bridge_ready: gizmo_avail && studio_avail,
                 env_group: env_group.map(str::to_string),
                 install_command: GIZMO_INSTALL_CMD.to_string(),
             }
@@ -2071,7 +2071,7 @@ mod tests {
             detect_gizmo_fire_bridge_with_python(Some("/nonexistent/python"), true, None, true);
         assert!(st_ok.gizmo_binary_available);
         assert_eq!(st_ok.gizmo_binary_name.as_deref(), Some("GIZMO"));
-        assert!(st_ok.external_bridge_ready);
+        assert!(!st_ok.external_bridge_ready);
 
         let missing = tmp.join("missing_gizmo");
         std::env::set_var("GIZMO_EXE", &missing);

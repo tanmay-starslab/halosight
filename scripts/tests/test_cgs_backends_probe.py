@@ -360,3 +360,44 @@ def test_hybrid_sim_backends_probe_both_binary_and_python_reader(
     assert res["installed"] is True
     assert res["version"] == "1.2.3"
     assert res["binary_path"] == str(fake_bin)
+
+
+def test_swift_probe_rejects_swift_language_compiler_on_path_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = next(s for s in probe.BACKEND_CATALOG if s.id == "swift")
+    fake_compiler = tmp_path / "swift"
+    fake_compiler.write_text(
+        "#!/bin/sh\necho 'Swift version 6.2.4 (swift-6.2.4-RELEASE)'\necho 'Target: x86_64-unknown-linux-gnu'\n",
+        encoding="utf-8",
+    )
+    fake_compiler.chmod(0o755)
+
+    monkeypatch.setattr(probe.importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(probe.shutil, "which", lambda name: str(fake_compiler) if name == "swift" else None)
+    monkeypatch.delenv("SWIFT_EXE", raising=False)
+
+    # PATH match to Swift language compiler is rejected
+    res_path = probe.probe_spec(spec)
+    assert res_path["installed"] is False
+    assert res_path["binary_path"] is None
+
+    # Explicit SWIFT_EXE pointing to Swift language compiler is also rejected
+    monkeypatch.setenv("SWIFT_EXE", str(fake_compiler))
+    res_env = probe.probe_spec(spec)
+    assert res_env["installed"] is False
+    assert res_env["binary_path"] is None
+
+    # Genuine cosmological SWIFT banner on PATH is accepted
+    fake_sim = tmp_path / "swift_sim"
+    fake_sim.write_text(
+        "#!/bin/sh\necho 'SWIFT - Cosmological hydrodynamics 0.9.0'\n",
+        encoding="utf-8",
+    )
+    fake_sim.chmod(0o755)
+    monkeypatch.delenv("SWIFT_EXE", raising=False)
+    monkeypatch.setattr(probe.shutil, "which", lambda name: str(fake_sim) if name == "swift" else None)
+    res_sim = probe.probe_spec(spec)
+    assert res_sim["installed"] is True
+    assert res_sim["binary_path"] == str(fake_sim)
+    assert res_sim["version"] == "0.9.0"
