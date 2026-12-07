@@ -317,8 +317,15 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "grizli",
                 "rebound",
                 "rockstar",
+                "dsps",
+                "eazy-sextractor",
+                "emcee-dynesty",
+                "galpy-gala",
+                "halox",
+                "linetools",
+                "voigtfit",
             ), (
-                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, halotools, phoebe, colossus, grizli, rebound, and rockstar endpoints can run upstream"
+                f"{tid}: unexpected non-native-Rust endpoint claim in TOOLKIT_UPSTREAM_MATRIX.md"
             )
     import toolkit_upstream_matrix as tm
 
@@ -428,3 +435,58 @@ def test_swift_matrix_route_and_exported_script_syntax() -> None:
         z=0.0,
     )
     ast.parse(rendered)
+
+
+def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
+    """Verify Wave 154 real uv-managed upstream endpoint wiring across Rust handlers, matrix, and Python workers."""
+    import ast
+    import toolkit_upstream_matrix as tm
+
+    w154_toolkits = {
+        "dsps",
+        "eazy-sextractor",
+        "emcee-dynesty",
+        "galpy-gala",
+        "halox",
+        "linetools",
+        "voigtfit",
+    }
+    rows = _matrix_rows()
+    for tid in sorted(w154_toolkits):
+        assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
+        assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    # Dedicated new Python workers exist and parse cleanly
+    for worker_name in (
+        "upstream_dsps_worker.py",
+        "upstream_eazy_sextractor_worker.py",
+        "upstream_emcee_dynesty_worker.py",
+    ):
+        worker_path = SCRIPTS_DIR / worker_name
+        assert worker_path.is_file(), f"Missing worker script {worker_name}"
+        ast.parse(worker_path.read_text(encoding="utf-8"))
+
+    # Rust server handlers wire prefer_upstream_from_request + run_managed_python_worker_value / VoigtFit upstream bridge
+    server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
+    expected_wiring = {
+        "dsps_toolkit_api.rs": "upstream_dsps_worker.py",
+        "emcee_dynesty_api.rs": "upstream_emcee_dynesty_worker.py",
+        "galpy_toolkit_api.rs": "upstream_dynamics_worker.py",
+        "halox_toolkit_api.rs": "upstream_dynamics_worker.py",
+        "linetools_toolkit_api.rs": "upstream_spec_worker.py",
+        "voigtfit_toolkit_api.rs": "run_upstream_voigtfit_comparison_with_python",
+        "lib.rs": "upstream_eazy_sextractor_worker.py",
+    }
+    for filename, marker in expected_wiring.items():
+        text = (server_src / filename).read_text(encoding="utf-8")
+        assert "prefer_upstream_from_request" in text, f"{filename} missing prefer_upstream_from_request"
+        assert marker in text, f"{filename} missing upstream marker {marker!r}"
+
+    # Honest fallback when upstream packages are absent
+    import upstream_dsps_worker
+    import upstream_eazy_sextractor_worker
+    import upstream_emcee_dynesty_worker
+
+    assert upstream_emcee_dynesty_worker.run_upstream_sampler({"data": [], "parameters": []})["ok"] is False
+    assert callable(upstream_dsps_worker.run_upstream_dsps)
+    assert callable(upstream_eazy_sextractor_worker.run_upstream_sep)

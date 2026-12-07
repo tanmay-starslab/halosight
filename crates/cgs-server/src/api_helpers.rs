@@ -506,6 +506,235 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         )
     }
 
+    /// Resolve whether a toolkit `/run` request should attempt direct upstream Python execution.
+    pub fn prefer_upstream_from_request(
+        backend_pref: crate::backends_api::BackendExecutionMode,
+        raw: &Value,
+    ) -> bool {
+        use crate::backends_api::BackendExecutionMode;
+        match backend_pref {
+            BackendExecutionMode::Preview => false,
+            BackendExecutionMode::Upstream => true,
+            BackendExecutionMode::Auto => {
+                raw.get("prefer_upstream")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || raw.get("engine_mode").and_then(|v| v.as_str()).is_some_and(|s| {
+                        let m = s.trim();
+                        m.eq_ignore_ascii_case("upstream")
+                            || m.eq_ignore_ascii_case("external_bridge")
+                    })
+            }
+        }
+    }
+
+    /// Execute any allowlisted HaloSight Python upstream worker script in the toolkit's
+    /// uv-managed environment (`state.envs.toolkit_python`), returning `(StatusCode, Value)`
+    /// with `env_group` provenance attached.
+    pub async fn run_managed_python_worker_value(
+        state: &AppState,
+        toolkit_id: &str,
+        script_name: &str,
+        extra_args: &[&str],
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        if !payload.is_object() {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "ok": false,
+                    "toolkit": toolkit_id,
+                    "engine_mode": "analytical_preview",
+                    "error": "Upstream request body must be a JSON object"
+                }),
+            );
+        }
+
+        let script = crate::api_helpers::script_candidates(script_name)
+            .into_iter()
+            .find(|p| p.is_file());
+        let Some(script) = script else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "ok": false,
+                    "toolkit": toolkit_id,
+                    "engine_mode": "analytical_preview",
+                    "error": format!("Could not locate scripts/{script_name}")
+                }),
+            );
+        };
+
+        let (python_exe, managed_group) = state
+            .envs
+            .toolkit_python(toolkit_id, crate::resolve_python_executable);
+
+        let mut cmd = tokio::process::Command::new(&python_exe);
+        cmd.arg("-I")
+            .arg(&script)
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::upstream_runner::configure_sanitized_python_env(&mut cmd);
+        crate::envs::isolate_managed_python(&mut cmd, managed_group);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "ok": false,
+                        "toolkit": toolkit_id,
+                        "engine_mode": "analytical_preview",
+                        "error": format!("Failed to spawn upstream worker for {toolkit_id}: {e}")
+                    }),
+                );
+            }
+        };
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
+
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdin_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+
+        let io_fut = async {
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(&stdin_bytes).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
+            let read_out = async {
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        MAX_WORKER_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
+                }
+            };
+            let read_err = async {
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                        .await
+                        .map(|(b, _)| b)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let (_, (out_buf, out_truncated), err_buf, status) =
+                tokio::join!(write_fut, read_out, read_err, child.wait());
+            (status, out_buf, out_truncated, err_buf)
+        };
+
+        let (status, out_buf, out_truncated, err_buf) =
+            match tokio::time::timeout(WORKER_TIMEOUT, io_fut).await {
+                Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+                    pg_guard.disarm();
+                    (status, out_buf, out_truncated, err_buf)
+                }
+                Ok((Err(e), _, _, _)) => {
+                    pg_guard.disarm();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({
+                            "ok": false,
+                            "toolkit": toolkit_id,
+                            "engine_mode": "analytical_preview",
+                            "error": format!("Upstream worker I/O error: {e}")
+                        }),
+                    );
+                }
+                Err(_) => {
+                    pg_guard.kill_now();
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                    pg_guard.disarm();
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        json!({
+                            "ok": false,
+                            "toolkit": toolkit_id,
+                            "engine_mode": "analytical_preview",
+                            "error": format!("Upstream {toolkit_id} worker timed out after {}s", WORKER_TIMEOUT.as_secs())
+                        }),
+                    );
+                }
+            };
+
+        if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+            return (
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "ok": false,
+                    "toolkit": toolkit_id,
+                    "engine_mode": "analytical_preview",
+                    "error": "Upstream worker output exceeded 8 MiB limit"
+                }),
+            );
+        }
+
+        let parsed: Option<Value> = serde_json::from_slice(&out_buf).ok().or_else(|| {
+            let text = String::from_utf8_lossy(&out_buf);
+            text.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .and_then(|last| serde_json::from_str::<Value>(last.trim()).ok())
+        });
+
+        if status.success() {
+            if let Some(mut val) = parsed {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "env_group".to_string(),
+                        match managed_group.or_else(|| crate::envs::group_for_toolkit(toolkit_id)) {
+                            Some(g) => Value::String(g.to_string()),
+                            None => Value::Null,
+                        },
+                    );
+                }
+                return (StatusCode::OK, val);
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "ok": false,
+                    "toolkit": toolkit_id,
+                    "engine_mode": "analytical_preview",
+                    "error": "Upstream worker returned malformed JSON"
+                }),
+            );
+        }
+
+        if let Some(val) = parsed {
+            return (StatusCode::BAD_REQUEST, val);
+        }
+
+        let stderr_tail = String::from_utf8_lossy(&err_buf);
+        let sanitized_stderr = sanitize_worker_stderr(&stderr_tail);
+        let err_msg = if sanitized_stderr.is_empty() {
+            format!("Upstream {toolkit_id} package is not installed in the managed environment")
+        } else {
+            format!("Upstream {toolkit_id} worker failed: {sanitized_stderr}")
+        };
+        (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "toolkit": toolkit_id,
+                "engine_mode": "analytical_preview",
+                "error": err_msg
+            }),
+        )
+    }
+
     /// Sanitize Python worker stderr so raw host filesystem paths from tracebacks
     /// are never returned in HTTP error payloads.
     pub(crate) fn sanitize_worker_stderr(raw: &str) -> String {

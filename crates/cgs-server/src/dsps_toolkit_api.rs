@@ -9,6 +9,8 @@
 //!   filters, exact analytic parameter gradients d(SED)/d(lgm_crit, t_quench, A_V), and canonical
 //!   `run_dsps.py` + BibTeX.
 
+use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -43,7 +45,12 @@ pub async fn dsps_status_handler(State(state): State<AppState>) -> Response {
 }
 
 /// `POST /api/toolkits/dsps/run`
-pub async fn dsps_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+pub async fn dsps_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let backend_pref = state.backends.mode_for("dsps");
+    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req = match resolve_dsps_request_from_json(raw) {
         Ok(r) => r,
         Err(msg) => {
@@ -54,24 +61,88 @@ pub async fn dsps_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
                 .into_response();
         }
     };
+    let req_clone = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<DspsToolkitResult, String> {
-        run_dsps_toolkit(&req)
+        run_dsps_toolkit(&req_clone)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
+    let mut payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("dsps worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        let up_req = serde_json::json!({
+            "redshift": req.redshift,
+            "a_v": req.a_v,
+            "dust_law": format!("{:?}", req.dust_law).to_ascii_lowercase(),
+        });
+        let (status, val) = run_managed_python_worker_value(
+            &state,
+            "dsps",
+            "upstream_dsps_worker.py",
+            &[],
+            up_req,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("dsps worker failed: {e}") })),
-        )
-            .into_response(),
+        .await;
+        if status == StatusCode::OK
+            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            let ver = val
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("installed");
+            if let Some(t_obs) = val.get("t_obs_gyr").and_then(|v| v.as_f64()) {
+                payload.summary.t_obs_gyr = t_obs;
+            }
+            payload.engine_mode = "upstream".to_string();
+            if let Ok(mut out_val) = serde_json::to_value(&payload) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert(
+                        "engine_used".to_string(),
+                        serde_json::json!(format!("upstream_dsps ({ver})")),
+                    );
+                    if let Some(note) = val.get("provenance_note") {
+                        obj.insert("provenance_note".to_string(), note.clone());
+                    }
+                    if let Some(curve) = val.get("dust_attenuation_curve") {
+                        obj.insert("upstream_dust_attenuation".to_string(), curve.clone());
+                    }
+                    if let Some(eg) = val.get("env_group") {
+                        obj.insert("env_group".to_string(), eg.clone());
+                    }
+                }
+                return (StatusCode::OK, Json(out_val)).into_response();
+            }
+        } else if backend_pref == BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for dsps is set to 'upstream', but dsps/jax is not installed in the managed 'jax' environment.");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": err_msg })),
+            )
+                .into_response();
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 #[cfg(test)]
