@@ -79,6 +79,8 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "smart",
     "pynbody-tangos",
     "gizmo-fire",
+    "arepo-sublink",
+    "ramses",
     "emcee",
     "dynesty",
     "astropy",

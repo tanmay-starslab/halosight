@@ -43,6 +43,8 @@ TOOLKITS = {
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
+    "agama": "upstream_agama (<ver>) via POST /api/toolkits/agama/run when agama is importable and backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dynamics_worker.py)",
+    "arepo-sublink": "upstream_illustris_python (<ver>) via POST /api/toolkits/arepo-sublink/run when an HDF5 snapshot/SubFind catalog upload_ref is supplied and backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_mcmc_sim_worker.py)",
     "bagpipes": "upstream_bagpipes (<ver>) via POST /api/toolkits/bagpipes/upstream or POST /api/toolkits/bagpipes/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_bagpipes_prospector_worker.py)",
     "camb-class": "engine_mode=\"upstream\" via POST /api/toolkits/camb-class/upstream or POST /api/toolkits/camb-class/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
     "colossus": "upstream_colossus (<ver>) via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
@@ -52,6 +54,7 @@ ENDPOINT_UPSTREAM = {
     "galapy": "upstream_galapy (<ver>) via POST /api/toolkits/galapy/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_galapy_worker.py)",
     "galax": "upstream_galax (<ver>) via POST /api/toolkits/galax/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dynamics_worker.py)",
     "galpy-gala": "upstream_galpy / upstream_gala (<ver>) via POST /api/toolkits/galpy-gala/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dynamics_worker.py)",
+    "gizmo-fire": "upstream_gizmo_analysis (<ver>) via POST /api/toolkits/gizmo-fire/run when an HDF5 snapshot upload_ref is supplied and backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_mcmc_sim_worker.py)",
     "grizli": "engine_mode=\"upstream\" via POST /api/toolkits/grizli/run when beams_fits_path (*.beams.fits) is supplied and backend mode is not preview (scripts/upstream_grizli_worker.py)",
     "halotools": "upstream halomod/halotools via POST /api/toolkits/halotools/upstream or POST /api/toolkits/halotools/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
     "halox": "upstream_halox (<ver>) via POST /api/toolkits/halox/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dynamics_worker.py)",
@@ -66,6 +69,7 @@ ENDPOINT_UPSTREAM = {
     "pynbody-tangos": "upstream_pynbody (<ver>) via POST /api/toolkits/pynbody-tangos/upstream or POST /api/toolkits/pynbody-tangos/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_wave3d_worker.py)",
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream / external_pyneb (crates/cgs-server/src/pyneb_toolkit_api.rs)",
     "radex": "engine_used=\"upstream_pythonradex\" / engine_mode=\"upstream\" via POST /api/toolkits/radex/run when pythonradex is installed and engine_mode is auto or upstream (scripts/upstream_radex_worker.py)",
+    "ramses": "upstream_osyris / upstream_yt (<ver>) via POST /api/toolkits/ramses/run when a RAMSES/AMR upload_ref is supplied and backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_mcmc_sim_worker.py)",
     "rbcodes": "python_rbcodes_bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
                "requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc "
                "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
@@ -136,6 +140,15 @@ ROUTES = {
     "enzo-grackle": [
         ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "enzo-grackle"], {"params": {"preset": "pop3_minihalo"}}, "mcmc-sim enzo-grackle"),
     ],
+    "gizmo-fire": [
+        ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "gizmo-fire"], {"params": {"r_vir_kpc": 200.0}}, "mcmc-sim gizmo-fire"),
+    ],
+    "arepo-sublink": [
+        ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "arepo-sublink"], {"params": {"snap_num": 99}}, "mcmc-sim arepo-sublink"),
+    ],
+    "ramses": [
+        ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "ramses"], {"params": {}}, "mcmc-sim ramses"),
+    ],
 }
 # Backend probe toolkit ids that differ from the UI id.
 PROBE_ALIAS = {"trident": "trident-yt", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}
@@ -194,6 +207,8 @@ def _endpoints(server: str) -> dict:
     keep = [i for i, w in enumerate(full["wave_a"]) if 1530.0 <= w < 1560.0]  # stay under the point cap
     spec = {k: [full[k][i] for i in keep] for k in ("wave_a", "flux", "err")}
     bodies = {
+        "agama": {"prefer_upstream": True},
+        "arepo-sublink": {"prefer_upstream": True},
         "bagpipes": {"prefer_upstream": True},
         "camb-class": {"prefer_upstream": True},
         "colossus": {"prefer_upstream": True},
@@ -203,6 +218,7 @@ def _endpoints(server: str) -> dict:
         "galapy": {"prefer_upstream": True},
         "galax": {"prefer_upstream": True},
         "galpy-gala": {"prefer_upstream": True},
+        "gizmo-fire": {"prefer_upstream": True},
         "halotools": {"prefer_upstream": True},
         "halox": {"prefer_upstream": True},
         "lenstronomy": {"engine_mode": "auto"},
@@ -216,6 +232,7 @@ def _endpoints(server: str) -> dict:
         "pynbody-tangos": {"prefer_upstream": True},
         "pyneb": {"engine_mode": "external_pyneb"},
         "radex": {"engine_mode": "auto"},
+        "ramses": {"prefer_upstream": True},
         "rbcodes": {
             "custom_spectrum": {"wavelength_obs_a": spec["wave_a"], "flux": spec["flux"], "error": spec["err"]},
             "z_abs": 0.0, "rest_wavelength_a": 1548.204, "f_osc": 0.1908, "prefer_python_bridge": True,
@@ -313,9 +330,9 @@ def render(obs: dict, date: str) -> str:
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
-        "  28 toolkits (`bagpipes`, `camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galapy`, `galax`,",
-        "  `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `msaexp`, `phoebe`, `pianistpy`, `ppxf`,",
-        "  `prospector`, `pyigm`, `pynbody-tangos`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, `trident-yt`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.",
+        "  32 toolkits (`agama`, `arepo-sublink`, `bagpipes`, `camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galapy`, `galax`,",
+        "  `galpy-gala`, `gizmo-fire`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `msaexp`, `phoebe`, `pianistpy`, `ppxf`,",
+        "  `prospector`, `pyigm`, `pynbody-tangos`, `pyneb`, `radex`, `ramses`, `rbcodes`, `rebound`, `rockstar`, `trident-yt`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
         "",

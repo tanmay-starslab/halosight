@@ -1459,7 +1459,10 @@ export class AgamaToolkitModal {
         return;
       }
       this.result = data as AgamaToolkitResponse;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode =
+        data?.engine_mode === 'upstream' || data?.upstream_executed
+          ? 'upstream'
+          : 'analytical_preview';
       this.renderBridgeBadge();
       this.updateSummaryUi();
       this.renderCanvas();

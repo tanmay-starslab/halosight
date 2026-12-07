@@ -7,6 +7,8 @@
 //!   `400 Bad Request` on invalid input or `500 Internal Server Error` on task join failure.
 
 use crate::api_helpers::{bad_request, internal_error};
+use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
 use crate::AppState;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -17,7 +19,8 @@ use cgs_core::arepo_sublink_toolkit::{
     ArepoSublinkRequest,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
@@ -45,6 +48,48 @@ struct ArepoSublinkApiOverrides {
     minor_merger_count: Option<usize>,
     num_snapshots: Option<usize>,
     num_density_bins: Option<usize>,
+    upload_ref: Option<String>,
+}
+
+fn is_valid_upload_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn resolve_arepo_upload_path(
+    cache_root: &Path,
+    upload_ref: &str,
+) -> Result<(PathBuf, String), String> {
+    let trimmed = upload_ref.trim();
+    let rest = trimmed
+        .strip_prefix("upload://arepo-sublink/")
+        .ok_or_else(|| "Invalid upload_ref prefix for arepo-sublink.".to_string())?;
+    let (upload_id, filename) = rest
+        .split_once('/')
+        .ok_or_else(|| "Invalid upload_ref format.".to_string())?;
+    if !is_valid_upload_segment(upload_id) || !is_valid_upload_segment(filename) {
+        return Err("Invalid characters in upload_ref.".to_string());
+    }
+    let uploads_root = cache_root.join("toolkit_uploads").join("arepo-sublink");
+    let candidate = uploads_root.join(upload_id).join(filename);
+    if !candidate.is_file() {
+        return Err("Referenced uploaded dataset was not found.".to_string());
+    }
+    let canon_root = std::fs::canonicalize(&uploads_root)
+        .map_err(|_| "Upload storage root unavailable.".to_string())?;
+    let canon_file = std::fs::canonicalize(&candidate)
+        .map_err(|_| "Referenced uploaded dataset is unreadable.".to_string())?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("upload_ref escapes confined upload storage.".to_string());
+    }
+    Ok((canon_file, filename.to_string()))
 }
 
 /// Handler for `GET /api/toolkits/arepo-sublink/status[?refresh=1]`.
@@ -73,10 +118,19 @@ pub async fn arepo_sublink_status_handler(
 }
 
 /// Handler for `POST /api/toolkits/arepo-sublink/run`.
-pub async fn arepo_sublink_run_handler(Json(raw_value): Json<Value>) -> Response {
+pub async fn arepo_sublink_run_handler(
+    State(state): State<AppState>,
+    Json(raw_value): Json<Value>,
+) -> Response {
     let Some(obj) = raw_value.as_object() else {
         return bad_request("Request body must be a JSON object.");
     };
+
+    let backend_pref = match state.backends.mode_for("arepo-sublink") {
+        BackendExecutionMode::Auto => state.backends.mode_for("illustris_python"),
+        other => other,
+    };
+    let explicit_upstream = prefer_upstream_from_request(backend_pref, &raw_value);
 
     // Resolve preset explicitly:
     // - Explicit `"preset": null` -> custom mode (preset: None)
@@ -172,11 +226,119 @@ pub async fn arepo_sublink_run_handler(Json(raw_value): Json<Value>) -> Response
         req.num_density_bins = v;
     }
 
-    match tokio::task::spawn_blocking(move || run_arepo_sublink_toolkit(&req)).await {
-        Ok(Ok(response)) => (StatusCode::OK, Json(response)).into_response(),
-        Ok(Err(msg)) => bad_request(msg),
-        Err(err) => internal_error(format!("AREPO/SubLink solver task failed: {err}")),
+    let upload_resolved = match overrides
+        .upload_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(uref) => match resolve_arepo_upload_path(state.cache.root(), uref) {
+            Ok(pair) => Some(pair),
+            Err(msg) => return bad_request(msg),
+        },
+        None => None,
+    };
+    let want_upstream = match backend_pref {
+        BackendExecutionMode::Preview => false,
+        BackendExecutionMode::Upstream => true,
+        BackendExecutionMode::Auto => explicit_upstream || upload_resolved.is_some(),
+    };
+
+    let response = match tokio::task::spawn_blocking(move || run_arepo_sublink_toolkit(&req)).await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(msg)) => return bad_request(msg),
+        Err(err) => return internal_error(format!("AREPO/SubLink solver task failed: {err}")),
+    };
+
+    let mut out_val = match serde_json::to_value(&response) {
+        Ok(v) => v,
+        Err(err) => {
+            return internal_error(format!("Failed to serialize AREPO/SubLink response: {err}"))
+        }
+    };
+    if let Some(out_obj) = out_val.as_object_mut() {
+        out_obj.insert("engine_mode".to_string(), json!("analytical_preview"));
+        out_obj.insert("engine_used".to_string(), json!("builtin_rust"));
+        out_obj.insert("upstream_executed".to_string(), json!(false));
+        out_obj.insert(
+            "env_group".to_string(),
+            json!(crate::envs::group_for_toolkit("arepo-sublink")),
+        );
+        out_obj.insert(
+            "provenance_note".to_string(),
+            json!("Analytical Preview (native Rust moving-mesh & SubLink model)"),
+        );
     }
+
+    if want_upstream {
+        let (fpath, fname) = match &upload_resolved {
+            Some((p, n)) => (Some(p.to_string_lossy().into_owned()), Some(n.as_str())),
+            None => (None, None),
+        };
+        let worker_payload = json!({
+            "file_path": fpath,
+            "filename": fname,
+            "params": {
+                "snap_num": 99,
+            },
+        });
+        let (status, worker_val) = run_managed_python_worker_value(
+            &state,
+            "arepo-sublink",
+            "upstream_mcmc_sim_worker.py",
+            &["--mode", "run", "--toolkit", "arepo-sublink"],
+            worker_payload,
+        )
+        .await;
+        if status == StatusCode::OK
+            && worker_val.get("engine_mode").and_then(Value::as_str) == Some("upstream")
+        {
+            if let Some(res_obj) = worker_val.get("result").and_then(Value::as_object) {
+                let ver = res_obj
+                    .get("illustris_python_version")
+                    .and_then(Value::as_str)
+                    .or_else(|| worker_val.get("upstream_version").and_then(Value::as_str))
+                    .unwrap_or("installed")
+                    .to_string();
+                if let Some(out_obj) = out_val.as_object_mut() {
+                    out_obj.insert("engine_mode".to_string(), json!("upstream"));
+                    out_obj.insert(
+                        "engine_used".to_string(),
+                        json!(format!("upstream_illustris_python ({ver})")),
+                    );
+                    out_obj.insert("upstream_executed".to_string(), json!(true));
+                    out_obj.insert("upstream_version".to_string(), json!(ver));
+                    out_obj.insert(
+                        "provenance_note".to_string(),
+                        json!(format!("Executed upstream illustris_python ({ver}) in managed cgm environment.")),
+                    );
+                    out_obj.insert("upstream_result".to_string(), Value::Object(res_obj.clone()));
+                }
+            }
+        } else if backend_pref == BackendExecutionMode::Upstream {
+            let reason = worker_val
+                .get("warnings")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .or_else(|| worker_val.get("error").and_then(Value::as_str))
+                .unwrap_or(
+                    "Backend execution mode for arepo-sublink is set to 'upstream', but illustris_python is unavailable or requires an uploaded HDF5 dataset.",
+                );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": reason })),
+            )
+                .into_response();
+        } else if let Some(warns) = worker_val.get("warnings").and_then(Value::as_array) {
+            if let Some(out_obj) = out_val.as_object_mut() {
+                out_obj.insert("upstream_warnings".to_string(), Value::Array(warns.clone()));
+            }
+        }
+    }
+
+    (StatusCode::OK, Json(out_val)).into_response()
 }
 
 #[cfg(test)]
@@ -441,5 +603,96 @@ mod tests {
                 "illustris_python version should resolve via importlib.metadata, not generic 'installed'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_honors_backend_execution_mode_and_rejects_bad_upload_ref() {
+        let tmp = crate::test_temp::unique_test_dir("arepo-sublink-mode");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // Traversal upload_ref -> 400
+        let bad_up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/arepo-sublink/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"upload_ref":"upload://arepo-sublink/../secret/snap.hdf5"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_up.status(), StatusCode::BAD_REQUEST);
+
+        // Preview mode stays analytical_preview even with prefer_upstream=true
+        let set_prev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"id":"arepo-sublink","mode":"preview"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_prev.status(), StatusCode::OK);
+
+        let res_prev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/arepo-sublink/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"prefer_upstream":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_prev.status(), StatusCode::OK);
+        let prev_val: Value =
+            serde_json::from_slice(&res_prev.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(prev_val["engine_mode"], "analytical_preview");
+        assert_eq!(prev_val["upstream_executed"], false);
+
+        // Upstream mode without an uploaded HDF5 dataset returns 503
+        let set_up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"id":"arepo-sublink","mode":"upstream"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_up.status(), StatusCode::OK);
+
+        let res_up = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/arepo-sublink/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_up.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

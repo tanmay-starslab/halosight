@@ -8,6 +8,7 @@
 //!   seeded mock phase-space samples, and canonical `run_agama.py` + BibTeX.
 
 use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
 use crate::AppState;
 use axum::{
     extract::{Query, State},
@@ -19,6 +20,7 @@ use cgs_core::agama_toolkit::{
     detect_local_agama_bridge_with_refresh, run_agama_toolkit, AgamaToolkitRequest,
     AgamaToolkitResult,
 };
+use serde_json::{json, Value};
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct AgamaStatusQuery {
@@ -45,53 +47,174 @@ pub async fn agama_status_handler(Query(query): Query<AgamaStatusQuery>) -> Resp
     }
 }
 
+fn agama_upstream_worker_payload(req: &AgamaToolkitRequest) -> Value {
+    let mut components = Vec::new();
+    if req.bulge_mass_msun > 0.0 {
+        components.push(json!({
+            "kind": "hernquist",
+            "name": "bulge",
+            "mass_msun": req.bulge_mass_msun,
+            "scale_a_kpc": req.bulge_scale_kpc,
+        }));
+    }
+    if req.disk_mass_msun > 0.0 {
+        components.push(json!({
+            "kind": "miyamoto_nagai",
+            "name": "disk",
+            "mass_msun": req.disk_mass_msun,
+            "scale_a_kpc": req.disk_scale_r_kpc,
+            "scale_b_kpc": req.disk_scale_z_kpc,
+        }));
+    }
+    if req.halo_mass_msun > 0.0 {
+        components.push(json!({
+            "kind": "nfw",
+            "name": "halo",
+            "mass_msun": req.halo_mass_msun,
+            "scale_a_kpc": req.halo_scale_kpc,
+        }));
+    }
+    json!({
+        "engine": "agama",
+        "workflow": "orbit",
+        "t_max_gyr": 0.5,
+        "n_steps": req.n_radial.clamp(16, 128),
+        "components": components,
+    })
+}
+
 /// `POST /api/toolkits/agama/run`
 pub async fn agama_run_handler(
     State(state): State<AppState>,
-    Json(req): Json<AgamaToolkitRequest>,
+    Json(raw): Json<Value>,
 ) -> Response {
-    if state.backends.mode_for("agama") == BackendExecutionMode::Upstream {
-        let probe = tokio::task::spawn_blocking(|| detect_local_agama_bridge_with_refresh(false))
-            .await;
-        match probe {
-            Ok(status) if !status.agama_available => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "error": "Backend execution mode for agama is set to 'upstream', but Python 'agama' is not installed in the active environment. Install 'agama' (`pip install agama`) or switch mode to 'auto' or 'preview'."
-                    })),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("agama bridge probe failed: {e}") })),
-                )
-                    .into_response();
-            }
-            Ok(_) => {}
-        }
+    if !raw.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "agama request body must be a JSON object" })),
+        )
+            .into_response();
     }
+    let backend_pref = state.backends.mode_for("agama");
+    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
+    let req: AgamaToolkitRequest = match serde_json::from_value(raw) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid agama request payload: {e}") })),
+            )
+                .into_response();
+        }
+    };
 
+    let req_clone = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<AgamaToolkitResult, String> {
-        run_agama_toolkit(&req)
+        run_agama_toolkit(&req_clone)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("agama worker failed: {e}") })),
-        )
-            .into_response(),
+    let payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("agama worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut out_val = match serde_json::to_value(&payload) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to serialize agama response: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    if let Some(out_obj) = out_val.as_object_mut() {
+        out_obj.insert("engine_mode".to_string(), json!("analytical_preview"));
+        out_obj.insert("engine_used".to_string(), json!("builtin_rust"));
+        out_obj.insert("upstream_executed".to_string(), json!(false));
+        out_obj.insert(
+            "provenance_note".to_string(),
+            json!("Analytical Preview (native Rust Staeckel-fudge action-angle model)"),
+        );
     }
+
+    if prefer_upstream {
+        let up_req = agama_upstream_worker_payload(&req);
+        let (status, val) = run_managed_python_worker_value(
+            &state,
+            "agama",
+            "upstream_dynamics_worker.py",
+            &["run"],
+            up_req,
+        )
+        .await;
+        if status == StatusCode::OK
+            && val.get("engine_mode").and_then(Value::as_str) == Some("upstream")
+        {
+            let ver = val
+                .get("upstream_version")
+                .or_else(|| val.get("version"))
+                .and_then(Value::as_str)
+                .unwrap_or("installed")
+                .to_string();
+            let eng_used = format!("upstream_agama ({ver})");
+            if let Some(out_obj) = out_val.as_object_mut() {
+                out_obj.insert("engine_mode".to_string(), json!("upstream"));
+                out_obj.insert("engine_used".to_string(), json!(eng_used));
+                out_obj.insert("upstream_executed".to_string(), json!(true));
+                out_obj.insert("upstream_version".to_string(), json!(ver));
+                out_obj.insert(
+                    "provenance_note".to_string(),
+                    json!(format!("Executed upstream agama ({ver}) via scripts/upstream_dynamics_worker.py.")),
+                );
+                if let Some(orbits) = val.get("orbits") {
+                    out_obj.insert("upstream_orbits".to_string(), orbits.clone());
+                }
+                if let Some(actions) = val.get("actions") {
+                    out_obj.insert("upstream_actions".to_string(), actions.clone());
+                }
+                if let Some(prof) = val.get("potential_profile") {
+                    out_obj.insert("upstream_potential_profile".to_string(), prof.clone());
+                }
+            }
+        } else if backend_pref == BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .or_else(|| val.get("fallback_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or(
+                    "Backend execution mode for agama is set to 'upstream', but Python 'agama' is not installed in the active environment. Install 'agama' (`pip install agama`) or switch mode to 'auto' or 'preview'.",
+                );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": err_msg })),
+            )
+                .into_response();
+        } else if let Some(reason) = val
+            .get("fallback_reason")
+            .or_else(|| val.get("error"))
+            .and_then(Value::as_str)
+        {
+            if let Some(out_obj) = out_val.as_object_mut() {
+                out_obj.insert(
+                    "provenance_note".to_string(),
+                    json!(format!("Analytical Preview fallback ({reason})")),
+                );
+            }
+        }
+    }
+
+    (StatusCode::OK, Json(out_val)).into_response()
 }
 
 #[cfg(test)]
@@ -342,12 +465,69 @@ mod tests {
                     .method("POST")
                     .uri("/api/toolkits/agama/run")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
+                    .body(Body::from(r#"{"prefer_upstream":true}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(preview_run_resp.status(), StatusCode::OK);
+        let preview_val: serde_json::Value = serde_json::from_slice(
+            &preview_run_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(preview_val["engine_mode"], "analytical_preview");
+        assert_eq!(preview_val["upstream_executed"], false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_agama_prefer_upstream_and_engine_mode_honest_provenance() {
+        let tmp = crate::test_temp::unique_test_dir("agama-upstream-honest");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        for body in [
+            r#"{"prefer_upstream":true}"#,
+            r#"{"engine_mode":"upstream"}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/agama/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let val: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let mode = val["engine_mode"].as_str().unwrap_or("");
+            assert!(
+                mode == "upstream" || mode == "analytical_preview",
+                "unexpected engine_mode: {mode}"
+            );
+            if mode == "upstream" {
+                assert_eq!(val["upstream_executed"], true);
+                assert!(val["engine_used"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("upstream_agama ("));
+            } else {
+                assert_eq!(val["upstream_executed"], false);
+                assert_eq!(val["engine_used"], "builtin_rust");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

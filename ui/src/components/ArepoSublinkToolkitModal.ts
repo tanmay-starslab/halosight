@@ -112,6 +112,11 @@ export interface ArepoSublinkResponse {
   param_arepo_txt: string;
   run_sublink_py: string;
   bibtex: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_executed?: boolean;
+  upstream_version?: string | null;
+  provenance_note?: string;
 }
 
 export interface ArepoSublinkExternalStatus {

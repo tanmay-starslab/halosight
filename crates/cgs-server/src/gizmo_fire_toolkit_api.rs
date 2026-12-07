@@ -60,6 +60,7 @@ pub struct GizmoFireApiRunRequest {
     #[serde(flatten)]
     pub core: GizmoFireRequest,
     pub prefer_upstream: Option<bool>,
+    pub engine_mode: Option<String>,
     pub upload_ref: Option<String>,
 }
 
@@ -264,12 +265,19 @@ pub async fn gizmo_fire_run_handler(
         BackendExecutionMode::Auto => state.backends.mode_for("gizmo_analysis"),
         other => other,
     };
+    let engine_mode_wants_upstream = req.engine_mode.as_deref().is_some_and(|s| {
+        let m = s.trim();
+        m.eq_ignore_ascii_case("upstream") || m.eq_ignore_ascii_case("external_bridge")
+    });
     let want_upstream = match backend_pref {
         BackendExecutionMode::Preview => false,
         BackendExecutionMode::Upstream => true,
-        BackendExecutionMode::Auto => req
-            .prefer_upstream
-            .unwrap_or_else(|| upload_resolved.is_some()),
+        BackendExecutionMode::Auto => {
+            engine_mode_wants_upstream
+                || req
+                    .prefer_upstream
+                    .unwrap_or_else(|| upload_resolved.is_some())
+        }
     };
     let core_req = req.core;
 
