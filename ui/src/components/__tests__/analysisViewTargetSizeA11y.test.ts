@@ -180,4 +180,40 @@ describe('AnalysisView WCAG 2.2 SC 2.5.8 target-size & narrow-container layout (
       }
     });
   });
+
+  it('preserves accessible names on narrow-viewport icon-only chip buttons (#2110)', async () => {
+    await withDom(async ({ document }) => {
+      const av = new AnalysisView({ onSelectSightline: () => {} });
+      document.body.appendChild(av.el);
+
+      try {
+        const pinBtn = av.el.querySelector<HTMLButtonElement>(
+          '.analysis-toolbar button.analysis-chip[data-compare-pin]',
+        );
+        assert.ok(pinBtn, 'Expected [data-compare-pin] button inside .analysis-toolbar');
+        const pinAriaLabel = pinBtn.getAttribute('aria-label')?.trim() ?? '';
+        assert.equal(
+          pinAriaLabel,
+          'Pin Ref',
+          'button[data-compare-pin] must declare aria-label="Pin Ref" so it retains an accessible name when its <span> is hidden at <=660px',
+        );
+        const pinSpanText = pinBtn.querySelector('span')?.textContent?.trim() ?? '';
+        assert.ok(
+          pinSpanText.length > 0 && pinAriaLabel.includes(pinSpanText),
+          `button[data-compare-pin] aria-label ("${pinAriaLabel}") must include its visible label ("${pinSpanText}") for WCAG 2.5.3`,
+        );
+
+        const exportBtn = av.el.querySelector<HTMLButtonElement>(
+          '.analysis-toolbar button.analysis-chip[data-action="export-png"]',
+        );
+        assert.ok(exportBtn, 'Expected [data-action="export-png"] button inside .analysis-toolbar');
+        const exportAriaLabel = exportBtn.getAttribute('aria-label')?.trim() ?? '';
+        assert.equal(exportAriaLabel, 'Export PNG');
+        const exportSpanText = exportBtn.querySelector('span')?.textContent?.trim() ?? '';
+        assert.ok(exportSpanText.length > 0 && exportAriaLabel.includes(exportSpanText));
+      } finally {
+        av.destroy();
+      }
+    });
+  });
 });
