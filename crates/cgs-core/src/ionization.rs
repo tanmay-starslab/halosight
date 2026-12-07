@@ -10,6 +10,15 @@
 //!
 //! Covers neutral, low, intermediate, high, and X-ray ions across ISM, CGM, ICM, and IGM:
 //! `HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII`.
+//!
+//! ## Redshift-interpolation accuracy
+//!
+//! Both embedded LUTs tabulate 5 redshift nodes `REDSHIFT_GRID = [0.0, 0.5, 1.0, 2.0, 3.0]` and
+//! interpolate linearly in `z` between adjacent nodes. Because `log10 Gamma_HI(z)` of the FG20
+//! UVB (`fg20_spec_nu.dat`) is concave between nodes, linear interpolation in `z` underestimates
+//! `log10 Gamma_HI^FG20(z)` by up to `0.080 dex` at `z = 1.46` (`0.056 dex` at `z = 0.22`,
+//! `0.039 dex` at `z = 0.74`, `0.012 dex` at `z = 2.44`), with corresponding photoionization
+//! shifts for optically thin PIE-dominated ions at mid-interval redshifts.
 
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -170,6 +179,11 @@ fn default_model_provenance() -> String {
 }
 
 pub const Z_RED_LEN: usize = 5;
+/// Tabulated redshift nodes of the embedded 4D ionization grids.
+///
+/// Linear interpolation between these nodes underestimates `log10 Gamma_HI^FG20(z)` by up to
+/// `0.080 dex` at `z = 1.46` (and up to `0.056 dex` in `[0, 0.5]`, `0.039 dex` in `[0.5, 1]`,
+/// and `0.012 dex` in `[2, 3]`) due to the concavity of the UVB evolution curve.
 pub const REDSHIFT_GRID: [f64; Z_RED_LEN] = [0.0, 0.5, 1.0, 2.0, 3.0];
 
 pub const NH_LEN: usize = 56;
