@@ -6,8 +6,6 @@
 //!   native Rust analytical preview engine, or executes real upstream `galapy-fit` via
 //!   `scripts/upstream_galapy_worker.py` when backend mode is `Upstream` or JSON
 //!   `prefer_upstream=true` / `engine_mode="upstream"` is requested.
-//! - `POST /api/toolkits/galapy/upstream`: Directly invokes `scripts/upstream_galapy_worker.py`
-//!   in the managed Python environment with honest provenance.
 
 use crate::backends_api::BackendExecutionMode;
 use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
@@ -188,45 +186,6 @@ pub async fn galapy_run_handler(
     (StatusCode::OK, Json(payload)).into_response()
 }
 
-/// `POST /api/toolkits/galapy/upstream`
-pub async fn galapy_upstream_handler(
-    State(state): State<AppState>,
-    Json(payload): Json<serde_json::Value>,
-) -> Response {
-    if !payload.is_object() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "toolkit": "galapy",
-                "engine_mode": "analytical_preview",
-                "error": "Upstream request body must be a JSON object"
-            })),
-        )
-            .into_response();
-    }
-    let (status, val) = run_managed_python_worker_value(
-        &state,
-        "galapy",
-        "upstream_galapy_worker.py",
-        &[],
-        payload,
-    )
-    .await;
-    if status == StatusCode::OK
-        && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-        && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-    {
-        return (StatusCode::OK, Json(val)).into_response();
-    }
-    let err_status = if status == StatusCode::OK {
-        StatusCode::BAD_REQUEST
-    } else {
-        status
-    };
-    (err_status, Json(val)).into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{build_router, AppState};
@@ -350,7 +309,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_toolkits_galapy_upstream_endpoint_and_mode_honest_fallback() {
+    async fn api_toolkits_galapy_prefer_upstream_and_engine_mode_honest_fallback() {
         let tmp = std::env::temp_dir().join(format!(
             "cgs-galapy-upstream-api-test-{}",
             std::time::SystemTime::now()
@@ -362,42 +321,28 @@ mod tests {
         let state = AppState::new(tmp.clone(), tmp.join("ui"));
         let app = build_router(state);
 
-        // 1. Non-object payload to /api/toolkits/galapy/upstream returns 400 with analytical_preview
-        let bad_req = Request::builder()
-            .method("POST")
-            .uri("/api/toolkits/galapy/upstream")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from("[1,2,3]"))
-            .unwrap();
-        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
-        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
-        let bad_bytes = bad_resp.into_body().collect().await.unwrap().to_bytes();
-        let bad_val: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
-        assert_eq!(bad_val["ok"], false);
-        assert_eq!(bad_val["engine_mode"], "analytical_preview");
-
-        // 2. Auto mode with prefer_upstream=true stays honest: either real upstream_galapy or native preview
-        let pref_req = Request::builder()
-            .method("POST")
-            .uri("/api/toolkits/galapy/run")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "preset_id": "local_starburst",
-                    "prefer_upstream": true
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let pref_resp = app.clone().oneshot(pref_req).await.unwrap();
-        assert_eq!(pref_resp.status(), StatusCode::OK);
-        let pref_bytes = pref_resp.into_body().collect().await.unwrap().to_bytes();
-        let pref_val: serde_json::Value = serde_json::from_slice(&pref_bytes).unwrap();
-        let eng = pref_val["engine_used"].as_str().unwrap_or("");
-        assert!(
-            eng.starts_with("upstream_galapy (") || eng.contains("analytical"),
-            "unexpected engine_used: {eng}"
-        );
+        // Auto mode with prefer_upstream=true or engine_mode="upstream" stays honest:
+        // either real upstream_galapy (<ver>) or native Rust analytical preview.
+        for payload in [
+            serde_json::json!({ "preset_id": "local_starburst", "prefer_upstream": true }),
+            serde_json::json!({ "preset_id": "local_starburst", "engine_mode": "upstream" }),
+        ] {
+            let pref_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/galapy/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let pref_resp = app.clone().oneshot(pref_req).await.unwrap();
+            assert_eq!(pref_resp.status(), StatusCode::OK);
+            let pref_bytes = pref_resp.into_body().collect().await.unwrap().to_bytes();
+            let pref_val: serde_json::Value = serde_json::from_slice(&pref_bytes).unwrap();
+            let eng = pref_val["engine_used"].as_str().unwrap_or("");
+            assert!(
+                eng.starts_with("upstream_galapy (") || eng.contains("analytical"),
+                "unexpected engine_used: {eng}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -513,17 +513,11 @@ def test_w155_galapy_galax_real_upstream_wiring_and_worker() -> None:
     assert "prefer_upstream_from_request" in galapy_rs
     assert "run_managed_python_worker_value" in galapy_rs
     assert "upstream_galapy_worker.py" in galapy_rs
-    assert "pub async fn galapy_upstream_handler" in galapy_rs
 
     galax_rs = (server_src / "galax_toolkit_api.rs").read_text(encoding="utf-8")
     assert "prefer_upstream_from_request" in galax_rs
     assert "run_managed_python_worker_value" in galax_rs
     assert "upstream_dynamics_worker.py" in galax_rs
-    assert "pub async fn galax_upstream_handler" in galax_rs
-
-    lib_rs = SERVER_LIB_RS.read_text(encoding="utf-8")
-    assert '"/api/toolkits/galapy/upstream"' in lib_rs
-    assert '"/api/toolkits/galax/upstream"' in lib_rs
 
     import upstream_galapy_worker
 

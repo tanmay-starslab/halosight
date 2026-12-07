@@ -2719,10 +2719,6 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/galax/run",
             post(galax_toolkit_api::galax_run_handler),
         )
-        .route(
-            "/api/toolkits/galax/upstream",
-            post(galax_toolkit_api::galax_upstream_handler),
-        )
         // External Astronomy Toolkits: PIANISTpy Anisotropic Phase-Space Halo & N-Body IC Studio
         .route(
             "/api/toolkits/pianistpy/status",
@@ -2785,10 +2781,6 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/galapy/run",
             post(galapy_toolkit_api::galapy_run_handler),
-        )
-        .route(
-            "/api/toolkits/galapy/upstream",
-            post(galapy_toolkit_api::galapy_upstream_handler),
         )
         // VoigtFit QSO / CGM / DLA Multi-Component Absorber Fitter (Krogager 2018)
         .route(

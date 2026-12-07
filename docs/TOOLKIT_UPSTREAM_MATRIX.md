@@ -35,8 +35,8 @@ installed and are not verified.
 | eazy-sextractor | eazy 0.8.7, sep 1.4.1 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | none | - |
 | emcee-dynesty | emcee 3.1.6, dynesty 3.2.0 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | sed sampler emcee<br>sed sampler dynesty | upstream (3.1.6)<br>upstream (3.2.0) |
 | enzo-grackle | not installed | native Rust | mcmc-sim enzo-grackle | analytical_preview |
-| galapy | galapy-fit 0.6.2 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | sed galapy | builtin_preview |
-| galax | galax 0.1.0 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | dynamics galax potential | builtin_preview |
+| galapy | galapy-fit 0.6.2 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | sed galapy | builtin_preview |
+| galax | galax 0.1.0 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | dynamics galax potential | builtin_preview |
 | galfit | not installed | native Rust | mcmc-sim galfit | analytical_preview |
 | galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
 | gizmo-fire | not installed | native Rust | none | - |
@@ -89,8 +89,8 @@ Endpoint upstream conditions:
 - dsps: `upstream_dsps (<ver>)` via `POST /api/toolkits/dsps/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/dsps_toolkit_api.rs`, `scripts/upstream_dsps_worker.py`)
 - eazy-sextractor: `upstream_sep (<ver>)` via `POST /api/toolkits/eazy-sextractor/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/lib.rs`, `scripts/upstream_eazy_sextractor_worker.py`)
 - emcee-dynesty: `upstream_emcee` / `upstream_dynesty (<ver>)` via `POST /api/toolkits/emcee-dynesty/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/emcee_dynesty_api.rs`, `scripts/upstream_emcee_dynesty_worker.py`)
-- galapy: `upstream_galapy (<ver>)` via `POST /api/toolkits/galapy/upstream` or `POST /api/toolkits/galapy/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/galapy_toolkit_api.rs`, `scripts/upstream_galapy_worker.py`)
-- galax: `upstream_galax (<ver>)` via `POST /api/toolkits/galax/upstream` or `POST /api/toolkits/galax/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/galax_toolkit_api.rs`, `scripts/upstream_dynamics_worker.py`)
+- galapy: `upstream_galapy (<ver>)` via `POST /api/toolkits/galapy/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/galapy_toolkit_api.rs`, `scripts/upstream_galapy_worker.py`)
+- galax: `upstream_galax (<ver>)` via `POST /api/toolkits/galax/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/galax_toolkit_api.rs`, `scripts/upstream_dynamics_worker.py`)
 - galpy-gala: `upstream_galpy` / `upstream_gala (<ver>)` via `POST /api/toolkits/galpy-gala/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/galpy_toolkit_api.rs`, `scripts/upstream_dynamics_worker.py`)
 - grizli: `engine_mode="upstream"` via `POST /api/toolkits/grizli/run` when `beams_fits_path` (`*.beams.fits`) is supplied and backend mode is not `preview` (`crates/cgs-server/src/grizli_toolkit_api.rs`)
 - halotools: upstream halomod/halotools via `POST /api/toolkits/halotools/upstream` or `POST /api/toolkits/halotools/run?prefer_upstream=true` (`scripts/upstream_cosmo_igm_worker.py`)
