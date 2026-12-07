@@ -5522,9 +5522,13 @@ pub async fn galfit_toolkit_status_handler(
         .envs
         .managed_python_for_toolkit("galfit")
         .map(|(_, p)| p.to_string_lossy().into_owned());
-    let cache_key = managed_py
+    let py_key = managed_py
         .clone()
-        .or_else(|| std::env::var("CGS_PYTHON").ok().filter(|s| !s.trim().is_empty()));
+        .or_else(|| std::env::var("CGS_PYTHON").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default();
+    let galfit_exe_key = std::env::var("GALFIT_EXE").unwrap_or_default();
+    let path_key = std::env::var("PATH").unwrap_or_default();
+    let cache_key = Some(format!("{py_key}|{galfit_exe_key}|{path_key}"));
     let mutex = GALFIT_STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = mutex.lock().await;
     if let Some((ref cached_key, cached_at, ref status)) = *guard {
@@ -5621,36 +5625,6 @@ async fn vpfit_toolkit_run_handler(
     }
 }
 
-fn is_executable_file(path: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
-}
-
-/// Probe `PATH` for a matching executable and return only its command basename
-/// (never exposing raw host filesystem paths over the HTTP API).
-fn find_executable_in_path(names: &[&str]) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for name in names {
-            let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
-                return Some((*name).to_string());
-            }
-        }
-    }
-    None
-}
-
 fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     cgs_core::VpfitBridgeStatus {
         native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
@@ -5677,7 +5651,8 @@ fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
 }
 
 fn detect_vpfit_bridge_status(preferred_python: Option<&str>) -> cgs_core::VpfitBridgeStatus {
-    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12"]);
+    let vpfit_cmd = cgs_core::probe_external_binary(Some("VPFIT_EXE"), &["vpfit", "vpfit12"])
+        .map(|p| cgs_core::path_free_binary_label(&p, "vpfit"));
     let vf_bridge =
         cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge_with_python(preferred_python);
     let voigtfit_available = vf_bridge.python_voigtfit_available;
@@ -5731,7 +5706,12 @@ async fn vpfit_toolkit_bridge_handler(
         .envs
         .managed_python_for_toolkit("voigtfit")
         .map(|(_, p)| p.to_string_lossy().into_owned());
-    let cache_key = cgs_core::python_env_cache_key(managed_py.as_deref());
+    let cache_key = format!(
+        "{}|{}|{}",
+        cgs_core::python_env_cache_key(managed_py.as_deref()),
+        std::env::var("VPFIT_EXE").unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default(),
+    );
     let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = cache.lock().await;
     let mut headers = axum::http::HeaderMap::new();
@@ -7191,6 +7171,60 @@ pub mod ppxf_toolkit_api {
             let lens_bytes = lens_resp.into_body().collect().await.unwrap().to_bytes();
             let lens_json: serde_json::Value = serde_json::from_slice(&lens_bytes).unwrap();
             assert_eq!(lens_json["engine_mode"], "analytical_preview");
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn vpfit_exe_env_override_discovers_binary_and_rejects_missing_path() {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct EnvReset(Option<std::ffi::OsString>);
+            impl Drop for EnvReset {
+                fn drop(&mut self) {
+                    match self.0.as_ref() {
+                        Some(v) => std::env::set_var("VPFIT_EXE", v),
+                        None => std::env::remove_var("VPFIT_EXE"),
+                    }
+                }
+            }
+            let _guard = EnvReset(std::env::var_os("VPFIT_EXE"));
+
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-vpfit-exe-test-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let fake_vpfit = tmp.join("vpfit12");
+            std::fs::write(&fake_vpfit, "#!/bin/sh\necho 'VPFIT 12.4'\n").unwrap();
+            std::fs::set_permissions(&fake_vpfit, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            std::env::set_var("VPFIT_EXE", &fake_vpfit);
+            let st_ok = crate::detect_vpfit_bridge_status(Some("/nonexistent/python"));
+            assert!(st_ok.vpfit.available);
+            assert_eq!(st_ok.vpfit.executable_path.as_deref(), Some("vpfit12"));
+            assert!(
+                !st_ok
+                    .vpfit
+                    .executable_path
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains('/'),
+                "vpfit executable_path must be path-free"
+            );
+            assert_eq!(st_ok.recommended_mode, "dual_engine_bridge");
+
+            let missing = tmp.join("missing_vpfit");
+            std::env::set_var("VPFIT_EXE", &missing);
+            let st_missing = crate::detect_vpfit_bridge_status(Some("/nonexistent/python"));
+            if cgs_core::probe_external_binary(None, &["vpfit", "vpfit12"]).is_none() {
+                assert!(!st_missing.vpfit.available);
+                assert!(st_missing.vpfit.executable_path.is_none());
+            }
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

@@ -467,6 +467,8 @@ struct CachedArepoProbe {
     captured_at: Instant,
     py_bin: String,
     isolate_managed: bool,
+    arepo_exe: Option<String>,
+    path_env: Option<String>,
     status: ArepoSublinkExternalStatus,
 }
 
@@ -1449,21 +1451,24 @@ fn probe_external_engines_uncached(
 ) -> ArepoSublinkExternalStatus {
     let deadline = Instant::now() + PROBE_TOTAL_BUDGET;
 
-    // 1. Probe AREPO binary (path-free)
+    // 1. Probe AREPO binary via AREPO_EXE override or PATH (path-free)
     let mut arepo_available = false;
     let mut arepo_version: Option<String> = None;
-    for candidate in ["arepo", "Arepo"] {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if let Some((ok, stdout)) = run_cmd_with_deadline(candidate, &["--version"], deadline, false)
-        {
-            if ok {
-                arepo_available = true;
-                arepo_version = sanitize_version_string(&stdout)
-                    .or_else(|| Some("installed".to_string()));
-                break;
+    if let Some(arepo_bin) =
+        crate::subprocess_probe::probe_external_binary(Some("AREPO_EXE"), &["arepo", "Arepo"])
+    {
+        arepo_available = true;
+        if Instant::now() < deadline {
+            if let Some((ok, stdout)) =
+                run_cmd_with_deadline(&arepo_bin.to_string_lossy(), &["--version"], deadline, false)
+            {
+                if ok {
+                    arepo_version = sanitize_version_string(&stdout);
+                }
             }
+        }
+        if arepo_version.is_none() {
+            arepo_version = Some("installed".to_string());
         }
     }
 
@@ -1543,6 +1548,8 @@ pub fn probe_arepo_sublink_external_status_for_python(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(resolve_default_python_executable);
+    let arepo_exe = std::env::var("AREPO_EXE").ok();
+    let path_env = std::env::var("PATH").ok();
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
     if !refresh {
         if let Ok(guard) = cache.lock() {
@@ -1550,6 +1557,8 @@ pub fn probe_arepo_sublink_external_status_for_python(
                 if cached.captured_at.elapsed() < PROBE_CACHE_TTL
                     && cached.py_bin == resolved_py
                     && cached.isolate_managed == isolate_managed
+                    && cached.arepo_exe == arepo_exe
+                    && cached.path_env == path_env
                 {
                     return cached.status.clone();
                 }
@@ -1562,6 +1571,8 @@ pub fn probe_arepo_sublink_external_status_for_python(
             captured_at: Instant::now(),
             py_bin: resolved_py,
             isolate_managed,
+            arepo_exe,
+            path_env,
             status: fresh.clone(),
         });
     }
@@ -1984,8 +1995,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn probe_respects_custom_python_and_refresh() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::PermissionsExt;
         let unique = format!(
             "cgs-arepo-probe-{}",
@@ -2011,6 +2026,57 @@ mod tests {
         assert_eq!(st_cached.illustris_python_version.as_deref(), Some("1.1.1"));
         let st_refreshed = probe_arepo_sublink_external_status_for_python(Some(py_str), false, true);
         assert_eq!(st_refreshed.illustris_python_version.as_deref(), Some("2.0.0"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arepo_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("AREPO_EXE", v),
+                    None => std::env::remove_var("AREPO_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("AREPO_EXE"));
+
+        let root = std::env::temp_dir().join(format!(
+            "cgs-arepo-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_arepo = root.join("Arepo");
+        std::fs::write(&fake_arepo, "#!/bin/sh\necho '2.1.0'\n").unwrap();
+        std::fs::set_permissions(&fake_arepo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("AREPO_EXE", &fake_arepo);
+        let st_ok =
+            probe_arepo_sublink_external_status_for_python(Some("/nonexistent/python"), true, true);
+        assert!(st_ok.arepo_available);
+        assert_eq!(st_ok.arepo_version.as_deref(), Some("2.1.0"));
+        assert!(st_ok.external_available);
+
+        let missing = root.join("missing_arepo");
+        std::env::set_var("AREPO_EXE", &missing);
+        let st_missing = probe_arepo_sublink_external_status_for_python(
+            Some("/nonexistent/python"),
+            true,
+            false,
+        );
+        if crate::subprocess_probe::probe_external_binary(None, &["arepo", "Arepo"]).is_none() {
+            assert!(!st_missing.arepo_available);
+            assert!(st_missing.arepo_version.is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
