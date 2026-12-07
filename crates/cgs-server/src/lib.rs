@@ -4969,15 +4969,35 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
 /// Handler for `POST /api/toolkits/eazy-sextractor/run`.
 async fn eazy_sextractor_run_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
-    axum::Json(req): axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorRequest>,
+    axum::Json(raw): axum::Json<serde_json::Value>,
 ) -> Result<
-    axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorResponse>,
+    axum::Json<serde_json::Value>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
+    if !raw.is_object() {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "eazy-sextractor request body must be a JSON object" })),
+        ));
+    }
+    let backend_pref = match state.backends.mode_for("eazy-sextractor") {
+        backends_api::BackendExecutionMode::Auto => state.backends.mode_for("sep"),
+        other => other,
+    };
+    let prefer_upstream = cosmo_igm_upstream::prefer_upstream_from_request(backend_pref, &raw);
+    let req = serde_json::from_value::<cgs_core::eazy_sextractor_toolkit::EazySextractorRequest>(
+        raw.clone(),
+    )
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": format!("Invalid EAZY/SExtractor request: {e}") })),
+        )
+    })?;
     let (python_exe, _) = state
         .envs
         .toolkit_python("eazy-sextractor", resolve_python_executable);
-    let resp = tokio::task::spawn_blocking(move || {
+    let mut resp = tokio::task::spawn_blocking(move || {
         cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit_with_python(
             &req,
             Some(python_exe.as_str()),
@@ -4990,7 +5010,71 @@ async fn eazy_sextractor_run_handler(
             axum::Json(serde_json::json!({ "error": format!("EAZY/SExtractor task failed: {e}") })),
         )
     })?;
-    Ok(axum::Json(resp))
+
+    if prefer_upstream {
+        let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
+            &state,
+            "eazy-sextractor",
+            "upstream_eazy_sextractor_worker.py",
+            &[],
+            raw,
+        )
+        .await;
+        if status == axum::http::StatusCode::OK
+            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            let ver = val
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("installed");
+            let eng_used = format!("upstream_sep ({ver})");
+            resp.engine.active_engine = eng_used.clone();
+            resp.engine.fallback_reason = None;
+            if let Some(gb) = val.get("global_background_adu").and_then(|v| v.as_f64()) {
+                resp.sextractor.global_back = gb;
+            }
+            if let Some(grms) = val.get("global_rms_adu").and_then(|v| v.as_f64()) {
+                resp.sextractor.global_rms = grms;
+            }
+            if let Some(n_det) = val.get("n_detected").and_then(|v| v.as_u64()) {
+                resp.sextractor.n_detected = n_det as usize;
+            }
+            if let Ok(mut out_val) = serde_json::to_value(&resp) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
+                    if let Some(sources) = val.get("sources") {
+                        obj.insert("upstream_sep_sources".to_string(), sources.clone());
+                    }
+                    if let Some(n_det) = val.get("n_detected") {
+                        obj.insert("upstream_sep_n_detected".to_string(), n_det.clone());
+                    }
+                    if let Some(eg) = val.get("env_group") {
+                        obj.insert("env_group".to_string(), eg.clone());
+                    }
+                }
+                return Ok(axum::Json(out_val));
+            }
+        } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for eazy-sextractor is set to 'upstream', but sep/eazy is not installed in the managed 'sed' environment.");
+            return Err((
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({ "error": err_msg })),
+            ));
+        }
+    }
+
+    let val = serde_json::to_value(&resp).map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Serialization failed: {e}") })),
+        )
+    })?;
+    Ok(axum::Json(val))
 }
 
 /// Handler for `GET /api/toolkits/eazy-sextractor/engines` (and `/status`).

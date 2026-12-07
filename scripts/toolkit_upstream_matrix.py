@@ -45,9 +45,15 @@ TOOLKITS = {
 ENDPOINT_UPSTREAM = {
     "camb-class": "engine_mode=\"upstream\" via POST /api/toolkits/camb-class/upstream or POST /api/toolkits/camb-class/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
     "colossus": "upstream_colossus (<ver>) via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
+    "dsps": "upstream_dsps (<ver>) via POST /api/toolkits/dsps/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dsps_worker.py)",
+    "eazy-sextractor": "upstream_sep (<ver>) via POST /api/toolkits/eazy-sextractor/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_eazy_sextractor_worker.py)",
+    "emcee-dynesty": "upstream_emcee / upstream_dynesty (<ver>) via POST /api/toolkits/emcee-dynesty/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_emcee_dynesty_worker.py)",
+    "galpy-gala": "upstream_galpy / upstream_gala (<ver>) via POST /api/toolkits/galpy-gala/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dynamics_worker.py)",
     "grizli": "engine_mode=\"upstream\" via POST /api/toolkits/grizli/run when beams_fits_path (*.beams.fits) is supplied and backend mode is not preview (scripts/upstream_grizli_worker.py)",
     "halotools": "upstream halomod/halotools via POST /api/toolkits/halotools/upstream or POST /api/toolkits/halotools/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
+    "halox": "upstream_halox (<ver>) via POST /api/toolkits/halox/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_dynamics_worker.py)",
     "lenstronomy": "engine_used=\"upstream\" / engine_mode=\"upstream\" via POST /api/toolkits/lenstronomy/run when lenstronomy is installed and engine_mode is auto or upstream (scripts/upstream_lenstronomy_worker.py)",
+    "linetools": "upstream_linetools (<ver>) via POST /api/toolkits/linetools/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_spec_worker.py)",
     "phoebe": "engine_used=\"upstream_phoebe\" / engine_mode=\"upstream\" via POST /api/toolkits/phoebe/run when phoebe is installed and engine_mode is auto or upstream (scripts/upstream_phoebe_worker.py)",
     "ppxf": "engine_mode=\"upstream\" via POST /api/toolkits/ppxf/run when ppxf is installed and engine_mode is auto or upstream (scripts/upstream_ppxf_worker.py)",
     "pyigm": "upstream_pyigm (<ver>) via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
@@ -58,6 +64,7 @@ ENDPOINT_UPSTREAM = {
                "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
     "rebound": "execution_mode=\"upstream\" via POST /api/toolkits/rebound/run when rebound is installed and engine_mode is auto or upstream (scripts/upstream_rebound_worker.py)",
     "rockstar": "engine_used=\"upstream\" via POST /api/toolkits/rockstar/upstream or POST /api/toolkits/rockstar/run when backend mode is Upstream or prefer_upstream=true (scripts/upstream_rockstar_worker.py)",
+    "voigtfit": "upstream_voigtfit (<ver>) via POST /api/toolkits/voigtfit/upstream or POST /api/toolkits/voigtfit/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (crates/cgs-server/src/voigtfit_toolkit_api.rs)",
 }
 
 # Workbench routes: toolkit id -> list of (worker, argv, payload, label).
@@ -181,8 +188,14 @@ def _endpoints(server: str) -> dict:
     bodies = {
         "camb-class": {"prefer_upstream": True},
         "colossus": {"prefer_upstream": True},
+        "dsps": {"prefer_upstream": True},
+        "eazy-sextractor": {"prefer_upstream": True},
+        "emcee-dynesty": {"prefer_upstream": True},
+        "galpy-gala": {"prefer_upstream": True},
         "halotools": {"prefer_upstream": True},
+        "halox": {"prefer_upstream": True},
         "lenstronomy": {"engine_mode": "auto"},
+        "linetools": {"prefer_upstream": True},
         "phoebe": {"engine_mode": "auto"},
         "ppxf": {"engine_mode": "auto"},
         "pyigm": {"prefer_upstream": True},
@@ -194,6 +207,7 @@ def _endpoints(server: str) -> dict:
         },
         "rebound": {"engine_mode": "auto"},
         "rockstar": {"prefer_upstream": True},
+        "voigtfit": {"prefer_upstream": True},
     }
     out = {}
     for tid, body in bodies.items():
@@ -283,8 +297,9 @@ def render(obs: dict, date: str) -> str:
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
-        "  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `halotools`, `rebound`, and `rockstar`",
-        "  can hand the computation to the upstream package directly.",
+        "  20 toolkits (`camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galpy-gala`, `grizli`, `halotools`,",
+        "  `halox`, `lenstronomy`, `linetools`, `phoebe`, `ppxf`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`,",
+        "  and `voigtfit`) can hand the computation to the uv-managed upstream package directly.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
         "",

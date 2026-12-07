@@ -8,6 +8,7 @@
 
 use crate::api_helpers::{bad_request, internal_error, script_candidates};
 use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
 use crate::{envs, resolve_python_executable, AppState};
 use axum::{
     extract::State,
@@ -216,11 +217,117 @@ pub async fn emcee_dynesty_run_handler(
         }
     }
 
-    match tokio::task::spawn_blocking(move || run_emcee_dynesty_toolkit(&base_req)).await {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => bad_request(err),
-        Err(join_err) => internal_error(format!("emcee/dynesty worker failed: {join_err}")),
+    let prefer_upstream = prefer_upstream_from_request(mode, &payload);
+    let requested_sampler = obj
+        .get("sampler")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "emcee" | "dynesty"))
+        .unwrap_or("emcee")
+        .to_string();
+
+    let mut resp =
+        match tokio::task::spawn_blocking(move || run_emcee_dynesty_toolkit(&base_req)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return bad_request(err),
+            Err(join_err) => return internal_error(format!("emcee/dynesty worker failed: {join_err}")),
+        };
+
+    if prefer_upstream {
+        let model_slug = match resp.model {
+            EmceeDynestyPreset::ExoplanetRv => "exoplanet_rv",
+            EmceeDynestyPreset::GalaxyRotation => "galaxy_rotation",
+            EmceeDynestyPreset::SchechterLf => "schechter_lf",
+            EmceeDynestyPreset::PowerlawSed => "powerlaw_sed",
+        };
+        let up_req = json!({
+            "sampler": requested_sampler,
+            "model": model_slug,
+            "n_walkers": resp.n_walkers,
+            "n_steps": resp.n_steps,
+            "n_live": resp.n_live,
+            "data": resp.data,
+            "parameters": resp.parameters,
+        });
+        let (status, val) = run_managed_python_worker_value(
+            &state,
+            "emcee-dynesty",
+            "upstream_emcee_dynesty_worker.py",
+            &[],
+            up_req,
+        )
+        .await;
+        if status == StatusCode::OK
+            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            let is_dynesty = val.get("sampler_used").and_then(|v| v.as_str()) == Some("dynesty");
+            if let Some(acc) = val.get("acceptance_fraction").and_then(|v| v.as_f64()) {
+                resp.summary.mcmc_acceptance_fraction = acc;
+            }
+            if let Some(logz) = val.get("log_evidence").and_then(|v| v.as_f64()) {
+                resp.summary.nested_log_z = logz;
+            }
+            if let Some(logz_err) = val.get("log_evidence_err").and_then(|v| v.as_f64()) {
+                resp.summary.nested_log_z_err = logz_err;
+            }
+            if let Some(up_params) = val.get("parameters").and_then(|v| v.as_array()) {
+                for (dst, src) in resp.parameters.iter_mut().zip(up_params.iter()) {
+                    if is_dynesty {
+                        if let Some(m) = src.get("median").and_then(|v| v.as_f64()) {
+                            dst.nested_median = m;
+                        }
+                        if let Some(em) = src.get("err_minus").and_then(|v| v.as_f64()) {
+                            dst.nested_err_minus = em;
+                        }
+                        if let Some(ep) = src.get("err_plus").and_then(|v| v.as_f64()) {
+                            dst.nested_err_plus = ep;
+                        }
+                    } else {
+                        if let Some(m) = src.get("median").and_then(|v| v.as_f64()) {
+                            dst.mcmc_median = m;
+                        }
+                        if let Some(em) = src.get("err_minus").and_then(|v| v.as_f64()) {
+                            dst.mcmc_err_minus = em;
+                        }
+                        if let Some(ep) = src.get("err_plus").and_then(|v| v.as_f64()) {
+                            dst.mcmc_err_plus = ep;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut out_val) = serde_json::to_value(&resp) {
+                if let Some(out_obj) = out_val.as_object_mut() {
+                    out_obj.insert("engine_mode".to_string(), json!("upstream"));
+                    if let Some(eu) = val.get("engine_used") {
+                        out_obj.insert("engine_used".to_string(), eu.clone());
+                    }
+                    if let Some(su) = val.get("sampler_used") {
+                        out_obj.insert("sampler_used".to_string(), su.clone());
+                    }
+                    if let Some(note) = val.get("provenance_note") {
+                        out_obj.insert("provenance_note".to_string(), note.clone());
+                    }
+                    if let Some(eg) = val.get("env_group") {
+                        out_obj.insert("env_group".to_string(), eg.clone());
+                    }
+                }
+                return (StatusCode::OK, Json(out_val)).into_response();
+            }
+        } else if mode == BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for emcee-dynesty is set to 'upstream', but upstream emcee/dynesty execution failed.");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": err_msg })),
+            )
+                .into_response();
+        }
     }
+
+    (StatusCode::OK, Json(resp)).into_response()
 }
 
 /// Allowed Wave 3c toolkits for bounded upload inspection and managed-env upstream execution.

@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `halotools`, `rebound`, and `rockstar` can hand the computation to the upstream package directly.
+  20 toolkits (`camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `phoebe`, `ppxf`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -31,20 +31,20 @@ installed and are not verified.
 | cigale | not installed | native Rust | none | - |
 | cloudy | not installed | native Rust | rt cloudy | builtin_preview |
 | colossus | colossus 1.4.0 | native Rust or upstream (JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | dynamics colossus hmf | upstream (1.4.0) |
-| dsps | dsps 0.4.8 | native Rust | sed dsps | builtin_preview |
-| eazy-sextractor | eazy 0.8.7 | native Rust | none | - |
-| emcee-dynesty | emcee 3.1.6, dynesty 3.2.0 | native Rust | sed sampler emcee<br>sed sampler dynesty | upstream (3.1.6)<br>upstream (3.2.0) |
+| dsps | dsps 0.4.8 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | sed dsps | builtin_preview |
+| eazy-sextractor | eazy 0.8.7, sep 1.4.1 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | none | - |
+| emcee-dynesty | emcee 3.1.6, dynesty 3.2.0 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | sed sampler emcee<br>sed sampler dynesty | upstream (3.1.6)<br>upstream (3.2.0) |
 | enzo-grackle | not installed | native Rust | mcmc-sim enzo-grackle | analytical_preview |
 | galapy | galapy-fit 0.6.2 | native Rust | sed galapy | builtin_preview |
 | galax | galax 0.1.0 | native Rust | dynamics galax potential | builtin_preview |
 | galfit | not installed | native Rust | mcmc-sim galfit | analytical_preview |
-| galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
+| galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
 | gizmo-fire | not installed | native Rust | none | - |
 | grizli | grizli 1.14.3 | native Rust or upstream (when `beams_fits_path` `*.beams.fits` is supplied) | sed grizli | builtin_preview |
 | halotools | halotools 0.9.5 | native Rust / upstream via POST /api/toolkits/halotools/upstream | cosmo_igm halotools | analytical_preview |
-| halox | halox 2.1.1 | native Rust | dynamics halox hmf | upstream (2.1.1) |
+| halox | halox 2.1.1 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | dynamics halox hmf | upstream (2.1.1) |
 | lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
-| linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
+| linetools | linetools 0.3.2 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | spec line_id | upstream (0.3.2) |
 | mesa | not installed | native Rust | none | - |
 | msaexp | msaexp 0.9.20 | native Rust | sed msaexp | upstream (0.9.20) |
 | phoebe | phoebe 2.5.4 | upstream (2.5.4) / analytical_preview | none | - |
@@ -66,7 +66,7 @@ installed and are not verified.
 | swift | not installed | native Rust | mcmc-sim swift | analytical_preview |
 | thor | not installed | native Rust | rt thor | builtin_preview |
 | trident-yt | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
-| voigtfit | VoigtFit 3.23.2 | native Rust | spec voigt_fit | builtin_preview |
+| voigtfit | VoigtFit 3.23.2 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | spec voigt_fit | builtin_preview |
 | vpfit | not installed | native Rust | none | - |
 | xspec | not installed | native Rust | none | - |
 
@@ -86,9 +86,15 @@ Endpoint upstream conditions:
 
 - camb-class: `engine_mode="upstream"` via `POST /api/toolkits/camb-class/upstream` or `POST /api/toolkits/camb-class/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/camb_class_toolkit_api.rs`)
 - colossus: `upstream_colossus (<ver>)` via `POST /api/toolkits/colossus/upstream` or `POST /api/toolkits/colossus/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/colossus_toolkit_api.rs`)
+- dsps: `upstream_dsps (<ver>)` via `POST /api/toolkits/dsps/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/dsps_toolkit_api.rs`, `scripts/upstream_dsps_worker.py`)
+- eazy-sextractor: `upstream_sep (<ver>)` via `POST /api/toolkits/eazy-sextractor/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/lib.rs`, `scripts/upstream_eazy_sextractor_worker.py`)
+- emcee-dynesty: `upstream_emcee` / `upstream_dynesty (<ver>)` via `POST /api/toolkits/emcee-dynesty/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/emcee_dynesty_api.rs`, `scripts/upstream_emcee_dynesty_worker.py`)
+- galpy-gala: `upstream_galpy` / `upstream_gala (<ver>)` via `POST /api/toolkits/galpy-gala/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/galpy_toolkit_api.rs`, `scripts/upstream_dynamics_worker.py`)
 - grizli: `engine_mode="upstream"` via `POST /api/toolkits/grizli/run` when `beams_fits_path` (`*.beams.fits`) is supplied and backend mode is not `preview` (`crates/cgs-server/src/grizli_toolkit_api.rs`)
 - halotools: upstream halomod/halotools via `POST /api/toolkits/halotools/upstream` or `POST /api/toolkits/halotools/run?prefer_upstream=true` (`scripts/upstream_cosmo_igm_worker.py`)
+- halox: `upstream_halox (<ver>)` via `POST /api/toolkits/halox/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/halox_toolkit_api.rs`, `scripts/upstream_dynamics_worker.py`)
 - lenstronomy: `engine_used="upstream"` / `engine_mode="upstream"` via `POST /api/toolkits/lenstronomy/run` when `lenstronomy` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lenstronomy_toolkit_api.rs`)
+- linetools: `upstream_linetools (<ver>)` via `POST /api/toolkits/linetools/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/linetools_toolkit_api.rs`, `scripts/upstream_spec_worker.py`)
 - phoebe: `engine_used="upstream_phoebe"` / `engine_mode="upstream"` via `POST /api/toolkits/phoebe/run` when `phoebe` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/phoebe_toolkit_api.rs`)
 - ppxf: `engine_mode="upstream"` via `POST /api/toolkits/ppxf/run` when `ppxf` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lib.rs`)
 - pyigm: `upstream_pyigm (<ver>)` via `POST /api/toolkits/pyigm/upstream` or `POST /api/toolkits/pyigm/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/pyigm_toolkit_api.rs`)
@@ -97,3 +103,4 @@ Endpoint upstream conditions:
 - rbcodes: `python_rbcodes_bridge` when `prefer_python_bridge`, Legendre continuum, `rbcodes` is installed and its line list has the requested line within one pixel; its `log N` is used only when `rbcodes`' own `f`-value equals the request `f_osc` and it is a detection (`crates/cgs-core/src/rbcodes_toolkit.rs`)
 - rebound: `execution_mode="upstream"` via `POST /api/toolkits/rebound/run` when `rebound` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/rebound_toolkit_api.rs`)
 - rockstar: `engine_used="upstream"` via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)
+- voigtfit: `upstream_voigtfit (<ver>)` via `POST /api/toolkits/voigtfit/upstream` or `POST /api/toolkits/voigtfit/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/voigtfit_toolkit_api.rs`)

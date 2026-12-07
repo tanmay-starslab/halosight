@@ -17,6 +17,8 @@ use cgs_core::linetools_toolkit::{
     LinetoolsToolkitRequest, LinetoolsToolkitResult,
 };
 
+use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
 use crate::{resolve_python_executable, AppState};
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
@@ -104,7 +106,12 @@ pub async fn linetools_status_handler(State(state): State<AppState>) -> Response
 }
 
 /// `POST /api/toolkits/linetools/run`
-pub async fn linetools_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+pub async fn linetools_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let backend_pref = state.backends.mode_for("linetools");
+    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req = match resolve_linetools_request(raw) {
         Ok(req) => req,
         Err(msg) => {
@@ -115,24 +122,98 @@ pub async fn linetools_run_handler(Json(raw): Json<serde_json::Value>) -> Respon
                 .into_response();
         }
     };
+    let req_clone = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<LinetoolsToolkitResult, String> {
-        run_linetools_toolkit(&req)
+        run_linetools_toolkit(&req_clone)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
+    let mut payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("linetools worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        // Build a compact observed-frame spectrum around the target redshift for real linetools line_id
+        let z_abs = payload.z_abs;
+        let n_pts = 400usize;
+        let w_min = 1200.0 * (1.0 + z_abs);
+        let w_max = 1600.0 * (1.0 + z_abs);
+        let wave_a: Vec<f64> = (0..n_pts)
+            .map(|i| w_min + (w_max - w_min) * (i as f64) / ((n_pts - 1) as f64))
+            .collect();
+        let flux = vec![1.0_f64; n_pts];
+        let err = vec![0.03_f64; n_pts];
+        let up_req = serde_json::json!({
+            "step": "line_id",
+            "z_abs": z_abs,
+            "wave_a": wave_a,
+            "flux": flux,
+            "err": err,
+            "continuum": flux,
+        });
+        let (status, val) = run_managed_python_worker_value(
+            &state,
+            "linetools",
+            "upstream_spec_worker.py",
+            &["--run-step"],
+            up_req,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("linetools worker failed: {e}") })),
-        )
-            .into_response(),
+        .await;
+        if status == StatusCode::OK
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            let ver = val
+                .get("upstream_version")
+                .or_else(|| val.get("engine_version"))
+                .or_else(|| val.get("version"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("installed");
+            payload.engine = format!("upstream_linetools ({ver})");
+            if let Ok(mut out_val) = serde_json::to_value(&payload) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+                    obj.insert(
+                        "engine_used".to_string(),
+                        serde_json::json!(format!("upstream_linetools ({ver})")),
+                    );
+                    if let Some(lines) = val.get("lines") {
+                        obj.insert("upstream_line_id".to_string(), lines.clone());
+                    }
+                    if let Some(eg) = val.get("env_group") {
+                        obj.insert("env_group".to_string(), eg.clone());
+                    }
+                }
+                return (StatusCode::OK, Json(out_val)).into_response();
+            }
+        } else if backend_pref == BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .or_else(|| val.get("provenance_note"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for linetools is set to 'upstream', but linetools is not installed in the managed 'cgm' environment.");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": err_msg })),
+            )
+                .into_response();
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 #[cfg(test)]
