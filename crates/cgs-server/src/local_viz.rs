@@ -20,8 +20,9 @@ use cgs_core::{
     snapshot::GasSnapshot,
     stretch::{compute_stretch_limits, StretchMode},
     volume::{
-        evaluate_cell_linear_snapshot_with_lut, voxelize_single_level_with_stretch_and_bounds,
-        MultilevelVolumeRequest, VolumeField, MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
+        data_driven_velocity_cap_kms, evaluate_cell_linear_snapshot_with_lut,
+        voxelize_single_level_with_stretch_and_bounds, MultilevelVolumeRequest, VolumeField,
+        MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
     },
 };
 use flate2::{write::GzEncoder, Compression};
@@ -147,6 +148,21 @@ const GAS_FIELD_SPECS: &[FieldSpec] = &[
         proj_vmin: 19.3,
         proj_vmax: 22.5,
         vol_window: [-4.4, 0.7],
+    },
+    FieldSpec {
+        key: "rho",
+        label: "rho",
+        units: "Msun kpc^-3",
+        kind: "density",
+        vmin: 0.0,
+        vmax: 10.0,
+        cmap: "tng_dusk",
+        proj_kind: "column",
+        proj_weight: None,
+        proj_units: "Msun kpc^-2",
+        proj_vmin: 4.0,
+        proj_vmax: 9.0,
+        vol_window: [2.0, 9.0],
     },
     FieldSpec {
         key: "T",
@@ -357,6 +373,51 @@ const GAS_FIELD_SPECS: &[FieldSpec] = &[
         proj_vmin: 15.1,
         proj_vmax: 16.9,
         vol_window: [-8.3, -4.4],
+    },
+    FieldSpec {
+        key: "OVIII",
+        label: "O VIII",
+        units: "cm^-3",
+        kind: "density",
+        vmin: -14.6,
+        vmax: -4.4,
+        cmap: "magma",
+        proj_kind: "column",
+        proj_weight: None,
+        proj_units: "cm^-2",
+        proj_vmin: 14.5,
+        proj_vmax: 16.8,
+        vol_window: [-8.3, -4.4],
+    },
+    FieldSpec {
+        key: "Pth",
+        label: "P_th / k_B",
+        units: "K cm^-3",
+        kind: "mass_weighted",
+        vmin: -1.0,
+        vmax: 7.0,
+        cmap: "inferno",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("rho"),
+        proj_units: "K cm^-3",
+        proj_vmin: 0.5,
+        proj_vmax: 5.5,
+        vol_window: [1.0, 6.0],
+    },
+    FieldSpec {
+        key: "K",
+        label: "K",
+        units: "keV cm^2",
+        kind: "mass_weighted",
+        vmin: -1.0,
+        vmax: 4.0,
+        cmap: "viridis",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("rho"),
+        proj_units: "keV cm^2",
+        proj_vmin: 0.0,
+        proj_vmax: 3.5,
+        vol_window: [0.5, 3.5],
     },
     FieldSpec {
         key: "Bmag",
@@ -694,7 +755,9 @@ pub async fn manifest_v2_handler(
         );
     }
 
-    // Linear velocity components vx, vy, vz matching manifest_v2.json (`V = 600 km/s`, `tng_vel`)
+    // Data-driven linear velocity components vx, vy, vz and within-voxel velocity dispersions
+    // sigvx, sigvy, sigvz (derived from snapshot velocities so cluster-scale halos are not clipped).
+    let v_cap_kms = data_driven_velocity_cap_kms(&loaded.snapshot);
     for (vkey, comp) in [("vx", "x"), ("vy", "y"), ("vz", "z")] {
         let mut cubes = serde_json::Map::new();
         for i in 0..MULTILEVEL_HALF_FRACTIONS.len() {
@@ -702,8 +765,8 @@ pub async fn manifest_v2_handler(
             cubes.insert(
                 lvl.clone(),
                 serde_json::json!({
-                    "vmin": -VELOCITY_VMAX_KMS,
-                    "vmax": VELOCITY_VMAX_KMS,
+                    "vmin": -v_cap_kms,
+                    "vmax": v_cap_kms,
                     "raw_bytes": raw_gas_bytes,
                     "gz": {
                         "path": format!("gas/{lvl}/{vkey}.u8.gz{query_suffix}")
@@ -720,9 +783,48 @@ pub async fn manifest_v2_handler(
                 "encoding": "linear",
                 "component": comp,
                 "frame": "disk",
-                "vmin": -VELOCITY_VMAX_KMS,
-                "vmax": VELOCITY_VMAX_KMS,
+                "vmin": -v_cap_kms,
+                "vmax": v_cap_kms,
                 "cmap": "tng_vel",
+                "proj": {
+                    "kind": "weighted_mean",
+                    "weight": "rho",
+                    "units": "km/s",
+                    "vmin": -v_cap_kms,
+                    "vmax": v_cap_kms
+                },
+                "cubes": cubes
+            }),
+        );
+    }
+    for (skey, comp) in [("sigvx", "x"), ("sigvy", "y"), ("sigvz", "z")] {
+        let mut cubes = serde_json::Map::new();
+        for i in 0..MULTILEVEL_HALF_FRACTIONS.len() {
+            let lvl = format!("L{i}");
+            cubes.insert(
+                lvl.clone(),
+                serde_json::json!({
+                    "vmin": 0.0,
+                    "vmax": v_cap_kms,
+                    "raw_bytes": raw_gas_bytes,
+                    "gz": {
+                        "path": format!("gas/{lvl}/{skey}.u8.gz{query_suffix}")
+                    }
+                }),
+            );
+        }
+        gas_fields.insert(
+            skey.to_string(),
+            serde_json::json!({
+                "label": skey,
+                "units": "km/s",
+                "kind": "velocity_dispersion",
+                "encoding": "linear",
+                "component": comp,
+                "frame": "disk",
+                "vmin": 0.0,
+                "vmax": v_cap_kms,
+                "cmap": "inferno",
                 "cubes": cubes
             }),
         );
@@ -832,7 +934,7 @@ pub async fn manifest_v2_handler(
                     "components": ["vx", "vy", "vz"],
                     "units": "km/s",
                     "frame": "disk",
-                    "V": VELOCITY_VMAX_KMS
+                    "V": v_cap_kms
                 }
             }
         },
@@ -911,7 +1013,12 @@ fn compute_local_viz_stretch_bounds(
         return None;
     }
     if field.is_linear_velocity() {
-        return Some((-VELOCITY_VMAX_KMS as f32, VELOCITY_VMAX_KMS as f32));
+        let v_cap = data_driven_velocity_cap_kms(snapshot) as f32;
+        return Some((-v_cap, v_cap));
+    }
+    if field.is_velocity_dispersion() {
+        let v_cap = data_driven_velocity_cap_kms(snapshot) as f32;
+        return Some((0.0, v_cap));
     }
     let manifest_bounds =
         field_spec_by_key(canonical_key).map(|spec| (spec.vmin as f32, spec.vmax as f32));
@@ -979,7 +1086,8 @@ fn compute_single_level_gz(
     let half_width_kpc = (loaded.snapshot.meta.view_extent_kpc() * 0.5).max(1.0);
     let is_stars = field == VolumeField::StarsGri;
     let is_vel = field.is_linear_velocity();
-    let effective_stretch = if is_stars || is_vel {
+    let is_sig = field.is_velocity_dispersion();
+    let effective_stretch = if is_stars || is_vel || is_sig {
         StretchMode::Manifest
     } else {
         stretch
@@ -987,7 +1095,11 @@ fn compute_single_level_gz(
     let fixed_gas_bounds = if is_stars {
         None
     } else if is_vel {
-        Some((-VELOCITY_VMAX_KMS as f32, VELOCITY_VMAX_KMS as f32))
+        let v_cap = data_driven_velocity_cap_kms(&loaded.snapshot) as f32;
+        Some((-v_cap, v_cap))
+    } else if is_sig {
+        let v_cap = data_driven_velocity_cap_kms(&loaded.snapshot) as f32;
+        Some((0.0, v_cap))
     } else {
         field_spec_by_key(canonical_key).map(|spec| (spec.vmin as f32, spec.vmax as f32))
     };
@@ -1486,7 +1598,7 @@ pub async fn gas_cube_handler(
         .as_deref()
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
-    let stretch_mode = if field == VolumeField::StarsGri || field.is_linear_velocity() {
+    let stretch_mode = if field == VolumeField::StarsGri || field.is_linear_encoding() {
         StretchMode::Manifest
     } else {
         requested_stretch
@@ -2193,6 +2305,85 @@ mod tests {
             b17, b23,
             "local-viz OVI cube must differ between c17-fg11 and c23-fg20 (no cache collision)"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn manifest_v2_exposes_rho_velsigma_oviii_pth_k_and_data_driven_velocity_cap() {
+        use http_body_util::BodyExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-local-viz-1496-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new("ui/dist", &tmp);
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+        // Inject cluster-scale velocities to verify u8 range is data-driven, not clipped to ±600 km/s.
+        snap.vz_kms[0] = 1400.0;
+        snap.vz_kms[1] = -1350.0;
+        let _ = state.load_snapshot_blocking(snap, "demo-cluster-vel".to_string());
+
+        let m_resp = manifest_v2_handler(
+            State(state.clone()),
+            Query(LocalVizQuery {
+                n: Some(16),
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size: None,
+                stretch: None,
+                model: None,
+            }),
+        )
+        .await;
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        let m_json: serde_json::Value =
+            serde_json::from_slice(&m_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+
+        let fields = m_json["gas"]["fields"].as_object().unwrap();
+        for key in [
+            "rho", "OVIII", "Pth", "K", "vx", "vy", "vz", "sigvx", "sigvy", "sigvz",
+        ] {
+            assert!(
+                fields.contains_key(key),
+                "manifest_v2.json must list gas.fields.{key}"
+            );
+        }
+        let vx_vmax = fields["vx"]["vmax"].as_f64().unwrap();
+        let vx_vmin = fields["vx"]["vmin"].as_f64().unwrap();
+        assert!(
+            vx_vmax >= 1450.0 && (vx_vmin + vx_vmax).abs() < 1e-6,
+            "velocity u8 range must be data-driven around cluster velocity, got [{vx_vmin}, {vx_vmax}]"
+        );
+        assert_eq!(fields["sigvz"]["encoding"].as_str(), Some("linear"));
+        assert_eq!(fields["sigvz"]["vmin"].as_f64(), Some(0.0));
+        assert_eq!(fields["sigvz"]["vmax"].as_f64(), Some(vx_vmax));
+
+        // Verify all new cubes are served cleanly by gas_cube_handler
+        for fname in ["rho.u8.gz", "OVIII.u8.gz", "Pth.u8.gz", "K.u8.gz", "sigvz.u8.gz"] {
+            let r = gas_cube_handler(
+                State(state.clone()),
+                AxumPath(("L0".to_string(), fname.to_string())),
+                Query(LocalVizQuery {
+                    n: Some(16),
+                    object_id: None,
+                    scale: None,
+                    suite: None,
+                    box_size: None,
+                    stretch: None,
+                    model: None,
+                }),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "failed to serve {fname}");
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            assert!(!body.is_empty(), "{fname} returned empty gzip payload");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

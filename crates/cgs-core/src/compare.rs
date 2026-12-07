@@ -64,10 +64,15 @@ pub enum CompareUnitFamily {
 impl CompareUnitFamily {
     pub fn from_volume_field(field: VolumeField) -> Self {
         match field {
-            VolumeField::NH | VolumeField::H2 | VolumeField::Ion(_) => Self::LogDensity,
+            VolumeField::NH | VolumeField::Rho | VolumeField::H2 | VolumeField::Ion(_) => Self::LogDensity,
             VolumeField::T => Self::LogTemperature,
             VolumeField::Z => Self::LogMetallicity,
-            VolumeField::Vx | VolumeField::Vy | VolumeField::Vz => Self::Velocity,
+            VolumeField::Vx
+            | VolumeField::Vy
+            | VolumeField::Vz
+            | VolumeField::SigVx
+            | VolumeField::SigVy
+            | VolumeField::SigVz => Self::Velocity,
             VolumeField::Pth => Self::LogPressure,
             VolumeField::K => Self::LogEntropy,
             VolumeField::EM => Self::LogEmissionMeasure,

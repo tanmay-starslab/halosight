@@ -177,10 +177,20 @@ export interface Map2DDescriptor {
   sliceIndex?: number;
   /** Optional honest provenance label (e.g. `Volume 256^3 Projection`, `Volume 256^3 Slice`). */
   volumeProvenance?: string;
-  /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), or 'none' (2D FITS without velocity axis). */
-  pvSource?: 'ifu' | 'snapshot' | 'none';
+  /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), 'hosted-cube' (hosted viz pack), or 'none' (no velocity data). */
+  pvSource?: 'ifu' | 'snapshot' | 'hosted-cube' | 'none';
   /** Shown instead of the FITS message when `pvSource === 'none'`. */
   pvNoneReason?: string;
+  /** Optional client-side PV extractor for hosted viz packs carrying `rho`, `v_los`, and `sigma_v` cubes. */
+  computeHostedPv?: (
+    slit: { x0: number; y0: number; x1: number; y1: number; width_px: number },
+    signal: AbortSignal,
+  ) => Promise<{
+    cube_name: string;
+    flux_unit: string;
+    pv: PvSlicePayload;
+    elapsed_ms: number;
+  }>;
   /** Optional backend query metadata for snapshot-derived PV extraction parity with /api/maps/render. */
   pvSnapshot?: {
     view: 'xy' | 'xz' | 'yz';
@@ -2621,6 +2631,7 @@ export class Observatory2DInspector {
       this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
     }
 
+    const isHostedCube = map.pvSource === 'hosted-cube' && typeof map.computeHostedPv === 'function';
     const isSnapshot = map.pvSource === 'snapshot' && Boolean(map.pvSnapshot);
     const payload = isSnapshot && map.pvSnapshot
       ? {
@@ -2660,19 +2671,38 @@ export class Observatory2DInspector {
         };
 
     try {
-      const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as {
+      let json: {
         cube_name: string;
         flux_unit: string;
         pv: PvSlicePayload;
         elapsed_ms: number;
       };
+      if (isHostedCube && map.computeHostedPv) {
+        json = await map.computeHostedPv(
+          {
+            x0: slit.x0,
+            y0: slit.y0,
+            x1: slit.x1,
+            y1: slit.y1,
+            width_px: slit.width_px,
+          },
+          controller.signal,
+        );
+      } else {
+        const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        json = (await res.json()) as {
+          cube_name: string;
+          flux_unit: string;
+          pv: PvSlicePayload;
+          elapsed_ms: number;
+        };
+      }
       if (this.destroyed || seq !== this.pvReqSeq) return;
       // A snapshot-mode cut must come from the object's own snapshot, never the server's built-in demo.
       if (isSnapshot && json.cube_name.startsWith('demo-')) throw new Error('PV needs a loaded snapshot or IFU cube');
