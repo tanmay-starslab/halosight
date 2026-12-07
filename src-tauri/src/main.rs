@@ -1188,12 +1188,8 @@ fn main() {
                         let _ = webview.opener().open_url(url.as_str(), None::<&str>);
                         return false;
                     }
-                    if webview.label() != "main"
-                        && !should_allow_popout_navigation(url, port, cfg!(debug_assertions))
-                    {
-                        return false;
-                    }
-                    true
+                    webview.label() == "main"
+                        || should_allow_popout_navigation(url, port, cfg!(debug_assertions))
                 })
                 .build(),
         );
