@@ -11,6 +11,7 @@
 //!   and reports `engine_mode: "upstream"` + `upstream_executed: true`.
 
 use crate::api_helpers::{bad_request, internal_error, script_candidates};
+use crate::backends_api::BackendExecutionMode;
 use crate::{resolve_python_executable, AppState};
 use axum::{
     extract::{Query, State},
@@ -259,9 +260,17 @@ pub async fn gizmo_fire_run_handler(
         None => None,
     };
 
-    let want_upstream = req
-        .prefer_upstream
-        .unwrap_or_else(|| upload_resolved.is_some());
+    let backend_pref = match state.backends.mode_for("gizmo-fire") {
+        BackendExecutionMode::Auto => state.backends.mode_for("gizmo_analysis"),
+        other => other,
+    };
+    let want_upstream = match backend_pref {
+        BackendExecutionMode::Preview => false,
+        BackendExecutionMode::Upstream => true,
+        BackendExecutionMode::Auto => req
+            .prefer_upstream
+            .unwrap_or_else(|| upload_resolved.is_some()),
+    };
     let core_req = req.core;
 
     let res = tokio::task::spawn_blocking(move || -> Result<GizmoFireResult, String> {
@@ -329,9 +338,31 @@ pub async fn gizmo_fire_run_handler(
                         payload.upstream_executed = true;
                         payload.upstream_version = Some(ver);
                     }
+                } else if backend_pref == BackendExecutionMode::Upstream {
+                    let reason = worker_val
+                        .get("warnings")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .or_else(|| worker_val.get("error").and_then(Value::as_str))
+                        .unwrap_or(
+                            "Backend execution mode for gizmo-fire is set to 'upstream', but gizmo_analysis is unavailable or requires an uploaded HDF5 snapshot.",
+                        );
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": reason })),
+                    )
+                        .into_response();
                 }
             }
             Err(msg) => {
+                if backend_pref == BackendExecutionMode::Upstream {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": msg })),
+                    )
+                        .into_response();
+                }
                 payload.warnings.push(msg);
             }
         }
@@ -658,5 +689,67 @@ printf '{{"engine_mode":"upstream","upstream_available":true,"env_group":"cgm","
         assert_eq!(run_val["summary"]["v_out_95_025rvir_kms"], 310.0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_gizmo_fire_honors_backend_execution_mode() {
+        let app = test_app();
+
+        // Preview mode must stay analytical_preview even with prefer_upstream=true
+        let set_preview = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "gizmo-fire", "mode": "preview" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(set_preview).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let run_preview = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/gizmo-fire/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset": "m12i_latte_mw", "prefer_upstream": true })
+                    .to_string(),
+            ))
+            .unwrap();
+        let resp_preview = app.clone().oneshot(run_preview).await.unwrap();
+        assert_eq!(resp_preview.status(), StatusCode::OK);
+        let val_preview: serde_json::Value = serde_json::from_slice(
+            &resp_preview.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(val_preview["engine_mode"], "analytical_preview");
+        assert_eq!(val_preview["upstream_executed"], false);
+
+        // Upstream mode without an uploaded HDF5 snapshot (or missing gizmo_analysis) must return 503
+        let set_upstream = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "gizmo-fire", "mode": "upstream" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(set_upstream).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let run_upstream = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/gizmo-fire/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset": "m12i_latte_mw" }).to_string(),
+            ))
+            .unwrap();
+        let resp_upstream = app.oneshot(run_upstream).await.unwrap();
+        assert_eq!(resp_upstream.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

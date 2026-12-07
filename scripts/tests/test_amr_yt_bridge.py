@@ -326,10 +326,26 @@ class AmrCellsFromYtTest(unittest.TestCase):
         raw = buf_c.getvalue()
         flags_c = struct.unpack_from("<4sIQddddddII", raw)[10]
         self.assertTrue(flags_c & bridge.CGS1_FLAG_COSMOLOGY)
-        h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - 24)
+        trailing_after_cosmo = 0
+        if flags_c & bridge.CGS1_FLAG_VSYS:
+            trailing_after_cosmo += 24
+        if flags_c & bridge.CGS1_FLAG_FILE_BASIS:
+            trailing_after_cosmo += 72
+        if flags_c & bridge.CGS1_FLAG_PERIODIC_ORIGIN:
+            trailing_after_cosmo += 24
+        if flags_c & bridge.CGS1_FLAG_CROP_RADIUS:
+            trailing_after_cosmo += 8
+        cosmo_offset = len(raw) - trailing_after_cosmo - 24
+        h0, om, ol = struct.unpack_from("<3d", raw, cosmo_offset)
         self.assertAlmostEqual(h0, 67.74, places=4)
         self.assertAlmostEqual(om, 0.3089, places=6)
         self.assertAlmostEqual(ol, 0.6911, places=6)
+        if flags_c & bridge.CGS1_FLAG_PERIODIC_ORIGIN:
+            po_offset = len(raw) - (8 if (flags_c & bridge.CGS1_FLAG_CROP_RADIUS) else 0) - 24
+            ox, oy, oz = struct.unpack_from("<3d", raw, po_offset)
+            self.assertAlmostEqual(ox, -40.0, places=4)
+            self.assertAlmostEqual(oy, -40.0, places=4)
+            self.assertAlmostEqual(oz, -40.0, places=4)
 
     def test_periodic_wrapped_and_negative_bbox_queries(self):
         ds, _ = self._uniform_ds()
