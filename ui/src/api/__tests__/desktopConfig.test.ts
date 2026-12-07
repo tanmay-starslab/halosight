@@ -268,6 +268,8 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     };
     assert.deepEqual(popoutCap.windows, ['main-created-*']);
     assert.deepEqual(popoutCap.permissions, [
+      'core:event:allow-listen',
+      'core:event:allow-unlisten',
       'allow-get-embedded-server-config',
       { identifier: 'opener:allow-open-url', allow: [{ url: 'https://*' }] },
     ]);
@@ -516,10 +518,14 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     // WebKitGTK: MediaStream is off by default and permission requests are denied unless handled.
     const mainRs = readFileSync(join(tauriDir, 'src/main.rs'), 'utf8');
     assert.match(mainRs, /set_enable_media_stream\(true\)/);
-    // Camera only for the app's own origins (is_app_origin, unit-tested in main.rs); microphone always denied.
+    // Camera only for the app's own origins (is_app_origin + decide_permission_response, unit-tested in main.rs); microphone always denied.
     assert.match(
       mainRs,
-      /PermissionKind::Camera\s+if webview\.url\(\)\.is_ok_and\(\|u\| \{\s*is_app_origin\(&u, embedded_server_port\(&webview\), cfg!\(debug_assertions\)\)\s*\}\) =>\s*\{\s*PermissionResponse::Allow/,
+      /PermissionKind::Camera\s+if current_url\.is_some_and\(\|u\| is_app_origin\(u, server_port, dev\)\) =>\s*\{\s*PermissionResponse::Allow/,
+    );
+    assert.match(
+      mainRs,
+      /decide_permission_response\(\s*kind,\s*current_url\.as_ref\(\),\s*embedded_server_port\(&webview\),\s*cfg!\(debug_assertions\),\s*\)/,
     );
     assert.match(mainRs, /PermissionKind::Microphone => PermissionResponse::Deny/);
     assert.doesNotMatch(mainRs, /PermissionKind::Microphone => (tauri::webview::)?PermissionResponse::Allow/);
