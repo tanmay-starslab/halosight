@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  22 toolkits (`camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galapy`, `galax`, `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `phoebe`, `ppxf`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.
+  24 toolkits (`camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galapy`, `galax`, `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `msaexp`, `phoebe`, `pianistpy`, `ppxf`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -46,9 +46,9 @@ installed and are not verified.
 | lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
 | linetools | linetools 0.3.2 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | spec line_id | upstream (0.3.2) |
 | mesa | not installed | native Rust | none | - |
-| msaexp | msaexp 0.9.20 | native Rust | sed msaexp | upstream (0.9.20) |
+| msaexp | msaexp 0.9.20 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | sed msaexp | upstream (0.9.20) |
 | phoebe | phoebe 2.5.4 | upstream (2.5.4) / analytical_preview | none | - |
-| pianistpy | pianistpy 1.0.2 | native Rust | none | - |
+| pianistpy | pianistpy 1.0.2 | native Rust or upstream (when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`) | none | - |
 | powderday | not installed | native Rust | rt powderday | builtin_preview |
 | ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
 | prospector | astro-prospector 1.4.1 | native Rust | sed prospector | builtin_preview |
@@ -97,7 +97,9 @@ Endpoint upstream conditions:
 - halox: `upstream_halox (<ver>)` via `POST /api/toolkits/halox/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/halox_toolkit_api.rs`, `scripts/upstream_dynamics_worker.py`)
 - lenstronomy: `engine_used="upstream"` / `engine_mode="upstream"` via `POST /api/toolkits/lenstronomy/run` when `lenstronomy` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lenstronomy_toolkit_api.rs`)
 - linetools: `upstream_linetools (<ver>)` via `POST /api/toolkits/linetools/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/linetools_toolkit_api.rs`, `scripts/upstream_spec_worker.py`)
+- msaexp: `upstream_msaexp (<ver>)` via `POST /api/toolkits/msaexp/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/msaexp_toolkit_api.rs`, `scripts/upstream_sed_worker.py`)
 - phoebe: `engine_used="upstream_phoebe"` / `engine_mode="upstream"` via `POST /api/toolkits/phoebe/run` when `phoebe` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/phoebe_toolkit_api.rs`)
+- pianistpy: `upstream_pianistpy (<ver>)` via `POST /api/toolkits/pianistpy/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/pianistpy_toolkit_api.rs`, `scripts/upstream_pianistpy_worker.py`)
 - ppxf: `engine_mode="upstream"` via `POST /api/toolkits/ppxf/run` when `ppxf` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lib.rs`)
 - pyigm: `upstream_pyigm (<ver>)` via `POST /api/toolkits/pyigm/upstream` or `POST /api/toolkits/pyigm/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/pyigm_toolkit_api.rs`)
 - pyneb: `external_pyneb` when PyNeb is installed and mode is `external_pyneb` / `Upstream` (`crates/cgs-server/src/pyneb_toolkit_api.rs`)

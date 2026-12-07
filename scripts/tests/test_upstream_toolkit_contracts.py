@@ -325,6 +325,8 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "galpy-gala",
                 "halox",
                 "linetools",
+                "msaexp",
+                "pianistpy",
                 "voigtfit",
             ), (
                 f"{tid}: unexpected non-native-Rust endpoint claim in TOOLKIT_UPSTREAM_MATRIX.md"
@@ -494,6 +496,40 @@ def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
     assert callable(upstream_eazy_sextractor_worker.run_upstream_sep)
 
 
+def test_w155_msaexp_pianistpy_upstream_endpoint_wiring_and_workers() -> None:
+    """Verify Wave 155 real uv-managed upstream endpoint wiring for msaexp and pianistpy."""
+    import ast
+    import toolkit_upstream_matrix as tm
+
+    rows = _matrix_rows()
+    for tid in ("msaexp", "pianistpy"):
+        assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
+        assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    exec_ids = set(_parse_rust_str_slice(BACKENDS_API_RS, "UPSTREAM_EXEC_BACKENDS"))
+    assert "msaexp" in exec_ids
+    assert "pianistpy" in exec_ids
+
+    worker_path = SCRIPTS_DIR / "upstream_pianistpy_worker.py"
+    assert worker_path.is_file(), "Missing worker script upstream_pianistpy_worker.py"
+    ast.parse(worker_path.read_text(encoding="utf-8"))
+
+    server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
+    for filename, marker in (
+        ("msaexp_toolkit_api.rs", "upstream_sed_worker.py"),
+        ("pianistpy_toolkit_api.rs", "upstream_pianistpy_worker.py"),
+    ):
+        text = (server_src / filename).read_text(encoding="utf-8")
+        assert "prefer_upstream_from_request" in text, f"{filename} missing prefer_upstream_from_request"
+        assert "run_managed_python_worker_value" in text, f"{filename} missing run_managed_python_worker_value"
+        assert marker in text, f"{filename} missing upstream marker {marker!r}"
+
+    import upstream_pianistpy_worker
+
+    assert callable(upstream_pianistpy_worker.run_upstream_pianistpy)
+    assert upstream_pianistpy_worker.run_upstream_pianistpy({"mass_msun": -1.0})["ok"] is False
+
+
 def test_w155_galapy_galax_real_upstream_wiring_and_worker() -> None:
     """Verify Wave 155 real uv-managed upstream endpoint wiring for galapy and galax."""
     import ast
@@ -503,6 +539,10 @@ def test_w155_galapy_galax_real_upstream_wiring_and_worker() -> None:
     for tid in ("galapy", "galax"):
         assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
         assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    exec_ids = set(_parse_rust_str_slice(BACKENDS_API_RS, "UPSTREAM_EXEC_BACKENDS"))
+    assert "galapy" in exec_ids
+    assert "galax" in exec_ids
 
     worker_path = SCRIPTS_DIR / "upstream_galapy_worker.py"
     assert worker_path.is_file(), "Missing worker script upstream_galapy_worker.py"
