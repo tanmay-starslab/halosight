@@ -2750,6 +2750,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "alpha_sync",
             "q_ir_offset",
             "include_igm",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "galax" => Some(&[
             "preset_id",
@@ -2760,6 +2762,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "n_steps",
             "stream",
             "compute_gradients",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "galfit" => Some(&[
             "preset",
