@@ -326,10 +326,24 @@ class AmrCellsFromYtTest(unittest.TestCase):
         raw = buf_c.getvalue()
         flags_c = struct.unpack_from("<4sIQddddddII", raw)[10]
         self.assertTrue(flags_c & bridge.CGS1_FLAG_COSMOLOGY)
-        h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - 24)
+        self.assertTrue(flags_c & bridge.CGS1_FLAG_PERIODIC_ORIGIN)
+        # CGS1 v4 trailer order (matches crates/cgs-core/src/snapshot.rs):
+        # cosmology (24B), vsys (24B), file_to_local_basis (72B),
+        # periodic_origin_kpc (24B), crop_radius_kpc (8B).
+        post_cosmo_bytes = (
+            (24 if (flags_c & bridge.CGS1_FLAG_VSYS) else 0)
+            + (72 if (flags_c & bridge.CGS1_FLAG_FILE_BASIS) else 0)
+            + (24 if (flags_c & bridge.CGS1_FLAG_PERIODIC_ORIGIN) else 0)
+            + (8 if (flags_c & bridge.CGS1_FLAG_CROP_RADIUS) else 0)
+        )
+        h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - post_cosmo_bytes - 24)
         self.assertAlmostEqual(h0, 67.74, places=4)
         self.assertAlmostEqual(om, 0.3089, places=6)
         self.assertAlmostEqual(ol, 0.6911, places=6)
+        ox, oy, oz = struct.unpack_from("<3d", raw, len(raw) - 24)
+        self.assertAlmostEqual(ox, -40.0, places=6)
+        self.assertAlmostEqual(oy, -40.0, places=6)
+        self.assertAlmostEqual(oz, -40.0, places=6)
 
     def test_periodic_wrapped_and_negative_bbox_queries(self):
         ds, _ = self._uniform_ds()
