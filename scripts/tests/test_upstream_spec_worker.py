@@ -1025,3 +1025,13 @@ def test_r14_aodm_executes_installed_rbcodes_upstream_and_exports_v3_script(monk
     assert "f0=" not in out["python_script"]
     assert "from rbcodes.IGM" not in out["python_script"]
 
+
+def test_extract_arrays_replaces_nonpositive_continuum() -> None:
+    """Zero or negative continuum values must not survive into flux / continuum normalization."""
+    wave = [1210.0 + 0.5 * i for i in range(20)]
+    flux = [1.0 for _ in range(20)]
+    cont = [1.0] * 10 + [0.0] + [-0.5] + [1.0] * 8
+    _, _, _, clean_cont = usw._extract_arrays({"wave_a": wave, "flux": flux, "continuum": cont})
+    assert np.all(np.isfinite(clean_cont))
+    assert np.all(clean_cont > 0.0)
+

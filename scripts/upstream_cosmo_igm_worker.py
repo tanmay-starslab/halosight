@@ -1339,22 +1339,28 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     cddf_model = str(req.get("cddf_model", "prochaska2014")).strip().lower()
     if cddf_model not in ("prochaska2014", "inoue2014", "double_power_law"):
         cddf_model = "prochaska2014"
-    z = float(req.get("redshift", 2.4))
-    log_min = float(req.get("log_nhi_min", 12.0))
-    log_max = float(req.get("log_nhi_max", 22.0))
-    n_cddf_bins = int(min(max(int(req.get("n_cddf_bins", 80)), 16), 200))
-    gamma_z = float(req.get("gamma_z", 1.5))
-    dpl_log_n_star = float(req.get("dpl_log_n_star", 20.5))
-    dpl_beta_1 = float(req.get("dpl_beta_1", 1.25))
-    dpl_beta_2 = float(req.get("dpl_beta_2", 2.65))
-    z_min = float(req.get("z_min", 0.0))
-    z_max = float(req.get("z_max", 5.5))
-    n_z_bins = int(min(max(int(req.get("n_z_bins", 56)), 12), 120))
-    r_vir_kpc = float(req.get("r_vir_kpc", 160.0))
-    log_mstar = float(req.get("log_mstar", 10.4))
-    log_nhi_threshold = float(req.get("log_nhi_threshold", 14.5))
+    z = _parse_bounded_float("pyigm", req, "redshift", 2.4, 0.0, 12.0)
+    log_min = _parse_bounded_float("pyigm", req, "log_nhi_min", 12.0, 10.0, 22.0)
+    log_max = _parse_bounded_float("pyigm", req, "log_nhi_max", 22.0, 12.0, 24.0)
+    if log_max - log_min < 0.5:
+        fail("pyigm", "log_nhi_max must exceed log_nhi_min by at least 0.5 dex", code=2)
+    n_cddf_bins = _parse_bounded_int("pyigm", req, "n_cddf_bins", 80, 16, 200)
+    gamma_z = _parse_bounded_float("pyigm", req, "gamma_z", 1.5, -2.0, 6.0)
+    dpl_log_n_star = _parse_bounded_float("pyigm", req, "dpl_log_n_star", 20.5, 17.0, 22.5)
+    dpl_beta_1 = _parse_bounded_float("pyigm", req, "dpl_beta_1", 1.25, 0.2, 4.0)
+    dpl_beta_2 = _parse_bounded_float("pyigm", req, "dpl_beta_2", 2.65, 0.5, 6.0)
+    if dpl_beta_2 <= dpl_beta_1:
+        fail("pyigm", "dpl_beta_2 must be strictly greater than dpl_beta_1", code=2)
+    z_min = _parse_bounded_float("pyigm", req, "z_min", 0.0, 0.0, 10.0)
+    z_max = _parse_bounded_float("pyigm", req, "z_max", 5.5, 0.1, 12.0)
+    if z_max <= z_min:
+        fail("pyigm", "z_max must be strictly greater than z_min", code=2)
+    n_z_bins = _parse_bounded_int("pyigm", req, "n_z_bins", 56, 12, 120)
+    r_vir_kpc = _parse_bounded_float("pyigm", req, "r_vir_kpc", 160.0, 10.0, 1500.0)
+    log_mstar = _parse_bounded_float("pyigm", req, "log_mstar", 10.4, 6.0, 13.0)
+    log_nhi_threshold = _parse_bounded_float("pyigm", req, "log_nhi_threshold", 14.5, 11.0, 22.0)
     galaxy_population = str(req.get("galaxy_population", "star_forming"))
-    n_cgm_bins = int(min(max(int(req.get("n_cgm_bins", 40)), 12), 100))
+    n_cgm_bins = _parse_bounded_int("pyigm", req, "n_cgm_bins", 40, 12, 100)
 
     # Instantiate real upstream pyigm FNModel
     fn_default = None
@@ -1492,43 +1498,34 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     uploaded_rows = req.get("uploaded_rows") or []
     uploaded_results: list[dict[str, Any]] = []
     above_thresh_count = 0
+    def _row_num(row_obj: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+        for key in keys:
+            raw_v = row_obj.get(key)
+            if isinstance(raw_v, bool) or raw_v is None:
+                continue
+            try:
+                v = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(v):
+                return v
+        return None
+
     if isinstance(uploaded_rows, list) and uploaded_rows:
         for row in uploaded_rows[:250]:
             if not isinstance(row, dict):
                 continue
-            log_nhi_val: float | None = None
-            for key in ("log_nhi", "logN", "log_N", "log_N_HI", "lognhi", "NHI", "nhi"):
-                raw_v = row.get(key)
-                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
-                    v = float(raw_v)
-                    if v > 30.0:
-                        v = math.log10(v)
-                    log_nhi_val = v
-                    break
-            row_z = z
-            for key in ("z", "redshift", "z_abs"):
-                raw_v = row.get(key)
-                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
-                    row_z = float(raw_v)
-                    break
-            r_over_rvir_val: float | None = None
-            for key in ("r_over_rvir", "rho_over_rvir", "impact_rvir"):
-                raw_v = row.get(key)
-                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
-                    r_over_rvir_val = float(raw_v)
-                    break
-            if r_over_rvir_val is None:
-                for key in ("r_kpc", "rho_kpc", "impact_kpc"):
-                    raw_v = row.get(key)
-                    if isinstance(raw_v, (int, float)) and math.isfinite(raw_v) and r_vir_kpc > 0:
-                        r_over_rvir_val = float(raw_v) / r_vir_kpc
-                        break
-            obs_log_f: float | None = None
-            for key in ("log_f_nx", "log_f", "log_fN"):
-                raw_v = row.get(key)
-                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
-                    obs_log_f = float(raw_v)
-                    break
+            log_nhi_val = _row_num(row, ("log_nhi", "logN", "log_N", "log_N_HI", "lognhi", "NHI", "nhi"))
+            if log_nhi_val is not None and log_nhi_val > 30.0:
+                log_nhi_val = math.log10(log_nhi_val)
+            row_z_parsed = _row_num(row, ("z", "redshift", "z_abs"))
+            row_z = row_z_parsed if (row_z_parsed is not None and 0.0 <= row_z_parsed <= 12.0) else z
+            r_over_rvir_val = _row_num(row, ("r_over_rvir", "rho_over_rvir", "impact_rvir"))
+            if r_over_rvir_val is None and r_vir_kpc > 0:
+                r_kpc_val = _row_num(row, ("r_kpc", "rho_kpc", "impact_kpc"))
+                if r_kpc_val is not None:
+                    r_over_rvir_val = r_kpc_val / r_vir_kpc
+            obs_log_f = _row_num(row, ("log_f_nx", "log_f", "log_fN"))
             if log_nhi_val is None and r_over_rvir_val is None:
                 continue
             entry: dict[str, Any] = {"z": row_z}

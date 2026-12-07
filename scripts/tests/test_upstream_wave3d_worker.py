@@ -712,3 +712,49 @@ def test_pynbody_real_upstream_when_installed():
         assert out["result"]["input_source"] == "uploaded_table"
         assert out["result"]["center_shift_kpc"] > 500.0
         assert out["result"]["alignment"] == "principal_axes"
+
+
+def test_linetools_worker_rejects_inverted_velocity_window(monkeypatch) -> None:
+    """_run_linetools honors v_int_min_kms/v_int_max_kms and rejects v_min >= v_max cleanly."""
+    import importlib.util
+    import types
+    import pytest
+
+    spec = importlib.util.spec_from_file_location("upstream_wave3d_worker_lt_test", WORKER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    astropy_mod = types.ModuleType("astropy")
+    astropy_units = types.ModuleType("astropy.units")
+    lt_mod = types.ModuleType("linetools")
+    lt_lists = types.ModuleType("linetools.lists")
+    lt_linelist = types.ModuleType("linetools.lists.linelist")
+    lt_linelist.LineList = object
+    lt_spectra = types.ModuleType("linetools.spectra")
+    lt_xspec = types.ModuleType("linetools.spectra.xspectrum1d")
+    lt_xspec.XSpectrum1D = object
+    lt_sline = types.ModuleType("linetools.spectralline")
+    lt_sline.AbsLine = object
+
+    for name, fake in [
+        ("astropy", astropy_mod),
+        ("astropy.units", astropy_units),
+        ("linetools", lt_mod),
+        ("linetools.lists", lt_lists),
+        ("linetools.lists.linelist", lt_linelist),
+        ("linetools.spectra", lt_spectra),
+        ("linetools.spectra.xspectrum1d", lt_xspec),
+        ("linetools.spectralline", lt_sline),
+    ]:
+        monkeypatch.setitem(sys.modules, name, fake)
+
+    with pytest.raises(ValueError, match="strictly less than"):
+        mod._run_linetools(
+            {
+                "preset_id": "cos_halos_lstar",
+                "v_int_min_kms": 120.0,
+                "v_int_max_kms": -120.0,
+            },
+            None,
+        )
