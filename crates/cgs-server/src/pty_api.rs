@@ -255,7 +255,7 @@ pub async fn pty_ws_handler(
 /// Maximum queued stdin frames buffered between the WebSocket and PTY writer thread.
 pub const PTY_INPUT_QUEUE_CAP: usize = 64;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn enqueue_pty_input(
     tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
     bytes: Vec<u8>,
