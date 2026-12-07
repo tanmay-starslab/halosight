@@ -361,7 +361,7 @@ fn rust_fallback_inspect(filename: &str, bytes: &[u8], max_rows: usize) -> Value
     })
 }
 
-async fn run_wave3d_worker(
+pub(crate) async fn run_wave3d_worker(
     state: &AppState,
     toolkit: &str,
     mode: &str,
