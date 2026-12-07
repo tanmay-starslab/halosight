@@ -971,6 +971,30 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "executable": True,
         "input_schema": {"type": "object", "properties": {}},
     },
+    "halosight_health": {
+        "name": "halosight_health",
+        "title": "HaloSight Server Health & Snapshot Status",
+        "description": (
+            "Query HaloSight server health, engine version, loaded snapshot summary, "
+            "and subsystem readiness via GET /api/health."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_obs_surveys": {
+        "name": "halosight_obs_surveys",
+        "title": "List Observational Surveys",
+        "description": (
+            "List all built-in and custom CGM/IGM observational surveys (e.g., COS-Halos, "
+            "CUBS, CASBaH) and valid survey_id identifiers for obs_crossmatch via GET /api/obs/surveys."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
     "halosight_orchestrator_templates": {
         "name": "halosight_orchestrator_templates",
         "description": (
@@ -981,6 +1005,135 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "requires_confirmation": False,
         "executable": True,
         "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_orchestrator_dags": {
+        "name": "halosight_orchestrator_dags",
+        "title": "List Agent Orchestrator DAGs",
+        "description": (
+            "List active and completed Agent Orchestrator scientific workflow DAGs "
+            "and their node execution states via GET /api/orchestrator/dags."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_orchestrator_dag_create": {
+        "name": "halosight_orchestrator_dag_create",
+        "title": "Create Agent Orchestrator DAG",
+        "description": (
+            "Create a new multi-step Agent Orchestrator workflow DAG from a template_id "
+            "or custom nodes/edges via POST /api/orchestrator/dags."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "template_id": {"type": "string", "description": "Optional curated DAG template ID from halosight_orchestrator_templates."},
+                "name": {"type": "string", "description": "Optional human-readable DAG title."},
+                "description": {"type": "string", "description": "Optional DAG description."},
+                "execution_mode": {"type": "string", "description": "Optional execution mode (e.g., live_local, dry_run)."},
+                "nodes": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Custom DAG node specs when not using template_id.",
+                },
+                "edges": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Custom directed dependency edges between node IDs.",
+                },
+                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/orchestrator/dags."},
+            },
+            "anyOf": [
+                {"required": ["template_id"]},
+                {"required": ["nodes"]},
+                {"required": ["payload"]},
+            ],
+        },
+    },
+    "halosight_orchestrator_dag_run": {
+        "name": "halosight_orchestrator_dag_run",
+        "title": "Run Agent Orchestrator DAG",
+        "description": (
+            "Execute or resume an Agent Orchestrator workflow DAG up to completion or the next "
+            "approval gate via POST /api/orchestrator/dags/{dag_id}/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "dag_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "description": "Identifier of the Agent Orchestrator DAG to run.",
+                },
+            },
+            "required": ["dag_id"],
+        },
+    },
+    "halosight_orchestrator_dag_approve": {
+        "name": "halosight_orchestrator_dag_approve",
+        "title": "Approve or Reject DAG Node",
+        "description": (
+            "Approve or reject an awaiting_approval node in an Agent Orchestrator DAG via "
+            "POST /api/orchestrator/dags/{dag_id}/nodes/{node_id}/approve."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "dag_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "description": "Identifier of the Agent Orchestrator DAG.",
+                },
+                "node_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "description": "Identifier of the DAG node awaiting approval.",
+                },
+                "approved": {
+                    "type": "boolean",
+                    "description": "Explicit boolean decision: true to approve and execute, false to reject.",
+                },
+                "note": {"type": "string", "description": "Optional reviewer rationale note."},
+                "decided_by": {"type": "string", "description": "Optional approver identity."},
+                "auto_resume": {
+                    "type": "boolean",
+                    "description": "Whether to automatically resume downstream DAG nodes after approval (default true).",
+                },
+            },
+            "required": ["dag_id", "node_id", "approved"],
+        },
+    },
+    "halosight_orchestrator_dag_cancel": {
+        "name": "halosight_orchestrator_dag_cancel",
+        "title": "Cancel Agent Orchestrator DAG",
+        "description": (
+            "Cancel a running or paused Agent Orchestrator workflow DAG via "
+            "POST /api/orchestrator/dags/{dag_id}/cancel."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "dag_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "description": "Identifier of the Agent Orchestrator DAG to cancel.",
+                },
+            },
+            "required": ["dag_id"],
+        },
     },
     "halosight_yt_workbench_status": {
         "name": "halosight_yt_workbench_status",
@@ -1620,10 +1773,22 @@ def _convert_manifest_tool(spec: Dict[str, Any], policy: str = "auto_readonly") 
                 "description": "Set to true to explicitly confirm execution when required by server policy.",
             },
         )
+    read_only = bool(spec.get("read_only", True))
+    requires_confirmation = bool(spec.get("requires_confirmation", False))
+    annotations: Dict[str, Any] = {
+        "readOnlyHint": read_only,
+        "destructiveHint": (not read_only) and requires_confirmation,
+        "idempotentHint": read_only,
+        "openWorldHint": False,
+    }
+    title = spec.get("title")
+    if isinstance(title, str) and title.strip():
+        annotations["title"] = title.strip()
     return {
         "name": str(spec.get("name", "")),
         "description": str(spec.get("description") or spec.get("title") or ""),
         "inputSchema": schema,
+        "annotations": annotations,
     }
 
 
@@ -1998,9 +2163,10 @@ class CgsMcpServer:
             except Exception as exc:  # noqa: BLE001
                 return self._err(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
 
-            is_error = status >= 400 or not body.get("ok", status < 400)
+            structured_body = body if isinstance(body, dict) else {"result": body}
+            is_error = status >= 400 or (isinstance(body, dict) and not body.get("ok", status < 400))
             try:
-                text = _json_dumps_strict(body, indent=2, sort_keys=False)
+                text = _json_dumps_strict(structured_body, indent=2, sort_keys=False)
             except (TypeError, ValueError) as exc:
                 return self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Non-JSON-compliant tool response: {exc}")
             return self._ok(
@@ -2008,7 +2174,7 @@ class CgsMcpServer:
                 {
                     "content": [{"type": "text", "text": text}],
                     "isError": bool(is_error),
-                    "structuredContent": body,
+                    "structuredContent": structured_body,
                 },
             )
 
@@ -2277,9 +2443,12 @@ class CgsMcpServer:
             path = "/api/ai/tasks"
             payload = None
         elif tool_name in (
+            "halosight_health",
+            "halosight_obs_surveys",
             "halosight_backends_status",
             "halosight_cluster_status",
             "halosight_orchestrator_templates",
+            "halosight_orchestrator_dags",
             "halosight_yt_workbench_status",
             "halosight_upstream_spec_status",
             "halosight_upstream_rt_status",
@@ -2287,9 +2456,12 @@ class CgsMcpServer:
             "halosight_upstream_sed_status",
         ):
             readonly_phase_abc_routes: Dict[str, Tuple[str, Optional[str]]] = {
+                "halosight_health": ("/api/health", None),
+                "halosight_obs_surveys": ("/api/obs/surveys", None),
                 "halosight_backends_status": ("/api/backends/status", "true"),
                 "halosight_cluster_status": ("/api/cluster/status", None),
                 "halosight_orchestrator_templates": ("/api/orchestrator/templates", None),
+                "halosight_orchestrator_dags": ("/api/orchestrator/dags", None),
                 "halosight_yt_workbench_status": ("/api/yt-workbench/status", "1"),
                 "halosight_upstream_spec_status": ("/api/upstream-spec/status", "true"),
                 "halosight_upstream_rt_status": ("/api/upstream-rt/status", "true"),
@@ -2311,6 +2483,74 @@ class CgsMcpServer:
             else:
                 path = base_path
             payload = None
+        elif tool_name == "halosight_orchestrator_dag_create":
+            raw_payload = arguments.get("payload")
+            if raw_payload is not None:
+                if not isinstance(raw_payload, dict):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_orchestrator_dag_create 'payload' must be an object")
+                payload = dict(raw_payload)
+                for k, v in arguments.items():
+                    if k != "payload" and k not in payload:
+                        payload[k] = v
+            else:
+                payload = dict(arguments)
+            has_template = isinstance(payload.get("template_id"), str) and bool(payload["template_id"].strip())
+            has_nodes = isinstance(payload.get("nodes"), list) and len(payload["nodes"]) > 0
+            if not (has_template or has_nodes):
+                return self._err(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "halosight_orchestrator_dag_create requires non-empty 'template_id' or 'nodes'",
+                )
+            http_method = "POST"
+            path = "/api/orchestrator/dags"
+        elif tool_name == "halosight_orchestrator_dag_run":
+            try:
+                dag_id = validate_task_id(arguments.get("dag_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            http_method = "POST"
+            path = f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}/run"
+            payload = {}
+        elif tool_name == "halosight_orchestrator_dag_approve":
+            try:
+                dag_id = validate_task_id(arguments.get("dag_id"))
+                node_id = validate_task_id(arguments.get("node_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            approved_val = arguments.get("approved")
+            if not isinstance(approved_val, bool):
+                return self._err(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "halosight_orchestrator_dag_approve requires boolean 'approved'",
+                )
+            payload = {"approved": approved_val}
+            if "note" in arguments and arguments["note"] is not None:
+                payload["note"] = str(arguments["note"])
+            if "decided_by" in arguments and arguments["decided_by"] is not None:
+                payload["decided_by"] = str(arguments["decided_by"])
+            if "auto_resume" in arguments and arguments["auto_resume"] is not None:
+                if not isinstance(arguments["auto_resume"], bool):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_orchestrator_dag_approve 'auto_resume' must be a boolean",
+                    )
+                payload["auto_resume"] = arguments["auto_resume"]
+            http_method = "POST"
+            path = (
+                f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}"
+                f"/nodes/{urllib.parse.quote(node_id, safe='')}/approve"
+            )
+        elif tool_name == "halosight_orchestrator_dag_cancel":
+            try:
+                dag_id = validate_task_id(arguments.get("dag_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            http_method = "POST"
+            path = f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}/cancel"
+            payload = {}
         elif tool_name == "halosight_ai_task_cancel":
             try:
                 task_id = validate_task_id(arguments.get("task_id"))
@@ -2444,9 +2684,10 @@ class CgsMcpServer:
         except Exception as exc:  # noqa: BLE001
             return self._err(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
 
+        structured_body = body if isinstance(body, dict) else {"result": body}
         is_error = status >= 400 or (isinstance(body, dict) and body.get("ok") is False)
         try:
-            text = _json_dumps_strict(body, indent=2, sort_keys=False)
+            text = _json_dumps_strict(structured_body, indent=2, sort_keys=False)
         except (TypeError, ValueError) as exc:
             return self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Non-JSON-compliant bridge response: {exc}")
         return self._ok(
@@ -2454,7 +2695,7 @@ class CgsMcpServer:
             {
                 "content": [{"type": "text", "text": text}],
                 "isError": bool(is_error),
-                "structuredContent": body,
+                "structuredContent": structured_body,
             },
         )
 
@@ -2477,13 +2718,15 @@ class CgsMcpServer:
             try:
                 resp = self.handle_message(msg)
             except Exception as exc:  # noqa: BLE001
-                req_id = msg.get("id") if isinstance(msg, dict) else None
+                raw_id = msg.get("id") if isinstance(msg, dict) else None
+                req_id = raw_id if _is_valid_jsonrpc_id(raw_id) else None
                 resp = self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Internal MCP server error: {exc}")
             if resp is not None:
                 try:
                     encoded = _json_dumps_strict(resp)
                 except (TypeError, ValueError) as exc:
-                    req_id = msg.get("id") if isinstance(msg, dict) else None
+                    raw_id = msg.get("id") if isinstance(msg, dict) else None
+                    req_id = raw_id if _is_valid_jsonrpc_id(raw_id) else None
                     encoded = _json_dumps_strict(
                         self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Response serialization error: {exc}")
                     )

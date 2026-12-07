@@ -13,7 +13,7 @@ use axum::{
     Json,
 };
 use cgs_core::voigt_fit::{
-    build_demo_spectrum, compute_aod_profile, decode_base64, fit_voigt_lm,
+    build_demo_spectrum, compute_aod_profile, decode_base64, fit_voigt_lm_with_max_components,
     identify_lines_at_wavelength, normalize_continuum_nodes, parse_ascii_spectrum,
     parse_observed_spectrum, AodRequest, AtomicLineEntry, ContinuumNode, LineIdMatch,
     VoigtLmRequest, LINE_ID_CATALOG,
@@ -23,8 +23,19 @@ use std::time::Instant;
 
 /// `POST /api/voigt/fit` — Run damped Levenberg-Marquardt Voigt fitter (single or joint multiplet).
 pub async fn voigt_fit_handler(Json(req): Json<VoigtLmRequest>) -> Response {
+    voigt_fit_with_max_components(req, None).await
+}
+
+/// Shared Voigt fitter handler supporting an explicit `max_components` cap (`1..=12`).
+pub async fn voigt_fit_with_max_components(
+    req: VoigtLmRequest,
+    max_components: Option<usize>,
+) -> Response {
     let t0 = Instant::now();
-    let res = tokio::task::spawn_blocking(move || fit_voigt_lm(&req)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        fit_voigt_lm_with_max_components(&req, max_components)
+    })
+    .await;
     match res {
         Ok(Ok(fit)) => {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

@@ -284,3 +284,175 @@ def test_run_stdio_and_module_entrypoint_smoke() -> None:
     assert len(sub_lines) == 2
     assert sub_lines[0]["result"]["protocolVersion"] == mcp.MCP_PROTOCOL_VERSION
     assert sub_lines[1]["result"] == {}
+
+
+def test_mcp_tool_annotations_and_discovery_orchestrator_tools() -> None:
+    mock = _MockHttpClient(
+        {
+            ("GET", "http://127.0.0.1:8790/api/ai/tools"): (
+                200,
+                {
+                    "tools": [
+                        {
+                            "name": "raycast",
+                            "title": "Cast Sightline Ray",
+                            "description": "Cast ray.",
+                            "read_only": True,
+                            "requires_confirmation": False,
+                            "executable": True,
+                            "input_schema": {"type": "object", "properties": {}},
+                        },
+                        {
+                            "name": "envs_action",
+                            "title": "Manage Python Environment",
+                            "description": "Manage env.",
+                            "read_only": False,
+                            "requires_confirmation": True,
+                            "executable": True,
+                            "input_schema": {"type": "object", "properties": {}},
+                        },
+                    ]
+                },
+            ),
+            ("GET", "http://127.0.0.1:8790/api/health"): (200, {"ok": True, "status": "healthy"}),
+            ("GET", "http://127.0.0.1:8790/api/obs/surveys"): (200, {"surveys": [{"id": "cos_halos"}]}),
+            ("GET", "http://127.0.0.1:8790/api/orchestrator/dags"): (200, {"dags": []}),
+            ("POST", "http://127.0.0.1:8790/api/orchestrator/dags"): (201, {"dag": {"id": "dag-1"}}),
+            ("POST", "http://127.0.0.1:8790/api/orchestrator/dags/dag-1/run"): (200, {"dag": {"id": "dag-1", "status": "awaiting_approval"}}),
+            ("POST", "http://127.0.0.1:8790/api/orchestrator/dags/dag-1/nodes/n1/approve"): (200, {"dag": {"id": "dag-1", "status": "completed"}}),
+            ("POST", "http://127.0.0.1:8790/api/orchestrator/dags/dag-1/cancel"): (200, {"dag": {"id": "dag-1", "status": "cancelled"}}),
+        }
+    )
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=mock)
+
+    # Verify MCP annotations on tools/list
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert listed is not None
+    by_name = {t["name"]: t for t in listed["result"]["tools"]}
+    assert by_name["raycast"]["annotations"]["readOnlyHint"] is True
+    assert by_name["raycast"]["annotations"]["destructiveHint"] is False
+    assert by_name["raycast"]["annotations"]["title"] == "Cast Sightline Ray"
+    assert by_name["envs_action"]["annotations"]["readOnlyHint"] is False
+    assert by_name["envs_action"]["annotations"]["destructiveHint"] is True
+    assert by_name["halosight_health"]["annotations"]["readOnlyHint"] is True
+    assert by_name["halosight_orchestrator_dag_create"]["annotations"]["destructiveHint"] is True
+
+    # Read-only discovery tools run without confirmation under auto_readonly
+    for tool_name, expected_key in (
+        ("halosight_health", "status"),
+        ("halosight_obs_surveys", "surveys"),
+        ("halosight_orchestrator_dags", "dags"),
+    ):
+        resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": f"ro-{tool_name}", "method": "tools/call", "params": {"name": tool_name, "arguments": {}}}
+        )
+        assert resp is not None
+        assert resp["result"]["isError"] is False
+        assert expected_key in resp["result"]["structuredContent"]
+
+    # Mutating orchestrator tools require confirmation under auto_readonly
+    blocked = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "dag-blocked",
+            "method": "tools/call",
+            "params": {"name": "halosight_orchestrator_dag_create", "arguments": {"template_id": "cgm_survey"}},
+        }
+    )
+    assert blocked is not None
+    assert blocked["result"]["isError"] is True
+    assert blocked["result"]["structuredContent"]["requires_confirmation"] is True
+
+    # Confirmed DAG lifecycle: create -> run -> approve -> cancel
+    created = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "dag-create",
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_orchestrator_dag_create",
+                "arguments": {"template_id": "cgm_survey", "confirmed": True},
+            },
+        }
+    )
+    assert created is not None and created["result"]["isError"] is False
+    assert created["result"]["structuredContent"]["dag"]["id"] == "dag-1"
+
+    ran = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "dag-run",
+            "method": "tools/call",
+            "params": {"name": "halosight_orchestrator_dag_run", "arguments": {"dag_id": "dag-1", "confirmed": True}},
+        }
+    )
+    assert ran is not None and ran["result"]["isError"] is False
+
+    approved = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "dag-approve",
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_orchestrator_dag_approve",
+                "arguments": {"dag_id": "dag-1", "node_id": "n1", "approved": True, "note": "ok", "confirmed": True},
+            },
+        }
+    )
+    assert approved is not None and approved["result"]["isError"] is False
+
+    cancelled = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "dag-cancel",
+            "method": "tools/call",
+            "params": {"name": "halosight_orchestrator_dag_cancel", "arguments": {"dag_id": "dag-1", "confirmed": True}},
+        }
+    )
+    assert cancelled is not None and cancelled["result"]["isError"] is False
+
+    # Input validation on orchestrator tools
+    bad_approve = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "bad-approve",
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_orchestrator_dag_approve",
+                "arguments": {"dag_id": "dag-1", "node_id": "n1", "approved": "yes", "confirmed": True},
+            },
+        }
+    )
+    assert bad_approve is not None and bad_approve["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    bad_dag_id = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "bad-dag-id",
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_orchestrator_dag_run",
+                "arguments": {"dag_id": "../escape", "confirmed": True},
+            },
+        }
+    )
+    assert bad_dag_id is not None and bad_dag_id["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+
+def test_non_dict_http_body_and_invalid_id_in_stdio_exception() -> None:
+    def _list_http(
+        method: str,
+        url: str,
+        payload: Optional[Dict[str, Any]],
+        headers: Dict[str, str],
+        timeout_s: float,
+    ) -> Tuple[int, Any]:
+        return 200, ["ok"]
+
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=_list_http)
+    resp = server.handle_message(
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "raycast", "arguments": {}}}
+    )
+    assert resp is not None
+    assert resp["result"]["isError"] is False
+    assert resp["result"]["structuredContent"] == {"result": ["ok"]}

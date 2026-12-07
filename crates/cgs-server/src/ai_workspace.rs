@@ -287,6 +287,27 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "minimum": 1,
                             "maximum": 12,
                             "description": "Maximum number of Voigt velocity components to fit (1..=12)."
+                        },
+                        "resolving_power": {
+                            "type": "number",
+                            "minimum": 300.0,
+                            "maximum": 150000.0,
+                            "description": "Optional spectrograph resolving power R = lambda / FWHM for Gaussian LSF convolution."
+                        },
+                        "redshift": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "description": "Optional absorber redshift z."
+                        },
+                        "max_iterations": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Optional maximum Levenberg-Marquardt iterations."
+                        },
+                        "object_name": {
+                            "type": "string",
+                            "description": "Optional target or sightline label."
                         }
                     },
                     "required": ["ion", "velocity_kms", "flux"]
@@ -755,7 +776,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "additionalProperties": false,
                     "properties": {
                         "field": { "type": "string", "description": "Physical field (nH, T, Z, OVI, MgII, HI, CIV, Xray, Pth, K, EM, tcool, Mach)." },
-                        "grid_n": { "type": "integer", "minimum": 16, "maximum": 128, "description": "Cubic voxel resolution N (N^3)." },
+                        "grid_n": { "type": "integer", "minimum": 8, "maximum": 128, "description": "Cubic voxel resolution N (N^3)." },
                         "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Half-extent in kpc." },
                         "center_kpc": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Cube center [x,y,z] in kpc." },
                         "redshift": { "type": "number", "minimum": 0.0, "description": "Redshift override." },
@@ -4986,10 +5007,17 @@ fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastA
             "length_kpc": length_kpc,
         })
     };
-    if let Some(z) = args.get("redshift").and_then(Value::as_f64) {
+    if let Some(z_val) = args.get("redshift").filter(|v| !v.is_null()) {
+        let z = z_val
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| "redshift must be a finite number >= 0.0".to_string())?;
         ray_obj["redshift"] = json!(z);
     }
     let mut synth = cgs_core::voigt::SynthesisConfig::default();
+    if let Some(z) = ray_obj.get("redshift").and_then(Value::as_f64) {
+        synth.redshift = z;
+    }
     if let Some(snr) = args.get("snr").and_then(Value::as_f64) {
         synth.snr = Some(snr);
     }
@@ -5009,6 +5037,71 @@ fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastA
         }
     }
     serde_json::from_value(payload).map_err(|e| format!("Invalid raycast arguments: {e}"))
+}
+
+fn parse_raycast_ion_filter(args: &Value) -> Result<Option<Vec<&'static str>>, String> {
+    let Some(raw) = args.get("ions").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "raycast 'ions' must be an array of canonical ion names".to_string())?;
+    if arr.is_empty() {
+        return Ok(None);
+    }
+    let mut out: Vec<&'static str> = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("raycast 'ions[{idx}]' must be a non-empty string"))?;
+        let compact: String = s
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '_' | '-'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let canonical = match compact.as_str() {
+            "hi" | "h1" => "HI",
+            "oi" | "o1" => "OI",
+            "mgii" | "mg2" => "MgII",
+            "feii" | "fe2" => "FeII",
+            "siii" | "si2" => "SiII",
+            "cii" | "c2" => "CII",
+            "siiii" | "si3" => "SiIII",
+            "ciii" | "c3" => "CIII",
+            "siiv" | "si4" => "SiIV",
+            "civ" | "c4" => "CIV",
+            "nv" | "n5" => "NV",
+            "ovi" | "o6" => "OVI",
+            "neviii" | "ne8" => "NeVIII",
+            "ovii" | "o7" => "OVII",
+            "oviii" | "o8" => "OVIII",
+            "fexvii" | "fe17" => "FeXVII",
+            _ => {
+                return Err(format!(
+                    "Unknown ion '{s}' in raycast 'ions' (expected one of: HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII)"
+                ));
+            }
+        };
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn parse_voigt_max_components(args: &Value) -> Result<Option<usize>, String> {
+    let Some(raw) = args.get("max_components").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let n = raw
+        .as_u64()
+        .ok_or_else(|| "max_components must be an integer in 1..=12".to_string())?;
+    if !(1..=12).contains(&n) {
+        return Err(format!("max_components must be in 1..=12, got {n}"));
+    }
+    Ok(Some(n as usize))
 }
 
 fn build_voigt_request(args: &Value) -> Result<cgs_core::voigt_fit::VoigtLmRequest, String> {
@@ -5172,8 +5265,9 @@ pub async fn execute_scientific_tool(
 ) -> (StatusCode, Value, Option<AiArtifact>) {
     let mut created_artifact: Option<AiArtifact> = None;
     let (status, result_val): (StatusCode, Value) = match tool {
-        "raycast" => match build_raycast_request(args) {
-            Ok(ray_req) => {
+        "raycast" => match (parse_raycast_ion_filter(args), build_raycast_request(args)) {
+            (Err(msg), _) | (_, Err(msg)) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+            (Ok(ions_filter), Ok(ray_req)) => {
                 let ray_meta = json!({
                     "origin_kpc": ray_req.ray.origin_kpc,
                     "direction": ray_req.ray.direction,
@@ -5192,18 +5286,34 @@ pub async fn execute_scientific_tool(
                     attach_builtin_engine(&mut val);
                     if let Some(obj) = val.as_object_mut() {
                         obj.entry("ray".to_string()).or_insert(ray_meta);
+                        if let Some(ref allowed_ions) = ions_filter {
+                            if let Some(spectra) = obj.get_mut("spectra").and_then(Value::as_array_mut) {
+                                spectra.retain(|spec| {
+                                    spec.get("ion")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|ion| allowed_ions.contains(&ion))
+                                });
+                            }
+                            if let Some(absorbers) = obj.get_mut("absorbers").and_then(Value::as_array_mut) {
+                                absorbers.retain(|abs| {
+                                    abs.get("ion")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|ion| allowed_ions.contains(&ion))
+                                });
+                            }
+                            obj.insert("filtered_ions".to_string(), json!(allowed_ions));
+                        }
                     }
                 }
                 (st, val)
             }
-            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
         },
-        "voigt_fit" => match build_voigt_request(args) {
-            Ok(voigt_req) => {
-                let resp = crate::voigt_api::voigt_fit_handler(Json(voigt_req)).await;
+        "voigt_fit" => match (parse_voigt_max_components(args), build_voigt_request(args)) {
+            (Err(msg), _) | (_, Err(msg)) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+            (Ok(max_components), Ok(voigt_req)) => {
+                let resp = crate::voigt_api::voigt_fit_with_max_components(voigt_req, max_components).await;
                 decode_handler_response(resp).await
             }
-            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
         },
         "tng_spectra_catalog" => {
             let resp = crate::tng_spectra::tng_spectra_catalog_handler(State(state.clone()))
@@ -5373,6 +5483,106 @@ pub async fn execute_scientific_tool(
                         StatusCode::BAD_REQUEST,
                         json!({ "error": format!("Invalid export arguments: {err}") }),
                     ),
+                }
+            } else if matches!(fmt.as_str(), "csv" | "json") {
+                let vel_kms: Result<Vec<f64>, String> = args
+                    .get("vel_kms")
+                    .or_else(|| args.get("velocity_kms"))
+                    .and_then(|v| serde_json::from_value::<Vec<f64>>(v.clone()).ok())
+                    .ok_or_else(|| "export (csv/json) requires numeric 'vel_kms' array".to_string());
+                let flux: Result<Vec<f64>, String> = args
+                    .get("flux")
+                    .and_then(|v| serde_json::from_value::<Vec<f64>>(v.clone()).ok())
+                    .ok_or_else(|| "export (csv/json) requires numeric 'flux' array".to_string());
+                match (vel_kms, flux) {
+                    (Err(msg), _) | (_, Err(msg)) => {
+                        (StatusCode::BAD_REQUEST, json!({ "error": msg }))
+                    }
+                    (Ok(vel), Ok(flx)) => {
+                        if vel.len() < 2 || vel.len() != flx.len() {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                json!({ "error": "vel_kms and flux must have equal length >= 2" }),
+                            )
+                        } else if vel.len() > 65_536 {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                json!({ "error": "Spectrum length exceeds maximum 65536 pixels" }),
+                            )
+                        } else if !vel.iter().all(|v| v.is_finite())
+                            || !flx.iter().all(|v| v.is_finite())
+                        {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                json!({ "error": "vel_kms and flux must contain only finite numbers" }),
+                            )
+                        } else {
+                            let ion_label = args
+                                .get("ion")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("HI_1216");
+                            let error_arr: Vec<f64> = args
+                                .get("error")
+                                .or_else(|| args.get("flux_err"))
+                                .and_then(|v| serde_json::from_value::<Vec<f64>>(v.clone()).ok())
+                                .filter(|e| e.len() == vel.len() && e.iter().all(|x| x.is_finite()))
+                                .unwrap_or_default();
+                            let tau_arr: Vec<f64> = args
+                                .get("tau")
+                                .and_then(|v| serde_json::from_value::<Vec<f64>>(v.clone()).ok())
+                                .filter(|t| t.len() == vel.len() && t.iter().all(|x| x.is_finite()))
+                                .unwrap_or_default();
+                            let safe_ion: String = ion_label
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                                .take(32)
+                                .collect();
+                            let ion_tok = if safe_ion.is_empty() { "spectrum" } else { safe_ion.as_str() };
+                            if fmt == "csv" {
+                                let mut out = format!("# HaloSight 1D Spectrum Export\n# ion={ion_label}\nvel_kms,flux,error,tau\n");
+                                for i in 0..vel.len() {
+                                    let err_v = error_arr.get(i).copied().unwrap_or(0.0);
+                                    let tau_v = tau_arr.get(i).copied().unwrap_or(0.0);
+                                    out.push_str(&format!(
+                                        "{:.6},{:.8},{:.8},{:.8}\n",
+                                        vel[i], flx[i], err_v, tau_v
+                                    ));
+                                }
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "ok": true,
+                                        "format": "csv",
+                                        "content_type": "text/csv; charset=utf-8",
+                                        "filename": format!("cgs_{ion_tok}.csv"),
+                                        "ion": ion_label,
+                                        "rows": vel.len(),
+                                        "text": out,
+                                        "engine": builtin_engine_meta(),
+                                    }),
+                                )
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "ok": true,
+                                        "format": "json",
+                                        "content_type": "application/json",
+                                        "filename": format!("cgs_{ion_tok}.json"),
+                                        "ion": ion_label,
+                                        "rows": vel.len(),
+                                        "vel_kms": vel,
+                                        "flux": flx,
+                                        "error": error_arr,
+                                        "tau": tau_arr,
+                                        "engine": builtin_engine_meta(),
+                                    }),
+                                )
+                            }
+                        }
+                    }
                 }
             } else {
                 let mut export_args = args.clone();
@@ -15157,5 +15367,232 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_payload_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_w149_mcp_schema_and_handler_parity() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("w149-mcp")));
+
+        let open_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "path_or_preset": "demo-cgm", "num_cells": 2000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_resp.status(), StatusCode::OK);
+
+        // 1. raycast filters spectra when `ions` is provided and rejects invalid ions / negative redshift
+        let ray_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "raycast",
+                            "arguments": {
+                                "impact_kpc": 40.0,
+                                "redshift": 0.25,
+                                "ions": ["HI", "O VI"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ray_resp.status(), StatusCode::OK);
+        let ray_body = read_json(ray_resp).await;
+        assert_eq!(ray_body["ok"], true);
+        let spectra = ray_body["result"]["spectra"]
+            .as_array()
+            .expect("spectra array");
+        let got_ions: Vec<&str> = spectra
+            .iter()
+            .filter_map(|s| s["ion"].as_str())
+            .collect();
+        assert_eq!(got_ions, vec!["HI", "OVI"]);
+
+        let bad_ion_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "raycast",
+                            "arguments": { "impact_kpc": 40.0, "ions": ["UnobtainiumIX"] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ion_resp.status(), StatusCode::BAD_REQUEST);
+
+        let neg_z_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "raycast",
+                            "arguments": { "impact_kpc": 40.0, "redshift": -0.5 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(neg_z_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. voigt_fit honors max_components and rejects out-of-range values
+        let vel: Vec<f64> = (-120..=120).step_by(4).map(|v| v as f64).collect();
+        let flux: Vec<f64> = vel
+            .iter()
+            .map(|&v| {
+                let d1 = (-((v + 30.0) / 14.0).powi(2)).exp();
+                let d2 = (-((v - 35.0) / 14.0).powi(2)).exp();
+                (1.0 - 0.55 * d1 - 0.45 * d2).clamp(0.05, 1.0)
+            })
+            .collect();
+        let vf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "voigt_fit",
+                            "arguments": {
+                                "ion": "OVI",
+                                "velocity_kms": vel,
+                                "flux": flux,
+                                "max_components": 1
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vf_resp.status(), StatusCode::OK);
+        let vf_body = read_json(vf_resp).await;
+        assert_eq!(vf_body["ok"], true);
+        let comps = vf_body["result"]["components"]
+            .as_array()
+            .expect("components array");
+        assert_eq!(comps.len(), 1, "max_components=1 must cap auto-seeded components");
+
+        let bad_vf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "voigt_fit",
+                            "arguments": {
+                                "ion": "OVI",
+                                "velocity_kms": [-10.0, 0.0, 10.0],
+                                "flux": [1.0, 0.5, 1.0],
+                                "max_components": 99
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_vf_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. export supports csv and json formats advertised in its schema
+        for fmt in ["csv", "json"] {
+            let exp_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "tool": "export",
+                                "confirmed": true,
+                                "arguments": {
+                                    "format": fmt,
+                                    "ion": "OVI_1032",
+                                    "vel_kms": [-50.0, 0.0, 50.0],
+                                    "flux": [1.0, 0.6, 1.0]
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(exp_resp.status(), StatusCode::OK, "export format '{fmt}' must succeed");
+            let exp_body = read_json(exp_resp).await;
+            assert_eq!(exp_body["ok"], true);
+            assert_eq!(exp_body["result"]["format"], fmt);
+            assert_eq!(exp_body["result"]["rows"], 3);
+        }
+
+        // 4. field_map accepts `sz_y` documented in its schema
+        let sz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "field_map",
+                            "arguments": { "field": "sz_y", "resolution": 32 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sz_resp.status(), StatusCode::OK);
+        let sz_body = read_json(sz_resp).await;
+        assert_eq!(sz_body["ok"], true);
+
+        // 5. export_fits_cube schema minimum matches fits_export_api (8)
+        let manifest = build_tools_manifest();
+        let cube = manifest
+            .tools
+            .iter()
+            .find(|t| t.name == "export_fits_cube")
+            .expect("export_fits_cube tool");
+        assert_eq!(cube.input_schema["properties"]["grid_n"]["minimum"], 8);
     }
 }

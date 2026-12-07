@@ -133,7 +133,7 @@ impl VolumeField {
             "mach" => Some(Self::Mach),
             "bmag" | "b" | "bfield" | "b_mag" | "|b|" => Some(Self::Bmag),
             "plasmabeta" | "plasma_beta" | "beta" => Some(Self::PlasmaBeta),
-            "comptony" | "compton_y" | "y" | "tsz" => Some(Self::ComptonY),
+            "comptony" | "compton_y" | "y" | "tsz" | "sz_y" | "szy" => Some(Self::ComptonY),
             "ksz" | "k_sz" | "ne_vlos" => Some(Self::Ksz),
             "h2" | "nh2" | "n_h2" | "molecular_h2" | "log_nh2" => Some(Self::H2),
             "sfr" | "sfrd" | "sfr_density" | "star_formation_rate" => Some(Self::Sfr),
