@@ -8,7 +8,11 @@
 //!   GSMF, cosmic SFRD(z), SPHENIX gas-phase diagram), and generates sanitized
 //!   `run_swiftsimio.py`, `swift_params.yml`, and BibTeX exports.
 
-use crate::{backends_api::BackendExecutionMode, resolve_python_executable, AppState};
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::{
+    backends_api::BackendExecutionMode, resolve_python_executable, security, upstream_runner,
+    AppState,
+};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -19,6 +23,175 @@ use cgs_core::swift_toolkit::{
     detect_swift_bridge_status_for_python, run_swift_toolkit, SwiftToolkitRequest,
     SwiftToolkitResult,
 };
+use std::path::PathBuf;
+
+const ALLOWED_SWIFT_SNAPSHOT_EXTENSIONS: &[&str] = &[".hdf5", ".h5"];
+
+fn resolve_confined_swift_snapshot(
+    state: &AppState,
+    raw: &serde_json::Value,
+) -> Result<Option<PathBuf>, String> {
+    let raw_path = match raw
+        .get("snapshot_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+
+    let allowed_roots = upstream_runner::allowed_upstream_data_roots(Some(state.cache.root()));
+    let canonical = security::validate_confined_local_path(raw_path, &allowed_roots, true)?;
+    let label = security::sanitized_path_label(&canonical);
+    let lower = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_SWIFT_SNAPSHOT_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return Err(format!(
+            "'{label}' must be a SWIFT HDF5 snapshot (.hdf5/.h5) for upstream swiftsimio execution"
+        ));
+    }
+    Ok(Some(canonical))
+}
+
+fn build_swift_worker_payload(
+    req: &SwiftToolkitRequest,
+    snapshot_path: Option<&PathBuf>,
+) -> serde_json::Value {
+    let (file_path_val, filename_val) = match snapshot_path {
+        Some(p) => (
+            serde_json::json!(p.to_string_lossy()),
+            serde_json::json!(p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("snapshot.hdf5")),
+        ),
+        None => (serde_json::Value::Null, serde_json::Value::Null),
+    };
+    serde_json::json!({
+        "file_path": file_path_val,
+        "filename": filename_val,
+        "params": {
+            "preset": req.preset.as_str(),
+            "redshift": req.redshift,
+            "log_m500c_msun": req.log_m500c_msun,
+        },
+    })
+}
+
+fn extract_swiftsimio_version(worker_out: &serde_json::Value) -> String {
+    if let Some(ver) = worker_out
+        .get("upstream_version")
+        .or_else(|| {
+            worker_out
+                .get("result")
+                .and_then(|r| r.get("upstream_version"))
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ver.to_string();
+    }
+    if let Some(pkgs) = worker_out.get("packages").and_then(|v| v.as_array()) {
+        for pkg in pkgs {
+            if pkg.get("name").and_then(|v| v.as_str()) == Some("swiftsimio") {
+                if let Some(ver) = pkg
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return ver.to_string();
+                }
+            }
+        }
+    }
+    "installed".to_string()
+}
+
+fn swift_worker_error_reason(worker_out: &serde_json::Value) -> String {
+    worker_out
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .or_else(|| worker_out.get("error").and_then(|v| v.as_str()))
+        .unwrap_or("swiftsimio requires a confined SWIFT HDF5 snapshot (.hdf5/.h5) in the managed 'cgm' environment")
+        .to_string()
+}
+
+fn attach_swift_preview_provenance(
+    payload: &SwiftToolkitResult,
+    fallback_reason: Option<&str>,
+) -> Response {
+    match serde_json::to_value(payload) {
+        Ok(mut out_val) => {
+            if let Some(obj) = out_val.as_object_mut() {
+                obj.insert(
+                    "engine_mode".to_string(),
+                    serde_json::json!("analytical_preview"),
+                );
+                obj.insert(
+                    "engine_used".to_string(),
+                    serde_json::json!("Analytical Preview (cgs-core::swift_toolkit)"),
+                );
+                obj.insert(
+                    "compiled_swift_binary_used".to_string(),
+                    serde_json::json!(false),
+                );
+                if let Some(reason) = fallback_reason {
+                    obj.insert(
+                        "upstream_fallback_reason".to_string(),
+                        serde_json::json!(reason),
+                    );
+                }
+            }
+            (StatusCode::OK, Json(out_val)).into_response()
+        }
+        Err(_) => (StatusCode::OK, Json(payload)).into_response(),
+    }
+}
+
+fn attach_swift_upstream_provenance(
+    payload: &SwiftToolkitResult,
+    worker_out: &serde_json::Value,
+) -> Option<Response> {
+    let mut out_val = serde_json::to_value(payload).ok()?;
+    let obj = out_val.as_object_mut()?;
+    let ver = extract_swiftsimio_version(worker_out);
+    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+    obj.insert(
+        "engine_used".to_string(),
+        serde_json::json!(format!("upstream_swiftsimio ({ver})")),
+    );
+    obj.insert(
+        "upstream_package".to_string(),
+        serde_json::json!("swiftsimio"),
+    );
+    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+    obj.insert(
+        "compiled_swift_binary_used".to_string(),
+        serde_json::json!(false),
+    );
+    obj.insert(
+        "provenance_note".to_string(),
+        serde_json::json!(format!(
+            "Executed real upstream swiftsimio {ver} HDF5 snapshot reader in managed 'cgm' environment; compiled SWIFT C/MPI hydro binary is external/user-installed only (not executed)."
+        )),
+    );
+    obj.insert("upstream_result".to_string(), worker_out["result"].clone());
+    if let Some(eg) = worker_out.get("env_group") {
+        obj.insert("env_group".to_string(), eg.clone());
+    }
+    Some((StatusCode::OK, Json(out_val)).into_response())
+}
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct SwiftStatusQuery {
@@ -64,11 +237,44 @@ pub async fn swift_toolkit_status_handler(
 /// `POST /api/toolkits/swift/run`
 pub async fn swift_toolkit_run_handler(
     State(state): State<AppState>,
-    Json(req): Json<SwiftToolkitRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Response {
+    if !raw.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "swift request body must be a JSON object" })),
+        )
+            .into_response();
+    }
+
+    let confined_snapshot = match resolve_confined_swift_snapshot(&state, &raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
     let mode = match state.backends.mode_for("swift") {
         BackendExecutionMode::Auto => state.backends.mode_for("swiftsimio"),
         other => other,
+    };
+
+    let want_upstream = prefer_upstream_from_request(mode, &raw)
+        || (confined_snapshot.is_some() && mode != BackendExecutionMode::Preview);
+
+    let req = match serde_json::from_value::<SwiftToolkitRequest>(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Invalid SWIFT request payload: {e}") })),
+            )
+                .into_response();
+        }
     };
 
     if mode == BackendExecutionMode::Upstream {
@@ -102,24 +308,180 @@ pub async fn swift_toolkit_run_handler(
         }
     }
 
-    let res = tokio::task::spawn_blocking(move || -> Result<SwiftToolkitResult, String> {
+    let req_for_worker = req.clone();
+    let payload = match tokio::task::spawn_blocking(move || -> Result<SwiftToolkitResult, String> {
         run_swift_toolkit(&req)
     })
+    .await
+    {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("SWIFT toolkit worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if want_upstream {
+        let worker_payload =
+            build_swift_worker_payload(&req_for_worker, confined_snapshot.as_ref());
+        let (status, worker_out) = run_managed_python_worker_value(
+            &state,
+            "swift",
+            "upstream_mcmc_sim_worker.py",
+            &["--mode", "run", "--toolkit", "swift"],
+            worker_payload,
+        )
+        .await;
+        if status == StatusCode::OK
+            && worker_out.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            if let Some(resp) = attach_swift_upstream_provenance(&payload, &worker_out) {
+                return resp;
+            }
+        } else {
+            let reason = swift_worker_error_reason(&worker_out);
+            if mode == BackendExecutionMode::Upstream && confined_snapshot.is_some() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": format!("Upstream swiftsimio execution did not succeed in 'upstream' mode: {reason}"),
+                        "engine_mode": "analytical_preview",
+                        "compiled_swift_binary_used": false,
+                    })),
+                )
+                    .into_response();
+            }
+            return attach_swift_preview_provenance(&payload, Some(&reason));
+        }
+    }
+
+    attach_swift_preview_provenance(&payload, None)
+}
+
+/// `POST /api/toolkits/swift/upstream` — Execute the real `uv`-managed `swiftsimio`
+/// HDF5 snapshot reader (`cgm` env) on a confined `.hdf5`/`.h5` SWIFT snapshot.
+pub async fn swift_upstream_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    if !raw.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "engine_mode": "analytical_preview",
+                "error": "swift upstream request body must be a JSON object"
+            })),
+        )
+            .into_response();
+    }
+
+    let confined_snapshot = match resolve_confined_swift_snapshot(&state, &raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "error": msg
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let req = match serde_json::from_value::<SwiftToolkitRequest>(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "error": format!("Invalid SWIFT request payload: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let req_for_worker = req.clone();
+    let payload = match tokio::task::spawn_blocking(move || -> Result<SwiftToolkitResult, String> {
+        run_swift_toolkit(&req)
+    })
+    .await
+    {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "error": msg
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "error": format!("SWIFT toolkit worker failed: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let worker_payload = build_swift_worker_payload(&req_for_worker, confined_snapshot.as_ref());
+    let (status, worker_out) = run_managed_python_worker_value(
+        &state,
+        "swift",
+        "upstream_mcmc_sim_worker.py",
+        &["--mode", "run", "--toolkit", "swift"],
+        worker_payload,
+    )
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("SWIFT toolkit worker failed: {e}") })),
-        )
-            .into_response(),
+    if status == StatusCode::OK
+        && worker_out.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+    {
+        if let Some(resp) = attach_swift_upstream_provenance(&payload, &worker_out) {
+            return resp;
+        }
     }
+
+    let reason = swift_worker_error_reason(&worker_out);
+    let code = if confined_snapshot.is_none() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": format!("Upstream swiftsimio execution unavailable: {reason}"),
+            "engine_mode": "analytical_preview",
+            "upstream_available": worker_out.get("upstream_available").and_then(|v| v.as_bool()).unwrap_or(false),
+            "compiled_swift_binary_used": false,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -394,6 +756,129 @@ mod tests {
         assert_eq!(preview_val["engine_mode"], "analytical_preview");
         assert!(preview_val["kpi"]["n_gas_particles_r500c"].as_f64().unwrap() > 0.0);
         assert!(preview_val["kpi"]["box_volume_cmpc3"].as_f64().unwrap() > 0.0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_toolkits_swift_run_and_upstream_dispatch_swiftsimio_on_confined_hdf5() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        if std::env::var_os("CGS_PYTHON")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-swift-upstream-mock-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs_root");
+        let env_ready_name = "5555555566666666-7777777788888888";
+        let venv_bin = envs_root
+            .join("envs")
+            .join("cgm")
+            .join(env_ready_name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let fake_py = venv_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            r#"#!/bin/sh
+cat <<'EOF'
+{"engine_mode":"upstream","upstream_available":true,"upstream_version":"12.4.0","env_group":"cgm","packages":[{"name":"swiftsimio","installed":true,"version":"12.4.0"}],"warnings":[],"result":{"engine":"swiftsimio","upstream_version":"12.4.0","input_source":"uploaded_hdf5","filename":"snap_0001.hdf5","n_gas":8,"n_dark_matter":0,"n_stars":0,"n_black_holes":0}}
+EOF
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+        std::fs::write(
+            envs_root.join("envs").join("cgm").join("current"),
+            format!("{env_ready_name}\n"),
+        )
+        .unwrap();
+
+        let snap_path = tmp.join("snap_0001.hdf5");
+        std::fs::write(&snap_path, b"\x89HDF\r\n\x1a\n").unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = build_router(state);
+
+        // 1. Path traversal rejected on both /run and /upstream
+        for uri in ["/api/toolkits/swift/run", "/api/toolkits/swift/upstream"] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "snapshot_path": "/etc/passwd" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+
+        // 2. Confined HDF5 snapshot dispatches to swiftsimio on both /run and /upstream
+        for (uri, body) in [
+            (
+                "/api/toolkits/swift/run",
+                serde_json::json!({
+                    "preset": "flamingo_l1_m8",
+                    "prefer_upstream": true,
+                    "snapshot_path": snap_path.to_string_lossy()
+                }),
+            ),
+            (
+                "/api/toolkits/swift/upstream",
+                serde_json::json!({
+                    "preset": "flamingo_l1_m8",
+                    "snapshot_path": snap_path.to_string_lossy()
+                }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(val["engine_mode"], "upstream", "uri={uri}");
+            assert_eq!(
+                val["engine_used"], "upstream_swiftsimio (12.4.0)",
+                "uri={uri}"
+            );
+            assert_eq!(val["upstream_package"], "swiftsimio", "uri={uri}");
+            assert_eq!(val["upstream_version"], "12.4.0", "uri={uri}");
+            assert_eq!(val["compiled_swift_binary_used"], false, "uri={uri}");
+            assert_eq!(val["upstream_result"]["n_gas"], 8, "uri={uri}");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

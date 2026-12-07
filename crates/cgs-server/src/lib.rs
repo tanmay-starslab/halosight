@@ -41,6 +41,7 @@ pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
 pub mod galapy_toolkit_api;
 pub mod galax_toolkit_api;
+pub mod galfit_toolkit_api;
 pub mod galpy_toolkit_api;
 pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
@@ -2589,7 +2590,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/toolkits/vpfit/bridge", get(vpfit_toolkit_bridge_handler))
         .route("/api/toolkits/vpfit/status", get(vpfit_toolkit_bridge_handler))
         // Wave 32 Scientific Toolkits: GALFIT / statmorph 2D Morphology Studio
-        .route("/api/toolkits/galfit/run", post(galfit_toolkit_run_handler))
+        .route(
+            "/api/toolkits/galfit/run",
+            post(galfit_toolkit_api::galfit_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/galfit/upstream",
+            post(galfit_toolkit_api::galfit_upstream_handler),
+        )
         .route(
             "/api/toolkits/galfit/status",
             get(galfit_toolkit_status_handler),
@@ -2632,6 +2640,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/swift/run",
             post(swift_toolkit_api::swift_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/swift/upstream",
+            post(swift_toolkit_api::swift_upstream_handler),
         )
         // MESA 1D Stellar Evolution & Kippenhahn Studio (Paxton+11/19)
         .route(
@@ -5496,25 +5508,7 @@ async fn prospector_bridge_handler(
     Ok(axum::Json(status))
 }
 
-/// `POST /api/toolkits/galfit/run` — Run the GALFIT / `statmorph` 2D Morphology Studio
-/// (2D multi-component elliptical Sérsic + exponential disk LM fit + PSF convolution +
-/// exact CAS / Gini–$M_{20}$ diagnostics + `galfit.feedme` / `run_statmorph.py` / BibTeX).
-pub async fn galfit_toolkit_run_handler(
-    axum::Json(req): axum::Json<cgs_core::GalfitToolkitRequest>,
-) -> impl axum::response::IntoResponse {
-    let result = tokio::task::spawn_blocking(move || cgs_core::run_galfit_toolkit(&req)).await;
-    match result {
-        Ok(Ok(resp)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(resp))),
-        Ok(Err(msg)) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": msg })),
-        ),
-        Err(join_err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("GALFIT task failed: {join_err}") })),
-        ),
-    }
-}
+pub use galfit_toolkit_api::{galfit_toolkit_run_handler, galfit_upstream_handler};
 
 /// `GET /api/toolkits/galfit/status` — Detect local external GALFIT / `statmorph`
 /// availability for the Dual-Engine bridge (read-only, zero user-controlled arguments).
@@ -6049,15 +6043,53 @@ pub struct CigaleToolkitApiRequest {
     pub r_agn_radio: Option<f64>,
     #[serde(default)]
     pub num_points: Option<usize>,
+    #[serde(default)]
+    pub pcigale_ini: Option<String>,
+    #[serde(default)]
+    pub uploaded_rows: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub prefer_upstream: Option<bool>,
+    #[serde(default)]
+    pub engine_mode: Option<String>,
 }
 
-/// `POST /api/toolkits/cigale/run` — Run the CIGALE UV-to-Radio Energy-Balance SED engine.
+/// `POST /api/toolkits/cigale/run` — Run the CIGALE UV-to-Radio Energy-Balance SED engine
+/// (native Rust Analytical Preview, or real `uv`-managed upstream `pcigale` when
+/// `BackendExecutionMode::Upstream`, `prefer_upstream=true`, or `engine_mode="upstream"`).
 pub async fn cigale_toolkit_run_handler(
-    axum::Json(payload): axum::Json<CigaleToolkitApiRequest>,
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(raw): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use cgs_core::cigale_toolkit::{
         run_cigale_sed, CigaleAgnModel, CigaleDustModel, CigalePreset,
+    };
+
+    if !raw.is_object() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "cigale request body must be a JSON object" })),
+        )
+            .into_response();
+    }
+
+    let mode = match state.backends.mode_for("cigale") {
+        backends_api::BackendExecutionMode::Auto => state.backends.mode_for("pcigale"),
+        other => other,
+    };
+    let want_upstream = cosmo_igm_upstream::prefer_upstream_from_request(mode, &raw);
+
+    let payload = match serde_json::from_value::<CigaleToolkitApiRequest>(raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": format!("Invalid CIGALE request payload: {e}")
+                })),
+            )
+                .into_response();
+        }
     };
 
     let preset = match payload.preset.as_deref() {
@@ -6167,15 +6199,113 @@ pub async fn cigale_toolkit_run_handler(
         req.num_points = n;
     }
 
-    match tokio::task::spawn_blocking(move || run_cigale_sed(&req)).await {
-        Ok(result) => (axum::http::StatusCode::OK, axum::Json(result)).into_response(),
-        Err(join_err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({
-                "error": format!("CIGALE solver task failed: {join_err}")
-            })),
+    let result = match tokio::task::spawn_blocking(move || run_cigale_sed(&req)).await {
+        Ok(result) => result,
+        Err(join_err) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": format!("CIGALE solver task failed: {join_err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut fallback_reason: Option<String> = None;
+    if want_upstream {
+        let ini_for_worker = payload
+            .pcigale_ini
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&result.pcigale_ini);
+        let worker_payload = serde_json::json!({
+            "pcigale_ini": ini_for_worker,
+            "redshift": result.redshift,
+            "uploaded_rows": payload.uploaded_rows.clone().unwrap_or_default(),
+        });
+        let (status, worker_out) = cosmo_igm_upstream::run_managed_python_worker_value(
+            &state,
+            "cigale",
+            "upstream_cosmo_igm_worker.py",
+            &["--toolkit", "cigale"],
+            worker_payload,
         )
-            .into_response(),
+        .await;
+        if status == axum::http::StatusCode::OK
+            && worker_out.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && worker_out.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            if let Ok(mut out_val) = serde_json::to_value(&result) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    let ver = worker_out
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("installed");
+                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+                    obj.insert(
+                        "engine_used".to_string(),
+                        serde_json::json!(format!("upstream_pcigale ({ver})")),
+                    );
+                    obj.insert("upstream_package".to_string(), serde_json::json!("pcigale"));
+                    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+                    obj.insert(
+                        "provenance_note".to_string(),
+                        serde_json::json!(format!(
+                            "Executed real upstream pcigale {ver} (pcigale check + pcigale run) in managed 'cigale' environment."
+                        )),
+                    );
+                    obj.insert("upstream_result".to_string(), worker_out.clone());
+                    if let Some(eg) = worker_out.get("env_group") {
+                        obj.insert("env_group".to_string(), eg.clone());
+                    }
+                    return (axum::http::StatusCode::OK, axum::Json(out_val)).into_response();
+                }
+            }
+        } else {
+            let reason = worker_out
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pcigale is not installed in the managed 'cigale' environment")
+                .to_string();
+            if mode == backends_api::BackendExecutionMode::Upstream {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Upstream pcigale execution did not succeed in 'upstream' mode: {reason}"),
+                        "engine_mode": "analytical_preview",
+                    })),
+                )
+                    .into_response();
+            }
+            fallback_reason = Some(reason);
+        }
+    }
+
+    match serde_json::to_value(&result) {
+        Ok(mut out_val) => {
+            if let Some(obj) = out_val.as_object_mut() {
+                obj.insert(
+                    "engine_mode".to_string(),
+                    serde_json::json!("analytical_preview"),
+                );
+                obj.insert(
+                    "engine_used".to_string(),
+                    serde_json::json!("Analytical Preview (cgs-core::cigale_toolkit)"),
+                );
+                if let Some(reason) = fallback_reason {
+                    obj.insert(
+                        "upstream_fallback_reason".to_string(),
+                        serde_json::json!(reason),
+                    );
+                }
+            }
+            (axum::http::StatusCode::OK, axum::Json(out_val)).into_response()
+        }
+        Err(_) => (axum::http::StatusCode::OK, axum::Json(result)).into_response(),
     }
 }
 

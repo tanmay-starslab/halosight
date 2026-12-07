@@ -308,6 +308,7 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "arepo-sublink",
                 "bagpipes",
                 "camb-class",
+                "cigale",
                 "pyneb",
                 "rbcodes",
                 "ppxf",
@@ -318,10 +319,12 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "halotools",
                 "phoebe",
                 "colossus",
+                "galfit",
                 "gizmo-fire",
                 "grizli",
                 "rebound",
                 "rockstar",
+                "swift",
                 "dsps",
                 "eazy-sextractor",
                 "emcee-dynesty",
@@ -751,6 +754,62 @@ def test_w155_galapy_galax_real_upstream_wiring_and_worker() -> None:
     import upstream_galapy_worker
 
     assert callable(upstream_galapy_worker.run_upstream_galapy)
+
+
+def test_w157_cigale_galfit_swift_real_upstream_wiring() -> None:
+    """Verify Wave 157 Tier-1 real uv-managed upstream wiring for cigale, galfit (statmorph), and swift (swiftsimio)."""
+    import ast
+    import toolkit_upstream_matrix as tm
+
+    w157_toolkits = ("cigale", "galfit", "swift")
+    rows = _matrix_rows()
+    for tid in w157_toolkits:
+        assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
+        assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    # Server routes expose dedicated /upstream endpoints
+    lib_src = SERVER_LIB_RS.read_text(encoding="utf-8")
+    for tid in w157_toolkits:
+        assert f'"/api/toolkits/{tid}/upstream"' in lib_src, f"Missing /api/toolkits/{tid}/upstream route in lib.rs"
+
+    # UPSTREAM_EXEC_BACKENDS and CLI UPSTREAM_TOOLKIT_SLUGS parity
+    exec_ids = set(_parse_rust_str_slice(BACKENDS_API_RS, "UPSTREAM_EXEC_BACKENDS"))
+    for tid in w157_toolkits:
+        assert tid in exec_ids, f"{tid} missing from UPSTREAM_EXEC_BACKENDS"
+
+    cli_src = (REPO_ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+    cli_up_block = cli_src.split("const UPSTREAM_TOOLKIT_SLUGS: &[&str] = &[", 1)[1].split("];", 1)[0]
+    for tid in w157_toolkits:
+        assert f'"{tid}"' in cli_up_block, f"{tid} missing from CLI UPSTREAM_TOOLKIT_SLUGS"
+
+    # Rust handlers wire prefer_upstream_from_request + run_managed_python_worker_value + honest provenance
+    server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
+    assert "upstream_pcigale" in lib_src
+    assert "Analytical Preview (cgs-core::cigale_toolkit)" in lib_src
+
+    galfit_rs = (server_src / "galfit_toolkit_api.rs").read_text(encoding="utf-8")
+    assert "prefer_upstream_from_request" in galfit_rs
+    assert "run_managed_python_worker_value" in galfit_rs
+    assert "upstream_statmorph" in galfit_rs
+    assert "compiled_galfit_binary_used" in galfit_rs
+    assert "Analytical Preview (cgs-core::galfit_toolkit)" in galfit_rs
+
+    swift_rs = (server_src / "swift_toolkit_api.rs").read_text(encoding="utf-8")
+    assert "prefer_upstream_from_request" in swift_rs
+    assert "run_managed_python_worker_value" in swift_rs
+    assert "upstream_swiftsimio" in swift_rs
+    assert "compiled_swift_binary_used" in swift_rs
+    assert "Analytical Preview (cgs-core::swift_toolkit)" in swift_rs
+
+    # Worker scripts parse cleanly and carry honest statmorph/swiftsimio/pcigale markers
+    for worker_name in ("upstream_cosmo_igm_worker.py", "upstream_mcmc_sim_worker.py"):
+        worker_path = SCRIPTS_DIR / worker_name
+        assert worker_path.is_file(), f"Missing worker script {worker_name}"
+        ast.parse(worker_path.read_text(encoding="utf-8"))
+    mcmc_src = (SCRIPTS_DIR / "upstream_mcmc_sim_worker.py").read_text(encoding="utf-8")
+    assert '"compiled_galfit_binary_used": False' in mcmc_src
+    assert '"engine": "statmorph"' in mcmc_src
+    assert '"engine": "swiftsimio"' in mcmc_src
 
 
 def test_w157_simreaders_and_agama_upstream_wiring_and_workers(

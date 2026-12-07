@@ -1111,7 +1111,11 @@ export class ArepoSublinkToolkitModal {
       });
       const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
       if (pillEl) {
-        pillEl.textContent = upstreamExecuted ? 'Real Upstream' : 'Analytical Preview';
+        if (upstreamExecuted) {
+          pillEl.textContent = 'Real Upstream';
+        } else {
+          pillEl.textContent = 'Analytical Preview';
+        }
         pillEl.dataset.tooltip = prov.tooltip;
       }
       this.realBridge?.setProvenance({
