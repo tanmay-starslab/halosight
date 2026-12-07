@@ -966,16 +966,17 @@ export class EmceeDynestyToolkitModal {
       pill.dataset.tooltip = 'Real upstream Python emcee/dynesty results active';
       return;
     }
-    pill.textContent = 'Native Rust';
+    pill.textContent = 'Analytical Preview';
+    pill.removeAttribute('data-engine-detected');
     const status = this.lastBridgeStatus;
     if (status) {
       pill.dataset.tooltip = status.message;
-      if (status.emcee_available && status.dynesty_available) {
-        setDetectedOnlyBadge(pill, `emcee ${status.emcee_version ?? ''}, dynesty ${status.dynesty_version ?? ''}`);
-      } else if (status.emcee_available) {
-        setDetectedOnlyBadge(pill, `emcee ${status.emcee_version ?? ''}`);
-      } else if (status.dynesty_available) {
-        setDetectedOnlyBadge(pill, `dynesty ${status.dynesty_version ?? ''}`);
+      const parts: string[] = [];
+      if (status.emcee_available) parts.push(`emcee ${status.emcee_version ?? ''}`.trim());
+      if (status.dynesty_available) parts.push(`dynesty ${status.dynesty_version ?? ''}`.trim());
+      if (parts.length > 0) {
+        setDetectedOnlyBadge(pill, parts.join(', '));
+        pill.textContent = `Analytical Preview (${parts.join(', ')} detected)`;
       }
     }
   }
