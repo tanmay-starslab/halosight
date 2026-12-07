@@ -349,7 +349,7 @@ describe('EmceeDynestyToolkitModal presets, formatting, and registration', () =>
         const tableWrap = modal.el.querySelector<HTMLElement>('[data-role="param-table"]');
         const scriptPreview = modal.el.querySelector<HTMLElement>('[data-role="script-preview"]');
 
-        assert.match(pill?.textContent ?? '', /^Native Rust/);
+        assert.match(pill?.textContent ?? '', /^Analytical Preview/);
         assert.doesNotMatch(pill?.textContent ?? '', /Upstream/);
         assert.match(kpiLogZ?.textContent ?? '', /-81\.25/);
 
@@ -394,7 +394,7 @@ describe('EmceeDynestyToolkitModal presets, formatting, and registration', () =>
         // 3. Click Clear File -> reverts bridge-pill, rt-badge, and KPIs to Native Rust
         modal.el.querySelector<HTMLButtonElement>('[data-rt-clear]')!.click();
         await flushMicrotasks();
-        assert.match(pill?.textContent ?? '', /^Native Rust/);
+        assert.match(pill?.textContent ?? '', /^Analytical Preview/);
         assert.doesNotMatch(pill?.textContent ?? '', /Upstream/);
         assert.match(rtBadge?.textContent ?? '', /Analytical Preview/);
         assert.match(kpiLogZ?.textContent ?? '', /-81\.25/);
@@ -406,7 +406,7 @@ describe('EmceeDynestyToolkitModal presets, formatting, and registration', () =>
 
         modal.el.querySelector<HTMLButtonElement>('[data-action="run"]')!.click();
         await flushMicrotasks();
-        assert.match(pill?.textContent ?? '', /^Native Rust/);
+        assert.match(pill?.textContent ?? '', /^Analytical Preview/);
         assert.doesNotMatch(pill?.textContent ?? '', /Upstream/);
         assert.match(rtBadge?.textContent ?? '', /Analytical Preview/);
         assert.match(kpiLogZ?.textContent ?? '', /-81\.25/);

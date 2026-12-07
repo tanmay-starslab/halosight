@@ -10,7 +10,7 @@ use crate::ionization::{
 };
 use crate::kinematics::SpectrumKinematics;
 use crate::raycast::RayCellSample;
-use crate::snapshot::{GasSnapshot, EEOS_NH_THRESHOLD_CM3, EEOS_TCOLD_K};
+use crate::snapshot::{GasSnapshot, SfGasModel};
 use crate::voigt::IonSpectrum;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -325,8 +325,12 @@ pub struct ProvenanceCapsule {
     pub cloudy_table: String,
     /// `"parttype4"` when true stellar particles are present; `"gas-proxy"` otherwise.
     pub stars_source: String,
-    /// True if Springel & Hernquist (2003) eEOS cold-phase reconstruction was applied to the snapshot.
+    /// True if sub-grid eEOS / pressurized-ISM cold-phase reconstruction was applied to the snapshot.
     pub eeos_applied: bool,
+    /// Sub-grid star-forming / pressurized-ISM equation-of-state model for this snapshot format
+    /// (`"none"`, `"sh03_eeos"`, `"eagle_polytrope"`, or `"simba_pressurized_ism"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sf_gas_model: Option<String>,
     /// Fraction of intersected sightline cells subject to eEOS cold-phase reconstruction (`0.0..=1.0`).
     pub eeos_sightline_fraction: f32,
     /// Fraction of intersected sightline cells whose `(z, nH, Z, T)` fell outside CLOUDY c17.03 LUT bounds.
@@ -435,16 +439,18 @@ fn is_high_ion(ion: IonId) -> bool {
     )
 }
 
-/// Returns `true` if a ray sample belongs to the Springel & Hernquist (2003) eEOS cold-phase
-/// regime, mirroring [`GasSnapshot::apply_eeos_cold_phase`]:
-/// - Grid/AMR formats (`Ramses`, `Enzo`, `AthenaPP`) never use the SPH/AREPO eEOS.
+/// Returns `true` if a ray sample belongs to the snapshot's sub-grid eEOS / pressurized-ISM
+/// cold-phase regime, mirroring [`GasSnapshot::apply_eeos_cold_phase`]:
+/// - Formats with [`SfGasModel::None`] (grid/AMR, FIRE-2, FITS, yt-generic) never clamp.
 /// - When per-cell SFR is present (`snapshot.has_sfr()`), only star-forming cells
-///   (`sfr > 0` and `n_H >= EEOS_SF_NH_FLOOR_CM3`) count as eEOS cells, preventing dense
+///   (`sfr > 0` and `n_H >= model.sf_nh_floor_cm3(Z)`) count as eEOS/ISM cells, preventing dense
 ///   non-star-forming clouds from being overcounted.
-/// - Without per-cell SFR, cells above `EEOS_NH_THRESHOLD_CM3` (or clamped to `T_cold` with
-///   `n_H >= 0.05 cm^-3` when `eeos_applied`) count as eEOS cells.
+/// - Without per-cell SFR, uses [`SfGasModel::is_nosfr_cold_phase`] (`n_H >= 0.10 cm^-3` for
+///   SH03/EAGLE; `n_H >= 0.13 cm^-3` and within `0.5 dex` of SIMBA's `gamma_eos = 4/3` floor
+///   for SIMBA).
 pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: bool) -> bool {
-    if !snapshot.meta.format.uses_eeos() {
+    let model = snapshot.sf_gas_model();
+    if !model.applies_cold_phase() {
         return false;
     }
     let nh = cell.nh_cm3;
@@ -457,14 +463,10 @@ pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: 
             .get(cell.cell_index)
             .copied()
             .unwrap_or(0.0);
-        let nh_floor = snapshot.meta.format.eeos_sf_nh_floor_cm3(cell.z_zsun);
+        let nh_floor = model.sf_nh_floor_cm3(cell.z_zsun);
         sfr > 0.0 && nh >= nh_floor
     } else {
-        nh >= (EEOS_NH_THRESHOLD_CM3 as f64)
-            || (eeos_applied
-                && cell.temp_k.is_finite()
-                && cell.temp_k <= (EEOS_TCOLD_K as f64) + 5.0
-                && nh >= 0.05)
+        model.is_nosfr_cold_phase(nh, cell.temp_k, eeos_applied)
     }
 }
 
@@ -570,13 +572,11 @@ fn flag_anomalies_impl(
     } else {
         "gas-proxy".to_string()
     };
-    let format_uses_eeos = snapshot.meta.format.uses_eeos();
+    let sf_model = snapshot.sf_gas_model();
+    let format_uses_eeos = sf_model.applies_cold_phase();
     let eeos_applied = format_uses_eeos && snapshot.meta.eeos_reconstructed_cells > 0;
     let has_sfr = snapshot.has_sfr();
     let sfr_slice = snapshot.sfr_msun_yr.as_slice();
-    let sim_format = snapshot.meta.format;
-    let eeos_nh_thresh = EEOS_NH_THRESHOLD_CM3 as f64;
-    let eeos_tcold_thresh = (EEOS_TCOLD_K as f64) + 5.0;
 
     let mut nh_vals = Vec::with_capacity(samples.len());
     let mut t_vals = Vec::with_capacity(samples.len());
@@ -602,13 +602,9 @@ fn flag_anomalies_impl(
             if format_uses_eeos {
                 let is_eeos = if has_sfr {
                     let sfr = sfr_slice.get(cell.cell_index).copied().unwrap_or(0.0);
-                    sfr > 0.0 && nh >= sim_format.eeos_sf_nh_floor_cm3(z_met)
+                    sfr > 0.0 && nh >= sf_model.sf_nh_floor_cm3(z_met)
                 } else {
-                    nh >= eeos_nh_thresh
-                        || (eeos_applied
-                            && temp.is_finite()
-                            && temp <= eeos_tcold_thresh
-                            && nh >= 0.05)
+                    sf_model.is_nosfr_cold_phase(nh, temp, eeos_applied)
                 };
                 if is_eeos {
                     eeos_cells += 1;
@@ -667,6 +663,7 @@ fn flag_anomalies_impl(
         cloudy_table: model.provenance().to_string(),
         stars_source,
         eeos_applied,
+        sf_gas_model: Some(sf_model.as_str().to_string()),
         eeos_sightline_fraction,
         lut_clamped_fraction,
         lut_z_clamped,
@@ -696,14 +693,20 @@ fn flag_anomalies_impl(
     };
     if eeos_col_frac >= 0.25 || eeos_sightline_fraction >= 0.20 {
         let pct = (eeos_col_frac.max(eeos_sightline_fraction as f64) * 100.0).min(100.0);
+        let summary = match sf_model {
+            SfGasModel::SimbaPressurizedIsm => format!(
+                "SIMBA pressurized-ISM cold-phase override contributes {pct:.0}% of sightline column (T clamped to 10^4 K)"
+            ),
+            _ => format!(
+                "eEOS cold-phase override contributes {pct:.0}% of sightline column (T clamped to 10^3 K)"
+            ),
+        };
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::EeosDominated,
             severity: AnomalySeverity::Warning,
             ion: None,
             metric_value: Some(pct),
-            summary: format!(
-                "eEOS cold-phase override contributes {pct:.0}% of sightline column (T clamped to 10^3 K)"
-            ),
+            summary,
         });
     }
 
@@ -1469,5 +1472,48 @@ mod tests {
         assert!(!z_oor.z_clamped);
         assert!((z_oor.frac_path_nh_low - 0.5).abs() < 1e-6);
         assert!((z_oor.frac_path_any - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_simba_provenance_and_anomaly_reports_pressurized_ism_model() {
+        let mut simba = GasSnapshot::generate_synthetic_cgm(2, 77);
+        simba.meta.format = crate::snapshot::SimFormat::Simba;
+        simba.nh_cm3.copy_from_slice(&[2.0, 0.10]);
+        simba.temp_k.copy_from_slice(&[3.0e4, 2.0e4]);
+        simba.sfr_msun_yr.copy_from_slice(&[0.4, 0.1]);
+        assert_eq!(simba.apply_eeos_cold_phase(), 1);
+        assert_eq!(simba.temp_k[0], crate::snapshot::SIMBA_ISM_TCOLD_K);
+        assert_eq!(simba.temp_k[1], 2.0e4);
+
+        let mk = |i: usize| RayCellSample {
+            s_kpc: i as f64,
+            dl_kpc: 1.0,
+            v_los_kms: 0.0,
+            nh_cm3: simba.nh_cm3[i] as f64,
+            temp_k: simba.temp_k[i] as f64,
+            z_zsun: 1.0,
+            cell_index: i,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        let samples = vec![mk(0), mk(1)];
+        assert!(is_eeos_cell(&simba, &samples[0], true));
+        assert!(!is_eeos_cell(&simba, &samples[1], true));
+
+        let diag = flag_sightline_anomalies(&simba, &samples, &[], None, None);
+        assert!(diag.provenance.eeos_applied);
+        assert_eq!(
+            diag.provenance.sf_gas_model.as_deref(),
+            Some("simba_pressurized_ism")
+        );
+        let eeos_flag = diag
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::EeosDominated)
+            .expect("SIMBA sightline dominated by pressurized ISM should flag EeosDominated");
+        assert!(
+            eeos_flag.summary.contains("10^4 K"),
+            "SIMBA anomaly should report 10^4 K, got: {}",
+            eeos_flag.summary
+        );
     }
 }

@@ -451,6 +451,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     pot: Any = MWPotential2014
     axi_pot: Any = MWPotential2014
     pot_label = "MWPotential2014"
+    galpy_warnings: list[str] = []
     if pot_cfg:
         try:
             import astropy.units as u  # type: ignore
@@ -503,7 +504,10 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
                     )
                 )
                 pot_label = f"{pot_label}+SoftenedNeedleBar({bar_omega:.1f} km/s/kpc)"
-        except Exception:
+        except Exception as exc:
+            galpy_warnings.append(
+                f"Custom galpy potential construction failed ({exc}); fell back to MWPotential2014."
+            )
             pot = MWPotential2014
             axi_pot = MWPotential2014
             pot_label = "MWPotential2014"
@@ -538,7 +542,16 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     r_apo = float(np.max(r_arr))
     z_max = float(np.max(np.abs(z_arr)))
     ecc = (r_apo - r_peri) / (r_apo + r_peri) if (r_apo + r_peri) > 0 else 0.0
-    energy = float(o.E(pot=pot, use_physical=True))
+    try:
+        energy = float(o.E(pot=pot, use_physical=True))
+    except Exception:
+        try:
+            energy = float(o.E(t=0.0, pot=pot, use_physical=True))
+        except Exception:
+            energy = float(o.E(pot=axi_pot, use_physical=True))
+            galpy_warnings.append(
+                "Reported initial orbital energy using axisymmetric component (time-dependent bar potential)."
+            )
     lz = float(o.Lz(use_physical=True))
     vc_r0 = float(vcirc(axi_pot, r_kpc / ro, ro=ro, vo=vo, use_physical=True))
 
@@ -553,7 +566,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         }
         for i in sample_idx
     ]
-    return {
+    out_galpy: dict[str, Any] = {
         "engine": "galpy",
         "potential": pot_label,
         "input_source": source,
@@ -575,6 +588,9 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         "vcirc_at_r0_kms": round(vc_r0, 3),
         "orbit_samples": orbit_samples,
     }
+    if galpy_warnings:
+        out_galpy["warnings"] = galpy_warnings
+    return out_galpy
 
 
 def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
@@ -2035,12 +2051,15 @@ def run_upstream(toolkit: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
         with contextlib.redirect_stdout(sys.stderr):
             res = RUNNERS[toolkit](params, file_path_str)
+        runner_warnings: list[str] = []
+        if isinstance(res, dict) and isinstance(res.get("warnings"), list):
+            runner_warnings = [str(w) for w in res.pop("warnings") if w]
         return {
             "engine_mode": "upstream",
             "upstream_available": True,
             "env_group": env_group,
             "packages": probes,
-            "warnings": [],
+            "warnings": runner_warnings,
             "result": res,
         }
     except Exception as exc:

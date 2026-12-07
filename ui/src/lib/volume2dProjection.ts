@@ -44,6 +44,23 @@ export interface VolumeProjectionOptions {
    * false when `cube` values represent linear signed quantities (e.g. `vel_los` in km/s).
    */
   isLogField?: boolean;
+  /**
+   * Optional multiplicative sign/scale factor applied to linear field values (e.g. `-1` for `xz` LOS velocity
+   * where `los = -y`). Ignored when `isLogField !== false`.
+   */
+  valueScale?: number;
+}
+
+export interface NestedVolumeProjectionOptions {
+  /** Physical `[logMin, logMax]` range for `coarseWeightCube` (defaults to `coarsePhysicalRange`). */
+  coarseWeightPhysicalRange?: readonly [number, number] | null;
+  /** Physical `[logMin, logMax]` range for `fineWeightCube` (defaults to `finePhysicalRange`). */
+  fineWeightPhysicalRange?: readonly [number, number] | null;
+  /**
+   * True (default) when cube values represent `log10(quantity)` (e.g. `nH`, `T`, `Z`, `Pth`, `K`);
+   * false when cube values represent linear signed quantities (e.g. `vel_los` in km/s).
+   */
+  isLogField?: boolean;
 }
 
 function validateCubeDims(cube: VolumeCubeData, nx: number, ny: number, nz: number): void {
@@ -161,6 +178,7 @@ export function computeVolumeSlice2D(
   axis: Volume2DAxis,
   sliceIndex?: number,
   physicalRange?: readonly [number, number] | null,
+  valueScale = 1,
 ): Volume2DResult {
   validateCubeDims(cube, nx, ny, nz);
   const { width, height, depthTotal } = resolveAxisGeometry(nx, ny, nz, axis);
@@ -174,6 +192,7 @@ export function computeVolumeSlice2D(
     Number.isFinite(physicalRange[1]);
   const lo = hasRange ? physicalRange[0] : 0;
   const span = hasRange ? physicalRange[1] - physicalRange[0] : 1;
+  const scale = Number.isFinite(valueScale) ? valueScale : 1;
 
   const values = new Float64Array(width * height);
   let minVal = Infinity;
@@ -183,7 +202,8 @@ export function computeVolumeSlice2D(
     const rowOff = iy * width;
     for (let ix = 0; ix < width; ix++) {
       const idx = voxelIndex(axis, ix, iy, k, nx, ny);
-      const val = decodeVoxel(cube, idx, isU8, hasRange, lo, span);
+      const rawVal = decodeVoxel(cube, idx, isU8, hasRange, lo, span);
+      const val = Number.isFinite(rawVal) ? rawVal * scale : Number.NaN;
       values[rowOff + ix] = val;
       if (Number.isFinite(val)) {
         if (val < minVal) minVal = val;
@@ -267,6 +287,7 @@ export function computeVolumeProjection2D(
   const safeVoxelKpc = Number.isFinite(voxelKpc) && voxelKpc > 0 ? voxelKpc : 1;
   const log10DlCm = Math.log10(safeVoxelKpc * KPC_TO_CM);
   const isLogField = options.isLogField !== false;
+  const linScale = !isLogField && Number.isFinite(options.valueScale) ? (options.valueScale as number) : 1;
 
   const values = new Float64Array(width * height);
   let minVal = Infinity;
@@ -278,7 +299,8 @@ export function computeVolumeProjection2D(
       for (let ix = 0; ix < width; ix++) {
         let peak = -Infinity;
         for (let k = depthStart; k <= depthEnd; k++) {
-          const v = decodeVoxel(cube, voxelIndex(axis, ix, iy, k, nx, ny), isU8, hasRange, lo, span);
+          const rawV = decodeVoxel(cube, voxelIndex(axis, ix, iy, k, nx, ny), isU8, hasRange, lo, span);
+          const v = Number.isFinite(rawV) ? (isLogField ? rawV : rawV * linScale) : Number.NaN;
           if (Number.isFinite(v) && v > peak) {
             peak = v;
           }
@@ -362,7 +384,7 @@ export function computeVolumeProjection2D(
             if (!Number.isFinite(wv)) continue;
             wRel = Math.pow(10, wv - maxWLog);
           }
-          const fRel = isLogField ? Math.pow(10, fv - maxFLog) : fv;
+          const fRel = isLogField ? Math.pow(10, fv - maxFLog) : fv * linScale;
           num += wRel * fRel;
           den += wRel;
         }
@@ -401,6 +423,949 @@ export function computeVolumeProjection2D(
     depthTotal,
     minVal,
     maxVal,
+  };
+}
+
+function log10Add(a: number, b: number): number {
+  const fa = Number.isFinite(a);
+  const fb = Number.isFinite(b);
+  if (!fa) return fb ? b : Number.NaN;
+  if (!fb) return a;
+  const hi = a >= b ? a : b;
+  const lo = a >= b ? b : a;
+  const diff = lo - hi;
+  if (diff < -300) return hi;
+  return hi + Math.log10(1 + Math.pow(10, diff));
+}
+
+function bilinearSampleLog10(
+  grid: Float64Array,
+  subW: number,
+  subH: number,
+  xOff: number,
+  yOff: number,
+  ux: number,
+  uy: number,
+): number {
+  const xMin = xOff;
+  const xMax = xOff + subW - 1;
+  const yMin = yOff;
+  const yMax = yOff + subH - 1;
+  const x0 = Math.max(xMin, Math.min(xMax, Math.floor(ux)));
+  const x1 = Math.max(xMin, Math.min(xMax, x0 + 1));
+  const y0 = Math.max(yMin, Math.min(yMax, Math.floor(uy)));
+  const y1 = Math.max(yMin, Math.min(yMax, y0 + 1));
+  const fx = Math.max(0, Math.min(1, ux - x0));
+  const fy = Math.max(0, Math.min(1, uy - y0));
+
+  const w00 = (1 - fx) * (1 - fy);
+  const w10 = fx * (1 - fy);
+  const w01 = (1 - fx) * fy;
+  const w11 = fx * fy;
+
+  const v00 = grid[(y0 - yOff) * subW + (x0 - xOff)];
+  const v10 = grid[(y0 - yOff) * subW + (x1 - xOff)];
+  const v01 = grid[(y1 - yOff) * subW + (x0 - xOff)];
+  const v11 = grid[(y1 - yOff) * subW + (x1 - xOff)];
+
+  let maxLog = -Infinity;
+  if (w00 > 0 && Number.isFinite(v00) && v00 > maxLog) maxLog = v00;
+  if (w10 > 0 && Number.isFinite(v10) && v10 > maxLog) maxLog = v10;
+  if (w01 > 0 && Number.isFinite(v01) && v01 > maxLog) maxLog = v01;
+  if (w11 > 0 && Number.isFinite(v11) && v11 > maxLog) maxLog = v11;
+  if (!Number.isFinite(maxLog)) return Number.NaN;
+
+  let sum = 0;
+  if (w00 > 0 && Number.isFinite(v00)) sum += w00 * Math.pow(10, v00 - maxLog);
+  if (w10 > 0 && Number.isFinite(v10)) sum += w10 * Math.pow(10, v10 - maxLog);
+  if (w01 > 0 && Number.isFinite(v01)) sum += w01 * Math.pow(10, v01 - maxLog);
+  if (w11 > 0 && Number.isFinite(v11)) sum += w11 * Math.pow(10, v11 - maxLog);
+  return sum > 0 ? maxLog + Math.log10(sum) : Number.NaN;
+}
+
+/**
+ * Compute an untruncated nested `L0 + Lk` 2D projection on the finer cube's pixel grid:
+ * - Inner LOS segment `[-fineHalfKpc, +fineHalfKpc]` is integrated through `fineCube` at fine resolution.
+ * - Outer LOS segments `[-coarseHalfKpc, -fineHalfKpc]` and `[+fineHalfKpc, +coarseHalfKpc]` are
+ *   integrated through `coarseCube` with exact fractional voxel overlap at `±fineHalfKpc`.
+ *
+ * Guarantees that for `column` maps, total path length is `2 * coarseHalfKpc` and a uniform-density
+ * medium reproduces the exact L0 column density to machine precision at every nested zoom level.
+ */
+export function computeNestedVolumeProjection2D(
+  coarseCube: VolumeCubeData,
+  coarseNx: number,
+  coarseNy: number,
+  coarseNz: number,
+  coarseHalfKpc: number,
+  coarsePhysicalRange: readonly [number, number] | null | undefined,
+  fineCube: VolumeCubeData,
+  fineNx: number,
+  fineNy: number,
+  fineNz: number,
+  fineHalfKpc: number,
+  finePhysicalRange: readonly [number, number] | null | undefined,
+  axis: Volume2DAxis,
+  mode: Volume2DProjectionMode,
+  coarseWeightCube?: VolumeCubeData | null,
+  fineWeightCube?: VolumeCubeData | null,
+  options: NestedVolumeProjectionOptions = {},
+): Volume2DResult {
+  validateCubeDims(coarseCube, coarseNx, coarseNy, coarseNz);
+  validateCubeDims(fineCube, fineNx, fineNy, fineNz);
+  if (coarseWeightCube) validateCubeDims(coarseWeightCube, coarseNx, coarseNy, coarseNz);
+  if (fineWeightCube) validateCubeDims(fineWeightCube, fineNx, fineNy, fineNz);
+  if (!Number.isFinite(coarseHalfKpc) || coarseHalfKpc <= 0) {
+    throw new Error(`Invalid coarseHalfKpc=${coarseHalfKpc}; expected finite positive number`);
+  }
+  if (!Number.isFinite(fineHalfKpc) || fineHalfKpc <= 0) {
+    throw new Error(`Invalid fineHalfKpc=${fineHalfKpc}; expected finite positive number`);
+  }
+
+  const fineGeom = resolveAxisGeometry(fineNx, fineNy, fineNz, axis);
+  const fineVoxelZ = (2 * fineHalfKpc) / fineGeom.depthTotal;
+
+  // If the fine cube spans at least the coarse half-extent, there is no outer LOS segment.
+  if (fineHalfKpc >= coarseHalfKpc) {
+    return computeVolumeProjection2D(
+      fineCube,
+      fineNx,
+      fineNy,
+      fineNz,
+      axis,
+      mode,
+      fineVoxelZ,
+      finePhysicalRange,
+      fineWeightCube,
+      {
+        weightPhysicalRange: options.fineWeightPhysicalRange ?? finePhysicalRange,
+        isLogField: options.isLogField,
+      },
+    );
+  }
+
+  const coarseGeom = resolveAxisGeometry(coarseNx, coarseNy, coarseNz, axis);
+  const coarseVoxelX = (2 * coarseHalfKpc) / coarseGeom.width;
+  const coarseVoxelY = (2 * coarseHalfKpc) / coarseGeom.height;
+  const coarseVoxelZ = (2 * coarseHalfKpc) / coarseGeom.depthTotal;
+  const fineVoxelX = (2 * fineHalfKpc) / fineGeom.width;
+  const fineVoxelY = (2 * fineHalfKpc) / fineGeom.height;
+
+  // Exact outer path lengths along coarse LOS voxels outside [-fineHalfKpc, +fineHalfKpc].
+  const outerKIndices: number[] = [];
+  const outerLog10DlKpc: number[] = [];
+  for (let k0 = 0; k0 < coarseGeom.depthTotal; k0++) {
+    const z0 = -coarseHalfKpc + k0 * coarseVoxelZ;
+    const z1 = z0 + coarseVoxelZ;
+    const innerOverlap = Math.max(0, Math.min(z1, fineHalfKpc) - Math.max(z0, -fineHalfKpc));
+    const dl = Math.max(0, coarseVoxelZ - innerOverlap);
+    if (dl > 1e-12 * coarseVoxelZ) {
+      outerKIndices.push(k0);
+      outerLog10DlKpc.push(Math.log10(dl));
+    }
+  }
+
+  // Subset of coarse (ix0, iy0) pixels overlapping the fine footprint [-fineHalfKpc, +fineHalfKpc]^2.
+  const uMinX = (-fineHalfKpc + 0.5 * fineVoxelX + coarseHalfKpc) / coarseVoxelX - 0.5;
+  const uMaxX = (fineHalfKpc - 0.5 * fineVoxelX + coarseHalfKpc) / coarseVoxelX - 0.5;
+  const uMinY = (-fineHalfKpc + 0.5 * fineVoxelY + coarseHalfKpc) / coarseVoxelY - 0.5;
+  const uMaxY = (fineHalfKpc - 0.5 * fineVoxelY + coarseHalfKpc) / coarseVoxelY - 0.5;
+  const ix0Min = Math.max(0, Math.min(coarseGeom.width - 1, Math.floor(uMinX)));
+  const ix0Max = Math.max(ix0Min, Math.min(coarseGeom.width - 1, Math.ceil(uMaxX)));
+  const iy0Min = Math.max(0, Math.min(coarseGeom.height - 1, Math.floor(uMinY)));
+  const iy0Max = Math.max(iy0Min, Math.min(coarseGeom.height - 1, Math.ceil(uMaxY)));
+  const subW = ix0Max - ix0Min + 1;
+  const subH = iy0Max - iy0Min + 1;
+
+  const cIsU8 = coarseCube instanceof Uint8Array;
+  const cHasRange =
+    coarsePhysicalRange !== null &&
+    coarsePhysicalRange !== undefined &&
+    Number.isFinite(coarsePhysicalRange[0]) &&
+    Number.isFinite(coarsePhysicalRange[1]);
+  const cLo = cHasRange ? coarsePhysicalRange[0] : 0;
+  const cSpan = cHasRange ? coarsePhysicalRange[1] - coarsePhysicalRange[0] : 1;
+
+  const fIsU8 = fineCube instanceof Uint8Array;
+  const fHasRange =
+    finePhysicalRange !== null &&
+    finePhysicalRange !== undefined &&
+    Number.isFinite(finePhysicalRange[0]) &&
+    Number.isFinite(finePhysicalRange[1]);
+  const fLo = fHasRange ? finePhysicalRange[0] : 0;
+  const fSpan = fHasRange ? finePhysicalRange[1] - finePhysicalRange[0] : 1;
+
+  const hasCoarseWeight = coarseWeightCube !== null && coarseWeightCube !== undefined;
+  const cwIsU8 = coarseWeightCube instanceof Uint8Array;
+  const cwRange =
+    options.coarseWeightPhysicalRange !== undefined ? options.coarseWeightPhysicalRange : coarsePhysicalRange;
+  const cwHasRange =
+    cwRange !== null &&
+    cwRange !== undefined &&
+    Number.isFinite(cwRange[0]) &&
+    Number.isFinite(cwRange[1]);
+  const cwLo = cwHasRange ? cwRange[0] : 0;
+  const cwSpan = cwHasRange ? cwRange[1] - cwRange[0] : 1;
+
+  const hasFineWeight = fineWeightCube !== null && fineWeightCube !== undefined;
+  const fwIsU8 = fineWeightCube instanceof Uint8Array;
+  const fwRange =
+    options.fineWeightPhysicalRange !== undefined ? options.fineWeightPhysicalRange : finePhysicalRange;
+  const fwHasRange =
+    fwRange !== null &&
+    fwRange !== undefined &&
+    Number.isFinite(fwRange[0]) &&
+    Number.isFinite(fwRange[1]);
+  const fwLo = fwHasRange ? fwRange[0] : 0;
+  const fwSpan = fwHasRange ? fwRange[1] - fwRange[0] : 1;
+
+  const log10KpcToCm = Math.log10(KPC_TO_CM);
+  const log10FineDlKpc = Math.log10(fineVoxelZ);
+  const log10FineDlCm = log10FineDlKpc + log10KpcToCm;
+  const isLogField = options.isLogField !== false;
+
+  const fineW = fineGeom.width;
+  const fineH = fineGeom.height;
+  const fineD = fineGeom.depthTotal;
+  const values = new Float64Array(fineW * fineH);
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+
+  if (mode === 'column') {
+    const outerColLog = new Float64Array(subW * subH);
+    for (let sy = 0; sy < subH; sy++) {
+      const iy0 = iy0Min + sy;
+      for (let sx = 0; sx < subW; sx++) {
+        const ix0 = ix0Min + sx;
+        let maxTerm = -Infinity;
+        for (let m = 0; m < outerKIndices.length; m++) {
+          const v = decodeVoxel(
+            coarseCube,
+            voxelIndex(axis, ix0, iy0, outerKIndices[m], coarseNx, coarseNy),
+            cIsU8,
+            cHasRange,
+            cLo,
+            cSpan,
+          );
+          if (Number.isFinite(v)) {
+            const term = v + outerLog10DlKpc[m];
+            if (term > maxTerm) maxTerm = term;
+          }
+        }
+        if (!Number.isFinite(maxTerm)) {
+          outerColLog[sy * subW + sx] = Number.NaN;
+          continue;
+        }
+        let sumRel = 0;
+        for (let m = 0; m < outerKIndices.length; m++) {
+          const v = decodeVoxel(
+            coarseCube,
+            voxelIndex(axis, ix0, iy0, outerKIndices[m], coarseNx, coarseNy),
+            cIsU8,
+            cHasRange,
+            cLo,
+            cSpan,
+          );
+          if (Number.isFinite(v)) {
+            sumRel += Math.pow(10, v + outerLog10DlKpc[m] - maxTerm);
+          }
+        }
+        outerColLog[sy * subW + sx] = sumRel > 0 ? maxTerm + Math.log10(sumRel) + log10KpcToCm : Number.NaN;
+      }
+    }
+
+    for (let iy = 0; iy < fineH; iy++) {
+      const yKpc = -fineHalfKpc + (iy + 0.5) * fineVoxelY;
+      const uy = (yKpc + coarseHalfKpc) / coarseVoxelY - 0.5;
+      const rowOff = iy * fineW;
+      for (let ix = 0; ix < fineW; ix++) {
+        let maxLog = -Infinity;
+        for (let k = 0; k < fineD; k++) {
+          const v = decodeVoxel(fineCube, voxelIndex(axis, ix, iy, k, fineNx, fineNy), fIsU8, fHasRange, fLo, fSpan);
+          if (Number.isFinite(v) && v > maxLog) maxLog = v;
+        }
+        let innerColLog = Number.NaN;
+        if (Number.isFinite(maxLog)) {
+          let sumRel = 0;
+          for (let k = 0; k < fineD; k++) {
+            const v = decodeVoxel(fineCube, voxelIndex(axis, ix, iy, k, fineNx, fineNy), fIsU8, fHasRange, fLo, fSpan);
+            if (Number.isFinite(v)) sumRel += Math.pow(10, v - maxLog);
+          }
+          if (sumRel > 0) innerColLog = maxLog + Math.log10(sumRel) + log10FineDlCm;
+        }
+        const xKpc = -fineHalfKpc + (ix + 0.5) * fineVoxelX;
+        const ux = (xKpc + coarseHalfKpc) / coarseVoxelX - 0.5;
+        const outerInterp = bilinearSampleLog10(outerColLog, subW, subH, ix0Min, iy0Min, ux, uy);
+        const out = log10Add(outerInterp, innerColLog);
+        values[rowOff + ix] = out;
+        if (Number.isFinite(out)) {
+          if (out < minVal) minVal = out;
+          if (out > maxVal) maxVal = out;
+        }
+      }
+    }
+  } else if (mode === 'max') {
+    const outerMaxGrid = new Float64Array(subW * subH);
+    for (let sy = 0; sy < subH; sy++) {
+      const iy0 = iy0Min + sy;
+      for (let sx = 0; sx < subW; sx++) {
+        const ix0 = ix0Min + sx;
+        let peak = -Infinity;
+        for (let m = 0; m < outerKIndices.length; m++) {
+          const v = decodeVoxel(
+            coarseCube,
+            voxelIndex(axis, ix0, iy0, outerKIndices[m], coarseNx, coarseNy),
+            cIsU8,
+            cHasRange,
+            cLo,
+            cSpan,
+          );
+          if (Number.isFinite(v) && v > peak) peak = v;
+        }
+        outerMaxGrid[sy * subW + sx] = Number.isFinite(peak) ? peak : Number.NaN;
+      }
+    }
+
+    for (let iy = 0; iy < fineH; iy++) {
+      const yKpc = -fineHalfKpc + (iy + 0.5) * fineVoxelY;
+      const iy0 = Math.max(iy0Min, Math.min(iy0Max, Math.floor((yKpc + coarseHalfKpc) / coarseVoxelY)));
+      const rowOff = iy * fineW;
+      for (let ix = 0; ix < fineW; ix++) {
+        let peak = -Infinity;
+        for (let k = 0; k < fineD; k++) {
+          const v = decodeVoxel(fineCube, voxelIndex(axis, ix, iy, k, fineNx, fineNy), fIsU8, fHasRange, fLo, fSpan);
+          if (Number.isFinite(v) && v > peak) peak = v;
+        }
+        const xKpc = -fineHalfKpc + (ix + 0.5) * fineVoxelX;
+        const ix0 = Math.max(ix0Min, Math.min(ix0Max, Math.floor((xKpc + coarseHalfKpc) / coarseVoxelX)));
+        const outerPeak = outerMaxGrid[(iy0 - iy0Min) * subW + (ix0 - ix0Min)];
+        let out = Number.NaN;
+        if (Number.isFinite(peak) && Number.isFinite(outerPeak)) {
+          out = peak >= outerPeak ? peak : outerPeak;
+        } else if (Number.isFinite(peak)) {
+          out = peak;
+        } else if (Number.isFinite(outerPeak)) {
+          out = outerPeak;
+        }
+        values[rowOff + ix] = out;
+        if (Number.isFinite(out)) {
+          if (out < minVal) minVal = out;
+          if (out > maxVal) maxVal = out;
+        }
+      }
+    }
+  } else {
+    // mode === 'density_weighted'
+    const outerDenLog = new Float64Array(subW * subH);
+    const outerNumOrMean = new Float64Array(subW * subH);
+
+    for (let sy = 0; sy < subH; sy++) {
+      const iy0 = iy0Min + sy;
+      for (let sx = 0; sx < subW; sx++) {
+        const ix0 = ix0Min + sx;
+        let maxDenTerm = -Infinity;
+        let maxNumTerm = -Infinity;
+        let finiteCount = 0;
+
+        for (let m = 0; m < outerKIndices.length; m++) {
+          const idx = voxelIndex(axis, ix0, iy0, outerKIndices[m], coarseNx, coarseNy);
+          const fv = decodeVoxel(coarseCube, idx, cIsU8, cHasRange, cLo, cSpan);
+          if (!Number.isFinite(fv)) continue;
+          let wv = 0;
+          if (hasCoarseWeight) {
+            wv = decodeVoxel(coarseWeightCube!, idx, cwIsU8, cwHasRange, cwLo, cwSpan);
+            if (!Number.isFinite(wv)) continue;
+          }
+          const denTerm = wv + outerLog10DlKpc[m];
+          if (denTerm > maxDenTerm) maxDenTerm = denTerm;
+          if (isLogField) {
+            const numTerm = denTerm + fv;
+            if (numTerm > maxNumTerm) maxNumTerm = numTerm;
+          }
+          finiteCount++;
+        }
+
+        const cellIdx = sy * subW + sx;
+        if (finiteCount === 0 || !Number.isFinite(maxDenTerm)) {
+          outerDenLog[cellIdx] = Number.NaN;
+          outerNumOrMean[cellIdx] = Number.NaN;
+          continue;
+        }
+
+        let denRel = 0;
+        let numRel = 0;
+        for (let m = 0; m < outerKIndices.length; m++) {
+          const idx = voxelIndex(axis, ix0, iy0, outerKIndices[m], coarseNx, coarseNy);
+          const fv = decodeVoxel(coarseCube, idx, cIsU8, cHasRange, cLo, cSpan);
+          if (!Number.isFinite(fv)) continue;
+          let wv = 0;
+          if (hasCoarseWeight) {
+            wv = decodeVoxel(coarseWeightCube!, idx, cwIsU8, cwHasRange, cwLo, cwSpan);
+            if (!Number.isFinite(wv)) continue;
+          }
+          const denTerm = wv + outerLog10DlKpc[m];
+          const wRel = Math.pow(10, denTerm - maxDenTerm);
+          denRel += wRel;
+          if (isLogField) {
+            numRel += Math.pow(10, denTerm + fv - maxNumTerm);
+          } else {
+            numRel += wRel * fv;
+          }
+        }
+
+        outerDenLog[cellIdx] = denRel > 0 ? maxDenTerm + Math.log10(denRel) : Number.NaN;
+        if (isLogField) {
+          outerNumOrMean[cellIdx] = numRel > 0 ? maxNumTerm + Math.log10(numRel) : Number.NaN;
+        } else {
+          outerNumOrMean[cellIdx] = denRel > 0 ? numRel / denRel : Number.NaN;
+        }
+      }
+    }
+
+    for (let iy = 0; iy < fineH; iy++) {
+      const yKpc = -fineHalfKpc + (iy + 0.5) * fineVoxelY;
+      const uy = (yKpc + coarseHalfKpc) / coarseVoxelY - 0.5;
+      const iy0Near = Math.max(iy0Min, Math.min(iy0Max, Math.floor((yKpc + coarseHalfKpc) / coarseVoxelY)));
+      const rowOff = iy * fineW;
+      for (let ix = 0; ix < fineW; ix++) {
+        let maxDenTerm = -Infinity;
+        let maxNumTerm = -Infinity;
+        let finiteCount = 0;
+
+        for (let k = 0; k < fineD; k++) {
+          const idx = voxelIndex(axis, ix, iy, k, fineNx, fineNy);
+          const fv = decodeVoxel(fineCube, idx, fIsU8, fHasRange, fLo, fSpan);
+          if (!Number.isFinite(fv)) continue;
+          let wv = 0;
+          if (hasFineWeight) {
+            wv = decodeVoxel(fineWeightCube!, idx, fwIsU8, fwHasRange, fwLo, fwSpan);
+            if (!Number.isFinite(wv)) continue;
+          }
+          const denTerm = wv + log10FineDlKpc;
+          if (denTerm > maxDenTerm) maxDenTerm = denTerm;
+          if (isLogField) {
+            const numTerm = denTerm + fv;
+            if (numTerm > maxNumTerm) maxNumTerm = numTerm;
+          }
+          finiteCount++;
+        }
+
+        let innerDenLog = Number.NaN;
+        let innerNumOrMean = Number.NaN;
+        if (finiteCount > 0 && Number.isFinite(maxDenTerm)) {
+          let denRel = 0;
+          let numRel = 0;
+          for (let k = 0; k < fineD; k++) {
+            const idx = voxelIndex(axis, ix, iy, k, fineNx, fineNy);
+            const fv = decodeVoxel(fineCube, idx, fIsU8, fHasRange, fLo, fSpan);
+            if (!Number.isFinite(fv)) continue;
+            let wv = 0;
+            if (hasFineWeight) {
+              wv = decodeVoxel(fineWeightCube!, idx, fwIsU8, fwHasRange, fwLo, fwSpan);
+              if (!Number.isFinite(wv)) continue;
+            }
+            const denTerm = wv + log10FineDlKpc;
+            const wRel = Math.pow(10, denTerm - maxDenTerm);
+            denRel += wRel;
+            if (isLogField) {
+              numRel += Math.pow(10, denTerm + fv - maxNumTerm);
+            } else {
+              numRel += wRel * fv;
+            }
+          }
+          if (denRel > 0) {
+            innerDenLog = maxDenTerm + Math.log10(denRel);
+            innerNumOrMean = isLogField
+              ? numRel > 0
+                ? maxNumTerm + Math.log10(numRel)
+                : Number.NaN
+              : numRel / denRel;
+          }
+        }
+
+        const xKpc = -fineHalfKpc + (ix + 0.5) * fineVoxelX;
+        const ux = (xKpc + coarseHalfKpc) / coarseVoxelX - 0.5;
+        let out = Number.NaN;
+        if (isLogField) {
+          const outDen = bilinearSampleLog10(outerDenLog, subW, subH, ix0Min, iy0Min, ux, uy);
+          const outNum = bilinearSampleLog10(outerNumOrMean, subW, subH, ix0Min, iy0Min, ux, uy);
+          const totalDen = log10Add(outDen, innerDenLog);
+          const totalNum = log10Add(outNum, innerNumOrMean);
+          if (Number.isFinite(totalDen) && Number.isFinite(totalNum)) {
+            out = totalNum - totalDen;
+          }
+        } else {
+          const ix0Near = Math.max(ix0Min, Math.min(ix0Max, Math.floor((xKpc + coarseHalfKpc) / coarseVoxelX)));
+          const cellIdx = (iy0Near - iy0Min) * subW + (ix0Near - ix0Min);
+          const outDen = outerDenLog[cellIdx];
+          const outMean = outerNumOrMean[cellIdx];
+          const hasOut = Number.isFinite(outDen) && Number.isFinite(outMean);
+          const hasIn = Number.isFinite(innerDenLog) && Number.isFinite(innerNumOrMean);
+          if (hasOut && hasIn) {
+            const maxD = Math.max(outDen, innerDenLog);
+            const wOut = Math.pow(10, outDen - maxD);
+            const wIn = Math.pow(10, innerDenLog - maxD);
+            out = (wOut * outMean + wIn * innerNumOrMean) / (wOut + wIn);
+          } else if (hasIn) {
+            out = innerNumOrMean;
+          } else if (hasOut) {
+            out = outMean;
+          }
+        }
+
+        values[rowOff + ix] = out;
+        if (Number.isFinite(out)) {
+          if (out < minVal) minVal = out;
+          if (out > maxVal) maxVal = out;
+        }
+      }
+    }
+  }
+
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+    minVal = 0;
+    maxVal = 0;
+  }
+
+  return {
+    width: fineW,
+    height: fineH,
+    values,
+    axis,
+    mode,
+    sliceIndex: Math.floor(fineD / 2),
+    depthStart: 0,
+    depthEnd: fineD - 1,
+    depthTotal: fineD,
+    minVal,
+    maxVal,
+  };
+}
+
+/**
+ * Extract the 1-voxel slice from `fineCube` that matches the physical LOS depth of `coarseSliceIndex`
+ * in `coarseCube`. Returns `null` if that slice plane lies outside `[-fineHalfKpc, +fineHalfKpc]`.
+ */
+export function computeNestedVolumeSlice2D(
+  coarseDepth: number,
+  coarseHalfKpc: number,
+  coarseSliceIndex: number,
+  fineCube: VolumeCubeData,
+  fineNx: number,
+  fineNy: number,
+  fineNz: number,
+  fineHalfKpc: number,
+  axis: Volume2DAxis,
+  finePhysicalRange?: readonly [number, number] | null,
+): Volume2DResult | null {
+  if (
+    !Number.isInteger(coarseDepth) ||
+    coarseDepth < 1 ||
+    !Number.isFinite(coarseHalfKpc) ||
+    coarseHalfKpc <= 0 ||
+    !Number.isFinite(fineHalfKpc) ||
+    fineHalfKpc <= 0
+  ) {
+    return null;
+  }
+  const kCoarse = clampSliceIndex(coarseSliceIndex, coarseDepth);
+  const coarseVoxelZ = (2 * coarseHalfKpc) / coarseDepth;
+  const zSliceKpc = -coarseHalfKpc + (kCoarse + 0.5) * coarseVoxelZ;
+  if (Math.abs(zSliceKpc) > fineHalfKpc) {
+    return null;
+  }
+  const fineDepth = resolveAxisGeometry(fineNx, fineNy, fineNz, axis).depthTotal;
+  const fineVoxelZ = (2 * fineHalfKpc) / fineDepth;
+  const fineSliceIdx = clampSliceIndex(Math.floor((zSliceKpc + fineHalfKpc) / fineVoxelZ), fineDepth);
+  return computeVolumeSlice2D(fineCube, fineNx, fineNy, fineNz, axis, fineSliceIdx, finePhysicalRange);
+}
+
+/**
+ * Compute mass-weighted LOS velocity dispersion (`velsigma_los`, km/s) from 3D volume cubes
+ * using the exact law of total variance:
+ *   `v_mean = sum_k (w_k * v_k) / sum_k w_k`
+ *   `sigma_los = sqrt(max(0, sum_k (w_k * ((v_k - v_mean)^2 + sigma_k^2)) / sum_k w_k))`
+ *
+ * `velCube` and `sigCube` are linear km/s cubes; `weightCube` is a log10 mass-density (`rho`) cube.
+ */
+export function computeVolumeVelSigma2D(
+  velCube: VolumeCubeData,
+  sigCube: VolumeCubeData,
+  weightCube: VolumeCubeData,
+  nx: number,
+  ny: number,
+  nz: number,
+  axis: Volume2DAxis,
+  velRange: readonly [number, number] | null,
+  sigRange: readonly [number, number] | null,
+  weightRange: readonly [number, number] | null,
+  options: { sliceIndex?: number; depthFrac?: number } = {},
+): Volume2DResult {
+  validateCubeDims(velCube, nx, ny, nz);
+  validateCubeDims(sigCube, nx, ny, nz);
+  validateCubeDims(weightCube, nx, ny, nz);
+  const { width, height, depthTotal } = resolveAxisGeometry(nx, ny, nz, axis);
+  const { depthStart, depthEnd, centerIndex } = resolveSlabBounds(
+    depthTotal,
+    options.depthFrac ?? 1.0,
+    options.sliceIndex,
+  );
+
+  const vIsU8 = velCube instanceof Uint8Array;
+  const vHasRange = velRange !== null && Number.isFinite(velRange[0]) && Number.isFinite(velRange[1]);
+  const vLo = vHasRange ? velRange![0] : 0;
+  const vSpan = vHasRange ? velRange![1] - velRange![0] : 1;
+
+  const sIsU8 = sigCube instanceof Uint8Array;
+  const sHasRange = sigRange !== null && Number.isFinite(sigRange[0]) && Number.isFinite(sigRange[1]);
+  const sLo = sHasRange ? sigRange![0] : 0;
+  const sSpan = sHasRange ? sigRange![1] - sigRange![0] : 1;
+
+  const wIsU8 = weightCube instanceof Uint8Array;
+  const wHasRange = weightRange !== null && Number.isFinite(weightRange[0]) && Number.isFinite(weightRange[1]);
+  const wLo = wHasRange ? weightRange![0] : 0;
+  const wSpan = wHasRange ? weightRange![1] - weightRange![0] : 1;
+
+  const values = new Float64Array(width * height);
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+
+  for (let iy = 0; iy < height; iy++) {
+    const rowOff = iy * width;
+    for (let ix = 0; ix < width; ix++) {
+      let maxWLog = -Infinity;
+      for (let k = depthStart; k <= depthEnd; k++) {
+        const idx = voxelIndex(axis, ix, iy, k, nx, ny);
+        const vv = decodeVoxel(velCube, idx, vIsU8, vHasRange, vLo, vSpan);
+        const wv = decodeVoxel(weightCube, idx, wIsU8, wHasRange, wLo, wSpan);
+        if (Number.isFinite(vv) && Number.isFinite(wv) && wv > maxWLog) {
+          maxWLog = wv;
+        }
+      }
+      if (!Number.isFinite(maxWLog)) {
+        values[rowOff + ix] = Number.NaN;
+        continue;
+      }
+
+      let sumW = 0;
+      let sumWV = 0;
+      for (let k = depthStart; k <= depthEnd; k++) {
+        const idx = voxelIndex(axis, ix, iy, k, nx, ny);
+        const vv = decodeVoxel(velCube, idx, vIsU8, vHasRange, vLo, vSpan);
+        const wv = decodeVoxel(weightCube, idx, wIsU8, wHasRange, wLo, wSpan);
+        if (!Number.isFinite(vv) || !Number.isFinite(wv)) continue;
+        const wRel = Math.pow(10, wv - maxWLog);
+        sumW += wRel;
+        sumWV += wRel * vv;
+      }
+      if (!(sumW > 0)) {
+        values[rowOff + ix] = Number.NaN;
+        continue;
+      }
+      const vMean = sumWV / sumW;
+
+      let sumWVar = 0;
+      for (let k = depthStart; k <= depthEnd; k++) {
+        const idx = voxelIndex(axis, ix, iy, k, nx, ny);
+        const vv = decodeVoxel(velCube, idx, vIsU8, vHasRange, vLo, vSpan);
+        const wv = decodeVoxel(weightCube, idx, wIsU8, wHasRange, wLo, wSpan);
+        if (!Number.isFinite(vv) || !Number.isFinite(wv)) continue;
+        const svRaw = decodeVoxel(sigCube, idx, sIsU8, sHasRange, sLo, sSpan);
+        const sv = Number.isFinite(svRaw) && svRaw > 0 ? svRaw : 0;
+        const wRel = Math.pow(10, wv - maxWLog);
+        const dv = vv - vMean;
+        sumWVar += wRel * (dv * dv + sv * sv);
+      }
+
+      const out = Math.sqrt(Math.max(0, sumWVar / sumW));
+      values[rowOff + ix] = out;
+      if (Number.isFinite(out)) {
+        if (out < minVal) minVal = out;
+        if (out > maxVal) maxVal = out;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+    minVal = 0;
+    maxVal = 0;
+  }
+
+  return {
+    width,
+    height,
+    values,
+    axis,
+    mode: 'density_weighted',
+    sliceIndex: centerIndex,
+    depthStart,
+    depthEnd,
+    depthTotal,
+    minVal,
+    maxVal,
+  };
+}
+
+export interface VolumePvSlitInput {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  width_px: number;
+}
+
+export interface VolumePvSliceResult {
+  n_pos: number;
+  n_vel: number;
+  offset_px: number[];
+  offset_kpc: number[];
+  offset_arcsec: number[];
+  velocity_kms: number[];
+  values: number[];
+  v_centroid_kms: Array<number | null>;
+  vmin: number;
+  vmax: number;
+  slit_length_px: number;
+  slit_length_kpc: number;
+  slit_pa_deg: number;
+  width_px: number;
+}
+
+/**
+ * Compute a cell-mass-weighted Position-Velocity (PV) diagram in `Msun / (kpc km/s)` directly
+ * from a hosted viz pack's `rho` (log10 `Msun / kpc^3`), `v_los` (linear `km/s`), and
+ * within-voxel `sigma_v` (linear `km/s`) cubes — matching `extract_snapshot_pv_slice` geometry
+ * without ever touching the server's demo snapshot.
+ */
+export function computeVolumePvSlice(params: {
+  rhoCube: VolumeCubeData;
+  velCube: VolumeCubeData;
+  sigCube: VolumeCubeData;
+  nx: number;
+  ny: number;
+  nz: number;
+  axis: Volume2DAxis;
+  halfExtentKpc: number;
+  rhoRange: readonly [number, number] | null;
+  velRange: readonly [number, number] | null;
+  sigRange: readonly [number, number] | null;
+  velSign?: 1 | -1;
+  slit: VolumePvSlitInput;
+  mapWidth: number;
+  mapHeight: number;
+  distanceMpc?: number;
+}): VolumePvSliceResult {
+  const {
+    rhoCube,
+    velCube,
+    sigCube,
+    nx,
+    ny,
+    nz,
+    axis,
+    halfExtentKpc,
+    rhoRange,
+    velRange,
+    sigRange,
+    slit,
+  } = params;
+  validateCubeDims(rhoCube, nx, ny, nz);
+  validateCubeDims(velCube, nx, ny, nz);
+  validateCubeDims(sigCube, nx, ny, nz);
+
+  const { width, height, depthTotal } = resolveAxisGeometry(nx, ny, nz, axis);
+  const mw = Math.max(1, params.mapWidth || width);
+  const mh = Math.max(1, params.mapHeight || height);
+  const dxPx = slit.x1 - slit.x0;
+  const dyPx = slit.y1 - slit.y0;
+  const lengthPx = Math.hypot(dxPx, dyPx);
+  if (!Number.isFinite(lengthPx) || lengthPx < 1e-3) {
+    throw new Error('PV slit length must be > 0 pixels');
+  }
+  const widthPx = Math.min(256, Math.max(1e-3, Number.isFinite(slit.width_px) ? slit.width_px : 5));
+  const halfKpc = Math.max(1e-6, halfExtentKpc);
+
+  const pxToU = (x: number) => ((x / mw) * 2 - 1) * halfKpc;
+  const pyToV = (y: number) => ((y / mh) * 2 - 1) * halfKpc;
+  const u0 = pxToU(slit.x0);
+  const v0 = pyToV(slit.y0);
+  const u1 = pxToU(slit.x1);
+  const v1 = pyToV(slit.y1);
+  const du = u1 - u0;
+  const dv = v1 - v0;
+  const lengthKpc = Math.hypot(du, dv);
+  if (!Number.isFinite(lengthKpc) || lengthKpc < 1e-6) {
+    throw new Error('PV slit physical length must be > 0 kpc');
+  }
+  const tx = du / lengthKpc;
+  const ty = dv / lengthKpc;
+  const nxPerp = -ty;
+  const nyPerp = tx;
+
+  const pixKpc = (2 * halfKpc) / Math.max(mw, mh);
+  const nPos = Math.max(16, Math.min(128, Math.round(lengthPx) + 1));
+  const nVel = 64;
+  const dsKpc = lengthKpc / (nPos - 1);
+  const halfSlitKpc = Math.max(0.5 * widthPx * pixKpc, 0.75 * pixKpc);
+  const voxelKpc = (2 * halfKpc) / Math.max(nx, ny, nz);
+  const voxelVolKpc3 = voxelKpc * voxelKpc * voxelKpc;
+  const velSign = params.velSign ?? 1;
+
+  const rIsU8 = rhoCube instanceof Uint8Array;
+  const rHasRange = rhoRange !== null && Number.isFinite(rhoRange[0]) && Number.isFinite(rhoRange[1]);
+  const rLo = rHasRange ? rhoRange![0] : 0;
+  const rSpan = rHasRange ? rhoRange![1] - rhoRange![0] : 1;
+
+  const vIsU8 = velCube instanceof Uint8Array;
+  const vHasRange = velRange !== null && Number.isFinite(velRange[0]) && Number.isFinite(velRange[1]);
+  const vLo = vHasRange ? velRange![0] : 0;
+  const vSpan = vHasRange ? velRange![1] - velRange![0] : 1;
+
+  const sIsU8 = sigCube instanceof Uint8Array;
+  const sHasRange = sigRange !== null && Number.isFinite(sigRange[0]) && Number.isFinite(sigRange[1]);
+  const sLo = sHasRange ? sigRange![0] : 0;
+  const sSpan = sHasRange ? sigRange![1] - sigRange![0] : 1;
+
+  // Collect sky pixels inside the oriented slit and estimate velocity range from their mass-weighted RMS.
+  const slitPixels: Array<{ ix: number; iy: number; ip: number }> = [];
+  let sumM = 0;
+  let sumMV = 0;
+  let sumMV2 = 0;
+
+  for (let iy = 0; iy < height; iy++) {
+    const vKpc = -halfKpc + ((iy + 0.5) / height) * (2 * halfKpc);
+    const dvC = vKpc - v0;
+    for (let ix = 0; ix < width; ix++) {
+      const uKpc = -halfKpc + ((ix + 0.5) / width) * (2 * halfKpc);
+      const duC = uKpc - u0;
+      const sKpc = duC * tx + dvC * ty;
+      if (sKpc < -0.5 * dsKpc || sKpc > lengthKpc + 0.5 * dsKpc) continue;
+      const dPerp = Math.abs(duC * nxPerp + dvC * nyPerp);
+      if (dPerp > halfSlitKpc) continue;
+      const ip = Math.max(0, Math.min(nPos - 1, Math.round(sKpc / dsKpc)));
+      slitPixels.push({ ix, iy, ip });
+
+      for (let k = 0; k < depthTotal; k++) {
+        const idx = voxelIndex(axis, ix, iy, k, nx, ny);
+        const rLog = decodeVoxel(rhoCube, idx, rIsU8, rHasRange, rLo, rSpan);
+        const vRaw = decodeVoxel(velCube, idx, vIsU8, vHasRange, vLo, vSpan);
+        if (!Number.isFinite(rLog) || !Number.isFinite(vRaw)) continue;
+        const m = Math.pow(10, rLog) * voxelVolKpc3;
+        if (!(m > 0) || !Number.isFinite(m)) continue;
+        const sRaw = decodeVoxel(sigCube, idx, sIsU8, sHasRange, sLo, sSpan);
+        const sig = Number.isFinite(sRaw) && sRaw > 0 ? sRaw : 0;
+        const vv = vRaw * velSign;
+        sumM += m;
+        sumMV += m * vv;
+        sumMV2 += m * (vv * vv + sig * sig);
+      }
+    }
+  }
+
+  const vMeanGlobal = sumM > 0 ? sumMV / sumM : 0;
+  const vVarGlobal = sumM > 0 ? Math.max(0, sumMV2 / sumM - vMeanGlobal * vMeanGlobal) : 150 * 150;
+  const vRms = Math.sqrt(vVarGlobal);
+  const vHalf = Math.max(250, Math.min(2000, Math.max(vRms * 3, Math.abs(vMeanGlobal) + vRms * 2)));
+  const dvKms = (2 * vHalf) / (nVel - 1);
+  const velocityKms: number[] = new Array(nVel);
+  for (let iv = 0; iv < nVel; iv++) {
+    velocityKms[iv] = -vHalf + iv * dvKms;
+  }
+
+  const grid = new Float64Array(nVel * nPos);
+  const minSigKms = Math.max(0.5 * dvKms, 1.0);
+  const invBinArea = 1.0 / (dsKpc * dvKms);
+  const vWeights = new Float64Array(nVel);
+
+  for (let p = 0; p < slitPixels.length; p++) {
+    const { ix, iy, ip } = slitPixels[p];
+    for (let k = 0; k < depthTotal; k++) {
+      const idx = voxelIndex(axis, ix, iy, k, nx, ny);
+      const rLog = decodeVoxel(rhoCube, idx, rIsU8, rHasRange, rLo, rSpan);
+      const vRaw = decodeVoxel(velCube, idx, vIsU8, vHasRange, vLo, vSpan);
+      if (!Number.isFinite(rLog) || !Number.isFinite(vRaw)) continue;
+      const m = Math.pow(10, rLog) * voxelVolKpc3;
+      if (!(m > 0) || !Number.isFinite(m)) continue;
+      const sRaw = decodeVoxel(sigCube, idx, sIsU8, sHasRange, sLo, sSpan);
+      const sig = Math.max(minSigKms, Number.isFinite(sRaw) && sRaw > 0 ? sRaw : 0);
+      const vCenter = vRaw * velSign;
+
+      const ivLo = Math.max(0, Math.floor((vCenter - 3.5 * sig + vHalf) / dvKms));
+      const ivHi = Math.min(nVel - 1, Math.ceil((vCenter + 3.5 * sig + vHalf) / dvKms));
+      if (ivLo > ivHi) continue;
+
+      const invTwoSig2 = 0.5 / (sig * sig);
+      let wSum = 0;
+      for (let iv = ivLo; iv <= ivHi; iv++) {
+        const d = velocityKms[iv] - vCenter;
+        const w = Math.exp(-d * d * invTwoSig2);
+        vWeights[iv] = w;
+        wSum += w;
+      }
+      if (!(wSum > 0)) continue;
+      const scale = (m * invBinArea) / wSum;
+      for (let iv = ivLo; iv <= ivHi; iv++) {
+        grid[iv * nPos + ip] += scale * vWeights[iv];
+      }
+    }
+  }
+
+  let vmin = Infinity;
+  let vmax = -Infinity;
+  const values = new Array<number>(nVel * nPos);
+  for (let i = 0; i < grid.length; i++) {
+    const val = grid[i];
+    values[i] = val;
+    if (val > 0 && val < vmin) vmin = val;
+    if (val > vmax) vmax = val;
+  }
+  if (!Number.isFinite(vmin)) vmin = 0;
+  if (!Number.isFinite(vmax) || vmax <= vmin) vmax = vmin + 1;
+
+  const vCentroidKms: Array<number | null> = new Array(nPos);
+  for (let ip = 0; ip < nPos; ip++) {
+    let wS = 0;
+    let wV = 0;
+    for (let iv = 0; iv < nVel; iv++) {
+      const f = grid[iv * nPos + ip];
+      if (f > 0) {
+        wS += f;
+        wV += f * velocityKms[iv];
+      }
+    }
+    vCentroidKms[ip] = wS > 0 ? wV / wS : null;
+  }
+
+  const distMpc = Number.isFinite(params.distanceMpc) && (params.distanceMpc as number) > 0 ? (params.distanceMpc as number) : 20;
+  const kpcPerArcsec = (distMpc * 1000) / 206264.806;
+  const offsetPx: number[] = new Array(nPos);
+  const offsetKpc: number[] = new Array(nPos);
+  const offsetArcsec: number[] = new Array(nPos);
+  for (let ip = 0; ip < nPos; ip++) {
+    const frac = ip / (nPos - 1);
+    const sK = (frac - 0.5) * lengthKpc;
+    offsetPx[ip] = frac * lengthPx;
+    offsetKpc[ip] = sK;
+    offsetArcsec[ip] = sK / kpcPerArcsec;
+  }
+  const paRad = Math.atan2(du, dv);
+  const slitPaDeg = ((paRad * 180) / Math.PI + 360) % 360;
+
+  return {
+    n_pos: nPos,
+    n_vel: nVel,
+    offset_px: offsetPx,
+    offset_kpc: offsetKpc,
+    offset_arcsec: offsetArcsec,
+    velocity_kms: velocityKms,
+    values,
+    v_centroid_kms: vCentroidKms,
+    vmin,
+    vmax,
+    slit_length_px: lengthPx,
+    slit_length_kpc: lengthKpc,
+    slit_pa_deg: slitPaDeg,
+    width_px: widthPx,
   };
 }
 

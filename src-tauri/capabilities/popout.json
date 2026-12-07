@@ -1,9 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "popout",
-  "description": "HaloSight pop-out windows: embedded server config and external https links (never updater commands)",
+  "description": "HaloSight pop-out windows: native events, embedded server config, and external https links (never updater or OAuth commands)",
   "windows": ["main-created-*"],
   "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-get-embedded-server-config",
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
   ]

@@ -824,3 +824,81 @@ def test_pyneb_real_path_responds_to_metallicity_and_ionization_param(
     assert o3_high_u > o3_base, "Higher log U must increase [O III] 5007/H-beta"
     assert o2_high_u < o2_base, "Higher log U must decrease low-ionization [O II] 3726/H-beta"
 
+
+def test_radmc3d_minimal_inputs_use_bb_temp_k_and_preserve_custom_deck_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    # 1. _write_minimal_radmc3d_inputs must use bb_temp_k (not hardcoded 5800 K)
+    p = worker.validate_params({"engine": "radmc3d", "bb_temp_k": 28500.0})
+    min_dir = tmp_path / "min_inputs"
+    min_dir.mkdir()
+    worker._write_minimal_radmc3d_inputs(min_dir, p)
+    stars_txt = (min_dir / "stars.inp").read_text(encoding="utf-8")
+    assert "-28500.0" in stars_txt
+
+    # 2. Custom radmc3d.inp deck must survive radmc3dPy.setup.problemSetupDust overwriting it
+    fake_bin = tmp_path / "radmc3d"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    seen_inp: list[str] = []
+    fake_r3d = types.ModuleType("radmc3dPy")
+    fake_analyze = types.ModuleType("radmc3dPy.analyze")
+    fake_setup = types.ModuleType("radmc3dPy.setup")
+    fake_r3d.__version__ = "0.30.2"  # type: ignore[attr-defined]
+    fake_analyze.writeDefaultParfile = lambda _m: None  # type: ignore[attr-defined]
+    fake_analyze.readSpectrum = lambda fname: [[1.0, 1e-12], [10.0, 5e-12]]  # type: ignore[attr-defined]
+
+    def fake_problem_setup(_model: str, binary: bool = False) -> None:
+        Path("radmc3d.inp").write_text("nphot = 999\n# clobbered by problemSetupDust\n", encoding="utf-8")
+
+    fake_setup.problemSetupDust = fake_problem_setup  # type: ignore[attr-defined]
+    fake_r3d.analyze = fake_analyze  # type: ignore[attr-defined]
+    fake_r3d.setup = fake_setup  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "radmc3dPy", fake_r3d)
+    monkeypatch.setattr(worker, "_pkg_version", lambda name, *a, **k: (True, "0.30.2") if name == "radmc3dPy" else (False, None))
+    monkeypatch.setattr(worker, "_find_binary", lambda names, env_var=None: (True, str(fake_bin), "radmc3d"))
+
+    def fake_run_subprocess(cmd: list[str], cwd: str, timeout: int):
+        work = Path(cwd)
+        if cmd[1] == "mctherm":
+            seen_inp.append((work / "radmc3d.inp").read_text(encoding="utf-8"))
+            return 0, "mctherm ok", ""
+        if cmd[1] == "sed":
+            (work / "spectrum.out").write_text("1\n2\n1.0 1e-12\n10.0 5e-12\n", encoding="utf-8")
+            return 0, "sed ok", ""
+        return 1, "", "unexpected"
+
+    monkeypatch.setattr(worker, "_run_isolated_subprocess", fake_run_subprocess)
+    res = worker.run_pipeline(
+        {
+            "engine": "radmc3d",
+            "prefer_upstream": True,
+            "deck_text": "nphot = 42424\nscattering_mode_max = 1\n",
+            "params": {"engine": "radmc3d", "inclination_deg": 40.0},
+        }
+    )
+    assert res["engine_mode"] == "upstream"
+    assert seen_inp and "nphot = 42424" in seen_inp[0]
+
+    # 3. Malformed spectrum.out raising in readSpectrum must fall back cleanly to builtin_preview
+    def failing_read_spectrum(fname: str):
+        raise ValueError("corrupt spectrum.out")
+
+    fake_analyze.readSpectrum = failing_read_spectrum  # type: ignore[attr-defined]
+    monkeypatch.setattr(worker, "_find_binary", lambda names, env_var=None: (False, None, None))
+    fallback = worker.run_pipeline(
+        {
+            "engine": "radmc3d",
+            "prefer_upstream": True,
+            "observed_spectrum_text": "not-a-spectrum",
+            "params": {"engine": "radmc3d"},
+        }
+    )
+    assert fallback["engine_mode"] == "builtin_preview"
+    assert "Analytical Preview" in fallback["provenance_note"]
+
+
