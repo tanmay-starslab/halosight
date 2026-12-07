@@ -46,7 +46,7 @@ keywords:
 abstract: >-
   HaloSight is a pure-Rust astrophysical compute engine (cgs-core,
   141 public modules), modular 145-file Tokio/Axum HTTP and WebSocket workstation
-  server (cgs-server, 110 /api/toolkits/* dual-engine routes), 33-subcommand headless
+  server (cgs-server, 112 /api/toolkits/* dual-engine routes), 33-subcommand headless
   CLI (cgs-cli), 56-tool MCP server, and zero-framework TypeScript/WebGL2/WebGPU
   plus Tauri 2.0 desktop observatory (126 registered lazy-split modals, 120 Labs Hub
   tools, 46 Dual-Engine Astronomy Toolkits, 6-Tab Pro 3D Render Studio, Tactile

@@ -2499,6 +2499,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/bagpipes/status",
             get(bagpipes_status_handler),
         )
+        .route(
+            "/api/toolkits/bagpipes/upstream",
+            post(bagpipes_upstream_handler),
+        )
         // PyNeb Nebular Diagnostics & Ionic Abundance Studio (Dual-Engine)
         .route(
             "/api/toolkits/pyneb/status",
@@ -2539,6 +2543,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/prospector/status",
             get(prospector_bridge_handler),
+        )
+        .route(
+            "/api/toolkits/prospector/upstream",
+            post(prospector_upstream_handler),
         )
         // RADEX / DESPOTIC Non-LTE Molecular Line RT Studio (van der Tak+07, Krumholz 2014)
         .route(
@@ -5154,9 +5162,10 @@ fn validate_bagpipes_request(req: &cgs_core::BagpipesRunRequest) -> Result<(), S
 /// Defaults are seeded from `preset_id` (e.g. `{"preset_id": "jwst_highz_z6"}` runs that preset)
 /// and any explicitly supplied JSON keys override them.
 async fn bagpipes_run_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(raw_payload): axum::Json<serde_json::Value>,
 ) -> Result<
-    axum::Json<cgs_core::BagpipesRunResult>,
+    axum::Json<serde_json::Value>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
     let Some(override_map) = raw_payload.as_object() else {
@@ -5167,6 +5176,9 @@ async fn bagpipes_run_handler(
             })),
         ));
     };
+    let backend_pref = state.backends.mode_for("bagpipes");
+    let prefer_upstream =
+        cosmo_igm_upstream::prefer_upstream_from_request(backend_pref, &raw_payload);
     let preset_id = override_map
         .get("preset_id")
         .and_then(|v| v.as_str())
@@ -5192,7 +5204,8 @@ async fn bagpipes_run_handler(
             axum::Json(serde_json::json!({ "error": msg })),
         ));
     }
-    let result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req))
+    let req_clone = req.clone();
+    let mut result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req_clone))
         .await
         .map_err(|e| {
             (
@@ -5200,7 +5213,104 @@ async fn bagpipes_run_handler(
                 axum::Json(serde_json::json!({ "error": format!("Bagpipes worker failed: {e}") })),
             )
         })?;
-    Ok(axum::Json(result))
+
+    if prefer_upstream {
+        let up_req = serde_json::to_value(&req).unwrap_or_else(|_| serde_json::json!({}));
+        let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
+            &state,
+            "bagpipes",
+            "upstream_bagpipes_prospector_worker.py",
+            &["--toolkit", "bagpipes"],
+            up_req,
+        )
+        .await;
+        if status == axum::http::StatusCode::OK
+            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            let ver = val
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("installed");
+            let eng_used = format!("upstream_bagpipes ({ver})");
+            if let Some(up_sum) = val.get("summary") {
+                if let Some(m) = up_sum.get("log10_mstar_msun").and_then(|v| v.as_f64()) {
+                    if m.is_finite() {
+                        result.summary.log10_mstar_msun = m;
+                    }
+                }
+                if let Some(sfr) = up_sum.get("sfr_msun_yr").and_then(|v| v.as_f64()) {
+                    if sfr.is_finite() {
+                        result.summary.sfr_100myr_msun_yr = sfr;
+                    }
+                }
+                if let Some(age) = up_sum.get("mass_weighted_age_gyr").and_then(|v| v.as_f64()) {
+                    if age.is_finite() {
+                        result.summary.mass_weighted_age_gyr = age;
+                    }
+                }
+            }
+            if let Ok(mut out_val) = serde_json::to_value(&result) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
+                    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+                    if let Some(note) = val.get("provenance_note") {
+                        obj.insert("provenance_note".to_string(), note.clone());
+                    }
+                    if let Some(eg) = val.get("env_group") {
+                        obj.insert("env_group".to_string(), eg.clone());
+                    }
+                    obj.insert("upstream_bagpipes".to_string(), val);
+                }
+                return Ok(axum::Json(out_val));
+            }
+        } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for bagpipes is set to 'upstream', but bagpipes is not installed in the managed 'sed' environment.");
+            return Err((
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({ "error": err_msg })),
+            ));
+        }
+    }
+
+    let mut out_val = serde_json::to_value(&result).map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Serialization failed: {e}") })),
+        )
+    })?;
+    if let Some(obj) = out_val.as_object_mut() {
+        obj.insert(
+            "engine_mode".to_string(),
+            serde_json::json!("analytical_preview"),
+        );
+        obj.insert("engine_used".to_string(), serde_json::json!("builtin_rust"));
+    }
+    Ok(axum::Json(out_val))
+}
+
+/// POST `/api/toolkits/bagpipes/upstream` — Direct real upstream BAGPIPES execution in managed `sed` env.
+async fn bagpipes_upstream_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(payload): axum::Json<serde_json::Value>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
+        &state,
+        "bagpipes",
+        "upstream_bagpipes_prospector_worker.py",
+        &["--toolkit", "bagpipes"],
+        payload,
+    )
+    .await;
+    if status == axum::http::StatusCode::OK && val.get("ok").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(val));
+    }
+    (status, axum::Json(val))
 }
 
 /// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
@@ -5231,9 +5341,10 @@ async fn bagpipes_status_handler(
 /// Accepts a JSON payload matching [`cgs_core::ProspectorRunRequest`]. If `preset` is
 /// supplied, preset defaults are seeded first and any explicitly supplied JSON keys override them.
 async fn prospector_run_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(raw_payload): axum::Json<serde_json::Value>,
 ) -> Result<
-    axum::Json<cgs_core::ProspectorRunResponse>,
+    axum::Json<serde_json::Value>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
     let Some(override_map) = raw_payload.as_object() else {
@@ -5244,6 +5355,9 @@ async fn prospector_run_handler(
             })),
         ));
     };
+    let backend_pref = state.backends.mode_for("prospector");
+    let prefer_upstream =
+        cosmo_igm_upstream::prefer_upstream_from_request(backend_pref, &raw_payload);
     let mut base = if let Some(preset_name) = override_map.get("preset").and_then(|v| v.as_str()) {
         serde_json::to_value(cgs_core::ProspectorRunRequest::from_preset(preset_name))
             .unwrap_or_else(|_| serde_json::json!({}))
@@ -5273,7 +5387,8 @@ async fn prospector_run_handler(
         ));
     }
 
-    let resp = tokio::task::spawn_blocking(move || cgs_core::run_prospector_studio(&req))
+    let req_clone = req.clone();
+    let mut resp = tokio::task::spawn_blocking(move || cgs_core::run_prospector_studio(&req_clone))
         .await
         .map_err(|err| {
             (
@@ -5282,7 +5397,79 @@ async fn prospector_run_handler(
             )
         })?;
 
-    Ok(axum::Json(resp))
+    if prefer_upstream {
+        let up_req = serde_json::to_value(&req).unwrap_or_else(|_| serde_json::json!({}));
+        let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
+            &state,
+            "prospector",
+            "upstream_bagpipes_prospector_worker.py",
+            &["--toolkit", "prospector"],
+            up_req,
+        )
+        .await;
+        if status == axum::http::StatusCode::OK
+            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            let ver = val
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("installed");
+            let eng_used = format!("upstream_prospector ({ver})");
+            resp.engine_mode = "upstream".to_string();
+            if let Ok(mut out_val) = serde_json::to_value(&resp) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
+                    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+                    if let Some(note) = val.get("provenance_note") {
+                        obj.insert("provenance_note".to_string(), note.clone());
+                    }
+                    if let Some(eg) = val.get("env_group") {
+                        obj.insert("env_group".to_string(), eg.clone());
+                    }
+                    obj.insert("upstream_prospector".to_string(), val);
+                }
+                return Ok(axum::Json(out_val));
+            }
+        } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for prospector is set to 'upstream', but astro-prospector is not installed in the managed 'sed' environment.");
+            return Err((
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({ "error": err_msg })),
+            ));
+        }
+    }
+
+    let val = serde_json::to_value(&resp).map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Serialization failed: {e}") })),
+        )
+    })?;
+    Ok(axum::Json(val))
+}
+
+/// POST `/api/toolkits/prospector/upstream` — Direct real upstream Prospector execution in managed `sed` env.
+async fn prospector_upstream_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(payload): axum::Json<serde_json::Value>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
+        &state,
+        "prospector",
+        "upstream_bagpipes_prospector_worker.py",
+        &["--toolkit", "prospector"],
+        payload,
+    )
+    .await;
+    if status == axum::http::StatusCode::OK && val.get("ok").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(val));
+    }
+    (status, axum::Json(val))
 }
 
 /// Detect whether local external Prospector (`prospect`, `fsps`, `dynesty`) packages are available.

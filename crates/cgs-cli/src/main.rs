@@ -2192,10 +2192,12 @@ fn percent_encode_uri_component(raw: &str) -> String {
 
 const UPSTREAM_TOOLKIT_SLUGS: &[&str] = &[
     "athena",
+    "bagpipes",
     "camb-class",
     "cigale",
     "colossus",
     "halotools",
+    "prospector",
     "pyigm",
     "pynbody-tangos",
     "rockstar",
@@ -2592,6 +2594,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "spec_snr",
             "phot_snr",
             "seed",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "camb-class" => Some(&[
             "preset",
@@ -3044,6 +3048,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "mock_snr",
             "seed",
             "observed_photometry",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "pyigm" => Some(&[
             "preset_id",
