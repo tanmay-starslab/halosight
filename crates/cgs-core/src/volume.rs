@@ -1357,7 +1357,6 @@ fn build_grid_z_csr(cells: &[ActiveGridCell], n_slices: usize) -> (Vec<usize>, V
 /// `AthenaPP`). Avoids the M4 spherical kernel ripple (24% at `h = 1.24 dx`) and the `nc = n/4`
 /// coarse lattice without modifying `snapshot.hsml_kpc` (which `raycast.rs` reads for spectra).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn deposit_gas_level_cartesian_grid(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
@@ -1684,7 +1683,6 @@ fn deposit_gas_level_cartesian_grid(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn deposit_gas_level(
     snapshot: &GasSnapshot,
@@ -2303,7 +2301,6 @@ fn deposit_gas_level_inner(
 /// is integrated over every voxel. Extensive fields keep `sum_vox rho V_vox = sum_i f_i V_i` for
 /// cells wholly inside the box; intensive fields are mass-weighted means. Same output convention
 /// (log10 or linear velocity, NaN where empty).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn deposit_gas_exact(
     snapshot: &GasSnapshot,
