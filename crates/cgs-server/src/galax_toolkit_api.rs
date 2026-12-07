@@ -1,14 +1,17 @@
-//! Axum HTTP handlers for the Native Rust Symplectic Analytical Preview & Upstream `galax`
-//! (GalacticDynamics/galax) Script Export + Managed-Env Probe:
+//! Axum HTTP handlers for the `galax` (GalacticDynamics/galax) Differentiable Galactic
+//! Dynamics Studio:
 //! - `GET /api/toolkits/galax/status`: Reports native Rust symplectic analytical preview
 //!   readiness and probes HaloSight's managed `jax` uv environment (falling back to local
 //!   `python3`/`python` via bounded-timeout `subprocess_probe`) for upstream `galax` + `jax`.
 //! - `POST /api/toolkits/galax/run`: Integrates 3D orbits (Leapfrog / Yoshida4) in a
-//!   composite Milky Way potential (Miyamoto-Nagai disk + Hernquist bulge + spherical/triaxial
-//!   NFW halo), computes mock tidal stellar streams (Chen+25 / Fardal+15), evaluates exact
-//!   forward-mode analytic parameter gradients `d(orbit)/d(M_vir, R_s)`, and exports a
-//!   runnable `galax 0.1.0` + `jax.jacfwd` Python reproduction script.
+//!   composite Milky Way potential, computes mock tidal stellar streams and analytic parameter
+//!   gradients, or executes real upstream `galax` via `scripts/upstream_dynamics_worker.py`
+//!   when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`.
+//! - `POST /api/toolkits/galax/upstream`: Directly invokes `scripts/upstream_dynamics_worker.py`
+//!   with `engine="galax"` in the managed `jax` environment with honest provenance.
 
+use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -78,8 +81,59 @@ pub async fn galax_status_handler(State(state): State<AppState>) -> Response {
     }
 }
 
+fn galax_upstream_worker_payload(req: &GalaxToolkitRequest, workflow: &str) -> serde_json::Value {
+    let mut components = Vec::new();
+    if req.potential.bulge_mass_1e10 > 0.0 {
+        components.push(serde_json::json!({
+            "kind": "hernquist",
+            "name": "bulge",
+            "mass_msun": req.potential.bulge_mass_1e10 * 1.0e10,
+            "scale_a_kpc": req.potential.bulge_a_kpc,
+        }));
+    }
+    if req.potential.disk_mass_1e10 > 0.0 {
+        components.push(serde_json::json!({
+            "kind": "miyamoto_nagai",
+            "name": "disk",
+            "mass_msun": req.potential.disk_mass_1e10 * 1.0e10,
+            "scale_a_kpc": req.potential.disk_a_kpc,
+            "scale_b_kpc": req.potential.disk_b_kpc,
+        }));
+    }
+    if req.potential.halo_mvir_1e12 > 0.0 {
+        components.push(serde_json::json!({
+            "kind": "nfw",
+            "name": "halo",
+            "mass_msun": req.potential.halo_mvir_1e12 * 1.0e12,
+            "scale_a_kpc": req.potential.halo_rs_kpc,
+            "concentration": req.potential.halo_c_vir,
+        }));
+    }
+    serde_json::json!({
+        "engine": "galax",
+        "workflow": workflow,
+        "t_max_gyr": req.t_total_gyr.clamp(0.05, 5.0),
+        "n_steps": req.n_steps.clamp(16, 256),
+        "components": components,
+        "initial_conditions": [{
+            "label": req.preset_id,
+            "x_kpc": req.initial.x_kpc,
+            "y_kpc": req.initial.y_kpc,
+            "z_kpc": req.initial.z_kpc,
+            "vx_kms": req.initial.vx_kms,
+            "vy_kms": req.initial.vy_kms,
+            "vz_kms": req.initial.vz_kms,
+        }],
+    })
+}
+
 /// `POST /api/toolkits/galax/run`
-pub async fn galax_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+pub async fn galax_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let backend_pref = state.backends.mode_for("galax");
+    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req = match resolve_galax_request(raw) {
         Ok(req) => req,
         Err(msg) => {
@@ -91,24 +145,175 @@ pub async fn galax_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
         }
     };
 
+    let req_clone = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<GalaxToolkitResult, String> {
-        run_galax_toolkit(&req)
+        run_galax_toolkit(&req_clone)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
+    let mut payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("galax worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        let up_req = galax_upstream_worker_payload(&req, "orbit");
+        let (status, val) = run_managed_python_worker_value(
+            &state,
+            "galax",
+            "upstream_dynamics_worker.py",
+            &["run"],
+            up_req,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("galax worker failed: {e}") })),
-        )
-            .into_response(),
+        .await;
+        if status == StatusCode::OK
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            let ver = val
+                .get("upstream_version")
+                .or_else(|| val.get("version"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("installed");
+            let eng_used = format!("upstream_galax ({ver})");
+            payload.engine = eng_used.clone();
+            if let Ok(mut out_val) = serde_json::to_value(&payload) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
+                    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+                    if let Some(orbits) = val.get("orbits") {
+                        obj.insert("upstream_orbits".to_string(), orbits.clone());
+                    }
+                    if let Some(actions) = val.get("actions") {
+                        obj.insert("upstream_actions".to_string(), actions.clone());
+                    }
+                    if let Some(prof) = val.get("potential_profile") {
+                        obj.insert("upstream_potential_profile".to_string(), prof.clone());
+                    }
+                    if let Some(eg) = val.get("env_group") {
+                        obj.insert("env_group".to_string(), eg.clone());
+                    }
+                }
+                return (StatusCode::OK, Json(out_val)).into_response();
+            }
+        } else if backend_pref == BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .or_else(|| val.get("fallback_reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for galax is set to 'upstream', but galax/jax is not installed in the managed 'jax' environment.");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": err_msg })),
+            )
+                .into_response();
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
+/// `POST /api/toolkits/galax/upstream`
+pub async fn galax_upstream_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    if !raw.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "toolkit": "galax",
+                "engine_mode": "analytical_preview",
+                "error": "Upstream request body must be a JSON object"
+            })),
+        )
+            .into_response();
+    }
+    let workflow = raw
+        .get("workflow")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "orbit" | "potential" | "actions"))
+        .unwrap_or("orbit")
+        .to_string();
+    let req = match resolve_galax_request(raw) {
+        Ok(req) => req,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "toolkit": "galax",
+                    "engine_mode": "analytical_preview",
+                    "error": msg
+                })),
+            )
+                .into_response();
+        }
+    };
+    let up_req = galax_upstream_worker_payload(&req, &workflow);
+    let (status, mut val) = run_managed_python_worker_value(
+        &state,
+        "galax",
+        "upstream_dynamics_worker.py",
+        &["run"],
+        up_req,
+    )
+    .await;
+    if status == StatusCode::OK
+        && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+    {
+        let ver = val
+            .get("upstream_version")
+            .or_else(|| val.get("version"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("installed")
+            .to_string();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::json!(true));
+            obj.insert("toolkit".to_string(), serde_json::json!("galax"));
+            obj.insert(
+                "engine_used".to_string(),
+                serde_json::json!(format!("upstream_galax ({ver})")),
+            );
+        }
+        return (StatusCode::OK, Json(val)).into_response();
+    }
+    let err_msg = val
+        .get("error")
+        .or_else(|| val.get("fallback_reason"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Upstream galax package is not installed in the managed 'jax' environment")
+        .to_string();
+    let err_status = if status == StatusCode::OK {
+        StatusCode::BAD_REQUEST
+    } else {
+        status
+    };
+    (
+        err_status,
+        Json(serde_json::json!({
+            "ok": false,
+            "toolkit": "galax",
+            "engine_mode": "analytical_preview",
+            "error": err_msg
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -312,6 +517,59 @@ mod tests {
         assert_eq!(status_val["galax_version"], "0.1.0");
         assert_eq!(status_val["jax_installed"], true);
         assert!(status_val.get("python_executable").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_galax_upstream_endpoint_and_mode_honest_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galax-upstream-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // 1. Non-object payload to /api/toolkits/galax/upstream returns 400 with analytical_preview
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/galax/upstream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("[1,2,3]"))
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_bytes = bad_resp.into_body().collect().await.unwrap().to_bytes();
+        let bad_val: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert_eq!(bad_val["ok"], false);
+        assert_eq!(bad_val["engine_mode"], "analytical_preview");
+
+        // 2. Auto mode with prefer_upstream=true stays honest: either real upstream_galax or native preview
+        let pref_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/galax/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset_id": "solar_circle",
+                    "prefer_upstream": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let pref_resp = app.clone().oneshot(pref_req).await.unwrap();
+        assert_eq!(pref_resp.status(), StatusCode::OK);
+        let pref_bytes = pref_resp.into_body().collect().await.unwrap().to_bytes();
+        let pref_val: serde_json::Value = serde_json::from_slice(&pref_bytes).unwrap();
+        let eng = pref_val["engine"].as_str().unwrap_or("");
+        assert!(
+            eng.starts_with("upstream_galax (") || eng.contains("cgs-core"),
+            "unexpected engine: {eng}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

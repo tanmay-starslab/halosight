@@ -145,6 +145,10 @@ export interface GalapyPreset {
 export interface GalapyToolkitResult {
   preset_id: string;
   engine_used: string;
+  engine_mode?: string;
+  upstream_version?: string;
+  provenance_note?: string;
+  env_group?: string | null;
   request: GalapyToolkitRequest;
   summary: GalapySummary;
   sfh_curve: GalapySfhPoint[];
@@ -1637,7 +1641,7 @@ export class GalapyToolkitModal {
       if (gen !== this.runRequestGen) return;
       this.clearErrorBanner();
       this.result = payload;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = payload.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
       this.renderEngineBadge();
       this.renderKpis();
       this.renderActivePanel();

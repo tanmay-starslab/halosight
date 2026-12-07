@@ -320,6 +320,8 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "dsps",
                 "eazy-sextractor",
                 "emcee-dynesty",
+                "galapy",
+                "galax",
                 "galpy-gala",
                 "halox",
                 "linetools",
@@ -490,3 +492,39 @@ def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
     assert upstream_emcee_dynesty_worker.run_upstream_sampler({"data": [], "parameters": []})["ok"] is False
     assert callable(upstream_dsps_worker.run_upstream_dsps)
     assert callable(upstream_eazy_sextractor_worker.run_upstream_sep)
+
+
+def test_w155_galapy_galax_real_upstream_wiring_and_worker() -> None:
+    """Verify Wave 155 real uv-managed upstream endpoint wiring for galapy and galax."""
+    import ast
+    import toolkit_upstream_matrix as tm
+
+    rows = _matrix_rows()
+    for tid in ("galapy", "galax"):
+        assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
+        assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    worker_path = SCRIPTS_DIR / "upstream_galapy_worker.py"
+    assert worker_path.is_file(), "Missing worker script upstream_galapy_worker.py"
+    ast.parse(worker_path.read_text(encoding="utf-8"))
+
+    server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
+    galapy_rs = (server_src / "galapy_toolkit_api.rs").read_text(encoding="utf-8")
+    assert "prefer_upstream_from_request" in galapy_rs
+    assert "run_managed_python_worker_value" in galapy_rs
+    assert "upstream_galapy_worker.py" in galapy_rs
+    assert "pub async fn galapy_upstream_handler" in galapy_rs
+
+    galax_rs = (server_src / "galax_toolkit_api.rs").read_text(encoding="utf-8")
+    assert "prefer_upstream_from_request" in galax_rs
+    assert "run_managed_python_worker_value" in galax_rs
+    assert "upstream_dynamics_worker.py" in galax_rs
+    assert "pub async fn galax_upstream_handler" in galax_rs
+
+    lib_rs = SERVER_LIB_RS.read_text(encoding="utf-8")
+    assert '"/api/toolkits/galapy/upstream"' in lib_rs
+    assert '"/api/toolkits/galax/upstream"' in lib_rs
+
+    import upstream_galapy_worker
+
+    assert callable(upstream_galapy_worker.run_upstream_galapy)

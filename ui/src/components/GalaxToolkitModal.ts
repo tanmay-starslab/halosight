@@ -147,6 +147,10 @@ export interface GalaxBridgeStatus {
 
 export interface GalaxToolkitResponse {
   engine: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_version?: string;
+  env_group?: string | null;
   preset_id: string;
   integrator: GalaxIntegratorKind;
   stream_method: GalaxStreamMethod;
