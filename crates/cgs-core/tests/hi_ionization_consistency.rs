@@ -7,7 +7,7 @@ use cgs_core::ionization::{all_16_ion_densities_with_model, FixedRedshiftCloudyL
 use cgs_core::maps::{render_field_map, MapField, MapMethod, MapRequest, MapWeight};
 use cgs_core::projections::ProjectionCamera;
 use cgs_core::raycast::{cast_compound_periodic_ray, RaySpec, SpatialIndex};
-use cgs_core::snapshot::{HI_SOURCE_CLOUDY, HI_SOURCE_SNAPSHOT};
+use cgs_core::snapshot::{HiModel, HI_SOURCE_CLOUDY, HI_SOURCE_SNAPSHOT};
 use cgs_core::survey::{cast_sightline_survey, SurveyConfig};
 use cgs_core::volume::{
     evaluate_cell_linear_snapshot_with_lut, voxelize_cube_with, VolumeField, VolumeRequest,
@@ -439,4 +439,46 @@ fn projections_hi_matches_maps_across_cloudy23_synthetic_and_eeos() {
             );
         }
     }
+}
+
+#[test]
+fn hi_model_cloudy_overrides_snapshot_x_hi_and_reports_source() {
+    let snap = snapshot(0.3);
+    assert_eq!(snap.hi_source_for(HiModel::Snapshot), HI_SOURCE_SNAPSHOT);
+    assert_eq!(snap.hi_source_for(HiModel::Cloudy), HI_SOURCE_CLOUDY);
+
+    let c = snap.effective_center_kpc();
+    let spec = RaySpec {
+        origin_kpc: [c[0] + 20.0, c[1] + 5.0, c[2] - 200.0],
+        direction: [0.0, 0.0, 1.0],
+        length_kpc: 400.0,
+        step_kpc: None,
+        num_samples: None,
+        redshift: Some(snap.meta.redshift),
+        hubble_flow: false,
+    };
+    let idx = SpatialIndex::build(&snap);
+    let rc_snap = idx.cast_ray_with_hi_model(&snap, &spec, HiModel::Snapshot);
+    let rc_cloudy = idx.cast_ray_with_hi_model(&snap, &spec, HiModel::Cloudy);
+    assert_eq!(rc_snap.samples.len(), rc_cloudy.samples.len());
+    assert!(rc_snap.samples.len() > 20);
+
+    let z = snap.meta.redshift;
+    let mut differs = false;
+    for (s_snap, s_cloudy) in rc_snap.samples.iter().zip(&rc_cloudy.samples) {
+        let want_snap = s_snap.nh_cm3.max(1e-12) * f64::from(0.3_f32);
+        assert!(rel(s_snap.ion_densities[HI], want_snap) < 1e-12);
+        let want_cloudy = all_16_ion_densities_with_model(
+            s_cloudy.nh_cm3,
+            s_cloudy.temp_k,
+            s_cloudy.z_zsun,
+            z,
+            IonizationModel::Cloudy17Fg11,
+        )[HI];
+        assert!(rel(s_cloudy.ion_densities[HI], want_cloudy) < 1e-9);
+        // Metal ions must be identical under Snapshot vs Cloudy HiModel.
+        assert!(rel(s_snap.ion_densities[IonId::OVI.index()], s_cloudy.ion_densities[IonId::OVI.index()]) < 1e-12);
+        differs |= rel(s_snap.ion_densities[HI], s_cloudy.ion_densities[HI]) > 1e-2;
+    }
+    assert!(differs, "HiModel::Cloudy must differ from forced snapshot x_HI=0.3");
 }

@@ -877,13 +877,23 @@ impl SpatialIndex {
     /// - When `spec.step_kpc` is `Some(ds)`, uses explicit fixed-step uniform sampling for
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
-        self.cast_ray_impl(snapshot, spec, false)
+        self.cast_ray_impl(snapshot, spec, false, crate::snapshot::HiModel::Snapshot)
+    }
+
+    /// Trace a single 3D sightline using an explicit [`crate::snapshot::HiModel`] (`Snapshot` or `Cloudy`).
+    pub fn cast_ray_with_hi_model(
+        &self,
+        snapshot: &GasSnapshot,
+        spec: &RaySpec,
+        hi_model: crate::snapshot::HiModel,
+    ) -> RayCastResult {
+        self.cast_ray_impl(snapshot, spec, false, hi_model)
     }
 
     /// Trace a single 3D sightline, wrapping across periodic box faces when [`verified_periodic_box`]
     /// succeeds (otherwise behaving identically to [`Self::cast_ray`]).
     pub fn cast_ray_periodic(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
-        self.cast_ray_impl(snapshot, spec, true)
+        self.cast_ray_impl(snapshot, spec, true, crate::snapshot::HiModel::Snapshot)
     }
 
     fn cast_ray_impl(
@@ -891,6 +901,7 @@ impl SpatialIndex {
         snapshot: &GasSnapshot,
         spec: &RaySpec,
         periodic: bool,
+        hi_model: crate::snapshot::HiModel,
     ) -> RayCastResult {
         let t0 = Instant::now();
         let has_bfield = snapshot.has_bfield();
@@ -990,7 +1001,12 @@ impl SpatialIndex {
                 let vy = snapshot.vy_kms[cell_idx] as f64;
                 let vz = snapshot.vz_kms[cell_idx] as f64;
                 let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
-                let ion_densities = snapshot.cell_ion_densities(cell_idx, z_red, cloudy_lut.as_ref());
+                let ion_densities = snapshot.cell_ion_densities_with_hi_model(
+                    cell_idx,
+                    z_red,
+                    cloudy_lut.as_ref(),
+                    hi_model,
+                );
 
                 RayCellSample {
                     s_kpc: s_mid,

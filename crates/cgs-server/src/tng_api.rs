@@ -44,14 +44,16 @@ const TNG_API_KEY_HEADER: &str = "x-tng-api-key";
 
 static TNG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Smart minimal CGM gas-field cutout query string (default in Wave 53B).
-/// Requests only the 8 core hydro/chemistry fields needed for CGM/ICM ionization,
-/// temperature, and sightline spectroscopy — cutting TNG50-1 cutout sizes 3-5x
+/// Smart minimal CGM gas-field cutout query string (default in Wave 53B; `NeutralHydrogenAbundance`
+/// added in #1628 so default cutouts carry native H I at ~+6.7% size overhead).
+/// Requests the 9 core hydro/chemistry fields needed for CGM/ICM ionization,
+/// temperature, native H I, and sightline spectroscopy — cutting TNG50-1 cutout sizes ~3-4x
 /// and eliminating upstream `504 Gateway Timeout` failures.
-pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate";
+pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance";
 
-/// Extended MHD + multi-element chemistry gas cutout query string (`cgm_minimal` + `MagneticField,GFM_Metals`).
-pub const CUTOUT_QUERY_MHD_METALS: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,MagneticField,GFM_Metals";
+/// Extended MHD + multi-element chemistry gas cutout query string (`cgm_minimal` + `MagneticField,GFM_Metals`,
+/// carrying both `GFM_Metals` and `NeutralHydrogenAbundance` since #1628).
+pub const CUTOUT_QUERY_MHD_METALS: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance,MagneticField,GFM_Metals";
 
 /// Standard IllustrisTNG physical cutout query string (Gas + Stars + BHs).
 pub const CUTOUT_QUERY_STANDARD: &str = "gas=Coordinates,Masses,Density,InternalEnergy,ElectronAbundance,GFM_Metallicity,Velocities,MagneticField,NeutralHydrogenAbundance,StarFormationRate&stars=Coordinates,Masses,Velocities,GFM_StellarPhotometrics,GFM_StellarFormationTime&bhs=Coordinates,Masses,BH_Mass,BH_Mdot";
@@ -1868,7 +1870,7 @@ pub fn validate_order_by(raw: Option<&str>) -> Result<String, String> {
 }
 
 /// Validate cutout `cutout_profile` / `fields_preset` and map it to the safe TNG query string.
-/// Defaults to `"cgm_minimal"` (8 core gas fields, 3-5x smaller cutouts to avoid upstream 504s).
+/// Defaults to `"cgm_minimal"` (9 core gas fields including `NeutralHydrogenAbundance`, ~3-4x smaller cutouts to avoid upstream 504s).
 pub fn resolve_cutout_query(preset: Option<&str>) -> Result<(&'static str, &'static str), String> {
     let clean = preset
         .map(str::trim)
@@ -3299,9 +3301,9 @@ pub fn inspect_hdf5_part_types(path: &Path) -> Option<Hdf5PartTypes> {
 /// - `fallback`: `gas=Coordinates,Masses,Density,InternalEnergy,Velocities` (+ basic stars) —
 ///   omits `ElectronAbundance`, `GFM_Metallicity`, `StarFormationRate`, `MagneticField`,
 ///   `NeutralHydrogenAbundance`, `GFM_Metals`, and `bhs`; never satisfies any named preset.
-/// - `cgm_minimal`: 8 core hydro/chemistry gas fields.
-/// - `gas_only`: `cgm_minimal` + `MagneticField`, `NeutralHydrogenAbundance`.
-/// - `mhd_metals`: `cgm_minimal` + `MagneticField`, `GFM_Metals` (lacks `NeutralHydrogenAbundance`).
+/// - `cgm_minimal`: 9 core hydro/chemistry gas fields (including `NeutralHydrogenAbundance`).
+/// - `gas_only`: `cgm_minimal` + `MagneticField`.
+/// - `mhd_metals`: `cgm_minimal` + `MagneticField`, `GFM_Metals` (legacy cached `mhd_metals` cutouts lacked `NeutralHydrogenAbundance`, so `mhd_metals` conservatively does not satisfy `gas_only`).
 /// - `standard`: `gas_only` + stars + BHs (lacks `GFM_Metals`).
 /// - `full`: `gas=all`, `stars=all`, `bhs=all`, `dm=Coordinates,Velocities`.
 fn hydro_preset_satisfies(cached_preset: &str, requested_preset: &str) -> bool {
@@ -6981,14 +6983,16 @@ mod tests {
         assert!(def_q.contains("ElectronAbundance"));
         assert!(def_q.contains("GFM_Metallicity"));
         assert!(def_q.contains("StarFormationRate"));
+        assert!(def_q.contains("NeutralHydrogenAbundance"));
         assert!(!def_q.contains("MagneticField"));
         assert!(!def_q.contains("GFM_Metals"));
 
-        // mhd_metals adds MagneticField & GFM_Metals
+        // mhd_metals adds MagneticField, GFM_Metals, and NeutralHydrogenAbundance
         let (mhd_name, mhd_q) = resolve_cutout_query(Some("mhd_metals")).unwrap();
         assert_eq!(mhd_name, "mhd_metals");
         assert!(mhd_q.contains("MagneticField"));
         assert!(mhd_q.contains("GFM_Metals"));
+        assert!(mhd_q.contains("NeutralHydrogenAbundance"));
 
         let eff_min = build_effective_cutout_query(sim_info, "cgm_minimal", &meta);
         let eff_mhd = build_effective_cutout_query(sim_info, "mhd_metals", &meta);

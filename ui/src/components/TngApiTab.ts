@@ -414,9 +414,9 @@ function formatNumericValue(val: unknown, kind?: string): string {
 
 const CUTOUT_PROFILE_HINTS: Record<TngCutoutProfile, string> = {
   cgm_minimal:
-    '8 core gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR) | ~4x smaller cutouts, avoids EU 504 timeouts.',
+    '9 core gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR, NeutralHydrogenAbundance) | ~4x smaller cutouts, avoids EU 504 timeouts; uses native H I (solar-scaled metals).',
   mhd_metals:
-    'CGM Minimal + MagneticField + GFM_Metals (10 gas fields) | MHD topology & multi-element abundances without stellar/DM overhead.',
+    'CGM Minimal + MagneticField + GFM_Metals (11 gas fields) | Native H I, MHD topology & tracked multi-element abundances without stellar/DM overhead.',
   standard:
     'Gas + Stars + Black Holes (PartType0/4/5) | Full multi-component rendering & stellar light.',
   gas_only:
