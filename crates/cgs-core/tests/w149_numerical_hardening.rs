@@ -89,6 +89,7 @@ fn empty_snapshot() -> GasSnapshot {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn one_cell_snapshot(
     pos: [f32; 3],
     vel: [f32; 3],
@@ -364,7 +365,7 @@ fn stress_voigt_profiles_and_synthesis() {
         synthesize_ion_spectrum(IonId::HI, &[adv_sample.clone(), adv_sample2.clone()], &cfg),
         synthesize_ion_spectrum(
             IonId::OVI,
-            &[adv_sample2.clone()],
+            std::slice::from_ref(&adv_sample2),
             &SynthesisConfig {
                 v_min_kms: 0.0,
                 v_max_kms: 0.0,
