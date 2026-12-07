@@ -2456,9 +2456,10 @@ fn resolve_python_executable(python_override: Option<&str>) -> Option<(std::path
     None
 }
 
-/// Detect whether local `galfit` or Python `statmorph` binaries are installed using an optional
-/// explicit Python interpreter (e.g. managed `sed` uv env), `CGS_PYTHON`, `VIRTUAL_ENV`,
-/// `CONDA_PREFIX`, or `PATH` (read-only, zero user-controlled arguments, bounded timeout, path-free).
+/// Detect whether local `galfit` (`GALFIT_EXE` or `PATH`) or Python `statmorph` binaries are
+/// installed using an optional explicit Python interpreter (e.g. managed `sed` uv env),
+/// `CGS_PYTHON`, `VIRTUAL_ENV`, `CONDA_PREFIX`, or `PATH` (read-only, zero user-controlled
+/// arguments, bounded timeout, path-free).
 pub fn detect_external_galfit_bridge_with_python(
     python_override: Option<&str>,
 ) -> ExternalMorphologyBridgeStatus {
@@ -2466,8 +2467,12 @@ pub fn detect_external_galfit_bridge_with_python(
 
     // Never leak raw host filesystem paths (e.g. /usr/bin/python3 or /home/<user>/...);
     // return only bare executable names matching the path-free discovery contract.
-    let galfit_available = has_executable_in_path("galfit");
-    let galfit_path = galfit_available.then(|| "galfit".to_string());
+    let resolved_galfit =
+        crate::subprocess_probe::probe_external_binary(Some("GALFIT_EXE"), &["galfit"]);
+    let galfit_available = resolved_galfit.is_some();
+    let galfit_path = resolved_galfit
+        .as_deref()
+        .map(|p| crate::subprocess_probe::path_free_binary_label(p, "galfit"));
     let resolved_py = resolve_python_executable(python_override);
     let python_path = resolved_py.as_ref().map(|(_, label)| label.clone());
 
@@ -3789,5 +3794,53 @@ mod tests {
             }
         }
         assert_eq!(p_idx, prof.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn galfit_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("GALFIT_EXE", v),
+                    None => std::env::remove_var("GALFIT_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("GALFIT_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galfit-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_bin = tmp.join("galfit_custom");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho 'GALFIT 3.0.5'\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("GALFIT_EXE", &fake_bin);
+        let status = detect_external_galfit_bridge_with_python(Some("/nonexistent/python"));
+        assert!(status.galfit_available);
+        assert_eq!(status.galfit_path.as_deref(), Some("galfit_custom"));
+        assert!(
+            !status.galfit_path.as_deref().unwrap_or("").contains('/'),
+            "galfit_path must be path-free"
+        );
+
+        let missing = tmp.join("missing_galfit");
+        std::env::set_var("GALFIT_EXE", &missing);
+        let status_missing = detect_external_galfit_bridge_with_python(Some("/nonexistent/python"));
+        if !has_executable_in_path("galfit") {
+            assert!(!status_missing.galfit_available);
+            assert!(status_missing.galfit_path.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -430,6 +430,8 @@ struct CachedRamsesBridge {
     captured_at: Instant,
     py_bin: String,
     isolate_managed: bool,
+    ramses_exe: Option<String>,
+    path_env: Option<String>,
     status: RamsesBridgeStatus,
 }
 
@@ -556,19 +558,25 @@ fn python_probe_candidates() -> Vec<String> {
 fn probe_local_ramses_bridge_uncached(py_bin: Option<&str>, isolate_managed: bool) -> RamsesBridgeStatus {
     let deadline = Instant::now() + BRIDGE_PROBE_BUDGET;
 
-    // 1. Check RAMSES binary candidates (shared deadline)
+    // 1. Check RAMSES binary via RAMSES_EXE override or PATH (shared deadline, path-free)
     let mut ramses_available = false;
     let mut ramses_version: Option<String> = None;
-    for candidate in ["ramses3d", "ramses"] {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if let Some((ok, out)) = run_command_bounded(candidate, &["--version"], deadline, false) {
-            if ok {
-                ramses_available = true;
-                ramses_version = sanitize_version_token(&out).or_else(|| Some("detected".to_string()));
-                break;
+    if let Some(ramses_bin) = crate::subprocess_probe::probe_external_binary(
+        Some("RAMSES_EXE"),
+        &["ramses3d", "ramses"],
+    ) {
+        ramses_available = true;
+        if Instant::now() < deadline {
+            if let Some((ok, out)) =
+                run_command_bounded(&ramses_bin.to_string_lossy(), &["--version"], deadline, false)
+            {
+                if ok {
+                    ramses_version = sanitize_version_token(&out);
+                }
             }
+        }
+        if ramses_version.is_none() {
+            ramses_version = Some("detected".to_string());
         }
     }
 
@@ -713,6 +721,8 @@ pub fn probe_local_ramses_bridge_for_python(
                 .unwrap_or_else(|| "python3".to_string())
         });
 
+    let ramses_exe = std::env::var("RAMSES_EXE").ok();
+    let path_env = std::env::var("PATH").ok();
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     if !refresh {
         if let Ok(guard) = cache.lock() {
@@ -720,6 +730,8 @@ pub fn probe_local_ramses_bridge_for_python(
                 if cached.captured_at.elapsed() < BRIDGE_CACHE_TTL
                     && cached.py_bin == resolved_key
                     && cached.isolate_managed == isolate_managed
+                    && cached.ramses_exe == ramses_exe
+                    && cached.path_env == path_env
                 {
                     return cached.status.clone();
                 }
@@ -732,6 +744,8 @@ pub fn probe_local_ramses_bridge_for_python(
             captured_at: Instant::now(),
             py_bin: resolved_key,
             isolate_managed,
+            ramses_exe,
+            path_env,
             status: fresh.clone(),
         });
     }
@@ -1982,6 +1996,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             use std::os::unix::fs::PermissionsExt;
             let mock_py = root.join("mock_python.sh");
             std::fs::write(
@@ -2023,6 +2038,57 @@ mod tests {
             );
             assert_eq!(refreshed.osyris_version.as_deref(), Some("3.3.0"));
             assert_eq!(refreshed.yt_version.as_deref(), Some("4.5.0"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn ramses_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("RAMSES_EXE", v),
+                    None => std::env::remove_var("RAMSES_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("RAMSES_EXE"));
+
+        let root = std::env::temp_dir().join(format!(
+            "cgs-ramses-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_ramses = root.join("ramses3d");
+        std::fs::write(&fake_ramses, "#!/bin/sh\necho '3.1.0'\n").unwrap();
+        std::fs::set_permissions(&fake_ramses, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("RAMSES_EXE", &fake_ramses);
+        let st_ok =
+            probe_local_ramses_bridge_for_python(Some("/nonexistent/python"), true, true);
+        assert!(st_ok.ramses_available);
+        assert_eq!(st_ok.ramses_version.as_deref(), Some("3.1.0"));
+        assert!(st_ok.external_available);
+
+        let missing = root.join("missing_ramses");
+        std::env::set_var("RAMSES_EXE", &missing);
+        let st_missing =
+            probe_local_ramses_bridge_for_python(Some("/nonexistent/python"), true, false);
+        if crate::subprocess_probe::probe_external_binary(None, &["ramses3d", "ramses"]).is_none() {
+            assert!(!st_missing.ramses_available);
+            assert!(st_missing.ramses_version.is_none());
         }
 
         let _ = std::fs::remove_dir_all(&root);

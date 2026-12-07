@@ -393,6 +393,10 @@ pub struct SwiftBridgeStatus {
     pub velociraptor_version: Option<String>,
     pub unyt_available: bool,
     pub unyt_version: Option<String>,
+    #[serde(default)]
+    pub swift_binary_available: bool,
+    #[serde(default)]
+    pub swift_binary_name: Option<String>,
     pub external_bridge_ready: bool,
     pub install_command: String,
 }
@@ -1436,7 +1440,10 @@ struct PySwiftProbeOutput {
     unyt: Option<String>,
 }
 
-fn fallback_native_bridge_status() -> SwiftBridgeStatus {
+fn fallback_native_bridge_status(
+    swift_binary_available: bool,
+    swift_binary_name: Option<String>,
+) -> SwiftBridgeStatus {
     SwiftBridgeStatus {
         native_engine: "cgs-core::swift_toolkit (Rust)".to_string(),
         native_available: true,
@@ -1447,7 +1454,9 @@ fn fallback_native_bridge_status() -> SwiftBridgeStatus {
         velociraptor_version: None,
         unyt_available: false,
         unyt_version: None,
-        external_bridge_ready: false,
+        swift_binary_available,
+        swift_binary_name,
+        external_bridge_ready: swift_binary_available,
         install_command: "pip install swiftsimio".to_string(),
     }
 }
@@ -1522,19 +1531,21 @@ fn default_env_cache_key() -> String {
     format!("{cgs_py}|{cgs_env}|{venv}|{conda}")
 }
 
-/// Probe local Python for `swiftsimio`, `velociraptor`, and `unyt` (cached 60s per interpreter/env key,
-/// timeout <= 2.5s), honoring `preferred` (e.g. managed `cgm` env) or `CGS_PYTHON` / active venv.
+/// Probe local compiled `swift` binary (`SWIFT_EXE` or `PATH`) and local Python for
+/// `swiftsimio`, `velociraptor`, and `unyt` (cached 60s per interpreter/env key, timeout <= 2.5s),
+/// honoring `preferred` (e.g. managed `cgm` env) or `CGS_PYTHON` / active venv.
 /// Strictly NEVER exposes `sys.executable` or any host filesystem paths.
 pub fn detect_swift_bridge_status_for_python(
     preferred: Option<(&str, bool)>,
     cache_key: Option<&str>,
     force_refresh: bool,
 ) -> SwiftBridgeStatus {
-    let effective_key = Some(
-        cache_key
-            .map(str::to_string)
-            .unwrap_or_else(default_env_cache_key),
-    );
+    let base_key = cache_key
+        .map(str::to_string)
+        .unwrap_or_else(default_env_cache_key);
+    let swift_exe_key = std::env::var("SWIFT_EXE").unwrap_or_default();
+    let path_key = std::env::var("PATH").unwrap_or_default();
+    let effective_key = Some(format!("{base_key}|{swift_exe_key}|{path_key}"));
     let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
     if !force_refresh {
         if let Ok(guard) = cache.lock() {
@@ -1547,6 +1558,15 @@ pub fn detect_swift_bridge_status_for_python(
             }
         }
     }
+
+    let resolved_swift = crate::subprocess_probe::probe_external_binary(
+        Some("SWIFT_EXE"),
+        &["swift", "swift_mpi"],
+    );
+    let swift_binary_available = resolved_swift.is_some();
+    let swift_binary_name = resolved_swift
+        .as_deref()
+        .map(|p| crate::subprocess_probe::path_free_binary_label(p, "swift"));
 
     const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
 def pkg_ver(name):
@@ -1629,11 +1649,14 @@ print(json.dumps({"swiftsimio": pkg_ver("swiftsimio"), "velociraptor": pkg_ver("
                 velociraptor_version,
                 unyt_available,
                 unyt_version,
-                external_bridge_ready: swiftsimio_available && unyt_available,
+                swift_binary_available,
+                swift_binary_name,
+                external_bridge_ready: swift_binary_available
+                    || (swiftsimio_available && unyt_available),
                 install_command: "pip install swiftsimio".to_string(),
             }
         }
-        None => fallback_native_bridge_status(),
+        None => fallback_native_bridge_status(swift_binary_available, swift_binary_name),
     };
 
     if let Ok(mut guard) = cache.lock() {
@@ -2175,8 +2198,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn bridge_status_honors_preferred_interpreter_cache_key_and_force_refresh() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2223,6 +2250,61 @@ mod tests {
             detect_swift_bridge_status_for_python(Some((&py_str, true)), Some(&key), true);
         assert!(!st_refreshed.swiftsimio_available);
         assert!(!st_refreshed.external_bridge_ready);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("SWIFT_EXE", v),
+                    None => std::env::remove_var("SWIFT_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("SWIFT_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-swift-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_swift = tmp.join("swift_mpi");
+        std::fs::write(&fake_swift, "#!/bin/sh\necho 'SWIFT 0.9.0'\n").unwrap();
+        std::fs::set_permissions(&fake_swift, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key = format!("swift-exe-test-{}", std::process::id());
+        std::env::set_var("SWIFT_EXE", &fake_swift);
+        let st_ok = detect_swift_bridge_status_for_python(
+            Some(("/nonexistent/python", true)),
+            Some(&key),
+            true,
+        );
+        assert!(st_ok.swift_binary_available);
+        assert_eq!(st_ok.swift_binary_name.as_deref(), Some("swift_mpi"));
+        assert!(st_ok.external_bridge_ready);
+
+        let missing = tmp.join("missing_swift");
+        std::env::set_var("SWIFT_EXE", &missing);
+        let st_missing = detect_swift_bridge_status_for_python(
+            Some(("/nonexistent/python", true)),
+            Some(&key),
+            false,
+        );
+        if crate::subprocess_probe::probe_external_binary(None, &["swift", "swift_mpi"]).is_none() {
+            assert!(!st_missing.swift_binary_available);
+            assert!(st_missing.swift_binary_name.is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

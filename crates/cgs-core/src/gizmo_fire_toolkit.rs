@@ -64,6 +64,8 @@ struct CachedBridgeEntry {
     cached_at: Instant,
     python_exe: String,
     isolate_managed: bool,
+    gizmo_exe: Option<String>,
+    path_env: Option<String>,
     status: GizmoFireBridgeStatus,
 }
 
@@ -357,6 +359,10 @@ pub struct GizmoFireBridgeStatus {
     pub fire_studio_available: bool,
     pub fire_studio_version: Option<String>,
     pub h5py_available: bool,
+    #[serde(default)]
+    pub gizmo_binary_available: bool,
+    #[serde(default)]
+    pub gizmo_binary_name: Option<String>,
     pub external_bridge_ready: bool,
     pub env_group: Option<String>,
     pub install_command: String,
@@ -1324,7 +1330,11 @@ fn resolve_python_from_process_env() -> String {
     )
 }
 
-fn native_only_bridge_status(env_group: Option<&str>) -> GizmoFireBridgeStatus {
+fn native_only_bridge_status(
+    env_group: Option<&str>,
+    gizmo_binary_available: bool,
+    gizmo_binary_name: Option<String>,
+) -> GizmoFireBridgeStatus {
     GizmoFireBridgeStatus {
         toolkit_id: "gizmo-fire".to_string(),
         native_engine: "cgs-core::gizmo_fire_toolkit (Rust)".to_string(),
@@ -1338,7 +1348,9 @@ fn native_only_bridge_status(env_group: Option<&str>) -> GizmoFireBridgeStatus {
         fire_studio_available: false,
         fire_studio_version: None,
         h5py_available: false,
-        external_bridge_ready: false,
+        gizmo_binary_available,
+        gizmo_binary_name,
+        external_bridge_ready: gizmo_binary_available,
         env_group: env_group.map(str::to_string),
         install_command: GIZMO_INSTALL_CMD.to_string(),
     }
@@ -1417,6 +1429,8 @@ pub fn detect_gizmo_fire_bridge_with_python(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(resolve_python_from_process_env);
+    let gizmo_exe_env = std::env::var("GIZMO_EXE").ok();
+    let path_env = std::env::var("PATH").ok();
 
     let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
     if !refresh {
@@ -1425,6 +1439,8 @@ pub fn detect_gizmo_fire_bridge_with_python(
                 if entry.cached_at.elapsed() < STATUS_CACHE_TTL
                     && entry.python_exe == resolved_py
                     && entry.isolate_managed == isolate_managed
+                    && entry.gizmo_exe == gizmo_exe_env
+                    && entry.path_env == path_env
                 {
                     let mut out = entry.status.clone();
                     if env_group.is_some() {
@@ -1435,6 +1451,15 @@ pub fn detect_gizmo_fire_bridge_with_python(
             }
         }
     }
+
+    let resolved_gizmo = crate::subprocess_probe::probe_external_binary(
+        Some("GIZMO_EXE"),
+        &["GIZMO", "gizmo"],
+    );
+    let gizmo_binary_available = resolved_gizmo.is_some();
+    let gizmo_binary_name = resolved_gizmo
+        .as_deref()
+        .map(|p| crate::subprocess_probe::path_free_binary_label(p, "GIZMO"));
 
     let status = match run_bounded_python_probe_with_exe(&resolved_py, isolate_managed, PROBE_TIMEOUT)
     {
@@ -1460,12 +1485,14 @@ pub fn detect_gizmo_fire_bridge_with_python(
                 fire_studio_available: studio_avail,
                 fire_studio_version: studio_ver,
                 h5py_available: h5py_avail,
-                external_bridge_ready: gizmo_avail && studio_avail,
+                gizmo_binary_available,
+                gizmo_binary_name,
+                external_bridge_ready: gizmo_binary_available || (gizmo_avail && studio_avail),
                 env_group: env_group.map(str::to_string),
                 install_command: GIZMO_INSTALL_CMD.to_string(),
             }
         }
-        None => native_only_bridge_status(env_group),
+        None => native_only_bridge_status(env_group, gizmo_binary_available, gizmo_binary_name),
     };
 
     if let Ok(mut guard) = cache.lock() {
@@ -1473,6 +1500,8 @@ pub fn detect_gizmo_fire_bridge_with_python(
             cached_at: Instant::now(),
             python_exe: resolved_py,
             isolate_managed,
+            gizmo_exe: gizmo_exe_env,
+            path_env,
             status: status.clone(),
         });
     }
@@ -1962,8 +1991,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn bridge_probe_respects_python_override_and_refresh_bypass() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2000,6 +2033,54 @@ mod tests {
         // refresh=true bypasses cache and re-runs the probe
         let s3 = detect_gizmo_fire_bridge_with_python(Some(py_str), true, Some("cgm"), true);
         assert_eq!(s3.fire_studio_version.as_deref(), Some("2.1.2"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gizmo_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("GIZMO_EXE", v),
+                    None => std::env::remove_var("GIZMO_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("GIZMO_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-gizmo-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_gizmo = tmp.join("GIZMO");
+        std::fs::write(&fake_gizmo, "#!/bin/sh\necho 'GIZMO 2024'\n").unwrap();
+        std::fs::set_permissions(&fake_gizmo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("GIZMO_EXE", &fake_gizmo);
+        let st_ok =
+            detect_gizmo_fire_bridge_with_python(Some("/nonexistent/python"), true, None, true);
+        assert!(st_ok.gizmo_binary_available);
+        assert_eq!(st_ok.gizmo_binary_name.as_deref(), Some("GIZMO"));
+        assert!(st_ok.external_bridge_ready);
+
+        let missing = tmp.join("missing_gizmo");
+        std::env::set_var("GIZMO_EXE", &missing);
+        let st_missing =
+            detect_gizmo_fire_bridge_with_python(Some("/nonexistent/python"), true, None, false);
+        if crate::subprocess_probe::probe_external_binary(None, &["GIZMO", "gizmo"]).is_none() {
+            assert!(!st_missing.gizmo_binary_available);
+            assert!(st_missing.gizmo_binary_name.is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

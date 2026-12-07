@@ -139,7 +139,8 @@ pub mod skirt_toolkit;
 pub mod smart_toolkit;
 pub(crate) mod subprocess_probe;
 pub use subprocess_probe::{
-    run_bounded_command_timeout, run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,
+    path_free_binary_label, probe_external_binary, run_bounded_command_timeout,
+    run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,
     DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 pub mod snapshot;

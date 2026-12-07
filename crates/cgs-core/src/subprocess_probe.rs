@@ -380,6 +380,91 @@ pub fn apply_isolated_python_env(cmd: &mut Command, isolate: bool) {
     }
 }
 
+/// Return `true` iff `path` exists as a regular file and (on Unix) has at least one execute bit.
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Pure, deterministic helper to locate an external compiled binary given an optional
+/// environment-variable override value, optional `PATH` value, and candidate binary names.
+///
+/// Rejects empty values, non-existent paths, directories, and non-executable files.
+/// If `env_val` holds a single bare command name (no path separators), it is resolved against
+/// `path_os`. If `env_val` is set to a non-existent or non-executable path, it is rejected and
+/// discovery falls through to `candidates` on `path_os`.
+pub fn probe_external_binary_with_env(
+    env_val: Option<&str>,
+    path_os: Option<&std::ffi::OsStr>,
+    candidates: &[&str],
+) -> Option<std::path::PathBuf> {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+            if p.components().count() == 1
+                && !trimmed.contains(std::path::MAIN_SEPARATOR)
+                && !trimmed.contains('/')
+            {
+                if let Some(path_var) = path_os {
+                    for dir in std::env::split_paths(path_var) {
+                        let cand = dir.join(trimmed);
+                        if is_executable_file(&cand) {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path_var) = path_os {
+        for dir in std::env::split_paths(path_var) {
+            for bin in candidates {
+                let cand = dir.join(bin);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Locate an external compiled binary via an optional environment variable override (`env_var`)
+/// followed by `PATH` lookup for `candidates`, without spawning the binary.
+pub fn probe_external_binary(
+    env_var: Option<&str>,
+    candidates: &[&str],
+) -> Option<std::path::PathBuf> {
+    let env_val = env_var.and_then(|v| std::env::var(v).ok());
+    let path_os = std::env::var_os("PATH");
+    probe_external_binary_with_env(env_val.as_deref(), path_os.as_deref(), candidates)
+}
+
+/// Return only the bare executable filename (no directory components), suitable for
+/// HTTP status payloads that must never leak host filesystem paths.
+pub fn path_free_binary_label(path: &std::path::Path, fallback: &str) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,5 +642,72 @@ mod tests {
         let (bytes, truncated) = rx.recv().unwrap().unwrap();
         assert_eq!(bytes, data[..12_345]);
         assert!(truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_external_binary_discovers_env_override_and_rejects_invalid_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-probe-bin-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let exe = tmp.join("custom_sim_bin");
+        std::fs::write(&exe, "#!/bin/sh\necho 1.2.3\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exe = tmp.join("not_executable");
+        std::fs::write(&non_exe, "#!/bin/sh\necho 1.2.3\n").unwrap();
+        std::fs::set_permissions(&non_exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let missing = tmp.join("does_not_exist");
+
+        // Valid executable env override is discovered directly
+        let found = probe_external_binary_with_env(
+            Some(exe.to_str().unwrap()),
+            None,
+            &["fallback_bin"],
+        );
+        assert_eq!(found.as_deref(), Some(exe.as_path()));
+        assert_eq!(
+            path_free_binary_label(found.as_deref().unwrap(), "fallback"),
+            "custom_sim_bin"
+        );
+
+        // Non-existent path, directory, and non-executable file are rejected
+        assert!(
+            probe_external_binary_with_env(Some(missing.to_str().unwrap()), None, &["fallback"])
+                .is_none()
+        );
+        assert!(
+            probe_external_binary_with_env(Some(tmp.to_str().unwrap()), None, &["fallback"])
+                .is_none()
+        );
+        assert!(
+            probe_external_binary_with_env(Some(non_exe.to_str().unwrap()), None, &["fallback"])
+                .is_none()
+        );
+
+        // Bare command name in env override resolves on PATH
+        let path_os = std::ffi::OsStr::new(tmp.to_str().unwrap());
+        let bare_found = probe_external_binary_with_env(
+            Some("custom_sim_bin"),
+            Some(path_os),
+            &["other"],
+        );
+        assert_eq!(bare_found.as_deref(), Some(exe.as_path()));
+
+        // Candidate lookup on PATH when env override is unset
+        let path_found =
+            probe_external_binary_with_env(None, Some(path_os), &["missing", "custom_sim_bin"]);
+        assert_eq!(path_found.as_deref(), Some(exe.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

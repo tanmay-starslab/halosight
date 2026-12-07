@@ -1661,7 +1661,7 @@ fn python_probe_candidates() -> Vec<String> {
     )
 }
 
-type StatusCacheKey = Vec<(String, bool)>;
+type StatusCacheKey = (Vec<(String, bool)>, Option<String>, Option<String>);
 static STATUS_CACHE: OnceLock<Mutex<HashMap<StatusCacheKey, (Instant, EnzoGrackleEngineStatus)>>> =
     OnceLock::new();
 
@@ -1681,13 +1681,21 @@ fn detect_local_enzo_grackle_uncached_candidates(
 ) -> EnzoGrackleEngineStatus {
     let deadline = Instant::now() + PROBE_SHARED_DEADLINE;
 
-    // 1. Probe `enzo` CLI binary (version string sanitized, path never exposed)
-    let enzo_out = run_bounded_probe_command("enzo", &["-V"], deadline);
-    let enzo_available = enzo_out.is_some();
-    let enzo_version = enzo_out
-        .as_deref()
-        .and_then(sanitize_version_string)
-        .or_else(|| enzo_available.then(|| "installed".to_string()));
+    // 1. Probe `enzo` CLI binary via ENZO_EXE override or PATH (version string sanitized, path never exposed)
+    let mut enzo_available = false;
+    let mut enzo_version: Option<String> = None;
+    if let Some(enzo_bin) =
+        crate::subprocess_probe::probe_external_binary(Some("ENZO_EXE"), &["enzo"])
+    {
+        enzo_available = true;
+        if Instant::now() < deadline {
+            let enzo_out = run_bounded_probe_command(&enzo_bin.to_string_lossy(), &["-V"], deadline);
+            enzo_version = enzo_out.as_deref().and_then(sanitize_version_string);
+        }
+        if enzo_version.is_none() {
+            enzo_version = Some("installed".to_string());
+        }
+    }
 
     // 2. Probe `pygrackle` (`gracklepy` / `pygrackle` dist metadata) and `yt`
     const PY_PROBE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
@@ -1771,10 +1779,15 @@ pub fn probe_enzo_grackle_status_with_candidates(
     candidates: &[(&str, bool)],
     force_refresh: bool,
 ) -> EnzoGrackleEngineStatus {
-    let cache_key: StatusCacheKey = candidates
+    let cand_key: Vec<(String, bool)> = candidates
         .iter()
         .map(|(p, iso)| ((*p).to_string(), *iso))
         .collect();
+    let cache_key: StatusCacheKey = (
+        cand_key,
+        std::env::var("ENZO_EXE").ok(),
+        std::env::var("PATH").ok(),
+    );
     let cache = STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if !force_refresh {
         if let Ok(guard) = cache.lock() {
@@ -2340,8 +2353,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn status_probe_with_candidates_detects_gracklepy_and_bypasses_cache_on_refresh() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2382,6 +2399,54 @@ mod tests {
         assert_eq!(s_fresh.pygrackle_version.as_deref(), Some("3.2.1"));
         assert!(s_fresh.external_bridge_ready);
         assert_eq!(s_fresh.mode, "dual_engine_ready");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enzo_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("ENZO_EXE", v),
+                    None => std::env::remove_var("ENZO_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("ENZO_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_enzo = tmp.join("enzo");
+        std::fs::write(&fake_enzo, "#!/bin/sh\necho '2.6.1'\n").unwrap();
+        std::fs::set_permissions(&fake_enzo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("ENZO_EXE", &fake_enzo);
+        let st_ok =
+            probe_enzo_grackle_status_with_candidates(&[("/nonexistent/python", true)], true);
+        assert!(st_ok.enzo_available);
+        assert_eq!(st_ok.enzo_version.as_deref(), Some("2.6.1"));
+        assert!(st_ok.external_bridge_ready);
+
+        let missing = tmp.join("missing_enzo");
+        std::env::set_var("ENZO_EXE", &missing);
+        let st_missing =
+            probe_enzo_grackle_status_with_candidates(&[("/nonexistent/python", true)], false);
+        if crate::subprocess_probe::probe_external_binary(None, &["enzo"]).is_none() {
+            assert!(!st_missing.enzo_available);
+            assert!(st_missing.enzo_version.is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

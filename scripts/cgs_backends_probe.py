@@ -38,6 +38,7 @@ class BackendSpec:
     binary_names: tuple[str, ...] = ()
     env_var: str | None = None
     env_vars: tuple[str, ...] = ()
+    env_bin_dirs: tuple[str, ...] = ()
     dist_names: tuple[str, ...] = ()
     alt_import_names: tuple[str, ...] = ()
     allow_python_fallback: bool = False
@@ -154,6 +155,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)",
         kind="binary",
         binary_names=("vpfit", "vpfit12"),
+        env_var="VPFIT_EXE",
         min_version="12.0",
         supported_extensions=(".fits", ".dat", ".csv"),
     ),
@@ -367,6 +369,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge galfit",
         kind="binary",
         binary_names=("galfit",),
+        env_var="GALFIT_EXE",
         min_version="3.0.5",
         supported_extensions=(".fits", ".dat", ".csv"),
     ),
@@ -503,6 +506,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge heasoft",
         kind="binary",
         binary_names=("xspec",),
+        env_bin_dirs=("HEADAS",),
         allow_python_fallback=True,
         min_version="12.13",
         supported_extensions=(".fits", ".dat", ".csv"),
@@ -657,6 +661,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install h5py illustris_python",
         upgrade_cmd="pip install --upgrade h5py illustris_python",
         mamba_cmd="mamba install -c conda-forge h5py",
+        binary_names=("arepo", "Arepo"),
+        env_var="AREPO_EXE",
         min_version="0.1.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -683,6 +689,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="Build pygrackle from https://github.com/grackle-project/grackle (needs the Grackle C library)",
         upgrade_cmd="Build pygrackle from https://github.com/grackle-project/grackle (needs the Grackle C library)",
         mamba_cmd="mamba install -c conda-forge grackle",
+        binary_names=("enzo",),
+        env_var="ENZO_EXE",
         dist_names=("gracklepy", "pygrackle"),
         min_version="3.2.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
@@ -697,6 +705,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install gizmo_analysis",
         upgrade_cmd="pip install --upgrade gizmo_analysis",
         mamba_cmd="pip install gizmo_analysis",
+        binary_names=("GIZMO", "gizmo"),
+        env_var="GIZMO_EXE",
         min_version="0.1.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -723,7 +733,10 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install osyris yt",
         upgrade_cmd="pip install --upgrade osyris yt",
         mamba_cmd="mamba install -c conda-forge osyris yt",
+        binary_names=("ramses3d", "ramses"),
+        env_var="RAMSES_EXE",
         dist_names=("osyris", "yt", "pymses"),
+        alt_import_names=("yt", "pymses"),
         min_version="3.0.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -766,6 +779,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install swiftsimio",
         upgrade_cmd="pip install --upgrade swiftsimio",
         mamba_cmd="mamba install -c conda-forge swiftsimio",
+        binary_names=("swift", "swift_mpi"),
+        env_var="SWIFT_EXE",
         min_version="9.0.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -890,31 +905,54 @@ def _probe_binary_version(binary_path: str) -> str | None:
     return None
 
 
+def _is_executable_file(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _resolve_binary_executable(spec: BackendSpec) -> tuple[str | None, str | None]:
+    """Locate a compiled external binary via env-var overrides, env bin dirs (e.g. HEADAS), or PATH."""
+    env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
+    for env_var in env_candidates:
+        env_val = os.environ.get(env_var, "").strip()
+        if not env_val:
+            continue
+        if _is_executable_file(env_val):
+            return env_val, _probe_binary_version(env_val) or "installed"
+        if os.path.sep not in env_val and (os.altsep is None or os.altsep not in env_val):
+            resolved = shutil.which(env_val)
+            if resolved:
+                return resolved, _probe_binary_version(resolved) or "installed"
+
+    bin_names = spec.binary_names or ((spec.id,) if spec.kind == "binary" else ())
+    for dir_var in spec.env_bin_dirs:
+        root = os.environ.get(dir_var, "").strip()
+        if not root:
+            continue
+        for bin_name in bin_names:
+            candidate = os.path.join(root, "bin", bin_name)
+            if _is_executable_file(candidate):
+                return candidate, _probe_binary_version(candidate) or "installed"
+
+    for bin_name in bin_names:
+        found = shutil.which(bin_name)
+        if found:
+            return found, _probe_binary_version(found) or "installed"
+
+    return None, None
+
+
 def probe_spec(spec: BackendSpec) -> dict[str, Any]:
     installed = False
     version: str | None = None
     binary_path: str | None = None
 
     if spec.kind == "binary":
-        env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
-        for env_var in env_candidates:
-            env_val = os.environ.get(env_var, "").strip()
-            if env_val:
-                resolved = env_val if os.path.isfile(env_val) else shutil.which(env_val)
-                if resolved:
-                    installed = True
-                    binary_path = resolved
-                    version = _probe_binary_version(resolved) or "installed"
-                    break
-        if not installed:
-            for bin_name in spec.binary_names or (spec.id,):
-                found = shutil.which(bin_name)
-                if found:
-                    installed = True
-                    binary_path = found
-                    version = _probe_binary_version(found) or "installed"
-                    break
-        if not installed and spec.allow_python_fallback and spec.import_name:
+        found_bin, bin_ver = _resolve_binary_executable(spec)
+        if found_bin:
+            installed = True
+            binary_path = found_bin
+            version = bin_ver
+        elif spec.allow_python_fallback and spec.import_name:
             try:
                 if importlib.util.find_spec(spec.import_name) is not None:
                     installed = True
@@ -932,17 +970,17 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
                 found_spec = None
             if found_spec is not None:
                 break
-        if found_spec is not None:
-            installed = True
-            version = _lookup_dist_version(spec) or "installed"
-        elif spec.binary_names:
-            for bin_name in spec.binary_names:
-                found = shutil.which(bin_name)
-                if found:
-                    installed = True
-                    binary_path = found
-                    version = _probe_binary_version(found) or "installed"
-                    break
+        py_installed = found_spec is not None
+        py_version = (_lookup_dist_version(spec) or "installed") if py_installed else None
+
+        bin_path: str | None = None
+        bin_version: str | None = None
+        if spec.binary_names or spec.env_var or spec.env_vars or spec.env_bin_dirs:
+            bin_path, bin_version = _resolve_binary_executable(spec)
+
+        binary_path = bin_path
+        installed = py_installed or (bin_path is not None)
+        version = py_version if py_installed else bin_version
 
     return {
         "id": spec.id,

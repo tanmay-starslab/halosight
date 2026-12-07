@@ -247,3 +247,116 @@ def test_skirt_and_radmc3d_env_var_binary_probes(tmp_path: Path, monkeypatch: py
     assert skirt_res["binary_path"] == str(fake_skirt)
     assert radmc_res["installed"] is True
     assert radmc_res["binary_path"] == str(fake_radmc)
+
+
+@pytest.mark.parametrize(
+    "backend_id,env_var,bin_name,version_banner",
+    [
+        ("galfit", "GALFIT_EXE", "galfit", "GALFIT 3.0.5"),
+        ("vpfit", "VPFIT_EXE", "vpfit12", "VPFIT 12.4"),
+        ("swift", "SWIFT_EXE", "swift_mpi", "SWIFT 0.9.0"),
+        ("gizmo-fire", "GIZMO_EXE", "GIZMO", "GIZMO 2024.1"),
+        ("arepo-sublink", "AREPO_EXE", "Arepo", "AREPO 2.1.0"),
+        ("enzo-grackle", "ENZO_EXE", "enzo", "Enzo 2.6.1"),
+        ("ramses", "RAMSES_EXE", "ramses3d", "RAMSES 3.1.0"),
+    ],
+)
+def test_external_binary_env_var_discovery_and_missing_path_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_id: str,
+    env_var: str,
+    bin_name: str,
+    version_banner: str,
+) -> None:
+    spec = next(s for s in probe.BACKEND_CATALOG if s.id == backend_id)
+    monkeypatch.setattr(probe.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(probe.importlib.util, "find_spec", lambda _name: None)
+
+    # 1. Valid executable env override is discovered
+    fake_bin = tmp_path / bin_name
+    fake_bin.write_text(f"#!/bin/sh\necho '{version_banner}'\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv(env_var, str(fake_bin))
+
+    found = probe.probe_spec(spec)
+    assert found["installed"] is True
+    assert found["binary_path"] == str(fake_bin)
+    assert found["effective_mode"] == "upstream"
+
+    # 2. Non-existent path is cleanly rejected
+    missing = tmp_path / f"missing_{bin_name}"
+    monkeypatch.setenv(env_var, str(missing))
+    rejected_missing = probe.probe_spec(spec)
+    assert rejected_missing["installed"] is False
+    assert rejected_missing["binary_path"] is None
+    assert rejected_missing["effective_mode"] == "preview"
+
+    # 3. Non-executable regular file is cleanly rejected
+    non_exec = tmp_path / f"non_exec_{bin_name}"
+    non_exec.write_text("#!/bin/sh\necho '1.0.0'\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+    monkeypatch.setenv(env_var, str(non_exec))
+    rejected_mode = probe.probe_spec(spec)
+    assert rejected_mode["installed"] is False
+    assert rejected_mode["binary_path"] is None
+
+
+def test_xspec_headas_bin_discovery_and_missing_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = next(s for s in probe.BACKEND_CATALOG if s.id == "xspec")
+    monkeypatch.setattr(probe.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(probe.importlib.util, "find_spec", lambda _name: None)
+
+    headas_bin = tmp_path / "headas" / "bin"
+    headas_bin.mkdir(parents=True)
+    fake_xspec = headas_bin / "xspec"
+    fake_xspec.write_text("#!/bin/sh\necho 'XSPEC 12.14.0'\n", encoding="utf-8")
+    fake_xspec.chmod(0o755)
+
+    monkeypatch.setenv("HEADAS", str(tmp_path / "headas"))
+    found = probe.probe_spec(spec)
+    assert found["installed"] is True
+    assert found["binary_path"] == str(fake_xspec)
+    assert found["version"] == "12.14.0"
+
+    # Missing HEADAS directory is cleanly rejected
+    monkeypatch.setenv("HEADAS", str(tmp_path / "nonexistent_headas"))
+    missing = probe.probe_spec(spec)
+    assert missing["installed"] is False
+    assert missing["binary_path"] is None
+
+
+@pytest.mark.parametrize(
+    "backend_id,env_var,bin_name",
+    [
+        ("arepo-sublink", "AREPO_EXE", "arepo"),
+        ("enzo-grackle", "ENZO_EXE", "enzo"),
+        ("ramses", "RAMSES_EXE", "ramses3d"),
+        ("swift", "SWIFT_EXE", "swift"),
+        ("gizmo-fire", "GIZMO_EXE", "GIZMO"),
+    ],
+)
+def test_hybrid_sim_backends_probe_both_binary_and_python_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_id: str,
+    env_var: str,
+    bin_name: str,
+) -> None:
+    spec = next(s for s in probe.BACKEND_CATALOG if s.id == backend_id)
+    fake_bin = tmp_path / bin_name
+    fake_bin.write_text("#!/bin/sh\necho '4.2.0'\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    monkeypatch.setenv(env_var, str(fake_bin))
+    monkeypatch.setattr(probe.shutil, "which", lambda _name: None)
+    # Simulate Python reader ALSO being installed
+    monkeypatch.setattr(probe.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(probe, "_lookup_dist_version", lambda _spec: "1.2.3")
+
+    res = probe.probe_spec(spec)
+    assert res["installed"] is True
+    assert res["version"] == "1.2.3"
+    assert res["binary_path"] == str(fake_bin)
