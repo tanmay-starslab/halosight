@@ -1234,14 +1234,23 @@ mod tests {
                 .collect()
         };
 
-        let cases: &[(&str, usize, u64, bool, f64, &[(usize, usize)])] = &[
-            (
-                "ray1_uniform_f08",
-                40,
-                101,
-                false,
-                0.8,
-                &[
+        struct GoldenCase {
+            label: &'static str,
+            n: usize,
+            seed: u64,
+            walk: bool,
+            frac: f64,
+            expected: &'static [(usize, usize)],
+        }
+
+        let cases = [
+            GoldenCase {
+                label: "ray1_uniform_f08",
+                n: 40,
+                seed: 101,
+                walk: false,
+                frac: 0.8,
+                expected: &[
                     (1, 2),
                     (5, 6),
                     (8, 14),
@@ -1253,14 +1262,14 @@ mod tests {
                     (31, 32),
                     (33, 35),
                 ],
-            ),
-            (
-                "ray1_uniform_f05",
-                40,
-                101,
-                false,
-                0.5,
-                &[
+            },
+            GoldenCase {
+                label: "ray1_uniform_f05",
+                n: 40,
+                seed: 101,
+                walk: false,
+                frac: 0.5,
+                expected: &[
                     (1, 2),
                     (5, 6),
                     (8, 14),
@@ -1272,14 +1281,14 @@ mod tests {
                     (31, 32),
                     (33, 36),
                 ],
-            ),
-            (
-                "ray2_walk_f08",
-                50,
-                202,
-                true,
-                0.8,
-                &[
+            },
+            GoldenCase {
+                label: "ray2_walk_f08",
+                n: 50,
+                seed: 202,
+                walk: true,
+                frac: 0.8,
+                expected: &[
                     (1, 2),
                     (3, 4),
                     (5, 10),
@@ -1291,14 +1300,14 @@ mod tests {
                     (36, 41),
                     (48, 49),
                 ],
-            ),
-            (
-                "ray2_walk_f05",
-                50,
-                202,
-                true,
-                0.5,
-                &[
+            },
+            GoldenCase {
+                label: "ray2_walk_f05",
+                n: 50,
+                seed: 202,
+                walk: true,
+                frac: 0.5,
+                expected: &[
                     (1, 2),
                     (3, 4),
                     (5, 10),
@@ -1310,19 +1319,19 @@ mod tests {
                     (36, 41),
                     (47, 49),
                 ],
-            ),
+            },
         ];
 
-        for &(label, n, seed, walk, frac, expected) in cases {
-            let s = gen_ray(n, seed, walk);
+        for c in &cases {
+            let s = gen_ray(c.n, c.seed, c.walk);
             let cfg = SpiceConfig {
-                frac,
+                frac: c.frac,
                 velocity_res_kms: 10.0,
                 log_n_min: Some(LogNMin::All(12.5)),
                 salsa_compat: true,
             };
             let got = ranges(&spice_extract(&s, IonId::HI, &cfg));
-            assert_eq!(got, expected, "golden SALSA 5fa2162 mismatch on {label}");
+            assert_eq!(got, c.expected, "golden SALSA 5fa2162 mismatch on {}", c.label);
         }
     }
 
