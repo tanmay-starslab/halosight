@@ -723,8 +723,8 @@ pub fn compute_radial_profiles(
         .unwrap_or_else(|| {
             if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
                 snap.meta.rvir_kpc
-            } else if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-                snap.meta.box_size_kpc * 0.42
+            } else if snap.meta.view_extent_kpc().is_finite() && snap.meta.view_extent_kpc() > 0.0 {
+                snap.meta.view_extent_kpc() * 0.42
             } else {
                 220.0
             }
@@ -2065,6 +2065,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: name.to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: 0,

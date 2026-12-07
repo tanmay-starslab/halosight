@@ -611,6 +611,10 @@ pub struct VolumePushRawRequest {
     pub temp_k: Option<f32>,
     #[serde(default)]
     pub metallicity_zsun: Option<f32>,
+    /// Explicit opt-in indicating this grid is a full periodic covering box on
+    /// `[-half_extent_kpc, half_extent_kpc)^3` so compound light-rays can wrap across it (#1460).
+    #[serde(default)]
+    pub periodic: bool,
 }
 
 fn default_field_name() -> String {
@@ -635,6 +639,7 @@ pub struct VolumePushRawResponse {
     pub min_val: f32,
     pub max_val: f32,
     pub kdtree_build_ms: f64,
+    pub periodic: bool,
 }
 
 /// `POST /api/volume/push-raw` — ingest an arbitrary 3D float32 NumPy cube (little-endian base64)
@@ -770,7 +775,9 @@ pub async fn volume_push_raw_handler(
 
         let snapshot = GasSnapshot {
             meta: SnapshotMeta {
-                periodic: false,
+                periodic: req.periodic,
+                periodic_origin_kpc: req.periodic.then_some([-half, -half, -half]),
+                crop_radius_kpc: None,
                 name: name_clean.clone(),
                 format: SimFormat::NumpyNpz,
                 num_cells: total_voxels,
@@ -826,6 +833,7 @@ pub async fn volume_push_raw_handler(
             min_val,
             max_val,
             kdtree_build_ms: open_resp.kdtree_build_ms,
+            periodic: req.periodic,
         })
     })
     .await;
@@ -1111,6 +1119,131 @@ mod tests {
                 .unwrap();
         assert!(ray_json["total_nh_cm2"].as_f64().unwrap() > 1e20);
         assert_eq!(ray_json["spectra"].as_array().unwrap().len(), 16);
+        assert_eq!(push_json["periodic"], false);
+    }
+
+    #[tokio::test]
+    async fn api_volume_push_raw_periodic_opt_in_enables_compound_ray_wrapping() {
+        let app = make_test_app();
+        let (nx, ny, nz) = (6usize, 6usize, 6usize);
+        let nh_val = 2.0e-3_f32;
+        let vals = vec![nh_val; nx * ny * nz];
+        let b64 = encode_f32_le_base64(&vals);
+
+        // 1. Default (periodic omitted -> false): compound ray must NOT wrap (single chord <= 100 kpc).
+        let non_periodic_body = serde_json::json!({
+            "name": "cube-non-periodic",
+            "nx": nx,
+            "ny": ny,
+            "nz": nz,
+            "field_name": "nh",
+            "half_extent_kpc": 50.0,
+            "data_b64": b64,
+            "temp_k": 2.0e5
+        });
+        let resp = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/push-raw")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(non_periodic_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pj: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(pj["periodic"], false);
+
+        let compound_req = serde_json::json!({
+            "origin_kpc": [-40.0, 10.0, -15.0],
+            "direction": [0.61, -0.47, 0.64],
+            "total_length_kpc": 350.0,
+            "z_start": 0.0,
+            "hubble_flow": false
+        });
+        let c_resp = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(compound_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_resp.status(), StatusCode::OK);
+        let cj: serde_json::Value =
+            serde_json::from_slice(&c_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cj["periodic"], false);
+        assert_eq!(cj["n_wraps"], 1);
+        assert!(cj["covered_length_kpc"].as_f64().unwrap() < 180.0);
+
+        // 2. Explicit opt-in periodic: true -> compound ray wraps across [-50, 50)^3 with exact N_H.
+        let periodic_body = serde_json::json!({
+            "name": "cube-periodic",
+            "nx": nx,
+            "ny": ny,
+            "nz": nz,
+            "field_name": "nh",
+            "half_extent_kpc": 50.0,
+            "data_b64": b64,
+            "temp_k": 2.0e5,
+            "periodic": true
+        });
+        let resp2 = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/push-raw")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(periodic_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let pj2: serde_json::Value =
+            serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(pj2["periodic"], true);
+
+        let c_resp2 = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(compound_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_resp2.status(), StatusCode::OK);
+        let cj2: serde_json::Value =
+            serde_json::from_slice(&c_resp2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cj2["periodic"], true);
+        assert!(cj2["n_wraps"].as_u64().unwrap() >= 4);
+        assert!((cj2["covered_length_kpc"].as_f64().unwrap() - 350.0).abs() < 1e-4);
+        let expected_nh = (nh_val as f64) * 350.0 * cgs_core::universal_import::KPC_CM;
+        let got_nh = cj2["total_nh_cm2"].as_f64().unwrap();
+        assert!(
+            ((got_nh - expected_nh) / expected_nh).abs() < 1e-4,
+            "periodic push-raw N_H={got_nh} vs expected {expected_nh}"
+        );
     }
 
     #[tokio::test]

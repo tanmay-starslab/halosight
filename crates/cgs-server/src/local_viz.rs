@@ -591,7 +591,7 @@ pub async fn manifest_v2_handler(
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
     let meta = &loaded.snapshot.meta;
-    let half_l0 = (meta.box_size_kpc * 0.5).max(1.0);
+    let half_l0 = (meta.view_extent_kpc() * 0.5).max(1.0);
     let raw_gas_bytes = n * n * n;
     let raw_star_bytes = 4 * n * n * n;
 
@@ -964,7 +964,7 @@ fn compute_single_level_gz(
     stretch: StretchMode,
     model: IonizationModel,
 ) -> Result<(CachedLocalVizLevel, f64), String> {
-    let half_width_kpc = (loaded.snapshot.meta.box_size_kpc * 0.5).max(1.0);
+    let half_width_kpc = (loaded.snapshot.meta.view_extent_kpc() * 0.5).max(1.0);
     let is_stars = field == VolumeField::StarsGri;
     let is_vel = field.is_linear_velocity();
     let effective_stretch = if is_stars || is_vel {
@@ -1087,12 +1087,12 @@ fn derived_query_for_level(
         let num_stars = loaded.snapshot.stars.as_ref().map_or(0, |s| s.len());
         format!(
             "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}|stars={num_stars}",
-            loaded.snapshot.meta.box_size_kpc
+            loaded.snapshot.meta.view_extent_kpc()
         )
     } else {
         format!(
             "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}",
-            loaded.snapshot.meta.box_size_kpc
+            loaded.snapshot.meta.view_extent_kpc()
         )
     }
 }

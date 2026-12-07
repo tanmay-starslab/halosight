@@ -236,8 +236,8 @@ pub fn resolve_half_extent_kpc(
         }
         let rvir = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
             snap.meta.rvir_kpc
-        } else if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-            (snap.meta.box_size_kpc * 0.5).max(1.0)
+        } else if snap.meta.view_extent_kpc().is_finite() && snap.meta.view_extent_kpc() > 0.0 {
+            (snap.meta.view_extent_kpc() * 0.5).max(1.0)
         } else {
             1.0
         };
@@ -251,8 +251,8 @@ pub fn resolve_half_extent_kpc(
         } else {
             0.0
         };
-        let half_box = if snap.meta.box_size_kpc.is_finite() {
-            snap.meta.box_size_kpc * 0.5
+        let half_box = if snap.meta.view_extent_kpc().is_finite() {
+            snap.meta.view_extent_kpc() * 0.5
         } else {
             0.0
         };
@@ -2815,6 +2815,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

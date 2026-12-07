@@ -1416,8 +1416,13 @@ class CgsClient:
         redshift: float = 0.0,
         temp_k: float | None = None,
         metallicity_zsun: float | None = None,
+        periodic: bool = False,
     ) -> dict[str, Any]:
-        """Push an arbitrary 3D NumPy array (or nested 3D list) into the active CGS server session."""
+        """Push an arbitrary 3D NumPy array (or nested 3D list) into the active CGS server session.
+
+        Set ``periodic=True`` only when the grid is a full periodic covering box on
+        ``[-half_extent_kpc, half_extent_kpc)^3`` so compound light-rays can wrap across it.
+        """
         half_extent_val = _validate_finite_float(
             half_extent_kpc, "half_extent_kpc", min_val=0.0, exclusive_min=True
         )
@@ -1442,6 +1447,7 @@ class CgsClient:
             "half_extent_kpc": half_extent_val,
             "data_b64": data_b64,
             "redshift": redshift_val,
+            "periodic": bool(periodic),
         }
         if temp_val is not None:
             body["temp_k"] = temp_val

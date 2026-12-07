@@ -664,7 +664,7 @@ pub fn classify_tweb_from_grid(
 pub fn deposit_snapshot_cic(snap: &GasSnapshot, grid_n: usize) -> (Vec<f64>, f64) {
     let total = grid_n * grid_n * grid_n;
     let mut grid = vec![0.0f64; total];
-    let box_kpc = snap.meta.box_size_kpc.max(100.0);
+    let box_kpc = snap.meta.view_extent_kpc().max(100.0);
     let inv_box_kpc = 1.0 / box_kpc;
     let half = 0.5 * box_kpc;
     let n_f = grid_n as f64;
@@ -1550,7 +1550,7 @@ mod tests {
         );
         let grid_n = 16usize;
         let (got_grid, got_box_mpc) = deposit_snapshot_cic(&snap, grid_n);
-        let box_kpc = snap.meta.box_size_kpc.max(100.0);
+        let box_kpc = snap.meta.view_extent_kpc().max(100.0);
         let half = 0.5 * box_kpc;
         let n_f = grid_n as f64;
         let total = grid_n * grid_n * grid_n;

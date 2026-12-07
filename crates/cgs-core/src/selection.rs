@@ -1713,6 +1713,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test-selection-halo".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: 8,

@@ -612,6 +612,8 @@ pub fn generate_demo_mhd_dynamo(num_cells: usize) -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "TNG50-like Turbulent MHD Dynamo Disk".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -775,6 +777,8 @@ pub fn generate_demo_mhd_cluster(num_cells: usize) -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "TNG-Cluster Magnetized Cool-Core ICM Halo".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -828,7 +832,7 @@ pub fn deposit_mhd_grid(
     let auto_ext = if snapshot.meta.rvir_kpc.is_finite() && snapshot.meta.rvir_kpc > 1.0 {
         snapshot.meta.rvir_kpc
     } else {
-        (snapshot.meta.box_size_kpc * 0.5).max(20.0)
+        (snapshot.meta.view_extent_kpc() * 0.5).max(20.0)
     };
     let half_extent = half_extent_override
         .filter(|v| v.is_finite() && *v > 0.5)

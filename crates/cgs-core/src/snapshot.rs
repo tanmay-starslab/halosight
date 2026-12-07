@@ -50,6 +50,10 @@ pub const CGS1_FLAG_COSMOLOGY: u32 = 1 << 9;
 pub const CGS1_FLAG_VSYS: u32 = 1 << 10;
 /// CGS1 v4 optional metadata trailer: pre-rotation provenance basis `file_to_local_basis` [9x f64].
 pub const CGS1_FLAG_FILE_BASIS: u32 = 1 << 11;
+/// CGS1 v4 optional metadata trailer: explicit periodic box origin `periodic_origin_kpc` [3x f64].
+pub const CGS1_FLAG_PERIODIC_ORIGIN: u32 = 1 << 12;
+/// CGS1 v4 optional metadata trailer: explicit crop / cutout radius `crop_radius_kpc` [1x f64].
+pub const CGS1_FLAG_CROP_RADIUS: u32 = 1 << 13;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// n_H floor for cells that carry SFR > 0. TNG applies its 0.1 cm^-3 threshold to total density
 /// with X_H = 0.76, but `nh_cm3` uses each cell's own X_H (down to ~0.66 in metal-rich gas), so
@@ -217,6 +221,16 @@ pub struct SnapshotMeta {
     /// false; compound light-rays never tile them.
     #[serde(default)]
     pub periodic: bool,
+    /// Explicit periodic box origin `[x0, y0, z0]` [kpc] when `periodic` is true and the box
+    /// is not in canonical `[0, box_size_kpc)^3` coordinates (for example `[-L/2, -L/2, -L/2]`
+    /// for a box centered on the origin). `None` means `[0, 0, 0]` for periodic boxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic_origin_kpc: Option<[f64; 3]>,
+    /// Explicit spherical crop / cutout radius [kpc] (or particle-cloud bounding radius for
+    /// boxless formats such as NPZ), kept separate from `box_size_kpc` so the parent simulation
+    /// box size is not overwritten with `2r`. View-extent helpers prefer `2 * crop_radius_kpc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_radius_kpc: Option<f64>,
     pub center_kpc: [f64; 3],
     pub rvir_kpc: f64,
     pub eeos_reconstructed_cells: usize,
@@ -251,6 +265,17 @@ impl SnapshotMeta {
     /// Header cosmology, else Planck 2018 (Planck Collaboration VI 2020, Table 2).
     pub fn cosmology_or_planck18(&self) -> crate::cosmology::FlatLcdmCosmology {
         self.cosmology.unwrap_or(crate::cosmology::FlatLcdmCosmology::PLANCK18)
+    }
+
+    /// Effective view extent [kpc] for camera framing, default map widths, and ROI sizing.
+    /// Returns `2 * crop_radius_kpc` when an explicit crop/cutout radius is recorded, otherwise
+    /// falls back to `box_size_kpc`.
+    #[inline]
+    pub fn view_extent_kpc(&self) -> f64 {
+        if let Some(r) = self.crop_radius_kpc.filter(|r| r.is_finite() && *r > 0.0) {
+            return (2.0 * r).max(1.0);
+        }
+        self.box_size_kpc
     }
 }
 
@@ -589,7 +614,9 @@ impl GasSnapshot {
         if let Some(l) = self.periodic_box_kpc() {
             return (0.5 * l).max(1e-3);
         }
-        let meta_half = if self.meta.box_size_kpc.is_finite() && self.meta.box_size_kpc > 0.0 {
+        let meta_half = if let Some(r) = self.meta.crop_radius_kpc.filter(|r| r.is_finite() && *r > 0.0) {
+            r
+        } else if self.meta.box_size_kpc.is_finite() && self.meta.box_size_kpc > 0.0 {
             0.5 * self.meta.box_size_kpc
         } else {
             0.0
@@ -1327,6 +1354,20 @@ impl GasSnapshot {
         {
             flags |= CGS1_FLAG_FILE_BASIS;
         }
+        if self
+            .meta
+            .periodic_origin_kpc
+            .is_some_and(|o| o.iter().all(|x| x.is_finite()))
+        {
+            flags |= CGS1_FLAG_PERIODIC_ORIGIN;
+        }
+        if self
+            .meta
+            .crop_radius_kpc
+            .is_some_and(|r| r.is_finite() && r > 0.0)
+        {
+            flags |= CGS1_FLAG_CROP_RADIUS;
+        }
         flags
     }
 
@@ -1508,6 +1549,18 @@ impl GasSnapshot {
                         w.write_f64::<LittleEndian>(x)?;
                     }
                 }
+            }
+        }
+        if flags & CGS1_FLAG_PERIODIC_ORIGIN != 0 {
+            if let Some(origin) = self.meta.periodic_origin_kpc {
+                for x in origin {
+                    w.write_f64::<LittleEndian>(x)?;
+                }
+            }
+        }
+        if flags & CGS1_FLAG_CROP_RADIUS != 0 {
+            if let Some(r) = self.meta.crop_radius_kpc {
+                w.write_f64::<LittleEndian>(r)?;
             }
         }
         Ok(())
@@ -1806,9 +1859,34 @@ impl GasSnapshot {
             None
         };
 
+        let periodic_origin_kpc = if version >= 4 && (flags & CGS1_FLAG_PERIODIC_ORIGIN != 0) {
+            let ox = r.read_f64::<LittleEndian>()?;
+            let oy = r.read_f64::<LittleEndian>()?;
+            let oz = r.read_f64::<LittleEndian>()?;
+            if ox.is_finite() && oy.is_finite() && oz.is_finite() {
+                Some([ox, oy, oz])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let crop_radius_kpc = if version >= 4 && (flags & CGS1_FLAG_CROP_RADIUS != 0) {
+            let cr = r.read_f64::<LittleEndian>()?;
+            if cr.is_finite() && cr > 0.0 {
+                Some(cr)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let snap = Self {
             meta: SnapshotMeta {
                 periodic,
+                periodic_origin_kpc,
+                crop_radius_kpc,
                 name,
                 format: SimFormat::from_code_id(code_id),
                 num_cells,
@@ -2312,11 +2390,13 @@ impl GasSnapshot {
         let mut snap = Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name,
                 format: SimFormat::NumpyNpz,
                 num_cells: n,
                 redshift: 0.0,
-                box_size_kpc: 2.0,
+                box_size_kpc: 0.0,
                 center_kpc: [0.0, 0.0, 0.0],
                 rvir_kpc: 0.85,
                 eeos_reconstructed_cells: 0,
@@ -2367,7 +2447,10 @@ impl GasSnapshot {
                 r.is_finite().then_some(r)
             })
             .fold(1.0_f64, f64::max);
-        snap.meta.box_size_kpc = max_r * 2.0;
+        // Keep particle-cloud bounding radius in `crop_radius_kpc` rather than synthesizing a
+        // fake simulation `box_size_kpc` (`view_extent_kpc()` returns `2 * crop_radius_kpc`).
+        snap.meta.crop_radius_kpc = Some(max_r);
+        snap.meta.box_size_kpc = 0.0;
         snap.meta.rvir_kpc = max_r * 0.85;
 
         Ok(snap)
@@ -2620,6 +2703,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-cgm (TNG50-like Milky Way Halo)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2754,6 +2839,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-icm (TNG-Cluster Cool-Core Halo)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2876,6 +2963,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-ism (1 kpc Multiphase Turbulent ISM)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2999,6 +3088,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-igm (25 Mpc Cosmic Web WHIM & Lya Forest)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -4946,5 +5037,23 @@ mod tests {
             );
         }
         assert!(SimFormat::Swift.eeos_sf_nh_floor_cm3(1.5) < EEOS_SF_NH_FLOOR_CM3 as f64);
+    }
+
+    #[test]
+    fn cgs1_roundtrips_periodic_origin_and_crop_radius_kpc() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(32)).unwrap();
+        snap.meta.periodic = true;
+        snap.meta.box_size_kpc = 200.0;
+        snap.meta.periodic_origin_kpc = Some([-100.0, -100.0, -100.0]);
+        snap.meta.crop_radius_kpc = Some(75.0);
+        assert!((snap.meta.view_extent_kpc() - 150.0).abs() < 1e-12);
+
+        let bytes = snap.to_cgs1_bytes().unwrap();
+        let decoded = GasSnapshot::from_cgs1_bytes(&bytes, "rt".into()).unwrap();
+        assert!(decoded.meta.periodic);
+        assert_eq!(decoded.meta.box_size_kpc, 200.0);
+        assert_eq!(decoded.meta.periodic_origin_kpc, Some([-100.0, -100.0, -100.0]));
+        assert_eq!(decoded.meta.crop_radius_kpc, Some(75.0));
+        assert!((decoded.meta.view_extent_kpc() - 150.0).abs() < 1e-12);
     }
 }

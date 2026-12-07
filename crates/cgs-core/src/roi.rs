@@ -1008,6 +1008,8 @@ mod tests {
         let snapshot = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "roi-unit-test".into(),
                 format: SimFormat::Synthetic,
                 num_cells: x_kpc.len(),

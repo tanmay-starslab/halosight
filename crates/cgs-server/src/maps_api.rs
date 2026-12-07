@@ -119,10 +119,10 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             if snap_rvir.is_finite() && snap_rvir > 0.0 {
                 0.5 * width_rvir * snap_rvir
             } else if req.width_rvir.is_some()
-                && loaded.snapshot.meta.box_size_kpc.is_finite()
-                && loaded.snapshot.meta.box_size_kpc > 0.0
+                && loaded.snapshot.meta.view_extent_kpc().is_finite()
+                && loaded.snapshot.meta.view_extent_kpc() > 0.0
             {
-                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.box_size_kpc).max(1.0)
+                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.view_extent_kpc()).max(1.0)
             } else {
                 0.0
             }
@@ -328,10 +328,10 @@ pub async fn maps_panel_grid_handler(
             if snap_rvir.is_finite() && snap_rvir > 0.0 {
                 0.5 * width_rvir * snap_rvir
             } else if req.width_rvir.is_some()
-                && loaded.snapshot.meta.box_size_kpc.is_finite()
-                && loaded.snapshot.meta.box_size_kpc > 0.0
+                && loaded.snapshot.meta.view_extent_kpc().is_finite()
+                && loaded.snapshot.meta.view_extent_kpc() > 0.0
             {
-                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.box_size_kpc).max(1.0)
+                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.view_extent_kpc()).max(1.0)
             } else {
                 0.0
             }

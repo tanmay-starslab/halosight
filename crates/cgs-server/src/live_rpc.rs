@@ -2685,7 +2685,7 @@ fn render_frame_summary(
         });
 
     let snap = &loaded.snapshot;
-    let box_kpc = snap.meta.box_size_kpc.max(1.0);
+    let box_kpc = snap.meta.view_extent_kpc().max(1.0);
     let half_kpc = 0.5 * box_kpc;
 
     // Camera orthonormal basis from azimuth & elevation

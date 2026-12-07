@@ -2363,8 +2363,8 @@ fn compute_full_snapshot_aabb(
     data_min: [f64; 3],
     data_max: [f64; 3],
 ) -> ([f64; 3], [f64; 3]) {
-    if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
-        let half = 0.5 * snapshot.meta.box_size_kpc;
+    if snapshot.meta.view_extent_kpc().is_finite() && snapshot.meta.view_extent_kpc() > 0.0 {
+        let half = 0.5 * snapshot.meta.view_extent_kpc();
         // Standard CGS1/HDF5 bridge snapshots already subtract the galaxy center so gas cells live
         // around [0, 0, 0] while `meta.center_kpc` records the original cosmological box coordinate.
         // Delegate to `effective_center_kpc()` so we never stretch the ray-clipping AABB out to

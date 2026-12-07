@@ -802,7 +802,7 @@ pub fn compute_synchrotron_maps(
     let half_ext = match req.half_extent_kpc {
         Some(h) if h.is_finite() && h > 0.0 => h.clamp(0.1, 1.0e5),
         _ => (snapshot.meta.rvir_kpc * 0.55)
-            .max(snapshot.meta.box_size_kpc * 0.25)
+            .max(snapshot.meta.view_extent_kpc() * 0.25)
             .clamp(1.0, 1.0e5),
     };
     let pix_kpc = (2.0 * half_ext) / (size as f64);
@@ -2228,6 +2228,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "uniform-mag-slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2500,6 +2502,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "analytic-hi-disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

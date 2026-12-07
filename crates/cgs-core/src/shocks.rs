@@ -999,6 +999,8 @@ pub fn build_demo_icm_merger_snapshot() -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "Demo ICM Cluster Merger (Bow + Virial Accretion Shocks)".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1129,6 +1131,8 @@ pub fn build_demo_cgm_outflow_snapshot() -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "Demo CGM Bipolar Outflow & Virial Shock".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1909,6 +1913,8 @@ pub fn build_demo_jellyfish_snapshot() -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "Demo Cluster Jellyfish Galaxy (GASP / TNG50 RPS)".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -2927,6 +2933,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: format!("Planar Shock Tube M={mach_true:.1}"),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3031,6 +3039,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Uniform-Pressure Pure Shear Flow".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3147,6 +3157,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Analytic Exponential Disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3411,6 +3423,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Consistent T-Cut RPS Test".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n_gas,
@@ -3526,6 +3540,8 @@ mod tests {
             GasSnapshot {
                 meta: SnapshotMeta {
                     periodic: false,
+                    periodic_origin_kpc: None,
+                    crop_radius_kpc: None,
                     name: "Gas-Only Disk".to_string(),
                     format: SimFormat::Synthetic,
                     num_cells: n,
