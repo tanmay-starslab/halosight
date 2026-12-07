@@ -15,6 +15,11 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import {
+  exportToolkitCsv,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+} from '../lib/toolkitRealTools';
 export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
 export type PpxfEngineMode = 'auto' | 'upstream' | 'preview';
 export type PpxfPresetId =
@@ -321,6 +326,7 @@ export class PpxfToolkitModal {
   private errorMsg: string | null = null;
   private result: PpxfFitResult | null = null;
   private bridgeStatus: PpxfBridgeStatus | null = null;
+  private installBusy = false;
 
   // Controls state
   private preset: PpxfPresetId = 'star_forming_spiral';
@@ -823,6 +829,7 @@ export class PpxfToolkitModal {
             <span class="ppxf-status" data-ppxf-status></span>
           </div>
           <div class="ppxf-header-actions">
+            <button type="button" class="ppxf-btn" data-ppxf-install style="display:none;" data-tooltip="Install managed Python uv environment 'ppxf' for real upstream pPXF fitting">Install Managed Env (ppxf)</button>
             <button type="button" class="ppxf-btn" data-ppxf-popout data-tooltip="Open full-window toolkit">
               ${iconSvg('fullscreen', 14)}
               <span>Pop out</span>
@@ -853,7 +860,7 @@ export class PpxfToolkitModal {
           <label class="ppxf-field">
             <span>Custom Spectrum</span>
             <div style="display:flex;align-items:center;gap:6px;">
-              <input type="file" accept=".csv,.tsv,.txt,.dat,.ascii,.json" data-ppxf-upload style="max-width:155px;" />
+              <input type="file" accept=".fits,.fit,.csv,.tsv,.txt,.dat,.ascii,.json" data-ppxf-upload style="max-width:155px;" />
               <button type="button" class="ppxf-btn" data-ppxf-clear-custom hidden>Clear</button>
             </div>
             <span class="ppxf-status" data-ppxf-custom-label></span>
@@ -938,6 +945,9 @@ export class PpxfToolkitModal {
 
   private bindEvents(): void {
     this.el.querySelector('[data-ppxf-close]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-ppxf-install]')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
     this.el.querySelector('[data-ppxf-run]')?.addEventListener('click', () => {
       this.readControlsToState();
       void this.runFit();
@@ -966,20 +976,75 @@ export class PpxfToolkitModal {
     uploadInput?.addEventListener('change', () => {
       const file = uploadInput.files?.[0];
       if (!file) return;
+      const lowerName = file.name.toLowerCase();
+      const applyParsed = (parsed: CustomPpxfSpectrum): void => {
+        this.customSpectrum = parsed;
+        if (clearBtn) clearBtn.hidden = false;
+        if (customLbl) {
+          const w0 = parsed.wavelength_a[0].toFixed(0);
+          const w1 = parsed.wavelength_a[parsed.wavelength_a.length - 1].toFixed(0);
+          customLbl.textContent = `${parsed.name} (${parsed.wavelength_a.length} px, ${w0}-${w1} A)`;
+        }
+        this.errorMsg = null;
+        this.readControlsToState();
+        void this.runFit();
+      };
+      if (lowerName.endsWith('.fits') || lowerName.endsWith('.fit')) {
+        void parseUploadedToolkitFile(file).then(
+          (ds) => {
+            try {
+              const cols = ds.columns.map((c) => c.toLowerCase());
+              const waveColIdx = cols.findIndex((c) => /(wave|lam)/.test(c));
+              const fluxColIdx = cols.findIndex((c) => /(flux|flam|spec|f_nu|fnu)/.test(c) && !/(err|sig|ivar)/.test(c));
+              const errColIdx = cols.findIndex((c) => /(err|sigma|unc)/.test(c));
+              const wKey = waveColIdx >= 0 ? ds.columns[waveColIdx] : ds.columns[0];
+              const fKey = fluxColIdx >= 0 ? ds.columns[fluxColIdx] : ds.columns[1];
+              const eKey = errColIdx >= 0 ? ds.columns[errColIdx] : null;
+              if (!wKey || !fKey) {
+                throw new Error('FITS table must contain wavelength and flux columns');
+              }
+              const wave: number[] = [];
+              const flux: number[] = [];
+              const err: number[] = [];
+              for (const row of ds.rows) {
+                const w = Number(row[wKey]);
+                const f = Number(row[fKey]);
+                if (!Number.isFinite(w) || !Number.isFinite(f) || w <= 0) continue;
+                wave.push(w);
+                flux.push(f);
+                if (eKey) {
+                  const ev = Number(row[eKey]);
+                  if (Number.isFinite(ev) && ev > 0) err.push(ev);
+                }
+              }
+              if (wave.length < 32) {
+                throw new Error(`FITS spectrum requires at least 32 valid points (found ${wave.length})`);
+              }
+              // Convert micron wavelengths to Angstroms if values look like microns (< 50)
+              const maxW = Math.max(...wave);
+              const waveA = maxW < 50 ? wave.map((w) => w * 1e4) : wave;
+              applyParsed({
+                name: file.name,
+                wavelength_a: waveA,
+                flux,
+                flux_err: err.length === wave.length ? err : undefined,
+              });
+            } catch (err) {
+              this.errorMsg = err instanceof Error ? err.message : String(err);
+              this.renderTabBody();
+            }
+          },
+          (err) => {
+            this.errorMsg = err instanceof Error ? err.message : String(err);
+            this.renderTabBody();
+          },
+        );
+        return;
+      }
       void file.text().then(
         (text) => {
           try {
-            const parsed = parseCustomPpxfSpectrumText(text, file.name);
-            this.customSpectrum = parsed;
-            if (clearBtn) clearBtn.hidden = false;
-            if (customLbl) {
-              const w0 = parsed.wavelength_a[0].toFixed(0);
-              const w1 = parsed.wavelength_a[parsed.wavelength_a.length - 1].toFixed(0);
-              customLbl.textContent = `${parsed.name} (${parsed.wavelength_a.length} px, ${w0}-${w1} A)`;
-            }
-            this.errorMsg = null;
-            this.readControlsToState();
-            void this.runFit();
+            applyParsed(parseCustomPpxfSpectrumText(text, file.name));
           } catch (err) {
             this.errorMsg = err instanceof Error ? err.message : String(err);
             this.renderTabBody();
@@ -1085,6 +1150,13 @@ export class PpxfToolkitModal {
   }
 
   private updateEngineBadge(): void {
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-ppxf-install]');
+    if (installBtn) {
+      const showInstall = this.bridgeStatus !== null && !this.bridgeStatus.external_available;
+      installBtn.style.display = showInstall ? 'inline-flex' : 'none';
+      installBtn.disabled = this.installBusy;
+      installBtn.textContent = this.installBusy ? 'Installing ppxf...' : 'Install Managed Env (ppxf)';
+    }
     const badge = this.el.querySelector<HTMLElement>('[data-ppxf-bridge]');
     if (!badge) return;
     if (this.result?.engine_mode === 'upstream') {
@@ -1104,7 +1176,29 @@ export class PpxfToolkitModal {
       badge.setAttribute('data-tooltip', 'Local Python ppxf detected and ready for upstream execution');
     } else {
       badge.textContent = 'Analytical Preview (Rust VarPro-LM)';
-      badge.setAttribute('data-tooltip', 'Install ppxf (Settings > Managed Environments > ppxf) to run upstream pPXF');
+      badge.setAttribute('data-tooltip', 'Install managed env (ppxf) to run upstream Python pPXF');
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    this.updateEngineBadge();
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'ppxf',
+      backendId: 'ppxf',
+      onProgress: (txt) => {
+        this.updateStatus(`Installing ppxf env: ${txt.slice(0, 64)}`);
+      },
+    });
+    this.installBusy = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Managed env installed', 'ppxf ready in managed uv environment');
+      await this.probeBridgeStatus();
+      void this.runFit();
+    } else {
+      this.updateStatus(`Install failed: ${res.error ?? 'Unknown error'}`);
+      this.updateEngineBadge();
     }
   }
 
@@ -1391,6 +1485,7 @@ export class PpxfToolkitModal {
         <div class="ppxf-code-head">
           <span>run_ppxf.py</span>
           <div style="display:flex;gap:8px;">
+            <button type="button" class="ppxf-btn" data-dl-csv>Export CSV</button>
             <button type="button" class="ppxf-btn" data-dl-json>Export JSON</button>
             <button type="button" class="ppxf-btn" data-copy-py>Copy</button>
             <button type="button" class="ppxf-btn ppxf-btn-primary" data-dl-py>
@@ -1410,6 +1505,25 @@ export class PpxfToolkitModal {
       </div>
     `;
 
+    body.querySelector('[data-dl-csv]')?.addEventListener('click', () => {
+      if (!this.result) return;
+      const r = this.result;
+      const rows = r.wavelength_a.map((w, i) => [
+        w,
+        r.data_flux[i] ?? 0,
+        r.flux_err[i] ?? 0,
+        r.best_fit[i] ?? 0,
+        r.stellar_component[i] ?? 0,
+        r.gas_component[i] ?? 0,
+        r.residual[i] ?? 0,
+      ]);
+      exportToolkitCsv(
+        `ppxf_spectrum_${this.preset}_${r.engine_mode ?? 'analytical_preview'}.csv`,
+        ['wavelength_a', 'data_flux', 'flux_err', 'best_fit', 'stellar_component', 'gas_component', 'residual'],
+        rows,
+      );
+      this.opts.onNotify?.('Exported pPXF spectrum CSV', `${rows.length} channels`);
+    });
     body.querySelector('[data-dl-json]')?.addEventListener('click', () => {
       if (!this.result) return;
       const blob = new Blob([JSON.stringify(this.result, null, 2)], {
