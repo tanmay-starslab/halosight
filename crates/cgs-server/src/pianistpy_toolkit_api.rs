@@ -6,7 +6,13 @@
 //!   computes Eddington/anisotropic DF `f(Q)`, radial/tangential/LOS velocity dispersions,
 //!   seeded 6D N-body particle ICs + virial ratio `2T/|W|` diagnostics, and canonical `run_pianistpy.py` + BibTeX.
 
+use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{
+    prefer_upstream_from_request, probe_managed_packages, run_managed_python_worker_value,
+};
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -37,9 +43,13 @@ fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) 
     }
 }
 
-fn resolve_pianistpy_request(raw: serde_json::Value) -> Result<PianistpyToolkitRequest, String> {
+fn resolve_pianistpy_request(mut raw: serde_json::Value) -> Result<PianistpyToolkitRequest, String> {
     if !raw.is_object() {
         return Err("pianistpy request body must be a JSON object".to_string());
+    }
+    if let Some(map) = raw.as_object_mut() {
+        map.remove("prefer_upstream");
+        map.remove("engine_mode");
     }
     let base_req = raw
         .get("preset_id")
@@ -58,11 +68,102 @@ fn resolve_pianistpy_request(raw: serde_json::Value) -> Result<PianistpyToolkitR
         .map_err(|e| format!("invalid pianistpy request payload: {e}"))
 }
 
+fn build_pianistpy_upstream_payload(req: &PianistpyToolkitRequest) -> serde_json::Value {
+    serde_json::json!({
+        "profile": req.profile.as_str(),
+        "anisotropy": req.anisotropy.as_str(),
+        "mass_msun": req.mass_msun,
+        "r_s_kpc": req.r_s_kpc,
+        "dehnen_gamma": req.dehnen_gamma,
+        "r_a_kpc": req.r_a_kpc,
+        "beta_0": req.beta_0,
+        "r_t_kpc": req.r_t_kpc,
+        "n_particles": req.n_particles,
+        "seed": req.seed,
+    })
+}
+
+fn merge_pianistpy_upstream_result(
+    payload: &PianistpyToolkitResult,
+    val: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let ver = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("installed");
+    let eng_used = format!("upstream_pianistpy ({ver})");
+
+    let mut out_val = serde_json::to_value(payload).ok()?;
+    if let Some(obj) = out_val.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::json!(true));
+        obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+        obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
+        obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+        if let Some(particles) = val.get("particles").filter(|v| v.is_array()) {
+            obj.insert("particles".to_string(), particles.clone());
+        }
+        if let Some(virial_up) = val.get("virial").and_then(|v| v.as_object()) {
+            if let Some(virial_obj) = obj.get_mut("virial").and_then(|v| v.as_object_mut()) {
+                for (k, v) in virial_up {
+                    if virial_obj.contains_key(k) {
+                        virial_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if let Some(note) = val.get("provenance_note") {
+            obj.insert("provenance_note".to_string(), note.clone());
+        }
+        if let Some(tier) = val.get("validation_tier") {
+            obj.insert("validation_tier".to_string(), tier.clone());
+        }
+        if let Some(jv) = val.get("jax_version") {
+            obj.insert("jax_version".to_string(), jv.clone());
+        }
+        if let Some(eg) = val.get("env_group") {
+            obj.insert("env_group".to_string(), eg.clone());
+        }
+    }
+    Some(out_val)
+}
+
 /// `GET /api/toolkits/pianistpy/status`
-pub async fn pianistpy_status_handler() -> Response {
+pub async fn pianistpy_status_handler(State(state): State<AppState>) -> Response {
+    let managed_probe =
+        probe_managed_packages(&state, "pianistpy", &["pianistpy", "jax", "scipy"]).await;
     let res = tokio::task::spawn_blocking(detect_local_pianistpy_bridge).await;
     match res {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(mut status) => {
+            if let Some(ver) = managed_probe
+                .packages
+                .get("pianistpy")
+                .and_then(|v| v.as_deref())
+            {
+                status.pianistpy_available = true;
+                status.pianistpy_version = Some(ver.to_string());
+                status.external_bridge_ready = true;
+            }
+            if let Some(ver) = managed_probe
+                .packages
+                .get("jax")
+                .and_then(|v| v.as_deref())
+            {
+                status.jax_available = true;
+                status.jax_version = Some(ver.to_string());
+            }
+            if let Some(ver) = managed_probe
+                .packages
+                .get("scipy")
+                .and_then(|v| v.as_deref())
+            {
+                status.scipy_available = true;
+                status.scipy_version = Some(ver.to_string());
+            }
+            if status.python_version.is_none() {
+                status.python_version = managed_probe.python_version;
+            }
+            (StatusCode::OK, Json(status)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("pianistpy bridge probe failed: {e}") })),
@@ -72,7 +173,12 @@ pub async fn pianistpy_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/pianistpy/run`
-pub async fn pianistpy_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+pub async fn pianistpy_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let backend_pref = state.backends.mode_for("pianistpy");
+    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req = match resolve_pianistpy_request(raw) {
         Ok(req) => req,
         Err(msg) => {
@@ -83,23 +189,79 @@ pub async fn pianistpy_run_handler(Json(raw): Json<serde_json::Value>) -> Respon
                 .into_response();
         }
     };
+    let req_clone = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<PianistpyToolkitResult, String> {
-        run_pianistpy_toolkit(&req)
+        run_pianistpy_toolkit(&req_clone)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
+    let payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("pianistpy worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        let up_req = build_pianistpy_upstream_payload(&req);
+        let (status, val) = run_managed_python_worker_value(
+            &state,
+            "pianistpy",
+            "upstream_pianistpy_worker.py",
+            &[],
+            up_req,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("pianistpy worker failed: {e}") })),
-        )
-            .into_response(),
+        .await;
+        if status == StatusCode::OK
+            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            if let Some(out_val) = merge_pianistpy_upstream_result(&payload, &val) {
+                return (StatusCode::OK, Json(out_val)).into_response();
+            }
+        } else if backend_pref == BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for pianistpy is set to 'upstream', but pianistpy/jax is not installed in the managed 'jax' environment.");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": err_msg })),
+            )
+                .into_response();
+        }
+    }
+
+    match serde_json::to_value(&payload) {
+        Ok(mut out_val) => {
+            if let Some(obj) = out_val.as_object_mut() {
+                obj.insert(
+                    "engine_mode".to_string(),
+                    serde_json::json!("analytical_preview"),
+                );
+                obj.insert(
+                    "engine_label".to_string(),
+                    serde_json::json!("Analytical Preview"),
+                );
+                obj.insert(
+                    "engine_used".to_string(),
+                    serde_json::json!("Analytical Preview (Native Rust PIANISTpy Solver)"),
+                );
+            }
+            (StatusCode::OK, Json(out_val)).into_response()
+        }
+        Err(_) => (StatusCode::OK, Json(payload)).into_response(),
     }
 }
 
@@ -220,6 +382,87 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("pip install pianistpy"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_pianistpy_upstream_routing_and_honest_provenance() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-pianistpy-upstream-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // 1. Default run reports explicit analytical_preview mode
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/pianistpy/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "dwarf_hernquist_iso", "n_particles": 64 })
+                    .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(val["engine_mode"], "analytical_preview");
+        assert_eq!(val["engine_label"], "Analytical Preview");
+
+        // 2. prefer_upstream=true in Auto mode succeeds cleanly
+        let req_pref = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/pianistpy/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset_id": "dwarf_hernquist_iso",
+                    "n_particles": 64,
+                    "prefer_upstream": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_pref = app.clone().oneshot(req_pref).await.unwrap();
+        assert_eq!(resp_pref.status(), StatusCode::OK);
+        let val_pref: serde_json::Value =
+            serde_json::from_slice(&resp_pref.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(matches!(
+            val_pref["engine_mode"].as_str(),
+            Some("upstream" | "analytical_preview")
+        ));
+
+        // 3. engine_mode="upstream" in Auto mode is accepted and returns valid provenance
+        let req_eng = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/pianistpy/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset_id": "dwarf_hernquist_iso",
+                    "n_particles": 64,
+                    "engine_mode": "upstream"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_eng = app.oneshot(req_eng).await.unwrap();
+        assert_eq!(resp_eng.status(), StatusCode::OK);
+        let val_eng: serde_json::Value =
+            serde_json::from_slice(&resp_eng.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(matches!(
+            val_eng["engine_mode"].as_str(),
+            Some("upstream" | "analytical_preview")
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
