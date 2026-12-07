@@ -2174,19 +2174,445 @@ fn find_cli_on_path(binary: &str, path_os: Option<&std::ffi::OsStr>) -> bool {
     resolve_cli_on_path(binary, path_os).is_some()
 }
 
-/// Well-known per-user and package-manager CLI install directories.
+/// Environment directory inputs for pure-filesystem CLI fallback discovery.
+#[derive(Debug, Default, Clone)]
+struct CliFallbackEnv<'a> {
+    home: Option<&'a std::path::Path>,
+    xdg_config_home: Option<&'a std::path::Path>,
+    xdg_data_home: Option<&'a std::path::Path>,
+    local_app_data: Option<&'a std::path::Path>,
+    app_data: Option<&'a std::path::Path>,
+    nvm_dir: Option<&'a std::path::Path>,
+    nvm_home: Option<&'a std::path::Path>,
+    nvm_symlink: Option<&'a std::path::Path>,
+    fnm_dir: Option<&'a std::path::Path>,
+    asdf_data_dir: Option<&'a std::path::Path>,
+}
+
+/// Parsed Node.js semantic version for deterministic newest-first sorting
+/// across nvm, fnm, asdf, and nvm-windows install trees.
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct NodeSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    /// Stable releases (no `-prerelease` suffix) sort ahead of pre-releases
+    /// with the same `major.minor.patch`.
+    is_stable: bool,
+    prerelease: String,
+}
+
+impl Ord for NodeSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.major,
+            self.minor,
+            self.patch,
+            self.is_stable,
+            &self.prerelease,
+        )
+            .cmp(&(
+                other.major,
+                other.minor,
+                other.patch,
+                other.is_stable,
+                &other.prerelease,
+            ))
+    }
+}
+
+impl PartialOrd for NodeSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_node_semver(raw: &str) -> Option<NodeSemver> {
+    let trimmed = raw.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let without_build = without_v.split('+').next()?;
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, Some(pre)),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(NodeSemver {
+        major,
+        minor,
+        patch,
+        is_stable: prerelease.is_none(),
+        prerelease: prerelease.unwrap_or_default().to_string(),
+    })
+}
+
+fn read_small_trimmed_file(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_safe_alias_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+}
+
+/// Match an nvm version selector (`v20.11.1`, `20.11.1`, `v20.11`, `20`) against
+/// `installed` (which must already be sorted newest-first).
+fn match_nvm_version_spec(
+    spec: &str,
+    installed: &[(String, NodeSemver, std::path::PathBuf)],
+) -> Option<usize> {
+    let trimmed = spec.trim();
+    if let Some(target) = parse_node_semver(trimmed) {
+        return installed.iter().position(|(_, ver, _)| ver == &target);
+    }
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let mut parts = stripped.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    match (parts.next(), parts.next()) {
+        (None, None) => installed.iter().position(|(_, ver, _)| ver.major == major),
+        (Some(minor_str), None) => {
+            let minor = minor_str.parse::<u64>().ok()?;
+            installed
+                .iter()
+                .position(|(_, ver, _)| ver.major == major && ver.minor == minor)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve `<nvm_dir>/alias/default` without running a shell or `nvm.sh`.
+/// Follows up to 8 alias hops (e.g. `default` -> `lts/*` -> `lts/jod` -> `v22.14.0`).
+fn resolve_nvm_default_index(
+    nvm_dir: &std::path::Path,
+    installed: &[(String, NodeSemver, std::path::PathBuf)],
+) -> Option<usize> {
+    if installed.is_empty() {
+        return None;
+    }
+    let alias_root = nvm_dir.join("alias");
+    let mut current = read_small_trimmed_file(&alias_root.join("default"), 4096)?;
+    for _ in 0..8 {
+        let target = current.trim();
+        if target.is_empty() {
+            return None;
+        }
+        if target == "node" || target == "stable" {
+            return Some(0);
+        }
+        if target == "system" {
+            return None;
+        }
+        if let Some(idx) = match_nvm_version_spec(target, installed) {
+            return Some(idx);
+        }
+        let alias_file = if let Some(lts_name) = target.strip_prefix("lts/") {
+            if !is_safe_alias_segment(lts_name) {
+                return None;
+            }
+            alias_root.join("lts").join(lts_name)
+        } else if is_safe_alias_segment(target) {
+            alias_root.join(target)
+        } else {
+            return None;
+        };
+        current = read_small_trimmed_file(&alias_file, 4096)?;
+    }
+    None
+}
+
+fn push_unique_dir(dirs: &mut Vec<std::path::PathBuf>, candidate: std::path::PathBuf) {
+    if candidate.is_absolute() && !dirs.iter().any(|existing| existing == &candidate) {
+        dirs.push(candidate);
+    }
+}
+
+fn collect_nvm_dirs(nvm_dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    if !nvm_dir.is_absolute() {
+        return;
+    }
+    let versions_dir = nvm_dir.join("versions").join("node");
+    let Ok(entries) = std::fs::read_dir(&versions_dir) else {
+        return;
+    };
+    let mut installed: Vec<(String, NodeSemver, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(ver) = parse_node_semver(&name) else {
+            continue;
+        };
+        let bin_dir = entry.path().join("bin");
+        if bin_dir.is_dir() {
+            installed.push((name, ver, bin_dir));
+        }
+    }
+    if installed.is_empty() {
+        return;
+    }
+    // Newest semver first; tie-break by directory name descending for determinism.
+    installed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let preferred = resolve_nvm_default_index(nvm_dir, &installed);
+    if let Some(idx) = preferred {
+        push_unique_dir(out, installed[idx].2.clone());
+    }
+    for (i, (_, _, bin_dir)) in installed.into_iter().enumerate() {
+        if preferred != Some(i) {
+            push_unique_dir(out, bin_dir);
+        }
+    }
+}
+
+fn fnm_installation_bin_dir(install_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let unix_bin = install_dir.join("bin");
+    if unix_bin.is_dir() {
+        return Some(unix_bin);
+    }
+    if cfg!(windows) && install_dir.is_dir() {
+        return Some(install_dir.to_path_buf());
+    }
+    None
+}
+
+fn collect_fnm_dirs(fnm_dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    if !fnm_dir.is_absolute() || !fnm_dir.is_dir() {
+        return;
+    }
+    let mut default_canon: Option<std::path::PathBuf> = None;
+    let default_alias = fnm_dir.join("aliases").join("default");
+    if let Some(default_bin) = fnm_installation_bin_dir(&default_alias) {
+        default_canon = std::fs::canonicalize(&default_bin).ok();
+        push_unique_dir(out, default_bin);
+    }
+    let versions_dir = fnm_dir.join("node-versions");
+    let Ok(entries) = std::fs::read_dir(&versions_dir) else {
+        return;
+    };
+    let mut installed: Vec<(String, NodeSemver, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(ver) = parse_node_semver(&name) else {
+            continue;
+        };
+        let install_dir = entry.path().join("installation");
+        if let Some(bin_dir) = fnm_installation_bin_dir(&install_dir) {
+            installed.push((name, ver, bin_dir));
+        }
+    }
+    installed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    for (_, _, bin_dir) in installed {
+        if let Some(ref canon) = default_canon {
+            if std::fs::canonicalize(&bin_dir).ok().as_ref() == Some(canon) {
+                continue;
+            }
+        }
+        push_unique_dir(out, bin_dir);
+    }
+}
+
+fn read_asdf_default_nodejs_version(home: Option<&std::path::Path>) -> Option<String> {
+    let tool_versions = home?.join(".tool-versions");
+    let content = read_small_trimmed_file(&tool_versions, 64 * 1024)?;
+    for line in content.lines() {
+        let without_comment = line.split('#').next().unwrap_or("");
+        let mut tokens = without_comment.split_whitespace();
+        if tokens.next() == Some("nodejs") {
+            if let Some(ver) = tokens.next() {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn collect_asdf_dirs(
+    asdf_dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    if !asdf_dir.is_absolute() {
+        return;
+    }
+    let nodejs_dir = asdf_dir.join("installs").join("nodejs");
+    let Ok(entries) = std::fs::read_dir(&nodejs_dir) else {
+        return;
+    };
+    let mut installed: Vec<(String, NodeSemver, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(ver) = parse_node_semver(&name) else {
+            continue;
+        };
+        let bin_dir = entry.path().join("bin");
+        if bin_dir.is_dir() {
+            installed.push((name, ver, bin_dir));
+        }
+    }
+    if installed.is_empty() {
+        return;
+    }
+    installed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let preferred = read_asdf_default_nodejs_version(home)
+        .and_then(|spec| match_nvm_version_spec(&spec, &installed));
+    if let Some(idx) = preferred {
+        push_unique_dir(out, installed[idx].2.clone());
+    }
+    for (i, (_, _, bin_dir)) in installed.into_iter().enumerate() {
+        if preferred != Some(i) {
+            push_unique_dir(out, bin_dir);
+        }
+    }
+}
+
+fn collect_nvm_windows_dirs(
+    nvm_symlink: Option<&std::path::Path>,
+    nvm_home: Option<&std::path::Path>,
+    app_data: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    if let Some(symlink) = nvm_symlink {
+        if symlink.is_absolute() && symlink.is_dir() {
+            push_unique_dir(out, symlink.to_path_buf());
+        }
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(nh) = nvm_home.filter(|p| p.is_absolute()) {
+        roots.push(nh.to_path_buf());
+    } else {
+        if let Some(ad) = app_data {
+            roots.push(ad.join("nvm"));
+        }
+        if let Some(lad) = local_app_data {
+            roots.push(lad.join("nvm"));
+        }
+    }
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut installed: Vec<(String, NodeSemver, std::path::PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(ver) = parse_node_semver(&name) else {
+                continue;
+            };
+            installed.push((name, ver, path));
+        }
+        installed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        for (_, _, ver_dir) in installed {
+            push_unique_dir(out, ver_dir);
+        }
+    }
+}
+
+/// Pure-filesystem discovery of Node version-manager bin directories (nvm, fnm, asdf, nvm-windows).
+/// Never spawns a shell or sources `nvm.sh`.
+fn node_version_manager_dirs(env: &CliFallbackEnv<'_>) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+
+    // 1. nvm: ${NVM_DIR:-~/.nvm} (plus ${XDG_CONFIG_HOME:-~/.config}/nvm when NVM_DIR is unset)
+    let mut nvm_roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(nvm_dir) = env.nvm_dir.filter(|p| p.is_absolute()) {
+        nvm_roots.push(nvm_dir.to_path_buf());
+    } else {
+        if let Some(home) = env.home {
+            nvm_roots.push(home.join(".nvm"));
+        }
+        if let Some(xdg) = env.xdg_config_home.filter(|p| p.is_absolute()) {
+            nvm_roots.push(xdg.join("nvm"));
+        } else if let Some(home) = env.home {
+            nvm_roots.push(home.join(".config").join("nvm"));
+        }
+    }
+    for root in nvm_roots {
+        collect_nvm_dirs(&root, &mut dirs);
+    }
+
+    // 2. fnm: ${FNM_DIR} or platform default data/legacy dirs
+    let mut fnm_roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(fnm_dir) = env.fnm_dir.filter(|p| p.is_absolute()) {
+        fnm_roots.push(fnm_dir.to_path_buf());
+    } else {
+        if let Some(xdg) = env.xdg_data_home.filter(|p| p.is_absolute()) {
+            fnm_roots.push(xdg.join("fnm"));
+        }
+        if let Some(home) = env.home {
+            fnm_roots.push(home.join("Library").join("Application Support").join("fnm"));
+            fnm_roots.push(home.join(".local").join("share").join("fnm"));
+            fnm_roots.push(home.join(".fnm"));
+        }
+        if let Some(ad) = env.app_data {
+            fnm_roots.push(ad.join("fnm"));
+        }
+        if let Some(lad) = env.local_app_data {
+            fnm_roots.push(lad.join("fnm"));
+        }
+    }
+    for root in fnm_roots {
+        collect_fnm_dirs(&root, &mut dirs);
+    }
+
+    // 3. asdf: ${ASDF_DATA_DIR:-~/.asdf}/installs/nodejs/<ver>/bin
+    let asdf_root = env
+        .asdf_data_dir
+        .filter(|p| p.is_absolute())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| env.home.map(|h| h.join(".asdf")));
+    if let Some(root) = asdf_root {
+        collect_asdf_dirs(&root, env.home, &mut dirs);
+    }
+
+    // 4. nvm-windows: ${NVM_SYMLINK} and ${NVM_HOME:-%APPDATA%/nvm}/<ver>
+    collect_nvm_windows_dirs(
+        env.nvm_symlink,
+        env.nvm_home,
+        env.app_data,
+        env.local_app_data,
+        &mut dirs,
+    );
+
+    dirs
+}
+
+/// Well-known per-user, package-manager, and Node version-manager CLI install directories.
 ///
 /// Desktop apps launched from Finder, the Dock, or a Start-menu shortcut
 /// inherit a minimal `PATH` (on macOS `/usr/bin:/bin:/usr/sbin:/sbin`), so
-/// CLIs installed through Homebrew, npm, pipx, cargo, or vendor installers are
-/// invisible to a plain `PATH` scan even though they work in a terminal.
+/// CLIs installed through Homebrew, npm, pipx, cargo, vendor installers, or
+/// Node version managers (nvm, fnm, asdf, nvm-windows) are invisible to a
+/// plain `PATH` scan even though they work in a terminal.
 /// These directories are probed as a fallback with the same pure filesystem
 /// check (no subprocess, no shell).
-fn fallback_cli_dirs(
-    home: Option<&std::path::Path>,
-    local_app_data: Option<&std::path::Path>,
-    app_data: Option<&std::path::Path>,
-) -> Vec<std::path::PathBuf> {
+fn fallback_cli_dirs_with_env(env: &CliFallbackEnv<'_>) -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(unix)]
@@ -2195,7 +2621,7 @@ fn fallback_cli_dirs(
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
     }
-    if let Some(home) = home {
+    if let Some(home) = env.home {
         for rel in [
             ".local/bin",
             ".npm-global/bin",
@@ -2208,14 +2634,39 @@ fn fallback_cli_dirs(
             dirs.push(home.join(rel));
         }
     }
-    if let Some(lad) = local_app_data {
+    if let Some(lad) = env.local_app_data {
         dirs.push(lad.join("Programs").join("Ollama"));
         dirs.push(lad.join("Microsoft").join("WindowsApps"));
     }
-    if let Some(ad) = app_data {
+    if let Some(ad) = env.app_data {
         dirs.push(ad.join("npm"));
     }
+    for nvm_bin in node_version_manager_dirs(env) {
+        push_unique_dir(&mut dirs, nvm_bin);
+    }
     dirs
+}
+
+#[cfg(test)]
+fn fallback_cli_dirs(
+    home: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+    app_data: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    fallback_cli_dirs_with_env(&CliFallbackEnv {
+        home,
+        local_app_data,
+        app_data,
+        ..CliFallbackEnv::default()
+    })
+}
+
+fn non_empty_env_path(var: &str) -> Option<std::path::PathBuf> {
+    let val = std::env::var_os(var)?;
+    if val.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(val))
 }
 
 /// Build the sanitized CLI search path: absolute inherited `PATH` entries first,
@@ -2250,18 +2701,30 @@ pub(crate) fn sanitize_path_env(path_env: Option<&std::ffi::OsStr>) -> Option<st
 }
 
 /// Inherited `PATH` plus the well-known install dirs, from this process's environment.
-/// Shared by Settings detection and the `CliAgent` worker launch (#1413).
+/// Shared by Settings detection and the `CliAgent` worker launch (#1413, #1433).
 pub(crate) fn local_cli_search_path() -> Option<std::ffi::OsString> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from);
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
-    let app_data = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-    let fallback = fallback_cli_dirs(
-        home.as_deref(),
-        local_app_data.as_deref(),
-        app_data.as_deref(),
-    );
+    let home = non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"));
+    let xdg_config_home = non_empty_env_path("XDG_CONFIG_HOME");
+    let xdg_data_home = non_empty_env_path("XDG_DATA_HOME");
+    let local_app_data = non_empty_env_path("LOCALAPPDATA");
+    let app_data = non_empty_env_path("APPDATA");
+    let nvm_dir = non_empty_env_path("NVM_DIR");
+    let nvm_home = non_empty_env_path("NVM_HOME");
+    let nvm_symlink = non_empty_env_path("NVM_SYMLINK");
+    let fnm_dir = non_empty_env_path("FNM_DIR");
+    let asdf_data_dir = non_empty_env_path("ASDF_DATA_DIR");
+    let fallback = fallback_cli_dirs_with_env(&CliFallbackEnv {
+        home: home.as_deref(),
+        xdg_config_home: xdg_config_home.as_deref(),
+        xdg_data_home: xdg_data_home.as_deref(),
+        local_app_data: local_app_data.as_deref(),
+        app_data: app_data.as_deref(),
+        nvm_dir: nvm_dir.as_deref(),
+        nvm_home: nvm_home.as_deref(),
+        nvm_symlink: nvm_symlink.as_deref(),
+        fnm_dir: fnm_dir.as_deref(),
+        asdf_data_dir: asdf_data_dir.as_deref(),
+    });
     cli_search_path(std::env::var_os("PATH").as_deref(), &fallback)
 }
 
@@ -9963,6 +10426,358 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "launched-ok");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_test_temp_dir(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_exec(path: &std::path::Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn node_semver_sorts_numerically_and_prefers_stable_over_prerelease() {
+        let v22_14 = parse_node_semver("v22.14.0").unwrap();
+        let v22_2 = parse_node_semver("v22.2.0").unwrap();
+        let v20_11 = parse_node_semver("20.11.1").unwrap();
+        let v20_11_rc = parse_node_semver("v20.11.1-rc.1").unwrap();
+        let v18_19 = parse_node_semver("v18.19.0").unwrap();
+
+        assert!(v22_14 > v22_2);
+        assert!(v22_2 > v20_11);
+        assert!(v20_11 > v20_11_rc);
+        assert!(v20_11_rc > v18_19);
+        assert_eq!(parse_node_semver("22.14.0"), Some(v22_14));
+        assert_eq!(parse_node_semver("system"), None);
+        assert_eq!(parse_node_semver("settings.txt"), None);
+        assert_eq!(parse_node_semver("v22"), None);
+        assert_eq!(parse_node_semver("v22.1.2.3"), None);
+    }
+
+    /// #1433: pure-filesystem nvm discovery under a minimal GUI PATH, covering
+    /// newest-version fallback, `alias/default` (exact, major prefix, `lts/*` chain),
+    /// cycle/traversal hardening, and custom `NVM_DIR`.
+    #[test]
+    fn nvm_discovery_finds_clis_under_minimal_path_and_honors_default_alias() {
+        let root = make_test_temp_dir("cgs-nvm-detect");
+        let nvm_root = root.join(".nvm");
+        let versions = nvm_root.join("versions").join("node");
+
+        let v18_bin = versions.join("v18.19.0").join("bin");
+        let v20_11_bin = versions.join("v20.11.1").join("bin");
+        let v20_18_bin = versions.join("v20.18.0").join("bin");
+        let v22_2_bin = versions.join("v22.2.0").join("bin");
+        let v22_14_bin = versions.join("v22.14.0").join("bin");
+        for d in [&v18_bin, &v20_11_bin, &v20_18_bin, &v22_2_bin, &v22_14_bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Place claude in v20.11.1 and v22.14.0, codex only in v22.14.0, gemini only in v18.19.0.
+        write_test_exec(&v20_11_bin.join("claude"), "#!/bin/sh\n");
+        write_test_exec(&v22_14_bin.join("claude"), "#!/bin/sh\n");
+        write_test_exec(&v22_14_bin.join("codex"), "#!/bin/sh\n");
+        write_test_exec(&v18_bin.join("gemini"), "#!/bin/sh\n");
+
+        let minimal = std::ffi::OsString::from(if cfg!(windows) {
+            "C:\\Windows\\System32"
+        } else {
+            "/usr/bin:/bin:/usr/sbin:/sbin"
+        });
+        assert!(!find_cli_on_path("claude", Some(minimal.as_os_str())));
+        assert!(!find_cli_on_path("codex", Some(minimal.as_os_str())));
+        assert!(!find_cli_on_path("gemini", Some(minimal.as_os_str())));
+
+        // 1. Without alias/default: newest semver (v22.14.0, NOT lexicographical v22.2.0) wins.
+        let search = cli_search_path(
+            Some(minimal.as_os_str()),
+            &fallback_cli_dirs(Some(&root), None, None),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_cli_on_path("claude", Some(&search)),
+            Some(v22_14_bin.join("claude"))
+        );
+        assert_eq!(
+            resolve_cli_on_path("codex", Some(&search)),
+            Some(v22_14_bin.join("codex"))
+        );
+        assert_eq!(
+            resolve_cli_on_path("gemini", Some(&search)),
+            Some(v18_bin.join("gemini"))
+        );
+
+        // 2. Exact alias/default = v20.11.1: v20.11.1 wins for claude; codex in v22.14.0 still found.
+        let alias_dir = nvm_root.join("alias");
+        std::fs::create_dir_all(&alias_dir).unwrap();
+        std::fs::write(alias_dir.join("default"), "v20.11.1\n").unwrap();
+        let search_default = cli_search_path(
+            Some(minimal.as_os_str()),
+            &fallback_cli_dirs(Some(&root), None, None),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_cli_on_path("claude", Some(&search_default)),
+            Some(v20_11_bin.join("claude"))
+        );
+        assert_eq!(
+            resolve_cli_on_path("codex", Some(&search_default)),
+            Some(v22_14_bin.join("codex"))
+        );
+
+        // 3. Major prefix alias/default = "20": selects newest 20.x (v20.18.0) ahead of v22.14.0.
+        std::fs::write(alias_dir.join("default"), "20\n").unwrap();
+        let dirs_major = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_major.first(), Some(&v20_18_bin));
+
+        // 4. Chained LTS alias: default -> lts/* -> lts/jod -> v22.14.0.
+        let lts_dir = alias_dir.join("lts");
+        std::fs::create_dir_all(&lts_dir).unwrap();
+        std::fs::write(alias_dir.join("default"), "lts/*\n").unwrap();
+        std::fs::write(lts_dir.join("*"), "lts/jod\n").unwrap();
+        std::fs::write(lts_dir.join("jod"), "v22.14.0\n").unwrap();
+        let dirs_lts = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_lts.first(), Some(&v22_14_bin));
+
+        // 5. Alias cycle and path traversal fall back safely to newest installed version.
+        std::fs::write(alias_dir.join("default"), "loop_a\n").unwrap();
+        std::fs::write(alias_dir.join("loop_a"), "loop_b\n").unwrap();
+        std::fs::write(alias_dir.join("loop_b"), "loop_a\n").unwrap();
+        let dirs_cycle = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_cycle.first(), Some(&v22_14_bin));
+
+        std::fs::write(alias_dir.join("default"), "../../etc/passwd\n").unwrap();
+        let dirs_traversal = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_traversal.first(), Some(&v22_14_bin));
+
+        // 6. Custom NVM_DIR outside HOME takes precedence; relative NVM_DIR is ignored.
+        let custom_nvm = make_test_temp_dir("cgs-nvm-custom");
+        let custom_bin = custom_nvm
+            .join("versions")
+            .join("node")
+            .join("v23.1.0")
+            .join("bin");
+        write_test_exec(&custom_bin.join("claude"), "#!/bin/sh\n");
+        let dirs_custom = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            nvm_dir: Some(&custom_nvm),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_custom, vec![custom_bin.clone()]);
+
+        let dirs_relative = node_version_manager_dirs(&CliFallbackEnv {
+            nvm_dir: Some(std::path::Path::new(".nvm")),
+            ..CliFallbackEnv::default()
+        });
+        assert!(dirs_relative.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&custom_nvm);
+    }
+
+    /// #1433: worker launch with `PATH = cli_search_path(...)` executes `#!/usr/bin/env <node>`
+    /// using the nvm `alias/default` version's `node`, or the newest version when no alias is set.
+    #[cfg(unix)]
+    #[test]
+    fn nvm_resolved_cli_runs_with_default_alias_node_under_minimal_path() {
+        let root = make_test_temp_dir("cgs-nvm-launch");
+        let nvm_root = root.join(".nvm");
+        let v20_bin = nvm_root.join("versions").join("node").join("v20.11.1").join("bin");
+        let v22_bin = nvm_root.join("versions").join("node").join("v22.14.0").join("bin");
+
+        write_test_exec(&v20_bin.join("fakenode"), "#!/bin/sh\necho node-v20.11.1\n");
+        write_test_exec(&v20_bin.join("claude"), "#!/usr/bin/env fakenode\n");
+        write_test_exec(&v22_bin.join("fakenode"), "#!/bin/sh\necho node-v22.14.0\n");
+        write_test_exec(&v22_bin.join("claude"), "#!/usr/bin/env fakenode\n");
+
+        let alias_dir = nvm_root.join("alias");
+        std::fs::create_dir_all(&alias_dir).unwrap();
+        std::fs::write(alias_dir.join("default"), "v20.11.1\n").unwrap();
+
+        let minimal = std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
+        let search_default =
+            cli_search_path(Some(minimal), &fallback_cli_dirs(Some(&root), None, None)).unwrap();
+        let program_default = resolve_cli_on_path("claude", Some(&search_default)).unwrap();
+        assert_eq!(program_default, v20_bin.join("claude"));
+        let out_default = std::process::Command::new(&program_default)
+            .env_clear()
+            .env("PATH", &search_default)
+            .output()
+            .unwrap();
+        assert!(out_default.status.success(), "{out_default:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out_default.stdout).trim(),
+            "node-v20.11.1"
+        );
+
+        // Removing alias/default falls back to the newest installed version (v22.14.0).
+        std::fs::remove_file(alias_dir.join("default")).unwrap();
+        let search_newest =
+            cli_search_path(Some(minimal), &fallback_cli_dirs(Some(&root), None, None)).unwrap();
+        let program_newest = resolve_cli_on_path("claude", Some(&search_newest)).unwrap();
+        assert_eq!(program_newest, v22_bin.join("claude"));
+        let out_newest = std::process::Command::new(&program_newest)
+            .env_clear()
+            .env("PATH", &search_newest)
+            .output()
+            .unwrap();
+        assert!(out_newest.status.success(), "{out_newest:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out_newest.stdout).trim(),
+            "node-v22.14.0"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fnm_discovery_honors_default_symlink_and_falls_back_to_newest() {
+        let root = make_test_temp_dir("cgs-fnm-detect");
+        let fnm_dir = root.join(".local").join("share").join("fnm");
+        let v20_install = fnm_dir
+            .join("node-versions")
+            .join("v20.11.1")
+            .join("installation");
+        let v22_install = fnm_dir
+            .join("node-versions")
+            .join("v22.14.0")
+            .join("installation");
+        let v20_bin = v20_install.join("bin");
+        let v22_bin = v22_install.join("bin");
+        write_test_exec(&v20_bin.join("codex"), "#!/bin/sh\n");
+        write_test_exec(&v22_bin.join("codex"), "#!/bin/sh\n");
+
+        // Without aliases/default, newest version (v22.14.0) wins.
+        let dirs_no_alias = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_no_alias, vec![v22_bin.clone(), v20_bin.clone()]);
+
+        // With Unix symlink aliases/default -> v20.11.1/installation, default wins and is not duplicated.
+        #[cfg(unix)]
+        {
+            let aliases = fnm_dir.join("aliases");
+            std::fs::create_dir_all(&aliases).unwrap();
+            std::os::unix::fs::symlink(&v20_install, aliases.join("default")).unwrap();
+            let dirs_alias = node_version_manager_dirs(&CliFallbackEnv {
+                fnm_dir: Some(&fnm_dir),
+                ..CliFallbackEnv::default()
+            });
+            assert_eq!(
+                dirs_alias,
+                vec![aliases.join("default").join("bin"), v22_bin.clone()]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asdf_discovery_honors_tool_versions_and_falls_back_to_newest() {
+        let root = make_test_temp_dir("cgs-asdf-detect");
+        let asdf_dir = root.join(".asdf");
+        let v20_bin = asdf_dir
+            .join("installs")
+            .join("nodejs")
+            .join("20.11.1")
+            .join("bin");
+        let v22_bin = asdf_dir
+            .join("installs")
+            .join("nodejs")
+            .join("22.14.0")
+            .join("bin");
+        write_test_exec(&v20_bin.join("gemini"), "#!/bin/sh\n");
+        write_test_exec(&v22_bin.join("gemini"), "#!/bin/sh\n");
+
+        // Without ~/.tool-versions, newest installed version wins.
+        let dirs_newest = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_newest, vec![v22_bin.clone(), v20_bin.clone()]);
+
+        // With ~/.tool-versions pinning nodejs 20.11.1, 20.11.1 wins.
+        std::fs::write(
+            root.join(".tool-versions"),
+            "# global versions\npython 3.12.1\nnodejs 20.11.1 # active\n",
+        )
+        .unwrap();
+        let dirs_pinned = node_version_manager_dirs(&CliFallbackEnv {
+            home: Some(&root),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_pinned, vec![v20_bin.clone(), v22_bin.clone()]);
+
+        // Custom ASDF_DATA_DIR outside HOME is honored.
+        let custom_asdf = make_test_temp_dir("cgs-asdf-custom");
+        let custom_bin = custom_asdf
+            .join("installs")
+            .join("nodejs")
+            .join("23.0.0")
+            .join("bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let dirs_custom = node_version_manager_dirs(&CliFallbackEnv {
+            asdf_data_dir: Some(&custom_asdf),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs_custom, vec![custom_bin]);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&custom_asdf);
+    }
+
+    #[test]
+    fn nvm_windows_discovery_prefers_symlink_then_newest_version() {
+        let root = make_test_temp_dir("cgs-nvm-win-detect");
+        let nvm_home = root.join("nvm");
+        let nvm_symlink = root.join("nodejs");
+        let v18 = nvm_home.join("v18.19.0");
+        let v20 = nvm_home.join("v20.11.1");
+        let v22 = nvm_home.join("v22.14.0");
+        for d in [&nvm_symlink, &v18, &v20, &v22] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Non-version files/dirs commonly found in nvm-windows NVM_HOME must be ignored.
+        std::fs::write(nvm_home.join("settings.txt"), "root: C:\\nvm\n").unwrap();
+        std::fs::create_dir_all(nvm_home.join("temp")).unwrap();
+
+        let dirs = node_version_manager_dirs(&CliFallbackEnv {
+            nvm_home: Some(&nvm_home),
+            nvm_symlink: Some(&nvm_symlink),
+            ..CliFallbackEnv::default()
+        });
+        assert_eq!(dirs, vec![nvm_symlink, v22, v20, v18]);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
