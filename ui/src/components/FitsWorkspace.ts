@@ -47,7 +47,9 @@ import {
 } from '../lib/fitsWorkspaceSync';
 import {
   clampSliceIndex,
+  computeVolumePvSlice,
   computeVolumeSlice2D,
+  computeVolumeVelSigma2D,
   formatVolume2DProvenance,
   type Volume2DDisplayMode,
   type Volume2DResult,
@@ -71,8 +73,11 @@ import {
 import {
   fetchHostedGasCube,
   formatHostedImpactKpc,
+  hasHostedManifestFields,
   hasHostedVizPack,
+  hostedAxisVelocityFields,
   hostedCubeFrame,
+  peekHostedManifestHasFields,
   projectHostedRayTo2D,
 } from '../lib/hostedVizCube';
 import { store } from '../state/store';
@@ -811,6 +816,7 @@ export class FitsWorkspace {
   private sliceOffsetFrac = 0.5;
   private activeVolumeCube: VolumeCube | null = null;
   private activeWeightCube: VolumeCube | null = null;
+  private activeSigmaCube: VolumeCube | null = null;
   private activeVolumeMeta: {
     objId: string;
     field: Map2DFieldId;
@@ -1144,13 +1150,16 @@ export class FitsWorkspace {
           ? (volFieldNow === 'nH' ? this.activeVolumeCube : this.activeWeightCube)
           : null;
       const needsWeight = nextMode === 'density_weighted' && effectiveWeight === null;
-      if (hasCachedPrimary && !needsWeight && !this.loadedFits) {
+      const needsSigma = snapNow.field === 'velsigma_los' && this.activeSigmaCube === null;
+      if (hasCachedPrimary && !needsWeight && !needsSigma && !this.loadedFits) {
         void this.applyVolumeCubeMap(
           st.activeObject,
           snapNow.field,
           snapNow.axis,
           this.activeVolumeCube!,
           effectiveWeight,
+          undefined,
+          this.activeSigmaCube,
         ).catch(() => {});
       } else {
         this.refreshFromActiveObject();
@@ -1165,7 +1174,15 @@ export class FitsWorkspace {
       if (this.ytMode === 'slice' && this.activeVolumeCube && !this.loadedFits) {
         const st = store.get();
         const snapNow = this.syncCtrl.getSnapshot();
-        void this.applyVolumeCubeMap(st.activeObject, snapNow.field, snapNow.axis, this.activeVolumeCube, null);
+        void this.applyVolumeCubeMap(
+          st.activeObject,
+          snapNow.field,
+          snapNow.axis,
+          this.activeVolumeCube,
+          this.activeWeightCube,
+          undefined,
+          this.activeSigmaCube,
+        );
       }
     });
 
@@ -1318,10 +1335,17 @@ export class FitsWorkspace {
       this.fieldSelectEl.value = snap.field;
     }
     const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const axisVel = hostedAxisVelocityFields(snap.axis);
     const fieldReasons: string[] = [];
     this.fieldSelectEl.querySelectorAll<HTMLOptionElement>('option').forEach((opt) => {
       if (!isMap2DFieldId(opt.value)) return;
-      const reason = map2DFieldReason(map2DFieldToVolumeField(opt.value) !== null, isLocalSnapshot);
+      const hasCube =
+        opt.value === 'vel_los'
+          ? peekHostedManifestHasFields(obj, ['rho', axisVel.velKey])
+          : opt.value === 'velsigma_los'
+            ? peekHostedManifestHasFields(obj, ['rho', axisVel.velKey, axisVel.sigKey])
+            : map2DFieldToVolumeField(opt.value) !== null;
+      const reason = map2DFieldReason(hasCube, isLocalSnapshot);
       gateControl(opt, reason);
       if (reason) fieldReasons.push(opt.textContent ?? opt.value);
     });
@@ -1877,7 +1901,31 @@ export class FitsWorkspace {
     }
     if (cube.source !== 'synthetic') {
       this.volumeCubeCache.set(cacheKey, cube);
-      while (this.volumeCubeCache.size > 3) {
+      while (this.volumeCubeCache.size > 5) {
+        const oldestKey = this.volumeCubeCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.volumeCubeCache.delete(oldestKey);
+      }
+    }
+    return cube;
+  }
+
+  private async getOrFetchHostedFieldCube(
+    obj: CosmicObject,
+    fieldKey: string,
+    signal: AbortSignal,
+  ): Promise<VolumeCube> {
+    const cacheKey = `${obj.id}:hosted:${fieldKey}`;
+    const cached = this.volumeCubeCache.get(cacheKey);
+    if (cached) {
+      this.volumeCubeCache.delete(cacheKey);
+      this.volumeCubeCache.set(cacheKey, cached);
+      return cached;
+    }
+    const cube = await fetchHostedGasCube(obj, fieldKey, signal);
+    if (cube.source !== 'synthetic') {
+      this.volumeCubeCache.set(cacheKey, cube);
+      while (this.volumeCubeCache.size > 5) {
         const oldestKey = this.volumeCubeCache.keys().next().value;
         if (oldestKey === undefined) break;
         this.volumeCubeCache.delete(oldestKey);
@@ -1894,6 +1942,7 @@ export class FitsWorkspace {
     cube: VolumeCube,
     weightCube: VolumeCube | null,
     signal?: AbortSignal,
+    sigmaCube: VolumeCube | null = null,
   ): Promise<void> {
     const gen = ++this.projGen;
     const [nx, ny, nz] = cube.dims ?? [cube.dim, cube.dim, cube.dim];
@@ -1907,12 +1956,45 @@ export class FitsWorkspace {
     const physicalRange: [number, number] = [cube.minVal, cube.maxVal];
     const axisDepth = axis === 'xy' ? nz : axis === 'xz' ? ny : nx;
     const sliceIdx = clampSliceIndex(Math.round(this.sliceOffsetFrac * Math.max(0, axisDepth - 1)), axisDepth);
+    const axisVel = hostedAxisVelocityFields(axis);
+    const isLinearVelocity = field === 'vel_los' || cube.isLinear === true;
+    const valueScale = field === 'vel_los' ? axisVel.sign : 1;
 
     const mode = this.ytMode;
     let res: Volume2DResult;
-    if (mode === 'slice') {
+    if (field === 'velsigma_los' && sigmaCube) {
+      if (mode === 'slice') {
+        cancelVolume2DProjection();
+        res = computeVolumeSlice2D(
+          sigmaCube.data,
+          nx,
+          ny,
+          nz,
+          axis,
+          sliceIdx,
+          [sigmaCube.minVal, sigmaCube.maxVal],
+        );
+      } else if (weightCube) {
+        cancelVolume2DProjection();
+        res = computeVolumeVelSigma2D(
+          cube.data,
+          sigmaCube.data,
+          weightCube.data,
+          nx,
+          ny,
+          nz,
+          axis,
+          physicalRange,
+          [sigmaCube.minVal, sigmaCube.maxVal],
+          [weightCube.minVal, weightCube.maxVal],
+          { sliceIndex: sliceIdx },
+        );
+      } else {
+        throw new Error('velsigma_los requires mass density weight cube');
+      }
+    } else if (mode === 'slice') {
       cancelVolume2DProjection();
-      res = computeVolumeSlice2D(cube.data, nx, ny, nz, axis, sliceIdx, physicalRange);
+      res = computeVolumeSlice2D(cube.data, nx, ny, nz, axis, sliceIdx, physicalRange, valueScale);
     } else {
       this.projInFlight++;
       this.syncLoading();
@@ -1932,6 +2014,8 @@ export class FitsWorkspace {
               sliceIndex: sliceIdx,
               weightPhysicalRange:
                 mode === 'density_weighted' && weightCube ? [weightCube.minVal, weightCube.maxVal] : physicalRange,
+              isLogField: !isLinearVelocity,
+              valueScale,
             },
           ],
           signal,
@@ -1976,8 +2060,52 @@ export class FitsWorkspace {
 
     this.activeVolumeCube = cube;
     this.activeWeightCube = weightCube;
+    this.activeSigmaCube = sigmaCube;
     this.activeVolumeMeta = { objId: obj.id, field, dim, source: cube.source };
     this.syncCtrl.setDataSource('volume-cube');
+    const canComputeHostedPv =
+      hasHostedVizPack(obj) && peekHostedManifestHasFields(obj, ['rho', axisVel.velKey, axisVel.sigKey]);
+    const pvFields: Pick<Map2DDescriptor, 'pvSource' | 'pvNoneReason' | 'computeHostedPv'> = canComputeHostedPv
+      ? {
+          pvSource: 'hosted-cube',
+          computeHostedPv: async (slit, pvSignal) => {
+            const t0 = performance.now();
+            const [rhoC, velC, sigC] = await Promise.all([
+              this.getOrFetchHostedFieldCube(obj, 'rho', pvSignal),
+              this.getOrFetchHostedFieldCube(obj, axisVel.velKey, pvSignal),
+              this.getOrFetchHostedFieldCube(obj, axisVel.sigKey, pvSignal),
+            ]);
+            const [pnx, pny, pnz] = rhoC.dims ?? [rhoC.dim, rhoC.dim, rhoC.dim];
+            const pv = computeVolumePvSlice({
+              rhoCube: rhoC.data,
+              velCube: velC.data,
+              sigCube: sigC.data,
+              nx: pnx,
+              ny: pny,
+              nz: pnz,
+              axis,
+              halfExtentKpc,
+              rhoRange: [rhoC.minVal, rhoC.maxVal],
+              velRange: [velC.minVal, velC.maxVal],
+              sigRange: [sigC.minVal, sigC.maxVal],
+              velSign: axisVel.sign,
+              slit,
+              mapWidth: res.width,
+              mapHeight: res.height,
+            });
+            return {
+              cube_name: `${obj.name} (hosted ${axis})`,
+              flux_unit: 'Msun / (kpc km/s)',
+              pv,
+              elapsed_ms: performance.now() - t0,
+            };
+          },
+        }
+      : {
+          // The server PV slit would cut its own (demo) snapshot, not this object; the pack has no cell velocities.
+          pvSource: 'none',
+          pvNoneReason: PV_NONE_HOSTED,
+        };
     this.setActiveMap({
       width: res.width,
       height: res.height,
@@ -1992,9 +2120,7 @@ export class FitsWorkspace {
       volumeMode: this.ytMode,
       sliceIndex: this.ytMode === 'slice' ? res.sliceIndex : undefined,
       volumeProvenance: provenance,
-      // The server PV slit would cut its own (demo) snapshot, not this object; the pack has no cell velocities.
-      pvSource: 'none',
-      pvNoneReason: PV_NONE_HOSTED,
+      ...pvFields,
     });
     this.syncToolbarUi();
     this.updateHeaderMeta();
@@ -2118,6 +2244,7 @@ export class FitsWorkspace {
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
+      this.activeSigmaCube = null;
       this.activeVolumeMeta = null;
       this.syncCtrl.setDataSource(identity.dataSource);
       this.setActiveMap({
@@ -2151,16 +2278,61 @@ export class FitsWorkspace {
     };
 
     const runPipeline = async (): Promise<void> => {
-      // Wave 92A: When viewing any catalog halo without a local HDF5 snapshot loaded,
+      // Wave 92A / #1496: When viewing any catalog halo without a local HDF5 snapshot loaded,
       // compute crisp yt-grade ProjectionPlot / SlicePlot directly from the real 256^3 volume cube.
+      if (!isLocalSnapshot && hasHostedVizPack(obj) && (field === 'vel_los' || field === 'velsigma_los')) {
+        try {
+          const axisVel = hostedAxisVelocityFields(axis);
+          if (field === 'vel_los') {
+            if (await hasHostedManifestFields(obj, ['rho', axisVel.velKey], ctrl.signal)) {
+              const [velCube, rhoCube] = await Promise.all([
+                this.getOrFetchHostedFieldCube(obj, axisVel.velKey, ctrl.signal),
+                this.getOrFetchHostedFieldCube(obj, 'rho', ctrl.signal),
+              ]);
+              if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+              if (velCube.source !== 'synthetic' && rhoCube.source !== 'synthetic') {
+                await this.applyVolumeCubeMap(obj, field, axis, velCube, rhoCube, ctrl.signal, null);
+                return;
+              }
+            }
+          } else if (await hasHostedManifestFields(obj, ['rho', axisVel.velKey, axisVel.sigKey], ctrl.signal)) {
+            const [velCube, sigCube, rhoCube] = await Promise.all([
+              this.getOrFetchHostedFieldCube(obj, axisVel.velKey, ctrl.signal),
+              this.getOrFetchHostedFieldCube(obj, axisVel.sigKey, ctrl.signal),
+              this.getOrFetchHostedFieldCube(obj, 'rho', ctrl.signal),
+            ]);
+            if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+            if (
+              velCube.source !== 'synthetic' &&
+              sigCube.source !== 'synthetic' &&
+              rhoCube.source !== 'synthetic'
+            ) {
+              await this.applyVolumeCubeMap(obj, field, axis, velCube, rhoCube, ctrl.signal, sigCube);
+              return;
+            }
+          }
+        } catch (err) {
+          if (ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            return;
+          }
+          // Fall through cleanly to /api/maps/render -> honest empty state if cubes unavailable.
+        }
+      }
+
       if (!isLocalSnapshot && volField !== null) {
         try {
           const isWeighted = this.ytMode === 'density_weighted';
           const needSeparateWeight = isWeighted && volField !== 'nH';
+          const useHostedRhoWeight =
+            needSeparateWeight &&
+            hasHostedVizPack(obj) &&
+            (await hasHostedManifestFields(obj, ['rho'], ctrl.signal));
           const [primaryCube, fetchedWeightCube] = needSeparateWeight
             ? await Promise.all([
                 this.getOrFetchVolumeCube(obj, volField, ctrl.signal),
-                this.getOrFetchVolumeCube(obj, 'nH', ctrl.signal).catch(() => null),
+                useHostedRhoWeight
+                  ? this.getOrFetchHostedFieldCube(obj, 'rho', ctrl.signal).catch(() => null)
+                  : this.getOrFetchVolumeCube(obj, 'nH', ctrl.signal).catch(() => null),
               ])
             : [await this.getOrFetchVolumeCube(obj, volField, ctrl.signal), null];
 
@@ -2170,12 +2342,12 @@ export class FitsWorkspace {
             if (isWeighted) {
               const weightCube = volField === 'nH' ? primaryCube : fetchedWeightCube;
               if (weightCube && weightCube.source !== 'synthetic') {
-                await this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube, ctrl.signal);
+                await this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube, ctrl.signal, null);
                 return;
               }
-              // Required real nH weight cube unavailable: do not publish an unweighted mean labeled Density-Weighted.
+              // Required real weight cube unavailable: do not publish an unweighted mean labeled Density-Weighted.
             } else {
-              await this.applyVolumeCubeMap(obj, field, axis, primaryCube, null, ctrl.signal);
+              await this.applyVolumeCubeMap(obj, field, axis, primaryCube, null, ctrl.signal, null);
               return;
             }
           }
@@ -2195,6 +2367,7 @@ export class FitsWorkspace {
         if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
         this.activeVolumeCube = null;
         this.activeWeightCube = null;
+        this.activeSigmaCube = null;
         this.activeVolumeMeta = null;
         this.syncCtrl.setDataSource('procedural-fallback');
         this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
@@ -2217,6 +2390,7 @@ export class FitsWorkspace {
   private showNoMap(obj: CosmicObject, fieldLabel: string): void {
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
+    this.activeSigmaCube = null;
     this.activeVolumeMeta = null;
     this.syncCtrl.setDataSource('backend-demo');
     this.currentMap = null;
@@ -2843,6 +3017,7 @@ export class FitsWorkspace {
     this.rasterCache = null;
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
+    this.activeSigmaCube = null;
     this.activeVolumeMeta = null;
     this.volumeCubeCache.clear();
     if (this.rafId !== null) {

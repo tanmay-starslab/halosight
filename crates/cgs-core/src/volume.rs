@@ -75,6 +75,8 @@ const M4_3D_NORM: f64 = 8.0 / std::f64::consts::PI;
 pub enum VolumeField {
     /// log10(n_H / cm^-3)
     NH,
+    /// Gas mass density: log10(rho / (Msun kpc^-3))
+    Rho,
     /// log10(T / K)
     T,
     /// log10(Z / Zsun)
@@ -85,6 +87,12 @@ pub enum VolumeField {
     Vy,
     /// v_z [km/s]
     Vz,
+    /// Within-voxel mass-weighted velocity dispersion along x: sigma(v_x) [km/s]
+    SigVx,
+    /// Within-voxel mass-weighted velocity dispersion along y: sigma(v_y) [km/s]
+    SigVy,
+    /// Within-voxel mass-weighted velocity dispersion along z: sigma(v_z) [km/s]
+    SigVz,
     /// TEMET Thermal pressure: log10(n_H * T) [K cm^-3]
     Pth,
     /// TEMET Adiabatic entropy: log10(k_B T / n_e^(2/3)) [keV cm^2]
@@ -121,11 +129,15 @@ impl VolumeField {
         let lower = trimmed.to_ascii_lowercase();
         match lower.as_str() {
             "nh" | "log_nh" | "density" => Some(Self::NH),
+            "rho" | "mass_density" | "gas_mass_density" | "log_rho" => Some(Self::Rho),
             "t" | "temp" | "temperature" | "log_t" => Some(Self::T),
             "z" | "metallicity" | "log_z" => Some(Self::Z),
             "vx" => Some(Self::Vx),
             "vy" => Some(Self::Vy),
             "vz" => Some(Self::Vz),
+            "sigvx" | "sigma_vx" | "velsigma_x" => Some(Self::SigVx),
+            "sigvy" | "sigma_vy" | "velsigma_y" => Some(Self::SigVy),
+            "sigvz" | "sigma_vz" | "velsigma_z" => Some(Self::SigVz),
             "pth" | "pressure" => Some(Self::Pth),
             "k" | "entropy" => Some(Self::K),
             "em" | "emission_measure" => Some(Self::EM),
@@ -176,9 +188,11 @@ impl VolumeField {
     pub fn units(&self) -> &'static str {
         match self {
             Self::NH => "log10(cm^-3)",
+            Self::Rho => "log10(Msun kpc^-3)",
             Self::T => "log10(K)",
             Self::Z => "log10(Zsun)",
             Self::Vx | Self::Vy | Self::Vz => "km/s",
+            Self::SigVx | Self::SigVy | Self::SigVz => "km/s",
             Self::Pth => "log10(K cm^-3)",
             Self::K => "log10(keV cm^2)",
             Self::EM => "log10(cm^-6 K^1/2)",
@@ -199,11 +213,15 @@ impl VolumeField {
     pub fn canonical_name(&self) -> String {
         match self {
             Self::NH => "nH".to_string(),
+            Self::Rho => "rho".to_string(),
             Self::T => "T".to_string(),
             Self::Z => "Z".to_string(),
             Self::Vx => "vx".to_string(),
             Self::Vy => "vy".to_string(),
             Self::Vz => "vz".to_string(),
+            Self::SigVx => "sigvx".to_string(),
+            Self::SigVy => "sigvy".to_string(),
+            Self::SigVz => "sigvz".to_string(),
             Self::Pth => "Pth".to_string(),
             Self::K => "K".to_string(),
             Self::EM => "EM".to_string(),
@@ -236,7 +254,7 @@ impl VolumeField {
     pub fn is_extensive_density(&self) -> bool {
         matches!(
             self,
-            Self::NH | Self::ComptonY | Self::H2 | Self::Sfr | Self::Ion(_) | Self::SbLine(_)
+            Self::NH | Self::Rho | Self::ComptonY | Self::H2 | Self::Sfr | Self::Ion(_) | Self::SbLine(_)
         )
     }
 
@@ -244,6 +262,29 @@ impl VolumeField {
     #[inline]
     pub fn is_linear_velocity(&self) -> bool {
         matches!(self, Self::Vx | Self::Vy | Self::Vz | Self::Ksz)
+    }
+
+    /// True if this field is a non-negative per-voxel velocity dispersion (`sigvx, sigvy, sigvz`).
+    #[inline]
+    pub fn is_velocity_dispersion(&self) -> bool {
+        matches!(self, Self::SigVx | Self::SigVy | Self::SigVz)
+    }
+
+    /// Underlying velocity component for a within-voxel velocity dispersion field.
+    #[inline]
+    pub fn velocity_dispersion_component(&self) -> Option<Self> {
+        match self {
+            Self::SigVx => Some(Self::Vx),
+            Self::SigVy => Some(Self::Vy),
+            Self::SigVz => Some(Self::Vz),
+            _ => None,
+        }
+    }
+
+    /// True if this field is stored linearly (not `log10`) in u8 packs (`vx/vy/vz/Ksz/sigvx/sigvy/sigvz`).
+    #[inline]
+    pub fn is_linear_encoding(&self) -> bool {
+        self.is_linear_velocity() || self.is_velocity_dispersion()
     }
 }
 
@@ -381,11 +422,13 @@ pub fn evaluate_cell_field(
 
     match field {
         VolumeField::NH => nh.log10(),
+        VolumeField::Rho => (nh / VOL_KPC3_PER_MSUN_PER_NH).max(1e-30).log10(),
         VolumeField::T => t.log10(),
         VolumeField::Z => z.log10(),
         VolumeField::Vx => vx_kms,
         VolumeField::Vy => vy_kms,
         VolumeField::Vz => vz_kms,
+        VolumeField::SigVx | VolumeField::SigVy | VolumeField::SigVz => 0.0,
         VolumeField::Pth => (nh * t).log10(),
         VolumeField::K => {
             let x_e = if t > 1.2e4 {
@@ -487,6 +530,31 @@ pub fn evaluate_cell_linear_snapshot_with_lut(
     let vz_kms = snapshot.vz_kms[cid] as f64;
 
     match field {
+        VolumeField::Rho => {
+            let m = snapshot.mass_msun[cid] as f64;
+            if !(m.is_finite() && m > 0.0) {
+                return 0.0;
+            }
+            let hsml = snapshot.hsml_kpc[cid] as f64;
+            let vol_kpc3 = if snapshot.meta.format.is_cartesian_grid()
+                && hsml.is_finite()
+                && hsml > 1.001e-3
+            {
+                (std::f64::consts::PI / 6.0) * hsml * hsml * hsml
+            } else {
+                cell_volume_and_h_kpc(
+                    snapshot.mass_msun[cid],
+                    snapshot.nh_cm3[cid],
+                    snapshot.hsml_kpc[cid],
+                )
+                .0
+            };
+            if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
+                m / vol_kpc3
+            } else {
+                0.0
+            }
+        }
         VolumeField::Bmag => snapshot.b_mag_ug(cid).max(1e-6),
         VolumeField::PlasmaBeta => {
             let ne = snapshot.electron_density(cid);
@@ -551,11 +619,13 @@ fn evaluate_cell_linear(
     let z = z_zsun.max(1e-6);
     match field {
         VolumeField::NH => nh,
+        VolumeField::Rho => nh / VOL_KPC3_PER_MSUN_PER_NH,
         VolumeField::T => t,
         VolumeField::Z => z,
         VolumeField::Vx => vx_kms,
         VolumeField::Vy => vy_kms,
         VolumeField::Vz => vz_kms,
+        VolumeField::SigVx | VolumeField::SigVy | VolumeField::SigVz => 0.0,
         VolumeField::Pth => nh * t,
         VolumeField::K => {
             let x_e = if t > 1.2e4 {
@@ -798,6 +868,82 @@ fn quantize_linear_velocity_inv(v_kms: f32, cap: f32, inv_2cap: f32) -> u8 {
 pub fn quantize_linear_velocity(v_kms: f32, v_cap: f32) -> u8 {
     let cap = v_cap.max(1e-3);
     quantize_linear_velocity_inv(v_kms, cap, 1.0 / (2.0 * cap))
+}
+
+/// Compute a data-driven symmetric linear u8 velocity cap `[-v_cap, +v_cap]` in km/s from the
+/// snapshot's gas velocities so cluster-scale halos (e.g. TNG-Cluster) are never clipped at ±600 km/s.
+///
+/// Rounds up to the nearest 50 km/s with 5% headroom (floored at 100 km/s, or 600 km/s if all velocities are 0).
+pub fn data_driven_velocity_cap_kms(snapshot: &GasSnapshot) -> f64 {
+    let mut max_abs = 0.0_f64;
+    for i in 0..snapshot.len() {
+        for v in [snapshot.vx_kms[i], snapshot.vy_kms[i], snapshot.vz_kms[i]] {
+            let a = (v as f64).abs();
+            if a.is_finite() && a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    if max_abs <= 0.0 {
+        return 600.0;
+    }
+    let padded = (max_abs * 1.05).max(100.0);
+    (padded / 50.0).ceil() * 50.0
+}
+
+/// Compute mass-weighted mean velocity along the component of `v_field` (`Vx`/`Vy`/`Vz`) for
+/// numerically stable shifted second-moment variance calculation.
+fn snapshot_mean_velocity_component(snapshot: &GasSnapshot, v_field: VolumeField) -> f64 {
+    let mut sum_mv = 0.0_f64;
+    let mut sum_m = 0.0_f64;
+    for i in 0..snapshot.len() {
+        let m = (snapshot.mass_msun[i] as f64).max(0.0);
+        let v = match v_field {
+            VolumeField::Vx => snapshot.vx_kms[i] as f64,
+            VolumeField::Vy => snapshot.vy_kms[i] as f64,
+            VolumeField::Vz => snapshot.vz_kms[i] as f64,
+            _ => 0.0,
+        };
+        if m.is_finite() && m > 0.0 && v.is_finite() {
+            sum_mv += m * v;
+            sum_m += m;
+        }
+    }
+    if sum_m > 0.0 { sum_mv / sum_m } else { 0.0 }
+}
+
+/// Combine deposited mass-weighted `<v - v_shift>` and `<(v - v_shift)^2>` into within-voxel
+/// velocity dispersion `sigma = sqrt(max(0, <(v - v_shift)^2> - <v - v_shift>^2))`.
+fn combine_velocity_dispersion(raw_m1: RawGasLevel, raw_m2: RawGasLevel) -> RawGasLevel {
+    let mut min_val = f32::INFINITY;
+    let mut max_val = f32::NEG_INFINITY;
+    let data: Vec<f32> = raw_m1
+        .data
+        .iter()
+        .zip(raw_m2.data.iter())
+        .map(|(&m1, &m2)| {
+            if m1.is_finite() && m2.is_finite() {
+                let var = (m2 as f64 - (m1 as f64) * (m1 as f64)).max(0.0);
+                let sig = var.sqrt() as f32;
+                if sig.is_finite() {
+                    min_val = min_val.min(sig);
+                    max_val = max_val.max(sig);
+                }
+                sig
+            } else {
+                f32::NAN
+            }
+        })
+        .collect();
+    RawGasLevel {
+        level_index: raw_m1.level_index,
+        half_width_kpc: raw_m1.half_width_kpc,
+        voxel_kpc: raw_m1.voxel_kpc,
+        active_cells_used: raw_m1.active_cells_used,
+        min_val,
+        max_val,
+        data,
+    }
 }
 
 /// Precompute 1D coarse-grid trilinear bracket `(i0, i1, t)` for coordinate `f = idx + 0.5`.
@@ -1211,6 +1357,7 @@ fn build_grid_z_csr(cells: &[ActiveGridCell], n_slices: usize) -> (Vec<usize>, V
 /// `AthenaPP`). Avoids the M4 spherical kernel ripple (24% at `h = 1.24 dx`) and the `nc = n/4`
 /// coarse lattice without modifying `snapshot.hsml_kpc` (which `raycast.rs` reads for spectra).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn deposit_gas_level_cartesian_grid(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
@@ -1221,6 +1368,7 @@ fn deposit_gas_level_cartesian_grid(
     redshift: f64,
     level_index: usize,
     model: crate::ionization::IonizationModel,
+    vel_moment: Option<(f64, bool)>,
 ) -> RawGasLevel {
     let n2 = n * n;
     let total_voxels = n * n2;
@@ -1300,13 +1448,21 @@ fn deposit_gas_level_cartesian_grid(
                 return None;
             }
 
-            let val_lin = evaluate_cell_linear_snapshot_with_lut(
+            let raw_val = evaluate_cell_linear_snapshot_with_lut(
                 field,
                 snapshot,
                 cid,
                 redshift,
                 cloudy_lut.as_ref(),
             );
+            let val_lin = match vel_moment {
+                Some((shift, false)) => raw_val - shift,
+                Some((shift, true)) => {
+                    let d = raw_val - shift;
+                    d * d
+                }
+                None => raw_val,
+            };
             if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
                 return None;
             }
@@ -1529,6 +1685,7 @@ fn deposit_gas_level_cartesian_grid(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn deposit_gas_level(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
@@ -1539,6 +1696,61 @@ fn deposit_gas_level(
     redshift: f64,
     level_index: usize,
     model: crate::ionization::IonizationModel,
+) -> RawGasLevel {
+    if let Some(v_field) = field.velocity_dispersion_component() {
+        let v_shift = snapshot_mean_velocity_component(snapshot, v_field);
+        let raw_m1 = deposit_gas_level_inner(
+            snapshot,
+            index,
+            center_kpc,
+            half_width_kpc,
+            n,
+            v_field,
+            redshift,
+            level_index,
+            model,
+            Some((v_shift, false)),
+        );
+        let raw_m2 = deposit_gas_level_inner(
+            snapshot,
+            index,
+            center_kpc,
+            half_width_kpc,
+            n,
+            v_field,
+            redshift,
+            level_index,
+            model,
+            Some((v_shift, true)),
+        );
+        return combine_velocity_dispersion(raw_m1, raw_m2);
+    }
+    deposit_gas_level_inner(
+        snapshot,
+        index,
+        center_kpc,
+        half_width_kpc,
+        n,
+        field,
+        redshift,
+        level_index,
+        model,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deposit_gas_level_inner(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    center_kpc: [f64; 3],
+    half_width_kpc: f64,
+    n: usize,
+    field: VolumeField,
+    redshift: f64,
+    level_index: usize,
+    model: crate::ionization::IonizationModel,
+    vel_moment: Option<(f64, bool)>,
 ) -> RawGasLevel {
     if snapshot.meta.format.is_cartesian_grid() {
         return deposit_gas_level_cartesian_grid(
@@ -1551,6 +1763,7 @@ fn deposit_gas_level(
             redshift,
             level_index,
             model,
+            vel_moment,
         );
     }
     let n2 = n * n;
@@ -1615,13 +1828,21 @@ fn deposit_gas_level(
                     return acc;
                 }
 
-                let val_lin = evaluate_cell_linear_snapshot_with_lut(
+                let raw_val = evaluate_cell_linear_snapshot_with_lut(
                     field,
                     snapshot,
                     cid,
                     redshift,
                     cloudy_lut.as_ref(),
                 );
+                let val_lin = match vel_moment {
+                    Some((shift, false)) => raw_val - shift,
+                    Some((shift, true)) => {
+                        let d = raw_val - shift;
+                        d * d
+                    }
+                    None => raw_val,
+                };
                 if !val_lin.is_finite() {
                     return acc;
                 }
@@ -2083,6 +2304,7 @@ fn deposit_gas_level(
 /// cells wholly inside the box; intensive fields are mass-weighted means. Same output convention
 /// (log10 or linear velocity, NaN where empty).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn deposit_gas_exact(
     snapshot: &GasSnapshot,
     center_kpc: [f64; 3],
@@ -2092,6 +2314,57 @@ fn deposit_gas_exact(
     redshift: f64,
     kernel: SphKernel,
     model: crate::ionization::IonizationModel,
+) -> RawGasLevel {
+    if let Some(v_field) = field.velocity_dispersion_component() {
+        let v_shift = snapshot_mean_velocity_component(snapshot, v_field);
+        let raw_m1 = deposit_gas_exact_inner(
+            snapshot,
+            center_kpc,
+            half_width_kpc,
+            n,
+            v_field,
+            redshift,
+            kernel,
+            model,
+            Some((v_shift, false)),
+        );
+        let raw_m2 = deposit_gas_exact_inner(
+            snapshot,
+            center_kpc,
+            half_width_kpc,
+            n,
+            v_field,
+            redshift,
+            kernel,
+            model,
+            Some((v_shift, true)),
+        );
+        return combine_velocity_dispersion(raw_m1, raw_m2);
+    }
+    deposit_gas_exact_inner(
+        snapshot,
+        center_kpc,
+        half_width_kpc,
+        n,
+        field,
+        redshift,
+        kernel,
+        model,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deposit_gas_exact_inner(
+    snapshot: &GasSnapshot,
+    center_kpc: [f64; 3],
+    half_width_kpc: f64,
+    n: usize,
+    field: VolumeField,
+    redshift: f64,
+    kernel: SphKernel,
+    model: crate::ionization::IonizationModel,
+    vel_moment: Option<(f64, bool)>,
 ) -> RawGasLevel {
     let hw = half_width_kpc.max(1e-3);
     let cell_size = (2.0 * hw) / n as f64;
@@ -2120,13 +2393,21 @@ fn deposit_gas_exact(
             if g.iter().any(|&c| !c.is_finite() || c + h < 0.0 || c - h > n as f64) {
                 return None;
             }
-            let val = evaluate_cell_linear_snapshot_with_lut(
+            let raw_val = evaluate_cell_linear_snapshot_with_lut(
                 field,
                 snapshot,
                 cid,
                 redshift,
                 cloudy_lut.as_ref(),
             );
+            let val = match vel_moment {
+                Some((shift, false)) => raw_val - shift,
+                Some((shift, true)) => {
+                    let d = raw_val - shift;
+                    d * d
+                }
+                None => raw_val,
+            };
             if !val.is_finite() || (is_extensive && val <= 0.0) {
                 return None;
             }
@@ -3200,7 +3481,8 @@ pub fn voxelize_single_level_with_stretch_and_bounds(
         },
     };
     let is_vel = req.field.is_linear_velocity();
-    let level = if stretch != StretchMode::Manifest && !is_vel {
+    let is_linear = req.field.is_linear_encoding();
+    let level = if stretch != StretchMode::Manifest && !is_linear {
         let out = quantize_with_stretch(&rl.data, stretch, lo, hi, true);
         let non_empty = out.iter().filter(|&&b| b > 0).count();
         let byte_length = out.len();
@@ -5033,6 +5315,7 @@ mod tests {
             0.0,
             1, // non-root level skips radial mask so every voxel in [-5, 5]^3 is tested
             crate::ionization::IonizationModel::default(),
+            None,
         );
         let expected_log_nh = target_nh.log10() as f32;
         assert_eq!(level.data.len(), 8 * 8 * 8);
@@ -5041,6 +5324,199 @@ mod tests {
                 v.is_finite() && (v - expected_log_nh).abs() < 1e-3,
                 "voxel {idx} expected log10(nH)={expected_log_nh} with zero cell-gap shrinkage, got {v}"
             );
+        }
+    }
+
+    #[test]
+    fn rho_velsigma_and_u8_vlos_projection_match_cell_reference() {
+        use crate::maps::{render_field_map, FieldMapRequest, MapField, MapMethod};
+        use crate::projections::ProjectionCamera;
+        use crate::snapshot::{GasSnapshot, SimFormat};
+
+        // Construct a Cartesian slab with two co-located velocity populations per cell
+        // plus a cluster-scale velocity gradient (up to 1400 km/s, well above ±600 km/s).
+        let n_grid = 16usize;
+        let half = 40.0_f64;
+        let dx = (2.0 * half) / n_grid as f64;
+        let cell_vol = dx * dx * dx;
+        let hsml = (cell_vol * 6.0 / std::f64::consts::PI).cbrt() as f32;
+
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut z = Vec::new();
+        let mut vx = Vec::new();
+        let mut vy = Vec::new();
+        let mut vz = Vec::new();
+        let mut nh = Vec::new();
+        let mut temp = Vec::new();
+        let mut metal = Vec::new();
+        let mut mass = Vec::new();
+        let mut hsml_vec = Vec::new();
+
+        for iz in 0..n_grid {
+            let cz = (-half + (iz as f64 + 0.5) * dx) as f32;
+            for iy in 0..n_grid {
+                let cy = (-half + (iy as f64 + 0.5) * dx) as f32;
+                for ix in 0..n_grid {
+                    let cx = (-half + (ix as f64 + 0.5) * dx) as f32;
+                    // Base velocity spans [-1200, +1200] km/s across x, plus ±200 km/s internal split
+                    let v_base = ((ix as f32 / (n_grid - 1) as f32) * 2.0 - 1.0) * 1200.0;
+                    let m_a = if iz < n_grid / 2 { 3.0e6_f32 } else { 1.0e6_f32 };
+                    let m_b = m_a;
+                    for (m_i, dv) in [(m_a, -200.0_f32), (m_b, 200.0_f32)] {
+                        x.push(cx);
+                        y.push(cy);
+                        z.push(cz);
+                        vx.push(0.0);
+                        vy.push(0.0);
+                        vz.push(v_base + dv);
+                        nh.push(1.0e-3);
+                        temp.push(1.0e6);
+                        metal.push(0.3);
+                        mass.push(m_i);
+                        hsml_vec.push(hsml);
+                    }
+                }
+            }
+        }
+
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+        snap.meta.name = "cluster-vel-test".to_string();
+        snap.meta.format = SimFormat::Ramses;
+        snap.meta.rvir_kpc = half;
+        snap.meta.box_size_kpc = 2.0 * half;
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        snap.x_kpc = x;
+        snap.y_kpc = y;
+        snap.z_kpc = z;
+        snap.vx_kms = vx;
+        snap.vy_kms = vy;
+        snap.vz_kms = vz;
+        snap.nh_cm3 = nh;
+        snap.temp_k = temp;
+        snap.metallicity_zsun = metal;
+        snap.mass_msun = mass;
+        snap.hsml_kpc = hsml_vec;
+        snap.x_hi.clear();
+        snap.ne_cm3.clear();
+        snap.bx_ug.clear();
+        snap.by_ug.clear();
+        snap.bz_ug.clear();
+        snap.sfr_msun_yr.clear();
+        snap.dust_msun.clear();
+        snap.stars = None;
+
+        // 1. Data-driven velocity cap must exceed 1400 km/s (never clipped to ±600 km/s)
+        let v_cap = data_driven_velocity_cap_kms(&snap);
+        assert!(
+            v_cap >= 1450.0,
+            "data_driven_velocity_cap_kms must not clip cluster velocities (got {v_cap})"
+        );
+
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        // 2. Deposit and quantize rho, vz, and sigvz at level 1 (no radial mask, half_width = half)
+        let req_for = |field: VolumeField| MultilevelVolumeRequest {
+            center_kpc: [0.0, 0.0, 0.0],
+            half_width_kpc: half / MULTILEVEL_HALF_FRACTIONS[1],
+            resolution: 16,
+            field,
+            redshift: Some(0.0),
+            model: Default::default(),
+        };
+        let (rho_lvl, _) = voxelize_single_level_with_bounds(
+            &snap,
+            &idx,
+            &req_for(VolumeField::Rho),
+            1,
+            Some((0.0, 10.0)),
+            None,
+        )
+        .unwrap();
+        let (vz_lvl, _) = voxelize_single_level_with_bounds(
+            &snap,
+            &idx,
+            &req_for(VolumeField::Vz),
+            1,
+            Some((-v_cap as f32, v_cap as f32)),
+            None,
+        )
+        .unwrap();
+        let (sig_lvl, _) = voxelize_single_level_with_bounds(
+            &snap,
+            &idx,
+            &req_for(VolumeField::SigVz),
+            1,
+            Some((0.0, v_cap as f32)),
+            None,
+        )
+        .unwrap();
+
+        let n = 16usize;
+        let q_step_v = (2.0 * v_cap) / 254.0;
+        let q_step_sig = v_cap / 254.0;
+
+        // 3. Within-voxel dispersion sigvz must match exact 200 km/s split within 1 u8 step
+        let mut checked_sig = 0usize;
+        for &q in &sig_lvl.data {
+            if q > 0 {
+                let sig = ((q - 1) as f64 / 254.0) * v_cap;
+                assert!(
+                    (sig - 200.0).abs() <= q_step_sig + 1e-3,
+                    "expected sigvz ~= 200 km/s within u8 step {q_step_sig:.2}, got {sig:.2}"
+                );
+                checked_sig += 1;
+            }
+        }
+        assert_eq!(checked_sig, n * n * n);
+
+        // 4. Projected mass-weighted v_los from quantized (rho, vz) cubes must match cell-level
+        //    reference (`render_field_map` VelLos Weighted) within the u8 quantization step.
+        let map_req = FieldMapRequest {
+            field: MapField::VelLos,
+            method: MapMethod::Weighted,
+            weight: crate::maps::MapWeight::Mass,
+            camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            half_extent_kpc: half,
+            box_rvir: None,
+            depth_kpc: None,
+            n_pix: n,
+            deposition: Deposition::Exact(SphKernel::CubicSpline),
+            model: Default::default(),
+        };
+        let ref_map = render_field_map(&snap, &map_req).unwrap();
+
+        for iy in 0..n {
+            for ix in 0..n {
+                let mut sum_m = 0.0_f64;
+                let mut sum_mv = 0.0_f64;
+                for iz in 0..n {
+                    let off = (iz * n + iy) * n + ix;
+                    let qr = rho_lvl.data[off];
+                    let qv = vz_lvl.data[off];
+                    if qr == 0 || qv == 0 {
+                        continue;
+                    }
+                    let log_rho = rho_lvl.lo as f64 + ((qr - 1) as f64 / 254.0) * (rho_lvl.hi - rho_lvl.lo) as f64;
+                    let v_val = vz_lvl.lo as f64 + ((qv - 1) as f64 / 254.0) * (vz_lvl.hi - vz_lvl.lo) as f64;
+                    let m = 10.0_f64.powf(log_rho);
+                    sum_m += m;
+                    sum_mv += m * v_val;
+                }
+                let cube_vlos = sum_mv / sum_m;
+                let exact_cell_vlos = ((ix as f64 / (n_grid - 1) as f64) * 2.0 - 1.0) * 1200.0;
+                assert!(
+                    (cube_vlos - exact_cell_vlos).abs() <= 0.5 * q_step_v + 1e-2,
+                    "pixel ({ix},{iy}): cube v_los={cube_vlos:.2} vs exact cell={exact_cell_vlos:.2} (0.5*u8 step={:.2})",
+                    0.5 * q_step_v
+                );
+                if (4..(n - 4)).contains(&ix) && (4..(n - 4)).contains(&iy) {
+                    let ref_vlos = ref_map.values[iy * n + ix] as f64;
+                    assert!(
+                        (cube_vlos - ref_vlos).abs() <= q_step_v + 1.0,
+                        "interior pixel ({ix},{iy}): cube v_los={cube_vlos:.2} vs render_field_map={ref_vlos:.2} (u8 step={q_step_v:.2})"
+                    );
+                }
+            }
         }
     }
 }

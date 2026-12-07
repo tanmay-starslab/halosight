@@ -76,9 +76,65 @@ export const MAX_HOSTED_VIZ_DIM = 512;
 export const MAX_HOSTED_VIZ_GUNZIP_BYTES = 128 * 1024 * 1024;
 
 const manifestCache = new Map<string, Promise<HostedVizManifest>>();
+const resolvedManifestCache = new Map<string, HostedVizManifest>();
 
 export function clearHostedVizManifestCache(): void {
   manifestCache.clear();
+  resolvedManifestCache.clear();
+}
+
+/**
+ * Axis-to-velocity-cube mapping matching `ProjectionCamera::from_view_name` (`right × up = +los`):
+ * - `xy`: `los = +z` -> `+vz`, `sigvz`
+ * - `xz`: `los = -y` -> `-vy`, `sigvy`
+ * - `yz`: `los = +x` -> `+vx`, `sigvx`
+ */
+export function hostedAxisVelocityFields(axis: Map2DAxisId): {
+  velKey: 'vx' | 'vy' | 'vz';
+  sigKey: 'sigvx' | 'sigvy' | 'sigvz';
+  sign: 1 | -1;
+} {
+  if (axis === 'xz') return { velKey: 'vy', sigKey: 'sigvy', sign: -1 };
+  if (axis === 'yz') return { velKey: 'vx', sigKey: 'sigvx', sign: 1 };
+  return { velKey: 'vz', sigKey: 'sigvz', sign: 1 };
+}
+
+function manifestHasAllFields(m: HostedVizManifest, fieldKeys: readonly string[]): boolean {
+  for (const fk of fieldKeys) {
+    const entry = m.gas?.fields?.[fk];
+    if (!entry?.cubes) return false;
+    const hasCube = m.gas.levels.some((lk) => {
+      const lvl = m.levels?.[lk];
+      const spec = entry.cubes[lk];
+      return Boolean(lvl && (spec?.gz?.path || spec?.webp?.paths?.length));
+    });
+    if (!hasCube) return false;
+  }
+  return true;
+}
+
+/** Synchronous check against the already-loaded manifest cache (returns false if not loaded yet). */
+export function peekHostedManifestHasFields(obj: CosmicObject, fieldKeys: readonly string[]): boolean {
+  if (!hasHostedVizPack(obj) || !obj.vizManifestUrl) return false;
+  const m = resolvedManifestCache.get(obj.vizManifestUrl);
+  if (!m) return false;
+  return manifestHasAllFields(m, fieldKeys);
+}
+
+/** Check whether `obj`'s hosted `manifest_v2.json` lists usable cubes for all `fieldKeys`. */
+export async function hasHostedManifestFields(
+  obj: CosmicObject,
+  fieldKeys: readonly string[],
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!hasHostedVizPack(obj) || !obj.vizManifestUrl) return false;
+  try {
+    const m = await loadManifest(obj.vizManifestUrl, signal);
+    validateHostedManifestGalaxy(m, obj);
+    return manifestHasAllFields(m, fieldKeys);
+  } catch {
+    return false;
+  }
 }
 
 function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManifest> {
@@ -99,6 +155,7 @@ function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManife
         }
       }
       if (!m?.gas?.fields || !Array.isArray(m.gas.levels) || !m.levels) throw new Error('manifest has no gas cubes');
+      resolvedManifestCache.set(url, m);
       return m;
     })();
     task.catch(() => manifestCache.delete(url));
@@ -404,8 +461,11 @@ export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, si
   validateHostedManifestGalaxy(m, obj);
   const fieldEntry = m.gas.fields[fieldKey];
   const fieldEncoding = fieldEntry?.encoding ?? m.encoding?.type ?? 'log10-u8';
-  if (fieldEntry && fieldEncoding !== 'log10-u8' && fieldEncoding !== 'log') {
-    throw new Error(`hosted ${fieldKey} cube has unsupported encoding '${fieldEncoding}' (expected log10-u8)`);
+  const isLinearEncoding = fieldEncoding === 'linear' || fieldEncoding === 'linear-u8';
+  if (fieldEntry && !isLinearEncoding && fieldEncoding !== 'log10-u8' && fieldEncoding !== 'log') {
+    throw new Error(
+      `hosted ${fieldKey} cube has unsupported encoding '${fieldEncoding}' (expected log10-u8 or linear)`,
+    );
   }
   const fieldCubes = fieldEntry?.cubes;
   let chosenIdx = -1;
@@ -486,6 +546,7 @@ export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, si
     source: 'hf-cloud',
     // Hosted tng50-viz/2 packs on Hugging Face are precomputed with CLOUDY c17.03 / FG11.
     ionizationModel: 'c17-fg11',
+    isLinear: isLinearEncoding,
   };
   hostedCubeFrame.set(cube, rows);
   return cube;
