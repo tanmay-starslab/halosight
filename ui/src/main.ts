@@ -90,7 +90,7 @@ import {
   VALID_FIELD_IDS,
   type TauriListenerBag,
 } from './lib/mainLifecycleGuards';
-import { isResearchOnlyShortcut } from './lib/controlRules';
+import { isResearchOnlyNativeMenuAction, isResearchOnlyShortcut } from './lib/controlRules';
 import {
   buildMainWindowUrl,
   buildWorkspaceUrl,
@@ -6001,6 +6001,9 @@ function bootstrap(): () => void {
     const handleNativeMenuAction = (actionId: string) => {
       header.closeMenu(false);
       const cur = store.get();
+      if (cur.uiMode === 'explorer' && isResearchOnlyNativeMenuAction(actionId)) {
+        return;
+      }
       switch (actionId) {
         case 'menu:open-hdf5':
           void hdf5Modal.open();

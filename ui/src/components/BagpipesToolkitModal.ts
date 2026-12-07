@@ -797,9 +797,14 @@ export class BagpipesToolkitModal {
           this.syncUploadUi();
           this.redrawActiveTab();
           break;
-        case 'export-python':
-          this.downloadTextFile('run_bagpipes.py', this.data?.python_script ?? '', 'text/x-python');
+        case 'export-python': {
+          const scriptText =
+            this.activeEngineMode === 'upstream' && this.upstreamResult?.reproducible_script
+              ? this.upstreamResult.reproducible_script
+              : (this.data?.python_script ?? '');
+          this.downloadTextFile('run_bagpipes.py', scriptText, 'text/x-python');
           break;
+        }
         case 'export-csv':
           this.exportCsv();
           break;
@@ -1065,7 +1070,7 @@ export class BagpipesToolkitModal {
         log_z_zsun: [-2.0, 0.4],
       },
       sfhModel: this.params.sfhKind === 'delayed_tau' ? 'delayed' : 'exponential',
-      dustLaw: this.params.dustLaw,
+      dustLaw: this.params.dustLaw === 'salim' ? 'Salim' : 'Calzetti',
     });
     if (res.ok && res.engine_mode === 'upstream') {
       this.upstreamResult = res;
@@ -1113,6 +1118,26 @@ export class BagpipesToolkitModal {
   }
 
   private exportCsv(): void {
+    if (this.activeEngineMode === 'upstream' && this.upstreamResult?.obs_residuals?.length) {
+      exportToolkitCsv(
+        `bagpipes_${this.preset}_upstream_photometry.csv`,
+        ['band', 'lambda_eff_um', 'flux_obs_ujy', 'flux_err_ujy', 'flux_model_ujy', 'residual_sigma', 'source'],
+        this.upstreamResult.obs_residuals.map((p) => [
+          p.label,
+          p.wave_um,
+          p.obs_ujy,
+          p.err_ujy,
+          p.model_ujy,
+          p.residual_sigma,
+          'upstream_bagpipes',
+        ]),
+      );
+      this.opts.onNotify?.(
+        'Exported Upstream Bagpipes CSV',
+        `${this.upstreamResult.obs_residuals.length} bands`,
+      );
+      return;
+    }
     if (!this.data) return;
     exportToolkitCsv(
       `bagpipes_${this.preset}_photometry.csv`,
@@ -1662,7 +1687,10 @@ export class BagpipesToolkitModal {
   }
 
   private async copyScript(): Promise<void> {
-    const text = this.data?.python_script ?? '';
+    const text =
+      this.activeEngineMode === 'upstream' && this.upstreamResult?.reproducible_script
+        ? this.upstreamResult.reproducible_script
+        : (this.data?.python_script ?? '');
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);

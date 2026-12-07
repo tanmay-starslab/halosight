@@ -16,6 +16,7 @@ import { API_BASE } from '../api/client';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
@@ -452,6 +453,24 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export function dynamicsEnvGroupForEngine(engine: DynamicsEngineId): string | null {
+  switch (engine) {
+    case 'galpy':
+    case 'gala':
+      return 'dyn';
+    case 'emcee':
+    case 'dynesty':
+    case 'colossus':
+      return 'cgm';
+    case 'galax':
+    case 'halox':
+      return 'jax';
+    case 'agama':
+    default:
+      return null;
+  }
+}
+
 export class UpstreamDynamicsWorkbenchModal {
   public readonly el: HTMLDivElement;
   private readonly opts: UpstreamDynamicsWorkbenchOptions;
@@ -466,6 +485,8 @@ export class UpstreamDynamicsWorkbenchModal {
   private icLoadSummary = 'Using 3 built-in Milky Way benchmark orbits';
   private isRunning = false;
   private isLoadingIc = false;
+  private isInstallingEnv = false;
+  private installProgressNote: string | null = null;
   private runAbort: AbortController | null = null;
   private runReqId = 0;
   private icAbort: AbortController | null = null;
@@ -616,13 +637,16 @@ export class UpstreamDynamicsWorkbenchModal {
     this.renderShell();
   }
 
-  private async fetchStatus(): Promise<void> {
+  private async fetchStatus(forceRefresh = false): Promise<void> {
     this.statusAbort?.abort();
     const ctrl = new AbortController();
     this.statusAbort = ctrl;
     const reqId = ++this.statusReqId;
     try {
-      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/status`, { signal: ctrl.signal });
+      const url = forceRefresh
+        ? `${API_BASE}/api/upstream-dynamics/status?refresh=1`
+        : `${API_BASE}/api/upstream-dynamics/status`;
+      const resp = await fetch(url, { signal: ctrl.signal });
       if (ctrl.signal.aborted || reqId !== this.statusReqId || !this.isOpen()) return;
       if (!resp.ok) return;
       const data = (await resp.json()) as UpstreamDynamicsStatusResponse;
@@ -803,6 +827,44 @@ export class UpstreamDynamicsWorkbenchModal {
     }
   }
 
+  private async installActiveEngineEnv(): Promise<void> {
+    if (this.isInstallingEnv) return;
+    const eng = this.requestState.engine;
+    const envGroup = dynamicsEnvGroupForEngine(eng);
+    this.isInstallingEnv = true;
+    this.errorBanner = null;
+    this.installProgressNote = envGroup
+      ? `Installing managed uv env (${envGroup}) for ${eng}...`
+      : `Installing ${eng}...`;
+    this.renderShell();
+    try {
+      const res = await triggerToolkitEnvInstall({
+        envGroup,
+        backendId: eng,
+        onProgress: (line: string) => {
+          const note = line.slice(0, 96);
+          this.installProgressNote = note;
+          const btn = this.overlay?.querySelector<HTMLButtonElement>('#udw-install-env');
+          if (btn) btn.dataset.tooltip = note;
+        },
+      });
+      if (res.ok) {
+        this.opts.onNotify?.(
+          envGroup ? `Installed managed env (${envGroup})` : `Installed ${eng}`,
+          'Re-probing upstream dynamics libraries...',
+        );
+        await this.fetchStatus(true);
+      } else {
+        this.errorBanner = `Install failed for ${eng}: ${res.error ?? 'Unknown error'}`;
+      }
+    } finally {
+      this.isInstallingEnv = false;
+      this.installProgressNote = null;
+      this.renderShell();
+      this.renderCanvas();
+    }
+  }
+
   private renderShell(): void {
     const panel = this.overlay?.querySelector('.udw-panel') as HTMLDivElement | null;
     if (!panel) return;
@@ -815,7 +877,7 @@ export class UpstreamDynamicsWorkbenchModal {
     const modeBadge = this.resultData
       ? this.resultData.engine_mode === 'upstream'
         ? `<span data-tooltip="Executed natively via installed upstream Python package" style="padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:0.04em;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(52,211,153,0.42);">UPSTREAM ${escapeHtml(this.resultData.engine_requested.toUpperCase())} ${escapeHtml(this.resultData.upstream_version ?? '')}</span>`
-        : `<span data-tooltip="${escapeHtml(this.resultData.fallback_reason ?? 'Built-in symplectic preview engine')}" style="padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:0.04em;background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(251,191,36,0.42);">BUILTIN PREVIEW (${escapeHtml(this.resultData.engine_requested)})</span>`
+        : `<span data-tooltip="${escapeHtml(this.resultData.fallback_reason ?? 'Built-in symplectic Analytical Preview engine')}" style="padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:0.04em;background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(251,191,36,0.42);">Analytical Preview (${escapeHtml(this.resultData.engine_requested)})</span>`
       : `<span data-tooltip="Ready to execute" style="padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(148,163,184,0.14);color:#cbd5e1;border:1px solid rgba(148,163,184,0.28);">STANDBY</span>`;
 
     const libStrip = (this.statusData?.libraries ?? [])
@@ -991,6 +1053,20 @@ export class UpstreamDynamicsWorkbenchModal {
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 18px;border-bottom:1px solid rgba(148,163,184,0.14);background:rgba(9,15,26,0.6);">
         <span style="font-size:11px;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;margin-right:4px;">Probed Environment</span>
         ${libStrip || '<span style="font-size:11px;color:#94a3b8;">Probing Python packages...</span>'}
+        ${(() => {
+          const activeLib = this.statusData?.libraries.find((l) => l.name === this.requestState.engine);
+          if (activeLib?.installed) return '';
+          const grp = dynamicsEnvGroupForEngine(this.requestState.engine);
+          const label = this.isInstallingEnv
+            ? (this.installProgressNote ?? 'Installing...')
+            : grp
+              ? `Install ${this.requestState.engine} (uv ${grp})`
+              : `Install ${this.requestState.engine}`;
+          const tip = grp
+            ? `One-click uv install of managed '${grp}' environment containing ${this.requestState.engine}`
+            : `Install optional upstream Python package '${this.requestState.engine}'`;
+          return `<button type="button" id="udw-install-env" ${this.isInstallingEnv ? 'disabled' : ''} data-tooltip="${escapeHtml(tip)}" style="margin-left:auto;padding:4px 10px;border-radius:7px;font-size:11px;font-weight:700;cursor:pointer;background:rgba(14,165,233,0.18);color:#bae6fd;border:1px solid rgba(56,189,248,0.45);">${escapeHtml(label)}</button>`;
+        })()}
       </div>
 
       ${
@@ -1104,6 +1180,9 @@ export class UpstreamDynamicsWorkbenchModal {
 
   private bindEvents(panel: HTMLDivElement): void {
     panel.querySelector('#udw-close')?.addEventListener('click', () => this.close());
+    panel.querySelector('#udw-install-env')?.addEventListener('click', () => {
+      void this.installActiveEngineEnv();
+    });
 
     panel.querySelectorAll<HTMLButtonElement>('[data-udw-engine]').forEach((btn) => {
       btn.addEventListener('click', () => {

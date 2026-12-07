@@ -10757,17 +10757,29 @@ mod tests {
         });
         assert_eq!(dirs_major.first(), Some(&v20_18_bin));
 
-        // 4. Chained LTS alias: default -> lts/* -> lts/jod -> v22.14.0.
+        // 4. Chained LTS alias: default -> lts_current -> lts/jod -> v22.14.0 (cross-platform),
+        //    plus POSIX nvm's literal `lts/*` filename on Unix (`*` is illegal in Windows paths).
         let lts_dir = alias_dir.join("lts");
         std::fs::create_dir_all(&lts_dir).unwrap();
-        std::fs::write(alias_dir.join("default"), "lts/*\n").unwrap();
-        std::fs::write(lts_dir.join("*"), "lts/jod\n").unwrap();
+        std::fs::write(alias_dir.join("default"), "lts_current\n").unwrap();
+        std::fs::write(alias_dir.join("lts_current"), "lts/jod\n").unwrap();
         std::fs::write(lts_dir.join("jod"), "v22.14.0\n").unwrap();
         let dirs_lts = node_version_manager_dirs(&CliFallbackEnv {
             home: Some(&root),
             ..CliFallbackEnv::default()
         });
         assert_eq!(dirs_lts.first(), Some(&v22_14_bin));
+
+        #[cfg(unix)]
+        {
+            std::fs::write(alias_dir.join("default"), "lts/*\n").unwrap();
+            std::fs::write(lts_dir.join("*"), "lts/jod\n").unwrap();
+            let dirs_lts_star = node_version_manager_dirs(&CliFallbackEnv {
+                home: Some(&root),
+                ..CliFallbackEnv::default()
+            });
+            assert_eq!(dirs_lts_star.first(), Some(&v22_14_bin));
+        }
 
         // 5. Alias cycle and path traversal fall back safely to newest installed version.
         std::fs::write(alias_dir.join("default"), "loop_a\n").unwrap();

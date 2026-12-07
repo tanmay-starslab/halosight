@@ -181,7 +181,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ### Zero-Dependency Python SDK (`python/cgs_client/`)
 
-`CgsClient` exposes **97 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
+`CgsClient` exposes **108 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), managed-env & real-tool lab helpers (`envs_status`, `envs_action`, `cancel_envs_op`, `labs_list`, `lab_run`, `lab_jobs`, `cancel_lab_job`), FITS/spectrum export & two-point raycast helpers (`export_fits_2d`, `export_fits_cube`, `export_spectrum`, `raycast_two_point`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
 ### MCP Server (`scripts/cgs_mcp_server.py`, 56 Tools)
 
@@ -199,15 +199,15 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ---
 
-## 6. Headless CLI (`cgs`) — 31 Subcommands
+## 6. Headless CLI (`cgs`) — 33 Subcommands
 
-`crates/cgs-cli` (`cgs`) provides **15 core/workflow commands** (`serve`, `build-index`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`, `backends`, `cluster`, `orchestrator`, `envs`, `labs`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
+`crates/cgs-cli` (`cgs`) provides **17 core/workflow commands** (`serve`, `build-index`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `survey`, `inspect`, `completions`, `backends`, `cluster`, `orchestrator`, `envs`, `labs`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
-### Core &amp; Workflow Commands (15)
+### Core &amp; Workflow Commands (17)
 
-- `cgs serve`, `cgs build-index`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, `.cgs-idx` Morton brick sidecar builder, Voronoi sightline ray-casting (origin+direction or two-point `--p0`/`--p1`, optional `--out` FITS/ASCII spectrum export), radial statistics, and benchmarks
-- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize`, `cgs completions` — generic 46-toolkit dispatcher, 2D projected field maps (`--deposition`, `--fits-2d`, `--out`), CAMELS suite analysis, `N^3` volume voxelization (`--out` FITS 4.0 cube), and dynamic `bash`/`zsh`/`fish` shell completions
-- `cgs backends`, `cgs cluster`, `cgs orchestrator`, `cgs envs`, `cgs labs` — local Python/native scientific backend probe (`--refresh`, `--json`), host &amp; Slurm HPC cluster status (`--json`), Agent Orchestrator workflow DAG templates (`--json`), managed uv environment lifecycle (`status`, `install`, `update`, `repair`, `remove`, `clear-cache`), and manifest-backed real-tool labs (`list`, `inspect`, `run`, `jobs`, `job`)
+- `cgs serve`, `cgs build-index`, `cgs inspect`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, `.cgs-idx` Morton brick sidecar builder, fast snapshot inspection (`--json`), Voronoi sightline ray-casting (origin+direction or two-point `--p0`/`--p1`, `--model`, `--absorbers`, optional `--out` FITS/ASCII spectrum export), radial statistics (`--model`), and benchmarks
+- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize`, `cgs survey`, `cgs completions` — generic 46-toolkit dispatcher (`--status`, `--upstream`, `--payload`), 2D projected field maps (`--deposition`, `--fits-2d`, `--out`), CAMELS suite analysis, `N^3` volume voxelization (all physical/ion/`SB_*` fields, `--model`, `--center`, `--out` FITS 4.0 cube), Monte Carlo sightline surveys &amp; SPICE absorber catalogs (`--absorbers`, `--csv`, `--out`), and dynamic `bash`/`zsh`/`fish` shell completions
+- `cgs backends`, `cgs cluster`, `cgs orchestrator`, `cgs envs`, `cgs labs` — local Python/native scientific backend probe &amp; mode control (`--refresh`, `--set`, `--reset`, `--json`), host &amp; Slurm HPC cluster status (`--json`), Agent Orchestrator workflow DAG templates (`--json`), managed uv environment lifecycle (`status`, `install`, `update`, `repair`, `remove`, `clear-cache`), and manifest-backed real-tool labs (`list`, `inspect`, `run`, `jobs`, `job`)
 
 ```bash
 # Start workstation server

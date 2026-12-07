@@ -7,6 +7,7 @@
 //!   derived bias $b_g(z)$ and satellite fraction $f_{\mathrm{sat}}$, and canonical
 //!   `run_halotools.py` + BibTeX exporters.
 
+use crate::backends_api::BackendExecutionMode;
 use crate::cosmo_igm_upstream::{probe_managed_packages, run_upstream_cosmo_igm_worker_value};
 use crate::AppState;
 use axum::{
@@ -124,14 +125,23 @@ pub async fn halotools_run_handler(
     State(state): State<AppState>,
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let prefer_upstream = raw
-        .get("prefer_upstream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || raw
-            .get("engine_mode")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("upstream"));
+    let backend_pref = match state.backends.mode_for("halotools") {
+        BackendExecutionMode::Auto => state.backends.mode_for("halomod"),
+        other => other,
+    };
+    let prefer_upstream = match backend_pref {
+        BackendExecutionMode::Preview => false,
+        BackendExecutionMode::Upstream => true,
+        BackendExecutionMode::Auto => {
+            raw.get("prefer_upstream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || raw
+                    .get("engine_mode")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("upstream"))
+        }
+    };
     let uploaded_rows = raw.get("uploaded_rows").cloned();
 
     let req = match resolve_halotools_request(raw) {
@@ -225,7 +235,20 @@ pub async fn halotools_run_handler(
                 {
                     payload.uploaded_results = up_rows;
                 }
+                payload.engine_mode = "upstream".to_string();
                 payload.engine_used = format!("upstream_{pkg} ({ver})");
+            } else if backend_pref == BackendExecutionMode::Upstream {
+                let err_msg = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(
+                        "Backend execution mode for halotools is set to 'upstream', but upstream halotools/halomod execution failed or is not installed. Install the managed 'dyn' environment or switch mode to 'auto' or 'preview'.",
+                    );
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": err_msg })),
+                )
+                    .into_response();
             }
         }
     }
@@ -436,6 +459,80 @@ mod tests {
                 .unwrap();
             let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
             assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_halotools_honors_backend_execution_mode_and_engine_mode() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-halotools-mode");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // Preview mode must force analytical_preview even when prefer_upstream=true
+        let set_preview = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "halotools", "mode": "preview" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(set_preview).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let run_preview = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/halotools/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset": "boss_cmass", "prefer_upstream": true }).to_string(),
+            ))
+            .unwrap();
+        let resp_preview = app.clone().oneshot(run_preview).await.unwrap();
+        assert_eq!(resp_preview.status(), StatusCode::OK);
+        let val_preview: serde_json::Value = serde_json::from_slice(
+            &resp_preview.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(val_preview["engine_mode"], "analytical_preview");
+
+        // Upstream mode must return 200 with engine_mode=="upstream" or 503 when unavailable
+        let set_upstream = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "halotools", "mode": "upstream" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(set_upstream).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let run_upstream = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/halotools/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset": "boss_cmass" }).to_string(),
+            ))
+            .unwrap();
+        let resp_upstream = app.oneshot(run_upstream).await.unwrap();
+        let status_up = resp_upstream.status();
+        let val_up: serde_json::Value = serde_json::from_slice(
+            &resp_upstream.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        if status_up == StatusCode::OK {
+            assert_eq!(val_up["engine_mode"], "upstream");
+        } else {
+            assert_eq!(status_up, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(val_up["error"].as_str().is_some());
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -456,3 +456,74 @@ def test_non_dict_http_body_and_invalid_id_in_stdio_exception() -> None:
     assert resp is not None
     assert resp["result"]["isError"] is False
     assert resp["result"]["structuredContent"] == {"result": ["ok"]}
+
+
+def test_raycast_two_point_populates_full_synthesis_config_and_validates() -> None:
+    """Regression test: POST /api/raycast requires all SynthesisConfig fields when 'synthesis' is sent."""
+    mock_http = _MockHttpClient(
+        {
+            ("POST", "http://127.0.0.1:8790/api/raycast"): (
+                200,
+                {"source": "demo", "spectra": []},
+            ),
+        }
+    )
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=mock_http)
+
+    ok = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_raycast_two_point",
+                "arguments": {"p0_kpc": [-100.0, 20.0, 0.0], "p1_kpc": [100.0, 20.0, 0.0]},
+            },
+        }
+    )
+    assert ok is not None and ok["result"]["isError"] is False
+    sent = mock_http.calls[-1][2]
+    assert sent is not None
+    assert sent["ray"] == {
+        "origin_kpc": [-100.0, 20.0, 0.0],
+        "direction": [1.0, 0.0, 0.0],
+        "length_kpc": 200.0,
+    }
+    synth = sent["synthesis"]
+    for required_key in (
+        "v_min_kms",
+        "v_max_kms",
+        "num_pixels",
+        "b_turb_kms",
+        "resolving_power",
+        "snr",
+        "noise_seed",
+        "run_voigt_fit",
+    ):
+        assert required_key in synth, f"missing required SynthesisConfig field {required_key}"
+    assert synth["snr"] == 30.0
+    assert synth["run_voigt_fit"] is False
+
+    # Invalid snr / redshift rejected with JSONRPC_INVALID_PARAMS
+    for bad_args in (
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "snr": -5.0},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "snr": True},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "redshift": -0.1},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "redshift": float("nan")},
+    ):
+        err = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "halosight_raycast_two_point", "arguments": bad_args},
+            }
+        )
+        assert err is not None and err["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+
+def test_grizli_mcp_tool_exposes_upstream_beams_fits_path() -> None:
+    tool = mcp.BRIDGE_TOOL_SPECS["halosight_grizli_run"]
+    props = tool["input_schema"]["properties"]
+    assert "beams_fits_path" in props
+    assert "upstream grizli" in tool["description"].lower()

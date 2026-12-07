@@ -1026,6 +1026,87 @@ fn should_open_external_url_from_navigation(
     in_popout_window || in_docs_view
 }
 
+/// Only allow pop-out window creation (`window.open` / `target=_blank`) for the desktop app's own
+/// origin, the exact running embedded server loopback port, or (in debug builds) the Vite dev server.
+fn should_allow_new_window(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool {
+    is_desktop_or_server_origin(url, server_port, dev)
+}
+
+/// Pop-out windows start on `about:blank` when created via `NewWindowResponse::Create` and may
+/// navigate only to the desktop app or its exact embedded server origin.
+fn should_allow_popout_navigation(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool {
+    url.as_str() == "about:blank" || is_desktop_or_server_origin(url, server_port, dev)
+}
+
+type DesktopNewWindowHandler = Box<
+    dyn Fn(
+            tauri::Url,
+            tauri::webview::NewWindowFeatures,
+        ) -> tauri::webview::NewWindowResponse<tauri::Wry>
+        + Send
+        + 'static,
+>;
+
+/// Builds a recursive `on_new_window` handler shared by `"main"` and every spawned
+/// `"main-created-*"` pop-out so nested pop-outs work and are scoped to the exact embedded server
+/// port (plus Vite `devUrl` in debug builds).
+fn build_new_window_handler(
+    app_handle: tauri::AppHandle<tauri::Wry>,
+    counter: Arc<AtomicU64>,
+) -> DesktopNewWindowHandler {
+    Box::new(move |url, features| {
+        let port = embedded_server_port(&app_handle);
+        if !should_allow_new_window(&url, port, cfg!(debug_assertions)) {
+            return tauri::webview::NewWindowResponse::Deny;
+        }
+        let label = loop {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("main-created-{n}");
+            if app_handle.get_webview_window(&candidate).is_none() {
+                break candidate;
+            }
+        };
+        let initial_url =
+            tauri::WebviewUrl::External("about:blank".parse().expect("about:blank is a valid URL"));
+        let nested_handler = build_new_window_handler(app_handle.clone(), Arc::clone(&counter));
+        let builder = tauri::WebviewWindowBuilder::new(&app_handle, label, initial_url)
+            .window_features(features)
+            .on_document_title_changed(|window, title| {
+                let _ = window.set_title(&title);
+            })
+            .on_new_window(nested_handler)
+            .title(url.as_str());
+        match builder.build() {
+            Ok(window) => tauri::webview::NewWindowResponse::Create { window },
+            Err(err) => {
+                eprintln!("HaloSight desktop warning: failed to create pop-out window: {err}");
+                tauri::webview::NewWindowResponse::Deny
+            }
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn decide_permission_response(
+    kind: tauri::webview::PermissionKind,
+    current_url: Option<&tauri::Url>,
+    server_port: Option<u16>,
+    dev: bool,
+) -> tauri::webview::PermissionResponse {
+    use tauri::webview::{PermissionKind, PermissionResponse};
+    match kind {
+        // wry grants an audio+video request if any kind returns Allow, so deny the microphone explicitly.
+        PermissionKind::Microphone => PermissionResponse::Deny,
+        PermissionKind::Camera
+            if current_url.is_some_and(|u| is_app_origin(u, server_port, dev)) =>
+        {
+            PermissionResponse::Allow
+        }
+        PermissionKind::Camera => PermissionResponse::Deny,
+        _ => PermissionResponse::Default,
+    }
+}
+
 #[derive(Clone)]
 struct DesktopRuntimeCleanup {
     exit_requested: Arc<AtomicBool>,
@@ -1107,7 +1188,8 @@ fn main() {
                         let _ = webview.opener().open_url(url.as_str(), None::<&str>);
                         return false;
                     }
-                    true
+                    webview.label() == "main"
+                        || should_allow_popout_navigation(url, port, cfg!(debug_assertions))
                 })
                 .build(),
         );
@@ -1118,20 +1200,13 @@ fn main() {
     // grants every camera/microphone request from any origin or frame. Windows keeps WebView2's native prompt.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let app = app.on_permission_request(|webview, kind| {
-        use tauri::webview::{PermissionKind, PermissionResponse};
-        match kind {
-            // wry grants an audio+video request if any kind returns Allow, so deny the microphone explicitly.
-            PermissionKind::Microphone => PermissionResponse::Deny,
-            PermissionKind::Camera
-                if webview.url().is_ok_and(|u| {
-                    is_app_origin(&u, embedded_server_port(&webview), cfg!(debug_assertions))
-                }) =>
-            {
-                PermissionResponse::Allow
-            }
-            PermissionKind::Camera => PermissionResponse::Deny,
-            _ => PermissionResponse::Default,
-        }
+        let current_url = webview.url().ok();
+        decide_permission_response(
+            kind,
+            current_url.as_ref(),
+            embedded_server_port(&webview),
+            cfg!(debug_assertions),
+        )
     });
 
     let app = app
@@ -1144,6 +1219,16 @@ fn main() {
             desktop_update_install
         ])
         .setup(move |app| {
+            let new_window_counter = Arc::new(AtomicU64::new(1));
+            if let Some(main_cfg) = app.config().app.windows.first().cloned() {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?
+                    .on_new_window(build_new_window_handler(
+                        app.handle().clone(),
+                        Arc::clone(&new_window_counter),
+                    ))
+                    .build()?;
+            }
+
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| {
@@ -1635,6 +1720,8 @@ mod tests {
         assert_eq!(
             popout["permissions"],
             serde_json::json!([
+                "core:event:allow-listen",
+                "core:event:allow-unlisten",
                 "allow-get-embedded-server-config",
                 { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
             ])
@@ -1732,8 +1819,24 @@ mod tests {
                 &tauri::ipc::Origin::Local
             )
             .is_some());
+        assert!(authority
+            .resolve_access(
+                "plugin:event|listen",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "plugin:event|unlisten",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
 
-        // Remote origins must never access any custom IPC command or opener plugin.
+        // Remote origins must never access any custom IPC command, event, or opener plugin.
         let remote = tauri::ipc::Origin::Remote {
             url: tauri::Url::parse("https://evil.example/").expect("url"),
         };
@@ -1749,6 +1852,109 @@ mod tests {
         assert!(authority
             .resolve_access("plugin:opener|open_url", "main-created-1", "main-created-1", &remote)
             .is_none());
+        assert!(authority
+            .resolve_access("plugin:event|listen", "main-created-1", "main-created-1", &remote)
+            .is_none());
+    }
+
+    #[test]
+    fn test_new_window_and_popout_navigation_scope() {
+        let u = |s: &str| tauri::Url::parse(s).expect("url");
+
+        // Release builds allow app origins and the exact embedded server port only.
+        assert!(should_allow_new_window(&u("tauri://localhost/?workspace=spectra&popout=1"), Some(49152), false));
+        assert!(should_allow_new_window(&u("http://tauri.localhost/?toolkit=phoebe"), Some(49152), false));
+        assert!(should_allow_new_window(&u("http://127.0.0.1:49152/docs/?desktop=1"), Some(49152), false));
+        assert!(!should_allow_new_window(&u("http://127.0.0.1:49153/docs/?desktop=1"), Some(49152), false));
+        assert!(!should_allow_new_window(&u("http://127.0.0.1:49152/docs/?desktop=1"), None, false));
+        assert!(!should_allow_new_window(&u("http://localhost:5173/?workspace=spectra&popout=1"), Some(49152), false));
+        assert!(!should_allow_new_window(&u("https://github.com/tanmay-starslab/halosight"), Some(49152), false));
+        assert!(!should_allow_new_window(&u("file:///etc/passwd"), Some(49152), false));
+
+        // Debug builds also allow the Vite devUrl (localhost:5173), but no other localhost port.
+        assert!(should_allow_new_window(&u("http://localhost:5173/?workspace=spectra&popout=1"), Some(49152), true));
+        assert!(!should_allow_new_window(&u("http://localhost:5174/?workspace=spectra&popout=1"), Some(49152), true));
+
+        // Pop-out navigation allows initial about:blank + exact app/server origins only.
+        assert!(should_allow_popout_navigation(&u("about:blank"), Some(49152), false));
+        assert!(should_allow_popout_navigation(&u("http://127.0.0.1:49152/portals/unified3d/index.html"), Some(49152), false));
+        assert!(!should_allow_popout_navigation(&u("http://127.0.0.1:9999/"), Some(49152), false));
+        assert!(!should_allow_popout_navigation(&u("http://localhost:5173/"), Some(49152), false));
+        assert!(should_allow_popout_navigation(&u("http://localhost:5173/"), Some(49152), true));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_permission_request_grants_camera_only_for_app_origin_and_denies_mic() {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+
+        let app_url = tauri::Url::parse("tauri://localhost/").unwrap();
+        let server_url = tauri::Url::parse("http://127.0.0.1:41234/portals/unified3d/index.html").unwrap();
+        let other_port_url = tauri::Url::parse("http://127.0.0.1:41235/").unwrap();
+        let external_url = tauri::Url::parse("https://openrouter.ai/auth").unwrap();
+
+        assert_eq!(
+            decide_permission_response(PermissionKind::Camera, Some(&app_url), Some(41234), false),
+            PermissionResponse::Allow
+        );
+        assert_eq!(
+            decide_permission_response(PermissionKind::Camera, Some(&server_url), Some(41234), false),
+            PermissionResponse::Allow
+        );
+        assert_eq!(
+            decide_permission_response(PermissionKind::Camera, Some(&other_port_url), Some(41234), false),
+            PermissionResponse::Deny
+        );
+        assert_eq!(
+            decide_permission_response(PermissionKind::Camera, Some(&external_url), Some(41234), false),
+            PermissionResponse::Deny
+        );
+        assert_eq!(
+            decide_permission_response(PermissionKind::Camera, None, Some(41234), false),
+            PermissionResponse::Deny
+        );
+        // Microphone is always denied even on app origins.
+        assert_eq!(
+            decide_permission_response(PermissionKind::Microphone, Some(&app_url), Some(41234), false),
+            PermissionResponse::Deny
+        );
+        assert_eq!(
+            decide_permission_response(PermissionKind::Geolocation, Some(&app_url), Some(41234), false),
+            PermissionResponse::Default
+        );
+    }
+
+    #[test]
+    fn test_native_menu_action_ids_match_ui_handler() {
+        use std::collections::BTreeSet;
+
+        let rust_src = include_str!("main.rs");
+        let ui_src = include_str!("../../ui/src/main.ts");
+
+        let mut rust_ids = BTreeSet::new();
+        for segment in rust_src.split("MenuItemBuilder::with_id(\"").skip(1) {
+            if let Some(id) = segment.split('"').next() {
+                if id.starts_with("menu:") {
+                    rust_ids.insert(id.to_string());
+                }
+            }
+        }
+
+        let mut ui_ids = BTreeSet::new();
+        for segment in ui_src.split("case 'menu:").skip(1) {
+            if let Some(rest) = segment.split('\'').next() {
+                ui_ids.insert(format!("menu:{rest}"));
+            }
+        }
+
+        assert!(
+            !rust_ids.is_empty(),
+            "expected native menu action IDs in src-tauri/src/main.rs"
+        );
+        assert_eq!(
+            rust_ids, ui_ids,
+            "native OS menu IDs in src-tauri/src/main.rs must match handleNativeMenuAction in ui/src/main.ts"
+        );
     }
 
     #[test]
