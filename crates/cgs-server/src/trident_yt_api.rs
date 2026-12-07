@@ -62,7 +62,7 @@ fn fallback_native_only_status() -> TridentYtEngineStatus {
         salsa_available: false,
         salsa_version: None,
         external_bridge_ready: false,
-        install_command: "pip install yt trident salsa".to_string(),
+        install_command: "pip install yt trident astro-salsa".to_string(),
     }
 }
 
@@ -98,14 +98,16 @@ pub async fn detect_local_engine_status_for_python_async(
     isolated: bool,
 ) -> TridentYtEngineStatus {
     const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
-def pkg_ver(name):
+def pkg_ver(name, dist_name=None):
     if iu.find_spec(name) is None:
         return None
-    try:
-        return md.version(name)
-    except Exception:
-        return "installed"
-print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_ver("trident"), "salsa": pkg_ver("salsa")}))"#;
+    for cand in ((dist_name, name) if dist_name else (name,)):
+        try:
+            return md.version(cand)
+        except Exception:
+            continue
+    return "installed"
+print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_ver("trident"), "salsa": pkg_ver("salsa", "astro-salsa")}))"#;
 
     let args: &[&str] = if isolated {
         &["-I", "-c", PROBE_CODE]
@@ -403,6 +405,10 @@ echo '{"python":"/custom/bin/fake_cgm_python","yt":"4.4.0","trident":"1.4.2","sa
                 super::detect_local_engine_status_for_python_async(fake_py.to_str().unwrap(), true)
                     .await;
             assert!(!iso_status.external_bridge_ready);
+            assert_eq!(
+                super::fallback_native_only_status().install_command,
+                "pip install yt trident astro-salsa"
+            );
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

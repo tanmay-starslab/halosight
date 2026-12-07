@@ -441,10 +441,16 @@ fn validate_run_step_request(req: &RunStepRequest) -> Result<(), String> {
             if err.len() != req.wave_a.len() {
                 return Err("`err` must match `wave_a` length".to_string());
             }
+            if !err.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return Err("`err` values must be finite and non-negative".to_string());
+            }
         }
         if let Some(ref cont) = req.continuum {
             if cont.len() != req.wave_a.len() {
                 return Err("`continuum` must match `wave_a` length".to_string());
+            }
+            if !cont.iter().all(|v| v.is_finite() && *v > 0.0) {
+                return Err("`continuum` values must be finite and positive".to_string());
             }
         }
         if !req.wave_a.iter().all(|v| v.is_finite() && *v > 0.0) {
@@ -1299,6 +1305,22 @@ mod tests {
         let mut bad_b = base.clone();
         bad_b.b_kms = Some(0.1);
         assert!(super::validate_run_step_request(&bad_b).is_err());
+
+        let mut bad_err_neg = base.clone();
+        bad_err_neg.err = Some(vec![0.05, -0.01, 0.05, 0.05]);
+        assert!(super::validate_run_step_request(&bad_err_neg).is_err());
+
+        let mut bad_err_nan = base.clone();
+        bad_err_nan.err = Some(vec![0.05, f64::NAN, 0.05, 0.05]);
+        assert!(super::validate_run_step_request(&bad_err_nan).is_err());
+
+        let mut bad_cont_zero = base.clone();
+        bad_cont_zero.continuum = Some(vec![1.0, 0.0, 1.0, 1.0]);
+        assert!(super::validate_run_step_request(&bad_cont_zero).is_err());
+
+        let mut bad_cont_inf = base.clone();
+        bad_cont_inf.continuum = Some(vec![1.0, f64::INFINITY, 1.0, 1.0]);
+        assert!(super::validate_run_step_request(&bad_cont_inf).is_err());
     }
 
     #[test]

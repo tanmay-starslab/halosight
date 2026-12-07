@@ -1032,7 +1032,7 @@ def _extract_arrays(
     raw_cont = payload.get("continuum")
     if raw_cont is not None and len(raw_cont) == wave.size:
         cont = np.asarray(raw_cont, dtype=np.float64)
-        if not np.all(np.isfinite(cont)):
+        if not np.all(np.isfinite(cont) & (cont > 0)):
             cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err)
     else:
         cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err)

@@ -3035,6 +3035,9 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "log_nhi_threshold",
             "galaxy_population",
             "n_cgm_bins",
+            "prefer_upstream",
+            "engine_mode",
+            "uploaded_rows",
         ]),
         "pynbody-tangos" => Some(&[
             "target_name",

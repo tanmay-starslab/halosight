@@ -27,6 +27,7 @@ import {
   hasOpenMenuOrNonModalDrawer,
   hasOpenModalOverlay,
 } from '../lib/modalOverlayGuard';
+import { isPtyShellTarget } from '../lib/shortcutKeys';
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
 import { settingsStore } from '../state/settings';
 import { isValidScale, store } from '../state/store';
@@ -1887,6 +1888,7 @@ export class FloatingWindowManager {
    */
   handleEscape(ev?: KeyboardEvent): boolean {
     if (ev?.defaultPrevented) return false;
+    if (ev && isPtyShellTarget(ev.target)) return false;
     // Yield to any exclusive modal backdrop, modal dialog, open menu dropdown, or non-modal drawer
     if (hasOpenModalOverlay() || hasOpenMenuOrNonModalDrawer()) {
       return false;
