@@ -817,9 +817,15 @@ export class ProspectorToolkitModal {
     overlay.querySelector('.prospector-btn-export-csv')?.addEventListener('click', () => this.exportCsv());
     overlay.querySelector('.prospector-btn-export-json')?.addEventListener('click', () => this.exportJson());
 
+    const activePyScript = (): string | null =>
+      this.activeEngineMode === 'upstream' && this.upstreamResult?.reproducible_script
+        ? this.upstreamResult.reproducible_script
+        : (this.result?.run_prospector_py ?? null);
+
     const copyPy = (): void => {
-      if (!this.result) return;
-      void copyTextToClipboard(this.result.run_prospector_py).then((ok) => {
+      const pyText = activePyScript();
+      if (!pyText) return;
+      void copyTextToClipboard(pyText).then((ok) => {
         if (ok) {
           this.opts.onNotify?.('Copied run_prospector.py', 'Johnson et al. (2021)');
         } else {
@@ -829,8 +835,9 @@ export class ProspectorToolkitModal {
     };
 
     const downloadPy = (): void => {
-      if (!this.result) return;
-      const blob = new Blob([this.result.run_prospector_py], { type: 'text/x-python' });
+      const pyText = activePyScript();
+      if (!pyText) return;
+      const blob = new Blob([pyText], { type: 'text/x-python' });
       triggerBlobDownload(blob, `run_prospector_z${this.config.redshift.toFixed(2)}.py`);
       this.opts.onNotify?.('Downloaded run_prospector.py');
     };
@@ -1612,6 +1619,26 @@ export class ProspectorToolkitModal {
   }
 
   private exportCsv(): void {
+    if (this.activeEngineMode === 'upstream' && this.upstreamResult?.obs_residuals?.length) {
+      exportToolkitCsv(
+        `prospector_${this.activePreset}_upstream_photometry.csv`,
+        ['band', 'lambda_eff_um', 'flux_obs_ujy', 'flux_err_ujy', 'flux_model_ujy', 'residual_sigma', 'source'],
+        this.upstreamResult.obs_residuals.map((p) => [
+          p.label,
+          p.wave_um,
+          p.obs_ujy,
+          p.err_ujy,
+          p.model_ujy,
+          p.residual_sigma,
+          'upstream_prospector',
+        ]),
+      );
+      this.opts.onNotify?.(
+        'Exported Upstream Prospector CSV',
+        `${this.upstreamResult.obs_residuals.length} bands`,
+      );
+      return;
+    }
     if (!this.result) return;
     exportToolkitCsv(
       `prospector_${this.activePreset}_photometry.csv`,

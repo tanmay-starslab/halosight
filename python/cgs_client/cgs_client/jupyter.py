@@ -432,8 +432,12 @@ def _infer_response_title(data: Mapping[str, Any], endpoint: str | None = None) 
             return "HaloSight Object Catalog"
         if ep.startswith("/api/ray"):
             return "HaloSight Sightline & Spectra"
-        if ep.startswith("/api/profiles"):
+        if ep.startswith("/api/profiles") or ep.startswith("/api/analysis/radial-profiles"):
             return "HaloSight Radial Profiles"
+        if ep.startswith("/api/envs"):
+            return "HaloSight Managed Environments"
+        if ep.startswith("/api/labs"):
+            return "HaloSight Real-Tool Labs"
         if ep.startswith("/api/voigt"):
             return "HaloSight Voigt Fit"
         if ep.startswith("/api/toolkits/"):

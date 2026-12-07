@@ -316,6 +316,18 @@ def validate_toolkit_id(toolkit_id: str) -> str:
     return toolkit_id
 
 
+def _validate_safe_id(value: str, name: str = "task_id") -> str:
+    """Validate that an identifier is path-safe (`[A-Za-z0-9._-]+`, no `..`)."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or ".." in value
+        or not _TASK_ID_RE.fullmatch(value)
+    ):
+        raise ValueError(f"Invalid {name} {value!r}")
+    return value
+
+
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Block cross-origin or scheme-changing redirects to prevent Bearer token leaks."""
 
@@ -1227,6 +1239,74 @@ class CgsClient:
             return self._request_json("POST", "/api/ray/cast", body, binary=True)
         return self._request_json("POST", "/api/ray/cast", body)
 
+    def raycast_two_point(
+        self,
+        p0_kpc: Sequence[float],
+        p1_kpc: Sequence[float],
+        *,
+        step_kpc: float | None = None,
+        object_id: str | None = None,
+        scale: str | None = None,
+        suite: str | None = None,
+        box_size: float | None = None,
+        redshift: float | None = None,
+        resolving_power: float | None = 20_000.0,
+        snr: float | None = 30.0,
+        b_turb_kms: float = 5.0,
+        v_min_kms: float = -600.0,
+        v_max_kms: float = 600.0,
+        num_pixels: int = 601,
+        noise_seed: int = 2026,
+        run_voigt_fit: bool = False,
+        model: str | None = None,
+        include_samples: bool = False,
+        binary: bool = False,
+    ) -> dict[str, Any]:
+        """Trace a 2-point 3D sightline from `p0_kpc` to `p1_kpc` via `POST /api/raycast`."""
+        p0 = _validate_vec3(p0_kpc, "p0_kpc")
+        p1 = _validate_vec3(p1_kpc, "p1_kpc")
+        dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        seg_len = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if not math.isfinite(seg_len) or seg_len <= 1e-6:
+            raise ValueError("p0_kpc and p1_kpc must be distinct points (length > 1e-6 kpc)")
+        ray: dict[str, Any] = {
+            "origin_kpc": p0,
+            "direction": [dx / seg_len, dy / seg_len, dz / seg_len],
+            "length_kpc": seg_len,
+        }
+        if step_kpc is not None:
+            ray["step_kpc"] = _validate_finite_float(step_kpc, "step_kpc", min_val=0.0, exclusive_min=True)
+        if redshift is not None:
+            ray["redshift"] = _validate_finite_float(redshift, "redshift", min_val=0.0)
+        synthesis = self._build_synthesis_params(
+            resolving_power=resolving_power,
+            snr=snr,
+            b_turb_kms=b_turb_kms,
+            v_min_kms=v_min_kms,
+            v_max_kms=v_max_kms,
+            num_pixels=num_pixels,
+            noise_seed=noise_seed,
+            run_voigt_fit=run_voigt_fit,
+        )
+        body: dict[str, Any] = {
+            "ray": ray,
+            "synthesis": synthesis,
+            "include_samples": bool(include_samples),
+        }
+        if object_id is not None:
+            body["object_id"] = object_id
+        if scale is not None:
+            body["scale"] = scale
+        if suite is not None:
+            body["suite"] = suite
+        if box_size is not None:
+            body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
+        if model is not None:
+            body["model"] = model
+        if binary:
+            return self._request_json("POST", "/api/raycast", body, binary=True)
+        return self._request_json("POST", "/api/raycast", body)
+
     def radial_profiles(
         self,
         *,
@@ -1648,6 +1728,7 @@ class CgsClient:
         tool_allowlist: Sequence[str] | None = None,
         confirmed: bool = False,
         confirmed_tool: str | None = None,
+        task_id: str | None = None,
         max_steps: int | None = None,
         provider: str | None = None,
         model: str | None = None,
@@ -1664,6 +1745,8 @@ class CgsClient:
             body["tool_allowlist"] = list(tool_allowlist)
         if confirmed_tool is not None:
             body["confirmed_tool"] = confirmed_tool
+        if task_id is not None:
+            body["task_id"] = _validate_safe_id(task_id, "task_id")
         if max_steps is not None:
             body["max_steps"] = _validate_positive_int(max_steps, "max_steps")
         if provider is not None:
@@ -1705,14 +1788,8 @@ class CgsClient:
 
     def cancel_ai_task(self, task_id: str) -> dict[str, Any]:
         """Cancel a running AI workspace task (`POST /api/ai/tasks/{id}/cancel`)."""
-        if (
-            not isinstance(task_id, str)
-            or not task_id
-            or ".." in task_id
-            or not _TASK_ID_RE.fullmatch(task_id)
-        ):
-            raise ValueError(f"Invalid task_id {task_id!r}")
-        return self._request_json("POST", f"/api/ai/tasks/{urllib.parse.quote(task_id, safe='')}/cancel", {})
+        safe_id = _validate_safe_id(task_id, "task_id")
+        return self._request_json("POST", f"/api/ai/tasks/{urllib.parse.quote(safe_id, safe='')}/cancel", {})
 
     def camels_analyze(
         self,
@@ -2259,13 +2336,129 @@ class CgsClient:
         query = {"refresh": "true"} if refresh else None
         return self._request_json("GET", "/api/upstream-rt/status", query=query)
 
-    def upstream_dynamics_status(self) -> dict[str, Any]:
+    def upstream_dynamics_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Phase B4 upstream galactic dynamics pipeline status (`GET /api/upstream-dynamics/status`)."""
-        return self._request_json("GET", "/api/upstream-dynamics/status")
+        query = {"refresh": "true"} if refresh else None
+        return self._request_json("GET", "/api/upstream-dynamics/status", query=query)
 
     def upstream_sed_status(self) -> dict[str, Any]:
         """Query Phase B5 upstream panchromatic SED pipeline status (`GET /api/upstream-sed/status`)."""
         return self._request_json("GET", "/api/upstream-sed/status")
+
+    # ── Managed uv Environments, Real-Tool Labs & FITS/Spectrum Exports ─────
+
+    def envs_status(self, *, sizes: bool = False) -> dict[str, Any]:
+        """Inspect managed uv Python environments and installed packages (`GET /api/envs`)."""
+        query = {"sizes": 1} if sizes else None
+        return self._request_json("GET", "/api/envs", query=query)
+
+    def envs_action(self, group: str, action: str) -> dict[str, Any]:
+        """Install, update, repair, or remove a managed uv environment (`POST /api/envs/{group}/{action}`)."""
+        slug = validate_toolkit_id(group)
+        if action not in ("install", "update", "repair", "remove"):
+            raise ValueError(
+                f"Invalid envs action {action!r}: expected one of 'install', 'update', 'repair', 'remove'"
+            )
+        return self._request_json("POST", f"/api/envs/{urllib.parse.quote(slug, safe='')}/{action}", {})
+
+    def cancel_envs_op(self, op_id: str) -> dict[str, Any]:
+        """Cancel a running managed environment operation (`POST /api/envs/ops/{op_id}/cancel`)."""
+        safe_id = _validate_safe_id(op_id, "op_id")
+        return self._request_json("POST", f"/api/envs/ops/{urllib.parse.quote(safe_id, safe='')}/cancel", {})
+
+    def labs_list(self, toolkit: str | None = None) -> dict[str, Any]:
+        """List all manifest-backed real-tool labs (`GET /api/labs`) or inspect one (`GET /api/labs/{toolkit}`)."""
+        if toolkit is not None:
+            slug = validate_toolkit_id(toolkit)
+            return self._request_json("GET", f"/api/labs/{urllib.parse.quote(slug, safe='')}")
+        return self._request_json("GET", "/api/labs")
+
+    def lab_run(
+        self,
+        toolkit: str,
+        action: str,
+        *,
+        session_id: str | None = None,
+        inputs: Mapping[str, str] | None = None,
+        options: Mapping[str, Any] | None = None,
+        timeout_s: int | None = None,
+        target: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a manifest-backed real upstream toolkit action (`POST /api/labs/run`)."""
+        body: dict[str, Any] = {
+            "toolkit": validate_toolkit_id(toolkit),
+            "action": validate_toolkit_id(action),
+        }
+        if session_id is not None:
+            body["session_id"] = session_id
+        if inputs is not None:
+            body["inputs"] = dict(inputs)
+        if options is not None:
+            body["options"] = dict(options)
+        if timeout_s is not None:
+            body["timeout_s"] = _validate_positive_int(timeout_s, "timeout_s")
+        if target is not None:
+            body["target"] = target
+        return self._request_json("POST", "/api/labs/run", body)
+
+    def lab_jobs(self, job_id: str | None = None) -> dict[str, Any]:
+        """List recent real-tool lab jobs (`GET /api/labs/jobs`) or inspect one (`GET /api/labs/jobs/{job_id}`)."""
+        if job_id is not None:
+            safe_id = _validate_safe_id(job_id, "job_id")
+            if not safe_id.startswith("lab-"):
+                raise ValueError(f"Invalid lab job_id {job_id!r}: must start with 'lab-'")
+            return self._request_json("GET", f"/api/labs/jobs/{urllib.parse.quote(safe_id, safe='')}")
+        return self._request_json("GET", "/api/labs/jobs")
+
+    def cancel_lab_job(self, job_id: str) -> dict[str, Any]:
+        """Cancel a queued or running real-tool lab job (`POST /api/labs/jobs/{job_id}/cancel`)."""
+        safe_id = _validate_safe_id(job_id, "job_id")
+        if not safe_id.startswith("lab-"):
+            raise ValueError(f"Invalid lab job_id {job_id!r}: must start with 'lab-'")
+        return self._request_json("POST", f"/api/labs/jobs/{urllib.parse.quote(safe_id, safe='')}/cancel", {})
+
+    def export_fits_2d(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> bytes:
+        """Render or wrap a 2D projected gas/ion/X-ray image as FITS 4.0 WCS (`POST /api/export/fits-2d`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_bytes("POST", "/api/export/fits-2d", body, accept="application/fits")
+
+    def export_fits_cube(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> bytes:
+        """Voxelize a 3D physical datacube and export as FITS 4.0 WCS (`POST /api/export/fits-cube`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_bytes("POST", "/api/export/fits-cube", body, accept="application/fits")
+
+    def export_spectrum(
+        self,
+        payload: dict[str, Any] | None = None,
+        *,
+        fmt: str | None = None,
+        **kwargs: Any,
+    ) -> bytes:
+        """Export a 1D absorption spectrum as FITS or ASCII bytes (`POST /api/spectrum/export`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        if fmt is not None and "format" not in body:
+            body["format"] = fmt
+        raw_fmt = body.get("format")
+        if raw_fmt is not None:
+            if not isinstance(raw_fmt, str) or raw_fmt.strip().lower() not in ("fits", "ascii"):
+                raise ValueError(f"Unsupported spectrum export format {raw_fmt!r}: expected 'fits' or 'ascii'")
+            norm_fmt = raw_fmt.strip().lower()
+            body["format"] = norm_fmt
+        else:
+            norm_fmt = "fits"
+        accept = "text/plain" if norm_fmt == "ascii" else "application/fits"
+        return self._request_bytes("POST", "/api/spectrum/export", body, accept=accept)
 
     # ── Wave 102C: Astro-3DGS Splats Benchmark Summary ───────────────────────
 

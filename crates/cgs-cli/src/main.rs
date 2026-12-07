@@ -2994,6 +2994,7 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
         ]),
         "ppxf" => Some(&[
             "preset",
+            "engine_mode",
             "true_v_kms",
             "true_sigma_kms",
             "true_h3",
