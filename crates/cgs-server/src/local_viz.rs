@@ -505,6 +505,18 @@ async fn ensure_active_snapshot(
     state: &AppState,
     q: &LocalVizQuery,
 ) -> Result<(Arc<crate::LoadedSnapshot>, u64), Box<Response>> {
+    if let Some(bs) = q.box_size {
+        if !bs.is_finite() || bs <= 0.0 {
+            return Err(Box::new(crate::api_helpers::bad_request(format!(
+                "Query parameter 'box_size' must be a finite positive number, got {bs}"
+            ))));
+        }
+    }
+    if q.n == Some(0) {
+        return Err(Box::new(crate::api_helpers::bad_request(
+            "Query parameter 'n' must be >= 1",
+        )));
+    }
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let ver = object_cache_version(oid, q.scale.as_deref(), q.suite.as_deref(), q.box_size);
         let entry = state
