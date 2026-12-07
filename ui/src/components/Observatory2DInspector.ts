@@ -177,10 +177,20 @@ export interface Map2DDescriptor {
   sliceIndex?: number;
   /** Optional honest provenance label (e.g. `Volume 256^3 Projection`, `Volume 256^3 Slice`). */
   volumeProvenance?: string;
-  /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), or 'none' (2D FITS without velocity axis). */
-  pvSource?: 'ifu' | 'snapshot' | 'none';
+  /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), 'hosted-cube' (hosted viz pack), or 'none' (no velocity data). */
+  pvSource?: 'ifu' | 'snapshot' | 'hosted-cube' | 'none';
   /** Shown instead of the FITS message when `pvSource === 'none'`. */
   pvNoneReason?: string;
+  /** Optional client-side PV extractor for hosted viz packs carrying `rho`, `v_los`, and `sigma_v` cubes. */
+  computeHostedPv?: (
+    slit: { x0: number; y0: number; x1: number; y1: number; width_px: number },
+    signal: AbortSignal,
+  ) => Promise<{
+    cube_name: string;
+    flux_unit: string;
+    pv: PvSlicePayload;
+    elapsed_ms: number;
+  }>;
   /** Optional backend query metadata for snapshot-derived PV extraction parity with /api/maps/render. */
   pvSnapshot?: {
     view: 'xy' | 'xz' | 'yz';
@@ -1098,6 +1108,7 @@ export class Observatory2DInspector {
     getMapRect: (cssW: number, cssH: number) => MapRect,
     onCursorClick?: (norm: { nx: number; ny: number }) => void,
     onCanvasFocus?: () => void,
+    getViewMapRect?: (cssW: number, cssH: number) => MapRect,
   ): () => void {
     let dragging = false;
     let startPix: [number, number] | null = null;
@@ -1112,10 +1123,11 @@ export class Observatory2DInspector {
       if (rect.width <= 0 || rect.height <= 0) return null;
       const mx = ev.clientX - rect.left;
       const my = ev.clientY - rect.top;
-      const m = getMapRect(rect.width, rect.height);
-      if (!clampToBounds && (mx < m.x || mx > m.x + m.w || my < m.y || my > m.y + m.h)) return null;
-      const nx = Math.max(0, Math.min(1, (mx - m.x) / m.w));
-      const ny = Math.max(0, Math.min(1, (my - m.y) / m.h));
+      const clip = getMapRect(rect.width, rect.height);
+      if (!clampToBounds && (mx < clip.x || mx > clip.x + clip.w || my < clip.y || my > clip.y + clip.h)) return null;
+      const view = getViewMapRect ? getViewMapRect(rect.width, rect.height) : clip;
+      const nx = Math.max(0, Math.min(1, (mx - view.x) / Math.max(1e-9, view.w)));
+      const ny = Math.max(0, Math.min(1, (my - view.y) / Math.max(1e-9, view.h)));
       const px = nx * map.width;
       const py = map.yUp ? (1 - ny) * map.height : ny * map.height;
       return { nx, ny, px, py };
@@ -1238,13 +1250,15 @@ export class Observatory2DInspector {
     ctx: CanvasRenderingContext2D,
     mapRect: MapRect,
     map: Map2DDescriptor,
+    clipRect?: MapRect,
   ): void {
     const { x, y, w, h } = mapRect;
+    const clip = clipRect ?? mapRect;
     const isLight = store.get().theme === 'light';
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(x, y, w, h);
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
     ctx.clip();
 
     const isBlinking = this.blinkCtrl?.isActive() ?? false;
@@ -1267,10 +1281,10 @@ export class Observatory2DInspector {
       ctx.setLineDash([4, 3]);
       ctx.lineWidth = 1.25;
       ctx.beginPath();
-      ctx.moveTo(x, fy);
-      ctx.lineTo(x + w, fy);
-      ctx.moveTo(fx, y);
-      ctx.lineTo(fx, y + h);
+      ctx.moveTo(clip.x, fy);
+      ctx.lineTo(clip.x + clip.w, fy);
+      ctx.moveTo(fx, clip.y);
+      ctx.lineTo(fx, clip.y + clip.h);
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#f5b841';
@@ -1299,7 +1313,7 @@ export class Observatory2DInspector {
       if (isActive && (reg.kind === 'circle' || reg.kind === 'annulus')) {
         const phot = this.lastPhotometry ?? this.computeActivePhotometry(map, reg);
         if (phot) {
-          this.drawAperturePhotometryOverlay(ctx, mapRect, reg, phot, toCanvas, scaleX, scaleY, isLight);
+          this.drawAperturePhotometryOverlay(ctx, clip, reg, phot, toCanvas, scaleX, scaleY, isLight);
         }
       }
     });
@@ -1315,8 +1329,8 @@ export class Observatory2DInspector {
       const tw = ctx.measureText(badgeLabel).width;
       const bw = tw + 12;
       const bh = 16;
-      const bx = x + w - bw - 8;
-      const by = y + (this.showWcsGrid ? 20 : 8);
+      const bx = clip.x + clip.w - bw - 8;
+      const by = clip.y + (this.showWcsGrid ? 20 : 8);
       ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
       ctx.beginPath();
       ctx.roundRect(bx, by, bw, bh, 4);
@@ -2617,6 +2631,7 @@ export class Observatory2DInspector {
       this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
     }
 
+    const isHostedCube = map.pvSource === 'hosted-cube' && typeof map.computeHostedPv === 'function';
     const isSnapshot = map.pvSource === 'snapshot' && Boolean(map.pvSnapshot);
     const payload = isSnapshot && map.pvSnapshot
       ? {
@@ -2656,19 +2671,38 @@ export class Observatory2DInspector {
         };
 
     try {
-      const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as {
+      let json: {
         cube_name: string;
         flux_unit: string;
         pv: PvSlicePayload;
         elapsed_ms: number;
       };
+      if (isHostedCube && map.computeHostedPv) {
+        json = await map.computeHostedPv(
+          {
+            x0: slit.x0,
+            y0: slit.y0,
+            x1: slit.x1,
+            y1: slit.y1,
+            width_px: slit.width_px,
+          },
+          controller.signal,
+        );
+      } else {
+        const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        json = (await res.json()) as {
+          cube_name: string;
+          flux_unit: string;
+          pv: PvSlicePayload;
+          elapsed_ms: number;
+        };
+      }
       if (this.destroyed || seq !== this.pvReqSeq) return;
       // A snapshot-mode cut must come from the object's own snapshot, never the server's built-in demo.
       if (isSnapshot && json.cube_name.startsWith('demo-')) throw new Error('PV needs a loaded snapshot or IFU cube');

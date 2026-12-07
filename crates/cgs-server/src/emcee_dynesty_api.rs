@@ -7,6 +7,7 @@
 //!   Dynamic Nested Sampling engine on `spawn_blocking`, and returns `500` on JoinError.
 
 use crate::api_helpers::{bad_request, internal_error, script_candidates};
+use crate::backends_api::BackendExecutionMode;
 use crate::{envs, resolve_python_executable, AppState};
 use axum::{
     extract::State,
@@ -48,7 +49,48 @@ pub async fn emcee_dynesty_status_handler(State(state): State<AppState>) -> Resp
 }
 
 /// `POST /api/toolkits/emcee-dynesty/run`
-pub async fn emcee_dynesty_run_handler(Json(payload): Json<Value>) -> Response {
+pub async fn emcee_dynesty_run_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let mode = match state.backends.mode_for("emcee-dynesty") {
+        BackendExecutionMode::Auto => match state.backends.mode_for("emcee") {
+            BackendExecutionMode::Auto => state.backends.mode_for("dynesty"),
+            other => other,
+        },
+        other => other,
+    };
+    if mode == BackendExecutionMode::Upstream {
+        let (python, group) = state
+            .envs
+            .toolkit_python("emcee-dynesty", resolve_python_executable);
+        let installed = state.envs.installed_envs();
+        let isolate_managed = group.is_some();
+        let cache_key = format!("{python}|{isolate_managed}|{installed:?}");
+        let probe = tokio::task::spawn_blocking(move || {
+            probe_emcee_dynesty_bridge_for_python(
+                Some((python.as_str(), isolate_managed)),
+                Some(cache_key.as_str()),
+            )
+        })
+        .await;
+        match probe {
+            Ok(status) if !status.emcee_available && !status.dynesty_available => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "Backend execution mode for emcee-dynesty is set to 'upstream', but neither emcee nor dynesty is installed in the managed 'cgm' environment. Install the 'cgm' environment or switch mode to 'auto' or 'preview'."
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return internal_error(format!("emcee/dynesty status probe worker failed: {err}"));
+            }
+            Ok(_) => {}
+        }
+    }
+
     let Some(obj) = payload.as_object() else {
         return bad_request("Request body must be a JSON object.");
     };
@@ -586,7 +628,7 @@ pub(crate) async fn run_mcmc_sim_worker(
         (out_res, err_buf, status)
     };
 
-    let (out_res, _err_buf, status) =
+    let (out_res, err_buf, status) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), read_future).await {
             Ok(tuple) => {
                 pg_guard.disarm();
@@ -608,7 +650,16 @@ pub(crate) async fn run_mcmc_sim_worker(
     }
     let exit_ok = status.map(|s| s.success()).unwrap_or(false);
     if !exit_ok {
-        return Err("Upstream worker exited with non-zero status.".to_string());
+        let stderr_text = String::from_utf8_lossy(&err_buf);
+        let detail = stderr_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().chars().take(300).collect::<String>());
+        return Err(match detail {
+            Some(msg) => format!("Upstream worker failed: {msg}"),
+            None => "Upstream worker exited with non-zero status.".to_string(),
+        });
     }
     serde_json::from_slice(&out_buf).map_err(|e| format!("Invalid worker JSON output: {e}"))
 }
@@ -1332,6 +1383,89 @@ mod tests {
             swift_up_val["engine_mode"].as_str(),
             Some("upstream" | "analytical_preview")
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_endpoint_enforces_backend_upstream_mode_when_cgm_lacks_packages() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        if std::env::var_os("CGS_PYTHON")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-emcee-mode-test-{}",
+            TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let envs_root = tmp.join("envs_root");
+        let env_dir_name = "aaaa1111bbbb2222-cccc3333dddd4444";
+        let cgm_group_dir = envs_root.join("envs").join("cgm");
+        let cgm_bin_dir = cgm_group_dir.join(env_dir_name).join("venv").join("bin");
+        std::fs::create_dir_all(&cgm_bin_dir).unwrap();
+        let fake_py = cgm_bin_dir.join("python");
+        std::fs::write(&fake_py, "#!/bin/sh\nprintf '|\n'\n").unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(cgm_group_dir.join("current"), format!("{env_dir_name}\n")).unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root),
+            crate::envs::bundled_groups(),
+        ));
+        let app = crate::build_router(state);
+
+        // 1. Set emcee-dynesty mode to upstream
+        let mode_req = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "id": "emcee-dynesty", "mode": "upstream" }).to_string(),
+            ))
+            .unwrap();
+        let mode_resp = app.clone().oneshot(mode_req).await.unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+
+        // 2. Run returns 503 SERVICE_UNAVAILABLE when emcee/dynesty are absent
+        let run_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/emcee-dynesty/run")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "preset": "exoplanet_rv" }).to_string()))
+            .unwrap();
+        let run_resp = app.clone().oneshot(run_req).await.unwrap();
+        assert_eq!(run_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. Switching back to preview succeeds
+        let preview_mode_req = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "id": "emcee-dynesty", "mode": "preview" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(preview_mode_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let preview_run_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/emcee-dynesty/run")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "preset": "exoplanet_rv", "n_steps": 80 }).to_string()))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(preview_run_req).await.unwrap().status(),
+            StatusCode::OK
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -239,6 +239,7 @@ fn test_cli_serve_starts_with_portals_dir_and_responds_health() {
 fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands() {
     let expected_core = [
         "serve",
+        "build-index",
         "bench",
         "raycast",
         "radial-stats",
@@ -246,10 +247,14 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
         "maps",
         "camels",
         "voxelize",
+        "survey",
+        "inspect",
         "completions",
         "backends",
         "cluster",
         "orchestrator",
+        "envs",
+        "labs",
     ];
     let expected_toolkits = [
         "agama",
@@ -295,6 +300,10 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
                 "cgs completions {shell} missing subcommand '{cmd_name}'"
             );
         }
+        assert!(
+            stdout.contains("clear-cache"),
+            "cgs completions {shell} missing nested subcommand 'clear-cache' under 'envs'"
+        );
 
         // Validate generated bash script syntax directly with `bash -n` on Unix hosts
         // (on Windows, `bash` on PATH often resolves to the unconfigured WSL stub).

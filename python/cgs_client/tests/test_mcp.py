@@ -284,3 +284,11 @@ def test_run_stdio_and_module_entrypoint_smoke() -> None:
     assert len(sub_lines) == 2
     assert sub_lines[0]["result"]["protocolVersion"] == mcp.MCP_PROTOCOL_VERSION
     assert sub_lines[1]["result"] == {}
+
+
+def test_grizli_mcp_tool_exposes_upstream_beams_fits_path() -> None:
+    tool = mcp.BRIDGE_TOOL_SPECS["halosight_grizli_run"]
+    props = tool["input_schema"]["properties"]
+    assert "beams_fits_path" in props
+    assert "upstream grizli" in tool["description"].lower()
+

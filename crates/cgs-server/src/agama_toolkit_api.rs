@@ -7,8 +7,10 @@
 //!   circular velocity & velocity-ellipsoid profiles (`sigma_R`, `sigma_phi`, `sigma_z`),
 //!   seeded mock phase-space samples, and canonical `run_agama.py` + BibTeX.
 
+use crate::backends_api::BackendExecutionMode;
+use crate::AppState;
 use axum::{
-    extract::Query,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -44,7 +46,34 @@ pub async fn agama_status_handler(Query(query): Query<AgamaStatusQuery>) -> Resp
 }
 
 /// `POST /api/toolkits/agama/run`
-pub async fn agama_run_handler(Json(req): Json<AgamaToolkitRequest>) -> Response {
+pub async fn agama_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AgamaToolkitRequest>,
+) -> Response {
+    if state.backends.mode_for("agama") == BackendExecutionMode::Upstream {
+        let probe = tokio::task::spawn_blocking(|| detect_local_agama_bridge_with_refresh(false))
+            .await;
+        match probe {
+            Ok(status) if !status.agama_available => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "Backend execution mode for agama is set to 'upstream', but Python 'agama' is not installed in the active environment. Install 'agama' (`pip install agama`) or switch mode to 'auto' or 'preview'."
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("agama bridge probe failed: {e}") })),
+                )
+                    .into_response();
+            }
+            Ok(_) => {}
+        }
+    }
+
     let res = tokio::task::spawn_blocking(move || -> Result<AgamaToolkitResult, String> {
         run_agama_toolkit(&req)
     })
@@ -229,6 +258,96 @@ mod tests {
         let refresh_val: serde_json::Value = serde_json::from_slice(&refresh_bytes).unwrap();
         assert_eq!(refresh_val["native_available"], true);
         assert!(refresh_val.get("python_executable").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_agama_respects_backend_execution_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-agama-mode-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // Set agama backend mode to upstream
+        let mode_req = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "agama", "mode": "upstream" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(mode_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Probe status to know whether host Python has agama installed
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/agama/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        let agama_avail = status_val["agama_available"].as_bool().unwrap_or(false);
+
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/agama/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if agama_avail {
+            assert_eq!(run_resp.status(), StatusCode::OK);
+        } else {
+            assert_eq!(run_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // Switching to preview always succeeds
+        let preview_mode_req = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "agama", "mode": "preview" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(preview_mode_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let preview_run_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/agama/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_run_resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
