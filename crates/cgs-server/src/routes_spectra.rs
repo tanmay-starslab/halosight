@@ -112,6 +112,27 @@ pub(crate) fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationMo
     }
 }
 
+/// Parse an optional `hi_model` string (`"snapshot"` default, or `"cloudy"`).
+/// An unknown value is rejected with HTTP 400 rather than silently falling back.
+pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, Box<Response>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(cgs_core::HiModel::Snapshot),
+        Some(s) => cgs_core::HiModel::from_name(s).ok_or_else(|| {
+            Box::new(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Unknown hi_model '{s}'. Supported values: snapshot, cloudy"
+                        ),
+                    })),
+                )
+                    .into_response(),
+            )
+        }),
+    }
+}
+
 /// Re-evaluate per-cell 16-ion densities and integrated column densities on a completed
 /// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
 fn apply_ionization_model_to_raycast(
@@ -119,6 +140,7 @@ fn apply_ionization_model_to_raycast(
     snapshot: &GasSnapshot,
     redshift: f64,
     model: IonizationModel,
+    hi_model: cgs_core::HiModel,
 ) {
     if model == IonizationModel::Cloudy17Fg11 {
         return;
@@ -133,7 +155,9 @@ fn apply_ionization_model_to_raycast(
             redshift,
             model,
         );
-        snapshot.apply_snapshot_hi(sample.cell_index, &mut sample.ion_densities);
+        if hi_model == cgs_core::HiModel::Snapshot {
+            snapshot.apply_snapshot_hi(sample.cell_index, &mut sample.ion_densities);
+        }
         snapshot.apply_tracked_abundances(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;
         for (i, col) in column_densities_cm2.iter_mut().enumerate() {
@@ -1321,6 +1345,8 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
 pub(crate) struct RayCastQuery {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    hi_model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1349,6 +1375,9 @@ pub struct RayCastApiRequest {
     /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional H I neutral-fraction mode (`snapshot` default, or `cloudy`).
+    #[serde(default)]
+    pub hi_model: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window.
     #[serde(default)]
     pub attribution: Option<AttributionRequest>,
@@ -1626,6 +1655,10 @@ pub(crate) async fn ray_cast_handler(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    let hi_model = match resolve_hi_model(q.hi_model.as_deref().or(req.hi_model.as_deref())) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
     let spice = match absorbers_for(req.include_absorbers, req.spice) {
         Ok(s) => s,
         Err(resp) => return *resp,
@@ -1661,12 +1694,14 @@ pub(crate) async fn ray_cast_handler(
             return None;
         }
         let t_total = std::time::Instant::now();
-        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        let mut rc: RayCastResult = loaded
+            .index
+            .cast_ray_with_hi_model(&loaded.snapshot, &req.ray, hi_model);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
-        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model);
+        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model, hi_model);
         #[cfg(test)]
         if let Some(ref gate) = test_gate {
             gate.entered_before_synthesis.notify_one();
@@ -1728,7 +1763,7 @@ pub(crate) async fn ray_cast_handler(
             synthetic,
             model: model.id(),
             model_label: model.label(),
-            hi_source: loaded.snapshot.hi_source(),
+            hi_source: loaded.snapshot.hi_source_for(hi_model),
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
@@ -1787,6 +1822,8 @@ pub struct CompoundRayCastApiRequest {
     pub synthesis: SynthesisConfig,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub hi_model: Option<String>,
     #[serde(default)]
     pub object_id: Option<String>,
     #[serde(default)]
@@ -1894,6 +1931,10 @@ pub(crate) async fn compound_ray_cast_handler(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    let hi_model = match resolve_hi_model(q.hi_model.as_deref().or(req.hi_model.as_deref())) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
 
     let (loaded, source) = match resolve_snapshot_for_request(
         &state,
@@ -1964,7 +2005,7 @@ pub(crate) async fn compound_ray_cast_handler(
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
-        if model != IonizationModel::Cloudy17Fg11 {
+        if model != IonizationModel::Cloudy17Fg11 || hi_model == cgs_core::HiModel::Cloudy {
             // Re-evaluate per-sample ion densities at each sample's local z(s) under active model
             let mut cols = [0.0_f64; 16];
             for (sample, &z_cell) in compound
@@ -1983,7 +2024,9 @@ pub(crate) async fn compound_ray_cast_handler(
                     z_cell,
                     model,
                 );
-                loaded.snapshot.apply_snapshot_hi(sample.cell_index, &mut dens);
+                if hi_model == cgs_core::HiModel::Snapshot {
+                    loaded.snapshot.apply_snapshot_hi(sample.cell_index, &mut dens);
+                }
                 loaded.snapshot.apply_tracked_abundances(sample.cell_index, &mut dens);
                 sample.ion_densities = dens;
                 let dl_cm = sample.dl_kpc * 3.085_677_581_491_367e21;
@@ -2046,7 +2089,7 @@ pub(crate) async fn compound_ray_cast_handler(
             synthetic,
             model: model.id(),
             model_label: model.label(),
-            hi_source: loaded.snapshot.hi_source(),
+            hi_source: loaded.snapshot.hi_source_for(hi_model),
             abundance_source: loaded.snapshot.abundance_source(),
             z_start: compound.z_start,
             z_end: compound.z_end,
@@ -2422,6 +2465,8 @@ pub struct SpectrumQueryRequest {
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub hi_model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2456,6 +2501,8 @@ pub struct SpectrumPostRequest {
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub hi_model: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window. Forces local
     /// synthesis: `remote_hf` is ignored when this is set.
     #[serde(default)]
@@ -2644,6 +2691,10 @@ async fn execute_spectrum_request(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    let hi_model = match resolve_hi_model(req.hi_model.as_deref()) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
     let spice = match absorbers_for(req.include_absorbers, req.spice) {
         Ok(s) => s,
         Err(resp) => return *resp,
@@ -2725,12 +2776,14 @@ async fn execute_spectrum_request(
             return None;
         }
         let t_total = std::time::Instant::now();
-        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        let mut rc: RayCastResult = loaded
+            .index
+            .cast_ray_with_hi_model(&loaded.snapshot, &ray, hi_model);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
-        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model);
+        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model, hi_model);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -2784,7 +2837,7 @@ async fn execute_spectrum_request(
             remote_hf_fallback: remote_hf_fallback.then_some(true),
             model: model.id(),
             model_label: model.label(),
-            hi_source: loaded.snapshot.hi_source(),
+            hi_source: loaded.snapshot.hi_source_for(hi_model),
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
@@ -2904,6 +2957,7 @@ pub(crate) async fn spectrum_get_handler(
         include_flux_lsf: q.include_flux_lsf,
         remote_hf: q.remote_hf,
         model: q.model,
+        hi_model: q.hi_model,
         attribution: None,
         include_absorbers: false,
         spice: None,
@@ -2919,6 +2973,9 @@ pub(crate) async fn spectrum_post_handler(
 ) -> Response {
     if q.model.is_some() {
         req.model = q.model;
+    }
+    if q.hi_model.is_some() {
+        req.hi_model = q.hi_model;
     }
     execute_spectrum_request(state, headers, req).await
 }
@@ -3058,7 +3115,13 @@ mod ionization_model_tests {
         };
         let c17 = index.cast_ray(&snap, &spec);
         let mut c23 = c17.clone();
-        apply_ionization_model_to_raycast(&mut c23, &snap, 0.0, IonizationModel::Cloudy23Fg20);
+        apply_ionization_model_to_raycast(
+            &mut c23,
+            &snap,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+            cgs_core::HiModel::Snapshot,
+        );
         let (hi, ovi) = (IonId::HI.index(), IonId::OVI.index());
         let (n23, n17) = (c23.column_densities_cm2[hi], c17.column_densities_cm2[hi]);
         assert!(n17 > 0.0 && ((n23 - n17) / n17).abs() < 1e-12, "{n23} vs {n17}");
@@ -3107,11 +3170,31 @@ mod ionization_model_tests {
         let civ = IonId::CIV.index();
         let mut n0 = index.cast_ray(&base, &spec);
         let mut n1 = index.cast_ray(&tracked, &spec);
-        apply_ionization_model_to_raycast(&mut n0, &base, 0.0, IonizationModel::Cloudy23Fg20);
-        apply_ionization_model_to_raycast(&mut n1, &tracked, 0.0, IonizationModel::Cloudy23Fg20);
+        apply_ionization_model_to_raycast(
+            &mut n0,
+            &base,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+            cgs_core::HiModel::Snapshot,
+        );
+        apply_ionization_model_to_raycast(
+            &mut n1,
+            &tracked,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+            cgs_core::HiModel::Snapshot,
+        );
         let (a, b) = (n0.column_densities_cm2[civ], n1.column_densities_cm2[civ]);
         assert!(a > 0.0 && ((b - 2.0 * a) / b).abs() < 1e-5, "{b} vs 2 x {a}");
         assert_eq!(tracked.abundance_source(), cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED);
+    }
+
+    #[test]
+    fn resolve_hi_model_parses_known_values_and_rejects_unknown() {
+        assert_eq!(resolve_hi_model(None).unwrap(), cgs_core::HiModel::Snapshot);
+        assert_eq!(resolve_hi_model(Some("snapshot")).unwrap(), cgs_core::HiModel::Snapshot);
+        assert_eq!(resolve_hi_model(Some("cloudy")).unwrap(), cgs_core::HiModel::Cloudy);
+        assert!(resolve_hi_model(Some("bogus")).is_err());
     }
 }
 
