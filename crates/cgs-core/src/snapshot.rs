@@ -60,6 +60,16 @@ pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// genuinely star-forming cells can sit at n_H ~ 0.093.
 pub const EEOS_SF_NH_FLOOR_CM3: f32 = 0.085;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
+/// SIMBA / MUFASA pressurized-ISM hydrogen number-density threshold [cm^-3]
+/// (Davé et al. 2016, MNRAS 462, 3265; Davé et al. 2019, MNRAS 486, 2827, Sec. 2.4).
+pub const SIMBA_ISM_NH_THRESHOLD_CM3: f32 = 0.13;
+/// Warm-neutral ISM cold-phase temperature [K] for SIMBA's artificial Jeans-pressurized ISM
+/// floor (`T_floor(n_H) ~ 10^4 (n_H / 0.13)^(1/3) K`; Rahmati et al. 2013, MNRAS 430, 2427;
+/// Davé et al. 2019, MNRAS 486, 2827; Davé et al. 2020, MNRAS 497, 146).
+pub const SIMBA_ISM_TCOLD_K: f32 = 1.0e4;
+/// Upper margin above SIMBA's pressurized ISM temperature floor (`0.5 dex`, i.e. `10^0.5`)
+/// used to identify pressurized ISM gas when per-cell SFR is absent (Davé et al. 2019, Sec. 2.4).
+pub const SIMBA_ISM_FLOOR_MAX_DEX: f64 = 0.5;
 /// Canonical solar metal mass fraction $Z_\odot$ used to normalize `GasSnapshot::metallicity_zsun`
 /// (Wiersma et al. 2009 / IllustrisTNG / EAGLE standard: $Z_\odot = 0.0127$).
 pub const Z_SOLAR_MASS_FRAC: f64 = crate::cosmology::Z_SOLAR_WIERSMA09;
@@ -76,6 +86,114 @@ pub enum SnapshotError {
     Hdf5Bridge(String),
     #[error("Unsupported snapshot extension: {0}")]
     UnsupportedExtension(String),
+}
+
+/// Sub-grid star-forming / pressurized ISM equation-of-state model for a simulation format.
+///
+/// Determines whether dense star-forming gas carries an artificial effective temperature
+/// that must be reconstructed to a physical cold/warm ISM temperature before CLOUDY
+/// ionization lookups, together with the format-specific density threshold and cold-phase
+/// temperature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SfGasModel {
+    /// Explicit multi-phase cooling with no sub-grid effective EOS (grid/AMR codes,
+    /// FIRE-2, yt-generic, FITS cubes). Cell temperatures are preserved untouched.
+    None,
+    /// Springel & Hernquist (2003, MNRAS 339, 289) two-phase effective EOS
+    /// (IllustrisTNG/AREPO, Gadget-4, CGS1, NPZ, Synthetic):
+    /// `n_H >= 0.085 cm^-3` with `SFR > 0` (`0.10 cm^-3` without `SFR`), `T_cold = 10^3 K`.
+    SpringelHernquist03,
+    /// EAGLE / SWIFT-EAGLE metallicity-dependent polytropic EOS
+    /// (Schaye 2004; Schaye et al. 2015, MNRAS 446, 521):
+    /// `n_H*(Z) = min(0.1 * (Z / 0.002)^-0.64, 10) cm^-3`, `T_cold = 10^3 K`.
+    EaglePolytrope,
+    /// SIMBA / MUFASA artificial Jeans-mass pressurized ISM floor
+    /// (Davé et al. 2016, MNRAS 462, 3265; Davé et al. 2019, MNRAS 486, 2827, Sec. 2.2 & 2.4):
+    /// `n_H >= 0.13 cm^-3` (`SFR > 0`, or within `0.5 dex` of the `gamma_eos = 4/3`
+    /// pressurized ISM floor `T_floor(n_H) = 10^4 * (n_H / 0.13)^(1/3) K` when `SFR` is
+    /// absent), reconstructed to the warm-neutral ISM baseline `T_cold = 10^4 K`
+    /// (Rahmati et al. 2013, MNRAS 430, 2427; Davé et al. 2020, MNRAS 497, 146).
+    SimbaPressurizedIsm,
+}
+
+impl SfGasModel {
+    /// Stable machine-readable provenance identifier for this SF-gas model.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SpringelHernquist03 => "sh03_eeos",
+            Self::EaglePolytrope => "eagle_polytrope",
+            Self::SimbaPressurizedIsm => "simba_pressurized_ism",
+        }
+    }
+
+    /// True if this model applies sub-grid cold/warm-ISM temperature reconstruction.
+    pub const fn applies_cold_phase(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Cold/warm ISM reconstruction temperature [K] for this model, or `None` when no clamp applies.
+    pub const fn cold_phase_temp_k(self) -> Option<f32> {
+        match self {
+            Self::None => None,
+            Self::SpringelHernquist03 | Self::EaglePolytrope => Some(EEOS_TCOLD_K),
+            Self::SimbaPressurizedIsm => Some(SIMBA_ISM_TCOLD_K),
+        }
+    }
+
+    /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` under this model.
+    pub fn sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
+        match self {
+            Self::None => f64::INFINITY,
+            Self::SpringelHernquist03 => EEOS_SF_NH_FLOOR_CM3 as f64,
+            Self::EaglePolytrope => {
+                let base = EEOS_SF_NH_FLOOR_CM3 as f64;
+                if metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
+                    let z_mass_frac = (metallicity_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-6);
+                    let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
+                    (0.85 * eagle_thresh).clamp(1.0e-3, base)
+                } else {
+                    base
+                }
+            }
+            Self::SimbaPressurizedIsm => SIMBA_ISM_NH_THRESHOLD_CM3 as f64,
+        }
+    }
+
+    /// SIMBA Jeans-pressurized ISM temperature floor `T_floor(n_H)` [K] for `gamma_eos = 4/3`
+    /// normalized at `n_H = 0.13 cm^-3`, `T_0 = 10^4 K` (Davé et al. 2016, 2019).
+    #[inline]
+    pub fn simba_pressurized_floor_temp_k(nh_cm3: f64) -> f64 {
+        let ratio = (nh_cm3 / SIMBA_ISM_NH_THRESHOLD_CM3 as f64).max(1.0);
+        (SIMBA_ISM_TCOLD_K as f64) * ratio.powf(1.0 / 3.0)
+    }
+
+    /// Whether a cell without per-cell SFR belongs to this model's pressurized / eEOS ISM regime.
+    #[inline]
+    pub fn is_nosfr_cold_phase(self, nh_cm3: f64, temp_k: f64, eeos_applied: bool) -> bool {
+        if !nh_cm3.is_finite() || nh_cm3 <= 0.0 {
+            return false;
+        }
+        match self {
+            Self::None => false,
+            Self::SpringelHernquist03 | Self::EaglePolytrope => {
+                nh_cm3 >= (EEOS_NH_THRESHOLD_CM3 as f64)
+                    || (eeos_applied
+                        && temp_k.is_finite()
+                        && temp_k <= (EEOS_TCOLD_K as f64) + 5.0
+                        && nh_cm3 >= 0.05)
+            }
+            Self::SimbaPressurizedIsm => {
+                if nh_cm3 < SIMBA_ISM_NH_THRESHOLD_CM3 as f64 || !temp_k.is_finite() || temp_k <= 0.0
+                {
+                    return false;
+                }
+                let t_max = Self::simba_pressurized_floor_temp_k(nh_cm3)
+                    * 10.0_f64.powf(SIMBA_ISM_FLOOR_MAX_DEX);
+                temp_k <= t_max
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,31 +256,42 @@ impl SimFormat {
         }
     }
 
-    /// Whether this simulation format can carry Springel & Hernquist (2003) effective
-    /// equation of state (eEOS) star-forming gas cells.
+    /// Sub-grid star-forming / pressurized ISM equation-of-state model for this simulation format.
     ///
-    /// Grid and AMR codes (`Ramses`, `Enzo`, `AthenaPP`) evolve dense gas directly on a
-    /// mesh without the SPH/AREPO sub-grid eEOS, so clamping dense cells would falsely
-    /// cool physically hot, feedback-heated gas.
-    ///
-    /// GIZMO/FIRE-2 has no effective equation of state either: gas cools explicitly to ~10 K and
-    /// stars form only in self-gravitating, self-shielding gas above n_H = 1000 cm^-3
-    /// (Hopkins et al. 2018, MNRAS 480, 800), so its cell temperatures are kept as is.
-    /// SIMBA stays on the list pending the owner decision in #1485.
-    pub const fn uses_eeos(self) -> bool {
+    /// - `ArepoTng`, `Gadget4`, `CgsBinary`, `NumpyNpz`, `Synthetic`: [`SfGasModel::SpringelHernquist03`]
+    ///   (`n_H >= 0.085 cm^-3` with SFR / `0.10` without, `T_cold = 10^3 K`).
+    /// - `Eagle`, `Swift`: [`SfGasModel::EaglePolytrope`] (Schaye 2004 / Schaye et al. 2015
+    ///   metallicity-dependent floor, `T_cold = 10^3 K`).
+    /// - `Simba`: [`SfGasModel::SimbaPressurizedIsm`] (Davé et al. 2016, 2019: `n_H >= 0.13 cm^-3`,
+    ///   within `0.5 dex` of the `gamma_eos = 4/3` Jeans floor when SFR is absent, `T_cold = 10^4 K`).
+    /// - Grid/AMR codes (`Ramses`, `Enzo`, `AthenaPP`), `GizmoFire` (Hopkins et al. 2018),
+    ///   `YtGeneric`, and `FitsCube`: [`SfGasModel::None`].
+    pub const fn sf_gas_model(self) -> SfGasModel {
         match self {
             Self::ArepoTng
             | Self::Gadget4
-            | Self::Simba
-            | Self::Eagle
-            | Self::Swift
             | Self::CgsBinary
             | Self::NumpyNpz
-            | Self::Synthetic => true,
-            // yt-read data and FITS cubes carry no eEOS: never clamp.
-            Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric | Self::FitsCube => false,
-            Self::GizmoFire => false,
+            | Self::Synthetic => SfGasModel::SpringelHernquist03,
+            Self::Eagle | Self::Swift => SfGasModel::EaglePolytrope,
+            Self::Simba => SfGasModel::SimbaPressurizedIsm,
+            Self::AthenaPP
+            | Self::Ramses
+            | Self::Enzo
+            | Self::YtGeneric
+            | Self::FitsCube
+            | Self::GizmoFire => SfGasModel::None,
         }
+    }
+
+    /// Whether this simulation format applies a sub-grid star-forming / pressurized-ISM
+    /// cold-phase temperature reconstruction (SH03 eEOS, EAGLE polytrope, or SIMBA pressurized ISM).
+    ///
+    /// Grid and AMR codes (`Ramses`, `Enzo`, `AthenaPP`) and `GizmoFire` (FIRE-2, Hopkins et al.
+    /// 2018) evolve dense gas explicitly without an effective equation of state, so this returns
+    /// `false` for them. See [`SimFormat::sf_gas_model`] for the exact per-format model.
+    pub const fn uses_eeos(self) -> bool {
+        self.sf_gas_model().applies_cold_phase()
     }
 
     /// Whether this simulation format stores axis-aligned Cartesian/AMR grid cells
@@ -176,23 +305,18 @@ impl SimFormat {
     }
 
     /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` to be classified as
-    /// eEOS star-forming gas.
+    /// sub-grid eEOS / pressurized-ISM star-forming gas.
     ///
-    /// - Most SPH/AREPO formats use [`EEOS_SF_NH_FLOOR_CM3`] (`0.085 cm^-3`).
-    /// - EAGLE / SWIFT-EAGLE uses the Schaye (2004) / Schaye et al. (2015) metallicity-dependent
-    ///   threshold `n_H*(Z) = min(0.1 * (Z / 0.002)^-0.64, 10) cm^-3`, which drops below `0.085`
-    ///   in metal-rich gas (e.g. `~0.024 cm^-3` at `Z = 1.5 Z_sun`).
+    /// - SH03 formats (`ArepoTng`, `Gadget4`, etc.): [`EEOS_SF_NH_FLOOR_CM3`] (`0.085 cm^-3`).
+    /// - EAGLE / SWIFT-EAGLE: Schaye (2004) / Schaye et al. (2015) metallicity-dependent threshold
+    ///   `n_H*(Z) = min(0.1 * (Z / 0.002)^-0.64, 10) cm^-3`.
+    /// - SIMBA: [`SIMBA_ISM_NH_THRESHOLD_CM3`] (`0.13 cm^-3`, Davé et al. 2019, Sec. 2.4).
     pub fn eeos_sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
-        let base = EEOS_SF_NH_FLOOR_CM3 as f64;
-        if matches!(self, Self::Eagle | Self::Swift)
-            && metallicity_zsun.is_finite()
-            && metallicity_zsun > 0.0
-        {
-            let z_mass_frac = (metallicity_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-6);
-            let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
-            (0.85 * eagle_thresh).clamp(1.0e-3, base)
+        let model = self.sf_gas_model();
+        if model.applies_cold_phase() {
+            model.sf_nh_floor_cm3(metallicity_zsun)
         } else {
-            base
+            EEOS_SF_NH_FLOOR_CM3 as f64
         }
     }
 }
@@ -879,20 +1003,39 @@ impl GasSnapshot {
         (x.is_finite() && x > 0.0).then(|| x.min(1.0))
     }
 
-    /// Star-forming cell under the Springel & Hernquist (2003) eEOS: with per-cell SFR,
-    /// `SFR > 0` and `n_H >=` the format's floor; without it, `n_H >= 0.10 cm^-3`. Always `false`
-    /// for formats without an eEOS (grid/AMR).
+    /// Effective sub-grid star-forming / pressurized-ISM model for this snapshot.
+    #[inline]
+    pub const fn sf_gas_model(&self) -> SfGasModel {
+        self.meta.format.sf_gas_model()
+    }
+
+    /// Star-forming / pressurized-ISM cell under this snapshot's [`SfGasModel`].
+    ///
+    /// - `SpringelHernquist03` / `EaglePolytrope`: with per-cell SFR, `SFR > 0` and
+    ///   `n_H >= model.sf_nh_floor_cm3(Z)`; without SFR, `n_H >= 0.10 cm^-3`.
+    /// - `SimbaPressurizedIsm`: with per-cell SFR, `SFR > 0` and `n_H >= 0.13 cm^-3`;
+    ///   without SFR, `n_H >= 0.13 cm^-3` and `T` within `0.5 dex` of SIMBA's `gamma_eos = 4/3`
+    ///   Jeans-pressurized floor `T_floor(n_H) = 10^4 (n_H / 0.13)^(1/3) K`
+    ///   (Davé et al. 2019, Sec. 2.4).
+    /// - `None` (grid/AMR, FIRE-2, FITS, yt-generic): always `false`.
     #[inline]
     pub fn is_eeos_star_forming(&self, i: usize) -> bool {
-        if !self.meta.format.uses_eeos() {
+        self.is_eeos_star_forming_with_model(i, self.sf_gas_model())
+    }
+
+    /// Same as [`Self::is_eeos_star_forming`], evaluated under an explicit [`SfGasModel`] override.
+    #[inline]
+    pub fn is_eeos_star_forming_with_model(&self, i: usize, model: SfGasModel) -> bool {
+        if !model.applies_cold_phase() {
             return false;
         }
         let Some(&nh) = self.nh_cm3.get(i) else { return false };
         if self.has_sfr() {
-            let nh_floor = self.meta.format.eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
+            let nh_floor = model.sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
             self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
         } else {
-            nh >= EEOS_NH_THRESHOLD_CM3
+            let temp = self.temp_k.get(i).copied().unwrap_or(f32::NAN) as f64;
+            model.is_nosfr_cold_phase(nh as f64, temp, false)
         }
     }
 
@@ -1079,25 +1222,37 @@ impl GasSnapshot {
         (bx * bx + by * by + bz * bz).sqrt()
     }
 
-    /// Apply Springel & Hernquist (2003) effective equation of state (eEOS) cold-phase reconstruction:
-    /// star-forming gas cells are assigned cold-phase temperature `T_cold = 10^3 K`. With per-cell
-    /// SFR, a cell is star-forming if `SFR > 0` and `n_H >= 0.085 cm^-3` (see
-    /// [`EEOS_SF_NH_FLOOR_CM3`]); without it, if `n_H >= 0.10 cm^-3`. Non-star-forming gas keeps
-    /// its simulated temperature whatever its neutral fraction.
+    /// Apply sub-grid star-forming / pressurized-ISM cold-phase temperature reconstruction using
+    /// this snapshot's [`SfGasModel`] (`self.sf_gas_model()`):
     ///
-    /// Grid/AMR formats (`Ramses`, `Enzo`, `AthenaPP`) skip the clamp completely and report zero
-    /// reconstructed cells so physically hot dense gas is never artificially cooled.
+    /// - `SpringelHernquist03` (TNG, Gadget-4, CGS1, NPZ, Synthetic): `T_cold = 10^3 K` for
+    ///   `SFR > 0 && n_H >= 0.085 cm^-3` (or `n_H >= 0.10 cm^-3` without SFR).
+    /// - `EaglePolytrope` (EAGLE, SWIFT): `T_cold = 10^3 K` using Schaye (2004) / Schaye et al.
+    ///   (2015) metallicity-dependent `n_H*(Z)`.
+    /// - `SimbaPressurizedIsm` (SIMBA): `T_cold = 10^4 K` for `SFR > 0 && n_H >= 0.13 cm^-3`
+    ///   (or `n_H >= 0.13 cm^-3` within `0.5 dex` of SIMBA's `gamma_eos = 4/3` floor when SFR is
+    ///   absent; Davé et al. 2016, 2019; Rahmati et al. 2013).
+    /// - `None` (grid/AMR, FIRE-2, FITS, yt-generic): no clamp, zero reconstructed cells.
+    ///
+    /// Call [`Self::apply_eeos_cold_phase_with_model`] to explicitly override the model (e.g., to
+    /// disable clamping with [`SfGasModel::None`] or force SH03 `10^3 K` clamping).
     pub fn apply_eeos_cold_phase(&mut self) -> usize {
-        if !self.meta.format.uses_eeos() {
+        self.apply_eeos_cold_phase_with_model(self.sf_gas_model())
+    }
+
+    /// Apply sub-grid cold-phase temperature reconstruction under an explicit [`SfGasModel`]
+    /// override.
+    pub fn apply_eeos_cold_phase_with_model(&mut self, model: SfGasModel) -> usize {
+        let Some(t_cold) = model.cold_phase_temp_k() else {
             self.meta.eeos_reconstructed_cells = 0;
             self.meta.eeos_cold_fraction = 0.0;
             return 0;
-        }
+        };
         let mut count = 0usize;
         for i in 0..self.len() {
-            if self.is_eeos_star_forming(i) {
-                if self.temp_k[i] > EEOS_TCOLD_K {
-                    self.temp_k[i] = EEOS_TCOLD_K;
+            if self.is_eeos_star_forming_with_model(i, model) {
+                if self.temp_k[i] > t_cold {
+                    self.temp_k[i] = t_cold;
                 }
                 count += 1;
             }
@@ -5063,5 +5218,77 @@ mod tests {
         assert_eq!(decoded.meta.periodic_origin_kpc, Some([-100.0, -100.0, -100.0]));
         assert_eq!(decoded.meta.crop_radius_kpc, Some(75.0));
         assert!((decoded.meta.view_extent_kpc() - 150.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_simba_pressurized_ism_sf_gas_model_and_overrides() {
+        // Per-format SF-gas model metadata
+        assert_eq!(SimFormat::Simba.sf_gas_model(), SfGasModel::SimbaPressurizedIsm);
+        assert_eq!(SimFormat::ArepoTng.sf_gas_model(), SfGasModel::SpringelHernquist03);
+        assert_eq!(SimFormat::Eagle.sf_gas_model(), SfGasModel::EaglePolytrope);
+        assert_eq!(SimFormat::Swift.sf_gas_model(), SfGasModel::EaglePolytrope);
+        assert_eq!(SimFormat::GizmoFire.sf_gas_model(), SfGasModel::None);
+        assert_eq!(SimFormat::Ramses.sf_gas_model(), SfGasModel::None);
+        assert!((SimFormat::Simba.eeos_sf_nh_floor_cm3(1.0) - SIMBA_ISM_NH_THRESHOLD_CM3 as f64).abs() < 1e-12);
+        assert!((SimFormat::ArepoTng.eeos_sf_nh_floor_cm3(1.0) - EEOS_SF_NH_FLOOR_CM3 as f64).abs() < 1e-12);
+
+        // With per-cell SFR:
+        // 0: n_H = 0.10 (between TNG 0.085 and SIMBA 0.13), SFR > 0 -> untouched in SIMBA, clamped to 1e3 K in TNG
+        // 1: n_H = 3.0 (>= 0.13), SFR > 0, T = 3e4 K -> clamped to 1e4 K in SIMBA, 1e3 K in TNG
+        // 2: n_H = 3.0 (>= 0.13), SFR > 0, T = 5e3 K -> already cooler than 1e4 K, stays 5e3 K in SIMBA
+        // 3: n_H = 3.0 (>= 0.13), SFR = 0, T = 1e6 K -> non-SF hot dense gas untouched in both
+        let mut simba = GasSnapshot::generate_synthetic_cgm(4, 99);
+        simba.meta.format = SimFormat::Simba;
+        simba.nh_cm3.copy_from_slice(&[0.10, 3.0, 3.0, 3.0]);
+        simba.temp_k.copy_from_slice(&[2.0e4, 3.0e4, 5.0e3, 1.0e6]);
+        simba.sfr_msun_yr.copy_from_slice(&[0.02, 0.5, 0.1, 0.0]);
+        simba.x_hi.copy_from_slice(&[0.4, 0.005, 0.9, 1e-6]);
+
+        let mut tng = simba.clone();
+        tng.meta.format = SimFormat::ArepoTng;
+
+        assert_eq!(simba.apply_eeos_cold_phase(), 2);
+        assert_eq!(simba.temp_k, [2.0e4, SIMBA_ISM_TCOLD_K, 5.0e3, 1.0e6]);
+        // SIMBA SF cells above 0.13 cm^-3 bypass Grackle's floor-T x_HI; below 0.13 keeps snapshot x_HI
+        assert!(simba.snapshot_x_hi(0).is_some());
+        assert!(simba.snapshot_x_hi(1).is_none());
+        assert!(simba.snapshot_x_hi(2).is_none());
+        assert!(simba.snapshot_x_hi(3).is_some());
+
+        // TNG retains exact SH03 behavior (0.085 cm^-3 floor, 1e3 K clamp)
+        assert_eq!(tng.apply_eeos_cold_phase(), 3);
+        assert_eq!(tng.temp_k, [EEOS_TCOLD_K, EEOS_TCOLD_K, EEOS_TCOLD_K, 1.0e6]);
+
+        // Without per-cell SFR: SIMBA selects n_H >= 0.13 AND within 0.5 dex of T_floor(n_H)
+        let mut simba_nosfr = GasSnapshot::generate_synthetic_cgm(4, 101);
+        simba_nosfr.meta.format = SimFormat::Simba;
+        simba_nosfr.sfr_msun_yr.clear();
+        // 0: n_H = 0.11 (< 0.13) -> untouched
+        // 1: n_H = 1.0, T = 2.5e4 K (within 0.5 dex of T_floor(1.0) = 1.97e4 K) -> clamped to 1e4 K
+        // 2: n_H = 1.0, T = 1.0e6 K (> 0.5 dex above T_floor -> hot feedback/wind gas) -> untouched
+        // 3: n_H = 10.0, T = 5.0e4 K (within 0.5 dex of T_floor(10.0) = 4.25e4 K) -> clamped to 1e4 K
+        simba_nosfr.nh_cm3.copy_from_slice(&[0.11, 1.0, 1.0, 10.0]);
+        simba_nosfr.temp_k.copy_from_slice(&[1.5e4, 2.5e4, 1.0e6, 5.0e4]);
+        assert_eq!(simba_nosfr.apply_eeos_cold_phase(), 2);
+        assert_eq!(simba_nosfr.temp_k, [1.5e4, SIMBA_ISM_TCOLD_K, 1.0e6, SIMBA_ISM_TCOLD_K]);
+        // Idempotent after clamping
+        assert!(!simba_nosfr.is_eeos_star_forming(0));
+        assert!(simba_nosfr.is_eeos_star_forming(1));
+        assert!(!simba_nosfr.is_eeos_star_forming(2));
+        assert!(simba_nosfr.is_eeos_star_forming(3));
+
+        // Explicit override API: SfGasModel::None disables clamping; SpringelHernquist03 opts into 1e3 K
+        let mut raw_override = GasSnapshot::generate_synthetic_cgm(2, 102);
+        raw_override.meta.format = SimFormat::Simba;
+        raw_override.nh_cm3.copy_from_slice(&[3.0, 0.10]);
+        raw_override.temp_k.copy_from_slice(&[3.0e4, 2.0e4]);
+        raw_override.sfr_msun_yr.copy_from_slice(&[0.5, 0.1]);
+        assert_eq!(raw_override.apply_eeos_cold_phase_with_model(SfGasModel::None), 0);
+        assert_eq!(raw_override.temp_k, [3.0e4, 2.0e4]);
+        assert_eq!(
+            raw_override.apply_eeos_cold_phase_with_model(SfGasModel::SpringelHernquist03),
+            2
+        );
+        assert_eq!(raw_override.temp_k, [EEOS_TCOLD_K, EEOS_TCOLD_K]);
     }
 }

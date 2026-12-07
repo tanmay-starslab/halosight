@@ -135,7 +135,7 @@
         <ul class="toc-list">
           <li><a class="toc-link" href="#sdk-cli-mcp-api">SDK, CLI, MCP &amp; REST API</a></li>
           <li><a class="toc-link toc-sub" href="#python-sdk">Python SDK &amp; JupyterLab</a></li>
-          <li><a class="toc-link toc-sub" href="#cgs-cli">cgs-cli (31 Subcommands)</a></li>
+          <li><a class="toc-link toc-sub" href="#cgs-cli">cgs-cli (33 Subcommands)</a></li>
           <li><a class="toc-link toc-sub" href="#mcp-server">MCP Server (49 Tools)</a></li>
           <li><a class="toc-link toc-sub" href="#rest-api">REST API Reference</a></li>
         </ul>
@@ -170,7 +170,7 @@
               <div class="stat-label">Dual-Engine Astronomy Toolkits</div>
             </div>
             <div class="stat-card">
-              <div class="stat-value">31</div>
+              <div class="stat-value">33</div>
               <div class="stat-label">cgs-cli Subcommands</div>
             </div>
             <div class="stat-card">
@@ -854,12 +854,12 @@ cgs orchestrator</code></pre>
         </section>
 
         <!-- SECTION 6: PYTHON SDK, CLI, MCP SERVER & REST API -->
-        <section id="sdk-cli-mcp-api" class="doc-section" data-keywords="python sdk cgs_client jupyterlab widget cgs-cli 31 subcommands completions mcp server 49 tools rest api reference websocket json-rpc">
+        <section id="sdk-cli-mcp-api" class="doc-section" data-keywords="python sdk cgs_client jupyterlab widget cgs-cli 33 subcommands completions mcp server 49 tools rest api reference websocket json-rpc">
           <h2>6. Python SDK, <code>cgs-cli</code>, MCP Server &amp; REST API</h2>
 
           <h3 id="python-sdk">Python SDK (<code>cgs_client</code>) &amp; JupyterLab Widget</h3>
           <p>
-            <code>CgsClient</code> (<code>cgs_client</code>) is a zero-dependency Python 3.9+ client with <strong>97 public methods</strong> supporting REST, <code>/ws/live</code> JSON-RPC 2.0,
+            <code>CgsClient</code> (<code>cgs_client</code>) is a zero-dependency Python 3.9+ client with <strong>108 public methods</strong> supporting REST, <code>/ws/live</code> JSON-RPC 2.0,
             NumPy 3D volume push, <code>yt</code>/Trident LightRay streaming, interactive JupyterLab widgets, and all 46 Dual-Engine Toolkits.
           </p>
           <div class="code-block" data-lang="bash">
@@ -880,12 +880,12 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
     widget = cgs.embed(height=640)</code></pre>
           </div>
 
-          <h3 id="cgs-cli"><code>cgs-cli</code> (31 Subcommands &amp; Shell Completions)</h3>
+          <h3 id="cgs-cli"><code>cgs-cli</code> (33 Subcommands &amp; Shell Completions)</h3>
           <p>
             The headless Rust CLI (<code>cgs</code>) executes direct <code>cgs-core</code> computations, batch surveys,
             voxelization, benchmarks, and server management without requiring a browser.
           </p>
-          <div class="tag-list" aria-label="All 31 cgs-cli subcommands">
+          <div class="tag-list" aria-label="All 33 cgs-cli subcommands">
             <span class="tag">serve</span><span class="tag">build-index</span><span class="tag">bench</span>
             <span class="tag">raycast</span><span class="tag">radial-stats</span><span class="tag">grizli</span>
             <span class="tag">galapy</span><span class="tag">galax</span><span class="tag">halox</span>
@@ -894,7 +894,8 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
             <span class="tag">linetools</span><span class="tag">rascas</span><span class="tag">smart</span>
             <span class="tag">voigtfit</span><span class="tag">thor</span><span class="tag">rbcodes</span>
             <span class="tag">toolkit</span><span class="tag">maps</span><span class="tag">camels</span>
-            <span class="tag">voxelize</span><span class="tag">completions</span><span class="tag">backends</span>
+            <span class="tag">voxelize</span><span class="tag">survey</span><span class="tag">inspect</span>
+            <span class="tag">completions</span><span class="tag">backends</span>
             <span class="tag">cluster</span><span class="tag">orchestrator</span><span class="tag">envs</span>
             <span class="tag">labs</span>
           </div>

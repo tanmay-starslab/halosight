@@ -17,6 +17,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "HaloSight",
         "width": 1440,
         "height": 900,

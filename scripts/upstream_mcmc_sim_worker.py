@@ -1192,6 +1192,17 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
         kwargs["psf"] = psf_kernel
 
     morphs = statmorph.source_morphology(img_sub, segmap, **kwargs)
+    if not morphs:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "sed",
+            "packages": probe["packages"],
+            "warnings": [
+                f"Upstream statmorph returned no valid source morphologies for '{display_name}'."
+            ],
+            "result": None,
+        }
     m = morphs[0]
     gini = _safe_float(getattr(m, "gini", None))
     m20 = _safe_float(getattr(m, "m20", None))

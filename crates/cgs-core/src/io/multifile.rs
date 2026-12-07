@@ -3163,6 +3163,11 @@ mod tests {
             }
             apply_eeos_unless_grid_code(&mut snap);
             assert_eq!(snap.temp_k[0] < 1e6, expect_clamp, "{format:?}");
+            if format == SimFormat::Simba {
+                assert_eq!(snap.temp_k[0], crate::snapshot::SIMBA_ISM_TCOLD_K, "Simba uses 1e4 K");
+            } else if expect_clamp {
+                assert_eq!(snap.temp_k[0], crate::snapshot::EEOS_TCOLD_K, "{format:?} uses 1e3 K");
+            }
             if !expect_clamp {
                 assert_eq!(snap.meta.eeos_reconstructed_cells, 0, "{format:?}");
                 assert_eq!(snap.meta.eeos_cold_fraction, 0.0, "{format:?}");
