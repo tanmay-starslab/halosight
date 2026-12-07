@@ -43,6 +43,8 @@ TOOLKIT_ENV_GROUPS: dict[str, str | None] = {
     "swift": "cgm",
     "enzo-grackle": "cgm",
     "gizmo-fire": "cgm",
+    "arepo-sublink": "cgm",
+    "ramses": "cgm",
 }
 
 TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
@@ -64,6 +66,14 @@ TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
         ("halo_analysis", "halo-analysis"),
         ("firestudio", "firestudio"),
         ("h5py", "h5py"),
+    ],
+    "arepo-sublink": [
+        ("illustris_python", "illustris-python"),
+        ("h5py", "h5py"),
+    ],
+    "ramses": [
+        ("osyris", "osyris"),
+        ("yt", "yt"),
     ],
 }
 
@@ -113,6 +123,10 @@ def probe_toolkit(toolkit: str) -> dict[str, Any]:
         avail = any(p["installed"] and p["name"] in ("pygrackle", "yt") for p in pkgs)
     elif toolkit == "gizmo-fire":
         avail = any(p["installed"] and p["name"] == "gizmo_analysis" for p in pkgs)
+    elif toolkit == "arepo-sublink":
+        avail = any(p["installed"] and p["name"] == "illustris_python" for p in pkgs)
+    elif toolkit == "ramses":
+        avail = any(p["installed"] and p["name"] in ("osyris", "yt") for p in pkgs)
     else:
         avail = False
     return {
@@ -2353,15 +2367,20 @@ def run_gizmo_fire(file_path: Path | None, filename: str | None, params: dict[st
                 except Exception:
                     pass
 
+    halo_pkg = next((p for p in probe["packages"] if p["name"] == "halo_analysis" and p["installed"]), None)
+    fs_pkg = next((p for p in probe["packages"] if p["name"] == "firestudio" and p["installed"]), None)
     return {
         "engine_mode": "upstream",
         "upstream_available": True,
+        "upstream_version": gizmo_pkg.get("version"),
         "env_group": "cgm",
         "packages": probe["packages"],
         "warnings": [],
         "result": {
             "filename": filename,
             "gizmo_analysis_version": gizmo_pkg.get("version"),
+            "halo_analysis_version": halo_pkg.get("version") if halo_pkg else None,
+            "firestudio_version": fs_pkg.get("version") if fs_pkg else None,
             "redshift": redshift,
             "box_size_kpc_h": box_size,
             "hubble_param": hubble_param,
@@ -2375,6 +2394,314 @@ def run_gizmo_fire(file_path: Path | None, filename: str | None, params: dict[st
             "v_out_95_025rvir_kms": v_out_95_025,
             "eta_m_025rvir": eta_m_025,
             "eta_z_025rvir": eta_z_025,
+        },
+    }
+
+
+def run_arepo_sublink(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
+    probe = probe_toolkit("arepo-sublink")
+    il_pkg = next((p for p in probe["packages"] if p["name"] == "illustris_python" and p["installed"]), None)
+    if il_pkg is None:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["illustris_python is not installed in the managed cgm environment."],
+            "result": None,
+        }
+    if file_path is None or not filename:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                "Upload an AREPO / IllustrisTNG HDF5 snapshot or SubFind catalog (.hdf5/.h5) to analyze cells and subhalos via upstream illustris_python."
+            ],
+            "result": None,
+        }
+
+    ext = Path(filename).suffix.lower()
+    try:
+        head = file_path.read_bytes()[:8]
+    except OSError as exc:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [f"Could not read uploaded file '{filename}': {exc}"],
+            "result": None,
+        }
+    if ext not in (".hdf5", ".h5") or head != b"\x89HDF\r\n\x1a\n":
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                f"'{filename}' is not an AREPO/IllustrisTNG HDF5 dataset (.hdf5/.h5); using Analytical Preview."
+            ],
+            "result": None,
+        }
+
+    import tempfile
+    import h5py  # type: ignore
+    import numpy as np  # type: ignore
+    import illustris_python as il  # type: ignore
+
+    snap_num = int(params.get("snap_num") or 99)
+    with h5py.File(file_path, "r") as h5:
+        top_keys = set(h5.keys())
+        is_groupcat = "Subhalo" in top_keys or "Group" in top_keys
+
+    redshift = None
+    box_size_ckpc_h = None
+    hubble_param = None
+    n_gas_cells = 0
+    n_subhalos = 0
+    n_fof_groups = 0
+    log10_m200_msun = None
+    log10_mstar_msun = None
+    log10_mbh_msun = None
+    total_gas_mass_msun = None
+    dataset_kind = "groupcat" if is_groupcat else "snapshot"
+
+    with tempfile.TemporaryDirectory(prefix="cgs-arepo-snap-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        if is_groupcat:
+            gdir = tmp_root / f"groups_{snap_num:03d}"
+            gdir.mkdir(parents=True, exist_ok=True)
+            link_path = gdir / f"fof_subhalo_tab_{snap_num:03d}.0.hdf5"
+        else:
+            sdir = tmp_root / f"snapdir_{snap_num:03d}"
+            sdir.mkdir(parents=True, exist_ok=True)
+            link_path = sdir / f"snap_{snap_num:03d}.0.hdf5"
+        try:
+            link_path.symlink_to(file_path)
+        except OSError:
+            shutil.copy2(file_path, link_path)
+
+        if is_groupcat:
+            hdr = il.groupcat.loadHeader(str(tmp_root), snap_num)
+            redshift = _safe_float(hdr.get("Redshift"))
+            box_size_ckpc_h = _safe_float(hdr.get("BoxSize"))
+            hubble_param = _safe_float(hdr.get("HubbleParam")) or 0.6774
+            n_subhalos = int(hdr.get("Nsubgroups_Total", hdr.get("Nsubgroups_ThisFile", 0)) or 0)
+            n_fof_groups = int(hdr.get("Ngroups_Total", hdr.get("Ngroups_ThisFile", 0)) or 0)
+            unit_msun = 1.0e10 / max(hubble_param, 1e-3)
+            if n_fof_groups > 0:
+                try:
+                    halos = il.groupcat.loadHalos(str(tmp_root), snap_num, fields=["Group_M_Crit200"])
+                    arr = np.asarray(halos, dtype=np.float64)
+                    pos = arr[arr > 0.0]
+                    if pos.size > 0:
+                        log10_m200_msun = _safe_float(math.log10(float(np.max(pos)) * unit_msun))
+                except Exception:
+                    pass
+            if n_subhalos > 0:
+                try:
+                    subs = il.groupcat.loadSubhalos(
+                        str(tmp_root), snap_num, fields=["SubhaloMassType", "SubhaloBHMass"]
+                    )
+                    if isinstance(subs, dict):
+                        mtype = np.asarray(subs.get("SubhaloMassType", []), dtype=np.float64)
+                        if mtype.ndim == 2 and mtype.shape[1] > 4 and mtype.shape[0] > 0:
+                            mstar_max = float(np.max(mtype[:, 4])) * unit_msun
+                            if mstar_max > 0.0:
+                                log10_mstar_msun = _safe_float(math.log10(mstar_max))
+                        bh = np.asarray(subs.get("SubhaloBHMass", []), dtype=np.float64)
+                        if bh.size > 0:
+                            mbh_max = float(np.max(bh)) * unit_msun
+                            if mbh_max > 0.0:
+                                log10_mbh_msun = _safe_float(math.log10(mbh_max))
+                except Exception:
+                    pass
+        else:
+            with h5py.File(file_path, "r") as h5:
+                hdr_attrs = dict(h5["Header"].attrs) if "Header" in h5 else {}
+            redshift = _safe_float(hdr_attrs.get("Redshift"))
+            box_size_ckpc_h = _safe_float(hdr_attrs.get("BoxSize"))
+            hubble_param = _safe_float(hdr_attrs.get("HubbleParam")) or 0.6774
+            p_nums = hdr_attrs.get("NumPart_Total", hdr_attrs.get("NumPart_ThisFile"))
+            if p_nums is not None and len(p_nums) > 0:
+                n_gas_cells = int(p_nums[0])
+            unit_msun = 1.0e10 / max(hubble_param, 1e-3)
+            if n_gas_cells > 0:
+                masses = il.snapshot.loadSubset(str(tmp_root), snap_num, "gas", fields=["Masses"])
+                arr = np.asarray(masses, dtype=np.float64)
+                if arr.size > 0:
+                    total_gas_mass_msun = _safe_float(float(np.nansum(arr)) * unit_msun)
+
+    ver = il_pkg.get("version") or "installed"
+    return {
+        "engine_mode": "upstream",
+        "upstream_available": True,
+        "upstream_version": ver,
+        "env_group": "cgm",
+        "packages": probe["packages"],
+        "warnings": [],
+        "result": {
+            "filename": filename,
+            "dataset_kind": dataset_kind,
+            "illustris_python_version": ver,
+            "redshift": redshift,
+            "box_size_ckpc_h": box_size_ckpc_h,
+            "hubble_param": hubble_param,
+            "n_gas_cells": n_gas_cells,
+            "n_subhalos": n_subhalos,
+            "n_fof_groups": n_fof_groups,
+            "log10_m200_msun": log10_m200_msun,
+            "log10_mstar_msun": log10_mstar_msun,
+            "log10_mbh_msun": log10_mbh_msun,
+            "total_gas_mass_msun": total_gas_mass_msun,
+        },
+    }
+
+
+def run_ramses(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
+    probe = probe_toolkit("ramses")
+    osyris_pkg = next((p for p in probe["packages"] if p["name"] == "osyris" and p["installed"]), None)
+    yt_pkg = next((p for p in probe["packages"] if p["name"] == "yt" and p["installed"]), None)
+    if osyris_pkg is None and yt_pkg is None:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["Neither osyris nor yt is installed in the managed cgm environment."],
+            "result": None,
+        }
+    if file_path is None:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                "Upload a RAMSES output directory / info_XXXXX.txt or yt-loadable HDF5 AMR dataset to inspect octree cells via upstream osyris / yt."
+            ],
+            "result": None,
+        }
+
+    warnings: list[str] = []
+    label = filename or file_path.name
+    engine_pkg = None
+    version = None
+    redshift = None
+    box_len_mpc_h = None
+    levelmin = None
+    levelmax = None
+    n_cells = None
+    field_count = None
+
+    # 1. Try osyris on RAMSES output_XXXXX directories or info_XXXXX.txt files
+    if osyris_pkg is not None:
+        nout = None
+        parent_dir = None
+        m_info = re.match(r"^info_(\d+)\.txt$", file_path.name)
+        m_dir = re.match(r"^output_(\d+)$", file_path.name)
+        if m_info and file_path.is_file():
+            nout = int(m_info.group(1))
+            parent_dir = file_path.parent.parent if file_path.parent.name.startswith("output_") else file_path.parent
+        elif m_dir and file_path.is_dir():
+            nout = int(m_dir.group(1))
+            parent_dir = file_path.parent
+        if nout is not None and parent_dir is not None:
+            try:
+                import osyris  # type: ignore
+
+                ds = osyris.RamsesDataset(nout, path=str(parent_dir)).load()
+                meta = getattr(ds, "meta", {}) or {}
+                levelmin = int(meta["levelmin"]) if "levelmin" in meta else None
+                levelmax = int(meta["levelmax"]) if "levelmax" in meta else None
+                aexp = _safe_float(meta.get("aexp"))
+                if aexp is not None and aexp > 0.0:
+                    redshift = _safe_float(max(0.0, (1.0 / aexp) - 1.0))
+                boxlen = _safe_float(meta.get("boxlen"))
+                if boxlen is not None and boxlen > 0.0:
+                    box_len_mpc_h = boxlen
+                if "hydro" in ds and hasattr(ds["hydro"], "__len__"):
+                    n_cells = int(len(ds["hydro"]))
+                    field_count = int(len(list(ds["hydro"].keys())))
+                engine_pkg = "osyris"
+                version = osyris_pkg.get("version") or "installed"
+            except Exception as exc:
+                warnings.append(f"osyris loader fallback: {exc}")
+
+    # 2. Try yt.load() on RAMSES info_XXXXX.txt, output_XXXXX, or HDF5/AMR files
+    if engine_pkg is None and yt_pkg is not None:
+        try:
+            import yt  # type: ignore
+
+            yt.set_log_level(50)
+            target = file_path
+            if target.is_dir():
+                infos = sorted(target.glob("info_*.txt"))
+                if infos:
+                    target = infos[0]
+            ds = yt.load(str(target))
+            redshift = _safe_float(getattr(ds, "current_redshift", None))
+            if hasattr(ds, "domain_width"):
+                try:
+                    dw_mpc = ds.domain_width.to("Mpccm/h")
+                    box_len_mpc_h = _safe_float(dw_mpc[0].value)
+                except Exception:
+                    try:
+                        dw_mpc = ds.domain_width.to("Mpc")
+                        box_len_mpc_h = _safe_float(dw_mpc[0].value)
+                    except Exception:
+                        box_len_mpc_h = _safe_float(ds.domain_width[0])
+            levelmin = int(getattr(ds, "min_level", 0) or 0)
+            max_lvl = getattr(ds, "max_level", None)
+            if max_lvl is not None:
+                levelmax = int(max_lvl)
+            flist = getattr(ds, "field_list", None)
+            if flist is not None:
+                field_count = int(len(flist))
+            try:
+                ad = ds.all_data()
+                for fkey in (("gas", "density"), ("ramses", "Density"), ("stream", "density")):
+                    if fkey in ds.derived_field_list or fkey in ds.field_list:
+                        n_cells = int(ad[fkey].size)
+                        break
+            except Exception:
+                pass
+            engine_pkg = "yt"
+            version = yt_pkg.get("version") or "installed"
+        except Exception as exc:
+            warnings.append(f"yt loader fallback: {exc}")
+
+    if engine_pkg is None:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": warnings or [f"Could not load '{label}' with osyris or yt; using Analytical Preview."],
+            "result": None,
+        }
+
+    return {
+        "engine_mode": "upstream",
+        "upstream_available": True,
+        "upstream_version": version,
+        "env_group": "cgm",
+        "packages": probe["packages"],
+        "warnings": warnings,
+        "result": {
+            "filename": label,
+            "engine_package": engine_pkg,
+            "osyris_version": osyris_pkg.get("version") if osyris_pkg else None,
+            "yt_version": yt_pkg.get("version") if yt_pkg else None,
+            "version": version,
+            "redshift": redshift,
+            "box_len_mpc_h": box_len_mpc_h,
+            "levelmin": levelmin,
+            "levelmax": levelmax,
+            "n_cells": n_cells,
+            "field_count": field_count,
         },
     }
 
@@ -2426,6 +2753,8 @@ def main() -> int:
         "swift": run_swift,
         "enzo-grackle": run_enzo_grackle,
         "gizmo-fire": run_gizmo_fire,
+        "arepo-sublink": run_arepo_sublink,
+        "ramses": run_ramses,
     }
     try:
         with contextlib.redirect_stdout(sys.stderr):

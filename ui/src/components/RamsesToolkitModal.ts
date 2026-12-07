@@ -104,6 +104,11 @@ export interface RamsesToolkitResponse {
   ramses_nml: string;
   pymses_script: string;
   bibtex: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_executed?: boolean;
+  upstream_version?: string | null;
+  provenance_note?: string;
 }
 
 export interface RamsesBridgeStatus {
@@ -1727,7 +1732,10 @@ export class RamsesToolkitModal {
       if (!this.isOpenFlag || ctrl.signal.aborted || gen !== this.runGen) return;
       this.setRunError(null);
       this.lastResponse = data;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode =
+        data.engine_mode === 'upstream' || data.upstream_executed
+          ? 'upstream'
+          : 'analytical_preview';
       this.renderBridgeStatus();
       this.renderAll();
     } catch (err) {

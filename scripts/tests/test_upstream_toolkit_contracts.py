@@ -304,6 +304,8 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
             assert tid in (
+                "agama",
+                "arepo-sublink",
                 "bagpipes",
                 "camb-class",
                 "cigale",
@@ -318,6 +320,7 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "phoebe",
                 "colossus",
                 "galfit",
+                "gizmo-fire",
                 "grizli",
                 "rebound",
                 "rockstar",
@@ -333,6 +336,7 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "msaexp",
                 "pianistpy",
                 "pynbody-tangos",
+                "ramses",
                 "trident-yt",
                 "voigtfit",
             ), (
@@ -379,6 +383,8 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         "swift",
         "enzo-grackle",
         "gizmo-fire",
+        "arepo-sublink",
+        "ramses",
         "rockstar",
         "pynbody-tangos",
     }
@@ -391,7 +397,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
     for tid in ("colossus", "halotools", "pyigm", "camb-class", "cigale"):
         assert f'"{tid}"' in cosmo_src, f"{tid} missing from upstream_cosmo_igm_worker.py"
     mcmc_src = (REPO_ROOT / "scripts/upstream_mcmc_sim_worker.py").read_text(encoding="utf-8")
-    for tid in ("galfit", "eazy-sextractor", "swift", "enzo-grackle"):
+    for tid in ("galfit", "eazy-sextractor", "swift", "enzo-grackle", "gizmo-fire", "arepo-sublink", "ramses"):
         assert f'"{tid}"' in mcmc_src, f"{tid} missing from upstream_mcmc_sim_worker.py"
 
     backend_to_tid = {"yt": "trident-yt", "trident": "trident-yt", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
@@ -804,3 +810,146 @@ def test_w157_cigale_galfit_swift_real_upstream_wiring() -> None:
     assert '"compiled_galfit_binary_used": False' in mcmc_src
     assert '"engine": "statmorph"' in mcmc_src
     assert '"engine": "swiftsimio"' in mcmc_src
+
+
+def test_w157_simreaders_and_agama_upstream_wiring_and_workers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify Wave 157 real uv-managed upstream wiring for arepo-sublink, gizmo-fire, ramses, and conditional agama."""
+    import ast
+    import toolkit_upstream_matrix as tm
+
+    w157_toolkits = ("arepo-sublink", "gizmo-fire", "ramses", "agama")
+    rows = _matrix_rows()
+    for tid in w157_toolkits:
+        assert tid in tm.ENDPOINT_UPSTREAM, f"{tid} missing from toolkit_upstream_matrix.ENDPOINT_UPSTREAM"
+        assert tid in tm.ROUTES, f"{tid} missing from toolkit_upstream_matrix.ROUTES"
+        assert rows[tid][2] != "native Rust", f"{tid} endpoint must reflect upstream support in TOOLKIT_UPSTREAM_MATRIX.md"
+
+    exec_ids = set(_parse_rust_str_slice(BACKENDS_API_RS, "UPSTREAM_EXEC_BACKENDS"))
+    for tid in w157_toolkits:
+        assert tid in exec_ids, f"{tid} missing from UPSTREAM_EXEC_BACKENDS"
+
+    # Rust server handler wiring checks
+    server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
+    for filename, marker in (
+        ("arepo_sublink_toolkit_api.rs", "upstream_mcmc_sim_worker.py"),
+        ("gizmo_fire_toolkit_api.rs", "upstream_mcmc_sim_worker.py"),
+        ("ramses_toolkit_api.rs", "upstream_mcmc_sim_worker.py"),
+        ("agama_toolkit_api.rs", "upstream_dynamics_worker.py"),
+    ):
+        text = (server_src / filename).read_text(encoding="utf-8")
+        assert marker in text, f"{filename} missing upstream marker {marker!r}"
+        if filename != "gizmo_fire_toolkit_api.rs":
+            assert "prefer_upstream_from_request" in text, f"{filename} missing prefer_upstream_from_request"
+            assert "run_managed_python_worker_value" in text, f"{filename} missing run_managed_python_worker_value"
+        else:
+            assert "engine_mode" in text, "gizmo_fire_toolkit_api.rs must support engine_mode"
+        if filename == "agama_toolkit_api.rs":
+            assert '"potential_components"' in text, "agama_toolkit_api.rs must send potential_components to dynamics worker"
+
+    # CLI allowed payload keys parity
+    cli_src = (REPO_ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+    for tid in w157_toolkits:
+        block = cli_src.split(f'"{tid}" => Some(&[', 1)[1].split("]),", 1)[0]
+        assert '"prefer_upstream"' in block, f"CLI {tid} missing prefer_upstream key"
+        assert '"engine_mode"' in block, f"CLI {tid} missing engine_mode key"
+        if tid != "agama":
+            assert '"upload_ref"' in block, f"CLI {tid} missing upload_ref key"
+
+    # Worker script parses cleanly and handles honest analytical_preview fallback without files
+    worker_path = SCRIPTS_DIR / "upstream_mcmc_sim_worker.py"
+    ast.parse(worker_path.read_text(encoding="utf-8"))
+
+    import upstream_mcmc_sim_worker as sim_worker
+
+    for tid, fn in (
+        ("arepo-sublink", sim_worker.run_arepo_sublink),
+        ("gizmo-fire", sim_worker.run_gizmo_fire),
+        ("ramses", sim_worker.run_ramses),
+    ):
+        no_file = fn(None, None, {})
+        assert no_file["engine_mode"] == "analytical_preview", f"{tid} must stay analytical_preview without dataset"
+        assert no_file["env_group"] == "cgm"
+
+    # Mocked real upstream execution contract for ramses (osyris)
+    info_file = tmp_path / "output_00001" / "info_00001.txt"
+    info_file.parent.mkdir(parents=True, exist_ok=True)
+    info_file.write_text("ncpu = 1\nlevelmin = 6\nlevelmax = 12\n", encoding="utf-8")
+
+    fake_osyris = types.ModuleType("osyris")
+
+    class _FakeOsyrisDs:
+        meta = {"levelmin": 6, "levelmax": 12, "aexp": 0.5, "boxlen": 10.0}
+
+        def __contains__(self, key: str) -> bool:
+            return key == "hydro"
+
+        def __getitem__(self, key: str) -> dict[str, list[float]]:
+            return {"density": [1.0, 2.0, 3.0]}
+
+    class _FakeRamsesDataset:
+        def __init__(self, nout: int, path: str) -> None:
+            self.nout = nout
+            self.path = path
+
+        def load(self) -> _FakeOsyrisDs:
+            return _FakeOsyrisDs()
+
+    fake_osyris.RamsesDataset = _FakeRamsesDataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "osyris", fake_osyris)
+    monkeypatch.setattr(
+        sim_worker,
+        "probe_toolkit",
+        lambda tk: {
+            "toolkit": tk,
+            "env_group": "cgm",
+            "upstream_available": True,
+            "packages": [{"name": "osyris", "installed": True, "version": "3.2.1"}],
+        },
+    )
+    ramses_ok = sim_worker.run_ramses(info_file, info_file.name, {})
+    assert ramses_ok["engine_mode"] == "upstream"
+    assert ramses_ok["upstream_version"] == "3.2.1"
+    assert ramses_ok["result"]["engine_package"] == "osyris"
+    assert ramses_ok["result"]["levelmin"] == 6
+    assert ramses_ok["result"]["levelmax"] == 12
+    assert ramses_ok["result"]["redshift"] == pytest.approx(1.0, rel=1e-6)
+
+    # Mocked real upstream execution contract for arepo-sublink snapshot (reads HDF5 Header + illustris_python.snapshot.loadSubset)
+    h5py = pytest.importorskip("h5py")
+    import numpy as np
+
+    arepo_snap = tmp_path / "snap_099.0.hdf5"
+    with h5py.File(arepo_snap, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.5
+        hdr.attrs["BoxSize"] = 35000.0
+        hdr.attrs["HubbleParam"] = 0.6774
+        hdr.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int64)
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Masses", data=np.array([0.01, 0.02, 0.03, 0.04], dtype=np.float64))
+
+    fake_il = types.ModuleType("illustris_python")
+    fake_il_snap = types.ModuleType("illustris_python.snapshot")
+    fake_il_snap.loadSubset = lambda base, snap, ptype, fields=None: np.array([0.01, 0.02, 0.03, 0.04])  # type: ignore[attr-defined]
+    fake_il.snapshot = fake_il_snap  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "illustris_python", fake_il)
+    monkeypatch.setitem(sys.modules, "illustris_python.snapshot", fake_il_snap)
+    monkeypatch.setattr(
+        sim_worker,
+        "probe_toolkit",
+        lambda tk: {
+            "toolkit": tk,
+            "env_group": "cgm",
+            "upstream_available": True,
+            "packages": [{"name": "illustris_python", "installed": True, "version": "1.1.1"}],
+        },
+    )
+    arepo_ok = sim_worker.run_arepo_sublink(arepo_snap, arepo_snap.name, {"snap_num": 99})
+    assert arepo_ok["engine_mode"] == "upstream"
+    assert arepo_ok["upstream_version"] == "1.1.1"
+    assert arepo_ok["result"]["dataset_kind"] == "snapshot"
+    assert arepo_ok["result"]["redshift"] == pytest.approx(0.5, rel=1e-6)
+    assert arepo_ok["result"]["n_gas_cells"] == 4
+    assert arepo_ok["result"]["total_gas_mass_msun"] > 0.0

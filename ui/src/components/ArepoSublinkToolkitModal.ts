@@ -112,6 +112,11 @@ export interface ArepoSublinkResponse {
   param_arepo_txt: string;
   run_sublink_py: string;
   bibtex: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_executed?: boolean;
+  upstream_version?: string | null;
+  provenance_note?: string;
 }
 
 export interface ArepoSublinkExternalStatus {
@@ -1084,24 +1089,37 @@ export class ArepoSublinkToolkitModal {
       const data = (await res.json()) as ArepoSublinkResponse;
       if (!this.openFlag || seq !== this.reqSeq) return;
       this.lastResponse = data;
-      const anyUpstream = Boolean(
-        this.lastStatus?.arepo_available || this.lastStatus?.illustris_python_available,
+      const upstreamExecuted = Boolean(
+        data.upstream_executed || data.engine_mode === 'upstream',
       );
+      const anyUpstream = Boolean(
+        upstreamExecuted ||
+          this.lastStatus?.arepo_available ||
+          this.lastStatus?.illustris_python_available,
+      );
+      const upstreamVersion =
+        data.upstream_version ??
+        this.lastStatus?.illustris_python_version ??
+        this.lastStatus?.arepo_version ??
+        null;
       const prov = resolveHonestEngineProvenance({
         upstreamLabel: 'AREPO / illustris_python',
-        upstreamExecuted: false,
+        upstreamExecuted,
         upstreamDetected: anyUpstream,
-        upstreamVersion:
-          this.lastStatus?.illustris_python_version ?? this.lastStatus?.arepo_version ?? null,
+        upstreamVersion,
         envGroup: 'cgm',
       });
       const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
       if (pillEl) {
-        pillEl.textContent = 'Analytical Preview';
+        if (upstreamExecuted) {
+          pillEl.textContent = 'Real Upstream';
+        } else {
+          pillEl.textContent = 'Analytical Preview';
+        }
         pillEl.dataset.tooltip = prov.tooltip;
       }
       this.realBridge?.setProvenance({
-        upstreamExecuted: false,
+        upstreamExecuted,
         upstreamDetected: anyUpstream,
         upstreamVersion:
           this.lastStatus?.illustris_python_version ?? this.lastStatus?.arepo_version ?? null,

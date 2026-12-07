@@ -2540,6 +2540,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "n_radial",
             "n_particles",
             "seed",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "arepo-sublink" => Some(&[
             "preset",
@@ -2560,6 +2562,9 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "minor_merger_count",
             "num_snapshots",
             "num_density_bins",
+            "prefer_upstream",
+            "engine_mode",
+            "upload_ref",
         ]),
         "athena" => Some(&[
             "preset",
@@ -2818,6 +2823,9 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "n_sfh_bins",
             "n_radial_bins",
             "seed",
+            "prefer_upstream",
+            "engine_mode",
+            "upload_ref",
         ]),
         "grizli" => Some(&[
             "preset_id",
@@ -3161,6 +3169,9 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "eps_star_base",
             "rt_enabled",
             "mhd_enabled",
+            "prefer_upstream",
+            "engine_mode",
+            "upload_ref",
         ]),
         "rascas" => Some(&[
             "preset_id",
