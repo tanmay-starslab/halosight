@@ -1434,6 +1434,15 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
     if n == 0 {
         return Vec::new();
     }
+    if !lambda_rest_a.is_finite()
+        || lambda_rest_a <= 0.0
+        || !f_osc.is_finite()
+        || f_osc <= 0.0
+        || !gamma_s.is_finite()
+        || gamma_s < 0.0
+    {
+        return vec![1.0; n];
+    }
     let first_finite = vel_kms.iter().copied().find(|v| v.is_finite());
     let last_finite = vel_kms.iter().rev().copied().find(|v| v.is_finite());
     let descending = match (first_finite, last_finite) {
@@ -1465,12 +1474,18 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
     let mut h_buf = vec![0.0_f64; n_m];
 
     for &(vc, log_n, b_in) in components {
+        if !vc.is_finite() || !log_n.is_finite() || !b_in.is_finite() {
+            continue;
+        }
         let b_kms = b_in.clamp(B_KMS_MIN, B_KMS_MAX);
         let b_cms = b_kms * 1e5;
         let inv_b = 1.0 / b_kms;
         let n_col = 10.0_f64.powf(log_n.clamp(LOG_N_MIN, LOG_N_MAX));
         let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
         let tau_0 = coeff_tau * n_col / b_cms;
+        if !a_damp.is_finite() || !tau_0.is_finite() || tau_0 <= 0.0 {
+            continue;
+        }
         for i in 0..n_m {
             u_buf[i] = (vel_model[i] - vc) * inv_b;
         }
@@ -1480,7 +1495,19 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
         }
     }
 
-    let mut flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
+    let mut flux: Vec<f64> = tau
+        .into_iter()
+        .map(|t| {
+            let t_safe = if t.is_finite() {
+                t.clamp(0.0, 500.0)
+            } else if t.is_sign_positive() {
+                500.0
+            } else {
+                0.0
+            };
+            (-t_safe).exp()
+        })
+        .collect();
     if n >= 3 {
         let mut out = vec![0.0_f64; n];
         plan.convolve_padded_into(&flux, &mut out);

@@ -1113,15 +1113,26 @@ fn synthesize_ion_spectrum_impl(
 
     // Fuse exp(-tau), equivalent width integration, and disjoint box-averaging onto the output
     // grid so k > 1 avoids allocating an intermediate `flux_true_f: Vec<f64>` of length `n_fine`.
+    // Use `-(-t).exp_m1()` for EW accumulation to avoid catastrophic cancellation when tau << 1.
     let (tau, flux_true, ew_sum) = if k == 1 {
         let mut flux_true = Vec::with_capacity(n_fine);
         let mut ew_sum = 0.0_f64;
-        for &t in &tau_f {
-            let f = (-t.min(500.0)).exp();
-            ew_sum += (1.0 - f).max(0.0);
+        let mut tau_out = tau_f;
+        for t in &mut tau_out {
+            let t_safe = if t.is_finite() {
+                t.max(0.0)
+            } else if t.is_sign_positive() {
+                f64::MAX
+            } else {
+                0.0
+            };
+            *t = t_safe;
+            let t_exp = t_safe.min(500.0);
+            let f = (-t_exp).exp();
+            ew_sum += -((-t_exp).exp_m1());
             flux_true.push(f);
         }
-        (tau_f, flux_true, ew_sum)
+        (tau_out, flux_true, ew_sum)
     } else {
         let mut tau = Vec::with_capacity(n_pix);
         let mut flux_true = Vec::with_capacity(n_pix);
@@ -1134,15 +1145,24 @@ fn synthesize_ion_spectrum_impl(
             let mut t_acc = 0.0_f64;
             let mut f_acc = 0.0_f64;
             for &t in &tau_f[lo..=hi] {
-                let f = (-t.min(500.0)).exp();
-                t_acc += t;
+                let t_safe = if t.is_finite() {
+                    t.max(0.0)
+                } else if t.is_sign_positive() {
+                    f64::MAX
+                } else {
+                    0.0
+                };
+                let t_exp = t_safe.min(500.0);
+                let f = (-t_exp).exp();
+                t_acc += t_safe;
                 f_acc += f;
-                ew_sum += (1.0 - f).max(0.0);
+                ew_sum += -((-t_exp).exp_m1());
             }
             let cnt = hi - lo + 1;
             let inv_cnt = if cnt == k { inv_k } else { 1.0 / cnt as f64 };
-            tau.push(t_acc * inv_cnt);
-            flux_true.push(f_acc * inv_cnt);
+            let mean_t = t_acc * inv_cnt;
+            tau.push(if mean_t.is_finite() { mean_t } else { f64::MAX });
+            flux_true.push((f_acc * inv_cnt).clamp(0.0, 1.0));
         }
         (tau, flux_true, ew_sum)
     };
@@ -1215,8 +1235,10 @@ fn synthesize_ion_spectrum_impl(
         flux_lsf,
         flux_observed,
         flux_err,
-        log10_n_cm2: if total_col > 0.0 {
+        log10_n_cm2: if total_col.is_finite() && total_col > 0.0 {
             total_col.log10()
+        } else if total_col.is_infinite() && total_col.is_sign_positive() {
+            f64::MAX.log10()
         } else {
             0.0
         },
@@ -1749,6 +1771,10 @@ fn eval_component_tau_into(
     h_buf: &mut [f64],
     out_tau: &mut [f64],
 ) {
+    if !comp.log10_n_cm2.is_finite() || !comp.b_kms.is_finite() || !comp.v_center_kms.is_finite() {
+        out_tau.fill(0.0);
+        return;
+    }
     let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, crate::voigt_fit::LOG_N_MAX));
     let b_kms = comp.b_kms.clamp(crate::voigt_fit::B_KMS_MIN, 300.0);
     let inv_b_kms = 1.0 / b_kms;

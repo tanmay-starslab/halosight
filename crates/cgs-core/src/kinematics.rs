@@ -1177,24 +1177,14 @@ pub struct CogResponse {
 }
 
 /// Evaluate exact FP64 Voigt function $H(a, u)$ for $u \ge 0$, using [`faddeeva_voigt_h`]
-/// across the Doppler core and intermediate wings, and its exact 3-term asymptotic Faddeeva
-/// Lorentzian expansion in the extreme far damping wings ($u > 50$ and $u > 15 a$) to avoid
-/// floating-point cancellation at $u \sim 10^4\text{--}10^6$.
+/// Evaluate the exact FP64 Voigt function $H(a, u)$ via [`faddeeva_voigt_h`], which uses
+/// the 40-term Weideman expansion in the core and an exact 8-point Gauss-Hermite + rescaled
+/// asymptotic wing path for $|z|^2 \ge 100$ without intermediate overflow or cancellation.
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
 
 #[inline]
 fn voigt_h_exact(a: f64, u: f64) -> f64 {
-    if a > 0.0 && u > 50.0 && u > 15.0 * a {
-        let u2 = u * u;
-        let a2 = a * a;
-        let inv_r2 = 1.0 / (u2 + a2);
-        let inv_r4 = inv_r2 * inv_r2;
-        let term2 = 0.5 * (3.0 * u2 - a2) * inv_r4;
-        let term3 = 0.75 * (5.0 * u2 * u2 - 10.0 * u2 * a2 + a2 * a2) * (inv_r4 * inv_r4);
-        (a * INV_SQRT_PI * inv_r2) * (1.0 + term2 + term3)
-    } else {
-        faddeeva_voigt_h(a, u)
-    }
+    faddeeva_voigt_h(a, u)
 }
 
 /// Evaluate the exact Voigt Curve-of-Growth rest-frame equivalent width $W_r\,[\mathrm{m\AA}]$
@@ -1241,14 +1231,39 @@ pub fn curve_of_growth_ew_ma(
 
     let lambda_cm = lambda0_a * 1e-8;
     let b_cms = b_kms * 1e5;
+    if !b_cms.is_finite() || b_cms <= 0.0 {
+        return 0.0;
+    }
     let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
     let tau_0 = (SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * n_col) / b_cms;
-    if !tau_0.is_finite() || tau_0 <= 0.0 {
+    // Exact Lorentzian damping-wing asymptote W_r [mA] = 1000 * (lambda_0 / c) * lambda_cm
+    // * sqrt((e^2 / (m_e c)) * N * f * Gamma), which is strictly independent of Doppler b
+    // when b -> 0+ and tau_0 * a >> 1.
+    let damping_asymptote_ma = || -> f64 {
+        if gamma_s <= 0.0 {
+            return 0.0;
+        }
+        let e2_over_mec = SQRT_PI_E2_OVER_MEC * INV_SQRT_PI;
+        let rad = (e2_over_mec * f_osc * gamma_s).sqrt() * n_col.sqrt();
+        let ew = 1000.0 * (lambda0_a / C_KMS) * (lambda_cm * rad / 1.0e5);
+        if ew.is_finite() && ew > 0.0 {
+            ew
+        } else {
+            0.0
+        }
+    };
+    if !a_damp.is_finite() || !tau_0.is_finite() {
+        return damping_asymptote_ma();
+    }
+    if tau_0 <= 0.0 {
         return 0.0;
     }
 
     // Characteristic Lorentzian wing radius u_d where tau(u_d) ~ (u_d / u)^2 = 1
     let u_d_sq = tau_0 * a_damp * INV_SQRT_PI;
+    if !u_d_sq.is_finite() {
+        return damping_asymptote_ma();
+    }
     let u_d = u_d_sq.max(0.0).sqrt();
 
     // Gaussian saturation shoulder u_gauss = sqrt(ln(tau_0)) for tau_0 > 1
@@ -1258,10 +1273,19 @@ pub fn curve_of_growth_ew_ma(
     // Ensure velocity span v_max = b * u_max >= max(25 * b, 200 * b * a, 200 * b * u_d)
     let damping_wing_u = (200.0 * u_d).max(200.0 * a_damp);
     let u_max = 25.0_f64.max(damping_wing_u).max(2.0 * u_core);
+    if !u_max.is_finite() {
+        return damping_asymptote_ma();
+    }
 
     let absorb_at = |u: f64| -> f64 {
         let tau = tau_0 * voigt_h_exact(a_damp, u);
-        if tau <= 0.0 {
+        if !tau.is_finite() {
+            if tau.is_sign_positive() {
+                1.0
+            } else {
+                0.0
+            }
+        } else if tau <= 0.0 {
             0.0
         } else if tau >= 700.0 {
             1.0
@@ -1270,22 +1294,30 @@ pub fn curve_of_growth_ew_ma(
         }
     };
 
-    // 1. Core + saturated knee: composite 8-pt Gauss-Legendre on [0, u_core] (16 panels)
-    const CORE_PANELS: usize = 16;
-    let core_du = u_core / (CORE_PANELS as f64);
-    let half_core = 0.5 * core_du;
-    let mut core_sum = 0.0_f64;
-    for p in 0..CORE_PANELS {
-        let mid = (p as f64) * core_du + half_core;
-        for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
-            core_sum += weight * absorb_at(mid + half_core * node);
+    // 1. Core + saturated knee: when the damping wing radius u_d is far beyond both u_core
+    //    and a_damp, tau(u) >= 400 everywhere on [0, 0.03 * u_d], so 1 - exp(-tau) == 1.0 to
+    //    < 1e-170 and we integrate [0, u_sat] analytically while concentrating all 16 log-wing
+    //    panels across the fixed ratio [0.03 * u_d, 200 * u_d] (~3.8 decades).
+    let (mut half_integral, wing_start) = if u_d > 25.0 * u_core && u_d > 25.0 * a_damp {
+        let u_sat = 0.03 * u_d;
+        (u_sat, u_sat)
+    } else {
+        const CORE_PANELS: usize = 16;
+        let core_du = u_core / (CORE_PANELS as f64);
+        let half_core = 0.5 * core_du;
+        let mut core_sum = 0.0_f64;
+        for p in 0..CORE_PANELS {
+            let mid = (p as f64) * core_du + half_core;
+            for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
+                core_sum += weight * absorb_at(mid + half_core * node);
+            }
         }
-    }
-    let mut half_integral = half_core * core_sum;
+        (half_core * core_sum, u_core)
+    };
 
-    // 2. Logarithmic damping-wing grid on [u_core, u_max] via t = ln(u), du = u dt (16 panels)
+    // 2. Logarithmic damping-wing grid on [wing_start, u_max] via t = ln(u), du = u dt (16 panels)
     const WING_PANELS: usize = 16;
-    let t0 = u_core.ln();
+    let t0 = wing_start.ln();
     let t1 = u_max.ln();
     if t1 > t0 {
         let wing_dt = (t1 - t0) / (WING_PANELS as f64);
@@ -1296,7 +1328,7 @@ pub fn curve_of_growth_ew_ma(
             *slot = (half_wing * (1.0 + node)).exp();
         }
         let mut wing_sum = 0.0_f64;
-        let mut u_panel = u_core;
+        let mut u_panel = wing_start;
         for _ in 0..WING_PANELS {
             for (&ne, &weight) in node_exp.iter().zip(GL8_WEIGHTS.iter()) {
                 let u = u_panel * ne;
@@ -1309,9 +1341,12 @@ pub fn curve_of_growth_ew_ma(
 
     // 3. Exact analytic far-wing Lorentzian tail beyond u_max (where tau(u) ~ u_d^2 / u^2 << 1)
     if a_damp > 0.0 && u_d_sq > 0.0 {
-        let tau_edge = u_d_sq / (u_max * u_max);
-        let tail = (u_d_sq / u_max) * (1.0 - tau_edge / 6.0).max(0.0);
-        half_integral += tail;
+        let ratio = u_d_sq / u_max;
+        let tau_edge = ratio / u_max;
+        let tail = ratio * (1.0 - tau_edge / 6.0).max(0.0);
+        if tail.is_finite() {
+            half_integral += tail;
+        }
     }
 
     // Convert symmetric integral 2 * b_kms * integral_0^inf (1 - exp(-tau)) du into W_r [mÅ]
