@@ -371,9 +371,9 @@ class TestDocsAccuracy(unittest.TestCase):
             self.assertIn(f"`{slug}`", api_md, f"Missing toolkit slug '{slug}' in docs/API.md")
             self.assertIn(f"<code>{slug}</code>", docs_html, f"Missing toolkit slug '{slug}' in docs-site/index.html")
 
-        # 2. All 33 cgs-cli Commands variants
+        # 2. All 34 cgs-cli Commands variants
         cli_names = _cli_subcommands()
-        self.assertEqual(len(cli_names), 33)
+        self.assertEqual(len(cli_names), 34)
         for cli_name in cli_names:
             self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")
 
@@ -793,12 +793,12 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("normalizeSearchText", docs_js)
         self.assertIn("search: (query) => searchEntries(query, searchIndex)", docs_js)
 
-        # Verify CLI (33) and MCP (56) parity, internal #anchor targets, unique IDs, and session bundle attribution
+        # Verify CLI (34) and MCP (56) parity, internal #anchor targets, unique IDs, and session bundle attribution
         cli_names = _cli_subcommands()
-        self.assertEqual(len(cli_names), 33)
-        self.assertIn("cgs-cli (33 Subcommands)", index_html)
-        self.assertIn('<div class="stat-value">33</div>', index_html)
-        self.assertIn("All 33 cgs-cli subcommands", index_html)
+        self.assertEqual(len(cli_names), 34)
+        self.assertIn("cgs-cli (34 Subcommands)", index_html)
+        self.assertIn('<div class="stat-value">34</div>', index_html)
+        self.assertIn("All 34 cgs-cli subcommands", index_html)
         for cli_name in cli_names:
             self.assertIn(f'<span class="tag">{cli_name}</span>', index_html, f"Missing CLI tag '{cli_name}' in docs-site/index.html")
 

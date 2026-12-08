@@ -6,6 +6,7 @@ import { getLabGlassIcon } from '../icons/labGlassIcons';
 import {
   fetchBackendsStatus,
   getCachedBackendsStatus,
+  isBackendsStatusReachable,
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
 } from '../lib/backendProvenance';
@@ -130,6 +131,7 @@ export class LabsHubModal {
   private gridEl!: HTMLElement;
   private countEl!: HTMLElement;
   private emptyEl!: HTMLElement;
+  private backendBannerEl!: HTMLElement;
   private missionsEl!: HTMLElement;
   private toolkitsEl!: HTMLElement;
   private toolkitsGridEl!: HTMLElement;
@@ -179,6 +181,12 @@ export class LabsHubModal {
       }
     });
     this._unsubBackends = subscribeBackendsStatus(() => {
+      if (this.backendBannerEl) {
+        const reachable = isBackendsStatusReachable();
+        if (reachable !== null) {
+          this.backendBannerEl.hidden = reachable;
+        }
+      }
       if (this.openState) {
         this.renderGrid();
       }
@@ -409,6 +417,19 @@ export class LabsHubModal {
                 data-tooltip="Configure Native Upstream Python packages and execution modes in Settings"
               >Scientific Backends</button>
             </div>
+            <div
+              class="labs-hub-backend-banner"
+              data-slot="labs-backend-banner"
+              role="status"
+              aria-live="polite"
+              hidden
+            >
+              <span class="labs-hub-backend-banner-msg">Local scientific backend offline. Built-in Rust/WASM previews remain available.</span>
+              <div class="labs-hub-backend-banner-actions">
+                <button type="button" class="labs-hub-backend-banner-btn" data-action="retry-backends">Retry</button>
+                <button type="button" class="labs-hub-backend-banner-btn is-primary" data-action="open-backend-settings">Install Managed Env</button>
+              </div>
+            </div>
             <div class="labs-hub-toolkits-grid" data-slot="toolkits-grid"></div>
           </section>
 
@@ -427,6 +448,7 @@ export class LabsHubModal {
     this.gridEl = this.el.querySelector<HTMLElement>('[data-slot="grid"]')!;
     this.countEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
     this.emptyEl = this.el.querySelector<HTMLElement>('[data-slot="empty"]')!;
+    this.backendBannerEl = this.el.querySelector<HTMLElement>('[data-slot="labs-backend-banner"]')!;
     this.missionsEl = this.el.querySelector<HTMLElement>('[data-slot="starter-missions"]')!;
     this.toolkitsEl = this.el.querySelector<HTMLElement>('[data-slot="dual-engine-toolkits"]')!;
     this.toolkitsGridEl = this.el.querySelector<HTMLElement>('[data-slot="toolkits-grid"]')!;
@@ -492,6 +514,13 @@ export class LabsHubModal {
 
     this.toolkitsEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+      const retryBtn = target.closest<HTMLButtonElement>('[data-action="retry-backends"]');
+      if (retryBtn) {
+        e.stopPropagation();
+        uisfx.play('select');
+        void this.probeBackendsStatus(true);
+        return;
+      }
       const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
       if (backendBtn) {
         e.stopPropagation();
@@ -897,7 +926,15 @@ export class LabsHubModal {
       this.gridEl.innerHTML = '';
       this.countEl.textContent =
         visibleToolkitCount === totalToolkits ? '' : `${visibleToolkitCount} of ${totalToolkits} toolkits`;
-      this.emptyEl.hidden = visibleToolkitCount > 0;
+      if (visibleToolkitCount === 0) {
+        const msgEl = this.emptyEl.querySelector<HTMLElement>('.labs-hub-empty-msg');
+        if (msgEl) {
+          msgEl.textContent = 'No toolkits match your filter.';
+        }
+        this.emptyEl.hidden = false;
+      } else {
+        this.emptyEl.hidden = true;
+      }
       return;
     }
 
@@ -1032,6 +1069,16 @@ export class LabsHubModal {
   private focusTrap: ModalFocusTrap | null = null;
   private destroyed = false;
 
+  private async probeBackendsStatus(force: boolean): Promise<void> {
+    const payload = await fetchBackendsStatus({ force });
+    if (this.destroyed || !this.backendBannerEl) return;
+    const reachable = isBackendsStatusReachable();
+    this.backendBannerEl.hidden = reachable !== false;
+    if (payload && this.openState) {
+      this.renderGrid();
+    }
+  }
+
   open(): void {
     if (this.destroyed) return;
     if (this.openState) {
@@ -1049,7 +1096,7 @@ export class LabsHubModal {
     this.syncTabs();
     this.renderGrid();
     this.syncPhysicalIntuition(store.get().uiMode);
-    void fetchBackendsStatus();
+    void this.probeBackendsStatus(false);
 
     this.openState = true;
     this.el.classList.add('open');

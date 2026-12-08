@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .client import (
     BINARY_MIME,
     CANONICAL_TOOLKIT_SLUGS,
+    REAL_UPSTREAM_TOOLKIT_SLUGS,
     TOOLKIT_STATUS_SUBPATH,
     _BINARY_ACCEPT,
     _TASK_ID_RE,
@@ -63,6 +64,70 @@ SERVER_VERSION = "0.8.2"
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB cap on HTTP response reads
 
 _CANONICAL_TOOLKIT_SLUG_SET = frozenset(CANONICAL_TOOLKIT_SLUGS)
+_REAL_UPSTREAM_TOOLKIT_SLUG_SET = frozenset(REAL_UPSTREAM_TOOLKIT_SLUGS)
+_VALID_ENGINE_MODES = frozenset(("auto", "preview", "upstream"))
+_VALID_DAG_EXECUTION_MODES = frozenset(("live", "simulated"))
+
+
+def extract_toolkit_provenance(toolkit_id: str, body: Any) -> Dict[str, Any]:
+    """Extract honest, structured provenance from a toolkit `/run` response.
+
+    Recognizes explicit ``upstream_executed`` booleans as well as verified handler signals
+    (``engine_used`` starting with ``"upstream"`` such as ``pyigm``, or ``engine_mode == "upstream"``
+    without fallback errors such as ``galfit``/``voigtfit``). Never claims
+    ``upstream_executed=True`` when explicitly ``False`` or when a fallback reason is present.
+    """
+    data: Dict[str, Any] = body if isinstance(body, dict) else {}
+    raw_prov = data.get("provenance")
+    prov_obj: Dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
+
+    raw_fallback = (
+        data.get("fallback_reason")
+        or data.get("upstream_error")
+        or prov_obj.get("fallback_reason")
+        or prov_obj.get("upstream_error")
+    )
+    fallback_reason = str(raw_fallback).strip() if isinstance(raw_fallback, str) and raw_fallback.strip() else None
+
+    raw_source = (
+        data.get("execution_source")
+        or data.get("engine_used")
+        or data.get("engine")
+        or data.get("backend")
+        or prov_obj.get("execution_source")
+        or prov_obj.get("engine_used")
+        or prov_obj.get("engine")
+        or prov_obj.get("backend")
+    )
+    execution_source = str(raw_source) if isinstance(raw_source, str) else None
+
+    raw_mode = data.get("engine_mode") or data.get("mode") or prov_obj.get("engine_mode") or prov_obj.get("mode")
+    normalized_mode = str(raw_mode).strip() if isinstance(raw_mode, str) and raw_mode.strip() else None
+
+    explicit_upstream = data.get("upstream_executed")
+    if not isinstance(explicit_upstream, bool):
+        explicit_upstream = prov_obj.get("upstream_executed")
+
+    if isinstance(explicit_upstream, bool):
+        upstream_executed = explicit_upstream
+    elif fallback_reason is not None:
+        upstream_executed = False
+    else:
+        source_is_upstream = bool(execution_source and execution_source.strip().lower().startswith("upstream"))
+        mode_is_upstream = bool(normalized_mode and normalized_mode.lower() in ("upstream", "real_upstream"))
+        upstream_executed = source_is_upstream or mode_is_upstream
+
+    engine_mode = normalized_mode or ("upstream" if upstream_executed else "analytical_preview")
+    engine_provenance = data.get("engine_provenance") or prov_obj.get("engine_provenance")
+    return {
+        "toolkit_id": toolkit_id,
+        "real_upstream_supported": toolkit_id in _REAL_UPSTREAM_TOOLKIT_SLUG_SET,
+        "upstream_executed": upstream_executed,
+        "engine_mode": engine_mode,
+        "execution_source": execution_source,
+        "engine_provenance": str(engine_provenance) if isinstance(engine_provenance, str) else None,
+        "fallback_reason": fallback_reason,
+    }
 
 # Built-in policy-gated MCP bridge tools mapped directly to HaloSight REST routes.
 BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
@@ -157,8 +222,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "halosight_toolkit_status": {
         "name": "halosight_toolkit_status",
         "description": (
-            "Check dual-engine toolkit availability via GET /api/toolkits/{toolkit_id}/status "
-            "(or /bridge, /engines for toolkits mounted on those subpaths)."
+            "Check dual-engine toolkit availability and uv-managed upstream package status via "
+            "GET /api/toolkits/{toolkit_id}/status (or /bridge, /engines for toolkits mounted on those subpaths) "
+            f"across all {len(CANONICAL_TOOLKIT_SLUGS)} canonical toolkits "
+            f"({len(REAL_UPSTREAM_TOOLKIT_SLUGS)}/{len(CANONICAL_TOOLKIT_SLUGS)} support direct real upstream execution)."
         ),
         "read_only": True,
         "requires_confirmation": False,
@@ -172,8 +239,13 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "pattern": "^[a-z0-9_-]+$",
                     "description": (
                         f"Canonical dual-engine toolkit slug (one of the {len(CANONICAL_TOOLKIT_SLUGS)} "
-                        "mounted toolkits)."
+                        f"mounted toolkits; {len(REAL_UPSTREAM_TOOLKIT_SLUGS)}/{len(CANONICAL_TOOLKIT_SLUGS)} "
+                        "support direct uv-managed real upstream execution)."
                     ),
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "When true, bypass cached availability probes and re-check the managed uv Python environment (?refresh=true).",
                 },
             },
             "required": ["toolkit_id"],
@@ -181,7 +253,12 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "halosight_toolkit_run": {
         "name": "halosight_toolkit_run",
-        "description": "Run a dual-engine astrophysics toolkit via POST /api/toolkits/{toolkit_id}/run.",
+        "description": (
+            "Run any of the 46 canonical dual-engine astrophysics toolkits via POST /api/toolkits/{toolkit_id}/run "
+            f"with structured mcp_provenance. {len(REAL_UPSTREAM_TOOLKIT_SLUGS)}/{len(CANONICAL_TOOLKIT_SLUGS)} "
+            "toolkits support direct uv-managed real upstream Python execution when prefer_upstream=true or "
+            "engine_mode='upstream' (falling back honestly to analytical preview if the managed env is not installed)."
+        ),
         "read_only": False,
         "requires_confirmation": True,
         "executable": True,
@@ -194,7 +271,8 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "pattern": "^[a-z0-9_-]+$",
                     "description": (
                         f"Canonical dual-engine toolkit slug (one of the {len(CANONICAL_TOOLKIT_SLUGS)} "
-                        "mounted toolkits)."
+                        f"mounted toolkits; {len(REAL_UPSTREAM_TOOLKIT_SLUGS)}/{len(CANONICAL_TOOLKIT_SLUGS)} "
+                        "support direct uv-managed real upstream execution)."
                     ),
                 },
                 "payload": {
@@ -203,7 +281,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
                 "prefer_upstream": {
                     "type": "boolean",
-                    "description": "When true, dispatch to the real uv-managed upstream Python package (e.g. pcigale, statmorph, swiftsimio) when installed.",
+                    "description": (
+                        "When true, dispatch to the real uv-managed upstream Python package "
+                        f"(supported on {len(REAL_UPSTREAM_TOOLKIT_SLUGS)}/{len(CANONICAL_TOOLKIT_SLUGS)} toolkits) when installed."
+                    ),
                 },
                 "engine_mode": {
                     "type": "string",
@@ -1051,7 +1132,11 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "template_id": {"type": "string", "description": "Optional curated DAG template ID from halosight_orchestrator_templates."},
                 "name": {"type": "string", "description": "Optional human-readable DAG title."},
                 "description": {"type": "string", "description": "Optional DAG description."},
-                "execution_mode": {"type": "string", "description": "Optional execution mode (e.g., live_local, dry_run)."},
+                "execution_mode": {
+                    "type": "string",
+                    "enum": ["live", "simulated"],
+                    "description": "Optional DAG execution mode ('live' for real local/Slurm tool execution, or 'simulated' for dry-run stubs).",
+                },
                 "nodes": {
                     "type": "array",
                     "items": {"type": "object"},
@@ -1469,6 +1554,47 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         },
     },
 }
+
+_DEDICATED_TOOLKIT_BRIDGE_SLUGS: Dict[str, str] = {
+    "halosight_agama_run": "agama",
+    "halosight_dsps_run": "dsps",
+    "halosight_galapy_run": "galapy",
+    "halosight_galax_run": "galax",
+    "halosight_grizli_run": "grizli",
+    "halosight_halox_run": "halox",
+    "halosight_linetools_run": "linetools",
+    "halosight_msaexp_run": "msaexp",
+    "halosight_pianistpy_run": "pianistpy",
+    "halosight_powderday_run": "powderday",
+    "halosight_pyigm_run": "pyigm",
+    "halosight_rascas_run": "rascas",
+    "halosight_rbcodes_run": "rbcodes",
+    "halosight_smart_run": "smart",
+    "halosight_thor_run": "thor",
+    "halosight_voigtfit_run": "voigtfit",
+}
+
+for _tool_name, _slug in _DEDICATED_TOOLKIT_BRIDGE_SLUGS.items():
+    if _slug in _REAL_UPSTREAM_TOOLKIT_SLUG_SET and _tool_name in BRIDGE_TOOL_SPECS:
+        _props = BRIDGE_TOOL_SPECS[_tool_name].setdefault("input_schema", {}).setdefault("properties", {})
+        _props.setdefault(
+            "prefer_upstream",
+            {
+                "type": "boolean",
+                "description": (
+                    f"When true, execute the real uv-managed upstream '{_slug}' Python package when installed "
+                    "(falling back honestly to analytical preview otherwise)."
+                ),
+            },
+        )
+        _props.setdefault(
+            "engine_mode",
+            {
+                "type": "string",
+                "enum": ["auto", "preview", "upstream"],
+                "description": "Execution mode preference ('auto', 'preview', or 'upstream').",
+            },
+        )
 
 BRIDGE_TOOL_NAMES = frozenset(BRIDGE_TOOL_SPECS.keys())
 
@@ -2247,6 +2373,7 @@ class CgsMcpServer:
         http_method = "GET"
         path = ""
         payload: Optional[Dict[str, Any]] = None
+        resolved_toolkit_slug: Optional[str] = None
 
         if tool_name == "halosight_agent_plan_and_run":
             goal = arguments.get("goal")
@@ -2311,9 +2438,12 @@ class CgsMcpServer:
                 slug = validate_toolkit_id(arguments.get("toolkit_id"))
             except ValueError as exc:
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            refresh_val = arguments.get("refresh")
+            if refresh_val is not None and not isinstance(refresh_val, bool):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_toolkit_status 'refresh' must be a boolean")
             subpath = TOOLKIT_STATUS_SUBPATH.get(slug, "status")
             http_method = "GET"
-            path = f"/api/toolkits/{slug}/{subpath}"
+            path = f"/api/toolkits/{slug}/{subpath}" + ("?refresh=true" if refresh_val is True else "")
             payload = None
         elif tool_name == "halosight_toolkit_run":
             try:
@@ -2327,12 +2457,26 @@ class CgsMcpServer:
                 payload = dict(raw_payload)
             else:
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_toolkit_run 'payload' must be an object")
-            if "prefer_upstream" in arguments and "prefer_upstream" not in payload:
-                payload["prefer_upstream"] = arguments["prefer_upstream"]
-            if "engine_mode" in arguments and "engine_mode" not in payload:
-                payload["engine_mode"] = arguments["engine_mode"]
+            if "prefer_upstream" in arguments and arguments["prefer_upstream"] is not None:
+                if not isinstance(arguments["prefer_upstream"], bool):
+                    return self._err(
+                        req_id, JSONRPC_INVALID_PARAMS, "halosight_toolkit_run 'prefer_upstream' must be a boolean"
+                    )
+                if "prefer_upstream" not in payload:
+                    payload["prefer_upstream"] = arguments["prefer_upstream"]
+            if "engine_mode" in arguments and arguments["engine_mode"] is not None:
+                em = arguments["engine_mode"]
+                if not isinstance(em, str) or em.strip() not in _VALID_ENGINE_MODES:
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_toolkit_run 'engine_mode' must be one of 'auto', 'preview', or 'upstream'",
+                    )
+                if "engine_mode" not in payload:
+                    payload["engine_mode"] = em.strip()
             http_method = "POST"
             path = f"/api/toolkits/{slug}/run"
+            resolved_toolkit_slug = slug
         elif tool_name == "halosight_pianistpy_run":
             http_method = "POST"
             path = "/api/toolkits/pianistpy/run"
@@ -2532,6 +2676,15 @@ class CgsMcpServer:
                         payload[k] = v
             else:
                 payload = dict(arguments)
+            if "execution_mode" in payload and payload["execution_mode"] is not None:
+                dag_mode = payload["execution_mode"]
+                if not isinstance(dag_mode, str) or dag_mode.strip() not in _VALID_DAG_EXECUTION_MODES:
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_orchestrator_dag_create 'execution_mode' must be 'live' or 'simulated'",
+                    )
+                payload["execution_mode"] = dag_mode.strip()
             has_template = isinstance(payload.get("template_id"), str) and bool(payload["template_id"].strip())
             has_nodes = isinstance(payload.get("nodes"), list) and len(payload["nodes"]) > 0
             if not (has_template or has_nodes):
@@ -2776,6 +2929,24 @@ class CgsMcpServer:
         else:  # pragma: no cover
             return self._err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Unknown bridge tool: {tool_name}")
 
+        if resolved_toolkit_slug is None and tool_name in _DEDICATED_TOOLKIT_BRIDGE_SLUGS:
+            resolved_toolkit_slug = _DEDICATED_TOOLKIT_BRIDGE_SLUGS[tool_name]
+            if isinstance(payload, dict):
+                if "prefer_upstream" in payload and payload["prefer_upstream"] is not None:
+                    if not isinstance(payload["prefer_upstream"], bool):
+                        return self._err(
+                            req_id, JSONRPC_INVALID_PARAMS, f"{tool_name} 'prefer_upstream' must be a boolean"
+                        )
+                if "engine_mode" in payload and payload["engine_mode"] is not None:
+                    em = payload["engine_mode"]
+                    if not isinstance(em, str) or em.strip() not in _VALID_ENGINE_MODES:
+                        return self._err(
+                            req_id,
+                            JSONRPC_INVALID_PARAMS,
+                            f"{tool_name} 'engine_mode' must be one of 'auto', 'preview', or 'upstream'",
+                        )
+                    payload["engine_mode"] = em.strip()
+
         try:
             status, body = self._http(
                 http_method,
@@ -2787,8 +2958,10 @@ class CgsMcpServer:
         except Exception as exc:  # noqa: BLE001
             return self._err(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
 
-        structured_body = body if isinstance(body, dict) else {"result": body}
+        structured_body = dict(body) if isinstance(body, dict) else {"result": body}
         is_error = status >= 400 or (isinstance(body, dict) and body.get("ok") is False)
+        if not is_error and resolved_toolkit_slug is not None and "mcp_provenance" not in structured_body:
+            structured_body["mcp_provenance"] = extract_toolkit_provenance(resolved_toolkit_slug, structured_body)
         try:
             text = _json_dumps_strict(structured_body, indent=2, sort_keys=False)
         except (TypeError, ValueError) as exc:

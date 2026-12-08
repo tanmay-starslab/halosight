@@ -914,6 +914,117 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                 },
             ],
         },
+        DagTemplate {
+            id: "live-cgm-census-voigt-toolkit-export".to_string(),
+            name: "Live CGM Census -> Voigt -> Upstream Toolkit -> Provenance Bundle".to_string(),
+            domain: "Circumgalactic Medium Spectroscopy (Live)".to_string(),
+            description: "Full multi-step live scientific workflow: multi-sightline absorber census (survey_catalog), physical raycast synthesis, chained Voigt profile fitting, approval-gated real-upstream toolkit execution (pyigm), and citation/provenance bundle export.".to_string(),
+            default_execution_mode: ExecutionMode::Live,
+            live_compatible: true,
+            nodes: vec![
+                DagTemplateNodeSpec {
+                    id: "live-sightline-census".to_string(),
+                    label: "Live Sightline Census".to_string(),
+                    tool: "survey_catalog".to_string(),
+                    role: "Sightline Census Worker".to_string(),
+                    description: "Cast a radial multi-sightline CGM absorber survey across 20-150 kpc impact parameters.".to_string(),
+                    params: json!({
+                        "num_rays": 4,
+                        "b_min_kpc": 20.0,
+                        "b_max_kpc": 150.0,
+                        "seed": 42
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: Some(ApprovalGateSpec {
+                        required: true,
+                        prompt: "Confirm multi-sightline CGM census parameters before launching radial survey_catalog.".to_string(),
+                    }),
+                },
+                DagTemplateNodeSpec {
+                    id: "live-raycast".to_string(),
+                    label: "Live Physical Raycast".to_string(),
+                    tool: "raycast".to_string(),
+                    role: "Spectroscopy Ray Worker".to_string(),
+                    description: "Synthesize a high-SNR H I sightline spectrum at b = 50 kpc for detailed Voigt decomposition.".to_string(),
+                    params: json!({
+                        "impact_kpc": 50.0,
+                        "snr": 25.0,
+                        "ions": ["HI"]
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: None,
+                },
+                DagTemplateNodeSpec {
+                    id: "live-voigt-fit".to_string(),
+                    label: "Live VoigtFit Decomposition".to_string(),
+                    tool: "voigt_fit".to_string(),
+                    role: "Line Profile Fitter".to_string(),
+                    description: "Fit multi-component Voigt profiles directly to the upstream live raycast spectrum.".to_string(),
+                    params: json!({
+                        "max_iterations": 60
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: None,
+                },
+                DagTemplateNodeSpec {
+                    id: "live-upstream-toolkit".to_string(),
+                    label: "Real-Upstream pyigm Toolkit".to_string(),
+                    tool: "toolkit_run".to_string(),
+                    role: "Upstream Toolkit Worker".to_string(),
+                    description: "Execute the pyigm dual-engine toolkit preferring the uv-managed real upstream package with structured provenance.".to_string(),
+                    params: json!({
+                        "toolkit_id": "pyigm",
+                        "prefer_upstream": true,
+                        "engine_mode": "auto",
+                        "payload": {}
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: Some(ApprovalGateSpec {
+                        required: true,
+                        prompt: "Review upstream sightline census and Voigt fit before executing the real-upstream pyigm toolkit.".to_string(),
+                    }),
+                },
+                DagTemplateNodeSpec {
+                    id: "live-provenance-export".to_string(),
+                    label: "Citation & Provenance Bundle".to_string(),
+                    tool: "export_citations".to_string(),
+                    role: "Publication Exporter".to_string(),
+                    description: "Export reproducible BibTeX citations and structured multi-step workflow provenance bundle.".to_string(),
+                    params: json!({
+                        "format": "bibtex"
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: None,
+                },
+            ],
+            edges: vec![
+                DagEdge {
+                    from: "live-sightline-census".to_string(),
+                    to: "live-raycast".to_string(),
+                    artifact_key: Some("sightline_census_catalog".to_string()),
+                },
+                DagEdge {
+                    from: "live-raycast".to_string(),
+                    to: "live-voigt-fit".to_string(),
+                    artifact_key: Some("synthetic_cos_spectrum".to_string()),
+                },
+                DagEdge {
+                    from: "live-voigt-fit".to_string(),
+                    to: "live-upstream-toolkit".to_string(),
+                    artifact_key: Some("voigt_component_table".to_string()),
+                },
+                DagEdge {
+                    from: "live-upstream-toolkit".to_string(),
+                    to: "live-provenance-export".to_string(),
+                    artifact_key: Some("upstream_toolkit_provenance".to_string()),
+                },
+            ],
+        },
     ]
 }
 
@@ -1595,6 +1706,9 @@ fn prepare_live_tool_args(
                 }
             }
         }
+        "toolkit_run" if !obj.contains_key("payload") => {
+            obj.insert("payload".to_string(), json!({}));
+        }
         _ => {}
     }
     args
@@ -1731,6 +1845,71 @@ async fn execute_live_local_node(
         "Executed live local tool '{canonical_tool}' for '{node_label}' (HTTP {}).",
         status.as_u16()
     );
+    let mut artifact_payload = json!({
+        "simulated": false,
+        "execution_mode": "live",
+        "execution_target": "local",
+        "tool": canonical_tool,
+        "env_group": env_group,
+        "http_status": status.as_u16(),
+        "initial_http_status": initial_http_status,
+        "upstream_artifacts": upstream_ids,
+        "params": args,
+        "result": result_val,
+    });
+    if let Some(obj) = artifact_payload.as_object_mut() {
+        if canonical_tool == "toolkit_run" {
+            let toolkit_id = args
+                .get("toolkit_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let prov = result_val
+                .get("toolkit_provenance")
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::ai_workspace::extract_toolkit_provenance(toolkit_id, &result_val)
+                });
+            obj.insert("toolkit_provenance".to_string(), prov);
+        }
+
+        // Propagate transitive ancestor lineage through intermediate live artifacts so
+        // downstream export/provenance nodes capture the full multi-step scientific DAG.
+        let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut lineage: Vec<Value> = Vec::new();
+        for art in upstream_artifacts {
+            if let Some(prev_lineage) = art
+                .payload
+                .get("workflow_lineage")
+                .and_then(Value::as_array)
+            {
+                for item in prev_lineage {
+                    if let Some(nid) = item.get("node_id").and_then(Value::as_str) {
+                        if seen_nodes.insert(nid.to_string()) {
+                            lineage.push(item.clone());
+                        }
+                    }
+                }
+            }
+            if seen_nodes.insert(art.node_id.clone()) {
+                let mut entry = json!({
+                    "artifact_id": art.id,
+                    "node_id": art.node_id,
+                    "tool": art.payload.get("tool").cloned().unwrap_or(Value::Null),
+                    "execution_mode": art.payload.get("execution_mode").cloned().unwrap_or(Value::Null),
+                });
+                if let Some(tk_prov) = art.payload.get("toolkit_provenance") {
+                    entry["toolkit_provenance"] = tk_prov.clone();
+                }
+                lineage.push(entry);
+            }
+        }
+        if !lineage.is_empty() {
+            obj.insert("workflow_lineage".to_string(), Value::Array(lineage.clone()));
+        }
+        if matches!(canonical_tool, "export_citations" | "export") {
+            obj.insert("workflow_provenance".to_string(), Value::Array(lineage));
+        }
+    }
     Ok(SharedArtifact::new(NodeArtifact {
         id: format!("art-{dag_id}-{node_id}"),
         node_id: node_id.to_string(),
@@ -1738,18 +1917,7 @@ async fn execute_live_local_node(
         kind: format!("live_{canonical_tool}_result"),
         mime_type: "application/json".to_string(),
         summary,
-        payload: json!({
-            "simulated": false,
-            "execution_mode": "live",
-            "execution_target": "local",
-            "tool": canonical_tool,
-            "env_group": env_group,
-            "http_status": status.as_u16(),
-            "initial_http_status": initial_http_status,
-            "upstream_artifacts": upstream_ids,
-            "params": args,
-            "result": result_val,
-        }),
+        payload: artifact_payload,
         produced_at_ms: ts,
     }))
 }
@@ -4371,7 +4539,7 @@ mod tests {
     #[test]
     fn kahn_computes_valid_topological_order_for_all_builtin_templates() {
         let templates = builtin_templates();
-        assert_eq!(templates.len(), 4);
+        assert_eq!(templates.len(), 5);
         for tpl in templates {
             let nodes = build_nodes_from_specs(tpl.nodes);
             let order = kahn_topological_sort(&nodes, &tpl.edges)
@@ -4563,7 +4731,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["templates"].as_array().unwrap().len(), 4);
+        assert_eq!(body["templates"].as_array().unwrap().len(), 5);
 
         // 2. POST /api/orchestrator/dags with a cyclic DAG -> HTTP 400
         let cyclic_payload = json!({
@@ -6708,6 +6876,159 @@ entry = "run.py:run"
                 .unwrap();
         }
         assert_eq!(state.list_dags().len(), MAX_DAGS_STORED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_cgm_census_voigt_toolkit_export_template_executes_end_to_end() {
+        use axum::body::to_bytes;
+        let tmp = std::env::temp_dir().join(format!("cgs-live-w159-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app_state = AppState::new(&tmp, &tmp);
+        let app = crate::build_router(app_state);
+
+        // Load demo CGM snapshot for real physical survey_catalog & raycast.
+        let open_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "path_or_preset": "demo-cgm", "num_cells": 2000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_res.status(), StatusCode::OK);
+
+        // 1. Create DAG from the live 5-step scientific workflow template
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "template_id": "live-cgm-census-voigt-toolkit-export" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bytes = to_bytes(create_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let created: Value = serde_json::from_slice(&created_bytes).unwrap();
+        assert_eq!(created["dag"]["execution_mode"], "live");
+        let dag_id = created["dag"]["id"].as_str().unwrap().to_string();
+
+        // 2. Run pauses at live-sightline-census approval gate
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/run"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let paused1_bytes = to_bytes(run_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let paused1: Value = serde_json::from_slice(&paused1_bytes).unwrap();
+        assert_eq!(paused1["dag"]["status"], "waiting_approval");
+
+        // 3. Approve live-sightline-census -> runs census, raycast, voigt_fit, pauses at live-upstream-toolkit
+        let approve1_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/live-sightline-census/approve"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "approved": true, "auto_resume": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve1_resp.status(), StatusCode::OK);
+        let paused2_bytes = to_bytes(approve1_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let paused2: Value = serde_json::from_slice(&paused2_bytes).unwrap();
+        assert_eq!(paused2["dag"]["status"], "waiting_approval");
+
+        // 4. Approve live-upstream-toolkit -> runs pyigm toolkit_run + export_citations to completion
+        let approve2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/live-upstream-toolkit/approve"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "approved": true, "auto_resume": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve2_resp.status(), StatusCode::OK);
+        let completed_bytes = to_bytes(approve2_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let completed: Value = serde_json::from_slice(&completed_bytes).unwrap();
+        assert_eq!(completed["dag"]["status"], "completed");
+
+        let nodes = completed["dag"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 5);
+        for n in nodes {
+            assert_eq!(n["status"], "completed", "node {} not completed", n["id"]);
+        }
+
+        let tk_node = nodes
+            .iter()
+            .find(|n| n["id"] == "live-upstream-toolkit")
+            .unwrap();
+        let tk_prov = &tk_node["output_artifact"]["payload"]["toolkit_provenance"];
+        assert_eq!(tk_prov["toolkit_id"], "pyigm");
+        assert_eq!(tk_prov["real_upstream_supported"], true);
+        assert!(tk_prov["upstream_executed"].is_boolean());
+
+        let export_node = nodes
+            .iter()
+            .find(|n| n["id"] == "live-provenance-export")
+            .unwrap();
+        let wf_prov = export_node["output_artifact"]["payload"]["workflow_provenance"]
+            .as_array()
+            .expect("workflow_provenance array on export artifact");
+        let wf_node_ids: Vec<&str> = wf_prov
+            .iter()
+            .filter_map(|e| e["node_id"].as_str())
+            .collect();
+        assert_eq!(
+            wf_node_ids,
+            vec![
+                "live-sightline-census",
+                "live-raycast",
+                "live-voigt-fit",
+                "live-upstream-toolkit"
+            ],
+            "export workflow_provenance must preserve full transitive multi-step lineage: {wf_prov:?}"
+        );
+        assert!(
+            wf_prov
+                .iter()
+                .any(|e| e["node_id"] == "live-upstream-toolkit" && e["toolkit_provenance"]["toolkit_id"] == "pyigm"),
+            "export workflow_provenance must propagate upstream toolkit_provenance: {wf_prov:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
