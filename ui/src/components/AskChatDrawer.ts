@@ -1,8 +1,9 @@
 import '../styles/modal-table-scroll-margins.css';
 import '../styles/ask-chat-drawer.css';
 import { uisfx } from '../utils/uisfx';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { lockGlobalCursor, setElementCursor } from '../lib/cursorState';
+import { ModalFocusTrap, resolveModalOpenerElement } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { formatInlineLatexHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
@@ -152,6 +153,17 @@ const MAX_TOOL_ROUNDS = 4;
 export const REMOTE_REQUEST_BYTES = 45_000;
 const TRUNCATED_TOOL_RESULT = '{"truncated":true,"note":"older tool result removed to fit the request size limit"}';
 export const MAX_COMPOSER_HEIGHT_PX = 120;
+export const ASK_DRAWER_MIN_WIDTH_PX = 320;
+export const ASK_DRAWER_MAX_WIDTH_PX = 720;
+
+export function clampAskDrawerWidthPx(widthPx: number, viewportWidth = 1440): number {
+  const maxAllowed = Math.max(
+    ASK_DRAWER_MIN_WIDTH_PX,
+    Math.min(ASK_DRAWER_MAX_WIDTH_PX, Math.round(viewportWidth * 0.72)),
+  );
+  if (!Number.isFinite(widthPx)) return 416;
+  return Math.max(ASK_DRAWER_MIN_WIDTH_PX, Math.min(maxAllowed, Math.round(widthPx)));
+}
 
 export const ASK_STARTER_PROMPTS = [
   'Explain the current O VI profile',
@@ -1058,6 +1070,53 @@ function ensureAskDrawerStyles(): void {
       animation: ask-drawer-in 210ms var(--ease-flow) both;
     }
 
+    .ask-drawer-resize-handle {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 8px;
+      z-index: 4;
+      touch-action: none;
+      user-select: none;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 140ms ease;
+    }
+
+    .ask-drawer-resize-handle::after {
+      content: '';
+      width: 2px;
+      height: 36px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      opacity: 0;
+      transition: opacity 140ms ease, height 140ms ease, background-color 140ms ease;
+    }
+
+    .ask-drawer-resize-handle:hover,
+    .ask-drawer-resize-handle.is-resizing {
+      background: color-mix(in srgb, var(--accent-soft) 50%, transparent);
+    }
+
+    .ask-drawer-resize-handle:hover::after,
+    .ask-drawer-resize-handle.is-resizing::after {
+      opacity: 1;
+      height: 52px;
+      background: var(--accent-text);
+    }
+
+    .ask-drawer-resize-handle:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: -2px;
+    }
+
+    .ask-drawer-resize-handle:focus-visible::after {
+      opacity: 1;
+    }
+
     @keyframes ask-drawer-in {
       from {
         opacity: 0;
@@ -1581,7 +1640,10 @@ function ensureAskDrawerStyles(): void {
     .ask-cite-bib-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 3px;
+      min-height: 24px;
+      min-width: 24px;
       padding: 2px 8px 2px 6px;
       border: 0;
       border-left: 1px solid var(--border-hairline);
@@ -1633,7 +1695,10 @@ function ensureAskDrawerStyles(): void {
     .ask-action-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
+      min-height: 24px;
+      min-width: 24px;
       padding: 6px 11px;
       border-radius: 8px;
       border: 1px solid var(--accent-border);
@@ -1732,7 +1797,10 @@ function ensureAskDrawerStyles(): void {
     .ask-meta-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 4px;
+      min-height: 24px;
+      min-width: 24px;
       height: 24px;
       padding: 0 7px;
       border-radius: 6px;
@@ -2568,6 +2636,9 @@ export class AskChatDrawer {
   private readonly fetchImpl: typeof fetch;
   private readonly apiBase: string | null;
 
+  private resizeHandleEl!: HTMLElement;
+  private currentWidthPx = 416;
+  private activeResizeCleanup: (() => void) | null = null;
   private contextBannerEl!: HTMLElement;
   private modePillEl!: HTMLElement;
   private modeDotEl!: HTMLElement;
@@ -2670,6 +2741,19 @@ export class AskChatDrawer {
   }
 
   private buildDom(): void {
+    // Left-edge width resize handle
+    this.resizeHandleEl = document.createElement('div');
+    this.resizeHandleEl.className = 'ask-drawer-resize-handle';
+    this.resizeHandleEl.setAttribute('role', 'separator');
+    this.resizeHandleEl.setAttribute('aria-orientation', 'vertical');
+    this.resizeHandleEl.setAttribute('aria-label', 'Resize Ask HaloSight drawer width');
+    this.resizeHandleEl.setAttribute('aria-valuemin', String(ASK_DRAWER_MIN_WIDTH_PX));
+    this.resizeHandleEl.setAttribute('aria-valuemax', String(ASK_DRAWER_MAX_WIDTH_PX));
+    this.resizeHandleEl.setAttribute('aria-valuenow', String(this.currentWidthPx));
+    this.resizeHandleEl.dataset.resizeHandle = 'ask-width';
+    this.resizeHandleEl.tabIndex = 0;
+    setElementCursor(this.resizeHandleEl, 'col-resize');
+
     // Header
     const header = document.createElement('div');
     header.className = 'ask-drawer-header';
@@ -2718,6 +2802,7 @@ export class AskChatDrawer {
       workspaceBtn.setAttribute('aria-label', 'Open AI Science Workspace');
       workspaceBtn.dataset.tooltip = 'Open Agent Dashboard (Tasks, Artifacts, Skills, Automations, BYO-AI)';
       workspaceBtn.textContent = 'Workspace';
+      setElementCursor(workspaceBtn, 'pointer');
       workspaceBtn.addEventListener('click', () => {
         this.onOpenWorkspace?.();
       });
@@ -2730,6 +2815,7 @@ export class AskChatDrawer {
     this.clearBtnEl.setAttribute('data-ask-clear', '');
     this.clearBtnEl.setAttribute('aria-label', 'Clear conversation');
     this.clearBtnEl.dataset.tooltip = 'Clear conversation history';
+    setElementCursor(this.clearBtnEl, 'pointer');
     const clearLabel = document.createElement('span');
     clearLabel.textContent = 'Clear';
     this.clearBtnEl.append(createSvgIcon('clear', 13), clearLabel);
@@ -2740,6 +2826,7 @@ export class AskChatDrawer {
     this.closeBtnEl.setAttribute('data-ask-close', '');
     this.closeBtnEl.setAttribute('aria-label', 'Close Ask drawer');
     this.closeBtnEl.dataset.tooltip = 'Close (Esc)';
+    setElementCursor(this.closeBtnEl, 'pointer');
     this.closeBtnEl.appendChild(createSvgIcon('close', 14));
 
     actions.append(this.clearBtnEl, this.closeBtnEl);
@@ -2823,6 +2910,7 @@ export class AskChatDrawer {
     this.sendBtnEl.setAttribute('data-ask-send', '');
     this.sendBtnEl.setAttribute('aria-label', 'Send question');
     this.sendBtnEl.dataset.tooltip = 'Send question (Enter)';
+    setElementCursor(this.sendBtnEl, 'pointer');
     this.sendBtnEl.appendChild(createSvgIcon('send', 14));
 
     this.formEl.append(inputLabel, this.inputEl, this.sendBtnEl);
@@ -2837,7 +2925,7 @@ export class AskChatDrawer {
 
     composerWrap.append(this.formEl, footerHint);
 
-    this.el.append(header, this.contextBannerEl, this.logEl, composerWrap);
+    this.el.append(this.resizeHandleEl, header, this.contextBannerEl, this.logEl, composerWrap);
     this.bindEvents();
   }
 
@@ -2850,6 +2938,7 @@ export class AskChatDrawer {
       btn.className = 'ask-chip';
       btn.setAttribute('data-ask-chip', '');
       btn.disabled = this.busy;
+      setElementCursor(btn, this.busy ? 'not-allowed' : 'pointer');
       const labelSpan = document.createElement('span');
       labelSpan.textContent = promptText;
       const arrowSpan = document.createElement('span');
@@ -2866,7 +2955,63 @@ export class AskChatDrawer {
     });
   }
 
+  private applyDrawerWidthPx(widthPx: number): void {
+    const vpWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1440;
+    const clamped = clampAskDrawerWidthPx(widthPx, vpWidth);
+    this.currentWidthPx = clamped;
+    this.el.style.width = `${clamped}px`;
+    this.el.dataset.askWidthPx = String(clamped);
+    this.resizeHandleEl?.setAttribute('aria-valuenow', String(clamped));
+  }
+
   private bindEvents(): void {
+    this.resizeHandleEl?.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      this.activeResizeCleanup?.();
+      const startX = e.clientX;
+      const rectWidth =
+        typeof this.el.getBoundingClientRect === 'function' ? this.el.getBoundingClientRect().width : 0;
+      const startWidth = rectWidth > 0 ? rectWidth : this.currentWidthPx;
+
+      this.resizeHandleEl.classList.add('is-resizing');
+      lockGlobalCursor('col-resize');
+      try {
+        this.resizeHandleEl.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore in headless/mock DOM
+      }
+
+      const onMove = (moveEv: PointerEvent) => {
+        const delta = startX - moveEv.clientX;
+        this.applyDrawerWidthPx(startWidth + delta);
+      };
+
+      const finish = () => {
+        if (!this.activeResizeCleanup) return;
+        this.activeResizeCleanup = null;
+        this.resizeHandleEl.classList.remove('is-resizing');
+        lockGlobalCursor(null);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+      };
+
+      this.activeResizeCleanup = finish;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+
+    this.resizeHandleEl?.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const step = e.shiftKey ? 48 : 24;
+        const delta = e.key === 'ArrowLeft' ? step : -step;
+        this.applyDrawerWidthPx(this.currentWidthPx + delta);
+      }
+    });
+
     const autoGrow = () => {
       this.inputEl.style.height = 'auto';
       const nextH = computeComposerHeightPx(this.inputEl.scrollHeight, MAX_COMPOSER_HEIGHT_PX);
@@ -3060,8 +3205,11 @@ export class AskChatDrawer {
     this.inputEl.disabled = next;
     this.sendBtnEl.disabled = next;
     this.clearBtnEl.disabled = next;
+    setElementCursor(this.sendBtnEl, next ? 'not-allowed' : 'pointer');
+    setElementCursor(this.clearBtnEl, next ? 'not-allowed' : 'pointer');
     for (const chip of this.chipButtons) {
       chip.disabled = next;
+      setElementCursor(chip, next ? 'not-allowed' : 'pointer');
     }
     this.sendBtnEl.setAttribute('aria-busy', String(next));
     if (next) {
@@ -3199,6 +3347,7 @@ export class AskChatDrawer {
           const bibBtn = document.createElement('button');
           bibBtn.type = 'button';
           bibBtn.className = 'ask-cite-bib-btn';
+          setElementCursor(bibBtn, 'pointer');
           bibBtn.setAttribute('data-ask-cite-bibtex', entry.bibtexKey);
           bibBtn.setAttribute('aria-label', `Copy BibTeX for ${entry.shortLabel}`);
           bibBtn.dataset.tooltip = `Copy NASA ADS BibTeX (${entry.bibtexKey})`;
@@ -3245,6 +3394,7 @@ export class AskChatDrawer {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ask-action-btn';
+        setElementCursor(btn, 'pointer');
         if (act.attr) {
           btn.setAttribute('data-ask-action', act.attr);
         }
@@ -3279,6 +3429,7 @@ export class AskChatDrawer {
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'ask-meta-btn';
+    setElementCursor(copyBtn, 'pointer');
     copyBtn.setAttribute('data-ask-copy', '');
     copyBtn.setAttribute('aria-label', 'Copy response');
     const copyLabel = document.createElement('span');
@@ -3303,6 +3454,7 @@ export class AskChatDrawer {
       const reaskBtn = document.createElement('button');
       reaskBtn.type = 'button';
       reaskBtn.className = 'ask-meta-btn';
+      setElementCursor(reaskBtn, 'pointer');
       reaskBtn.setAttribute('data-ask-reask', '');
       reaskBtn.setAttribute('aria-label', 'Re-ask question');
       const reaskLabel = document.createElement('span');
@@ -3322,6 +3474,7 @@ export class AskChatDrawer {
       const undoBtn = document.createElement('button');
       undoBtn.type = 'button';
       undoBtn.className = 'ask-meta-btn';
+      setElementCursor(undoBtn, 'pointer');
       undoBtn.setAttribute('data-ask-undo', '');
       undoBtn.setAttribute('aria-label', 'Undo assistant changes');
       undoBtn.dataset.tooltip = 'Restore the object, sightline, instrument and view from before this answer';
@@ -3703,20 +3856,35 @@ export class AskChatDrawer {
 
   private focusTrap: ModalFocusTrap | null = null;
 
+  /**
+   * Document-level Escape fallback while the drawer is open (e.g. if focus has not yet entered
+   * the drawer). Checks IME composition BEFORE consuming the event so cancelling an IME
+   * composition never gets swallowed by preventDefault().
+   */
+  private readonly onDocumentKeyDown = (e: KeyboardEvent): void => {
+    if (!this.opened || e.defaultPrevented || e.key !== 'Escape') return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (hasOpenModalOverlay(this.el)) return;
+    consumeEscapeEvent(e);
+    this.close();
+  };
+
   open(): void {
     if (this.opened) {
       this.refreshContextBanner();
       this.inputEl.focus();
       return;
     }
-    this.openerEl =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.openerEl = resolveModalOpenerElement(
+      document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    );
     this.opened = true;
     this.refreshContextBanner();
     this.el.hidden = false;
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('open');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    document.addEventListener('keydown', this.onDocumentKeyDown);
     uisfx.play('popover-open');
     if (this.apiBase !== null) {
       void this.probeRemoteEndpoint(true);
@@ -3729,7 +3897,9 @@ export class AskChatDrawer {
   }
 
   close(): void {
+    this.activeResizeCleanup?.();
     if (!this.opened) return;
+    document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.opened = false;
     this.activeTurnController?.abort();
@@ -3761,6 +3931,8 @@ export class AskChatDrawer {
   }
 
   destroy(): void {
+    this.activeResizeCleanup?.();
+    document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.close();
     this.activeTurnController?.abort();
     this.activeTurnController = null;
