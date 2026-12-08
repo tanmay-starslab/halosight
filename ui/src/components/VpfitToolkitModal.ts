@@ -684,17 +684,17 @@ export class VpfitToolkitModal {
 
             <section class="vpfit-section">
               <div class="vpfit-tabs">
-                <div class="vpfit-tab-list" role="tablist">
-                  <button type="button" class="vpfit-tab active" role="tab" tabindex="0" aria-selected="true" data-vpfit-tab="f26">vpfit.f26</button>
-                  <button type="button" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
-                  <button type="button" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" data-vpfit-tab="bibtex">BibTeX</button>
+                <div class="vpfit-tab-list" role="tablist" aria-label="VPFIT export formats">
+                  <button type="button" id="vpfit-tab-f26" class="vpfit-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="vpfit-export-panel" data-vpfit-tab="f26">vpfit.f26</button>
+                  <button type="button" id="vpfit-tab-voigtfit" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vpfit-export-panel" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
+                  <button type="button" id="vpfit-tab-bibtex" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vpfit-export-panel" data-vpfit-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="vpfit-controls">
                   <button type="button" class="vpfit-btn" data-vpfit-copy>Copy</button>
                   <button type="button" class="vpfit-btn" data-vpfit-download>Download</button>
                 </div>
               </div>
-              <pre class="vpfit-export-pre" data-vpfit-export></pre>
+              <pre id="vpfit-export-panel" class="vpfit-export-pre" data-vpfit-export role="tabpanel" aria-labelledby="vpfit-tab-f26"></pre>
             </section>
           </div>
         </div>
@@ -833,6 +833,7 @@ export class VpfitToolkitModal {
         const tab = (btn.dataset.vpfitTab as ExportTabId) ?? 'f26';
         this.exportTab = tab;
         syncRovingTablistState(Array.from(this.tabButtons), (b) => b.dataset.vpfitTab === tab);
+        this.exportPreEl.setAttribute('aria-labelledby', `vpfit-tab-${tab}`);
         this.renderExportDeck();
       });
     });

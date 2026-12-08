@@ -488,13 +488,13 @@ export class BagpipesToolkitModal {
         </header>
 
         <nav class="sps-tabs" role="tablist" aria-label="Bagpipes Studio Views">
-          <button type="button" class="sps-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="joint">
+          <button type="button" id="bagpipes-tab-joint" class="sps-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="bagpipes-panel-joint" data-tab="joint">
             ${formatMathHtml('1. Joint Spectrum & Photometry')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sfh">
+          <button type="button" id="bagpipes-tab-sfh" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-sfh" data-tab="sfh">
             ${formatMathHtml('2. SFH & Posterior')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="script">
+          <button type="button" id="bagpipes-tab-script" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-script" data-tab="script">
             ${formatMathHtml('3. Canonical run_bagpipes.py')}
           </button>
         </nav>
@@ -640,7 +640,7 @@ export class BagpipesToolkitModal {
           <main class="sps-main">
             <section class="sps-kpi-strip" data-slot="kpi-strip" aria-label="Physical Diagnostics"></section>
 
-            <section class="sps-panel active" data-panel="joint" role="tabpanel" aria-label="Joint Spectrum and Photometry">
+            <section id="bagpipes-panel-joint" class="sps-panel active" data-panel="joint" role="tabpanel" aria-labelledby="bagpipes-tab-joint">
               <div class="sps-dual-grid">
                 <div class="sps-canvas-card">
                   <div class="sps-card-head">
@@ -685,7 +685,7 @@ export class BagpipesToolkitModal {
               </div>
             </section>
 
-            <section class="sps-panel" data-panel="sfh" role="tabpanel" aria-label="Star Formation History and Posterior">
+            <section id="bagpipes-panel-sfh" class="sps-panel" data-panel="sfh" role="tabpanel" aria-labelledby="bagpipes-tab-sfh">
               <div class="sps-canvas-card">
                 <div class="sps-card-head">
                   <span class="sps-card-title">Star Formation History &amp; Cumulative Mass</span>
@@ -718,7 +718,7 @@ export class BagpipesToolkitModal {
               </div>
             </section>
 
-            <section class="sps-panel" data-panel="script" role="tabpanel" aria-label="Canonical Bagpipes Python Script">
+            <section id="bagpipes-panel-script" class="sps-panel" data-panel="script" role="tabpanel" aria-labelledby="bagpipes-tab-script">
               <div class="sps-table-card" style="flex:1 1 auto;">
                 <div class="sps-card-head">
                   <span class="sps-card-title">Canonical run_bagpipes.py</span>

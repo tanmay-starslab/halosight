@@ -455,7 +455,7 @@ export class CommandPalette {
             <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
             <span>Esc Close</span>
           </span>
-          <span class="mono palette-footer-meta" data-slot="meta"></span>
+          <span class="mono palette-footer-meta" data-slot="meta" role="status" aria-live="polite" aria-atomic="true"></span>
         </div>
       </div>
     `;
@@ -478,6 +478,17 @@ export class CommandPalette {
         uisfx.play('popover-close');
         store.patch({ paletteOpen: false });
         return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (document.activeElement !== this.input && this.filtered.length > 0) {
+          e.preventDefault();
+          const delta = e.key === 'ArrowDown' ? 1 : -1;
+          this.selectedIndex = (this.selectedIndex + delta + this.filtered.length) % this.filtered.length;
+          this.syncSelectedRow();
+          const activeRow = this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row')[this.selectedIndex];
+          activeRow?.focus({ preventScroll: true });
+          return;
+        }
       }
       if (e.key !== 'Tab') return;
       const focusables = Array.from(
