@@ -58,9 +58,18 @@ class TestNormalizeVec3:
         assert huge == pytest.approx((1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0), rel=1.0e-14)
         assert _norm(huge) == pytest.approx(1.0, abs=1.0e-15)
 
+        overflow_norm = normalize_vec3((1.7e308, 1.7e308, 1.7e308))
+        inv_sqrt3 = 1.0 / math.sqrt(3.0)
+        assert overflow_norm == pytest.approx((inv_sqrt3, inv_sqrt3, inv_sqrt3), rel=1.0e-14)
+        assert _norm(overflow_norm) == pytest.approx(1.0, abs=1.0e-15)
+
         tiny = normalize_vec3((3.0e-200, 4.0e-200, 0.0))
         assert tiny == pytest.approx((0.6, 0.8, 0.0), rel=1.0e-14)
         assert _norm(tiny) == pytest.approx(1.0, abs=1.0e-15)
+
+        subnormal = normalize_vec3((5.0e-324, 5.0e-324, 5.0e-324))
+        assert subnormal == pytest.approx((inv_sqrt3, inv_sqrt3, inv_sqrt3), rel=1.0e-14)
+        assert _norm(subnormal) == pytest.approx(1.0, abs=1.0e-15)
 
     @pytest.mark.parametrize(
         "bad_vec",
@@ -106,6 +115,8 @@ class TestOrthonormalBasisFromNormal:
             (0.0, 1.0e-12, -1.0),
             (123.4, -567.8, 910.11),
             (1.0e150, -2.0e150, 3.0e150),
+            (1.7e308, 1.7e308, 1.7e308),
+            (5.0e-324, 5.0e-324, 5.0e-324),
         ],
     )
     def test_so3_orthonormality_and_right_handed_determinant(

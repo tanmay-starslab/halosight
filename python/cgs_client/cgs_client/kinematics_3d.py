@@ -114,15 +114,14 @@ def normalize_vec3(v: tuple[float, float, float]) -> tuple[float, float, float]:
         If ``v`` is not a 3-element sequence of finite reals, or has zero norm.
     """
     x, y, z = _require_vec3(v, "v")
-    norm = math.hypot(x, y, z)
-    if norm == 0.0 or not math.isfinite(norm):
+    scale = max(abs(x), abs(y), abs(z))
+    if scale == 0.0:
         raise ValueError(f"v must be a non-zero finite vector, got {v!r}")
-    ux = x / norm
-    uy = y / norm
-    uz = z / norm
-    if not (math.isfinite(ux) and math.isfinite(uy) and math.isfinite(uz)):
-        raise ValueError(f"normalized vector is non-finite for input {v!r}")
-    return (ux, uy, uz)
+    sx = x / scale
+    sy = y / scale
+    sz = z / scale
+    norm = math.hypot(sx, sy, sz)
+    return (sx / norm, sy / norm, sz / norm)
 
 
 def orthonormal_basis_from_normal(
@@ -282,7 +281,7 @@ def point_to_line_distance_kpc(
     x1, y1, z1 = _require_vec3(p1, "p1")
 
     direction = (x1 - x0, y1 - y0, z1 - z0)
-    if math.hypot(direction[0], direction[1], direction[2]) == 0.0:
+    if max(abs(direction[0]), abs(direction[1]), abs(direction[2])) == 0.0:
         raise ValueError("p0 and p1 must be distinct points to define a line")
     d_hat = normalize_vec3(direction)
 
