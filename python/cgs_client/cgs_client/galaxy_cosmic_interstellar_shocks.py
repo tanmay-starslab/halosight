@@ -461,7 +461,7 @@ def dopita96_radiative_shock_hbeta_flux_cgs(
 
     v_scaled = v_kms / DOPITA96_V_REF_KMS
     try:
-        v_factor = v_scaled**DOPITA96_HBETA_VELOCITY_SLOPE
+        v_factor = math.pow(v_scaled, DOPITA96_HBETA_VELOCITY_SLOPE)
     except OverflowError as exc:
         raise ValueError(
             "dopita96_radiative_shock_hbeta_flux_cgs overflowed to a non-finite value"
@@ -531,7 +531,7 @@ def radiative_cooling_column_cm2(
 
     v_scaled = v_kms / COOLING_COLUMN_V_REF_KMS
     try:
-        v_factor = v_scaled**slope
+        v_factor = math.pow(v_scaled, slope)
     except OverflowError as exc:
         raise ValueError(
             "radiative_cooling_column_cm2 overflowed to a non-finite value"
