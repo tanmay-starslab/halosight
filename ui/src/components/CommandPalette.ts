@@ -482,11 +482,16 @@ export class CommandPalette {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         if (document.activeElement !== this.input && this.filtered.length > 0) {
           e.preventDefault();
+          const rows = Array.from(this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row'));
+          const focusedIdx =
+            document.activeElement instanceof HTMLButtonElement
+              ? rows.indexOf(document.activeElement)
+              : -1;
+          const baseIdx = focusedIdx >= 0 ? focusedIdx : this.selectedIndex;
           const delta = e.key === 'ArrowDown' ? 1 : -1;
-          this.selectedIndex = (this.selectedIndex + delta + this.filtered.length) % this.filtered.length;
+          this.selectedIndex = (baseIdx + delta + this.filtered.length) % this.filtered.length;
           this.syncSelectedRow();
-          const activeRow = this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row')[this.selectedIndex];
-          activeRow?.focus({ preventScroll: true });
+          rows[this.selectedIndex]?.focus({ preventScroll: true });
           return;
         }
       }
@@ -2486,7 +2491,7 @@ export class CommandPalette {
         <span class="palette-row-title">${escapeHtml(item.title)}</span>
         <span class="palette-row-sub mono">${escapeHtml(item.subtitle)}</span>
       `;
-      row.addEventListener('mouseenter', () => {
+      const syncHighlight = () => {
         this.selectedIndex = idx;
         this.resultsEl.querySelectorAll('.palette-row').forEach((r, i) => {
           const isSelected = i === idx;
@@ -2494,7 +2499,9 @@ export class CommandPalette {
           r.setAttribute('aria-selected', isSelected ? 'true' : 'false');
         });
         this.input.setAttribute('aria-activedescendant', row.id);
-      });
+      };
+      row.addEventListener('mouseenter', syncHighlight);
+      row.addEventListener('focus', syncHighlight);
       row.addEventListener('click', () => {
         uisfx.play('select');
         store.patch({ paletteOpen: false });

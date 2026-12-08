@@ -41,27 +41,29 @@ describe('Wave 159 WCAG 2.2 AA keyboard, focus trap, aria-live & reduced-motion 
         assert.match(meta.textContent ?? '', /\d+\s+results?/);
 
         const rows = Array.from(palette.el.querySelectorAll<HTMLButtonElement>('.palette-row'));
-        assert.ok(rows.length >= 2, 'expected at least 2 matching rows for "settings"');
+        assert.ok(rows.length >= 3, 'expected at least 3 matching rows for "settings"');
 
-        // Keyboard user tabs from input onto first option button, then uses ArrowDown / ArrowUp
-        rows[0].focus();
-        assert.equal(document.activeElement, rows[0]);
-
-        rows[0].dispatchEvent(
-          new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
-        );
+        // Keyboard user tabs directly to the second option, then presses ArrowDown -> must advance to third option
+        rows[1].focus();
         assert.equal(document.activeElement, rows[1]);
         assert.equal(rows[1].getAttribute('aria-selected'), 'true');
         assert.equal(input.getAttribute('aria-activedescendant'), rows[1].id);
 
         rows[1].dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, rows[2]);
+        assert.equal(rows[2].getAttribute('aria-selected'), 'true');
+        assert.equal(input.getAttribute('aria-activedescendant'), rows[2].id);
+
+        rows[2].dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }) as unknown as Event,
         );
-        assert.equal(document.activeElement, rows[0]);
-        assert.equal(rows[0].getAttribute('aria-selected'), 'true');
+        assert.equal(document.activeElement, rows[1]);
+        assert.equal(rows[1].getAttribute('aria-selected'), 'true');
 
         // Escape closes and restores focus to opener
-        rows[0].dispatchEvent(
+        rows[1].dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
         );
         await flushRaf();
