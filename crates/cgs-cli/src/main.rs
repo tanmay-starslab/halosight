@@ -1509,26 +1509,33 @@ struct HostedRaycastArgs {
     /// Ray path length in kpc when using `--b-kpc` or `--b-list` (default 400.0).
     #[arg(long, default_value_t = 400.0, allow_negative_numbers = true)]
     length_kpc: f64,
-    /// Sightline azimuth angle in degrees (used with `--b-kpc`, `--b-list`, or `--impact-b`).
-    #[arg(long, allow_negative_numbers = true)]
+    /// Sightline azimuth angle in degrees (used with `--b-kpc`, `--b-list`, or `--impact-b`; conflicts with `--azimuth-list`).
+    #[arg(long, allow_negative_numbers = true, conflicts_with = "azimuth_list")]
     azimuth_deg: Option<f64>,
-    /// Sightline inclination angle in degrees (used with `--b-kpc`, `--b-list`, or `--impact-b`).
+    /// Comma-separated sightline azimuth angles in degrees for an azimuthal or 2D (b x azimuth) grid sweep (e.g., `0,45,90`; conflicts with --azimuth-deg/--p0/--p1).
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        conflicts_with_all = ["azimuth_deg", "p0", "p1"]
+    )]
+    azimuth_list: Option<String>,
+    /// Sightline inclination angle in degrees (used with `--b-kpc`, `--b-list`, `--azimuth-list`, or `--impact-b`).
     #[arg(long, allow_negative_numbers = true)]
     inclination_deg: Option<f64>,
-    /// Custom 2-point sightline start x,y,z in kpc (requires --p1; conflicts with --b-kpc/--impact-b/--b-list).
+    /// Custom 2-point sightline start x,y,z in kpc (requires --p1; conflicts with --b-kpc/--impact-b/--b-list/--azimuth-list).
     #[arg(
         long,
         allow_hyphen_values = true,
         requires = "p1",
-        conflicts_with_all = ["b_kpc", "impact_b", "b_list"]
+        conflicts_with_all = ["b_kpc", "impact_b", "b_list", "azimuth_list"]
     )]
     p0: Option<String>,
-    /// Custom 2-point sightline end x,y,z in kpc (requires --p0; conflicts with --b-kpc/--impact-b/--b-list).
+    /// Custom 2-point sightline end x,y,z in kpc (requires --p0; conflicts with --b-kpc/--impact-b/--b-list/--azimuth-list).
     #[arg(
         long,
         allow_hyphen_values = true,
         requires = "p0",
-        conflicts_with_all = ["b_kpc", "impact_b", "b_list"]
+        conflicts_with_all = ["b_kpc", "impact_b", "b_list", "azimuth_list"]
     )]
     p1: Option<String>,
     /// Number of sample points along the ray (32..=2048).
@@ -1561,7 +1568,7 @@ struct HostedRaycastArgs {
     /// Consult only the local confined SSD cache without making network requests.
     #[arg(long, default_value_t = false)]
     prefer_local: bool,
-    /// Optional path to write a CSV table of hosted raycast results (supports both single sightlines and `--b-list` sweeps).
+    /// Optional path to write a CSV table of hosted raycast results (supports single sightlines, `--b-list`, and `--azimuth-list` sweeps).
     #[arg(long)]
     csv_out: Option<PathBuf>,
     /// Emit full machine-readable JSON output.
@@ -7709,13 +7716,44 @@ fn parse_hosted_b_list(raw: &str) -> Result<Vec<f64>, CliError> {
     Ok(values)
 }
 
-fn build_hosted_raycast_request_body(args: &HostedRaycastArgs) -> Result<serde_json::Value, CliError> {
-    build_hosted_raycast_request_body_with_b_override(args, None)
+fn parse_hosted_azimuth_list(raw: &str) -> Result<Vec<f64>, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage(
+            "Invalid --azimuth-list: provide at least one finite azimuth angle in degrees (e.g., 0,45,90)".to_string(),
+        ));
+    }
+    let mut values = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(CliError::Usage(format!(
+                "Invalid --azimuth-list '{raw}': empty azimuth angle entry"
+            )));
+        }
+        let val: f64 = token.parse().map_err(|_| {
+            CliError::Usage(format!(
+                "Invalid --azimuth-list entry '{token}': expected a finite number in degrees"
+            ))
+        })?;
+        if !val.is_finite() {
+            return Err(CliError::Usage(format!(
+                "Invalid --azimuth-list entry '{token}': expected a finite number in degrees"
+            )));
+        }
+        values.push(val);
+    }
+    Ok(values)
 }
 
-fn build_hosted_raycast_request_body_with_b_override(
+fn build_hosted_raycast_request_body(args: &HostedRaycastArgs) -> Result<serde_json::Value, CliError> {
+    build_hosted_raycast_request_body_with_overrides(args, None, None)
+}
+
+fn build_hosted_raycast_request_body_with_overrides(
     args: &HostedRaycastArgs,
     b_kpc_override: Option<f64>,
+    azimuth_deg_override: Option<f64>,
 ) -> Result<serde_json::Value, CliError> {
     let object_id = args.object_id.trim();
     if object_id.is_empty() {
@@ -7730,7 +7768,8 @@ fn build_hosted_raycast_request_body_with_b_override(
             )));
         }
     }
-    if let Some(az) = args.azimuth_deg {
+    let effective_azimuth = azimuth_deg_override.or(args.azimuth_deg);
+    if let Some(az) = effective_azimuth {
         if !az.is_finite() {
             return Err(CliError::Usage(format!(
                 "Invalid --azimuth-deg {az}: expected a finite number"
@@ -7815,7 +7854,7 @@ fn build_hosted_raycast_request_body_with_b_override(
                 let (p0, p1) = hosted_endpoints_from_b_kpc(
                     b_kpc,
                     args.length_kpc,
-                    args.azimuth_deg.unwrap_or(0.0),
+                    effective_azimuth.unwrap_or(0.0),
                     args.inclination_deg.unwrap_or(60.0),
                 );
                 map.insert("p0".to_string(), serde_json::json!(p0));
@@ -7829,7 +7868,7 @@ fn build_hosted_raycast_request_body_with_b_override(
                     }
                     map.insert("impact_b".to_string(), serde_json::json!(impact_b));
                 }
-                if let Some(az) = args.azimuth_deg {
+                if let Some(az) = effective_azimuth {
                     map.insert("azimuth_deg".to_string(), serde_json::json!(az));
                 }
                 if let Some(inc) = args.inclination_deg {
@@ -8078,6 +8117,7 @@ struct HostedRaycastSweepIonMetric {
 #[derive(Debug, Clone)]
 struct HostedRaycastSweepEntry {
     b_kpc: Option<f64>,
+    azimuth_deg: Option<f64>,
     object_id: String,
     status: String,
     http_status: u16,
@@ -8100,6 +8140,7 @@ struct HostedRaycastSweepEntry {
 
 fn build_hosted_raycast_sweep_entry(
     b_kpc: Option<f64>,
+    azimuth_deg: Option<f64>,
     fallback_object_id: &str,
     http_status: u16,
     body: serde_json::Value,
@@ -8219,6 +8260,7 @@ fn build_hosted_raycast_sweep_entry(
 
     HostedRaycastSweepEntry {
         b_kpc,
+        azimuth_deg,
         object_id,
         status: if unavailable {
             "unavailable".to_string()
@@ -8267,6 +8309,10 @@ fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_js
                 .collect();
             let mut obj = serde_json::Map::new();
             obj.insert("b_kpc".to_string(), serde_json::json!(entry.b_kpc));
+            obj.insert(
+                "azimuth_deg".to_string(),
+                serde_json::json!(entry.azimuth_deg),
+            );
             obj.insert("object_id".to_string(), serde_json::json!(entry.object_id));
             obj.insert("status".to_string(), serde_json::json!(entry.status));
             obj.insert(
@@ -8341,24 +8387,47 @@ fn format_hosted_raycast_sweep_table(
         .unwrap_or("unknown");
     let ok_count = entries.iter().filter(|e| e.status == "ok").count();
     let unavail_count = entries.len().saturating_sub(ok_count);
-    let _ = writeln!(
-        out,
-        "Hosted Option B Radial Sweep: {object_id} ({} impact parameters: {ok_count} ok, {unavail_count} unavailable)",
-        entries.len()
-    );
+    let mut distinct_azimuths: Vec<u64> = Vec::new();
+    for entry in entries {
+        if let Some(az) = entry.azimuth_deg.filter(|v| v.is_finite()) {
+            let bits = if az == 0.0 { 0.0f64.to_bits() } else { az.to_bits() };
+            if !distinct_azimuths.contains(&bits) {
+                distinct_azimuths.push(bits);
+            }
+        }
+    }
+    let has_azimuth_sweep = distinct_azimuths.len() > 1;
+    if has_azimuth_sweep {
+        let _ = writeln!(
+            out,
+            "Hosted Option B Azimuthal-Radial Grid Sweep: {object_id} ({} sightlines: {ok_count} ok, {unavail_count} unavailable)",
+            entries.len()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Hosted Option B Radial Sweep: {object_id} ({} impact parameters: {ok_count} ok, {unavail_count} unavailable)",
+            entries.len()
+        );
+    }
     if let Some(ep) = endpoint {
         let _ = writeln!(out, "Endpoint:  {ep}");
     }
     let _ = writeln!(
         out,
-        "{:>8}  {:<11}  {:<28}  {:>10}  Ions (log N / EW [mA])",
-        "b [kpc]", "Status", "Provenance", "log10(N_H)"
+        "{:>8}  {:>8}  {:<11}  {:<28}  {:>10}  Ions (log N / EW [mA])",
+        "b [kpc]", "az [deg]", "Status", "Provenance", "log10(N_H)"
     );
-    let _ = writeln!(out, "{}", "-".repeat(100));
+    let _ = writeln!(out, "{}", "-".repeat(110));
     for entry in entries {
         let b_str = entry
             .b_kpc
             .map(|b| format!("{b:.1}"))
+            .unwrap_or_else(|| "---".to_string());
+        let az_str = entry
+            .azimuth_deg
+            .filter(|v| v.is_finite())
+            .map(|az| format!("{az:.1}"))
             .unwrap_or_else(|| "---".to_string());
         let log_nh_str = entry
             .total_nh_cm2
@@ -8394,7 +8463,7 @@ fn format_hosted_raycast_sweep_table(
         };
         let _ = writeln!(
             out,
-            "{b_str:>8}  {:<11}  {:<28}  {log_nh_str:>10}  {detail}",
+            "{b_str:>8}  {az_str:>8}  {:<11}  {:<28}  {log_nh_str:>10}  {detail}",
             entry.status, entry.provenance
         );
     }
@@ -8445,6 +8514,7 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
     let mut out = String::new();
     let mut header = vec![
         "b_kpc".to_string(),
+        "azimuth_deg".to_string(),
         "object_id".to_string(),
         "status".to_string(),
         "provenance".to_string(),
@@ -8475,6 +8545,13 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
                 .b_kpc
                 .filter(|v| v.is_finite())
                 .map(|b| format!("{b:.3}"))
+                .unwrap_or_default(),
+        );
+        cols.push(
+            entry
+                .azimuth_deg
+                .filter(|v| v.is_finite())
+                .map(|az| format!("{az:.3}"))
                 .unwrap_or_default(),
         );
         cols.push(csv_escape_field(&entry.object_id));
@@ -8611,13 +8688,17 @@ fn check_hosted_raycast_error_status(
 
 async fn execute_hosted_raycast_sweep(
     ray_args: &HostedRaycastArgs,
-    b_values: &[f64],
+    b_values: &[Option<f64>],
+    azimuth_values: &[Option<f64>],
     local_state: Option<AppState>,
 ) -> Result<(Vec<HostedRaycastSweepEntry>, Option<String>), CliError> {
-    let mut payloads = Vec::with_capacity(b_values.len());
+    let mut payloads = Vec::with_capacity(b_values.len().saturating_mul(azimuth_values.len()));
     for &b_kpc in b_values {
-        let req_body = build_hosted_raycast_request_body_with_b_override(ray_args, Some(b_kpc))?;
-        payloads.push((b_kpc, req_body));
+        for &azimuth_deg in azimuth_values {
+            let req_body =
+                build_hosted_raycast_request_body_with_overrides(ray_args, b_kpc, azimuth_deg)?;
+            payloads.push((b_kpc, azimuth_deg, req_body));
+        }
     }
 
     let fallback_object_id = ray_args.object_id.trim();
@@ -8627,13 +8708,14 @@ async fn execute_hosted_raycast_sweep(
         let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
         let client = build_remote_http_client(ray_args.timeout_ms)?;
         let auth_token = resolve_remote_auth_token(ray_args.token.as_deref());
-        for (b_kpc, req_body) in payloads {
+        for (b_kpc, azimuth_deg, req_body) in payloads {
             let (code, body, latency_ms, cache_status) =
                 send_hosted_raycast_http(&client, &endpoint, auth_token.as_deref(), &req_body)
                     .await?;
             check_hosted_raycast_error_status(code, &body)?;
             entries.push(build_hosted_raycast_sweep_entry(
-                Some(b_kpc),
+                b_kpc,
+                azimuth_deg,
                 fallback_object_id,
                 code,
                 body,
@@ -8644,14 +8726,15 @@ async fn execute_hosted_raycast_sweep(
         Ok((entries, Some(endpoint)))
     } else {
         let state = local_state.unwrap_or_else(local_app_state);
-        for (b_kpc, req_body) in payloads {
+        for (b_kpc, azimuth_deg, req_body) in payloads {
             let (code, body) =
                 invoke_local_api_json(state.clone(), "POST", "/api/hosted/raycast", Some(req_body))
                     .await
                     .map_err(CliError::Runtime)?;
             check_hosted_raycast_error_status(code, &body)?;
             entries.push(build_hosted_raycast_sweep_entry(
-                Some(b_kpc),
+                b_kpc,
+                azimuth_deg,
                 fallback_object_id,
                 code,
                 body,
@@ -8666,9 +8749,26 @@ async fn execute_hosted_raycast_sweep(
 async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), CliError> {
     let json = ray_args.json;
 
-    if let Some(ref raw_b_list) = ray_args.b_list {
-        let b_values = parse_hosted_b_list(raw_b_list)?;
-        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray_args, &b_values, None).await?;
+    if ray_args.b_list.is_some() || ray_args.azimuth_list.is_some() {
+        let b_values: Vec<Option<f64>> = if let Some(ref raw_b_list) = ray_args.b_list {
+            parse_hosted_b_list(raw_b_list)?
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            vec![ray_args.b_kpc]
+        };
+        let azimuth_values: Vec<Option<f64>> =
+            if let Some(ref raw_az_list) = ray_args.azimuth_list {
+                parse_hosted_azimuth_list(raw_az_list)?
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            } else {
+                vec![ray_args.azimuth_deg]
+            };
+        let (entries, endpoint) =
+            execute_hosted_raycast_sweep(&ray_args, &b_values, &azimuth_values, None).await?;
         if let Some(ref csv_path) = ray_args.csv_out {
             write_hosted_raycast_csv(csv_path, &entries)?;
         }
@@ -8716,6 +8816,7 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
             .unwrap_or((None, None));
         let entry = build_hosted_raycast_sweep_entry(
             ray_args.b_kpc,
+            ray_args.azimuth_deg,
             ray_args.object_id.trim(),
             status_code,
             body.clone(),
@@ -12553,6 +12654,7 @@ mod tests {
     fn test_hosted_raycast_sweep_json_table_and_csv_formatting() {
         let ok_15 = build_hosted_raycast_sweep_entry(
             Some(15.0),
+            None,
             "cgm-488530",
             200,
             serde_json::json!({
@@ -12584,6 +12686,7 @@ mod tests {
         );
         let unavail_30 = build_hosted_raycast_sweep_entry(
             Some(30.0),
+            None,
             "cgm-488530",
             404,
             serde_json::json!({
@@ -12630,15 +12733,16 @@ mod tests {
         assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
         assert_eq!(
             lines[0],
-            "b_kpc,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,18.4000,412.000,14.3200,185.600,"));
-        assert!(lines[2].starts_with("30.000,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,"));
+        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,18.4000,412.000,14.3200,185.600,"));
+        assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,"));
         assert!(lines[2].ends_with("\"bundle missing, prefer_local=true\""));
 
         // 4. Preserve finite negative log10_n_cm2 for weak columns (< 1 cm^-2)
         let weak_entry = build_hosted_raycast_sweep_entry(
             Some(200.0),
+            Some(45.0),
             "cgm-488530",
             200,
             serde_json::json!({
@@ -12814,8 +12918,12 @@ mod tests {
             panic!("expected Raycast hosted");
         };
 
-        let b_vals = parse_hosted_b_list(ray.b_list.as_deref().unwrap()).expect("parse b_list");
-        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, None)
+        let b_vals: Vec<Option<f64>> = parse_hosted_b_list(ray.b_list.as_deref().unwrap())
+            .expect("parse b_list")
+            .into_iter()
+            .map(Some)
+            .collect();
+        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, &[None], None)
             .await
             .expect("sweep must succeed even with 404 HostedRayCastUnavailable");
 
@@ -12852,7 +12960,7 @@ mod tests {
         let csv_text = std::fs::read_to_string(&csv_path).expect("read sweep csv");
         assert_eq!(csv_text.lines().count(), 4);
         assert!(csv_text.contains("O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma"));
-        assert!(csv_text.contains("30.000,cgm-488530,unavailable"));
+        assert!(csv_text.contains("30.000,,cgm-488530,unavailable"));
         let _ = std::fs::remove_dir_all(csv_path.parent().unwrap());
 
         let (seen_b_kpc, seen_gzip, seen_auth) = server.await.expect("join mock server");
@@ -12894,8 +13002,12 @@ mod tests {
         else {
             panic!()
         };
-        let b_vals = parse_hosted_b_list(ray.b_list.as_deref().unwrap()).unwrap();
-        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, Some(state))
+        let b_vals: Vec<Option<f64>> = parse_hosted_b_list(ray.b_list.as_deref().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(Some)
+            .collect();
+        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, &[None], Some(state))
             .await
             .expect("in-process sweep should handle unavailable gracefully");
         assert!(endpoint.is_none());
@@ -12904,6 +13016,577 @@ mod tests {
         assert_eq!(entries[0].status, "unavailable");
         assert_eq!(entries[1].b_kpc, Some(45.0));
         assert_eq!(entries[1].status, "unavailable");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hosted_raycast_azimuth_list_cli_parsing_and_validation() {
+        // 1. Valid 2D --b-list + --azimuth-list + --csv-out + --json
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--b-list",
+            "15,60",
+            "--azimuth-list",
+            "0,45,90",
+            "--csv-out",
+            "/tmp/az_radial_grid.csv",
+            "--json",
+        ])
+        .expect("parse 2D b-list + azimuth-list");
+        assert!(cli.wants_json());
+        match cli.command {
+            Commands::Raycast {
+                subcommand: Some(RaycastSubcommand::Hosted(ray)),
+                ..
+            } => {
+                assert_eq!(ray.b_list.as_deref(), Some("15,60"));
+                assert_eq!(ray.azimuth_list.as_deref(), Some("0,45,90"));
+                assert!(ray.azimuth_deg.is_none());
+            }
+            _ => panic!("expected Raycast hosted"),
+        }
+
+        // 2. Valid --azimuth-list with single --b-kpc, --impact-b, and negative azimuth angles
+        for good_args in [
+            vec![
+                "cgs",
+                "raycast",
+                "hosted",
+                "--b-kpc",
+                "30",
+                "--azimuth-list",
+                "-45,0,45,90",
+            ],
+            vec![
+                "cgs",
+                "raycast",
+                "hosted",
+                "--impact-b",
+                "0.35",
+                "--azimuth-list",
+                "0,90",
+            ],
+            vec![
+                "cgs",
+                "raycast",
+                "hosted",
+                "--azimuth-list",
+                "-90,0,90",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&good_args).is_ok(),
+                "expected valid parse for {good_args:?}"
+            );
+        }
+
+        // 3. Mutual exclusion with --azimuth-deg and --p0/--p1
+        for bad_args in [
+            vec![
+                "cgs",
+                "raycast",
+                "hosted",
+                "--azimuth-list",
+                "0,45,90",
+                "--azimuth-deg",
+                "30",
+            ],
+            vec![
+                "cgs",
+                "raycast",
+                "hosted",
+                "--azimuth-list",
+                "0,45,90",
+                "--p0",
+                "0,0,-100",
+                "--p1",
+                "0,0,100",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad_args).is_err(),
+                "expected conflict for {bad_args:?}"
+            );
+        }
+
+        // 4. Valid azimuth-list parsing (including negative and fractional angles)
+        assert_eq!(
+            parse_hosted_azimuth_list("-90, 0, 45.5, 90, 180").unwrap(),
+            vec![-90.0, 0.0, 45.5, 90.0, 180.0]
+        );
+        assert_eq!(parse_hosted_azimuth_list("30").unwrap(), vec![30.0]);
+
+        // 5. Reject empty, malformed, and non-finite azimuth values
+        for bad in [
+            "",
+            "   ",
+            ",",
+            "0,",
+            ",45",
+            "0,,90",
+            "NaN",
+            "0,NaN",
+            "inf",
+            "-inf",
+            "0,45,abc",
+        ] {
+            assert!(
+                matches!(parse_hosted_azimuth_list(bad), Err(CliError::Usage(_))),
+                "expected Usage error for --azimuth-list '{bad}'"
+            );
+        }
+
+        // 6. Top-level subcommand count remains strictly 34
+        assert_eq!(Cli::command().get_subcommands().count(), 34);
+    }
+
+    #[test]
+    fn test_hosted_raycast_2d_grid_sweep_json_table_and_csv() {
+        let e1 = build_hosted_raycast_sweep_entry(
+            Some(15.0),
+            Some(0.0),
+            "cgm-488530",
+            200,
+            serde_json::json!({
+                "available": true,
+                "source": "hosted_option_b",
+                "object_id": "cgm-488530",
+                "cache_status": "disk_hit",
+                "num_cells_intersected": 40,
+                "total_nh_cm2": 1.0e20,
+                "total_ms": 3.1,
+                "spectra": [
+                    {
+                        "label": "Mg II 2796",
+                        "log10_n_cm2": 13.80,
+                        "kinematics": { "ew_ma": 240.0 }
+                    }
+                ]
+            }),
+            Some(4.0),
+            Some("HIT".to_string()),
+        );
+        let e2 = build_hosted_raycast_sweep_entry(
+            Some(15.0),
+            Some(90.0),
+            "cgm-488530",
+            200,
+            serde_json::json!({
+                "available": true,
+                "source": "hosted_option_b",
+                "object_id": "cgm-488530",
+                "cache_status": "disk_hit",
+                "num_cells_intersected": 52,
+                "total_nh_cm2": 3.16227766e20,
+                "total_ms": 3.8,
+                "spectra": [
+                    {
+                        "label": "Mg II 2796",
+                        "log10_n_cm2": 14.25,
+                        "kinematics": { "ew_ma": 495.5 }
+                    }
+                ]
+            }),
+            Some(4.5),
+            Some("HIT".to_string()),
+        );
+        let entries = vec![e1, e2];
+
+        let json_val = hosted_raycast_sweep_to_json(&entries);
+        let arr = json_val.as_array().expect("JSON array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["b_kpc"], 15.0);
+        assert_eq!(arr[0]["azimuth_deg"], 0.0);
+        assert_eq!(arr[1]["b_kpc"], 15.0);
+        assert_eq!(arr[1]["azimuth_deg"], 90.0);
+
+        let table = format_hosted_raycast_sweep_table(&entries, None);
+        assert!(table.contains(
+            "Hosted Option B Azimuthal-Radial Grid Sweep: cgm-488530 (2 sightlines: 2 ok, 0 unavailable)"
+        ));
+        assert!(table.contains("az [deg]"));
+        assert!(table.contains("0.0"));
+        assert!(table.contains("90.0"));
+
+        let csv = format_hosted_raycast_sweep_csv(&entries);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+        );
+        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,13.8000,240.000,"));
+        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,14.2500,495.500,"));
+    }
+
+    #[tokio::test]
+    async fn test_hosted_raycast_2d_b_azimuth_loopback_mock_sweep() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+
+        let server = tokio::spawn(async move {
+            let mut seen_b_and_az: Vec<(f64, f64)> = Vec::new();
+            let mut seen_gzip = Vec::new();
+            let mut seen_auth = Vec::new();
+
+            for idx in 0..6 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.expect("read");
+                    assert!(n > 0, "unexpected EOF reading request {idx}");
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_len: usize = headers_str
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).await.expect("read body");
+                    assert!(n > 0, "unexpected EOF reading body {idx}");
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+
+                seen_gzip.push(headers_str.lines().any(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.starts_with("accept-encoding:") && lower.contains("gzip")
+                }));
+                seen_auth.push(headers_str.lines().any(|line| {
+                    line.eq_ignore_ascii_case("authorization: bearer grid-token-181g")
+                }));
+
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(&raw[header_end..header_end + content_len])
+                        .expect("parse POST body");
+                let p0: [f64; 3] = serde_json::from_value(req_json["p0"].clone()).unwrap();
+                let p1: [f64; 3] = serde_json::from_value(req_json["p1"].clone()).unwrap();
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let dz = p1[2] - p0[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                let b_actual =
+                    ray_impact_parameter_kpc(p0, [dx / len, dy / len, dz / len], [0.0, 0.0, 0.0]);
+                let az_actual = dz.atan2(dx).to_degrees();
+                seen_b_and_az.push((b_actual, az_actual));
+
+                let (status_line, payload) = if idx == 4 {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        serde_json::json!({
+                            "available": false,
+                            "source": "hosted_option_b_unavailable",
+                            "object_id": "cgm-488530",
+                            "fallback_reason": "Simulated unavailable bundle at (60 kpc, 45 deg)",
+                            "error": "HostedRayCastUnavailable"
+                        }),
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        serde_json::json!({
+                            "available": true,
+                            "source": "hosted_option_b",
+                            "object_id": "cgm-488530",
+                            "cache_status": "disk_hit",
+                            "oracle_proxied": false,
+                            "num_cells_intersected": 32 + idx,
+                            "total_nh_cm2": 1.0e19,
+                            "total_ms": 2.5,
+                            "spectra": [
+                                {
+                                    "label": "O VI 1032",
+                                    "log10_n_cm2": 14.0 + 0.05 * (idx as f64),
+                                    "kinematics": { "ew_ma": 120.0 + 10.0 * (idx as f64) }
+                                }
+                            ]
+                        }),
+                    )
+                };
+
+                let raw_json = serde_json::to_vec(&payload).expect("serialize");
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(&raw_json).expect("gzip write");
+                let gz_bytes = enc.finish().expect("gzip finish");
+
+                let header = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nx-cgs-cache: HIT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    gz_bytes.len()
+                );
+                stream.write_all(header.as_bytes()).await.expect("write hdr");
+                stream.write_all(&gz_bytes).await.expect("write body");
+            }
+            (seen_b_and_az, seen_gzip, seen_auth)
+        });
+
+        let base_url = format!("http://{addr}");
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--token",
+            "grid-token-181g",
+            "--b-list",
+            "15,60",
+            "--azimuth-list",
+            "0,45,90",
+            "--json",
+        ])
+        .expect("parse 2D grid cli");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli.command
+        else {
+            panic!("expected Raycast hosted");
+        };
+
+        let b_vals: Vec<Option<f64>> = parse_hosted_b_list(ray.b_list.as_deref().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(Some)
+            .collect();
+        let az_vals: Vec<Option<f64>> =
+            parse_hosted_azimuth_list(ray.azimuth_list.as_deref().unwrap())
+                .unwrap()
+                .into_iter()
+                .map(Some)
+                .collect();
+        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, &az_vals, None)
+            .await
+            .expect("2D sweep should succeed");
+
+        assert_eq!(
+            endpoint.as_deref(),
+            Some(format!("{base_url}/api/hosted/raycast").as_str())
+        );
+        let expected_pairs = [
+            (15.0, 0.0),
+            (15.0, 45.0),
+            (15.0, 90.0),
+            (60.0, 0.0),
+            (60.0, 45.0),
+            (60.0, 90.0),
+        ];
+        assert_eq!(entries.len(), expected_pairs.len());
+        for (idx, &(exp_b, exp_az)) in expected_pairs.iter().enumerate() {
+            assert_eq!(entries[idx].b_kpc, Some(exp_b));
+            assert_eq!(entries[idx].azimuth_deg, Some(exp_az));
+        }
+        assert_eq!(entries[4].status, "unavailable");
+        assert_eq!(entries[4].http_status, 404);
+        assert_eq!(entries[0].status, "ok");
+
+        let csv_text = format_hosted_raycast_sweep_csv(&entries);
+        assert_eq!(csv_text.lines().count(), 7);
+        assert!(csv_text.starts_with("b_kpc,azimuth_deg,object_id,status,provenance,"));
+        assert!(csv_text.contains("60.000,45.000,cgm-488530,unavailable,"));
+
+        let (seen_b_and_az, seen_gzip, seen_auth) = server.await.expect("join mock server");
+        assert_eq!(seen_b_and_az.len(), 6);
+        for (idx, &(exp_b, exp_az)) in expected_pairs.iter().enumerate() {
+            let (got_b, got_az) = seen_b_and_az[idx];
+            assert!(
+                (got_b - exp_b).abs() < 1e-6,
+                "idx {idx}: expected b={exp_b}, got {got_b}"
+            );
+            assert!(
+                (got_az - exp_az).abs() < 1e-6,
+                "idx {idx}: expected az={exp_az}, got {got_az}"
+            );
+        }
+        assert!(seen_gzip.iter().all(|&g| g));
+        assert!(seen_auth.iter().all(|&a| a));
+    }
+
+    #[tokio::test]
+    async fn test_hosted_raycast_impact_b_with_azimuth_list_loopback_mock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+
+        let server = tokio::spawn(async move {
+            let mut seen_payloads = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.expect("read");
+                    assert!(n > 0);
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_len: usize = headers_str
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).await.expect("read body");
+                    assert!(n > 0);
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(&raw[header_end..header_end + content_len]).unwrap();
+                seen_payloads.push(req_json);
+
+                let resp_body = serde_json::to_vec(&serde_json::json!({
+                    "available": true,
+                    "source": "hosted_option_b",
+                    "object_id": "cgm-488530",
+                    "cache_status": "disk_hit",
+                    "num_cells_intersected": 22,
+                    "total_nh_cm2": 1.0e19,
+                    "total_ms": 1.8,
+                    "spectra": []
+                }))
+                .unwrap();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                stream.write_all(hdr.as_bytes()).await.unwrap();
+                stream.write_all(&resp_body).await.unwrap();
+            }
+            seen_payloads
+        });
+
+        let base_url = format!("http://{addr}");
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--impact-b",
+            "0.35",
+            "--azimuth-list",
+            "-45,45",
+        ])
+        .expect("parse impact-b + azimuth-list");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli.command
+        else {
+            panic!()
+        };
+        let az_vals: Vec<Option<f64>> =
+            parse_hosted_azimuth_list(ray.azimuth_list.as_deref().unwrap())
+                .unwrap()
+                .into_iter()
+                .map(Some)
+                .collect();
+        let (entries, _) = execute_hosted_raycast_sweep(&ray, &[ray.b_kpc], &az_vals, None)
+            .await
+            .expect("impact-b azimuth sweep");
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].b_kpc, None);
+        assert_eq!(entries[0].azimuth_deg, Some(-45.0));
+        assert_eq!(entries[1].b_kpc, None);
+        assert_eq!(entries[1].azimuth_deg, Some(45.0));
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["impact_b"], 0.35);
+        assert_eq!(seen[0]["azimuth_deg"], -45.0);
+        assert_eq!(seen[1]["impact_b"], 0.35);
+        assert_eq!(seen[1]["azimuth_deg"], 45.0);
+    }
+
+    #[tokio::test]
+    async fn test_hosted_raycast_2d_grid_in_process_reused_app_state() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-cli-hosted-2d-local-{}-{nanos}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist".to_string(), tmp.join("cache"));
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-uncached-999999",
+            "--b-list",
+            "15,45",
+            "--azimuth-list",
+            "0,90",
+            "--prefer-local",
+            "--json",
+        ])
+        .expect("parse 2D local sweep");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli.command
+        else {
+            panic!()
+        };
+        let b_vals: Vec<Option<f64>> = parse_hosted_b_list(ray.b_list.as_deref().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(Some)
+            .collect();
+        let az_vals: Vec<Option<f64>> =
+            parse_hosted_azimuth_list(ray.azimuth_list.as_deref().unwrap())
+                .unwrap()
+                .into_iter()
+                .map(Some)
+                .collect();
+        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, &az_vals, Some(state))
+            .await
+            .expect("in-process 2D sweep should handle unavailable gracefully");
+        assert!(endpoint.is_none());
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.b_kpc, e.azimuth_deg, e.status.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(15.0), Some(0.0), "unavailable"),
+                (Some(15.0), Some(90.0), "unavailable"),
+                (Some(45.0), Some(0.0), "unavailable"),
+                (Some(45.0), Some(90.0), "unavailable"),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
