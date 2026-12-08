@@ -23,6 +23,7 @@ import { GITHUB_REPO_URL } from './TopHeader';
 
 import { escapeHtml, spaceIonLabel } from '../utils/mathFormat';
 import { noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
+import { setElementCursor } from '../lib/cursorState';
 import { formatCompactGpuRenderer } from '../lib/gpuRendererFormat';
 
 export { formatCompactGpuRenderer };
@@ -76,7 +77,33 @@ const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
  * The reason takes the title slot because tooltip bodies are opt-in (Settings), so a reason in data-tip stays hidden.
  */
 const ruleTitle = (title: string, reason: string | null | undefined): string =>
-  reason ? `disabled data-tip-title="${escapeHtml(reason)}"` : `data-tip-title="${title}"`;
+  reason
+    ? `disabled data-cursor="not-allowed" data-tip-title="${escapeHtml(reason)}"`
+    : `data-cursor="pointer" data-tip-title="${title}"`;
+
+export interface FormattedInFlightStatus {
+  busy: boolean;
+  count: number;
+  label: string;
+  countText: string;
+  ariaLabel: string;
+}
+
+/**
+ * Format the live in-flight status readout for the StatusBar without layout jitter.
+ */
+export function formatInFlightStatus(snap: InFlightSnapshot): FormattedInFlightStatus {
+  const count = Math.max(0, Math.floor(snap.activeCount || 0));
+  const busy = count > 0;
+  const label = (snap.primaryLabel && snap.primaryLabel.trim()) || 'Computing…';
+  const countText = count > 1 ? String(count) : '';
+  const ariaLabel = !busy
+    ? 'Idle'
+    : count > 1
+      ? `${label} (${count} active requests)`
+      : label;
+  return { busy, count, label, countText, ariaLabel };
+}
 
 const WORKSPACE_STATUS_LABELS: Readonly<Record<WorkspaceId, string>> = {
   cgm: '3D View',
@@ -121,6 +148,8 @@ function ensureStatusBarStyles(): void {
     }
     .status-bar .status-link-btn {
       font-size: 12px;
+      min-height: 24px;
+      min-width: 24px;
     }
     .status-bar .sb-sep {
       display: inline-block;
@@ -225,6 +254,8 @@ function ensureStatusBarStyles(): void {
       vertical-align: bottom;
     }
     .status-bar .sb-readout-btn {
+      min-height: 24px;
+      min-width: 24px;
       cursor: pointer;
       color: var(--text-primary);
       transition: background-color 140ms ease, color 140ms ease;
@@ -252,11 +283,38 @@ function ensureStatusBarStyles(): void {
     }
     .status-bar .sb-activity-count {
       font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
       font-size: 11px;
+      min-width: 18px;
+      text-align: center;
       padding: 0 4px;
       border-radius: 4px;
       background: var(--accent-soft);
       color: var(--accent-text);
+    }
+    .status-bar .cgs-computing-pill--inline {
+      min-width: 136px;
+      max-width: 196px;
+      contain: layout style;
+      font-variant-numeric: tabular-nums;
+      justify-content: flex-start;
+    }
+    .status-bar .sb-inflight-count {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      font-weight: 600;
+      min-width: 1.5ch;
+      text-align: center;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      margin-left: auto;
+      flex-shrink: 0;
+    }
+    .status-bar .sb-inflight-count[hidden] {
+      display: none;
     }
     .status-bar .sb-icon-btn.is-recording {
       border-color: rgba(239, 68, 68, 0.65);
@@ -297,6 +355,7 @@ export class StatusBar {
   private activityCountEl!: HTMLElement;
   private computingPillEl!: HTMLElement;
   private computingTextEl!: HTMLElement;
+  private computingCountEl!: HTMLElement;
   private perfBtnEl!: HTMLButtonElement;
   private inFlightSnap: InFlightSnapshot = inFlightTracker.getSnapshot();
   private unsubInFlight: (() => void) | null = null;
@@ -446,17 +505,22 @@ export class StatusBar {
         <div
           class="cgs-computing-pill cgs-computing-pill--inline"
           data-slot="sb-computing-pill"
+          data-inflight-count="0"
+          data-inflight-state="idle"
           role="status"
           aria-live="polite"
+          aria-atomic="true"
           hidden
         >
           <span class="cgs-computing-dot" aria-hidden="true"></span>
           <span data-slot="sb-computing-text">Computing…</span>
+          <span class="sb-inflight-count" data-slot="sb-computing-count" hidden></span>
         </div>
         <button
           type="button"
           class="sb-activity-btn"
           data-action="toggle-bg-activity"
+          data-cursor="pointer"
           aria-expanded="false"
           aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"
           aria-label="Background Activity"
@@ -474,6 +538,7 @@ export class StatusBar {
           href="${GITHUB_REPO_URL}"
           target="_blank"
           rel="noopener noreferrer"
+          data-cursor="pointer"
           aria-label="HaloSight on GitHub"
           data-tip-title="HaloSight on GitHub"
           data-tip="Open the GitHub repository for issues, discussions, and releases."
@@ -488,6 +553,7 @@ export class StatusBar {
           type="button"
           class="status-link-btn"
           data-action="open-credits"
+          data-cursor="pointer"
           aria-label="Simulation Data Credits"
           data-tip-title="Simulation Data Credits"
           data-tip="View simulation data provenance and BibTeX citations."
@@ -501,6 +567,7 @@ export class StatusBar {
           class="status-link-btn status-perf-btn mono"
           data-toggle-perf-hud=""
           data-open-perf-profiler=""
+          data-cursor="pointer"
           aria-pressed="false"
           aria-label="Performance and Memory Profiler"
           data-tip-title="Performance &amp; Memory Profiler Studio"
@@ -517,6 +584,7 @@ export class StatusBar {
     this.activityCountEl = this.el.querySelector('[data-slot="activity-count"]')!;
     this.computingPillEl = this.el.querySelector('[data-slot="sb-computing-pill"]')!;
     this.computingTextEl = this.el.querySelector('[data-slot="sb-computing-text"]')!;
+    this.computingCountEl = this.el.querySelector('[data-slot="sb-computing-count"]')!;
     this.perfBtnEl = this.el.querySelector('[data-toggle-perf-hud]')!;
 
     this.perfBtnEl?.addEventListener('click', (e) => {
@@ -639,12 +707,21 @@ export class StatusBar {
 
   private syncInFlight(snap: InFlightSnapshot): void {
     this.inFlightSnap = snap;
-    const isBusy = snap.activeCount > 0;
+    const fmt = formatInFlightStatus(snap);
     if (this.computingPillEl) {
-      this.computingPillEl.hidden = !isBusy;
+      this.computingPillEl.hidden = !fmt.busy;
+      this.computingPillEl.dataset.inflightCount = String(fmt.count);
+      this.computingPillEl.dataset.inflightState = fmt.busy ? 'busy' : 'idle';
+      this.computingPillEl.setAttribute('aria-label', fmt.ariaLabel);
     }
-    if (this.computingTextEl) {
-      this.computingTextEl.textContent = snap.primaryLabel ?? 'Computing…';
+    if (this.computingTextEl && this.computingTextEl.textContent !== fmt.label) {
+      this.computingTextEl.textContent = fmt.label;
+    }
+    if (this.computingCountEl) {
+      this.computingCountEl.hidden = fmt.count <= 1;
+      if (this.computingCountEl.textContent !== fmt.countText) {
+        this.computingCountEl.textContent = fmt.countText;
+      }
     }
     this.syncActivity(activityStore.get());
   }
@@ -674,10 +751,12 @@ export class StatusBar {
       btn.disabled = true;
       btn.setAttribute('disabled', '');
       btn.setAttribute('data-tip-title', reason);
+      setElementCursor(btn, 'not-allowed');
     } else {
       btn.disabled = false;
       btn.removeAttribute('disabled');
       btn.setAttribute('data-tip-title', title);
+      setElementCursor(btn, 'pointer');
     }
   }
 
@@ -751,9 +830,11 @@ export class StatusBar {
         if (scaleHasHostHalo(obj.scale)) {
           existingVirial.removeAttribute('aria-disabled');
           existingVirial.removeAttribute('data-tip');
+          setElementCursor(existingVirial, 'pointer');
         } else {
           existingVirial.setAttribute('aria-disabled', 'true');
           existingVirial.setAttribute('data-tip', noHostHaloReason(obj.scale));
+          setElementCursor(existingVirial, 'not-allowed');
         }
       } else {
         this.renderedCenterWs = 'cgm';
@@ -762,6 +843,7 @@ export class StatusBar {
             type="button"
             class="sb-icon-btn${state.layers.virialShell ? ' is-active' : ''}"
             data-sb-cmd="toggle-virial"
+            data-cursor="${scaleHasHostHalo(obj.scale) ? 'pointer' : 'not-allowed'}"
             aria-pressed="${String(state.layers.virialShell)}"
             aria-label="Toggle Virial Ring and Grid"
             data-tip-title="Toggle Virial Ring and Grid"
@@ -798,6 +880,7 @@ export class StatusBar {
             type="button"
             class="sb-readout sb-readout-btn"
             data-sb-cmd="cycle-axis"
+            data-cursor="pointer"
             aria-label="Cycle 2D Projection Axis"
             data-tip-title="Cycle Projection Axis (XY / XZ / YZ)"
           >
@@ -844,6 +927,7 @@ export class StatusBar {
             type="button"
             class="sb-icon-btn${this.map2DState.liveSync ? ' is-active' : ''}"
             data-sb-cmd="toggle-live-sync"
+            data-cursor="pointer"
             aria-pressed="${String(this.map2DState.liveSync)}"
             aria-label="Toggle Live 3D Sync"
             data-tip-title="Live 3D Sync"
@@ -960,6 +1044,7 @@ export class StatusBar {
             type="button"
             class="sb-icon-btn"
             data-sb-cmd="open-voigt-lab"
+            data-cursor="pointer"
             aria-label="Open Voigt Fitting Lab"
             data-tip-title="Open Voigt Fitting Lab"
           >
@@ -970,6 +1055,7 @@ export class StatusBar {
             type="button"
             class="sb-icon-btn"
             data-sb-cmd="export-spectra-csv"
+            data-cursor="pointer"
             aria-label="Export Spectrum CSV"
             data-tip-title="Export Spectrum (CSV)"
           >
@@ -1035,6 +1121,7 @@ export class StatusBar {
           type="button"
           class="sb-icon-btn"
           data-sb-cmd="open-palette"
+          data-cursor="pointer"
           aria-label="Quick Search Command Palette"
           data-tip-title="Quick Search"
           data-tip-shortcut="⌘K"
@@ -1046,6 +1133,7 @@ export class StatusBar {
           type="button"
           class="sb-icon-btn${isRec ? ' is-recording' : ''}"
           data-sb-cmd="open-macro-recorder"
+          data-cursor="pointer"
           aria-pressed="${String(isRec)}"
           aria-label="Open Macro Recorder"
           data-tip-title="Macro Recorder Studio"
