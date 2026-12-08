@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type LenstronomyPresetId =
   | 'rxj1131_quad'
   | 'he0435_cross'
@@ -591,6 +592,41 @@ export class LenstronomyToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-lenstronomy-responsive-styles';
       style.textContent = `
+        .lenstronomy-close,
+        .lenstronomy-btn,
+        .lenstronomy-tablist [role="tab"] {
+          min-height: 24px;
+          min-width: 24px;
+        }
+        .lenstronomy-field select {
+          min-height: 24px;
+        }
+        [data-theme="light"] .lenstronomy-modal {
+          background: #ffffff;
+          color: #0f172a;
+          border-color: rgba(15, 23, 42, 0.16);
+        }
+        [data-theme="light"] .lenstronomy-kpi,
+        [data-theme="light"] .lenstronomy-code {
+          background: #f8fafc;
+          color: #0f172a;
+          border-color: rgba(15, 23, 42, 0.14);
+        }
+        [data-theme="light"] .lenstronomy-field select,
+        [data-theme="light"] .lenstronomy-btn,
+        [data-theme="light"] .lenstronomy-tablist [role="tab"] {
+          background: #ffffff;
+          color: #0f172a;
+          border-color: rgba(15, 23, 42, 0.22);
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .lenstronomy-close,
+          .lenstronomy-btn,
+          .lenstronomy-tablist [role="tab"] {
+            transition: none;
+            animation: none;
+          }
+        }
         @media (max-width: 1024px) {
           .lenstronomy-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .lenstronomy-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -609,7 +645,7 @@ export class LenstronomyToolkitModal {
           <div class="lenstronomy-header-meta">
             <span class="lenstronomy-engine-pill" data-role="engine">Analytical Preview</span>
             <span class="lenstronomy-status" data-role="status" role="status" aria-live="polite">Ready</span>
-            <button type="button" class="lenstronomy-close" data-action="close" aria-label="Close lenstronomy studio">
+            <button type="button" class="lenstronomy-close" data-cursor="pointer" data-action="close" aria-label="Close lenstronomy studio">
               ${iconSvg('close')}
             </button>
           </div>
@@ -619,7 +655,7 @@ export class LenstronomyToolkitModal {
           <aside class="lenstronomy-controls" aria-label="Lens and Source Parameters">
             <div class="lenstronomy-field">
               <label for="lens-preset">Benchmark Lens System</label>
-              <select id="lens-preset" data-role="preset">
+              <select id="lens-preset" data-cursor="pointer" data-role="preset">
                 <option value="rxj1131_quad">RXJ1131-1231 (H0LiCOW Quad)</option>
                 <option value="he0435_cross">HE 0435-1223 (Einstein Cross)</option>
                 <option value="slacs_einstein_ring">SLACS J0946+1006 (Einstein Ring)</option>
@@ -635,7 +671,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-theta-e">Einstein Radius <em>&theta;</em><sub>E</sub> (&Prime;)</label>
                   <span data-val="thetaE">1.63&Prime;</span>
                 </div>
-                <input id="lens-theta-e" type="range" min="0.30" max="3.50" step="0.02" value="1.63" data-param="thetaE" />
+                <input id="lens-theta-e" type="range" min="0.30" max="3.50" step="0.02" value="1.63" data-cursor="pointer" data-param="thetaE" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -643,7 +679,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-q">Axis Ratio <em>q</em> = <em>b</em>/<em>a</em></label>
                   <span data-val="axisRatioQ">0.78</span>
                 </div>
-                <input id="lens-q" type="range" min="0.35" max="1.00" step="0.01" value="0.78" data-param="axisRatioQ" />
+                <input id="lens-q" type="range" min="0.35" max="1.00" step="0.01" value="0.78" data-cursor="pointer" data-param="axisRatioQ" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -651,7 +687,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-pa">Lens PA <em>&phi;</em><sub>L</sub> (&deg;)</label>
                   <span data-val="lensPaDeg">-32&deg;</span>
                 </div>
-                <input id="lens-pa" type="range" min="-90" max="90" step="2" value="-32" data-param="lensPaDeg" />
+                <input id="lens-pa" type="range" min="-90" max="90" step="2" value="-32" data-cursor="pointer" data-param="lensPaDeg" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -659,7 +695,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-gamma">External Shear <em>&gamma;</em><sub>ext</sub></label>
                   <span data-val="gammaExt">0.089</span>
                 </div>
-                <input id="lens-gamma" type="range" min="0.000" max="0.250" step="0.005" value="0.089" data-param="gammaExt" />
+                <input id="lens-gamma" type="range" min="0.000" max="0.250" step="0.005" value="0.089" data-cursor="pointer" data-param="gammaExt" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -667,7 +703,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-bx">Source <em>&beta;</em><sub>x</sub> (&Prime;)</label>
                   <span data-val="sourceX">0.14&Prime;</span>
                 </div>
-                <input id="lens-bx" type="range" min="-0.80" max="0.80" step="0.01" value="0.14" data-param="sourceX" />
+                <input id="lens-bx" type="range" min="-0.80" max="0.80" step="0.01" value="0.14" data-cursor="pointer" data-param="sourceX" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -675,7 +711,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-by">Source <em>&beta;</em><sub>y</sub> (&Prime;)</label>
                   <span data-val="sourceY">-0.06&Prime;</span>
                 </div>
-                <input id="lens-by" type="range" min="-0.80" max="0.80" step="0.01" value="-0.06" data-param="sourceY" />
+                <input id="lens-by" type="range" min="-0.80" max="0.80" step="0.01" value="-0.06" data-cursor="pointer" data-param="sourceY" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -683,7 +719,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-reff">Source <em>R</em><sub>eff</sub> (&Prime;)</label>
                   <span data-val="sourceReff">0.22&Prime;</span>
                 </div>
-                <input id="lens-reff" type="range" min="0.06" max="0.60" step="0.02" value="0.22" data-param="sourceReff" />
+                <input id="lens-reff" type="range" min="0.06" max="0.60" step="0.02" value="0.22" data-cursor="pointer" data-param="sourceReff" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -691,7 +727,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-h0">Hubble Constant <em>H</em><sub>0</sub></label>
                   <span data-val="h0KmsMpc">73.3</span>
                 </div>
-                <input id="lens-h0" type="range" min="55.0" max="85.0" step="0.5" value="73.3" data-param="h0KmsMpc" />
+                <input id="lens-h0" type="range" min="55.0" max="85.0" step="0.5" value="73.3" data-cursor="pointer" data-param="h0KmsMpc" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -699,7 +735,7 @@ export class LenstronomyToolkitModal {
                   <label for="lens-zl">Lens Redshift <em>z</em><sub>l</sub></label>
                   <span data-val="zLens">0.295</span>
                 </div>
-                <input id="lens-zl" type="range" min="0.08" max="1.20" step="0.01" value="0.295" data-param="zLens" />
+                <input id="lens-zl" type="range" min="0.08" max="1.20" step="0.01" value="0.295" data-cursor="pointer" data-param="zLens" />
               </div>
 
               <div class="lenstronomy-slider">
@@ -707,13 +743,13 @@ export class LenstronomyToolkitModal {
                   <label for="lens-zs">Source Redshift <em>z</em><sub>s</sub></label>
                   <span data-val="zSource">0.654</span>
                 </div>
-                <input id="lens-zs" type="range" min="0.30" max="3.50" step="0.02" value="0.654" data-param="zSource" />
+                <input id="lens-zs" type="range" min="0.30" max="3.50" step="0.02" value="0.654" data-cursor="pointer" data-param="zSource" />
               </div>
             </div>
 
             <div class="lenstronomy-subhalo-box">
               <label class="lenstronomy-check">
-                <input type="checkbox" data-param-bool="subhaloEnabled" />
+                <input type="checkbox" data-cursor="pointer" data-param-bool="subhaloEnabled" />
                 NFW Dark-Matter Subhalo Perturber
               </label>
               <div data-subhalo-control>
@@ -722,76 +758,76 @@ export class LenstronomyToolkitModal {
                     <label for="lens-sub-m">log<sub>10</sub>(<em>M</em><sub>200</sub> / M<sub>☉</sub>)</label>
                     <span data-val="subhaloLog10M200">9.20</span>
                   </div>
-                  <input id="lens-sub-m" type="range" min="7.5" max="11.0" step="0.1" value="9.2" data-param="subhaloLog10M200" />
+                  <input id="lens-sub-m" type="range" min="7.5" max="11.0" step="0.1" value="9.2" data-cursor="pointer" data-param="subhaloLog10M200" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-sub-c">Subhalo <em>c</em><sub>200</sub></label>
                     <span data-val="subhaloC200">18.0</span>
                   </div>
-                  <input id="lens-sub-c" type="range" min="4" max="40" step="1" value="18" data-param="subhaloC200" />
+                  <input id="lens-sub-c" type="range" min="4" max="40" step="1" value="18" data-cursor="pointer" data-param="subhaloC200" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-sub-x">Subhalo <em>x</em> (&Prime;)</label>
                     <span data-val="subhaloX">1.15&Prime;</span>
                   </div>
-                  <input id="lens-sub-x" type="range" min="-3.0" max="3.0" step="0.05" value="1.15" data-param="subhaloX" />
+                  <input id="lens-sub-x" type="range" min="-3.0" max="3.0" step="0.05" value="1.15" data-cursor="pointer" data-param="subhaloX" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-sub-y">Subhalo <em>y</em> (&Prime;)</label>
                     <span data-val="subhaloY">0.75&Prime;</span>
                   </div>
-                  <input id="lens-sub-y" type="range" min="-3.0" max="3.0" step="0.05" value="0.75" data-param="subhaloY" />
+                  <input id="lens-sub-y" type="range" min="-3.0" max="3.0" step="0.05" value="0.75" data-cursor="pointer" data-param="subhaloY" />
                 </div>
               </div>
             </div>
 
             <details class="lenstronomy-advanced">
-              <summary>Advanced Shear, FOV &amp; Source</summary>
+              <summary data-cursor="pointer">Advanced Shear, FOV &amp; Source</summary>
               <div class="lenstronomy-slider-group">
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-gamma-pa">Shear PA <em>&phi;</em><sub>ext</sub> (&deg;)</label>
                     <span data-val="gammaExtPaDeg">24&deg;</span>
                   </div>
-                  <input id="lens-gamma-pa" type="range" min="-90" max="90" step="2" value="24" data-param="gammaExtPaDeg" />
+                  <input id="lens-gamma-pa" type="range" min="-90" max="90" step="2" value="24" data-cursor="pointer" data-param="gammaExtPaDeg" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-fov">FOV Half-Width (&Prime;)</label>
                     <span data-val="fovHalfArcsec">3.6&Prime;</span>
                   </div>
-                  <input id="lens-fov" type="range" min="1.2" max="8.0" step="0.2" value="3.6" data-param="fovHalfArcsec" />
+                  <input id="lens-fov" type="range" min="1.2" max="8.0" step="0.2" value="3.6" data-cursor="pointer" data-param="fovHalfArcsec" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-om">Matter Density &Omega;<sub>m</sub></label>
                     <span data-val="omegaM">0.30</span>
                   </div>
-                  <input id="lens-om" type="range" min="0.15" max="0.50" step="0.01" value="0.30" data-param="omegaM" />
+                  <input id="lens-om" type="range" min="0.15" max="0.50" step="0.01" value="0.30" data-cursor="pointer" data-param="omegaM" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-sersic-n">Source Sersic <em>n</em></label>
                     <span data-val="sourceSersicN">1.5</span>
                   </div>
-                  <input id="lens-sersic-n" type="range" min="0.5" max="4.0" step="0.1" value="1.5" data-param="sourceSersicN" />
+                  <input id="lens-sersic-n" type="range" min="0.5" max="4.0" step="0.1" value="1.5" data-cursor="pointer" data-param="sourceSersicN" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-src-q">Source Axis Ratio <em>q</em><sub>s</sub></label>
                     <span data-val="sourceAxisRatio">0.75</span>
                   </div>
-                  <input id="lens-src-q" type="range" min="0.30" max="1.00" step="0.02" value="0.75" data-param="sourceAxisRatio" />
+                  <input id="lens-src-q" type="range" min="0.30" max="1.00" step="0.02" value="0.75" data-cursor="pointer" data-param="sourceAxisRatio" />
                 </div>
                 <div class="lenstronomy-slider">
                   <div class="lenstronomy-slider-head">
                     <label for="lens-src-pa">Source PA (&deg;)</label>
                     <span data-val="sourcePaDeg">20&deg;</span>
                   </div>
-                  <input id="lens-src-pa" type="range" min="-90" max="90" step="5" value="20" data-param="sourcePaDeg" />
+                  <input id="lens-src-pa" type="range" min="-90" max="90" step="5" value="20" data-cursor="pointer" data-param="sourcePaDeg" />
                 </div>
               </div>
             </details>
@@ -799,16 +835,16 @@ export class LenstronomyToolkitModal {
             <div class="lenstronomy-field lenstronomy-upload-box">
               <label for="lens-obs-upload">Observed Data (.fits, .hdf5, .h5, .csv, .dat, .json)</label>
               <div style="display:flex;gap:6px;align-items:center;">
-                <input id="lens-obs-upload" type="file" accept=".fits,.fit,.hdf5,.h5,.csv,.dat,.txt,.json" data-role="obs-upload" style="max-width:170px;" />
-                <button type="button" class="lenstronomy-btn" data-action="clear-obs" hidden>Clear</button>
+                <input id="lens-obs-upload" type="file" accept=".fits,.fit,.hdf5,.h5,.csv,.dat,.txt,.json" data-cursor="pointer" data-role="obs-upload" style="max-width:170px;" />
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="clear-obs" hidden>Clear</button>
               </div>
               <small data-role="obs-summary" style="opacity:0.8;"></small>
             </div>
 
             <div class="lenstronomy-overlays" aria-label="Overlay Controls">
-              <label><input type="checkbox" data-overlay="crit" checked /> Critical Curves</label>
-              <label><input type="checkbox" data-overlay="caustic" checked /> Caustics</label>
-              <label><input type="checkbox" data-overlay="labels" checked /> Image Markers</label>
+              <label><input type="checkbox" data-cursor="pointer" data-overlay="crit" checked /> Critical Curves</label>
+              <label><input type="checkbox" data-cursor="pointer" data-overlay="caustic" checked /> Caustics</label>
+              <label><input type="checkbox" data-cursor="pointer" data-overlay="labels" checked /> Image Markers</label>
             </div>
           </aside>
 
@@ -816,14 +852,14 @@ export class LenstronomyToolkitModal {
             <div class="lenstronomy-kpi-strip" data-role="kpi"></div>
 
             <div class="lenstronomy-tablist" role="tablist" aria-label="lenstronomy Diagnostic Views">
-              <button type="button" role="tab" id="lens-tab-image" aria-selected="true" aria-controls="lens-panel-image" tabindex="0" data-tab="image">Lensed Image</button>
-              <button type="button" role="tab" id="lens-tab-maps" aria-selected="false" aria-controls="lens-panel-maps" tabindex="-1" data-tab="maps">Convergence &amp; Magnification</button>
-              <button type="button" role="tab" id="lens-tab-cosmography" aria-selected="false" aria-controls="lens-panel-cosmography" tabindex="-1" data-tab="cosmography">Fermat &amp; H0 Cosmography</button>
-              <button type="button" role="tab" id="lens-tab-export" aria-selected="false" aria-controls="lens-panel-export" tabindex="-1" data-tab="export">Python &amp; BibTeX</button>
+              <button type="button" role="tab" id="lens-tab-image" aria-selected="true" aria-controls="lens-panel-image" tabindex="0" data-cursor="pointer" data-tab="image">Lensed Image</button>
+              <button type="button" role="tab" id="lens-tab-maps" aria-selected="false" aria-controls="lens-panel-maps" tabindex="-1" data-cursor="pointer" data-tab="maps">Convergence &amp; Magnification</button>
+              <button type="button" role="tab" id="lens-tab-cosmography" aria-selected="false" aria-controls="lens-panel-cosmography" tabindex="-1" data-cursor="pointer" data-tab="cosmography">Fermat &amp; H0 Cosmography</button>
+              <button type="button" role="tab" id="lens-tab-export" aria-selected="false" aria-controls="lens-panel-export" tabindex="-1" data-cursor="pointer" data-tab="export">Python &amp; BibTeX</button>
             </div>
 
             <div class="lenstronomy-canvas-wrap" data-role="canvas-wrap">
-              <canvas role="img" class="lenstronomy-canvas" aria-label="Strong Gravitational Lensing Visualization"></canvas>
+              <canvas role="img" class="lenstronomy-canvas" data-cursor="crosshair" aria-label="Strong Gravitational Lensing Visualization"></canvas>
             </div>
 
             <section id="lens-panel-image" role="tabpanel" aria-labelledby="lens-tab-image" data-panel="image" class="lenstronomy-panel">
@@ -861,13 +897,13 @@ export class LenstronomyToolkitModal {
 
             <section id="lens-panel-export" role="tabpanel" aria-labelledby="lens-tab-export" data-panel="export" class="lenstronomy-panel" hidden>
               <div class="lenstronomy-export-bar">
-                <button type="button" class="lenstronomy-btn" data-action="copy-py">Copy run_lenstronomy.py</button>
-                <button type="button" class="lenstronomy-btn" data-action="download-py">Download run_lenstronomy.py</button>
-                <button type="button" class="lenstronomy-btn" data-action="download-csv">Download CSV</button>
-                <button type="button" class="lenstronomy-btn" data-action="download-json">Download JSON</button>
-                <button type="button" class="lenstronomy-btn" data-action="download-tex">Download LaTeX</button>
-                <button type="button" class="lenstronomy-btn" data-action="download-png">Download PNG</button>
-                <button type="button" class="lenstronomy-btn" data-action="copy-bib">Copy BibTeX</button>
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="copy-py">Copy run_lenstronomy.py</button>
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="download-py">Download run_lenstronomy.py</button>
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="download-csv">Download CSV</button>
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="download-json">Download JSON</button>
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="download-tex">Download LaTeX</button>
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="download-png">Download PNG</button>
+                <button type="button" class="lenstronomy-btn" data-cursor="pointer" data-action="copy-bib">Copy BibTeX</button>
               </div>
               <pre class="lenstronomy-code" data-role="script"></pre>
               <pre class="lenstronomy-code lenstronomy-bib" data-role="bibtex"></pre>
@@ -890,6 +926,42 @@ export class LenstronomyToolkitModal {
       const panel = this.el.querySelector<HTMLElement>(`[data-panel="${id}"]`);
       if (panel) this.tabPanels.set(id, panel);
     }
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading lenstronomy strong-lensing KPIs and cosmology summary',
+      cards: [
+        { titleWidth: 42, lineWidths: [78, 58], compact: true },
+        { titleWidth: 38, lineWidths: [72, 54], compact: true },
+      ],
+    })}</div>`;
+    this.imagesBodyEl.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
+      label: 'Loading lenstronomy multiple-image positions and Fermat time delays',
+      widths: [58, 86, 74, 64],
+      includeTitle: true,
+      compact: true,
+    })}</td></tr>`;
+    this.scriptEl.innerHTML = renderSkeletonLines({
+      label: 'Loading lenstronomy Python reproduction script',
+      widths: [54, 84, 72, 62],
+      includeTitle: true,
+      compact: true,
+    });
+    this.bibtexEl.innerHTML = renderSkeletonLines({
+      label: 'Loading lenstronomy BibTeX citation',
+      widths: [48, 78, 66],
+      includeTitle: false,
+      compact: true,
+    });
+  }
+
+  private clearColdSkeletons(): void {
+    this.kpiEl.innerHTML = '';
+    this.imagesBodyEl.innerHTML = '<tr><td colspan="8">lenstronomy multiple-image table unavailable.</td></tr>';
+    this.scriptEl.textContent = 'lenstronomy script unavailable.';
+    this.bibtexEl.textContent = 'lenstronomy BibTeX unavailable.';
   }
 
   private bindEvents(): void {
@@ -1351,6 +1423,9 @@ export class LenstronomyToolkitModal {
     const controller = new AbortController();
     this.runAbort = controller;
     this.statusEl.textContent = 'Solving lens equation...';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
 
     const payload = buildLenstronomyRunPayload(this.params, 64, {
       observedImages: this.observedImages,
@@ -1367,6 +1442,9 @@ export class LenstronomyToolkitModal {
       if (seq !== this.reqSeq || !this.openFlag) return;
       if (!res.ok) {
         const errText = await res.text();
+        if (!this.data) {
+          this.clearColdSkeletons();
+        }
         this.statusEl.textContent = `Solver error (${res.status})`;
         this.opts.onNotify?.('lenstronomy solver error', errText.slice(0, 120));
         return;
@@ -1399,6 +1477,9 @@ export class LenstronomyToolkitModal {
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       if (seq !== this.reqSeq) return;
+      if (!this.data) {
+        this.clearColdSkeletons();
+      }
       this.statusEl.textContent = 'Connection error';
     }
   }
