@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
-from itertools import pairwise
 import math
 from typing import Any
 
@@ -54,7 +53,7 @@ class TestKalirai08IFMR:
     def test_strictly_monotonic_and_sub_chandrasekhar(self) -> None:
         masses = [0.8 + 0.2 * i for i in range(37)]  # 0.8 to 8.0
         wd_masses = [kalirai08_wd_final_mass_msun(m) for m in masses]
-        assert all(a < b for a, b in pairwise(wd_masses))
+        assert all(a < b for a, b in zip(wd_masses[:-1], wd_masses[1:]))
         assert all(0.0 < m_wd < CHANDRASEKHAR_LIMIT_MSUN for m_wd in wd_masses)
 
     @pytest.mark.parametrize(
@@ -116,12 +115,12 @@ class TestCummings18IFMR:
         seg3 = [3.60, 4.5, 6.0, 7.20]
         for seg in (seg1, seg2, seg3):
             vals = [cummings18_wd_final_mass_msun(m) for m in seg]
-            assert all(a < b for a, b in pairwise(vals))
+            assert all(a < b for a, b in zip(vals[:-1], vals[1:]))
 
         # Monotonically increasing across a representative full-domain grid
         grid = [0.83, 1.0, 1.5, 2.0, 2.5, 2.85, 3.0, 3.3, 3.60, 4.0, 5.0, 6.0, 7.20]
         grid_vals = [cummings18_wd_final_mass_msun(m) for m in grid]
-        assert all(a < b for a, b in pairwise(grid_vals))
+        assert all(a < b for a, b in zip(grid_vals[:-1], grid_vals[1:]))
         assert all(0.0 < m_wd < CHANDRASEKHAR_LIMIT_MSUN for m_wd in grid_vals)
 
     def test_agrees_reasonably_with_kalirai08_on_overlap(self) -> None:
