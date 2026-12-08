@@ -2065,10 +2065,8 @@ export class ExportModal {
     if (this.cardEl) {
       if (busy) {
         if (this.cardEl.dataset) this.cardEl.dataset.cursor = 'progress';
-        this.cardEl.setAttribute?.('aria-busy', 'true');
       } else {
         if (this.cardEl.dataset) delete this.cardEl.dataset.cursor;
-        this.cardEl.removeAttribute?.('aria-busy');
       }
     }
   }

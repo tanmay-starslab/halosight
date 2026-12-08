@@ -2221,10 +2221,8 @@ export class RenderStudioPanel {
     if (this.panelEl) {
       if (busy) {
         if (this.panelEl.dataset) this.panelEl.dataset.cursor = 'progress';
-        this.panelEl.setAttribute?.('aria-busy', 'true');
       } else {
         if (this.panelEl.dataset) delete this.panelEl.dataset.cursor;
-        this.panelEl.removeAttribute?.('aria-busy');
       }
     }
     if (this.exportSectionEl) {

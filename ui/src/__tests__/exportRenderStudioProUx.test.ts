@@ -207,7 +207,11 @@ describe('Wave 171A ExportModal & RenderStudioPanel Pro-Studio UX', () => {
       assert.equal(hairline.hidden, false, 'hairline should be visible during preview capture');
       assert.equal(pill.hidden, false, 'computing pill should be visible during preview capture');
       assert.equal(card.dataset.cursor, 'progress', 'modal card should signal progress cursor during capture');
-      assert.equal(card.getAttribute('aria-busy'), 'true');
+      assert.equal(
+        card.getAttribute('aria-busy'),
+        null,
+        'modal card must not set aria-busy so descendant aria-live status regions announce immediately',
+      );
       assert.equal(overlay.classList.contains('visible'), true);
       assert.equal(overlay.getAttribute('aria-busy'), 'true');
 
@@ -379,7 +383,11 @@ describe('Wave 171A ExportModal & RenderStudioPanel Pro-Studio UX', () => {
       assert.equal(htmlBtn.dataset.cursor, 'wait');
       assert.equal(htmlBtn.getAttribute('aria-busy'), 'true');
       assert.equal(panelEl.dataset.cursor, 'progress');
-      assert.equal(panelEl.getAttribute('aria-busy'), 'true');
+      assert.equal(
+        panelEl.getAttribute('aria-busy'),
+        null,
+        'panel ancestor must not set aria-busy so descendant aria-live status regions announce immediately',
+      );
       assert.equal(hairline.hidden, false);
       assert.equal(pill.hidden, false);
       assert.equal(skeleton.hidden, false);
