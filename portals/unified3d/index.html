@@ -1486,10 +1486,29 @@
     }
   }
 
-  /* ===== 3D Interactive ROI Probe Selection Marquee (Gold Dashed) ===== */
-  #v3d-stage.roi-active canvas {
-    cursor: crosshair !important;
+  /* ===== 3D Contextual Cursor System (data-cursor attributes) ===== */
+  #v3d-stage canvas {
+    cursor: grab;
   }
+  #v3d-stage[data-cursor="grab"] canvas,
+  #v3d-stage canvas[data-cursor="grab"] {
+    cursor: grab;
+  }
+  #v3d-stage[data-cursor="grabbing"] canvas,
+  #v3d-stage canvas[data-cursor="grabbing"] {
+    cursor: grabbing;
+  }
+  #v3d-stage[data-cursor="pointer"] canvas,
+  #v3d-stage canvas[data-cursor="pointer"] {
+    cursor: pointer;
+  }
+  #v3d-stage[data-cursor="crosshair"] canvas,
+  #v3d-stage canvas[data-cursor="crosshair"],
+  #v3d-stage.roi-active canvas {
+    cursor: crosshair;
+  }
+
+  /* ===== 3D Interactive ROI Probe Selection Marquee (Gold Dashed) ===== */
   #v3d-roi-marquee {
     position: absolute;
     left: 0;
@@ -4599,24 +4618,100 @@ superresOpacityInput?.addEventListener("input", () => {
 });
 syncRenderModeUI();
 
+let stageHoverMarker = false;
+let stageShiftAim = false;
+
+function resolve3DStageCursor(v) {
+  if (roiMode || v?.picking || stageShiftAim) return "crosshair";
+  if (superresPointerDown || orbitActiveNow) return "grabbing";
+  if (stageHoverMarker) return "pointer";
+  return "grab";
+}
+
+function sync3DStageCursor(v = viewer) {
+  const next = resolve3DStageCursor(v);
+  if (stageEl && stageEl.dataset.cursor !== next) {
+    stageEl.dataset.cursor = next;
+  }
+  const c = v?.canvas || stageEl?.querySelector("canvas");
+  if (c) {
+    if (c.style.cursor) c.style.cursor = "";
+    if (c.dataset.cursor !== next) c.dataset.cursor = next;
+  }
+}
+
 function attachSuperresCameraHooks(v) {
   detachSuperresCameraHooks();
   const canvas = v?.canvas || stageEl?.querySelector("canvas");
   const ctl = v?.controls;
+  stageHoverMarker = false;
+  stageShiftAim = false;
+  let hoverCheckRaf = 0;
+  let lastHoverClient = null;
 
-  const onPointerDown = () => {
+  if (v?.hooks) {
+    v.hooks.onCursorChange = () => sync3DStageCursor(v);
+  }
+  sync3DStageCursor(v);
+
+  const onPointerDown = (ev) => {
+    if (ev?.shiftKey) stageShiftAim = true;
     superresPointerDown = true;
+    sync3DStageCursor(v);
     onSuperresCameraInteractStart();
     onCompareInteractStart();
+  };
+  const onPointerMove = (ev) => {
+    if (Boolean(ev.shiftKey) !== stageShiftAim) {
+      stageShiftAim = Boolean(ev.shiftKey);
+      sync3DStageCursor(v);
+    }
+    if (roiMode || v?.picking || superresPointerDown || orbitActiveNow) {
+      if (stageHoverMarker) {
+        stageHoverMarker = false;
+        sync3DStageCursor(v);
+      }
+      return;
+    }
+    lastHoverClient = { x: ev.clientX, y: ev.clientY };
+    if (hoverCheckRaf) return;
+    hoverCheckRaf = requestAnimationFrame(() => {
+      hoverCheckRaf = 0;
+      if (!lastHoverClient || !canvas || typeof v?.nearestLine !== "function") return;
+      const r = canvas.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      const hitId = v.nearestLine(lastHoverClient.x - r.left, lastHoverClient.y - r.top, 10);
+      const nextHover = Boolean(hitId);
+      if (nextHover !== stageHoverMarker) {
+        stageHoverMarker = nextHover;
+        sync3DStageCursor(v);
+      }
+    });
+  };
+  const onPointerLeave = () => {
+    lastHoverClient = null;
+    if (stageHoverMarker) {
+      stageHoverMarker = false;
+      sync3DStageCursor(v);
+    }
   };
   const onPointerUp = () => {
     if (!superresPointerDown) return;
     superresPointerDown = false;
+    sync3DStageCursor(v);
     if (currentRenderMode !== "clipmap") {
       scheduleSuperresRender(SUPERRES_SETTLE_MS);
     }
     if (cmp3dMode !== "off") {
       scheduleCompareCapture(CMP_SETTLE_MS);
+    }
+  };
+  const onKeyShift = (ev) => {
+    if (ev.key !== "Shift") return;
+    const nextShift = ev.type === "keydown";
+    if (nextShift !== stageShiftAim) {
+      stageShiftAim = nextShift;
+      sync3DStageCursor(v);
     }
   };
   const onWheel = () => {
@@ -4630,6 +4725,7 @@ function attachSuperresCameraHooks(v) {
   };
   const onCtlStart = () => {
     superresPointerDown = true;
+    sync3DStageCursor(v);
     onSuperresCameraInteractStart();
     onCompareInteractStart();
   };
@@ -4650,6 +4746,7 @@ function attachSuperresCameraHooks(v) {
   };
   const onCtlEnd = () => {
     superresPointerDown = false;
+    sync3DStageCursor(v);
     if (currentRenderMode !== "clipmap") {
       scheduleSuperresRender(SUPERRES_SETTLE_MS);
     }
@@ -4659,21 +4756,31 @@ function attachSuperresCameraHooks(v) {
   };
 
   canvas?.addEventListener("pointerdown", onPointerDown, true);
+  canvas?.addEventListener("pointermove", onPointerMove, { passive: true });
+  canvas?.addEventListener("pointerleave", onPointerLeave, { passive: true });
   window.addEventListener("pointerup", onPointerUp, true);
   window.addEventListener("pointercancel", onPointerUp, true);
+  window.addEventListener("keydown", onKeyShift, { passive: true });
+  window.addEventListener("keyup", onKeyShift, { passive: true });
   canvas?.addEventListener("wheel", onWheel, { passive: true });
   ctl?.addEventListener?.("start", onCtlStart);
   ctl?.addEventListener?.("change", onCtlChange);
   ctl?.addEventListener?.("end", onCtlEnd);
 
   superresControlsCleanup = () => {
+    if (hoverCheckRaf) cancelAnimationFrame(hoverCheckRaf);
     canvas?.removeEventListener("pointerdown", onPointerDown, true);
+    canvas?.removeEventListener("pointermove", onPointerMove);
+    canvas?.removeEventListener("pointerleave", onPointerLeave);
     window.removeEventListener("pointerup", onPointerUp, true);
     window.removeEventListener("pointercancel", onPointerUp, true);
+    window.removeEventListener("keydown", onKeyShift);
+    window.removeEventListener("keyup", onKeyShift);
     canvas?.removeEventListener("wheel", onWheel);
     ctl?.removeEventListener?.("start", onCtlStart);
     ctl?.removeEventListener?.("change", onCtlChange);
     ctl?.removeEventListener?.("end", onCtlEnd);
+    if (v?.hooks) v.hooks.onCursorChange = null;
   };
 }
 
@@ -8324,6 +8431,7 @@ function setRoiMode(active, { silent = false } = {}) {
   pillRoiModeBtn?.classList.toggle("active", roiMode);
   pillRoiModeBtn?.setAttribute("aria-pressed", String(roiMode));
   stageEl?.classList.toggle("roi-active", roiMode);
+  sync3DStageCursor();
   if (!roiMode && roiDragState) {
     cancelActiveRoiDrag();
   }

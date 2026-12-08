@@ -2,6 +2,7 @@ import '../styles/lab-modal-scrollability.css';
 import '../styles/modal-table-scroll-margins.css';
 import '../styles/analysis-view.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { resolveAnalysisCursor, setElementCursor } from '../lib/cursorState';
 import {
   API_BASE,
   computeAzimuthalProfileLocal,
@@ -2238,8 +2239,8 @@ export class AnalysisView {
         this.hoveredAzBinIdx = null;
         this.clearLosVelocityHighlight();
         this.clearPhaseVelocityHighlight();
-        this.radialCanvas.style.cursor = 'default';
-        this.phaseCanvas.style.cursor = 'default';
+        setElementCursor(this.radialCanvas, resolveAnalysisCursor({}));
+        setElementCursor(this.phaseCanvas, resolveAnalysisCursor({}));
         this.hideTooltip();
         this.syncToolbarForMode();
         this.syncThresholdSliderBounds();
@@ -2440,7 +2441,7 @@ export class AnalysisView {
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
       }
-      this.radialCanvas.style.cursor = 'default';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({}));
       if (hadHover) {
         this.hideTooltip();
         this.draw(wasLos ? 'both' : 'radial');
@@ -2490,7 +2491,7 @@ export class AnalysisView {
         this.clearLosVelocityHighlight();
       }
       this.clearPhaseVelocityHighlight();
-      this.phaseCanvas.style.cursor = 'default';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({}));
       if (hadHover) {
         this.hideTooltip();
         this.draw(wasLos ? 'both' : 'phase');
@@ -4501,7 +4502,7 @@ export class AnalysisView {
       const pt = hit.pt;
       const changed = this.hoveredAzPolarIdx !== idx;
       this.hoveredAzPolarIdx = idx;
-      this.radialCanvas.style.cursor = 'pointer';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringClickable: true }));
 
       this.showTooltip(
         this.radialCanvas,
@@ -4521,10 +4522,14 @@ export class AnalysisView {
 
     if (this.hoveredAzPolarIdx !== null) {
       this.hoveredAzPolarIdx = null;
-      this.radialCanvas.style.cursor = 'default';
       this.hideTooltip();
       this.draw();
     }
+    const azCard = this.azPolarCache?.card;
+    const inAzPlot = Boolean(
+      azCard && x >= azCard.x && x <= azCard.x + azCard.w && y >= azCard.y && y <= azCard.y + azCard.h,
+    );
+    setElementCursor(this.radialCanvas, resolveAnalysisCursor({ inPlot: inAzPlot }));
   }
 
   private handleAzPolarClick(e: MouseEvent): void {
@@ -4579,7 +4584,7 @@ export class AnalysisView {
       const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredAzBinIdx !== null;
       this.hoveredObsPoint = obsHit.pt;
       this.hoveredAzBinIdx = null;
-      this.phaseCanvas.style.cursor = 'help';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ hoveringInfo: true }));
       this.showTooltip(
         this.phaseCanvas,
         obsHit.sx,
@@ -4598,7 +4603,7 @@ export class AnalysisView {
       const changed = this.hoveredAzBinIdx !== bIdx || this.hoveredObsPoint !== null;
       this.hoveredObsPoint = null;
       this.hoveredAzBinIdx = bIdx;
-      this.phaseCanvas.style.cursor = 'crosshair';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: true }));
 
       const anchorY = hit.syMed ?? hit.syFc;
       this.showTooltip(
@@ -4614,7 +4619,7 @@ export class AnalysisView {
 
     if (this.hoveredAzBinIdx !== null) {
       this.hoveredAzBinIdx = null;
-      this.phaseCanvas.style.cursor = 'default';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.draw();
     }
@@ -4661,7 +4666,7 @@ export class AnalysisView {
       const sample = this.losSamples[idx];
       const changed = this.hoveredLosIdx !== idx;
       this.hoveredLosIdx = idx;
-      canvasEl.style.cursor = 'crosshair';
+      setElementCursor(canvasEl, resolveAnalysisCursor({ inPlot: true }));
 
       const isTop = canvasEl === this.radialCanvas;
       const sx = isTop
@@ -4687,7 +4692,7 @@ export class AnalysisView {
 
     if (this.hoveredLosIdx !== null) {
       this.hoveredLosIdx = null;
-      canvasEl.style.cursor = 'default';
+      setElementCursor(canvasEl, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.clearLosVelocityHighlight();
       this.draw();
@@ -4734,7 +4739,7 @@ export class AnalysisView {
       const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredFcBinIdx !== null;
       this.hoveredObsPoint = obsHit.pt;
       this.hoveredFcBinIdx = null;
-      this.radialCanvas.style.cursor = 'help';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringInfo: true }));
       this.showTooltip(
         this.radialCanvas,
         obsHit.sx,
@@ -4757,7 +4762,7 @@ export class AnalysisView {
       this.hoveredObsPoint = null;
       this.hoveredFcBinIdx = bIdx;
       this.hoveredIonIonIdx = null;
-      this.radialCanvas.style.cursor = 'crosshair';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ inPlot: true }));
 
       this.showTooltip(
         this.radialCanvas,
@@ -4776,7 +4781,7 @@ export class AnalysisView {
 
     if (this.hoveredFcBinIdx !== null) {
       this.hoveredFcBinIdx = null;
-      this.radialCanvas.style.cursor = 'default';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.draw();
     }
@@ -4793,7 +4798,7 @@ export class AnalysisView {
       const changed = this.hoveredIonIonIdx !== idx || this.hoveredFcBinIdx !== null;
       this.hoveredIonIonIdx = idx;
       this.hoveredFcBinIdx = null;
-      this.phaseCanvas.style.cursor = 'pointer';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ hoveringClickable: true }));
 
       this.showTooltip(
         this.phaseCanvas,
@@ -4814,10 +4819,14 @@ export class AnalysisView {
 
     if (this.hoveredIonIonIdx !== null) {
       this.hoveredIonIonIdx = null;
-      this.phaseCanvas.style.cursor = 'default';
       this.hideTooltip();
       this.draw();
     }
+    const iiRect = this.ionIonCache?.rect;
+    const inIonIonPlot = Boolean(
+      iiRect && x >= iiRect.x && x <= iiRect.x + iiRect.w && y >= iiRect.y && y <= iiRect.y + iiRect.h,
+    );
+    setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: inIonIonPlot }));
   }
 
   private handleIonIonClick(e: MouseEvent): void {
@@ -5013,7 +5022,7 @@ export class AnalysisView {
       const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredRadialIdx !== null;
       this.hoveredObsPoint = obsHit.pt;
       this.hoveredRadialIdx = null;
-      this.radialCanvas.style.cursor = 'help';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringInfo: true }));
       this.showTooltip(
         this.radialCanvas,
         obsHit.sx,
@@ -5038,7 +5047,7 @@ export class AnalysisView {
       this.hoveredRadialIdx = rIdx;
       this.hoveredPhaseIdx = null;
       this.clearPhaseVelocityHighlight();
-      this.radialCanvas.style.cursor = 'pointer';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringClickable: true }));
 
       this.showTooltip(
         this.radialCanvas,
@@ -5057,10 +5066,14 @@ export class AnalysisView {
     if (this.hoveredRadialIdx !== null || this.hoveredObsPoint !== null) {
       this.hoveredRadialIdx = null;
       this.hoveredObsPoint = null;
-      this.radialCanvas.style.cursor = 'default';
       this.hideTooltip();
       this.draw('radial');
     }
+    const rRect = this.radialCache?.rect;
+    const inRadialPlot = Boolean(
+      rRect && x >= rRect.x && x <= rRect.x + rRect.w && y >= rRect.y && y <= rRect.y + rRect.h,
+    );
+    setElementCursor(this.radialCanvas, resolveAnalysisCursor({ inPlot: inRadialPlot }));
   }
 
   private handlePhasePointerMove(e: PointerEvent): void {
@@ -5076,7 +5089,7 @@ export class AnalysisView {
       const changed = this.hoveredPhaseIdx !== pIdx || hadOtherHover;
       this.hoveredRadialIdx = null;
       this.hoveredPhaseIdx = pIdx;
-      this.phaseCanvas.style.cursor = 'crosshair';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: true }));
       this.emitPhaseVelocityHighlight(parcel);
 
       this.showTooltip(
@@ -5096,11 +5109,15 @@ export class AnalysisView {
 
     if (this.hoveredPhaseIdx !== null) {
       this.hoveredPhaseIdx = null;
-      this.phaseCanvas.style.cursor = 'default';
       this.clearPhaseVelocityHighlight();
       this.hideTooltip();
       this.draw('phase');
     }
+    const pRect = this.phaseCache?.rect;
+    const inPhasePlot = Boolean(
+      pRect && x >= pRect.x && x <= pRect.x + pRect.w && y >= pRect.y && y <= pRect.y + pRect.h,
+    );
+    setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: inPhasePlot }));
   }
 
   private handleRadialClick(e: MouseEvent): void {
