@@ -1780,7 +1780,7 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         let mut tau_sum_raw = 0.0f64;
         let mut max_tau = 0.0f64;
         for &t in &tau_grid {
-            ew_raw += 1.0 - (-t).exp();
+            ew_raw += -(-t).exp_m1();
             tau_sum_raw += t;
             if t > max_tau {
                 max_tau = t;

@@ -1790,8 +1790,8 @@ pub fn absorption_path_length_dx(cosmo: FlatLcdmCosmology, z1: f64, z2: f64) -> 
         let dx = half * GL16_HALF_NODES[i];
         let zp = mid + dx;
         let zm = mid - dx;
-        let fp = (1.0 + zp) * (1.0 + zp) / cosmo.e_z(zp);
-        let fm = (1.0 + zm) * (1.0 + zm) / cosmo.e_z(zm);
+        let fp = cosmo.dx_dz(zp);
+        let fm = cosmo.dx_dz(zm);
         sum += GL16_HALF_WEIGHTS[i] * (fp + fm);
     }
     half * sum
@@ -1802,6 +1802,13 @@ pub fn absorption_path_length_dx(cosmo: FlatLcdmCosmology, z1: f64, z2: f64) -> 
 /// Runge–Kutta (flat $\Lambda$CDM `cosmo`), capped at [`Z_HORIZON_MAX`] like
 /// [`advance_redshift_proper`].
 pub fn advance_redshift_comoving(cosmo: FlatLcdmCosmology, z_start: f64, dl_comoving_kpc: f64) -> f64 {
+    if !cosmo.h0_kms_mpc.is_finite() || cosmo.h0_kms_mpc <= 0.0 {
+        return if z_start.is_finite() {
+            z_start.clamp(0.0, Z_HORIZON_MAX)
+        } else {
+            0.0
+        };
+    }
     let h0_over_c_per_kpc = (cosmo.h0_kms_mpc * 1.0e-3) / C_LIGHT_KMS;
     // Sub-step every <= 25 Mpc so RK4 maintains < 1e-12 relative accuracy even for Gpc rays
     advance_redshift_capped(z_start, dl_comoving_kpc, 25_000.0, |z| h0_over_c_per_kpc * cosmo.e_z(z))
@@ -1880,19 +1887,26 @@ pub fn max_comoving_length_to_horizon_kpc(cosmo: FlatLcdmCosmology, z_start: f64
 
 /// $\frac{c}{H_0} \int_{\ln(1 + z_0)}^{\ln(1 + Z_{\max})} \frac{w(u)}{E(e^u - 1)}\,du$.
 fn horizon_integral_kpc(cosmo: FlatLcdmCosmology, z_start: f64, w: impl Fn(f64) -> f64) -> f64 {
-    if !z_start.is_finite() {
+    if !z_start.is_finite() || !cosmo.h0_kms_mpc.is_finite() || cosmo.h0_kms_mpc <= 0.0 {
         return 0.0;
     }
     let z0 = z_start.max(0.0);
     if z0 >= Z_HORIZON_MAX {
         return 0.0;
     }
-    let u0 = (1.0 + z0).ln();
-    let u1 = (1.0 + Z_HORIZON_MAX).ln();
+    let u0 = z0.ln_1p();
+    let u1 = Z_HORIZON_MAX.ln_1p();
     const N_PANELS: usize = 512; // 1024 sub-intervals
     let n = 2 * N_PANELS;
     let du = (u1 - u0) / (n as f64);
-    let f = |u: f64| -> f64 { w(u) / cosmo.e_z(u.exp() - 1.0) };
+    let f = |u: f64| -> f64 {
+        let ez = cosmo.e_z(u.exp_m1());
+        if ez.is_finite() && ez > 0.0 {
+            w(u) / ez
+        } else {
+            0.0
+        }
+    };
 
     let mut sum = f(u0) + f(u1);
     for i in 1..n {
@@ -1900,10 +1914,18 @@ fn horizon_integral_kpc(cosmo: FlatLcdmCosmology, z_start: f64, w: impl Fn(f64) 
         sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(u);
     }
     let c_over_h0_kpc = C_LIGHT_KMS / (cosmo.h0_kms_mpc * 1.0e-3);
-    c_over_h0_kpc * (du / 3.0) * sum
+    let res = c_over_h0_kpc * (du / 3.0) * sum;
+    if res.is_finite() { res } else { 0.0 }
 }
 
 pub fn advance_redshift_proper(cosmo: FlatLcdmCosmology, z_start: f64, dl_proper_kpc: f64) -> f64 {
+    if !cosmo.h0_kms_mpc.is_finite() || cosmo.h0_kms_mpc <= 0.0 {
+        return if z_start.is_finite() {
+            z_start.clamp(0.0, Z_HORIZON_MAX)
+        } else {
+            0.0
+        };
+    }
     let h0_over_c_per_kpc = (cosmo.h0_kms_mpc * 1.0e-3) / C_LIGHT_KMS;
     // Sub-step every <= 10 proper Mpc so RK4 maintains < 1e-12 relative accuracy even for Gpc rays
     advance_redshift_capped(z_start, dl_proper_kpc, 10_000.0, |z| {
@@ -2193,8 +2215,10 @@ pub fn periodic_box_size_kpc(snapshot: &GasSnapshot, index: &SpatialIndex) -> f6
 pub fn compound_chi_per_box_kpc(snapshot_redshift: f64, z_fallback: f64) -> f64 {
     let z = if snapshot_redshift.is_finite() && snapshot_redshift >= 0.0 {
         snapshot_redshift
-    } else {
+    } else if z_fallback.is_finite() {
         z_fallback
+    } else {
+        0.0
     };
     1.0 + z.clamp(0.0, Z_HORIZON_MAX)
 }

@@ -148,11 +148,14 @@ pub const MAX_PROJECTION_MAPS: usize = 12;
 /// This is the path every map pixel integrates through. It differs from `meta.box_size_kpc` for
 /// cutouts, whose header `BoxSize` is the parent simulation box.
 pub fn gas_los_extent_kpc(snapshot: &GasSnapshot, los: [f64; 3]) -> f64 {
+    if !los[0].is_finite() || !los[1].is_finite() || !los[2].is_finite() {
+        return 0.0;
+    }
     let center = snapshot.effective_center_kpc();
     let periodic = snapshot.periodic_box_kpc().is_some();
     let (lo, hi) = (0..snapshot.len())
         .into_par_iter()
-        .map(|i| {
+        .filter_map(|i| {
             let d = if periodic {
                 let [dx, dy, dz] = snapshot.delta_kpc(
                     [
@@ -169,13 +172,17 @@ pub fn gas_los_extent_kpc(snapshot: &GasSnapshot, los: [f64; 3]) -> f64 {
                     + snapshot.z_kpc[i] as f64 * los[2]
             };
             let h = 0.5 * cell_volume_kpc3(snapshot, i).max(0.0).cbrt();
-            (d - h, d + h)
+            if d.is_finite() && h.is_finite() {
+                Some((d - h, d + h))
+            } else {
+                None
+            }
         })
         .reduce(
             || (f64::INFINITY, f64::NEG_INFINITY),
             |a, b| (a.0.min(b.0), a.1.max(b.1)),
         );
-    if hi > lo {
+    if lo.is_finite() && hi.is_finite() && hi > lo {
         hi - lo
     } else {
         0.0

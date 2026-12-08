@@ -724,34 +724,54 @@ pub fn builtin_fermi_lat_galaxies() -> Vec<FermiGalaxyBenchmark> {
 /// Supernova CR energy injection rate $\dot{E}_{\rm CR} = \epsilon_{\rm CR} E_{\rm SN} \mathcal{R}_{\rm SN}$ [erg s^-1].
 #[inline]
 pub fn sn_cr_injection_erg_s(sfr_msun_yr: f64, epsilon_cr: f64) -> f64 {
-    let sfr = sfr_msun_yr.max(0.0);
+    if !sfr_msun_yr.is_finite() || !epsilon_cr.is_finite() || sfr_msun_yr <= 0.0 || epsilon_cr <= 0.0
+    {
+        return 0.0;
+    }
     let eps = epsilon_cr.clamp(0.0, 0.5);
-    let r_sn_per_s = SN_PER_MSUN * sfr / YR_S;
-    eps * E_SN_ERG * r_sn_per_s
+    let r_sn_per_s = SN_PER_MSUN * sfr_msun_yr / YR_S;
+    let res = eps * E_SN_ERG * r_sn_per_s;
+    if res.is_finite() { res } else { 0.0 }
 }
 
 /// Exact analytical pure-diffusion solution $e_{\rm CR}(r) = \dot{E}_{\rm CR} / (4\pi \kappa r)$ [erg cm^-3].
 #[inline]
 pub fn analytical_pure_diffusion_ecr(e_dot_cr_erg_s: f64, kappa_cm2_s: f64, r_kpc: f64) -> f64 {
+    if !e_dot_cr_erg_s.is_finite()
+        || !kappa_cm2_s.is_finite()
+        || !r_kpc.is_finite()
+        || e_dot_cr_erg_s <= 0.0
+    {
+        return 0.0;
+    }
     let r_cm = (r_kpc * KPC_CM).max(1.0);
     let k = kappa_cm2_s.max(1.0);
-    e_dot_cr_erg_s / (4.0 * PI * k * r_cm)
+    let res = e_dot_cr_erg_s / (4.0 * PI * k * r_cm);
+    if res.is_finite() { res } else { 0.0 }
 }
 
 /// Alfvén speed $v_A = B / \sqrt{4\pi\rho}$ [km s^-1] for $B$ in $\mu{\rm G}$ and $n_{\rm H}$ in ${\rm cm}^{-3}$.
 #[inline]
 pub fn alfven_speed_kms(b_ug: f64, nh_cm3: f64) -> f64 {
-    let b_g = b_ug.max(0.0) * 1.0e-6;
+    if !b_ug.is_finite() || !nh_cm3.is_finite() || b_ug <= 0.0 {
+        return 0.0;
+    }
+    let b_g = b_ug * 1.0e-6;
     let rho = (nh_cm3.max(1.0e-10)) * MU_H * M_P_G;
-    (b_g / (4.0 * PI * rho).sqrt()) * 1.0e-5
+    let res = (b_g / (4.0 * PI * rho).sqrt()) * 1.0e-5;
+    if res.is_finite() { res } else { 0.0 }
 }
 
 /// Effective CR-modified adiabatic sound speed $c_{s,\rm eff} = \sqrt{(\gamma_{\rm th} P_{\rm th} + \gamma_{\rm CR} P_{\rm CR})/\rho}$ [km s^-1].
 #[inline]
 pub fn effective_sound_speed_kms(p_th_cgs: f64, p_cr_cgs: f64, nh_cm3: f64) -> f64 {
+    if !p_th_cgs.is_finite() || !p_cr_cgs.is_finite() || !nh_cm3.is_finite() {
+        return 0.0;
+    }
     let rho = (nh_cm3.max(1.0e-10)) * MU_H * M_P_G;
     let p_eff = GAMMA_TH * p_th_cgs.max(0.0) + GAMMA_CR * p_cr_cgs.max(0.0);
-    (p_eff / rho).max(0.0).sqrt() * 1.0e-5
+    let res = (p_eff / rho).max(0.0).sqrt() * 1.0e-5;
+    if res.is_finite() { res } else { 0.0 }
 }
 
 /// Thermal adiabatic sound speed $c_{s,\rm th} = \sqrt{\gamma_{\rm th} P_{\rm th}/\rho}$ [km s^-1].
@@ -763,36 +783,56 @@ pub fn thermal_sound_speed_kms(p_th_cgs: f64, nh_cm3: f64) -> f64 {
 /// Exact Guo & Oh (2008) / Hopkins+20 hadronic CR energy loss rate $\Lambda_{\rm had}$ [erg cm^-3 s^-1].
 #[inline]
 pub fn hadronic_loss_rate_cgs(nh_cm3: f64, e_cr_cgs: f64) -> f64 {
-    LAMBDA_HAD_COEFF * nh_cm3.max(0.0) * e_cr_cgs.max(0.0)
+    if !nh_cm3.is_finite() || !e_cr_cgs.is_finite() || nh_cm3 <= 0.0 || e_cr_cgs <= 0.0 {
+        return 0.0;
+    }
+    let res = LAMBDA_HAD_COEFF * nh_cm3 * e_cr_cgs;
+    if res.is_finite() { res } else { 0.0 }
 }
 
 /// Exact Guo & Oh (2008) / Hopkins+20 Coulomb CR energy loss rate $\Lambda_{\rm Coul}$ [erg cm^-3 s^-1].
 #[inline]
 pub fn coulomb_loss_rate_cgs(ne_cm3: f64, e_cr_cgs: f64) -> f64 {
-    LAMBDA_COUL_COEFF * ne_cm3.max(0.0) * e_cr_cgs.max(0.0)
+    if !ne_cm3.is_finite() || !e_cr_cgs.is_finite() || ne_cm3 <= 0.0 || e_cr_cgs <= 0.0 {
+        return 0.0;
+    }
+    let res = LAMBDA_COUL_COEFF * ne_cm3 * e_cr_cgs;
+    if res.is_finite() { res } else { 0.0 }
 }
 
 /// Smooth optically thin radiative cooling function $\Lambda(T, Z)$ [erg cm^3 s^-1]
 /// calibrated to Sutherland & Dopita (1993) / Wiersma+09 CIE curves.
 fn cooling_function_cgs(temp_k: f64, z_zsun: f64) -> f64 {
-    let log_t = temp_k.clamp(1.0e4, 1.0e8).log10();
-    let z = z_zsun.clamp(0.01, 3.0);
+    let t_safe = if temp_k.is_finite() {
+        temp_k.clamp(1.0e4, 1.0e8)
+    } else {
+        1.0e4
+    };
+    let log_t = t_safe.log10();
+    let z = if z_zsun.is_finite() {
+        z_zsun.clamp(0.01, 3.0)
+    } else {
+        0.01
+    };
     // Hydrogen/He Ly-alpha + metal line cooling bump near 10^5.2 K + bremsstrahlung above 10^7 K
     let metal_bump = z * 1.6e-22 * (-((log_t - 5.25) / 0.55).powi(2)).exp();
     let oxygen_shoulder = z * 3.8e-23 * (-((log_t - 5.95) / 0.45).powi(2)).exp();
     let h_he_peak = 3.5e-23 * (-((log_t - 4.35) / 0.28).powi(2)).exp();
-    let brems = 2.4e-27 * temp_k.max(1.0e4).sqrt();
+    let brems = 2.4e-27 * t_safe.sqrt();
     (metal_bump + oxygen_shoulder + h_he_peak + brems).max(1.0e-25)
 }
 
 /// NFW enclosed mass $M_{\rm enc}(r)$ [Msun] for concentration $c_{200}$ estimated from $M_{200c}$.
 #[cfg_attr(not(test), allow(dead_code))]
 fn nfw_enclosed_mass_msun(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
+    if !r_kpc.is_finite() || !m200c_msun.is_finite() || !r200c_kpc.is_finite() || m200c_msun <= 0.0 {
+        return 0.0;
+    }
     let log_m12 = (m200c_msun.max(1.0e8) / 1.0e12).log10();
     let c200 = (10.0_f64.powf(0.905 - 0.101 * log_m12)).clamp(4.0, 18.0);
     let r_s = (r200c_kpc / c200).max(0.5);
     let x = (r_kpc / r_s).max(1.0e-4);
-    let f = |u: f64| (1.0 + u).ln() - u / (1.0 + u);
+    let f = |u: f64| u.ln_1p() - u / (1.0 + u);
     m200c_msun * (f(x) / f(c200).max(1.0e-6))
 }
 
@@ -811,7 +851,7 @@ impl NfwPotentialCache {
         let log_m12 = (m200c_msun.max(1.0e8) * 1.0e-12).log10();
         let c200 = (10.0_f64.powf(0.905 - 0.101 * log_m12)).clamp(4.0, 18.0);
         let r_s = (r200c_kpc / c200).max(0.5);
-        let f_c = (1.0 + c200).ln() - c200 / (1.0 + c200);
+        let f_c = c200.ln_1p() - c200 / (1.0 + c200);
         Self {
             m200c_over_fc: m200c_msun / f_c.max(1.0e-6),
             inv_r_s: 1.0 / r_s,
@@ -1264,6 +1304,12 @@ pub fn disk_calorimetric_fraction(
     v_esc_kms: f64,
     transport_mode: CrTransportMode,
 ) -> f64 {
+    if !sigma_gas_msun_pc2.is_finite()
+        || !kappa_eff_cm2_s.is_finite()
+        || !v_esc_kms.is_finite()
+    {
+        return 0.0;
+    }
     let sigma_cgs = sigma_gas_msun_pc2.max(1.0e-3) * MSUN_G / (PC_CM * PC_CM);
     let h_cr_cm = H_CR_HALO_KPC * KPC_CM;
 
@@ -1287,10 +1333,15 @@ pub fn disk_calorimetric_fraction(
     };
 
     let denom = nu_had + nu_coul + nu_diff + nu_v;
-    if denom <= 0.0 {
+    if !denom.is_finite() || denom <= 0.0 {
         0.0
     } else {
-        (nu_had / denom).clamp(0.0, 1.0)
+        let ratio = nu_had / denom;
+        if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 }
 

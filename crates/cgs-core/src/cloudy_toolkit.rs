@@ -509,7 +509,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
 /// Faucher-Giguere et al. (2009, ApJ 703, 1416; Dec 2011 update) extragalactic UV/X-ray
 /// background at redshift `z` directly into `out`.
 fn write_fg11_interpolate_cards(out: &mut String, z: f64) {
-    let z_c = z.clamp(0.0, 6.0);
+    let z_c = finite_clamp(z, 0.0, 6.0, 0.2);
     let z4 = z_c.min(4.0);
     let f_101 = -(0.06 + 0.09 * z4);
     let f_200 = -(0.52 + 0.15 * z4);
@@ -545,7 +545,7 @@ fn write_fg11_interpolate_cards(out: &mut String, z: f64) {
 /// Faucher-Giguere (2020, MNRAS 493, 1614) extragalactic UV/X-ray background at redshift `z`
 /// directly into `out` without intermediate `String` allocations.
 fn write_fg20_interpolate_cards(out: &mut String, z: f64) {
-    let z_c = z.clamp(0.0, 6.0);
+    let z_c = finite_clamp(z, 0.0, 6.0, 0.2);
     let z4 = z_c.min(4.0);
     // H I Lyman-limit (1 Ryd) and He II (4 Ryd) breaks deepen with redshift as IGM opacity increases.
     let f_101 = -(0.05 + 0.08 * z4);

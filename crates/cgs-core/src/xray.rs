@@ -407,9 +407,9 @@ pub fn xray_cooling_soft_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let t_kev = temp_k * K_B_KEV_K;
     let g_ff = brems_gaunt_factor(1.0, t_kev);
     let e_lo = (-0.5 / t_kev).exp();
-    let e_lo_2 = e_lo * e_lo;
-    let e_hi = e_lo_2 * e_lo_2;
-    let lam_ff = BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
+    // Use exp(-0.5/T) * (1 - exp(-1.5/T)) via exp_m1 to avoid catastrophic cancellation at high T.
+    let band_factor = e_lo * (-(-1.5 / t_kev).exp_m1()).max(0.0);
+    let lam_ff = BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * band_factor;
 
     let log_t = temp_k.log10();
     let z = if z_zsun.is_finite() {
@@ -435,10 +435,9 @@ pub fn xray_cooling_hard_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let t_kev = temp_k * K_B_KEV_K;
     let g_ff = brems_gaunt_factor(4.5, t_kev);
     let e_lo = (-2.0 / t_kev).exp();
-    let e_lo_2 = e_lo * e_lo;
-    let e_hi = e_lo_2 * e_lo_2 * e_lo;
-    let lam_ff =
-        BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
+    // Use exp(-2.0/T) * (1 - exp(-8.0/T)) via exp_m1 to avoid catastrophic cancellation at high T.
+    let band_factor = e_lo * (-(-8.0 / t_kev).exp_m1()).max(0.0);
+    let lam_ff = BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * band_factor;
 
     let log_t = temp_k.log10();
     let z = if z_zsun.is_finite() {
@@ -977,17 +976,15 @@ pub fn synthesize_xray_microcalorimeter(
             };
 
             // Fused soft (0.5-2 keV) and hard (2-10 keV) cooling sharing inv_sqrt_t, t_pow, log_t,
-            // and deriving exp(-2/t_kev) = exp(-0.5/t_kev)^4 and exp(-10/t_kev) = exp(-2/t_kev)^5.
+            // using exp_m1 to avoid catastrophic cancellation at high T (T >> 10^9 K).
             let e_05 = (-0.5 * inv_t_kev).exp();
             let e_10_tmp = e_05 * e_05;
             let e_20 = e_10_tmp * e_10_tmp;
-            let e_20_sq = e_20 * e_20;
-            let e_10 = e_20 * e_20_sq * e_20_sq;
             let ff_base = BREMS_PREFACTOR_CGS * inv_sqrt_t * t_kev;
             let g_ff_soft = t_pow.clamp(0.75, 2.5);
             let g_ff_hard = (t_pow * hard_gaunt_e_pow).clamp(0.75, 2.5);
-            let lam_ff_soft = ff_base * g_ff_soft * (e_05 - e_20).max(0.0);
-            let lam_ff_hard = ff_base * g_ff_hard * (e_20 - e_10).max(0.0);
+            let lam_ff_soft = ff_base * g_ff_soft * e_05 * (-(-1.5 * inv_t_kev).exp_m1()).max(0.0);
+            let lam_ff_hard = ff_base * g_ff_hard * e_20 * (-(-8.0 * inv_t_kev).exp_m1()).max(0.0);
             let d_s1 = (log_t - 6.45) * (1.0 / 0.42);
             let d_s2 = (log_t - 7.05) * (1.0 / 0.35);
             let d_h1 = (log_t - 7.65) * (1.0 / 0.35);
