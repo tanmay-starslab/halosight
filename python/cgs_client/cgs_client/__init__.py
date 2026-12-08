@@ -36,7 +36,6 @@ from .tools import (
 
 __all__ = [
     "CANONICAL_TOOLKIT_SLUGS",
-    "REAL_UPSTREAM_TOOLKIT_SLUGS",
     "CgsClient",
     "CgsError",
     "CgsResponse",
