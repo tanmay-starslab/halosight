@@ -736,7 +736,7 @@ export class GrbAfterglowModal {
         includeTitle: true,
       });
     }
-    if (!this.benchmarks) {
+    if (!this.benchmarks && this.benchAbortCtrl !== null) {
       this.refsCardEl.innerHTML = renderSkeletonLines({
         label: 'Loading ADS literature references',
         widths: [60, 88, 74, 62],
@@ -1016,6 +1016,7 @@ export class GrbAfterglowModal {
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/grb/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) {

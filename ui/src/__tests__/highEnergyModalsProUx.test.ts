@@ -92,6 +92,13 @@ describe('Wave 172C High-Energy & Compact-Object Modals Pro-Studio UX', () => {
         }
 
         assert.doesNotMatch(src, />Loading…<|>Loading\.\.\.<|Loading ADS references\.\.\./);
+        if (src.includes('benchAbortCtrl')) {
+          assert.match(
+            src,
+            /if \(!this\.benchmarks && this\.benchAbortCtrl !== null\)/,
+            `${modal.name} must gate benchmark skeletons on an active benchmark request`,
+          );
+        }
       });
 
       it('applies semantic data-cursor="crosshair" to every plot canvas', () => {

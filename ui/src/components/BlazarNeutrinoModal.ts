@@ -724,7 +724,7 @@ export class BlazarNeutrinoModal {
         includeTitle: true,
       });
     }
-    if (!this.benchmarks) {
+    if (!this.benchmarks && this.benchAbortCtrl !== null) {
       this.refsCardEl.innerHTML = renderSkeletonLines({
         label: 'Loading blazar and IceCube literature references',
         widths: [60, 88, 76, 64],
@@ -993,6 +993,7 @@ export class BlazarNeutrinoModal {
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/blazar-neutrino/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) {

@@ -722,7 +722,7 @@ export class NeutronStarModal {
         includeTitle: true,
       });
     }
-    if (!this.benchmarks) {
+    if (!this.benchmarks && this.benchAbortCtrl !== null) {
       this.pulsarTableBodyEl.innerHTML = `<tr><td colspan="6">${renderSkeletonCardStack({
         label: 'Loading ATNF and McGill pulsar catalog',
         cards: [
@@ -927,6 +927,7 @@ export class NeutronStarModal {
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/neutron-star/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) {
