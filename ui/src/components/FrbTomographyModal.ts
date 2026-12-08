@@ -1380,6 +1380,20 @@ export class FrbTomographyModal {
     if (el) el.hidden = hidden;
   }
 
+  private clearColdSkeletons(scope: 'macquart' | 'halo'): void {
+    if (scope === 'macquart' && !this.macquartData) {
+      for (const slot of ['macquart-kpis', 'partition-kpis', 'catalog-table-body']) {
+        const node = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+        if (node) node.innerHTML = '';
+      }
+    } else if (scope === 'halo' && !this.haloData) {
+      for (const slot of ['halo-kpis', 'halo-table-body']) {
+        const node = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+        if (node) node.innerHTML = '';
+      }
+    }
+  }
+
   private async fetchMacquart(): Promise<void> {
     if (this.destroyed) return;
     this.dirtyMacquart = false;
@@ -1422,6 +1436,7 @@ export class FrbTomographyModal {
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       this.setOverlayHidden('macquart-loading', true);
+      this.clearColdSkeletons('macquart');
       this.setStatus(`FRB Macquart request error: ${String(err)}`);
     } finally {
       if (this.macquartAbortController === controller) {
@@ -1469,6 +1484,7 @@ export class FrbTomographyModal {
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
       this.setOverlayHidden('halo-loading', true);
+      this.clearColdSkeletons('halo');
       this.setStatus(`FRB halo profile request error: ${String(err)}`);
     } finally {
       if (this.haloAbortController === controller) {

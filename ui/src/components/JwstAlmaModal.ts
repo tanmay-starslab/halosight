@@ -859,18 +859,22 @@ export class JwstAlmaModal {
         this.bptLoadingEl.style.display = active ? 'flex' : 'none';
       }
     }
-    if (active && !this.data) {
+    if (!this.data) {
       if (this.kpiStripEl) {
-        this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
-          label: 'Loading JWST and ALMA nebular KPIs',
-          cards: [{ titleWidth: 38, lineWidths: [76], compact: true }],
-        })}</div>`;
+        this.kpiStripEl.innerHTML = active
+          ? `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+              label: 'Loading JWST and ALMA nebular KPIs',
+              cards: [{ titleWidth: 38, lineWidths: [76], compact: true }],
+            })}</div>`
+          : '';
       }
       if (this.photTableBodyEl) {
-        this.photTableBodyEl.innerHTML = `<tr><td colspan="6">${renderSkeletonLines({
-          label: 'Loading JWST and ALMA synthetic photometry',
-          widths: [68, 84, 56],
-        })}</td></tr>`;
+        this.photTableBodyEl.innerHTML = active
+          ? `<tr><td colspan="6">${renderSkeletonLines({
+              label: 'Loading JWST and ALMA synthetic photometry',
+              widths: [68, 84, 56],
+            })}</td></tr>`
+          : '';
       }
     }
   }

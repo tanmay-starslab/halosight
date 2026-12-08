@@ -876,6 +876,7 @@ export class JwstNebularModal {
         this.applyPresetToInputs(this.presets[0]);
       }
     } catch (err) {
+      this.setColdLoadingSkeletons(false);
       this.showError(`Failed to load presets: ${String(err)}`);
     }
   }
@@ -884,14 +885,16 @@ export class JwstNebularModal {
     if (this.canvasLoadingEl) {
       this.canvasLoadingEl.hidden = !active;
     }
-    if (active && !this.result && this.cardsEl) {
-      this.cardsEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
-        label: 'Loading JWST nebular emission-line diagnostics',
-        cards: [
-          { titleWidth: 46, lineWidths: [78, 64] },
-          { titleWidth: 40, lineWidths: [72, 58] },
-        ],
-      })}</div>`;
+    if (!this.result && this.cardsEl) {
+      this.cardsEl.innerHTML = active
+        ? `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+            label: 'Loading JWST nebular emission-line diagnostics',
+            cards: [
+              { titleWidth: 46, lineWidths: [78, 64] },
+              { titleWidth: 40, lineWidths: [72, 58] },
+            ],
+          })}</div>`
+        : '';
     }
   }
 

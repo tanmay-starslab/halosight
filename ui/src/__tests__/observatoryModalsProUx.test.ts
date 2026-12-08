@@ -68,6 +68,8 @@ describe('Wave 174C multi-wavelength observatory modals shimmer skeletons & sema
     (modal as unknown as { setColdLoadingSkeletons: (active: boolean) => void }).setColdLoadingSkeletons(false);
     assert.equal((modal.bptLoadingEl as { hidden: boolean }).hidden, true);
     assert.equal((modal.bptLoadingEl as { style: { display: string } }).style.display, 'none');
+    assert.equal((modal.kpiStripEl as { innerHTML: string }).innerHTML, '');
+    assert.equal((modal.photTableBodyEl as { innerHTML: string }).innerHTML, '');
   });
 
   it('JwstNebularModal wires shared shimmer skeletons, crosshair canvas, and semantic pointer cursors', () => {
@@ -108,6 +110,7 @@ describe('Wave 174C multi-wavelength observatory modals shimmer skeletons & sema
 
     (modal as unknown as { setColdLoadingSkeletons: (active: boolean) => void }).setColdLoadingSkeletons(false);
     assert.equal((modal.canvasLoadingEl as { hidden: boolean }).hidden, true);
+    assert.equal((modal.cardsEl as { innerHTML: string }).innerHTML, '');
   });
 
   it('XrismSzModal wires shared shimmer skeletons, crosshair plots, and semantic pointer cursors', () => {
@@ -169,6 +172,9 @@ describe('Wave 174C multi-wavelength observatory modals shimmer skeletons & sema
     (modal as unknown as { setColdLoadingSkeletons: (active: boolean) => void }).setColdLoadingSkeletons(false);
     assert.equal((modal.specLoadingEl as { hidden: boolean }).hidden, true);
     assert.equal((modal.specLoadingEl as { style: { display: string } }).style.display, 'none');
+    assert.equal((modal.kpiStripEl as { innerHTML: string }).innerHTML, '');
+    assert.equal((modal.lineTableBodyEl as { innerHTML: string }).innerHTML, '');
+    assert.equal((modal.benchTableBodyEl as { innerHTML: string }).innerHTML, '');
   });
 
   it('FrbTomographyModal wires shared shimmer skeletons, crosshair plots, pointer cursors, and >=24px touch targets', () => {
@@ -231,6 +237,28 @@ describe('Wave 174C multi-wavelength observatory modals shimmer skeletons & sema
       assert.match(html, new RegExp(`aria-label="${label}"`));
     }
     assert.match(html, /role="status" aria-busy="true"/);
+
+    // Cold-load failure clears skeletons without leaving stuck aria-busy placeholders
+    const slots = new Map<string, { innerHTML: string }>([
+      ['macquart-kpis', { innerHTML: '<div aria-busy="true"></div>' }],
+      ['partition-kpis', { innerHTML: '<div aria-busy="true"></div>' }],
+      ['catalog-table-body', { innerHTML: '<div aria-busy="true"></div>' }],
+      ['halo-kpis', { innerHTML: '<div aria-busy="true"></div>' }],
+      ['halo-table-body', { innerHTML: '<div aria-busy="true"></div>' }],
+    ]);
+    modal.macquartData = null;
+    modal.haloData = null;
+    modal.el = {
+      querySelector: (sel: string) => {
+        const m = sel.match(/\[data-slot="([^"]+)"\]/);
+        return m ? (slots.get(m[1]) ?? null) : null;
+      },
+    };
+    (modal as unknown as { clearColdSkeletons: (scope: 'macquart' | 'halo') => void }).clearColdSkeletons('macquart');
+    (modal as unknown as { clearColdSkeletons: (scope: 'macquart' | 'halo') => void }).clearColdSkeletons('halo');
+    for (const node of slots.values()) {
+      assert.equal(node.innerHTML, '');
+    }
   });
 
   it('preserves dark/light skeleton contrast, reduced-motion rules, and contextual cursor CSS rules', () => {

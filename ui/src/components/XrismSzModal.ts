@@ -896,25 +896,31 @@ export class XrismSzModal {
         this.specLoadingEl.style.display = active ? 'flex' : 'none';
       }
     }
-    if (active && (!this.specData || !this.szData)) {
+    if (!this.specData || !this.szData) {
       if (this.kpiStripEl) {
-        this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
-          label: 'Loading XRISM and SZ cluster KPIs',
-          cards: [{ titleWidth: 42, lineWidths: [76], compact: true }],
-        })}</div>`;
+        this.kpiStripEl.innerHTML = active
+          ? `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+              label: 'Loading XRISM and SZ cluster KPIs',
+              cards: [{ titleWidth: 42, lineWidths: [76], compact: true }],
+            })}</div>`
+          : '';
       }
-      if (this.lineTableBodyEl && !this.specData) {
-        this.lineTableBodyEl.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
-          label: 'Loading Fe-K microcalorimeter line table',
-          widths: [72, 86, 60],
-        })}</td></tr>`;
-      }
-      if (this.benchTableBodyEl && !this.benchmarks) {
-        this.benchTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonLines({
-          label: 'Loading XRISM and SZ cluster benchmarks',
-          widths: [68, 82, 54],
-        })}</td></tr>`;
-      }
+    }
+    if (!this.specData && this.lineTableBodyEl) {
+      this.lineTableBodyEl.innerHTML = active
+        ? `<tr><td colspan="8">${renderSkeletonLines({
+            label: 'Loading Fe-K microcalorimeter line table',
+            widths: [72, 86, 60],
+          })}</td></tr>`
+        : '';
+    }
+    if (!this.benchmarks && this.benchTableBodyEl) {
+      this.benchTableBodyEl.innerHTML = active
+        ? `<tr><td colspan="5">${renderSkeletonLines({
+            label: 'Loading XRISM and SZ cluster benchmarks',
+            widths: [68, 82, 54],
+          })}</td></tr>`
+        : '';
     }
   }
 
