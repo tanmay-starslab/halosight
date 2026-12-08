@@ -801,3 +801,70 @@
   color: var(--text-secondary);
 }
 
+.labs-hub-backend-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid #d97706;
+  background: #451a03;
+  color: #fef3c7;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+[data-theme='light'] .labs-hub-backend-banner {
+  border-color: #b45309;
+  background: #fffbeb;
+  color: #78350f;
+}
+
+.labs-hub-backend-banner[hidden] {
+  display: none !important;
+}
+
+.labs-hub-backend-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.labs-hub-backend-banner-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid #f59e0b;
+  background: #78350f;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.labs-hub-backend-banner-btn:hover {
+  background: #92400e;
+}
+
+.labs-hub-backend-banner-btn.is-primary {
+  border-color: #1d5fa3;
+  background: #1d5fa3;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.labs-hub-backend-banner-btn.is-primary:hover {
+  background: #174d85;
+}
+
+.labs-hub-backend-banner-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+
