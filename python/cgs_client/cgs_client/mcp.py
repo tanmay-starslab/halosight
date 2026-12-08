@@ -72,46 +72,61 @@ _VALID_DAG_EXECUTION_MODES = frozenset(("live", "simulated"))
 def extract_toolkit_provenance(toolkit_id: str, body: Any) -> Dict[str, Any]:
     """Extract honest, structured provenance from a toolkit `/run` response.
 
-    Never claims ``upstream_executed=True`` unless the backend response explicitly reports it.
+    Recognizes explicit ``upstream_executed`` booleans as well as verified handler signals
+    (``engine_used`` starting with ``"upstream"`` such as ``pyigm``, or ``engine_mode == "upstream"``
+    without fallback errors such as ``galfit``/``voigtfit``). Never claims
+    ``upstream_executed=True`` when explicitly ``False`` or when a fallback reason is present.
     """
-    data = body if isinstance(body, dict) else {}
-    prov_obj = data.get("provenance") if isinstance(data.get("provenance"), dict) else {}
+    data: Dict[str, Any] = body if isinstance(body, dict) else {}
+    raw_prov = data.get("provenance")
+    prov_obj: Dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
 
-    raw_upstream = data.get("upstream_executed")
-    if not isinstance(raw_upstream, bool):
-        raw_upstream = prov_obj.get("upstream_executed")
-    upstream_executed = raw_upstream is True
-
-    engine_mode = (
-        data.get("engine_mode")
-        or data.get("mode")
-        or prov_obj.get("engine_mode")
-        or prov_obj.get("mode")
-        or ("upstream" if upstream_executed else "analytical_preview")
-    )
-    execution_source = (
-        data.get("execution_source")
-        or data.get("engine")
-        or data.get("backend")
-        or prov_obj.get("execution_source")
-        or prov_obj.get("engine")
-        or prov_obj.get("backend")
-    )
-    engine_provenance = data.get("engine_provenance") or prov_obj.get("engine_provenance")
-    fallback_reason = (
+    raw_fallback = (
         data.get("fallback_reason")
         or data.get("upstream_error")
         or prov_obj.get("fallback_reason")
         or prov_obj.get("upstream_error")
     )
+    fallback_reason = str(raw_fallback).strip() if isinstance(raw_fallback, str) and raw_fallback.strip() else None
+
+    raw_source = (
+        data.get("execution_source")
+        or data.get("engine_used")
+        or data.get("engine")
+        or data.get("backend")
+        or prov_obj.get("execution_source")
+        or prov_obj.get("engine_used")
+        or prov_obj.get("engine")
+        or prov_obj.get("backend")
+    )
+    execution_source = str(raw_source) if isinstance(raw_source, str) else None
+
+    raw_mode = data.get("engine_mode") or data.get("mode") or prov_obj.get("engine_mode") or prov_obj.get("mode")
+    normalized_mode = str(raw_mode).strip() if isinstance(raw_mode, str) and raw_mode.strip() else None
+
+    explicit_upstream = data.get("upstream_executed")
+    if not isinstance(explicit_upstream, bool):
+        explicit_upstream = prov_obj.get("upstream_executed")
+
+    if isinstance(explicit_upstream, bool):
+        upstream_executed = explicit_upstream
+    elif fallback_reason is not None:
+        upstream_executed = False
+    else:
+        source_is_upstream = bool(execution_source and execution_source.strip().lower().startswith("upstream"))
+        mode_is_upstream = bool(normalized_mode and normalized_mode.lower() in ("upstream", "real_upstream"))
+        upstream_executed = source_is_upstream or mode_is_upstream
+
+    engine_mode = normalized_mode or ("upstream" if upstream_executed else "analytical_preview")
+    engine_provenance = data.get("engine_provenance") or prov_obj.get("engine_provenance")
     return {
         "toolkit_id": toolkit_id,
         "real_upstream_supported": toolkit_id in _REAL_UPSTREAM_TOOLKIT_SLUG_SET,
         "upstream_executed": upstream_executed,
-        "engine_mode": str(engine_mode),
-        "execution_source": str(execution_source) if isinstance(execution_source, str) else None,
+        "engine_mode": engine_mode,
+        "execution_source": execution_source,
         "engine_provenance": str(engine_provenance) if isinstance(engine_provenance, str) else None,
-        "fallback_reason": str(fallback_reason) if isinstance(fallback_reason, str) else None,
+        "fallback_reason": fallback_reason,
     }
 
 # Built-in policy-gated MCP bridge tools mapped directly to HaloSight REST routes.

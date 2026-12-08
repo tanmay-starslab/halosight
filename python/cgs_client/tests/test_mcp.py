@@ -704,3 +704,20 @@ def test_multistep_scientific_agentic_workflow_over_mcp() -> None:
         }
     )
     assert cite_ok is not None and cite_ok["result"]["isError"] is False
+
+    # Verified handler upstream signals without explicit boolean (pyigm engine_used, galfit/voigtfit engine_mode)
+    pyigm_prov = mcp.extract_toolkit_provenance("pyigm", {"engine_used": "upstream_pyigm (1.4.0)"})
+    assert pyigm_prov["upstream_executed"] is True
+    assert pyigm_prov["engine_mode"] == "upstream"
+    assert pyigm_prov["execution_source"] == "upstream_pyigm (1.4.0)"
+
+    galfit_prov = mcp.extract_toolkit_provenance("galfit", {"engine_mode": "upstream"})
+    assert galfit_prov["upstream_executed"] is True
+    assert galfit_prov["engine_mode"] == "upstream"
+
+    fallback_prov = mcp.extract_toolkit_provenance(
+        "galfit",
+        {"engine_mode": "upstream", "fallback_reason": "statmorph not installed"},
+    )
+    assert fallback_prov["upstream_executed"] is False
+    assert fallback_prov["fallback_reason"] == "statmorph not installed"

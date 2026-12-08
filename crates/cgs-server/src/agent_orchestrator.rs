@@ -1873,22 +1873,42 @@ async fn execute_live_local_node(
                 });
             obj.insert("toolkit_provenance".to_string(), prov);
         }
-        if matches!(canonical_tool, "export_citations" | "export") {
-            let lineage: Vec<Value> = upstream_artifacts
-                .iter()
-                .map(|art| {
-                    let mut entry = json!({
-                        "artifact_id": art.id,
-                        "node_id": art.node_id,
-                        "tool": art.payload.get("tool").cloned().unwrap_or(Value::Null),
-                        "execution_mode": art.payload.get("execution_mode").cloned().unwrap_or(Value::Null),
-                    });
-                    if let Some(tk_prov) = art.payload.get("toolkit_provenance") {
-                        entry["toolkit_provenance"] = tk_prov.clone();
+
+        // Propagate transitive ancestor lineage through intermediate live artifacts so
+        // downstream export/provenance nodes capture the full multi-step scientific DAG.
+        let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut lineage: Vec<Value> = Vec::new();
+        for art in upstream_artifacts {
+            if let Some(prev_lineage) = art
+                .payload
+                .get("workflow_lineage")
+                .and_then(Value::as_array)
+            {
+                for item in prev_lineage {
+                    if let Some(nid) = item.get("node_id").and_then(Value::as_str) {
+                        if seen_nodes.insert(nid.to_string()) {
+                            lineage.push(item.clone());
+                        }
                     }
-                    entry
-                })
-                .collect();
+                }
+            }
+            if seen_nodes.insert(art.node_id.clone()) {
+                let mut entry = json!({
+                    "artifact_id": art.id,
+                    "node_id": art.node_id,
+                    "tool": art.payload.get("tool").cloned().unwrap_or(Value::Null),
+                    "execution_mode": art.payload.get("execution_mode").cloned().unwrap_or(Value::Null),
+                });
+                if let Some(tk_prov) = art.payload.get("toolkit_provenance") {
+                    entry["toolkit_provenance"] = tk_prov.clone();
+                }
+                lineage.push(entry);
+            }
+        }
+        if !lineage.is_empty() {
+            obj.insert("workflow_lineage".to_string(), Value::Array(lineage.clone()));
+        }
+        if matches!(canonical_tool, "export_citations" | "export") {
             obj.insert("workflow_provenance".to_string(), Value::Array(lineage));
         }
     }
@@ -6991,6 +7011,20 @@ entry = "run.py:run"
         let wf_prov = export_node["output_artifact"]["payload"]["workflow_provenance"]
             .as_array()
             .expect("workflow_provenance array on export artifact");
+        let wf_node_ids: Vec<&str> = wf_prov
+            .iter()
+            .filter_map(|e| e["node_id"].as_str())
+            .collect();
+        assert_eq!(
+            wf_node_ids,
+            vec![
+                "live-sightline-census",
+                "live-raycast",
+                "live-voigt-fit",
+                "live-upstream-toolkit"
+            ],
+            "export workflow_provenance must preserve full transitive multi-step lineage: {wf_prov:?}"
+        );
         assert!(
             wf_prov
                 .iter()

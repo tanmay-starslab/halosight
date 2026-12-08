@@ -7473,62 +7473,12 @@ fn detect_ion_from_goal(goal_lower: &str) -> &'static str {
 }
 
 /// Extract honest, structured provenance from any `/api/toolkits/{slug}/run` JSON response.
-/// Never claims `upstream_executed: true` unless the backend response explicitly reports it.
+/// Recognizes explicit `upstream_executed` flags as well as verified handler signals
+/// (`engine_used` starting with `"upstream"` such as `pyigm`, or `engine_mode == "upstream"`
+/// without fallback errors such as `galfit`/`voigtfit`). Never claims `upstream_executed: true`
+/// when `upstream_executed` is explicitly `false` or when a fallback reason is present.
 pub fn extract_toolkit_provenance(toolkit_id: &str, response: &Value) -> Value {
     let prov_obj = response.get("provenance").and_then(Value::as_object);
-    let upstream_executed = response
-        .get("upstream_executed")
-        .and_then(Value::as_bool)
-        .or_else(|| {
-            prov_obj
-                .and_then(|p| p.get("upstream_executed"))
-                .and_then(Value::as_bool)
-        })
-        .unwrap_or(false);
-
-    let engine_mode = response
-        .get("engine_mode")
-        .or_else(|| response.get("mode"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            prov_obj
-                .and_then(|p| p.get("engine_mode").or_else(|| p.get("mode")))
-                .and_then(Value::as_str)
-        })
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            if upstream_executed {
-                "upstream".to_string()
-            } else {
-                "analytical_preview".to_string()
-            }
-        });
-
-    let execution_source = response
-        .get("execution_source")
-        .or_else(|| response.get("engine"))
-        .or_else(|| response.get("backend"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            prov_obj
-                .and_then(|p| {
-                    p.get("execution_source")
-                        .or_else(|| p.get("engine"))
-                        .or_else(|| p.get("backend"))
-                })
-                .and_then(Value::as_str)
-        })
-        .map(str::to_string);
-
-    let engine_provenance = response
-        .get("engine_provenance")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            prov_obj
-                .and_then(|p| p.get("engine_provenance"))
-                .and_then(Value::as_str)
-        })
-        .map(str::to_string);
 
     let fallback_reason = response
         .get("fallback_reason")
@@ -7537,6 +7487,88 @@ pub fn extract_toolkit_provenance(toolkit_id: &str, response: &Value) -> Value {
         .or_else(|| {
             prov_obj
                 .and_then(|p| p.get("fallback_reason").or_else(|| p.get("upstream_error")))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let execution_source = response
+        .get("execution_source")
+        .or_else(|| response.get("engine_used"))
+        .or_else(|| response.get("engine"))
+        .or_else(|| response.get("backend"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| {
+                    p.get("execution_source")
+                        .or_else(|| p.get("engine_used"))
+                        .or_else(|| p.get("engine"))
+                        .or_else(|| p.get("backend"))
+                })
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string);
+
+    let raw_engine_mode = response
+        .get("engine_mode")
+        .or_else(|| response.get("mode"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| p.get("engine_mode").or_else(|| p.get("mode")))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let explicit_upstream = response
+        .get("upstream_executed")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| p.get("upstream_executed"))
+                .and_then(Value::as_bool)
+        });
+
+    let upstream_executed = match explicit_upstream {
+        Some(b) => b,
+        None => {
+            if fallback_reason.is_some() {
+                false
+            } else {
+                let source_is_upstream = execution_source
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase().starts_with("upstream"))
+                    .unwrap_or(false);
+                let mode_is_upstream = raw_engine_mode
+                    .as_deref()
+                    .map(|m| {
+                        let lower = m.to_ascii_lowercase();
+                        lower == "upstream" || lower == "real_upstream"
+                    })
+                    .unwrap_or(false);
+                source_is_upstream || mode_is_upstream
+            }
+        }
+    };
+
+    let engine_mode = raw_engine_mode.unwrap_or_else(|| {
+        if upstream_executed {
+            "upstream".to_string()
+        } else {
+            "analytical_preview".to_string()
+        }
+    });
+
+    let engine_provenance = response
+        .get("engine_provenance")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| p.get("engine_provenance"))
                 .and_then(Value::as_str)
         })
         .map(str::to_string);
@@ -16048,5 +16080,25 @@ mod tests {
             .expect("toolkit_run step");
         assert_eq!(tk_step.arguments["toolkit_id"], "pyigm");
         assert_eq!(tk_step.arguments["prefer_upstream"], true);
+
+        // 6. extract_toolkit_provenance recognizes verified handler signals (pyigm engine_used, galfit/voigtfit engine_mode)
+        let pyigm_up = extract_toolkit_provenance(
+            "pyigm",
+            &json!({ "engine_used": "upstream_pyigm (1.4.0)" }),
+        );
+        assert_eq!(pyigm_up["upstream_executed"], true);
+        assert_eq!(pyigm_up["engine_mode"], "upstream");
+        assert_eq!(pyigm_up["execution_source"], "upstream_pyigm (1.4.0)");
+
+        let galfit_up = extract_toolkit_provenance("galfit", &json!({ "engine_mode": "upstream" }));
+        assert_eq!(galfit_up["upstream_executed"], true);
+        assert_eq!(galfit_up["engine_mode"], "upstream");
+
+        let explicit_false = extract_toolkit_provenance(
+            "galfit",
+            &json!({ "upstream_executed": false, "engine_mode": "upstream", "fallback_reason": "statmorph missing" }),
+        );
+        assert_eq!(explicit_false["upstream_executed"], false);
+        assert_eq!(explicit_false["fallback_reason"], "statmorph missing");
     }
 }
