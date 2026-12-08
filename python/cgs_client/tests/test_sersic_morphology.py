@@ -153,6 +153,23 @@ class TestSersicIntensity:
         assert sersic_intensity(1e300, 1.0, 1.0, 0.5) == 0.0
         assert sersic_intensity(1e300, 1.0, 1.0, 1.0) == 0.0
 
+    def test_extreme_dynamic_range_log_space_stability(self) -> None:
+        # Tiny r / r_e quotient would underflow to 0 if divided before log
+        tiny_ratio_i = sersic_intensity(1e-300, 1.0, 1e300, 4.0)
+        assert tiny_ratio_i == pytest.approx(math.exp(sersic_bn(4.0)), rel=1e-12)
+
+        # Large i_e combined with large negative exponent stays finite & non-zero
+        large_ie_i = sersic_intensity(450.0, 1e300, 1.0, 1.0)
+        expected_large_ie = math.exp(math.log(1e300) - sersic_bn(1.0) * (450.0 - 1.0))
+        assert large_ie_i == pytest.approx(expected_large_ie, rel=1e-12)
+        assert large_ie_i > 0.0
+
+        # Small i_e combined with large central b_n stays finite without exp(b_n) overflow
+        center_large_n = sersic_intensity(0.0, 1e-100, 1.0, 400.0)
+        expected_center = math.exp(math.log(1e-100) + sersic_bn(400.0))
+        assert center_large_n == pytest.approx(expected_center, rel=1e-12)
+        assert math.isfinite(center_large_n)
+
 
 # ---------------------------------------------------------------------------
 # sersic_total_luminosity and 2D radial integration tests

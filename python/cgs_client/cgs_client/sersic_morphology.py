@@ -182,15 +182,15 @@ def sersic_intensity(r: float, i_e: float, r_e: float, n: float) -> float:
 
     b_n = sersic_bn(n_val)
     if r_val == 0.0:
-        return ie_val * math.exp(b_n)
+        return math.exp(math.log(ie_val) + b_n)
     if r_val == re_val:
         return ie_val
 
-    log_scaled = math.log(r_val / re_val) / n_val
+    log_scaled = (math.log(r_val) - math.log(re_val)) / n_val
     if log_scaled > _EXP_UNDERFLOW_LOG_RATIO:
         return 0.0
-    exponent = -b_n * math.expm1(log_scaled)
-    return ie_val * math.exp(exponent)
+    log_intensity = math.log(ie_val) - b_n * math.expm1(log_scaled)
+    return math.exp(log_intensity)
 
 
 def sersic_total_luminosity(
