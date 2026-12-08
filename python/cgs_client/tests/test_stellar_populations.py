@@ -264,12 +264,24 @@ class TestDataclassesAndSummaries:
 
     def test_ssp_summary_age_regimes_and_frozen(self) -> None:
         young = ssp_summary(1e-4, imf="kroupa")
+        mid_ccsn = ssp_summary(main_sequence_lifetime_gyr(20.0), imf="kroupa")
         mid = ssp_summary(1.0, imf="kroupa")
         old = ssp_summary(10.0, imf="kroupa")
         ancient = ssp_summary(1e5, imf="kroupa")
+        full_ccsn = ccsn_yield_per_msun(imf="kroupa")
 
         assert isinstance(mid, SSPSummary)
         assert young.living_mass_fraction == 1.0
+        assert young.ccsn_yield_per_msun == 0.0
+        assert 0.0 < mid_ccsn.ccsn_yield_per_msun < full_ccsn
+        assert math.isclose(
+            mid_ccsn.ccsn_yield_per_msun,
+            ccsn_yield_per_msun(imf="kroupa", m_sn_min=20.0, m_sn_max=50.0),
+            rel_tol=1e-13,
+        )
+        assert mid.ccsn_yield_per_msun == full_ccsn
+        assert old.ccsn_yield_per_msun == full_ccsn
+        assert ancient.ccsn_yield_per_msun == full_ccsn
         assert 0.0 < old.living_mass_fraction < mid.living_mass_fraction < 1.0
         assert ancient.living_mass_fraction == 0.0
         assert math.isclose(old.turnoff_mass_msun, 1.0, rel_tol=1e-15)

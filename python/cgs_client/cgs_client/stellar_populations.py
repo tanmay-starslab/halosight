@@ -756,12 +756,14 @@ def ssp_summary(
         fraction, mean initial mass, and CCSN yield.
     """
     age = _validate_positive_float(age_gyr, "age_gyr")
+    sn_lo = _validate_positive_float(m_sn_min, "m_sn_min")
+    sn_hi = _validate_positive_float(m_sn_max, "m_sn_max")
     params = imf_parameters(
         imf=imf,
         m_min=m_min,
         m_max=m_max,
-        m_sn_min=m_sn_min,
-        m_sn_max=m_sn_max,
+        m_sn_min=sn_lo,
+        m_sn_max=sn_hi,
     )
     m_to = turnoff_mass_msun(age)
     if m_to <= params.m_min_msun:
@@ -776,11 +778,25 @@ def ssp_summary(
             m_min=params.m_min_msun,
             m_max=params.m_max_msun,
         )
+
+    if m_to >= sn_hi:
+        cumulative_ccsn = 0.0
+    elif m_to <= sn_lo:
+        cumulative_ccsn = params.ccsn_yield_per_msun
+    else:
+        cumulative_ccsn = ccsn_yield_per_msun(
+            imf=params.name,
+            m_sn_min=m_to,
+            m_sn_max=sn_hi,
+            m_min=params.m_min_msun,
+            m_max=params.m_max_msun,
+        )
+
     return SSPSummary(
         imf=params.name,
         age_gyr=age,
         turnoff_mass_msun=m_to,
         living_mass_fraction=living_frac,
         mean_mass_msun=params.mean_mass_msun,
-        ccsn_yield_per_msun=params.ccsn_yield_per_msun,
+        ccsn_yield_per_msun=cumulative_ccsn,
     )
