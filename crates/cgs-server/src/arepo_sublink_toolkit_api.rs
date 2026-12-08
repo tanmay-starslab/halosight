@@ -15,8 +15,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cgs_core::arepo_sublink_toolkit::{
-    probe_arepo_sublink_external_status_for_python, run_arepo_sublink_toolkit, ArepoSublinkPreset,
-    ArepoSublinkRequest,
+    nearest_tng_snap_num, probe_arepo_sublink_external_status_for_python,
+    run_arepo_sublink_toolkit, ArepoSublinkPreset, ArepoSublinkRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -49,6 +49,9 @@ struct ArepoSublinkApiOverrides {
     num_snapshots: Option<usize>,
     num_density_bins: Option<usize>,
     upload_ref: Option<String>,
+    dataset_path: Option<String>,
+    snapshot_path: Option<String>,
+    snap_num: Option<usize>,
 }
 
 fn is_valid_upload_segment(seg: &str) -> bool {
@@ -58,9 +61,17 @@ fn is_valid_upload_segment(seg: &str) -> bool {
         && !seg.contains('/')
         && !seg.contains('\\')
         && !seg.contains('\0')
+        && !seg.starts_with('-')
         && seg
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn is_supported_arepo_hdf5(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "hdf5" | "h5"))
 }
 
 fn resolve_arepo_upload_path(
@@ -86,10 +97,48 @@ fn resolve_arepo_upload_path(
         .map_err(|_| "Upload storage root unavailable.".to_string())?;
     let canon_file = std::fs::canonicalize(&candidate)
         .map_err(|_| "Referenced uploaded dataset is unreadable.".to_string())?;
-    if !canon_file.starts_with(&canon_root) {
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
         return Err("upload_ref escapes confined upload storage.".to_string());
     }
+    if !is_supported_arepo_hdf5(&canon_file) {
+        return Err(
+            "Uploaded AREPO/SubLink dataset must be an HDF5 snapshot or groupcat (.hdf5/.h5)."
+                .to_string(),
+        );
+    }
     Ok((canon_file, filename.to_string()))
+}
+
+fn resolve_confined_arepo_dataset(
+    state: &AppState,
+    upload_ref: Option<&str>,
+    dataset_path: Option<&str>,
+    snapshot_path: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    if let Some(uref) = upload_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_arepo_upload_path(state.cache.root(), uref).map(Some);
+    }
+    let Some(raw_path) = dataset_path
+        .or(snapshot_path)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let roots = crate::upstream_runner::allowed_upstream_data_roots(Some(state.cache.root()));
+    let canon = crate::security::validate_confined_local_path(raw_path, &roots, true)?;
+    if !canon.is_file() || !is_supported_arepo_hdf5(&canon) {
+        let label = crate::security::sanitized_path_label(&canon);
+        return Err(format!(
+            "'{label}' must be a regular AREPO/IllustrisTNG HDF5 snapshot or groupcat (.hdf5/.h5)."
+        ));
+    }
+    let fname = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snap_099.hdf5")
+        .to_string();
+    Ok(Some((canon, fname)))
 }
 
 /// Handler for `GET /api/toolkits/arepo-sublink/status[?refresh=1]`.
@@ -226,18 +275,19 @@ pub async fn arepo_sublink_run_handler(
         req.num_density_bins = v;
     }
 
-    let upload_resolved = match overrides
-        .upload_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(uref) => match resolve_arepo_upload_path(state.cache.root(), uref) {
-            Ok(pair) => Some(pair),
-            Err(msg) => return bad_request(msg),
-        },
-        None => None,
+    let upload_resolved = match resolve_confined_arepo_dataset(
+        &state,
+        overrides.upload_ref.as_deref(),
+        overrides.dataset_path.as_deref(),
+        overrides.snapshot_path.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err(msg) => return bad_request(msg),
     };
+    let snap_num_for_worker = overrides
+        .snap_num
+        .map(|s| s.min(99))
+        .unwrap_or_else(|| nearest_tng_snap_num(req.z_final));
     let want_upstream = match backend_pref {
         BackendExecutionMode::Preview => false,
         BackendExecutionMode::Upstream => true,
@@ -261,13 +311,14 @@ pub async fn arepo_sublink_run_handler(
         out_obj.insert("engine_mode".to_string(), json!("analytical_preview"));
         out_obj.insert("engine_used".to_string(), json!("builtin_rust"));
         out_obj.insert("upstream_executed".to_string(), json!(false));
+        out_obj.insert("compiled_arepo_binary_used".to_string(), json!(false));
         out_obj.insert(
             "env_group".to_string(),
             json!(crate::envs::group_for_toolkit("arepo-sublink")),
         );
         out_obj.insert(
             "provenance_note".to_string(),
-            json!("Analytical Preview (native Rust moving-mesh & SubLink model)"),
+            json!("Analytical Preview (native Rust moving-mesh & SubLink model; compiled AREPO C/MPI binary not executed)."),
         );
     }
 
@@ -280,7 +331,7 @@ pub async fn arepo_sublink_run_handler(
             "file_path": fpath,
             "filename": fname,
             "params": {
-                "snap_num": 99,
+                "snap_num": snap_num_for_worker,
             },
         });
         let (status, worker_val) = run_managed_python_worker_value(
@@ -308,10 +359,11 @@ pub async fn arepo_sublink_run_handler(
                         json!(format!("upstream_illustris_python ({ver})")),
                     );
                     out_obj.insert("upstream_executed".to_string(), json!(true));
+                    out_obj.insert("compiled_arepo_binary_used".to_string(), json!(false));
                     out_obj.insert("upstream_version".to_string(), json!(ver));
                     out_obj.insert(
                         "provenance_note".to_string(),
-                        json!(format!("Executed upstream illustris_python ({ver}) in managed cgm environment.")),
+                        json!(format!("Executed real upstream Python illustris_python ({ver}) HDF5 reader in managed 'cgm' environment; compiled AREPO C/MPI binary is external/user-installed only (not executed).")),
                     );
                     out_obj.insert("upstream_result".to_string(), Value::Object(res_obj.clone()));
                 }
@@ -324,11 +376,15 @@ pub async fn arepo_sublink_run_handler(
                 .and_then(Value::as_str)
                 .or_else(|| worker_val.get("error").and_then(Value::as_str))
                 .unwrap_or(
-                    "Backend execution mode for arepo-sublink is set to 'upstream', but illustris_python is unavailable or requires an uploaded HDF5 dataset.",
+                    "Backend execution mode for arepo-sublink is set to 'upstream', but illustris_python is unavailable or requires an uploaded/confined HDF5 dataset.",
                 );
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": reason })),
+                Json(json!({
+                    "error": reason,
+                    "engine_mode": "analytical_preview",
+                    "compiled_arepo_binary_used": false,
+                })),
             )
                 .into_response();
         } else if let Some(warns) = worker_val.get("warnings").and_then(Value::as_array) {
@@ -339,6 +395,120 @@ pub async fn arepo_sublink_run_handler(
     }
 
     (StatusCode::OK, Json(out_val)).into_response()
+}
+
+/// Handler for `POST /api/toolkits/arepo-sublink/upstream` — Direct real upstream
+/// `illustris_python` HDF5 snapshot/groupcat reader in the managed `cgm` environment.
+pub async fn arepo_sublink_upstream_handler(
+    State(state): State<AppState>,
+    Json(raw_value): Json<Value>,
+) -> Response {
+    let Some(obj) = raw_value.as_object() else {
+        return bad_request("Request body must be a JSON object.");
+    };
+    let upload_ref = obj.get("upload_ref").and_then(Value::as_str);
+    let dataset_path = obj.get("dataset_path").and_then(Value::as_str);
+    let snapshot_path = obj.get("snapshot_path").and_then(Value::as_str);
+    let resolved = match resolve_confined_arepo_dataset(&state, upload_ref, dataset_path, snapshot_path) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_arepo_binary_used": false,
+                    "error": "Missing upload_ref, dataset_path, or snapshot_path (.hdf5/.h5) for upstream AREPO/SubLink execution."
+                })),
+            )
+                .into_response();
+        }
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_arepo_binary_used": false,
+                    "error": msg
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let snap_num = obj
+        .get("snap_num")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).min(99))
+        .unwrap_or_else(|| {
+            let z = obj.get("z_final").and_then(Value::as_f64).unwrap_or(0.0);
+            nearest_tng_snap_num(z)
+        });
+
+    let worker_payload = json!({
+        "file_path": resolved.0.to_string_lossy(),
+        "filename": resolved.1,
+        "params": {
+            "snap_num": snap_num,
+        },
+    });
+    let (status, worker_val) = run_managed_python_worker_value(
+        &state,
+        "arepo-sublink",
+        "upstream_mcmc_sim_worker.py",
+        &["--mode", "run", "--toolkit", "arepo-sublink"],
+        worker_payload,
+    )
+    .await;
+
+    if status == StatusCode::OK
+        && worker_val.get("engine_mode").and_then(Value::as_str) == Some("upstream")
+    {
+        if let Some(res_obj) = worker_val.get("result").and_then(Value::as_object) {
+            let ver = res_obj
+                .get("illustris_python_version")
+                .and_then(Value::as_str)
+                .or_else(|| worker_val.get("upstream_version").and_then(Value::as_str))
+                .unwrap_or("installed")
+                .to_string();
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "toolkit_id": "arepo-sublink",
+                    "engine_mode": "upstream",
+                    "engine_used": format!("upstream_illustris_python ({ver})"),
+                    "upstream_executed": true,
+                    "compiled_arepo_binary_used": false,
+                    "upstream_version": ver,
+                    "env_group": worker_val.get("env_group").cloned().unwrap_or_else(|| json!("cgm")),
+                    "provenance_note": format!("Executed real upstream Python illustris_python ({ver}) HDF5 reader in managed 'cgm' environment; compiled AREPO C/MPI binary is external/user-installed only (not executed)."),
+                    "upstream_result": Value::Object(res_obj.clone()),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let reason = worker_val
+        .get("warnings")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .or_else(|| worker_val.get("error").and_then(Value::as_str))
+        .unwrap_or("illustris_python upstream execution unavailable in managed 'cgm' environment.");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "ok": false,
+            "engine_mode": "analytical_preview",
+            "compiled_arepo_binary_used": false,
+            "upstream_available": worker_val.get("upstream_available").and_then(Value::as_bool).unwrap_or(false),
+            "error": format!("Upstream AREPO/SubLink execution unavailable: {reason}"),
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -693,6 +863,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_up.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn arepo_sublink_upstream_confines_paths_and_reports_honest_provenance() {
+        let tmp = crate::test_temp::unique_test_dir("arepo-upstream");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // /run reports compiled_arepo_binary_used: false
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/arepo-sublink/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_val: Value = serde_json::from_slice(
+            &run_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(run_val["compiled_arepo_binary_used"], false);
+
+        // /upstream rejects missing path, traversal upload_ref, leading-dash, and outside-root path
+        for bad in [
+            json!({}),
+            json!({ "upload_ref": "upload://arepo-sublink/../secret/snap.hdf5" }),
+            json!({ "dataset_path": "-snap.hdf5" }),
+            json!({ "dataset_path": "/etc/hosts" }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/arepo-sublink/upstream")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for invalid arepo-sublink upstream payload {bad}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

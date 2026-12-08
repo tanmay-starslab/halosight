@@ -27,12 +27,72 @@ use std::path::PathBuf;
 
 const ALLOWED_SWIFT_SNAPSHOT_EXTENSIONS: &[&str] = &[".hdf5", ".h5"];
 
+fn is_valid_upload_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+        && !seg.starts_with('-')
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn has_swift_hdf5_ext(path: &std::path::Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    ALLOWED_SWIFT_SNAPSHOT_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 fn resolve_confined_swift_snapshot(
     state: &AppState,
     raw: &serde_json::Value,
 ) -> Result<Option<PathBuf>, String> {
+    if let Some(uref) = raw
+        .get("upload_ref")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let rest = uref
+            .strip_prefix("upload://swift/")
+            .ok_or_else(|| "Invalid upload_ref prefix for swift.".to_string())?;
+        let (upload_id, filename) = rest
+            .split_once('/')
+            .ok_or_else(|| "Invalid upload_ref format.".to_string())?;
+        if !is_valid_upload_segment(upload_id) || !is_valid_upload_segment(filename) {
+            return Err("Invalid characters in upload_ref.".to_string());
+        }
+        let uploads_root = state.cache.root().join("toolkit_uploads").join("swift");
+        let candidate = uploads_root.join(upload_id).join(filename);
+        if !candidate.is_file() {
+            return Err("Referenced uploaded SWIFT snapshot was not found.".to_string());
+        }
+        let canon_root = std::fs::canonicalize(&uploads_root)
+            .map_err(|_| "Upload storage root unavailable.".to_string())?;
+        let canon_file = std::fs::canonicalize(&candidate)
+            .map_err(|_| "Referenced uploaded SWIFT snapshot is unreadable.".to_string())?;
+        if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+            return Err("upload_ref escapes confined upload storage.".to_string());
+        }
+        if !has_swift_hdf5_ext(&canon_file) {
+            return Err(format!(
+                "'{filename}' must be a SWIFT HDF5 snapshot (.hdf5/.h5) for upstream swiftsimio execution"
+            ));
+        }
+        return Ok(Some(canon_file));
+    }
+
     let raw_path = match raw
         .get("snapshot_path")
+        .or_else(|| raw.get("dataset_path"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -49,15 +109,7 @@ fn resolve_confined_swift_snapshot(
             "'{label}' must be a regular SWIFT HDF5 snapshot file for upstream swiftsimio execution"
         ));
     }
-    let lower = canonical
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !ALLOWED_SWIFT_SNAPSHOT_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-    {
+    if !has_swift_hdf5_ext(&canonical) {
         return Err(format!(
             "'{label}' must be a SWIFT HDF5 snapshot (.hdf5/.h5) for upstream swiftsimio execution"
         ));
@@ -883,6 +935,41 @@ EOF
             assert_eq!(val["upstream_version"], "12.4.0", "uri={uri}");
             assert_eq!(val["compiled_swift_binary_used"], false, "uri={uri}");
             assert_eq!(val["upstream_result"]["n_gas"], 8, "uri={uri}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_swift_upstream_confines_upload_ref_and_dataset_path() {
+        let tmp = crate::test_temp::unique_test_dir("swift-upload-confine");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        for bad in [
+            serde_json::json!({ "upload_ref": "upload://swift/../secret/snap.hdf5" }),
+            serde_json::json!({ "upload_ref": "upload://other/123/snap.hdf5" }),
+            serde_json::json!({ "upload_ref": "upload://swift/-bad/snap.hdf5" }),
+            serde_json::json!({ "dataset_path": "-evil.hdf5" }),
+            serde_json::json!({ "dataset_path": "/etc/hosts" }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/swift/upstream")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for invalid swift upstream payload {bad}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

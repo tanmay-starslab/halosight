@@ -2115,6 +2115,16 @@ pub fn resolve_pluto_exe_candidates() -> Vec<String> {
     out
 }
 
+/// Resolve and verify an external Athena++/PLUTO executable candidate against the filesystem and `PATH`,
+/// rejecting missing paths, directories, and non-executable files.
+pub fn resolve_verified_external_binary(candidate: &str) -> Option<std::path::PathBuf> {
+    crate::subprocess_probe::probe_external_binary_with_env(
+        Some(candidate),
+        std::env::var_os("PATH").as_deref(),
+        &[],
+    )
+}
+
 /// Run a read-only external binary probe with a strict timeout, killing and
 /// reaping the child process if it exceeds `timeout`. Requires zero exit status.
 fn probe_binary_version(program: &str, args: &[&str], timeout: Duration) -> (bool, Option<String>) {
@@ -2233,7 +2243,14 @@ fn detect_athena_pluto_bridge_inner(
 
     let (mut athena_ok, mut athena_ver) = (false, None);
     for prog in athena_candidates {
-        let (ok, ver) = probe_with_budget(prog, &["-v"]);
+        let Some(resolved) = crate::subprocess_probe::probe_external_binary_with_env(
+            Some(prog),
+            std::env::var_os("PATH").as_deref(),
+            &[],
+        ) else {
+            continue;
+        };
+        let (ok, ver) = probe_with_budget(&resolved.to_string_lossy(), &["-v"]);
         if ok {
             athena_ok = true;
             athena_ver = ver;
@@ -2243,7 +2260,14 @@ fn detect_athena_pluto_bridge_inner(
 
     let (mut pluto_ok, mut pluto_ver) = (false, None);
     for prog in pluto_candidates {
-        let (ok, ver) = probe_with_budget(prog, &["-v"]);
+        let Some(resolved) = crate::subprocess_probe::probe_external_binary_with_env(
+            Some(prog),
+            std::env::var_os("PATH").as_deref(),
+            &[],
+        ) else {
+            continue;
+        };
+        let (ok, ver) = probe_with_budget(&resolved.to_string_lossy(), &["-v"]);
         if ok {
             pluto_ok = true;
             pluto_ver = ver;
@@ -2327,13 +2351,15 @@ pub fn detect_athena_pluto_bridge_with_python(
 ) -> AthenaPlutoBridgeStatus {
     let athena_candidates = resolve_athena_exe_candidates();
     let pluto_candidates = resolve_pluto_exe_candidates();
+    let path_env = std::env::var("PATH").unwrap_or_default();
     let cache_key = format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         athena_candidates.join(","),
         pluto_candidates.join(","),
         default_python.unwrap_or(""),
         yt_python.unwrap_or(""),
-        yt_env_group.unwrap_or("")
+        yt_env_group.unwrap_or(""),
+        path_env
     );
 
     let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));

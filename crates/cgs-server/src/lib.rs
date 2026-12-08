@@ -2808,6 +2808,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/gizmo-fire/run",
             post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
         )
+        .route(
+            "/api/toolkits/gizmo-fire/upstream",
+            post(gizmo_fire_toolkit_api::gizmo_fire_upstream_handler),
+        )
         // Dual-Engine msaexp JWST NIRSpec MSA Spectroscopy & Redshift Studio (Brammer 2022)
         .route(
             "/api/toolkits/msaexp/status",
@@ -3043,6 +3047,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/enzo-grackle/status",
             get(enzo_grackle_api::enzo_grackle_status_handler),
         )
+        .route(
+            "/api/toolkits/enzo-grackle/upstream",
+            post(enzo_grackle_api::enzo_grackle_upstream_handler),
+        )
         // RAMSES / Pymses AMR Octree Hydrodynamics Studio (Dual-Engine)
         .route(
             "/api/toolkits/ramses/run",
@@ -3051,6 +3059,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/ramses/status",
             get(ramses_toolkit_api::ramses_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/ramses/upstream",
+            post(ramses_toolkit_api::ramses_toolkit_upstream_handler),
         )
         // CAMB / CLASS Boltzmann Cosmology Studio (Dual-Engine)
         .route(
@@ -3086,6 +3098,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/arepo-sublink/status",
             get(arepo_sublink_toolkit_api::arepo_sublink_status_handler),
+        )
+        .route(
+            "/api/toolkits/arepo-sublink/upstream",
+            post(arepo_sublink_toolkit_api::arepo_sublink_upstream_handler),
         )
         // XSPEC / Sherpa X-Ray Spectral Fitting Studio (Dual-Engine)
         .route("/api/toolkits/xspec/run", post(xspec_toolkit_run_handler))
