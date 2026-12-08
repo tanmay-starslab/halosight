@@ -291,24 +291,49 @@ fn enzo_grackle_probe_candidates(state: &AppState) -> Vec<(String, bool)> {
 fn build_enzo_worker_payload(
     req: &EnzoGrackleRequest,
     dataset: Option<&(PathBuf, String)>,
+    explicit_keys: &std::collections::HashSet<String>,
 ) -> Value {
-    let (fpath, fname) = match dataset {
-        Some((p, n)) => (json!(p.to_string_lossy()), json!(n)),
-        None => (Value::Null, Value::Null),
+    let (fpath, fname, is_param_card) = match dataset {
+        Some((p, n)) => (
+            json!(p.to_string_lossy()),
+            json!(n),
+            n.to_ascii_lowercase().ends_with(".param"),
+        ),
+        None => (Value::Null, Value::Null, false),
     };
+    let mut params = Map::new();
+    let include = |key: &str| !is_param_card || explicit_keys.contains(key);
+    if include("redshift") {
+        params.insert("redshift".to_string(), json!(req.redshift));
+    }
+    if include("log10_z_solar") {
+        params.insert("log10_z_solar".to_string(), json!(req.log10_z_solar));
+    }
+    if include("log10_nh_cm3") {
+        params.insert("log10_nh_cm3".to_string(), json!(req.log10_nh_cm3));
+    }
+    if include("temperature_k") {
+        params.insert("temperature_k".to_string(), json!(req.temperature_k));
+    }
+    if include("j21_lw") {
+        params.insert("j21_lw".to_string(), json!(req.j21_lw));
+    }
+    if include("uv_background") {
+        params.insert("uv_background".to_string(), json!(req.uv_background));
+    }
+    if include("primordial_chemistry") {
+        params.insert(
+            "primordial_chemistry".to_string(),
+            json!(req.primordial_chemistry),
+        );
+    }
+    if include("metal_cooling") {
+        params.insert("metal_cooling".to_string(), json!(req.metal_cooling));
+    }
     json!({
         "file_path": fpath,
         "filename": fname,
-        "params": {
-            "redshift": req.redshift,
-            "log10_z_solar": req.log10_z_solar,
-            "log10_nh_cm3": req.log10_nh_cm3,
-            "temperature_k": req.temperature_k,
-            "j21_lw": req.j21_lw,
-            "uv_background": req.uv_background,
-            "primordial_chemistry": req.primordial_chemistry,
-            "metal_cooling": req.metal_cooling,
-        },
+        "params": Value::Object(params),
     })
 }
 
@@ -397,6 +422,11 @@ pub async fn enzo_grackle_run_handler(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
         }
     };
+    let explicit_keys: std::collections::HashSet<String> = body_map
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, _)| k.clone())
+        .collect();
 
     let mode = match state.backends.mode_for("enzo-grackle") {
         BackendExecutionMode::Auto => match state.backends.mode_for("pygrackle") {
@@ -483,7 +513,8 @@ pub async fn enzo_grackle_run_handler(
     };
 
     if want_upstream {
-        let worker_payload = build_enzo_worker_payload(&req_for_worker, dataset_resolved.as_ref());
+        let worker_payload =
+        build_enzo_worker_payload(&req_for_worker, dataset_resolved.as_ref(), &explicit_keys);
         let (status, worker_out) = run_managed_python_worker_value(
             &state,
             "enzo-grackle",
@@ -561,6 +592,11 @@ pub async fn enzo_grackle_upstream_handler(
                 .into_response();
         }
     };
+    let explicit_keys: std::collections::HashSet<String> = body_map
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, _)| k.clone())
+        .collect();
 
     let req = match parse_enzo_grackle_request(body) {
         Ok(r) => r,
@@ -607,7 +643,8 @@ pub async fn enzo_grackle_upstream_handler(
         }
     };
 
-    let worker_payload = build_enzo_worker_payload(&req_for_worker, dataset_resolved.as_ref());
+    let worker_payload =
+        build_enzo_worker_payload(&req_for_worker, dataset_resolved.as_ref(), &explicit_keys);
     let (status, worker_out) = run_managed_python_worker_value(
         &state,
         "enzo-grackle",
@@ -1100,6 +1137,20 @@ mod tests {
                 "expected 400 for invalid enzo-grackle upstream payload {bad}"
             );
         }
+
+        // 3. When a .param card is supplied without explicit overrides, build_enzo_worker_payload
+        // omits defaulted chemistry fields so _merge_enzo_param_cards() preserves card values.
+        let req_default = cgs_core::enzo_grackle_toolkit::EnzoGrackleRequest::default();
+        let ds = (tmp.join("sim.param"), "sim.param".to_string());
+        let mut only_z = std::collections::HashSet::new();
+        only_z.insert("redshift".to_string());
+        let p_param = super::build_enzo_worker_payload(&req_default, Some(&ds), &only_z);
+        let p_obj = p_param["params"].as_object().unwrap();
+        assert!(p_obj.contains_key("redshift"));
+        assert!(!p_obj.contains_key("primordial_chemistry"));
+        assert!(!p_obj.contains_key("metal_cooling"));
+        assert!(!p_obj.contains_key("uv_background"));
+        assert!(!p_obj.contains_key("j21_lw"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -104,6 +104,9 @@ fn resolve_ramses_dataset_path(
             "'{label}' must be a RAMSES output_XXXXX directory, info_XXXXX.txt file, or HDF5 AMR dataset (.hdf5/.h5)."
         ));
     }
+    // Confine all child/sibling members of multi-file RAMSES outputs (output_XXXXX/ or info_XXXXX.txt)
+    // so symlinks inside the dataset directory cannot escape allowed roots when osyris/yt reads them.
+    crate::security::confine_amr_targets(&canon, &roots)?;
     let fname = canon
         .file_name()
         .and_then(|s| s.to_str())
@@ -891,6 +894,28 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "expected 400 for invalid ramses upstream payload {bad}"
             );
+        }
+
+        // Symlink inside an otherwise allowed output_00001/ dir pointing outside allowed roots -> 400
+        #[cfg(unix)]
+        if Path::new("/etc/hosts").exists() {
+            let out_dir = tmp.join("output_00001");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", out_dir.join("info_00001.txt")).unwrap();
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/ramses/upstream")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "dataset_path": out_dir.to_string_lossy() }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

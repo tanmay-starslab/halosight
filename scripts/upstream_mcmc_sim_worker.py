@@ -86,6 +86,12 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _read_file_head(path: Path, n_bytes: int) -> bytes:
+    """Read at most `n_bytes` from `path` without loading multi-GB snapshots into RAM."""
+    with path.open("rb") as fh:
+        return fh.read(n_bytes)
+
+
 def _probe_package(import_name: str, dist_name: str) -> dict[str, Any]:
     spec = None
     try:
@@ -226,7 +232,7 @@ def _inspect_fits(path: Path, max_rows: int) -> dict[str, Any]:
             warnings.append(f"astropy FITS reader fallback ({exc}); inspected primary header cards.")
 
     # Pure-stdlib FITS primary header inspection fallback (80-byte cards)
-    raw = path.read_bytes()[:28800]
+    raw = _read_file_head(path, 28800)
     cards: dict[str, str] = {}
     for off in range(0, len(raw) - 79, 80):
         card = raw[off : off + 80].decode("ascii", errors="ignore")
@@ -287,7 +293,7 @@ def _inspect_hdf5(path: Path) -> dict[str, Any]:
         except Exception as exc:
             warnings.append(f"h5py reader fallback ({exc}); verified HDF5 superblock signature only.")
 
-    head = path.read_bytes()[:8]
+    head = _read_file_head(path, 8)
     is_hdf5 = head == b"\x89HDF\r\n\x1a\n"
     warnings.append(
         "h5py not installed in active environment; verified HDF5 superblock signature only."
@@ -1816,7 +1822,7 @@ def run_swift(file_path: Path | None, filename: str | None, params: dict[str, An
 
     ext = Path(filename).suffix.lower()
     try:
-        head = file_path.read_bytes()[:8]
+        head = _read_file_head(file_path, 8)
     except OSError as exc:
         return {
             "engine_mode": "analytical_preview",
@@ -2463,7 +2469,7 @@ def run_arepo_sublink(file_path: Path | None, filename: str | None, params: dict
 
     ext = Path(filename).suffix.lower()
     try:
-        head = file_path.read_bytes()[:8]
+        head = _read_file_head(file_path, 8)
     except OSError as exc:
         return {
             "engine_mode": "analytical_preview",
