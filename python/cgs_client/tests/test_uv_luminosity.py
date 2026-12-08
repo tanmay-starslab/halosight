@@ -290,15 +290,35 @@ def test_meurer_and_smc_irx_beta_relations() -> None:
     assert a_smc < a_m99
     assert irx_smc < irx_m99
 
-    # Overflow protection for extremely red beta.
+    # Explicit bolometric correction scaling (e.g., Meurer+99 B ~= 1.19; Koprowski+18).
+    a_bc, irx_bc = meurer_irx_beta(-1.0, bolometric_correction=1.19)
+    assert a_bc == pytest.approx(a_m1, rel=1e-15)
+    assert irx_bc == pytest.approx(1.19 * irx_m1, rel=1e-15)
+    assert MEURER99_IRX_BETA.evaluate(-1.0, bolometric_correction=1.19) == pytest.approx(
+        (a_bc, irx_bc), rel=1e-15
+    )
+    a_smc_bc, irx_smc_bc = smc_irx_beta(-1.2, bolometric_correction=1.19)
+    assert a_smc_bc == pytest.approx(a_smc, rel=1e-15)
+    assert irx_smc_bc == pytest.approx(1.19 * irx_smc, rel=1e-15)
+    assert meurer_irx_beta(-2.5, bolometric_correction=1.19) == (0.0, 0.0)
+
+    # Overflow protection for extremely red beta or extreme bolometric correction.
     with pytest.raises(OverflowError):
         meurer_irx_beta(1000.0)
+    with pytest.raises(OverflowError):
+        meurer_irx_beta(0.0, bolometric_correction=1.0e308)
 
     # Validation errors.
     with pytest.raises(ValueError):
         meurer_irx_beta(-1.0, slope=0.0)
     with pytest.raises(ValueError):
         meurer_irx_beta(-1.0, slope=-1.5)
+    with pytest.raises(ValueError):
+        meurer_irx_beta(-1.0, bolometric_correction=0.0)
+    with pytest.raises(ValueError):
+        meurer_irx_beta(-1.0, bolometric_correction=-1.0)
+    with pytest.raises(ValueError):
+        meurer_irx_beta(-1.0, bolometric_correction=math.nan)
     with pytest.raises(ValueError):
         meurer_irx_beta(math.nan)
     with pytest.raises(ValueError):

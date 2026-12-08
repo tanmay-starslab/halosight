@@ -614,9 +614,14 @@ class IRXBetaRelation:
         object.__setattr__(self, "slope", slope)
         object.__setattr__(self, "intercept", intercept)
 
-    def evaluate(self, beta: float) -> tuple[float, float]:
+    def evaluate(self, beta: float, bolometric_correction: float = 1.0) -> tuple[float, float]:
         """Evaluate ``(A_1600, IRX)`` at UV continuum slope ``beta``."""
-        return meurer_irx_beta(beta, slope=self.slope, intercept=self.intercept)
+        return meurer_irx_beta(
+            beta,
+            slope=self.slope,
+            intercept=self.intercept,
+            bolometric_correction=bolometric_correction,
+        )
 
 
 #: Canonical Meurer, Heckman & Calzetti (1999, Eq. 11) starburst IRX-beta relation.
@@ -638,15 +643,23 @@ def meurer_irx_beta(
     beta: float,
     slope: float = MEURER99_SLOPE,
     intercept: float = MEURER99_INTERCEPT,
+    bolometric_correction: float = 1.0,
 ) -> tuple[float, float]:
     """Meurer et al. (1999) IRX-:math:`\\beta` dust attenuation relation.
 
     Computes the FUV dust attenuation :math:`A_{1600}` [mag] and infrared excess
-    :math:`\\mathrm{IRX} = L_{\\rm IR} / L_{\\rm UV}`:
+    :math:`\\mathrm{IRX}`:
 
     .. math::
         A_{1600} = \\max(0,\\; \\mathrm{slope} \\cdot \\beta + \\mathrm{intercept}), \\qquad
-        \\mathrm{IRX} = 10^{0.4\\,A_{1600}} - 1
+        \\mathrm{IRX} = B \\left(10^{0.4\\,A_{1600}} - 1\\right)
+
+    With the default ``bolometric_correction=1.0``, this returns the standard
+    UV absorbed-to-observed ratio :math:`10^{0.4 A_{1600}} - 1`. To convert to
+    total-IR-to-FUV luminosity ratio :math:`L_{\\rm IR} / L_{\\rm UV}` for a
+    specific stellar SED and dust-emission band, pass an explicit bolometric
+    correction :math:`B` (e.g., :math:`B \\approx 1.19` in Meurer et al. 1999;
+    see also Koprowski et al. 2018, Section 4.1.3).
 
     Defaults to Meurer, Heckman & Calzetti (1999, ApJ, 521, 64, Eq. 11):
     ``slope=1.99``, ``intercept=4.43``. For SMC-like dust, use :func:`smc_irx_beta`
@@ -660,6 +673,10 @@ def meurer_irx_beta(
         Slope :math:`dA_{1600}/d\\beta` (strictly positive; default ``1.99``).
     intercept:
         Intercept at :math:`\\beta = 0` [mag] (default ``4.43``).
+    bolometric_correction:
+        Multiplicative bolometric correction factor :math:`B > 0` converting the
+        monochromatic UV absorbed-to-observed ratio to :math:`L_{\\rm IR}/L_{\\rm UV}`
+        (default ``1.0``).
 
     Returns
     -------
@@ -669,42 +686,50 @@ def meurer_irx_beta(
     Raises
     ------
     ValueError
-        If inputs are non-finite or ``slope <= 0``.
+        If inputs are non-finite, ``slope <= 0``, or ``bolometric_correction <= 0``.
     OverflowError
-        If :math:`A_{1600}` is so large that :math:`10^{0.4 A_{1600}}` overflows float64.
+        If :math:`B \\cdot 10^{0.4 A_{1600}}` overflows float64.
     """
     b = _require_finite_float(beta, "beta")
     m = _require_positive_float(slope, "slope")
     c = _require_finite_float(intercept, "intercept")
+    bc = _require_positive_float(bolometric_correction, "bolometric_correction")
 
     raw_a = m * b + c
     if raw_a <= 0.0:
         return (0.0, 0.0)
 
     exponent = 0.4 * raw_a
-    if exponent > 308.0:
+    if exponent > 308.0 or exponent + math.log10(bc) > 308.0:
         raise OverflowError(
-            f"A_1600={raw_a!r} mag overflows float64 IRX (10^(0.4 * A_1600))"
+            f"A_1600={raw_a!r} mag with bolometric_correction={bc!r} overflows float64 IRX"
         )
     # Use expm1 for accuracy when A_1600 is very small.
-    irx = math.expm1(exponent * _LN10)
+    irx = bc * math.expm1(exponent * _LN10)
     return (raw_a, irx)
 
 
-def smc_irx_beta(beta: float) -> tuple[float, float]:
+def smc_irx_beta(beta: float, bolometric_correction: float = 1.0) -> tuple[float, float]:
     """SMC-like IRX-:math:`\\beta` dust attenuation preset (``slope=1.1, intercept=2.45``).
 
     Parameters
     ----------
     beta:
         UV continuum spectral slope :math:`\\beta`.
+    bolometric_correction:
+        Multiplicative bolometric correction factor :math:`B > 0` (default ``1.0``).
 
     Returns
     -------
     tuple[float, float]
         ``(a_1600_mag, irx)`` for the SMC-like dust relation.
     """
-    return meurer_irx_beta(beta, slope=SMC_SLOPE, intercept=SMC_INTERCEPT)
+    return meurer_irx_beta(
+        beta,
+        slope=SMC_SLOPE,
+        intercept=SMC_INTERCEPT,
+        bolometric_correction=bolometric_correction,
+    )
 
 
 def ionizing_emissivity(
