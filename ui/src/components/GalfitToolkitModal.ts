@@ -15,6 +15,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   McmcSimRealToolsBar,
   type EngineProvenanceMode,
@@ -244,6 +245,7 @@ function ensureGalfitStyles(): void {
       flex-wrap: wrap;
     }
     .gf-select, .gf-input-num {
+      min-height: 28px;
       background: rgba(255, 255, 255, 0.06);
       border: 1px solid rgba(255, 255, 255, 0.16);
       color: inherit;
@@ -269,6 +271,7 @@ function ensureGalfitStyles(): void {
       color: #465063;
     }
     .gf-btn {
+      min-height: 28px;
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.16);
       color: inherit;
@@ -359,6 +362,29 @@ function ensureGalfitStyles(): void {
     [data-theme='light'] .gf-panel-title {
       color: #465063;
     }
+    .gf-canvas-stage {
+      position: relative;
+    }
+    .gf-plot-skeleton {
+      position: absolute;
+      inset: 6px;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      padding: 10px;
+      border-radius: 6px;
+      background: #080b10;
+    }
+    [data-theme='light'] .gf-plot-skeleton {
+      background: #f5f7fa;
+    }
+    .gf-plot-skeleton[hidden],
+    .gf-code-skeleton[hidden] {
+      display: none;
+    }
+    .gf-metrics-skeleton {
+      grid-column: 1 / -1;
+    }
     .gf-canvas-triptych {
       width: 100%;
       height: 250px;
@@ -409,6 +435,7 @@ function ensureGalfitStyles(): void {
       gap: 6px;
     }
     .gf-tab {
+      min-height: 28px;
       background: transparent;
       border: 1px solid rgba(255, 255, 255, 0.14);
       color: inherit;
@@ -786,6 +813,7 @@ export class GalfitToolkitModal {
     this.fitAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+    this.setColdLoading(false);
     window.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -846,10 +874,10 @@ export class GalfitToolkitModal {
           <div class="gf-controls">
             <label class="gf-field">
               <span>Preset</span>
-              <select class="gf-select" data-gf-preset>${presetOptionsHtml}</select>
+              <select class="gf-select" data-gf-preset data-cursor="pointer">${presetOptionsHtml}</select>
             </label>
-            <label class="gf-field">
-              <input type="checkbox" data-gf-twocomp />
+            <label class="gf-field" data-cursor="pointer">
+              <input type="checkbox" data-gf-twocomp data-cursor="pointer" />
               <span>Bulge + Disk</span>
             </label>
             <label class="gf-field">
@@ -860,14 +888,14 @@ export class GalfitToolkitModal {
               <span>S/N</span>
               <input type="number" class="gf-input-num" data-gf-snr min="0" max="500" step="10" value="80" style="width:60px" />
             </label>
-            <select class="gf-select" data-gf-stretch aria-label="Image stretch">
+            <select class="gf-select" data-gf-stretch data-cursor="pointer" aria-label="Image stretch">
               <option value="asinh">asinh</option>
               <option value="log">log</option>
               <option value="linear">linear</option>
             </select>
-            <button type="button" class="gf-btn gf-btn-primary" data-gf-run>Fit 2D</button>
-            <button type="button" class="gf-btn" data-gf-popout data-tooltip="Open full-window pop-out">Pop-out</button>
-            <button type="button" class="gf-btn" data-gf-close aria-label="Close">Close</button>
+            <button type="button" class="gf-btn gf-btn-primary" data-gf-run data-cursor="pointer">Fit 2D</button>
+            <button type="button" class="gf-btn" data-gf-popout data-cursor="pointer" data-tooltip="Open full-window pop-out">Pop-out</button>
+            <button type="button" class="gf-btn" data-gf-close data-cursor="pointer" aria-label="Close">Close</button>
           </div>
         </div>
         <div data-gf-realtools-slot></div>
@@ -878,7 +906,10 @@ export class GalfitToolkitModal {
                 <span class="gf-panel-title">Data / Model / Residual (2D Cutout)</span>
                 <span class="gf-status" data-gf-fit-badge></span>
               </div>
-              <canvas role="img" class="gf-canvas-triptych" data-gf-triptych aria-label="Galfit diagnostic plot"></canvas>
+              <div class="gf-canvas-stage">
+                <div class="gf-plot-skeleton" data-gf-triptych-skeleton hidden></div>
+                <canvas role="img" class="gf-canvas-triptych" data-gf-triptych data-cursor="crosshair" aria-label="Galfit diagnostic plot"></canvas>
+              </div>
             </div>
             <div class="gf-panel">
               <div class="gf-panel-head">
@@ -893,20 +924,24 @@ export class GalfitToolkitModal {
                 <span class="gf-panel-title">Gini vs M<sub>20</sub> (Lotz+04/08)</span>
                 <span class="gf-status" data-gf-morph-class></span>
               </div>
-              <canvas role="img" class="gf-canvas-gm20" data-gf-gm20 aria-label="Galfit diagnostic plot"></canvas>
+              <div class="gf-canvas-stage">
+                <div class="gf-plot-skeleton" data-gf-gm20-skeleton hidden></div>
+                <canvas role="img" class="gf-canvas-gm20" data-gf-gm20 data-cursor="crosshair" aria-label="Galfit diagnostic plot"></canvas>
+              </div>
             </div>
             <div class="gf-panel" style="flex:1 1 auto;">
               <div class="gf-panel-head">
                 <div class="gf-tabs" role="tablist" aria-label="Export deck format">
-                  <button type="button" class="gf-tab active" id="gf-tab-feedme" role="tab" aria-selected="true" aria-controls="gf-export-tabpanel" tabindex="0" data-gf-tab="feedme">galfit.feedme</button>
-                  <button type="button" class="gf-tab" id="gf-tab-statmorph" role="tab" aria-selected="false" aria-controls="gf-export-tabpanel" tabindex="-1" data-gf-tab="statmorph">run_statmorph.py</button>
-                  <button type="button" class="gf-tab" id="gf-tab-bibtex" role="tab" aria-selected="false" aria-controls="gf-export-tabpanel" tabindex="-1" data-gf-tab="bibtex">BibTeX</button>
+                  <button type="button" class="gf-tab active" id="gf-tab-feedme" role="tab" aria-selected="true" aria-controls="gf-export-tabpanel" tabindex="0" data-gf-tab="feedme" data-cursor="pointer">galfit.feedme</button>
+                  <button type="button" class="gf-tab" id="gf-tab-statmorph" role="tab" aria-selected="false" aria-controls="gf-export-tabpanel" tabindex="-1" data-gf-tab="statmorph" data-cursor="pointer">run_statmorph.py</button>
+                  <button type="button" class="gf-tab" id="gf-tab-bibtex" role="tab" aria-selected="false" aria-controls="gf-export-tabpanel" tabindex="-1" data-gf-tab="bibtex" data-cursor="pointer">BibTeX</button>
                 </div>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gf-btn" data-gf-copy>Copy</button>
-                  <button type="button" class="gf-btn" data-gf-download>Download</button>
+                  <button type="button" class="gf-btn" data-gf-copy data-cursor="pointer">Copy</button>
+                  <button type="button" class="gf-btn" data-gf-download data-cursor="pointer">Download</button>
                 </div>
               </div>
+              <div class="gf-code-skeleton" data-gf-code-skeleton hidden></div>
               <pre class="gf-code" id="gf-export-tabpanel" role="tabpanel" aria-labelledby="gf-tab-feedme" data-gf-code></pre>
             </div>
           </div>
@@ -1251,12 +1286,80 @@ export class GalfitToolkitModal {
     }
   }
 
+  private setColdLoading(active: boolean): void {
+    const triptychSkel = this.el.querySelector<HTMLElement>('[data-gf-triptych-skeleton]');
+    if (triptychSkel) {
+      if (active) {
+        triptychSkel.hidden = false;
+        triptychSkel.innerHTML = renderSkeletonCardStack({
+          label: 'Fitting 2D GALFIT cutout and residual model',
+          cards: [
+            { titleWidth: 44, lineWidths: [92, 84, 74] },
+            { titleWidth: 36, lineWidths: [68], compact: true },
+          ],
+        });
+      } else {
+        triptychSkel.hidden = true;
+        triptychSkel.innerHTML = '';
+      }
+    }
+
+    const gm20Skel = this.el.querySelector<HTMLElement>('[data-gf-gm20-skeleton]');
+    if (gm20Skel) {
+      if (active) {
+        gm20Skel.hidden = false;
+        gm20Skel.innerHTML = renderSkeletonCardStack({
+          label: 'Computing Gini-M20 morphological diagnostics',
+          cards: [{ titleWidth: 42, lineWidths: [86, 72], compact: true }],
+        });
+      } else {
+        gm20Skel.hidden = true;
+        gm20Skel.innerHTML = '';
+      }
+    }
+
+    const metricsGrid = this.el.querySelector<HTMLElement>('[data-gf-metrics]');
+    if (metricsGrid) {
+      if (active) {
+        metricsGrid.innerHTML = renderSkeletonCardStack({
+          label: 'Computing GALFIT and statmorph metrics',
+          className: 'gf-metrics-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [84, 68], compact: true }],
+        });
+      } else if (metricsGrid.innerHTML.includes('cgs-skeleton-stack')) {
+        metricsGrid.innerHTML = '';
+      }
+    }
+
+    const codeSkel = this.el.querySelector<HTMLElement>('[data-gf-code-skeleton]');
+    const codePre = this.el.querySelector<HTMLElement>('[data-gf-code]');
+    if (codeSkel) {
+      if (active) {
+        codeSkel.hidden = false;
+        codeSkel.innerHTML = renderSkeletonLines({
+          label: 'Generating GALFIT feedme and statmorph export script',
+          widths: [68, 90, 82, 64],
+          includeTitle: true,
+        });
+      } else {
+        codeSkel.hidden = true;
+        codeSkel.innerHTML = '';
+      }
+    }
+    if (codePre) {
+      codePre.hidden = active;
+    }
+  }
+
   private async runFit(): Promise<void> {
     this.fitAbortController?.abort();
     const controller = new AbortController();
     this.fitAbortController = controller;
     const reqGen = ++this.fitRequestGen;
     this.setStatus('Fitting 2D model...');
+    if (!this.lastResult && !this.upstreamStatmorph) {
+      this.setColdLoading(true);
+    }
 
     try {
       const payload = this.uploadedImage
@@ -1320,6 +1423,7 @@ export class GalfitToolkitModal {
         return;
       }
       if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
+      this.setColdLoading(false);
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Fit error: ${msg}`);
       this.opts.onNotify?.('GALFIT fit failed', msg);
@@ -1331,6 +1435,7 @@ export class GalfitToolkitModal {
   }
 
   private renderAll(): void {
+    this.setColdLoading(false);
     this.renderMetrics();
     this.renderTriptych();
     this.renderGiniM20();

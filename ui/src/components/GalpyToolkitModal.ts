@@ -11,6 +11,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   Wave3dRealToolsBar,
   type UploadedDatasetInspection,
@@ -421,6 +422,7 @@ function ensureStyles(): void {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 28px;
   padding: 6px 11px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
@@ -500,6 +502,7 @@ function ensureStyles(): void {
 .galpy-tk-input, .galpy-tk-select {
   width: 100%;
   box-sizing: border-box;
+  min-height: 28px;
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
@@ -512,6 +515,7 @@ function ensureStyles(): void {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 28px;
   font-size: 12px;
   color: var(--text-primary, #eef2f8);
   cursor: pointer;
@@ -529,6 +533,9 @@ function ensureStyles(): void {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 8px;
+}
+.galpy-kpi-skeleton {
+  grid-column: 1 / -1;
 }
 .galpy-tk-kpi {
   padding: 8px 10px;
@@ -553,6 +560,7 @@ function ensureStyles(): void {
   flex-wrap: wrap;
 }
 .galpy-tk-tab {
+  min-height: 28px;
   padding: 6px 12px;
   border-radius: 6px;
   border: 1px solid transparent;
@@ -761,6 +769,7 @@ export class GalpyToolkitModal {
       return;
     }
     this.abortPendingRequests();
+    this.setColdLoading(false);
     this.isOpen = false;
     this.backdrop.classList.remove('open');
     this.backdrop.setAttribute('aria-hidden', 'true');
@@ -825,10 +834,10 @@ export class GalpyToolkitModal {
           </div>
           <div class="galpy-tk-actions">
             <span id="galpy-tk-bridge-badge" class="galpy-tk-badge" aria-live="polite">Analytical Preview</span>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-py" aria-label="Download run_galpy_gala.py">Export Python</button>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-bib" aria-label="Copy BibTeX citations">BibTeX</button>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-popout" aria-label="Pop out galpy / gala toolkit">Pop Out</button>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-close" aria-label="Close galpy / gala toolkit">Close</button>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-py" data-cursor="pointer" aria-label="Download run_galpy_gala.py">Export Python</button>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-bib" data-cursor="pointer" aria-label="Copy BibTeX citations">BibTeX</button>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-popout" data-cursor="pointer" aria-label="Pop out galpy / gala toolkit">Pop Out</button>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-close" data-cursor="pointer" aria-label="Close galpy / gala toolkit">Close</button>
           </div>
         </header>
         <div data-galpy-realtools-slot></div>
@@ -839,7 +848,7 @@ export class GalpyToolkitModal {
               <h3 class="galpy-tk-group-title">Preset &amp; Integrator</h3>
               <div class="galpy-tk-field">
                 <label class="galpy-tk-label" for="galpy-preset">Orbit / Stream Preset</label>
-                <select id="galpy-preset" class="galpy-tk-select">
+                <select id="galpy-preset" class="galpy-tk-select" data-cursor="pointer">
                   <option value="gd1_stream">GD-1 Retrograde Halo Stream</option>
                   <option value="solar_circle">Solar Neighborhood Disk</option>
                   <option value="pal5_bar">Palomar 5 Barred Potential</option>
@@ -850,7 +859,7 @@ export class GalpyToolkitModal {
               <div class="galpy-tk-grid2">
                 <div class="galpy-tk-field">
                   <label class="galpy-tk-label" for="galpy-integrator">Integrator</label>
-                  <select id="galpy-integrator" class="galpy-tk-select">
+                  <select id="galpy-integrator" class="galpy-tk-select" data-cursor="pointer">
                     <option value="leapfrog">Leapfrog (Symplectic)</option>
                     <option value="rk4">RK4 (4th Order)</option>
                   </select>
@@ -886,8 +895,8 @@ export class GalpyToolkitModal {
                   <input id="galpy-halo-qz" class="galpy-tk-input" type="number" step="0.05" min="0.5" max="1.5" />
                 </div>
               </div>
-              <label class="galpy-tk-check" for="galpy-include-bar">
-                <input id="galpy-include-bar" type="checkbox" />
+              <label class="galpy-tk-check" for="galpy-include-bar" data-cursor="pointer">
+                <input id="galpy-include-bar" type="checkbox" data-cursor="pointer" />
                 <span>Include Rotating Galactic Bar (Long &amp; Murali 1992)</span>
               </label>
               <div class="galpy-tk-grid2">
@@ -934,8 +943,8 @@ export class GalpyToolkitModal {
 
             <div class="galpy-tk-group">
               <h3 class="galpy-tk-group-title">Mock Tidal Stream (Fardal+15)</h3>
-              <label class="galpy-tk-check" for="galpy-stream-enabled">
-                <input id="galpy-stream-enabled" type="checkbox" />
+              <label class="galpy-tk-check" for="galpy-stream-enabled" data-cursor="pointer">
+                <input id="galpy-stream-enabled" type="checkbox" data-cursor="pointer" />
                 <span>Generate Leading &amp; Trailing Spray</span>
               </label>
               <div class="galpy-tk-grid2">
@@ -950,7 +959,7 @@ export class GalpyToolkitModal {
               </div>
             </div>
 
-            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary">Integrate Orbit &amp; Actions</button>
+            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary" data-cursor="pointer">Integrate Orbit &amp; Actions</button>
           </aside>
 
           <section class="galpy-tk-main" aria-label="Orbit integration diagnostics and visualizations">
@@ -958,10 +967,10 @@ export class GalpyToolkitModal {
             <div id="galpy-kpis" class="galpy-tk-kpis" aria-label="Orbital and action-angle metrics"></div>
 
             <div class="galpy-tk-tabs" role="tablist" aria-label="Visualization views">
-              <button type="button" id="galpy-tab-orbit" class="galpy-tk-tab" role="tab" data-tab="orbit" aria-selected="true" aria-controls="galpy-stage" tabindex="0">Orbit &amp; Stream</button>
-              <button type="button" id="galpy-tab-rotcurve" class="galpy-tk-tab" role="tab" data-tab="rotcurve" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Rotation Curve</button>
-              <button type="button" id="galpy-tab-conservation" class="galpy-tk-tab" role="tab" data-tab="conservation" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Jacobi &amp; Actions</button>
-              <button type="button" id="galpy-tab-export" class="galpy-tk-tab" role="tab" data-tab="export" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Python &amp; BibTeX</button>
+              <button type="button" id="galpy-tab-orbit" class="galpy-tk-tab" role="tab" data-tab="orbit" data-cursor="pointer" aria-selected="true" aria-controls="galpy-stage" tabindex="0">Orbit &amp; Stream</button>
+              <button type="button" id="galpy-tab-rotcurve" class="galpy-tk-tab" role="tab" data-tab="rotcurve" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Rotation Curve</button>
+              <button type="button" id="galpy-tab-conservation" class="galpy-tk-tab" role="tab" data-tab="conservation" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Jacobi &amp; Actions</button>
+              <button type="button" id="galpy-tab-export" class="galpy-tk-tab" role="tab" data-tab="export" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Python &amp; BibTeX</button>
             </div>
 
             <div id="galpy-stage" class="galpy-tk-stage" role="tabpanel" aria-labelledby="galpy-tab-orbit" tabindex="0"></div>
@@ -1171,6 +1180,7 @@ export class GalpyToolkitModal {
     const potName = typeof up.potential === 'string' ? up.potential : 'galpy';
     const engineName = typeof up.engine === 'string' ? up.engine : 'galpy';
     this.errorMessage = null;
+    this.setColdLoading(false);
     this.renderError();
     this.renderKpis();
     this.renderStage();
@@ -1283,6 +1293,35 @@ export class GalpyToolkitModal {
     }
   }
 
+  private setColdLoading(active: boolean): void {
+    const kpis = this.q<HTMLDivElement>('#galpy-kpis');
+    if (kpis) {
+      if (active) {
+        kpis.innerHTML = renderSkeletonCardStack({
+          label: 'Computing galpy orbital and action-angle metrics',
+          className: 'galpy-kpi-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [84, 68], compact: true }],
+        });
+      } else if (kpis.innerHTML.includes('cgs-skeleton-stack')) {
+        kpis.innerHTML = '';
+      }
+    }
+    const stage = this.q<HTMLDivElement>('#galpy-stage');
+    if (stage) {
+      if (active) {
+        stage.innerHTML = renderSkeletonCardStack({
+          label: 'Integrating 3D galactic orbit and tidal stream',
+          cards: [
+            { titleWidth: 42, lineWidths: [92, 84, 76] },
+            { titleWidth: 36, lineWidths: [72, 60], compact: true },
+          ],
+        });
+      } else if (stage.innerHTML.includes('cgs-skeleton-stack')) {
+        stage.innerHTML = '';
+      }
+    }
+  }
+
   private async runSimulation(): Promise<void> {
     if (this.runAbort) this.runAbort.abort();
     const ac = new AbortController();
@@ -1293,6 +1332,9 @@ export class GalpyToolkitModal {
     const runBtn = this.q<HTMLButtonElement>('#galpy-run-btn');
     if (runBtn) runBtn.disabled = true;
     this.updateStatusLine('Integrating 3D orbit and Staeckel actions...');
+    if (!this.result && !this.upstreamResult?.result) {
+      this.setColdLoading(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/galpy-gala/run`, {
@@ -1304,12 +1346,14 @@ export class GalpyToolkitModal {
       const data = await resp.json();
       if (gen !== this.runRequestGen || !this.isOpen) return;
       if (!resp.ok) {
+        this.setColdLoading(false);
         this.errorMessage = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
         this.renderError();
         this.updateStatusLine('Integration failed');
         return;
       }
       this.result = data as GalpyToolkitResponse;
+      this.setColdLoading(false);
       this.renderError();
       this.renderKpis();
       this.renderStage();
@@ -1320,6 +1364,7 @@ export class GalpyToolkitModal {
     } catch (err) {
       if (gen !== this.runRequestGen || !this.isOpen) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      this.setColdLoading(false);
       this.errorMessage = err instanceof Error ? err.message : 'Network error';
       this.renderError();
       this.updateStatusLine('Request failed');
@@ -1428,11 +1473,11 @@ export class GalpyToolkitModal {
         <div class="galpy-tk-canvas-row">
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Galactic Plane (X, Y)</span><span>kpc</span></div>
-            <canvas role="img" id="galpy-canvas-xy" class="galpy-tk-canvas" width="480" height="300" aria-label="Galpy galpy diagnostic xy plot"></canvas>
+            <canvas role="img" id="galpy-canvas-xy" class="galpy-tk-canvas" data-cursor="crosshair" width="480" height="300" aria-label="Galpy galpy diagnostic xy plot"></canvas>
           </div>
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Meridional Plane (R, z)</span><span>kpc</span></div>
-            <canvas role="img" id="galpy-canvas-rz" class="galpy-tk-canvas" width="480" height="300" aria-label="Galpy galpy diagnostic rz plot"></canvas>
+            <canvas role="img" id="galpy-canvas-rz" class="galpy-tk-canvas" data-cursor="crosshair" width="480" height="300" aria-label="Galpy galpy diagnostic rz plot"></canvas>
           </div>
         </div>
       `;
@@ -1443,7 +1488,7 @@ export class GalpyToolkitModal {
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Circular Velocity Decomposition v_c(R)</span><span>km s⁻¹ vs kpc</span></div>
-          <canvas role="img" id="galpy-canvas-vc" class="galpy-tk-canvas" width="900" height="310" aria-label="Galpy galpy diagnostic vc plot"></canvas>
+          <canvas role="img" id="galpy-canvas-vc" class="galpy-tk-canvas" data-cursor="crosshair" width="900" height="310" aria-label="Galpy galpy diagnostic vc plot"></canvas>
         </div>
       `;
       this.drawRotationCurve();
@@ -1453,7 +1498,7 @@ export class GalpyToolkitModal {
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Jacobi Integral Conservation ΔE_J / |E_J,0|</span><span>${escapeHtml(this.result.integrator.toUpperCase())}</span></div>
-          <canvas role="img" id="galpy-canvas-ej" class="galpy-tk-canvas" width="900" height="240" aria-label="Jacobi Integral Conservation ΔE_J / |E_J,0| plot"></canvas>
+          <canvas role="img" id="galpy-canvas-ej" class="galpy-tk-canvas" data-cursor="crosshair" width="900" height="240" aria-label="Jacobi Integral Conservation ΔE_J / |E_J,0| plot"></canvas>
         </div>
         <div class="galpy-tk-kpis">
           <div class="galpy-tk-kpi"><span class="galpy-tk-kpi-label">Ω_R (Gyr⁻¹)</span><span class="galpy-tk-kpi-val">${escapeHtml(fmtFinite(a.omega_r_gyr_inv, 2))}</span></div>

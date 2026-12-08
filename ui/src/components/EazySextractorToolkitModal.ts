@@ -11,6 +11,7 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   McmcSimRealToolsBar,
   type EngineProvenanceMode,
@@ -548,6 +549,9 @@ function ensureStyles(): void {
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 10px;
 }
+.ezs-kpi-skeleton {
+  grid-column: 1 / -1;
+}
 .ezs-kpi {
   padding: 10px 12px;
   border-radius: 8px;
@@ -756,11 +760,11 @@ export class EazySextractorToolkitModal {
         <div class="ezs-header-right">
           <span class="ezs-engine-badge" data-ezs-engine-badge aria-live="polite">Engine: Pending</span>
           <div class="ezs-tabs" role="tablist" aria-label="Toolkit views">
-            <button type="button" id="ezs-tab-eazy" class="ezs-tab active" data-tab="eazy" role="tab" aria-selected="true" aria-controls="ezs-tabpanel" tabindex="0">EAZY Photo-z</button>
-            <button type="button" id="ezs-tab-sextractor" class="ezs-tab" data-tab="sextractor" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">SExtractor / SEP</button>
-            <button type="button" id="ezs-tab-exports" class="ezs-tab" data-tab="exports" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">Exports</button>
+            <button type="button" id="ezs-tab-eazy" class="ezs-tab active" data-tab="eazy" data-cursor="pointer" role="tab" aria-selected="true" aria-controls="ezs-tabpanel" tabindex="0">EAZY Photo-z</button>
+            <button type="button" id="ezs-tab-sextractor" class="ezs-tab" data-tab="sextractor" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">SExtractor / SEP</button>
+            <button type="button" id="ezs-tab-exports" class="ezs-tab" data-tab="exports" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">Exports</button>
           </div>
-          <button type="button" class="ezs-close" aria-label="Close EAZY and SExtractor studio">${iconSvg('close', 14)}</button>
+          <button type="button" class="ezs-close" data-cursor="pointer" aria-label="Close EAZY and SExtractor studio">${iconSvg('close', 14)}</button>
         </div>
       </div>
       <div class="ezs-engine-notice" data-ezs-fallback-banner role="status" hidden></div>
@@ -1335,37 +1339,19 @@ export class EazySextractorToolkitModal {
 
   private renderEazyTab(): void {
     const eazy = this.data?.eazy ?? null;
+    const isColdLoading = this.loading && !eazy;
     const presetOpts = EAZY_PRESETS.map(
       (p) =>
         `<option value="${p.id}"${p.id === this.preset ? ' selected' : ''}>${escapeHtml(p.label)}</option>`,
     ).join('');
 
-    this.bodyEl.innerHTML = `
-      <div class="ezs-controls">
-        <div class="ezs-field">
-          <label for="ezs-preset">Photometry Preset</label>
-          <select id="ezs-preset">${presetOpts}</select>
-        </div>
-        <div class="ezs-field">
-          <label for="ezs-zmax">z<sub>max</sub></label>
-          <input id="ezs-zmax" type="number" min="2" max="15" step="0.5" value="${this.zMax}">
-        </div>
-        <div class="ezs-field">
-          <label for="ezs-zstep">&Delta;z</label>
-          <input id="ezs-zstep" type="number" min="0.01" max="0.2" step="0.01" value="${this.zStep}">
-        </div>
-        <div class="ezs-field">
-          <label for="ezs-syserr">Template Sys Err</label>
-          <input id="ezs-syserr" type="number" min="0" max="0.2" step="0.01" value="${this.sysErr}">
-        </div>
-        <label class="ezs-check">
-          <input id="ezs-prior" type="checkbox"${this.applyPrior ? ' checked' : ''}>
-          <span>Magnitude prior</span>
-        </label>
-        <button type="button" class="ezs-btn" id="ezs-run-btn">${this.loading ? 'Solving...' : 'Run EAZY'}</button>
-      </div>
-      ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
-      <div class="ezs-kpi-grid">
+    const kpiHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Computing EAZY photometric redshift summary',
+          className: 'ezs-kpi-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [82, 64], compact: true }],
+        })
+      : `
         <div class="ezs-kpi">
           <div class="ezs-kpi-label">z<sub>peak</sub></div>
           <div class="ezs-kpi-val">${eazy ? fmtNum(eazy.z_peak, 3) : '--'}</div>
@@ -1386,21 +1372,68 @@ export class EazySextractorToolkitModal {
           <div class="ezs-kpi-label">&chi;&sup2;<sub>red</sub></div>
           <div class="ezs-kpi-val">${eazy ? fmtNum(eazy.chi2_red, 2) : '--'}</div>
         </div>
+      `;
+
+    const pzBodyHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Computing EAZY redshift posterior p(z)',
+          cards: [
+            { titleWidth: 44, lineWidths: [90, 80, 72] },
+            { titleWidth: 34, lineWidths: [68], compact: true },
+          ],
+        })
+      : '<canvas role="img" class="ezs-canvas" id="ezs-pz-canvas" data-cursor="crosshair" aria-label="Eazy Sextractor ezs pz plot"></canvas>';
+
+    const sedBodyHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Fitting broadband SED NNLS templates',
+          cards: [
+            { titleWidth: 42, lineWidths: [88, 78, 66] },
+            { titleWidth: 36, lineWidths: [64], compact: true },
+          ],
+        })
+      : '<canvas role="img" class="ezs-canvas" id="ezs-sed-canvas" data-cursor="crosshair" aria-label="Eazy Sextractor ezs SED plot"></canvas>';
+
+    this.bodyEl.innerHTML = `
+      <div class="ezs-controls">
+        <div class="ezs-field">
+          <label for="ezs-preset">Photometry Preset</label>
+          <select id="ezs-preset" data-cursor="pointer">${presetOpts}</select>
+        </div>
+        <div class="ezs-field">
+          <label for="ezs-zmax">z<sub>max</sub></label>
+          <input id="ezs-zmax" type="number" min="2" max="15" step="0.5" value="${this.zMax}">
+        </div>
+        <div class="ezs-field">
+          <label for="ezs-zstep">&Delta;z</label>
+          <input id="ezs-zstep" type="number" min="0.01" max="0.2" step="0.01" value="${this.zStep}">
+        </div>
+        <div class="ezs-field">
+          <label for="ezs-syserr">Template Sys Err</label>
+          <input id="ezs-syserr" type="number" min="0" max="0.2" step="0.01" value="${this.sysErr}">
+        </div>
+        <label class="ezs-check" data-cursor="pointer">
+          <input id="ezs-prior" type="checkbox" data-cursor="pointer"${this.applyPrior ? ' checked' : ''}>
+          <span>Magnitude prior</span>
+        </label>
+        <button type="button" class="ezs-btn" id="ezs-run-btn" data-cursor="pointer">${this.loading ? 'Solving...' : 'Run EAZY'}</button>
       </div>
+      ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
+      <div class="ezs-kpi-grid">${kpiHtml}</div>
       <div class="ezs-plots-2col">
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>Normalized Redshift Posterior p(z)</span>
             <span class="ezs-status" id="ezs-pz-hover">Hover curve to inspect</span>
           </div>
-          <canvas role="img" class="ezs-canvas" id="ezs-pz-canvas" aria-label="Eazy Sextractor ezs pz plot"></canvas>
+          ${pzBodyHtml}
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>Best-Fit Broadband SED (f<sub>&nu;</sub> in &mu;Jy)</span>
             <span class="ezs-status">NNLS Template Combination</span>
           </div>
-          <canvas role="img" class="ezs-canvas" id="ezs-sed-canvas" aria-label="Eazy Sextractor ezs SED plot"></canvas>
+          ${sedBodyHtml}
         </div>
       </div>
     `;
@@ -1462,10 +1495,11 @@ export class EazySextractorToolkitModal {
 
   private renderSextractorTab(): void {
     const sep = this.data?.sextractor ?? null;
+    const isColdLoading = this.loading && !sep;
     const rows = (sep?.sources ?? [])
       .map(
         (s) => `
-      <tr data-src-id="${s.id}" tabindex="0" aria-selected="${this.selectedSourceId === s.id ? 'true' : 'false'}" class="${this.selectedSourceId === s.id ? 'selected' : ''}">
+      <tr data-src-id="${s.id}" data-cursor="pointer" tabindex="0" aria-selected="${this.selectedSourceId === s.id ? 'true' : 'false'}" class="${this.selectedSourceId === s.id ? 'selected' : ''}">
         <td>${s.id}</td>
         <td>${fmtNum(s.x, 1)}, ${fmtNum(s.y, 1)}</td>
         <td>${fmtNum(s.flux_auto, 1)}</td>
@@ -1478,6 +1512,53 @@ export class EazySextractorToolkitModal {
       </tr>`,
       )
       .join('');
+
+    const sepKpiHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Computing SExtractor 2D field summary',
+          className: 'ezs-kpi-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [82, 64], compact: true }],
+        })
+      : `
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Detected Sources</div>
+          <div class="ezs-kpi-val">${sep ? sep.n_detected : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Deblended</div>
+          <div class="ezs-kpi-val">${sep ? sep.n_deblended : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Global Sky Back</div>
+          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_back, 2) : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Global Sky RMS</div>
+          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_rms, 3) : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Mesh Grid</div>
+          <div class="ezs-kpi-val">${sep ? `${sep.mesh_nx}x${sep.mesh_ny}` : '--'}</div>
+        </div>
+      `;
+
+    const fieldBodyHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Extracting 2D SExtractor source field',
+          cards: [
+            { titleWidth: 44, lineWidths: [92, 84, 76] },
+            { titleWidth: 36, lineWidths: [68], compact: true },
+          ],
+        })
+      : '<canvas role="img" class="ezs-canvas-sq" id="ezs-field-canvas" data-cursor="crosshair" aria-label="Eazy Sextractor ezs field plot"></canvas>';
+
+    const catalogRowsHtml = isColdLoading
+      ? `<tr><td colspan="9">${renderSkeletonLines({
+          label: 'Loading SExtractor source catalog',
+          widths: [90, 82, 74, 66],
+          compact: true,
+        })}</td></tr>`
+      : rows || '<tr><td colspan="9" style="text-align:center">No sources</td></tr>';
 
     this.bodyEl.innerHTML = `
       <div class="ezs-controls">
@@ -1503,44 +1584,23 @@ export class EazySextractorToolkitModal {
         </div>
         <div class="ezs-field">
           <label for="ezs-view">Layer</label>
-          <select id="ezs-view">
+          <select id="ezs-view" data-cursor="pointer">
             <option value="sub"${this.sepViewMode === 'sub' ? ' selected' : ''}>Bkg-Subtracted</option>
             <option value="raw"${this.sepViewMode === 'raw' ? ' selected' : ''}>Raw Field</option>
             <option value="segmap"${this.sepViewMode === 'segmap' ? ' selected' : ''}>Segmentation Map</option>
           </select>
         </div>
-        <button type="button" class="ezs-btn" id="ezs-sep-run">${this.loading ? 'Extracting...' : 'Extract Sources'}</button>
+        <button type="button" class="ezs-btn" id="ezs-sep-run" data-cursor="pointer">${this.loading ? 'Extracting...' : 'Extract Sources'}</button>
       </div>
       ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
-      <div class="ezs-kpi-grid">
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Detected Sources</div>
-          <div class="ezs-kpi-val">${sep ? sep.n_detected : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Deblended</div>
-          <div class="ezs-kpi-val">${sep ? sep.n_deblended : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Global Sky Back</div>
-          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_back, 2) : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Global Sky RMS</div>
-          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_rms, 3) : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Mesh Grid</div>
-          <div class="ezs-kpi-val">${sep ? `${sep.mesh_nx}x${sep.mesh_ny}` : '--'}</div>
-        </div>
-      </div>
+      <div class="ezs-kpi-grid">${sepKpiHtml}</div>
       <div class="ezs-plots-2col">
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>2D Field + Kron Aperture Overlay</span>
             <span class="ezs-status">Cyan: isolated | Amber: deblended</span>
           </div>
-          <canvas role="img" class="ezs-canvas-sq" id="ezs-field-canvas" aria-label="Eazy Sextractor ezs field plot"></canvas>
+          ${fieldBodyHtml}
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">
@@ -1562,7 +1622,7 @@ export class EazySextractorToolkitModal {
                   <th>Flag</th>
                 </tr>
               </thead>
-              <tbody>${rows || '<tr><td colspan="9" style="text-align:center">No sources</td></tr>'}</tbody>
+              <tbody>${catalogRowsHtml}</tbody>
             </table>
           </div>
         </div>
@@ -1644,10 +1704,11 @@ export class EazySextractorToolkitModal {
     const activeMeta = docs.find((d) => d.id === this.activeExportDoc) ?? docs[0];
     const content = exp ? exp[this.activeExportDoc] : 'Run pipeline to generate canonical configs.';
 
+    const isColdLoading = this.loading && !exp;
     const btns = docs
       .map(
         (d) =>
-          `<button type="button" class="ezs-btn ${d.id === this.activeExportDoc ? '' : 'ezs-btn-sec'}" data-doc="${d.id}">${escapeHtml(d.label)}</button>`,
+          `<button type="button" class="ezs-btn ${d.id === this.activeExportDoc ? '' : 'ezs-btn-sec'}" data-doc="${d.id}" data-cursor="pointer">${escapeHtml(d.label)}</button>`,
       )
       .join('');
 
@@ -1686,15 +1747,23 @@ export class EazySextractorToolkitModal {
       ${fallbackNoticeHtml}
       <div class="ezs-controls">
         ${btns}
-        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-copy-btn" ${disabledAttr}>Copy</button>
-        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-dl-btn" ${disabledAttr}>Download ${escapeHtml(activeMeta.filename)}</button>
+        <button type="button" class="ezs-btn ezs-btn-sec" data-cursor="pointer" id="ezs-copy-btn" ${disabledAttr}>Copy</button>
+        <button type="button" class="ezs-btn ezs-btn-sec" data-cursor="pointer" id="ezs-dl-btn" ${disabledAttr}>Download ${escapeHtml(activeMeta.filename)}</button>
       </div>
       <div class="ezs-card">
         <div class="ezs-card-head">
           <span>${escapeHtml(activeMeta.label)}</span>
           <span class="ezs-status">${escapeHtml(activeMeta.filename)}</span>
         </div>
-        <pre class="ezs-code">${escapeHtml(content)}</pre>
+        ${
+          isColdLoading
+            ? renderSkeletonLines({
+                label: 'Generating EAZY and SExtractor export configs',
+                widths: [72, 92, 84, 68],
+                includeTitle: true,
+              })
+            : `<pre class="ezs-code">${escapeHtml(content)}</pre>`
+        }
       </div>
     `;
 
