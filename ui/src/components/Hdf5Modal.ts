@@ -29,6 +29,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { formatSimCodeLabel, resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 interface FsEntry {
   name: string;
   path: string;
@@ -1245,7 +1246,7 @@ export class Hdf5Modal {
           <div class="hdf5-fs-header">
             <div class="hdf5-fs-title-wrap">
               <span class="hdf5-fs-title">Browse Local Simulations</span>
-              <span class="mono hdf5-fs-count" data-slot="fs-count">Loading…</span>
+              <span class="mono hdf5-fs-count" data-slot="fs-count">Scanning…</span>
             </div>
             <div class="hdf5-fs-toolbar">
               <span class="hdf5-fs-toolbar" data-slot="fs-shortcuts"></span>
@@ -1269,7 +1270,14 @@ export class Hdf5Modal {
             <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir">…</span>
           </div>
           <div class="hdf5-fs-list" data-slot="fs-entries" role="list" aria-label="Local directories, snapdirs, HDF5, FITS, and NPZ files">
-            <div class="hdf5-fs-empty">Scanning local filesystem…</div>
+            ${renderSkeletonCardStack({
+              label: 'Scanning local simulations',
+              cards: [
+                { titleWidth: 46, lineWidths: [74], compact: true },
+                { titleWidth: 38, lineWidths: [66], compact: true },
+                { titleWidth: 54, lineWidths: [60], compact: true },
+              ],
+            })}
           </div>
         </div>
 
@@ -1589,6 +1597,16 @@ export class Hdf5Modal {
   private async browseDir(dir?: string): Promise<void> {
     const reqId = ++this.browseReqId;
     this.fsCountEl.textContent = 'Scanning…';
+    if (!this.fsEntriesEl.querySelector('.hdf5-fs-row') || (dir && dir !== this.currentDir)) {
+      this.fsEntriesEl.innerHTML = renderSkeletonCardStack({
+        label: 'Scanning local simulations',
+        cards: [
+          { titleWidth: 46, lineWidths: [74], compact: true },
+          { titleWidth: 38, lineWidths: [66], compact: true },
+          { titleWidth: 54, lineWidths: [60], compact: true },
+        ],
+      });
+    }
     const query = dir ? `?dir=${encodeURIComponent(dir)}` : '';
 
     try {
@@ -1844,6 +1862,11 @@ export class Hdf5Modal {
         <span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span>
         <span class="sim-meta-pill mono">POST /api/simulation/inspect</span>
       </div>
+      ${renderSkeletonLines({
+        label: `Inspecting ${basenameOf(path)}`,
+        widths: [56, 82, 68],
+        compact: true,
+      })}
     `;
 
     try {
@@ -2455,7 +2478,14 @@ export class Hdf5Modal {
     this.catInspectCardEl.hidden = false;
     this.catInspectCardEl.classList.remove('is-error');
     this.catInspectCardEl.classList.add('is-loading');
-    this.catInspectCardEl.innerHTML = `<div class="sim-inspect-top"><span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span></div>`;
+    this.catInspectCardEl.innerHTML = `
+      <div class="sim-inspect-top"><span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span></div>
+      ${renderSkeletonLines({
+        label: `Inspecting catalog ${basenameOf(path)}`,
+        widths: [52, 78],
+        compact: true,
+      })}
+    `;
     try {
       const info = await inspectCatalogPath(path);
       this.renderCatalogInspectCard(info);

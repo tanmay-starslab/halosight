@@ -23,6 +23,7 @@ import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { isPtyShellTarget } from '../lib/shortcutKeys';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { createSkeletonCardStackElement } from '../lib/skeletonMarkup';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { isSlurmTargetedNode, type DagNodeHandoffTarget } from './AstroOrcaPanel';
 import type { FloatingWindowManager } from './FloatingWindowManager';
@@ -904,6 +905,7 @@ export class AgentDashboardModal {
   private activeTab: AgentDashboardTab = 'tasks';
   private openerEl: HTMLElement | null = null;
   private loading = false;
+  private hasLoadedOnce = false;
   private errorBanner = '';
   private expandedArtifactId: string | null = null;
   private expandedSkillId: string | null = null;
@@ -1327,6 +1329,9 @@ export class AgentDashboardModal {
     this.el.hidden = false;
     this.el.classList.add('open');
     (this.focusTrap ??= new ModalFocusTrap(this.dialogEl)).activate({ focusFirst: false });
+    if (!this.hasLoadedOnce) {
+      this.loading = true;
+    }
     this.renderNav();
     this.renderBody();
     void this.refreshAll();
@@ -1734,6 +1739,7 @@ export class AgentDashboardModal {
     } finally {
       if (isCurrent()) {
         this.loading = false;
+        this.hasLoadedOnce = true;
         if (this.openState) {
           this.updateStatusBanner();
           this.renderNav();
@@ -1741,6 +1747,10 @@ export class AgentDashboardModal {
         }
       }
     }
+  }
+
+  private isColdLoading(): boolean {
+    return this.loading && !this.hasLoadedOnce;
   }
 
   private countForTab(tab: AgentDashboardTab): number {
@@ -2468,10 +2478,22 @@ export class AgentDashboardModal {
     list.className = 'agent-ws-list';
 
     if (this.tasks.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'agent-ws-empty';
-      empty.textContent = 'No tracked tasks yet. Start a task above or launch a skill.';
-      list.append(empty);
+      if (this.isColdLoading()) {
+        list.append(
+          createSkeletonCardStackElement({
+            label: 'Loading agent tasks',
+            cards: [
+              { titleWidth: 46, lineWidths: [82, 54] },
+              { titleWidth: 38, lineWidths: [74, 48] },
+            ],
+          }),
+        );
+      } else {
+        const empty = document.createElement('div');
+        empty.className = 'agent-ws-empty';
+        empty.textContent = 'No tracked tasks yet. Start a task above or launch a skill.';
+        list.append(empty);
+      }
     } else {
       for (const task of [...this.tasks].reverse()) {
         const card = document.createElement('article');
@@ -2583,10 +2605,22 @@ export class AgentDashboardModal {
     list.className = 'agent-ws-list';
 
     if (this.artifacts.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'agent-ws-empty';
-      empty.textContent = 'No versioned artifacts stored yet.';
-      list.append(empty);
+      if (this.isColdLoading()) {
+        list.append(
+          createSkeletonCardStackElement({
+            label: 'Loading versioned artifacts',
+            cards: [
+              { titleWidth: 44, lineWidths: [72] },
+              { titleWidth: 36, lineWidths: [64] },
+            ],
+          }),
+        );
+      } else {
+        const empty = document.createElement('div');
+        empty.className = 'agent-ws-empty';
+        empty.textContent = 'No versioned artifacts stored yet.';
+        list.append(empty);
+      }
     } else {
       for (const art of [...this.artifacts].reverse()) {
         const expanded = this.expandedArtifactId === art.id;
@@ -2633,6 +2667,19 @@ export class AgentDashboardModal {
 
     const list = document.createElement('div');
     list.className = 'agent-ws-list';
+
+    if (this.skills.length === 0 && this.isColdLoading()) {
+      list.append(
+        createSkeletonCardStackElement({
+          label: 'Loading agent skills',
+          cards: [
+            { titleWidth: 42, lineWidths: [78, 52] },
+            { titleWidth: 34, lineWidths: [70, 46] },
+            { titleWidth: 48, lineWidths: [66] },
+          ],
+        }),
+      );
+    }
 
     for (const skill of this.skills) {
       const expanded = this.expandedSkillId === skill.id;
@@ -2721,6 +2768,18 @@ export class AgentDashboardModal {
   private renderAutomationsPane(): void {
     const list = document.createElement('div');
     list.className = 'agent-ws-list';
+
+    if (this.automations.length === 0 && this.isColdLoading()) {
+      list.append(
+        createSkeletonCardStackElement({
+          label: 'Loading automations',
+          cards: [
+            { titleWidth: 46, lineWidths: [76] },
+            { titleWidth: 38, lineWidths: [68] },
+          ],
+        }),
+      );
+    }
 
     for (const auto of this.automations) {
       const card = document.createElement('article');
@@ -3191,6 +3250,18 @@ export class AgentDashboardModal {
 
     const list = document.createElement('div');
     list.className = 'agent-ws-list';
+    if (!this.manifest && this.isColdLoading()) {
+      list.append(
+        createSkeletonCardStackElement({
+          label: 'Loading CGS tool manifest',
+          cards: [
+            { titleWidth: 44, lineWidths: [80] },
+            { titleWidth: 36, lineWidths: [72] },
+            { titleWidth: 50, lineWidths: [64] },
+          ],
+        }),
+      );
+    }
     for (const tool of this.manifest?.tools ?? []) {
       const allowed = isAiToolAllowed(tool.name, this.toolAllowlist);
       const card = document.createElement('article');
