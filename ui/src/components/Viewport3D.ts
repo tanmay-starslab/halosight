@@ -2131,7 +2131,6 @@ export class Viewport3D {
   }
 
   private syncLiveStateAfterReady(): void {
-    this.attachIframeInteractionBridge();
     const state = store.get();
     this.lastSentLayers = state.layers;
     this.post({ type: 'cgs-set-theme', theme: state.theme });
@@ -2280,6 +2279,7 @@ export class Viewport3D {
         ...this.fpsGovernor.getDirective(),
       });
     }
+    this.attachIframeInteractionBridge();
     if (this.pendingRenderStudio) {
       const syncedStudio: RenderStudioState = {
         ...this.pendingRenderStudio,
