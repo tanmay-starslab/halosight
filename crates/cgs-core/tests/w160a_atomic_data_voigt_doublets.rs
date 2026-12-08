@@ -98,7 +98,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 1550.7810,
         f_osc: 0.09475,
         gamma_s: 2.628e8,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: true,
     },
     // --- O VI 1032/1038 Li-like doublet (Morton 2003) ---
@@ -119,7 +119,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 1037.6167,
         f_osc: 0.06580,
         gamma_s: 4.076e8,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: true,
     },
     // --- Mg II 2796/2803 Na-like doublet (Morton 2003) ---
@@ -140,7 +140,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 2803.5315,
         f_osc: 0.3058,
         gamma_s: 2.595e8,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: true,
     },
     // --- Si IV 1393/1402 Na-like doublet (Morton 2003) ---
@@ -161,7 +161,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 1402.7729,
         f_osc: 0.2540,
         gamma_s: 8.62e8,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: true,
     },
     // --- N V 1238/1242 Li-like doublet (Morton 2003) ---
@@ -182,7 +182,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 1242.8040,
         f_osc: 0.07770,
         gamma_s: 3.37e8,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: true,
     },
     // --- Si II multiplet (Morton 2003 Table 2; multi-branch decays to 2P^o_{1/2,3/2}) ---
@@ -203,7 +203,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 1193.2897,
         f_osc: 0.582,
         gamma_s: 4.08e9,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: false,
     },
     AtomicRef {
@@ -223,7 +223,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 1526.7070,
         f_osc: 0.133,
         gamma_s: 1.13e9,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: false,
     },
     AtomicRef {
@@ -265,7 +265,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         lambda_rest_a: 1036.3367,
         f_osc: 0.1180,
         gamma_s: 2.20e9,
-        gl_over_gu: 2.0 / 2.0,
+        gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: false,
     },
     // --- C III 977 (Morton 2003) ---
@@ -370,8 +370,7 @@ fn quantum_einstein_a_and_multibranch_damping_invariants() {
     // Also verify Si II 1304.3702 in linetools_toolkit (multi-branch decay to 2P^o_{1/2,3/2}).
     let siii_1304 = find_transition_by_id("SiII 1304").expect("SiII 1304 in linetools catalog");
     let a_1304 = EIGHT_PI2_E2_OVER_MEC_A2_S / (siii_1304.lambda_rest_a * siii_1304.lambda_rest_a)
-        * (2.0 / 2.0)
-        * siii_1304.f_osc;
+        * siii_1304.f_osc; // g_l / g_u = 2 / 2 = 1
     assert!(
         (siii_1304.gamma_s_inv - 1.01e9).abs() / 1.01e9 < 0.02,
         "SiII 1304 gamma_s_inv={:.3e} must match Morton (2003) 1.01e9 s^-1",
