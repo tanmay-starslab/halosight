@@ -9,6 +9,7 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type FrbTabId = 'macquart' | 'halo' | 'partition' | 'catalog';
 
 interface MacquartCurvePoint {
@@ -323,6 +324,7 @@ function ensureStyles(): void {
     .frb-tab-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
       padding: 3px 9px;
       border-radius: 5px;
       color: var(--text-secondary);
@@ -354,6 +356,8 @@ function ensureStyles(): void {
     .frb-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
+      min-width: 24px;
       padding: 4px 8px;
       border-radius: 6px;
       border: 1px solid var(--border-hairline);
@@ -361,6 +365,7 @@ function ensureStyles(): void {
       color: var(--text-secondary);
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 4px;
       white-space: nowrap;
       cursor: pointer;
@@ -569,6 +574,18 @@ function ensureStyles(): void {
       height: 100%;
       display: block;
     }
+    .frb-loading-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      pointer-events: none;
+    }
+    .frb-loading-overlay[hidden] {
+      display: none !important;
+    }
     .frb-chip-row {
       display: flex;
       align-items: center;
@@ -578,6 +595,7 @@ function ensureStyles(): void {
     .frb-chip {
       font-size: 10px;
       font-weight: 600;
+      min-height: 24px;
       padding: 2px 7px;
       border-radius: 999px;
       border: 1px solid var(--border-hairline);
@@ -865,20 +883,20 @@ export class FrbTomographyModal {
           </div>
           <div class="frb-header-right">
             <div class="frb-tabs" role="tablist" aria-label="FRB Tomography Lab Views">
-              <button type="button" class="frb-tab-btn active" role="tab" tabindex="0" data-tab="macquart"
+              <button type="button" class="frb-tab-btn active" role="tab" tabindex="0" data-tab="macquart" data-cursor="pointer"
                 data-tip-title="Macquart Relation"
                 data-tip="Extragalactic DM vs redshift with exact Planck18 cosmic dispersion PDF scatter bands.">1. Macquart</button>
-              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="halo"
+              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="halo" data-cursor="pointer"
                 data-tip-title="CGM Halo Excess and Feedback"
                 data-tip="Ray-traced active snapshot DM(halo)(ρ/R₂₀₀) vs No-Feedback, mNFW, TNG, FIRE-2, and SIMBA-Jet.">2. CGM Halo</button>
-              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="partition"
+              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="partition" data-cursor="pointer"
                 data-tip-title="Cosmic Baryon Partition"
                 data-tip="2D Bayesian posterior over (f_IGM, f_CGM) with FLIMFLAM DR1 and Connor+25 constraints.">3. Baryon Partition</button>
-              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="catalog"
+              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="catalog" data-cursor="pointer"
                 data-tip-title="Localized FRBs and RM / Scattering"
                 data-tip="Filterable benchmark catalog with Faraday RM vs DM, turbulent scattering vs frequency, and CSV/LaTeX/BibTeX export.">4. Catalog &amp; RM</button>
             </div>
-            <button type="button" class="frb-btn" data-action="close" aria-label="Close FRB Tomography Lab"
+            <button type="button" class="frb-btn" data-action="close" data-cursor="pointer" aria-label="Close FRB Tomography Lab"
               data-tip-title="Close Lab" data-tip="Dismiss FRB Tomography Lab (Escape).">
               ${iconSvg('close', 12)}
             </button>
@@ -890,26 +908,26 @@ export class FrbTomographyModal {
           <div class="frb-controls">
             <label class="frb-slider" data-tip-title="Diffuse Baryon Fraction" data-tip="Total diffuse ionized baryon fraction f_d = f_IGM + f_CGM (Planck18 fiducial 0.83).">
               <span>${formatMathHtml('$f_d$')}</span>
-              <input type="range" min="0.45" max="0.96" step="0.01" value="${this.fD}" data-slider="f_d" />
+              <input type="range" min="0.45" max="0.96" step="0.01" value="${this.fD}" data-slider="f_d" data-cursor="pointer" />
               <span class="frb-mono" data-val="f_d">${this.fD.toFixed(2)}</span>
             </label>
             <label class="frb-slider" data-tip-title="Feedback Fluctuation Parameter F" data-tip="Macquart scatter sigma_DM = F / sqrt(z); larger F implies stronger halo clumping / weaker AGN expulsion.">
               <span>${formatMathHtml('$F$')}</span>
-              <input type="range" min="0.06" max="0.60" step="0.01" value="${this.fFeedback}" data-slider="f_feedback" />
+              <input type="range" min="0.06" max="0.60" step="0.01" value="${this.fFeedback}" data-slider="f_feedback" data-cursor="pointer" />
               <span class="frb-mono" data-val="f_feedback" role="status" aria-live="polite">${this.fFeedback.toFixed(2)}</span>
             </label>
             <label class="frb-slider" data-tip-title="Rest-Frame Host DM" data-tip="Median host-galaxy rest-frame dispersion measure divided by (1 + z) in observer frame.">
               <span>${formatMathHtml('$\\mathrm{DM}_{\\rm host}$')}</span>
-              <input type="range" min="0" max="280" step="5" value="${this.dmHostRest}" data-slider="dm_host" />
+              <input type="range" min="0" max="280" step="5" value="${this.dmHostRest}" data-slider="dm_host" data-cursor="pointer" />
               <span class="frb-mono" data-val="dm_host">${this.dmHostRest.toFixed(0)}</span>
             </label>
           </div>
           <div class="frb-chip-row" data-slot="macquart-surveys">
-            <button type="button" class="frb-chip active" data-survey="ALL">All Surveys</button>
-            <button type="button" class="frb-chip" data-survey="Macquart+20">Macquart+20</button>
-            <button type="button" class="frb-chip" data-survey="FLIMFLAM DR1">FLIMFLAM DR1</button>
-            <button type="button" class="frb-chip" data-survey="DSA-110">DSA-110</button>
-            <button type="button" class="frb-chip" data-survey="ASKAP/CRAFT">CRAFT</button>
+            <button type="button" class="frb-chip active" data-survey="ALL" data-cursor="pointer">All Surveys</button>
+            <button type="button" class="frb-chip" data-survey="Macquart+20" data-cursor="pointer">Macquart+20</button>
+            <button type="button" class="frb-chip" data-survey="FLIMFLAM DR1" data-cursor="pointer">FLIMFLAM DR1</button>
+            <button type="button" class="frb-chip" data-survey="DSA-110" data-cursor="pointer">DSA-110</button>
+            <button type="button" class="frb-chip" data-survey="ASKAP/CRAFT" data-cursor="pointer">CRAFT</button>
           </div>
         </div>
 
@@ -918,22 +936,22 @@ export class FrbTomographyModal {
           <div class="frb-controls">
             <label class="frb-slider" data-tip-title="Halo Virial Mass" data-tip="log₁₀(M₂₀₀c / M☉) for analytical feedback models (dwarf CGM to massive clusters).">
               <span>${formatMathHtml('$\\log M_{200c}$')}</span>
-              <input type="range" min="11.2" max="14.8" step="0.1" value="${this.logM200c}" data-slider="log_m200c" />
+              <input type="range" min="11.2" max="14.8" step="0.1" value="${this.logM200c}" data-slider="log_m200c" data-cursor="pointer" />
               <span class="frb-mono" data-val="log_m200c">${this.logM200c.toFixed(1)}</span>
             </label>
             <label class="frb-slider" data-tip-title="Foreground Halo Redshift" data-tip="Redshift z_h of intervening foreground halo (scales DM by 1/(1+z) and RM by 1/(1+z)^2).">
               <span>${formatMathHtml('$z_{\\rm halo}$')}</span>
-              <input type="range" min="0.0" max="1.2" step="0.05" value="${this.zHalo}" data-slider="z_halo" />
+              <input type="range" min="0.0" max="1.2" step="0.05" value="${this.zHalo}" data-slider="z_halo" data-cursor="pointer" />
               <span class="frb-mono" data-val="z_halo">${this.zHalo.toFixed(2)}</span>
             </label>
             <label class="frb-slider" data-tip-title="Observing Frequency" data-tip="Radio frequency for turbulent scattering tau_sc(nu) proportional to SM^(6/5) nu^(-4.4).">
               <span>${formatMathHtml('$\\nu$')} [GHz]</span>
-              <input type="range" min="0.4" max="2.0" step="0.1" value="${this.freqGhz}" data-slider="freq_ghz" />
+              <input type="range" min="0.4" max="2.0" step="0.1" value="${this.freqGhz}" data-slider="freq_ghz" data-cursor="pointer" />
               <span class="frb-mono" data-val="freq_ghz">${this.freqGhz.toFixed(1)}</span>
             </label>
           </div>
           <div class="frb-controls">
-            <button type="button" class="frb-btn" data-action="refresh-halo"
+            <button type="button" class="frb-btn" data-action="refresh-halo" data-cursor="pointer"
               data-tip-title="Re-Raytrace Snapshot" data-tip="Re-integrate free-electron chords across the currently loaded 3D snapshot.">
               ${iconSvg('refresh', 12)}<span>Re-Trace Active Snapshot</span>
             </button>
@@ -946,11 +964,11 @@ export class FrbTomographyModal {
             <span class="frb-slider">Planck18 ${formatMathHtml('$\\Omega_b = 0.0493$')}, ${formatMathHtml('$H_0 = 67.4$')} km s<sup>−1</sup> Mpc<sup>−1</sup> | Bayesian 2D Grid over (${formatMathHtml('$f_{\\rm IGM}$')}, ${formatMathHtml('$f_{\\rm CGM}$')})</span>
           </div>
           <div class="frb-controls">
-            <button type="button" class="frb-btn" data-action="export-latex"
+            <button type="button" class="frb-btn" data-action="export-latex" data-cursor="pointer"
               data-tip-title="Export ApJ LaTeX Table" data-tip="Download ApJ deluxetable with baryon partition and localized FRB sightlines.">
               ${iconSvg('download', 12)}<span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="frb-btn" data-action="copy-bibtex"
+            <button type="button" class="frb-btn" data-action="copy-bibtex" data-cursor="pointer"
               data-tip-title="Copy BibTeX Citations" data-tip="Copy Macquart+20, FLIMFLAM DR1, Connor+25, Prochaska+19, and Ryder+23 BibTeX entries.">
               ${iconSvg('file', 12)}<span>Copy BibTeX</span>
             </button>
@@ -961,21 +979,21 @@ export class FrbTomographyModal {
         <div class="frb-subbar frb-hidden" data-subbar="catalog">
           <div class="frb-controls">
             <input type="text" class="frb-search-input" data-input="catalog-search" placeholder="Filter FRB name or reference..." aria-label="Search localized FRBs" />
-            <label class="frb-slider" style="cursor:pointer;">
-              <input type="checkbox" data-check="fg-only" />
+            <label class="frb-slider" data-cursor="pointer">
+              <input type="checkbox" data-check="fg-only" data-cursor="pointer" />
               <span>Foreground Halo Mapped Only</span>
             </label>
           </div>
           <div class="frb-controls">
-            <button type="button" class="frb-btn" data-action="export-csv"
+            <button type="button" class="frb-btn" data-action="export-csv" data-cursor="pointer"
               data-tip-title="Download CSV" data-tip="Download full localized FRB tomography catalog with model Macquart DM column.">
               ${iconSvg('download', 12)}<span>Export CSV</span>
             </button>
-            <button type="button" class="frb-btn" data-action="export-latex"
+            <button type="button" class="frb-btn" data-action="export-latex" data-cursor="pointer"
               data-tip-title="Download ApJ LaTeX" data-tip="Download ApJ deluxetable LaTeX source.">
               ${iconSvg('download', 12)}<span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="frb-btn" data-action="copy-bibtex"
+            <button type="button" class="frb-btn" data-action="copy-bibtex" data-cursor="pointer"
               data-tip-title="Copy BibTeX" data-tip="Copy publication BibTeX block to clipboard.">
               ${iconSvg('file', 12)}<span>Copy BibTeX</span>
             </button>
@@ -986,7 +1004,14 @@ export class FrbTomographyModal {
         <div class="frb-body">
           <!-- Pane 1: Macquart Relation -->
           <div class="frb-col" data-pane="macquart" style="flex:1 1 auto;">
-            <div class="frb-kpi-grid" data-slot="macquart-kpis"></div>
+            <div class="frb-kpi-grid" data-slot="macquart-kpis">
+              <div style="grid-column: 1 / -1;">
+                ${renderSkeletonCardStack({
+                  label: 'Loading Macquart relation KPIs',
+                  cards: [{ titleWidth: 42, lineWidths: [74], compact: true }],
+                })}
+              </div>
+            </div>
             <div class="frb-split">
               <div class="frb-panel">
                 <div class="frb-panel-head">
@@ -994,7 +1019,13 @@ export class FrbTomographyModal {
                   <div class="frb-legend" data-slot="macquart-legend"></div>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas role="img" class="frb-canvas" data-canvas="macquart" aria-label="Frb Tomography macquart plot"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="macquart" data-cursor="crosshair" aria-label="Frb Tomography macquart plot"></canvas>
+                  <div class="frb-loading-overlay" data-slot="macquart-loading">
+                    ${renderSkeletonCardStack({
+                      label: 'Loading Planck18 Macquart relation plot',
+                      cards: [{ titleWidth: 46, lineWidths: [80, 62] }],
+                    })}
+                  </div>
                 </div>
               </div>
               <div class="frb-col">
@@ -1004,7 +1035,7 @@ export class FrbTomographyModal {
                     <span class="frb-mono" data-slot="pdf-norm-pill">∫ P(Δ) dΔ = 1.0000</span>
                   </div>
                   <div class="frb-canvas-wrap">
-                    <canvas role="img" class="frb-canvas" data-canvas="pdf" aria-label="Frb Tomography pdf plot"></canvas>
+                    <canvas role="img" class="frb-canvas" data-canvas="pdf" data-cursor="crosshair" aria-label="Frb Tomography pdf plot"></canvas>
                   </div>
                 </div>
                 <div class="frb-panel" style="flex:1 1 44%;">
@@ -1021,7 +1052,14 @@ export class FrbTomographyModal {
 
           <!-- Pane 2: CGM Halo Profile & Feedback -->
           <div class="frb-col frb-hidden" data-pane="halo" style="flex:1 1 auto;">
-            <div class="frb-kpi-grid" data-slot="halo-kpis"></div>
+            <div class="frb-kpi-grid" data-slot="halo-kpis">
+              <div style="grid-column: 1 / -1;">
+                ${renderSkeletonCardStack({
+                  label: 'Loading CGM halo profile KPIs',
+                  cards: [{ titleWidth: 44, lineWidths: [76], compact: true }],
+                })}
+              </div>
+            </div>
             <div class="frb-split">
               <div class="frb-panel">
                 <div class="frb-panel-head">
@@ -1029,7 +1067,13 @@ export class FrbTomographyModal {
                   <div class="frb-legend" data-slot="halo-legend"></div>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas role="img" class="frb-canvas" data-canvas="halo" aria-label="Frb Tomography halo plot"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="halo" data-cursor="crosshair" aria-label="Frb Tomography halo plot"></canvas>
+                  <div class="frb-loading-overlay" data-slot="halo-loading">
+                    ${renderSkeletonCardStack({
+                      label: 'Loading CGM halo free-electron profile',
+                      cards: [{ titleWidth: 48, lineWidths: [82, 64] }],
+                    })}
+                  </div>
                 </div>
               </div>
               <div class="frb-col">
@@ -1049,7 +1093,16 @@ export class FrbTomographyModal {
                           <th>${formatMathHtml('$1.0\\,R_{200}$')}</th>
                         </tr>
                       </thead>
-                      <tbody data-slot="halo-table-body"></tbody>
+                      <tbody data-slot="halo-table-body">
+                        <tr>
+                          <td colspan="5">
+                            ${renderSkeletonLines({
+                              label: 'Loading CGM feedback regime scorecard',
+                              widths: [70, 84, 58],
+                            })}
+                          </td>
+                        </tr>
+                      </tbody>
                     </table>
                   </div>
                 </div>
@@ -1067,7 +1120,14 @@ export class FrbTomographyModal {
 
           <!-- Pane 3: Cosmic Baryon Partition -->
           <div class="frb-col frb-hidden" data-pane="partition" style="flex:1 1 auto;">
-            <div class="frb-kpi-grid" data-slot="partition-kpis"></div>
+            <div class="frb-kpi-grid" data-slot="partition-kpis">
+              <div style="grid-column: 1 / -1;">
+                ${renderSkeletonCardStack({
+                  label: 'Loading cosmic baryon partition KPIs',
+                  cards: [{ titleWidth: 46, lineWidths: [78], compact: true }],
+                })}
+              </div>
+            </div>
             <div class="frb-split">
               <div class="frb-panel">
                 <div class="frb-panel-head">
@@ -1079,7 +1139,7 @@ export class FrbTomographyModal {
                   </div>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas role="img" class="frb-canvas" data-canvas="posterior" aria-label="Frb Tomography posterior plot"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="posterior" data-cursor="crosshair" aria-label="Frb Tomography posterior plot"></canvas>
                 </div>
               </div>
               <div class="frb-col">
@@ -1088,7 +1148,7 @@ export class FrbTomographyModal {
                     <span class="frb-panel-title">Missing-Baryons Cosmic Census (Planck18)</span>
                   </div>
                   <div class="frb-canvas-wrap">
-                    <canvas role="img" class="frb-canvas" data-canvas="budget" aria-label="Frb Tomography budget plot"></canvas>
+                    <canvas role="img" class="frb-canvas" data-canvas="budget" data-cursor="crosshair" aria-label="Frb Tomography budget plot"></canvas>
                   </div>
                 </div>
                 <div class="frb-panel" style="flex:1 1 46%;">
@@ -1112,7 +1172,7 @@ export class FrbTomographyModal {
                   <span class="frb-mono">${formatMathHtml('$|B_\\parallel| = 1.23\\,\\mathrm{RM}/\\mathrm{DM}$')} [μG]</span>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas role="img" class="frb-canvas" data-canvas="rmdm" aria-label="Frb Tomography rmdm plot"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="rmdm" data-cursor="crosshair" aria-label="Frb Tomography rmdm plot"></canvas>
                 </div>
               </div>
               <div class="frb-panel">
@@ -1121,7 +1181,7 @@ export class FrbTomographyModal {
                   <span class="frb-mono">0.3 to 3.0 GHz</span>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas role="img" class="frb-canvas" data-canvas="scattering" aria-label="Frb Tomography scattering plot"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="scattering" data-cursor="crosshair" aria-label="Frb Tomography scattering plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1146,7 +1206,16 @@ export class FrbTomographyModal {
                       <th>Reference</th>
                     </tr>
                   </thead>
-                  <tbody data-slot="catalog-table-body"></tbody>
+                  <tbody data-slot="catalog-table-body">
+                    <tr>
+                      <td colspan="10">
+                        ${renderSkeletonLines({
+                          label: 'Loading localized FRB benchmark catalog',
+                          widths: [76, 88, 62],
+                        })}
+                      </td>
+                    </tr>
+                  </tbody>
                 </table>
               </div>
             </div>
@@ -1306,6 +1375,11 @@ export class FrbTomographyModal {
     }
   }
 
+  private setOverlayHidden(slot: 'macquart-loading' | 'halo-loading', hidden: boolean): void {
+    const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+    if (el) el.hidden = hidden;
+  }
+
   private async fetchMacquart(): Promise<void> {
     if (this.destroyed) return;
     this.dirtyMacquart = false;
@@ -1313,6 +1387,9 @@ export class FrbTomographyModal {
     const controller = new AbortController();
     this.macquartAbortController = controller;
     const seq = ++this.fetchSeqMacquart;
+    if (!this.macquartData) {
+      this.setOverlayHidden('macquart-loading', false);
+    }
     this.setStatus('Solving Planck18 Macquart relation and 2D (f_IGM, f_CGM) posterior...');
     try {
       const resp = await fetch(`${API_BASE}/api/frb/macquart`, {
@@ -1333,6 +1410,7 @@ export class FrbTomographyModal {
       const data = (await resp.json()) as MacquartAnalysisResult;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       this.macquartData = data;
+      this.setOverlayHidden('macquart-loading', true);
       this.renderMacquartKpis();
       this.renderPartitionKpis();
       this.renderCatalogTable();
@@ -1343,6 +1421,7 @@ export class FrbTomographyModal {
       );
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
+      this.setOverlayHidden('macquart-loading', true);
       this.setStatus(`FRB Macquart request error: ${String(err)}`);
     } finally {
       if (this.macquartAbortController === controller) {
@@ -1358,6 +1437,9 @@ export class FrbTomographyModal {
     const controller = new AbortController();
     this.haloAbortController = controller;
     const seq = ++this.fetchSeqHalo;
+    if (!this.haloData) {
+      this.setOverlayHidden('halo-loading', false);
+    }
     this.setStatus('Ray-tracing free-electron CGM halo profiles across 5 feedback regimes...');
     try {
       const resp = await fetch(`${API_BASE}/api/frb/halo-profile`, {
@@ -1377,6 +1459,7 @@ export class FrbTomographyModal {
       const data = (await resp.json()) as HaloProfileResult;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
       this.haloData = data;
+      this.setOverlayHidden('halo-loading', true);
       this.renderHaloKpisAndTable();
       this.redrawActiveTab();
       this.setStatus(
@@ -1385,6 +1468,7 @@ export class FrbTomographyModal {
       );
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
+      this.setOverlayHidden('halo-loading', true);
       this.setStatus(`FRB halo profile request error: ${String(err)}`);
     } finally {
       if (this.haloAbortController === controller) {
