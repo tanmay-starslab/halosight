@@ -428,7 +428,7 @@ fn is_supported_open_file_path(path: &std::path::Path) -> bool {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
-        Some("fits" | "fit" | "fts" | "hdf5" | "h5" | "cgs1")
+        Some("fits" | "fit" | "fts" | "hdf5" | "h5" | "cgs1" | "cgs-snap")
     )
 }
 

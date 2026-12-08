@@ -70,7 +70,7 @@
         "rank": "Alternate"
       },
       {
-        "ext": ["cgs1"],
+        "ext": ["cgs1", "cgs-snap"],
         "name": "HaloSight Binary Snapshot",
         "description": "HaloSight native binary simulation snapshot",
         "mimeType": "application/x-halosight-cgs1",
