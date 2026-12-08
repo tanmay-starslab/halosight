@@ -10,6 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   McmcSimRealToolsBar,
   type EngineProvenanceMode,
@@ -369,6 +370,7 @@ export class EmceeDynestyToolkitModal {
     if (!this.isOpen) return;
     this.isOpen = false;
     this.cancelPendingWork();
+    this.setColdLoading(false);
     this.detachGlobalListeners();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -475,6 +477,26 @@ export class EmceeDynestyToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-emcee-dynesty-responsive-styles';
       style.textContent = `
+        .emcee-dynesty-dialog .btn-icon { min-width: 28px; min-height: 28px; }
+        .emcee-dynesty-dialog .btn-primary,
+        .emcee-dynesty-dialog .btn-secondary,
+        .emcee-dynesty-main .tablist-bar button[role="tab"],
+        .emcee-dynesty-sidebar .control-select,
+        .emcee-dynesty-sidebar .checkbox-row { min-height: 28px; }
+        .ed-canvas-stage { position: relative; }
+        .ed-plot-skeleton {
+          position: absolute;
+          inset: 8px;
+          z-index: 2;
+          display: flex;
+          align-items: center;
+          padding: 12px;
+          border-radius: 6px;
+          background: var(--bg-canvas, #0d1117);
+        }
+        [data-theme='light'] .ed-plot-skeleton { background: #f7f7f2; }
+        .ed-plot-skeleton[hidden],
+        .ed-kpi-skeleton[hidden] { display: none; }
         @media (max-width: 1024px) {
           .emcee-dynesty-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .emcee-dynesty-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -494,7 +516,7 @@ export class EmceeDynestyToolkitModal {
         </div>
         <div class="emcee-dynesty-header-actions">
           <span class="toolkit-status-pill" data-role="bridge-pill">Analytical Preview</span>
-          <button type="button" class="btn-icon" data-action="close" aria-label="Close Bayesian Studio">&times;</button>
+          <button type="button" class="btn-icon" data-action="close" data-cursor="pointer" aria-label="Close Bayesian Studio">&times;</button>
         </div>
       </div>
       <div data-role="realtools-slot"></div>
@@ -503,7 +525,7 @@ export class EmceeDynestyToolkitModal {
         <aside class="emcee-dynesty-sidebar" aria-label="Sampler and Model Controls">
           <div class="control-section">
             <label class="control-label" for="ed-preset-select">Astrophysics Model</label>
-            <select id="ed-preset-select" class="control-select" data-control="preset">
+            <select id="ed-preset-select" class="control-select" data-control="preset" data-cursor="pointer">
               <option value="exoplanet_rv">Exoplanet Radial Velocity (Keplerian)</option>
               <option value="galaxy_rotation">Galaxy Rotation Curve (NFW + Disk)</option>
               <option value="schechter_lf">Schechter Luminosity Function</option>
@@ -515,19 +537,19 @@ export class EmceeDynestyToolkitModal {
             <div class="control-section-title">emcee Ensemble MCMC</div>
             <label class="slider-row">
               <span>Walkers <strong data-val="nWalkers">24</strong></span>
-              <input type="range" min="12" max="48" step="2" value="24" data-param="nWalkers" />
+              <input type="range" min="12" max="48" step="2" value="24" data-param="nWalkers" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Steps <strong data-val="nSteps">360</strong></span>
-              <input type="range" min="120" max="800" step="40" value="360" data-param="nSteps" />
+              <input type="range" min="120" max="800" step="40" value="360" data-param="nSteps" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Burn-in Fraction <strong data-val="burnInFrac">0.30</strong></span>
-              <input type="range" min="0.10" max="0.55" step="0.05" value="0.30" data-param="burnInFrac" />
+              <input type="range" min="0.10" max="0.55" step="0.05" value="0.30" data-param="burnInFrac" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Stretch Scale a <strong data-val="stretchA">2.00</strong></span>
-              <input type="range" min="1.30" max="3.50" step="0.10" value="2.00" data-param="stretchA" />
+              <input type="range" min="1.30" max="3.50" step="0.10" value="2.00" data-param="stretchA" data-cursor="pointer" />
             </label>
           </div>
 
@@ -535,14 +557,14 @@ export class EmceeDynestyToolkitModal {
             <div class="control-section-title">dynesty Nested Sampling</div>
             <label class="slider-row">
               <span>Live Points <strong data-val="nLive">60</strong></span>
-              <input type="range" min="24" max="140" step="4" value="60" data-param="nLive" />
+              <input type="range" min="24" max="140" step="4" value="60" data-param="nLive" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>dln(Z) Tolerance <strong data-val="dlogzTol">0.10</strong></span>
-              <input type="range" min="0.02" max="0.50" step="0.02" value="0.10" data-param="dlogzTol" />
+              <input type="range" min="0.02" max="0.50" step="0.02" value="0.10" data-param="dlogzTol" data-cursor="pointer" />
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" checked data-param="dynamicNested" />
+            <label class="checkbox-row" data-cursor="pointer">
+              <input type="checkbox" checked data-param="dynamicNested" data-cursor="pointer" />
               <span>Dynamic Nested Refinement</span>
             </label>
           </div>
@@ -551,21 +573,22 @@ export class EmceeDynestyToolkitModal {
             <div class="control-section-title">Mock Observations</div>
             <label class="slider-row">
               <span>Noise Scale <strong data-val="noiseScale">1.00</strong></span>
-              <input type="range" min="0.40" max="2.20" step="0.10" value="1.00" data-param="noiseScale" />
+              <input type="range" min="0.40" max="2.20" step="0.10" value="1.00" data-param="noiseScale" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Data Points <strong data-val="nData">24</strong></span>
-              <input type="range" min="12" max="48" step="2" value="24" data-param="nData" />
+              <input type="range" min="12" max="48" step="2" value="24" data-param="nData" data-cursor="pointer" />
             </label>
           </div>
 
           <div class="control-actions">
-            <button type="button" class="btn-primary" data-action="run">Run Inference</button>
-            <button type="button" class="btn-secondary" data-action="reseed">New Seed</button>
+            <button type="button" class="btn-primary" data-action="run" data-cursor="pointer">Run Inference</button>
+            <button type="button" class="btn-secondary" data-action="reseed" data-cursor="pointer">New Seed</button>
           </div>
         </aside>
 
         <section class="emcee-dynesty-main">
+          <div class="ed-kpi-skeleton" data-role="kpi-skeleton" hidden></div>
           <div class="kpi-strip" data-role="kpi-strip" aria-live="polite">
             <div class="kpi-card">
               <span class="kpi-label">Evidence ln(Z)</span>
@@ -594,29 +617,38 @@ export class EmceeDynestyToolkitModal {
           </div>
 
           <div class="tablist-bar" role="tablist" aria-label="Bayesian Studio Views" data-role="tablist">
-            <button type="button" role="tab" id="ed-tab-corner" aria-selected="true" aria-controls="ed-panel-corner" data-tab="corner" tabindex="0">Corner Posteriors</button>
-            <button type="button" role="tab" id="ed-tab-fit" aria-selected="false" aria-controls="ed-panel-fit" data-tab="fit" tabindex="-1">Model Fit</button>
-            <button type="button" role="tab" id="ed-tab-diagnostics" aria-selected="false" aria-controls="ed-panel-diagnostics" data-tab="diagnostics" tabindex="-1">Chains & Evidence</button>
-            <button type="button" role="tab" id="ed-tab-export" aria-selected="false" aria-controls="ed-panel-export" data-tab="export" tabindex="-1">Python & BibTeX</button>
+            <button type="button" role="tab" id="ed-tab-corner" aria-selected="true" aria-controls="ed-panel-corner" data-tab="corner" data-cursor="pointer" tabindex="0">Corner Posteriors</button>
+            <button type="button" role="tab" id="ed-tab-fit" aria-selected="false" aria-controls="ed-panel-fit" data-tab="fit" data-cursor="pointer" tabindex="-1">Model Fit</button>
+            <button type="button" role="tab" id="ed-tab-diagnostics" aria-selected="false" aria-controls="ed-panel-diagnostics" data-tab="diagnostics" data-cursor="pointer" tabindex="-1">Chains & Evidence</button>
+            <button type="button" role="tab" id="ed-tab-export" aria-selected="false" aria-controls="ed-panel-export" data-tab="export" data-cursor="pointer" tabindex="-1">Python & BibTeX</button>
           </div>
 
           <div class="emcee-dynesty-panels">
             <div id="ed-panel-corner" role="tabpanel" aria-labelledby="ed-tab-corner" data-panel="corner">
-              <canvas role="img" class="studio-canvas" data-canvas="corner" width="680" height="440" aria-label="Emcee Dynesty corner posterior plot"></canvas>
+              <div class="ed-canvas-stage">
+                <div class="ed-plot-skeleton" data-role="corner-skeleton" hidden></div>
+                <canvas role="img" class="studio-canvas" data-canvas="corner" data-cursor="crosshair" width="680" height="440" aria-label="Emcee Dynesty corner posterior plot"></canvas>
+              </div>
               <div class="param-table-wrap" data-role="param-table"></div>
             </div>
             <div id="ed-panel-fit" role="tabpanel" aria-labelledby="ed-tab-fit" data-panel="fit" hidden>
-              <canvas role="img" class="studio-canvas" data-canvas="fit" width="680" height="440" aria-label="Emcee Dynesty fit plot"></canvas>
+              <div class="ed-canvas-stage">
+                <div class="ed-plot-skeleton" data-role="fit-skeleton" hidden></div>
+                <canvas role="img" class="studio-canvas" data-canvas="fit" data-cursor="crosshair" width="680" height="440" aria-label="Emcee Dynesty fit plot"></canvas>
+              </div>
               <div class="evidence-banner" data-role="evidence-banner"></div>
             </div>
             <div id="ed-panel-diagnostics" role="tabpanel" aria-labelledby="ed-tab-diagnostics" data-panel="diagnostics" hidden>
-              <canvas role="img" class="studio-canvas" data-canvas="diagnostics" width="680" height="440" aria-label="Emcee Dynesty diagnostics plot"></canvas>
+              <div class="ed-canvas-stage">
+                <div class="ed-plot-skeleton" data-role="diagnostics-skeleton" hidden></div>
+                <canvas role="img" class="studio-canvas" data-canvas="diagnostics" data-cursor="crosshair" width="680" height="440" aria-label="Emcee Dynesty diagnostics plot"></canvas>
+              </div>
             </div>
             <div id="ed-panel-export" role="tabpanel" aria-labelledby="ed-tab-export" data-panel="export" hidden>
               <div class="export-toolbar">
-                <button type="button" class="btn-secondary" data-action="copy-script">Copy run_emcee_dynesty.py</button>
-                <button type="button" class="btn-secondary" data-action="download-script">Download Script</button>
-                <button type="button" class="btn-secondary" data-action="copy-bibtex">Copy BibTeX</button>
+                <button type="button" class="btn-secondary" data-action="copy-script" data-cursor="pointer">Copy run_emcee_dynesty.py</button>
+                <button type="button" class="btn-secondary" data-action="download-script" data-cursor="pointer">Download Script</button>
+                <button type="button" class="btn-secondary" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
               </div>
               <pre class="code-preview" data-role="script-preview"></pre>
               <pre class="code-preview" data-role="bibtex-preview"></pre>
@@ -1127,8 +1159,79 @@ export class EmceeDynestyToolkitModal {
     ].join('\n');
   }
 
+  private setColdLoading(active: boolean): void {
+    if (!this.dialog) return;
+    const plotConfigs: ReadonlyArray<{ role: string; label: string }> = [
+      { role: 'corner-skeleton', label: 'Running emcee MCMC and dynesty posterior sampling' },
+      { role: 'fit-skeleton', label: 'Computing Bayesian predictive model fit' },
+      { role: 'diagnostics-skeleton', label: 'Computing walker trace and nested evidence diagnostics' },
+    ];
+    for (const cfg of plotConfigs) {
+      const slot = this.dialog.querySelector<HTMLElement>(`[data-role="${cfg.role}"]`);
+      if (!slot) continue;
+      if (active) {
+        slot.hidden = false;
+        slot.innerHTML = renderSkeletonCardStack({
+          label: cfg.label,
+          cards: [
+            { titleWidth: 44, lineWidths: [90, 82, 74] },
+            { titleWidth: 36, lineWidths: [70], compact: true },
+          ],
+        });
+      } else {
+        slot.hidden = true;
+        slot.innerHTML = '';
+      }
+    }
+
+    const kpiSkel = this.dialog.querySelector<HTMLElement>('[data-role="kpi-skeleton"]');
+    const kpiStrip = this.dialog.querySelector<HTMLElement>('[data-role="kpi-strip"]');
+    if (kpiSkel) {
+      if (active) {
+        kpiSkel.hidden = false;
+        kpiSkel.innerHTML = renderSkeletonCardStack({
+          label: 'Computing Bayesian evidence and convergence summary',
+          cards: [{ titleWidth: 46, lineWidths: [84, 68], compact: true }],
+        });
+      } else {
+        kpiSkel.hidden = true;
+        kpiSkel.innerHTML = '';
+      }
+    }
+    if (kpiStrip) {
+      kpiStrip.hidden = active;
+    }
+
+    const tableWrap = this.dialog.querySelector<HTMLElement>('[data-role="param-table"]');
+    if (tableWrap) {
+      if (active) {
+        tableWrap.innerHTML = renderSkeletonLines({
+          label: 'Loading Bayesian parameter posterior table',
+          widths: [88, 76, 68, 60],
+          compact: true,
+        });
+      } else if (tableWrap.innerHTML.includes('cgs-skeleton-stack')) {
+        tableWrap.innerHTML = '';
+      }
+    }
+
+    const banner = this.dialog.querySelector<HTMLElement>('[data-role="evidence-banner"]');
+    if (banner) {
+      if (active) {
+        banner.innerHTML = renderSkeletonLines({
+          label: 'Computing Bayes factor model comparison',
+          widths: [78, 56],
+          compact: true,
+        });
+      } else if (banner.innerHTML.includes('cgs-skeleton-stack')) {
+        banner.innerHTML = '';
+      }
+    }
+  }
+
   private renderUpstreamResults(res: UpstreamRunResponse): void {
     if (!this.dialog || !res.result) return;
+    this.setColdLoading(false);
     const r = res.result;
     const setKpi = (key: string, text: string) => {
       const el = this.dialog?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
@@ -1218,6 +1321,9 @@ export class EmceeDynestyToolkitModal {
     const controller = new AbortController();
     this.runAbort = controller;
     const gen = ++this.runGeneration;
+    if (!this.lastResponse && !this.lastUpstreamResult) {
+      this.setColdLoading(true);
+    }
 
     try {
       const payload = {
@@ -1244,6 +1350,7 @@ export class EmceeDynestyToolkitModal {
       if (!res.ok) {
         const errObj = (await res.json().catch(() => ({}))) as { error?: string };
         if (!this.isOpen || gen !== this.runGeneration) return;
+        this.setColdLoading(false);
         this.opts.onNotify?.(
           'Bayesian inference error',
           errObj.error ?? `emcee/dynesty request failed (HTTP ${res.status})`,
@@ -1260,12 +1367,14 @@ export class EmceeDynestyToolkitModal {
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
       if (!this.isOpen || gen !== this.runGeneration) return;
+      this.setColdLoading(false);
       this.opts.onNotify?.('Bayesian inference error', 'Could not complete emcee/dynesty run');
     }
   }
 
   private renderResults(resp: EmceeDynestyResponse): void {
     if (!this.dialog) return;
+    this.setColdLoading(false);
     const s = resp.summary;
     const setKpi = (key: string, text: string) => {
       const el = this.dialog?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
