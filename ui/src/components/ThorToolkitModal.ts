@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -406,6 +407,8 @@ export class ThorToolkitModal {
         color: var(--text-primary, #f1f5f9);
         border-radius: 8px;
         padding: 6px 11px;
+        min-height: 24px;
+        min-width: 24px;
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
@@ -457,6 +460,7 @@ export class ThorToolkitModal {
       .thor-preset-btn {
         font-size: 11px;
         padding: 5px 9px;
+        min-height: 24px;
         border-radius: 999px;
         border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
         background: transparent;
@@ -581,6 +585,7 @@ export class ThorToolkitModal {
         font-size: 12px;
         font-weight: 600;
         padding: 5px 10px;
+        min-height: 24px;
         border-radius: 7px;
         border: 1px solid transparent;
         background: transparent;
@@ -708,13 +713,13 @@ export class ThorToolkitModal {
           </div></div>
           <div class="thor-header-actions">
             <span class="thor-badge" data-thor-badge data-tooltip="Engine provenance status">Analytical Preview</span>
-            <button type="button" class="thor-btn" data-thor-install style="display:none;" data-tooltip="Install THOR backend package">Install thor</button>
-            <button type="button" class="thor-btn" data-thor-run-upstream style="display:none;" data-tooltip="Execute with real upstream THOR radiative transfer">Run Upstream</button>
-            <button type="button" class="thor-btn" data-thor-export="csv" data-tooltip="Download emergent spectrum and SB(r) profile as CSV">CSV</button>
-            <button type="button" class="thor-btn" data-thor-export="json" data-tooltip="Download full THOR MCRT payload as JSON">JSON</button>
-            <button type="button" class="thor-btn" data-thor-export="python" data-tooltip="Download canonical Python THOR configuration script">Python</button>
-            <button type="button" class="thor-btn" data-thor-popout data-tooltip="Open THOR Studio in a standalone browser window">Pop Out</button>
-            <button type="button" class="thor-btn" data-thor-close data-tooltip="Close THOR Studio (Escape)">Close</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-install style="display:none;" data-tooltip="Install THOR backend package">Install thor</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-run-upstream style="display:none;" data-tooltip="Execute with real upstream THOR radiative transfer">Run Upstream</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-export="csv" data-tooltip="Download emergent spectrum and SB(r) profile as CSV">CSV</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-export="json" data-tooltip="Download full THOR MCRT payload as JSON">JSON</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-export="python" data-tooltip="Download canonical Python THOR configuration script">Python</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-popout data-tooltip="Open THOR Studio in a standalone browser window">Pop Out</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-close data-tooltip="Close THOR Studio (Escape)">Close</button>
           </div>
         </header>
 
@@ -725,14 +730,14 @@ export class ThorToolkitModal {
               <div class="thor-presets" data-thor-presets>
                 ${THOR_PRESET_LABELS.map(
                   (p) =>
-                    `<button type="button" class="thor-preset-btn${p.id === this.req.preset_id ? ' active' : ''}" data-thor-preset="${p.id}" data-tooltip="Load ${escapeHtml(p.label)} preset">${escapeHtml(p.label)}</button>`,
+                    `<button type="button" class="thor-preset-btn${p.id === this.req.preset_id ? ' active' : ''}" data-cursor="pointer" data-thor-preset="${p.id}" data-tooltip="Load ${escapeHtml(p.label)} preset">${escapeHtml(p.label)}</button>`,
                 ).join('')}
               </div>
             </div>
 
             <div class="thor-field">
               <label class="thor-field-row" for="thor-line-select"><span>Resonant Transition</span></label>
-              <select id="thor-line-select" class="thor-select" data-thor-input="line">
+              <select id="thor-line-select" class="thor-select" data-cursor="pointer" data-thor-input="line">
                 <option value="lya">H I Ly-α 1215.67 Å</option>
                 <option value="mgii">Mg II 2796 / 2803 Å Doublet</option>
                 <option value="civ">C IV 1548 / 1551 Å Doublet</option>
@@ -741,7 +746,7 @@ export class ThorToolkitModal {
 
             <div class="thor-field">
               <label class="thor-field-row" for="thor-vprof-select"><span>Velocity Field Profile</span></label>
-              <select id="thor-vprof-select" class="thor-select" data-thor-input="velocity_profile">
+              <select id="thor-vprof-select" class="thor-select" data-cursor="pointer" data-thor-input="velocity_profile">
                 <option value="constant_shell">Constant Expanding / Infalling Shell</option>
                 <option value="linear_hubble">Linear Hubble-like Gradient</option>
                 <option value="beta_wind">Momentum-Driven Beta Wind</option>
@@ -753,7 +758,7 @@ export class ThorToolkitModal {
                 <span>Column Density log₁₀(N / cm⁻²)</span>
                 <span class="thor-field-val" data-thor-val="log10_column_density_cm2">20.00</span>
               </label>
-              <input id="thor-col-density" type="range" class="thor-range" min="12.0" max="21.5" step="0.1" value="20.0" data-thor-input="log10_column_density_cm2" aria-label="Column density log10 N" />
+              <input id="thor-col-density" type="range" class="thor-range" data-cursor="pointer" min="12.0" max="21.5" step="0.1" value="20.0" data-thor-input="log10_column_density_cm2" aria-label="Column density log10 N" />
             </div>
 
             <div class="thor-field">
@@ -761,7 +766,7 @@ export class ThorToolkitModal {
                 <span>Radial Velocity v_exp (km/s)</span>
                 <span class="thor-field-val" data-thor-val="v_exp_kms">+150</span>
               </label>
-              <input id="thor-v-exp" type="range" class="thor-range" min="-600" max="600" step="10" value="150" data-thor-input="v_exp_kms" aria-label="Radial velocity v_exp in km/s" />
+              <input id="thor-v-exp" type="range" class="thor-range" data-cursor="pointer" min="-600" max="600" step="10" value="150" data-thor-input="v_exp_kms" aria-label="Radial velocity v_exp in km/s" />
             </div>
 
             <div class="thor-field">
@@ -769,7 +774,7 @@ export class ThorToolkitModal {
                 <span>Dust Optical Depth τ_dust</span>
                 <span class="thor-field-val" data-thor-val="tau_dust">0.25</span>
               </label>
-              <input id="thor-tau-dust" type="range" class="thor-range" min="0" max="5" step="0.05" value="0.25" data-thor-input="tau_dust" aria-label="Dust optical depth tau_dust" />
+              <input id="thor-tau-dust" type="range" class="thor-range" data-cursor="pointer" min="0" max="5" step="0.05" value="0.25" data-thor-input="tau_dust" aria-label="Dust optical depth tau_dust" />
             </div>
 
             <div class="thor-field">
@@ -777,7 +782,7 @@ export class ThorToolkitModal {
                 <span>Halo Outer Radius R_vir (kpc)</span>
                 <span class="thor-field-val" data-thor-val="r_outer_kpc">100</span>
               </label>
-              <input id="thor-r-outer" type="range" class="thor-range" min="20" max="300" step="5" value="100" data-thor-input="r_outer_kpc" aria-label="Halo outer radius R_vir in kpc" />
+              <input id="thor-r-outer" type="range" class="thor-range" data-cursor="pointer" min="20" max="300" step="5" value="100" data-thor-input="r_outer_kpc" aria-label="Halo outer radius R_vir in kpc" />
             </div>
 
             <div class="thor-field">
@@ -793,7 +798,7 @@ export class ThorToolkitModal {
                 <span>Turbulent Velocity v_turb (km/s)</span>
                 <span class="thor-field-val" data-thor-val="v_turb_kms">15</span>
               </label>
-              <input id="thor-v-turb" type="range" class="thor-range" min="0" max="300" step="5" value="15" data-thor-input="v_turb_kms" aria-label="Turbulent velocity v_turb in km/s" />
+              <input id="thor-v-turb" type="range" class="thor-range" data-cursor="pointer" min="0" max="300" step="5" value="15" data-thor-input="v_turb_kms" aria-label="Turbulent velocity v_turb in km/s" />
             </div>
 
             <div class="thor-field">
@@ -801,7 +806,7 @@ export class ThorToolkitModal {
                 <span>Redshift z</span>
                 <span class="thor-field-val" data-thor-val="redshift">2.00</span>
               </label>
-              <input id="thor-redshift" type="range" class="thor-range" min="0" max="12" step="0.1" value="2.0" data-thor-input="redshift" aria-label="Source redshift z" />
+              <input id="thor-redshift" type="range" class="thor-range" data-cursor="pointer" min="0" max="12" step="0.1" value="2.0" data-thor-input="redshift" aria-label="Source redshift z" />
             </div>
 
             <div class="thor-field">
@@ -809,7 +814,7 @@ export class ThorToolkitModal {
                 <span>Intrinsic Line FWHM (km/s)</span>
                 <span class="thor-field-val" data-thor-val="intrinsic_fwhm_kms">120</span>
               </label>
-              <input id="thor-intrinsic-fwhm" type="range" class="thor-range" min="10" max="600" step="10" value="120" data-thor-input="intrinsic_fwhm_kms" aria-label="Intrinsic line FWHM in km/s" />
+              <input id="thor-intrinsic-fwhm" type="range" class="thor-range" data-cursor="pointer" min="10" max="600" step="10" value="120" data-thor-input="intrinsic_fwhm_kms" aria-label="Intrinsic line FWHM in km/s" />
             </div>
 
             <div class="thor-field">
@@ -817,7 +822,7 @@ export class ThorToolkitModal {
                 <span>Voronoi Halo Cells</span>
                 <span class="thor-field-val" data-thor-val="n_voronoi_cells">256</span>
               </label>
-              <input id="thor-voronoi-cells" type="range" class="thor-range" min="64" max="1024" step="32" value="256" data-thor-input="n_voronoi_cells" aria-label="Voronoi halo cells" />
+              <input id="thor-voronoi-cells" type="range" class="thor-range" data-cursor="pointer" min="64" max="1024" step="32" value="256" data-thor-input="n_voronoi_cells" aria-label="Voronoi halo cells" />
             </div>
 
             <div class="thor-field">
@@ -825,7 +830,7 @@ export class ThorToolkitModal {
                 <span>Photon Packets</span>
                 <span class="thor-field-val" data-thor-val="n_photons">2500</span>
               </label>
-              <input id="thor-n-photons" type="range" class="thor-range" min="500" max="10000" step="250" value="2500" data-thor-input="n_photons" aria-label="Photon packets" />
+              <input id="thor-n-photons" type="range" class="thor-range" data-cursor="pointer" min="500" max="10000" step="250" value="2500" data-thor-input="n_photons" aria-label="Photon packets" />
             </div>
 
             <div class="thor-field">
@@ -833,19 +838,19 @@ export class ThorToolkitModal {
               <input id="thor-seed-input" type="number" class="thor-input" min="0" max="999999" step="1" value="42" data-thor-input="seed" />
             </div>
 
-            <label class="thor-checkbox-row" data-tooltip="Enable Ahn+02 / THOR core-skipping acceleration in optically thick cells">
-              <input type="checkbox" checked data-thor-input="core_skipping" />
+            <label class="thor-checkbox-row" data-cursor="pointer" data-tooltip="Enable Ahn+02 / THOR core-skipping acceleration in optically thick cells">
+              <input type="checkbox" checked data-cursor="pointer" data-thor-input="core_skipping" />
               <span>Enable Core-Skipping Acceleration</span>
             </label>
 
-            <button type="button" class="thor-btn thor-btn-primary" data-thor-run>Run Voronoi MCRT</button>
+            <button type="button" class="thor-btn thor-btn-primary" data-cursor="pointer" data-thor-run>Run Voronoi MCRT</button>
 
             <div class="thor-field">
               <div class="thor-field-row"><span>User Spectrum / Snapshot Data</span></div>
               <input type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-thor-file style="display:none;" aria-label="Upload user THOR spectrum or data file" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="thor-btn" data-thor-upload style="flex:1;" data-tooltip="Upload observed resonant spectrum or halo table (CSV, TSV, JSON, FITS, HDF5)">Upload CSV / FITS / JSON / HDF5</button>
-                <button type="button" class="thor-btn" data-thor-clear-upload style="display:none;">Clear</button>
+                <button type="button" class="thor-btn" data-cursor="pointer" data-thor-upload style="flex:1;" data-tooltip="Upload observed resonant spectrum or halo table (CSV, TSV, JSON, FITS, HDF5)">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="thor-btn" data-cursor="pointer" data-thor-clear-upload style="display:none;">Clear</button>
               </div>
               <div class="thor-field-row" data-thor-upload-status style="font-size:11px;">No user dataset loaded</div>
             </div>
@@ -859,22 +864,22 @@ export class ThorToolkitModal {
               <div class="thor-panel">
                 <h3 class="thor-panel-title">Emergent Resonant Spectrum</h3>
                 <div class="thor-canvas-wrap" data-thor-spec-wrap>
-                  <canvas role="img" data-thor-spec-canvas aria-label="Emergent Resonant Spectrum"></canvas>
+                  <canvas role="img" data-cursor="crosshair" data-thor-spec-canvas aria-label="Emergent Resonant Spectrum"></canvas>
                 </div>
               </div>
               <div class="thor-panel">
                 <h3 class="thor-panel-title">Radial Surface Brightness Profile SB(r)</h3>
                 <div class="thor-canvas-wrap" data-thor-sb-wrap>
-                  <canvas role="img" data-thor-sb-canvas aria-label="Thor diagnostic plot"></canvas>
+                  <canvas role="img" data-cursor="crosshair" data-thor-sb-canvas aria-label="Thor diagnostic plot"></canvas>
                 </div>
               </div>
             </section>
 
             <section class="thor-panel">
               <div class="thor-tabs" role="tablist" aria-label="THOR diagnostics" data-thor-tablist>
-                <button type="button" class="thor-tab active" role="tab" id="thor-tab-summary" aria-selected="true" aria-controls="thor-tabpanel-body" tabindex="0" data-thor-tab="summary">Scattering &amp; Escape Diagnostics</button>
-                <button type="button" class="thor-tab" role="tab" id="thor-tab-voronoi" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-thor-tab="voronoi">Voronoi Mesh Shells</button>
-                <button type="button" class="thor-tab" role="tab" id="thor-tab-script" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-thor-tab="script">Python &amp; BibTeX</button>
+                <button type="button" class="thor-tab active" role="tab" id="thor-tab-summary" aria-selected="true" aria-controls="thor-tabpanel-body" tabindex="0" data-cursor="pointer" data-thor-tab="summary">Scattering &amp; Escape Diagnostics</button>
+                <button type="button" class="thor-tab" role="tab" id="thor-tab-voronoi" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-cursor="pointer" data-thor-tab="voronoi">Voronoi Mesh Shells</button>
+                <button type="button" class="thor-tab" role="tab" id="thor-tab-script" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-cursor="pointer" data-thor-tab="script">Python &amp; BibTeX</button>
               </div>
               <div id="thor-tabpanel-body" role="tabpanel" aria-labelledby="thor-tab-summary" tabindex="0" data-thor-tab-body></div>
             </section>
@@ -1026,6 +1031,36 @@ export class ThorToolkitModal {
       attributeFilter: ['data-theme'],
     });
     this.syncInputsToDom();
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    const kpiContainer = this.el?.querySelector<HTMLElement>('[data-thor-kpis]');
+    if (kpiContainer) {
+      kpiContainer.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading THOR Voronoi MCRT escape and scattering KPIs',
+        cards: [
+          { titleWidth: 44, lineWidths: [80, 62], compact: true },
+          { titleWidth: 38, lineWidths: [74, 56], compact: true },
+        ],
+      })}</div>`;
+    }
+    const tabBody = this.el?.querySelector<HTMLElement>('[data-thor-tab-body]');
+    if (tabBody) {
+      tabBody.innerHTML = renderSkeletonLines({
+        label: 'Loading THOR scattering and Voronoi shell diagnostics',
+        widths: [56, 88, 76, 68],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    const kpiContainer = this.el?.querySelector<HTMLElement>('[data-thor-kpis]');
+    if (kpiContainer) kpiContainer.innerHTML = '';
+    const tabBody = this.el?.querySelector<HTMLElement>('[data-thor-tab-body]');
+    if (tabBody) tabBody.textContent = 'THOR Voronoi MCRT diagnostics unavailable.';
   }
 
   private applyPreset(presetId: string): void {
@@ -1359,6 +1394,9 @@ export class ThorToolkitModal {
       runBtn.disabled = true;
       runBtn.textContent = 'Tracing Photons...';
     }
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/thor/run`, {
@@ -1385,6 +1423,9 @@ export class ThorToolkitModal {
       if (controller.signal.aborted || !this.isOpen) return;
       this.errorMsg = err instanceof Error ? err.message : 'Failed to run THOR MCRT simulation';
       this.renderError();
+      if (!this.result) {
+        this.clearColdSkeletons();
+      }
     } finally {
       if (this.runAbortController === controller) {
         if (runBtn) {

@@ -12,6 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type StellarEvoTabId = 'cmd' | 'tracks' | 'seismo' | 'benchmarks';
 export type GaiaClusterPresetId = 'm67' | 'pleiades' | 'hyades' | '47_tuc' | 'ngc6791';
 export type SeismicTargetId = 'solar' | 'subgiant' | 'rgb' | 'red_clump';
@@ -458,26 +459,26 @@ export class StellarEvoModal {
                 <option value="solar">Main Sequence / Solar</option>
               </select>
             </label>
-            <button type="button" class="stevo-btn" data-action="export-csv" data-tip-title="Export Isochrone CSV" data-tip="Download RFC-4180 CSV of the single-age isochrone with Gaia DR3 photometry and Kepler/TESS asteroseismic parameters.">CSV</button>
-            <button type="button" class="stevo-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing all 5 Gaia DR3 cluster benchmarks and active asteroseismic diagnostics.">ApJ TeX</button>
-            <button type="button" class="stevo-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download 9 verified ADS BibTeX references (Hurley+00, Dotter 2016, Choi+16, Gaia DR2/DR3, Kjeldsen &amp; Bedding 1995, Bedding+11, Mosser+14, Chaplin &amp; Miglio 2013).">BibTeX</button>
-            <button type="button" class="stevo-close-btn" data-action="close" aria-label="Close Stellar Evolution and Asteroseismology Studio">
+            <button type="button" class="stevo-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Isochrone CSV" data-tip="Download RFC-4180 CSV of the single-age isochrone with Gaia DR3 photometry and Kepler/TESS asteroseismic parameters.">CSV</button>
+            <button type="button" class="stevo-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing all 5 Gaia DR3 cluster benchmarks and active asteroseismic diagnostics.">ApJ TeX</button>
+            <button type="button" class="stevo-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download 9 verified ADS BibTeX references (Hurley+00, Dotter 2016, Choi+16, Gaia DR2/DR3, Kjeldsen &amp; Bedding 1995, Bedding+11, Mosser+14, Chaplin &amp; Miglio 2013).">BibTeX</button>
+            <button type="button" class="stevo-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Stellar Evolution and Asteroseismology Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="stevo-tabs" role="tablist" aria-label="Stellar Evolution and Asteroseismology Views">
-          <button type="button" class="stevo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="cmd">
+          <button type="button" class="stevo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="cmd" data-cursor="pointer">
             1. Gaia DR3 CMD &amp; Isochrone Fit
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tracks">
+          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tracks" data-cursor="pointer">
             2. Multi-Mass Evolutionary Tracks
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="seismo">
+          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="seismo" data-cursor="pointer">
             3. Kepler / TESS Asteroseismology
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
+          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
             4. Cluster Benchmarks &amp; Stellar Budget
           </button>
         </nav>
@@ -557,7 +558,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-cmd">M67 | 4.00 Gyr</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas role="img" class="stevo-canvas" data-canvas="cmd" aria-label="Stellar Evo color-magnitude diagram plot"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="cmd" data-cursor="crosshair" aria-label="Stellar Evo color-magnitude diagram plot"></canvas>
                   </div>
                 </div>
 
@@ -567,7 +568,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-hrd">MIST / Hurley+00</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas role="img" class="stevo-canvas" data-canvas="hrd" aria-label="Stellar Evo hrd plot"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="hrd" data-cursor="crosshair" aria-label="Stellar Evo hrd plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -582,7 +583,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-tracks">ZAMS / TO / RGB / RC / WD</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas role="img" class="stevo-canvas" data-canvas="tracks" aria-label="Stellar Evo tracks plot"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="tracks" data-cursor="crosshair" aria-label="Stellar Evo tracks plot"></canvas>
                   </div>
                 </div>
 
@@ -593,7 +594,7 @@ export class StellarEvoModal {
                       <span class="stevo-badge mono" data-slot="badge-evo">1.36 M<sub>⊙</sub></span>
                     </div>
                     <div class="stevo-canvas-wrap stevo-half-wrap">
-                      <canvas role="img" class="stevo-canvas" data-canvas="evolution" aria-label="Stellar Evo evolution plot"></canvas>
+                      <canvas role="img" class="stevo-canvas" data-canvas="evolution" data-cursor="crosshair" aria-label="Stellar Evo evolution plot"></canvas>
                     </div>
                   </div>
 
@@ -603,7 +604,7 @@ export class StellarEvoModal {
                       <span class="stevo-badge mono" data-slot="badge-life">0.15–60 M<sub>⊙</sub></span>
                     </div>
                     <div class="stevo-canvas-wrap stevo-half-wrap">
-                      <canvas role="img" class="stevo-canvas" data-canvas="lifetime" aria-label="Stellar Evo lifetime plot"></canvas>
+                      <canvas role="img" class="stevo-canvas" data-canvas="lifetime" data-cursor="crosshair" aria-label="Stellar Evo lifetime plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -619,7 +620,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-dpi">RGB vs. Red Clump</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas role="img" class="stevo-canvas" data-canvas="dpi" aria-label="Stellar Evo dpi plot"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="dpi" data-cursor="crosshair" aria-label="Stellar Evo dpi plot"></canvas>
                   </div>
                 </div>
 
@@ -629,7 +630,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-psd">Lorentzian + Harvey</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas role="img" class="stevo-canvas" data-canvas="psd" aria-label="Stellar Evo power spectral density plot"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="psd" data-cursor="crosshair" aria-label="Stellar Evo power spectral density plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -704,6 +705,46 @@ export class StellarEvoModal {
     this.lifetimeCanvas = this.el.querySelector('[data-canvas="lifetime"]')!;
     this.dpiCanvas = this.el.querySelector('[data-canvas="dpi"]')!;
     this.psdCanvas = this.el.querySelector('[data-canvas="psd"]')!;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1;">${renderSkeletonCardStack({
+        label: 'Loading stellar evolution and asteroseismology metrics',
+        cards: [
+          { titleWidth: 52, lineWidths: [78], compact: true },
+          { titleWidth: 46, lineWidths: [70], compact: true },
+        ],
+      })}</div>`;
+    }
+    if (this.clusterTableBodyEl) {
+      this.clusterTableBodyEl.innerHTML = `<tr><td colspan="12">${renderSkeletonLines({
+        label: 'Loading Gaia DR3 cluster benchmarks',
+        widths: [64, 86, 54],
+        includeTitle: true,
+      })}</td></tr>`;
+    }
+    if (this.budgetTableBodyEl) {
+      this.budgetTableBodyEl.innerHTML = `<tr><td colspan="4">${renderSkeletonLines({
+        label: 'Loading asteroseismic calibration budget',
+        widths: [58, 82, 48],
+        includeTitle: true,
+      })}</td></tr>`;
+    }
+  }
+
+  private renderColdError(message: string): void {
+    const safeMsg = escapeHtml(message);
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div class="stevo-kpi" style="grid-column:1/-1;" role="alert"><span class="stevo-kpi-label">Stellar Evolution API Error</span><span class="stevo-kpi-sub">${safeMsg}</span></div>`;
+    }
+    if (this.clusterTableBodyEl) {
+      this.clusterTableBodyEl.innerHTML = `<tr><td colspan="12" style="text-align:center;color:var(--text-muted);padding:12px;">Unable to load Gaia DR3 cluster benchmarks: ${safeMsg}</td></tr>`;
+    }
+    if (this.budgetTableBodyEl) {
+      this.budgetTableBodyEl.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:12px;">Unable to load asteroseismic calibration budget: ${safeMsg}</td></tr>`;
+    }
   }
 
   private bindEvents(): void {
@@ -885,6 +926,9 @@ export class StellarEvoModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing…';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     try {
       const promises: Promise<Response>[] = [
         fetch(`${API_BASE}/api/stellar-evo/analyze`, {
@@ -918,6 +962,9 @@ export class StellarEvoModal {
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        this.renderColdError(err instanceof Error ? err.message : String(err));
+      }
       this.opts.onNotify?.('Stellar Evolution API Error', String(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -1026,7 +1073,7 @@ export class StellarEvoModal {
       .map((row) => {
         const active = row.preset_id === d.preset_id ? 'stevo-row-highlight' : '';
         return `
-          <tr class="stevo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
+          <tr class="stevo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td>${escapeHtml(row.cluster_type)}</td>
             <td class="mono">${formatAgeLabel(row.age_gyr)}</td>

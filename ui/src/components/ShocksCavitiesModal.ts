@@ -9,6 +9,7 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type ShocksModalTab = 'shocks' | 'rps' | 'cavities';
 export type ShocksPresetId = 'active' | 'demo_icm_merger' | 'demo_cgm_outflow';
 export type RpsPresetId = 'active' | 'demo_jellyfish';
@@ -847,17 +848,17 @@ export class ShocksCavitiesModal {
           </div>
           <div class="sc-header-right">
             <div class="sc-seg" role="tablist" aria-label="Analysis tabs">
-              <button type="button" class="sc-seg-btn active" role="tab" tabindex="0" data-sc-tab="shocks">3D Shocks</button>
-              <button type="button" class="sc-seg-btn" role="tab" tabindex="-1" data-sc-tab="rps">Jellyfish / RPS</button>
-              <button type="button" class="sc-seg-btn" role="tab" tabindex="-1" data-sc-tab="cavities">X-Ray Cavities</button>
+              <button type="button" class="sc-seg-btn active" role="tab" tabindex="0" data-sc-tab="shocks" data-cursor="pointer">3D Shocks</button>
+              <button type="button" class="sc-seg-btn" role="tab" tabindex="-1" data-sc-tab="rps" data-cursor="pointer">Jellyfish / RPS</button>
+              <button type="button" class="sc-seg-btn" role="tab" tabindex="-1" data-sc-tab="cavities" data-cursor="pointer">X-Ray Cavities</button>
             </div>
-            <button type="button" class="sc-btn" data-action="export-csv" data-tooltip="Download active tab table as CSV">
+            <button type="button" class="sc-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Download active tab table as CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
             </button>
-            <button type="button" class="sc-btn" data-action="export-latex" data-tooltip="Copy ApJ LaTeX deluxetable to clipboard">
+            <button type="button" class="sc-btn" data-action="export-latex" data-cursor="pointer" data-tooltip="Copy ApJ LaTeX deluxetable to clipboard">
               <span>LaTeX</span>
             </button>
-            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn-flat" data-action="close" data-cursor="pointer" aria-label="Close" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -911,9 +912,9 @@ export class ShocksCavitiesModal {
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Shock preset">
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'active' ? 'active' : ''}" data-shocks-preset="active">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" data-shocks-preset="demo_icm_merger">ICM Merger</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" data-shocks-preset="demo_cgm_outflow">CGM Outflow</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'active' ? 'active' : ''}" data-shocks-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" data-shocks-preset="demo_icm_merger" data-cursor="pointer">ICM Merger</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" data-shocks-preset="demo_cgm_outflow" data-cursor="pointer">CGM Outflow</button>
           </div>
           <label class="sc-check-lbl">
             <input type="checkbox" data-shocks-cold ${this.excludeColdIsm ? 'checked' : ''} />
@@ -922,8 +923,8 @@ export class ShocksCavitiesModal {
         </div>
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="2D Shock map mode">
-            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'mach' ? 'active' : ''}" data-shock-map="mach">Mach Map</button>
-            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'ediss' ? 'active' : ''}" data-shock-map="ediss">log10 E_diss</button>
+            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'mach' ? 'active' : ''}" data-shock-map="mach" data-cursor="pointer">Mach Map</button>
+            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'ediss' ? 'active' : ''}" data-shock-map="ediss" data-cursor="pointer">log10 E_diss</button>
           </div>
         </div>
       `;
@@ -954,8 +955,8 @@ export class ShocksCavitiesModal {
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="RPS preset">
-            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'active' ? 'active' : ''}" data-rps-preset="active">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'demo_jellyfish' ? 'active' : ''}" data-rps-preset="demo_jellyfish">Demo Jellyfish</button>
+            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'active' ? 'active' : ''}" data-rps-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'demo_jellyfish' ? 'active' : ''}" data-rps-preset="demo_jellyfish" data-cursor="pointer">Demo Jellyfish</button>
           </div>
           <label class="sc-slider-group">
             <span><i>n</i><sub>env</sub></span>
@@ -969,7 +970,7 @@ export class ShocksCavitiesModal {
           </label>
         </div>
         <div class="sc-controls-row">
-          <button type="button" class="sc-btn" data-rps-reset>Reset Auto Wind</button>
+          <button type="button" class="sc-btn" data-rps-reset data-cursor="pointer">Reset Auto Wind</button>
         </div>
       `;
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-rps-preset]').forEach((b) => {
@@ -1012,8 +1013,8 @@ export class ShocksCavitiesModal {
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Cavity preset">
-            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'active' ? 'active' : ''}" data-cav-preset="active">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" data-cav-preset="demo_cluster_cavities">Cluster Cavities</button>
+            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'active' ? 'active' : ''}" data-cav-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" data-cav-preset="demo_cluster_cavities" data-cursor="pointer">Cluster Cavities</button>
           </div>
           <label class="sc-slider-group">
             <span>Threshold</span>
@@ -1021,8 +1022,8 @@ export class ShocksCavitiesModal {
             <span class="sc-mono-val" data-slot="cav-sigma-val">${this.sigmaThresh.toFixed(1)} sigma</span>
           </label>
           <div class="sc-seg" role="group" aria-label="Residual mode">
-            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'sigma' ? 'active' : ''}" data-cav-res="sigma">Beta Sigma Map</button>
-            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'unsharp' ? 'active' : ''}" data-cav-res="unsharp">Unsharp Mask</button>
+            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'sigma' ? 'active' : ''}" data-cav-res="sigma" data-cursor="pointer">Beta Sigma Map</button>
+            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'unsharp' ? 'active' : ''}" data-cav-res="unsharp" data-cursor="pointer">Unsharp Mask</button>
           </div>
         </div>
         <div class="sc-controls-row">
@@ -1228,7 +1229,14 @@ export class ShocksCavitiesModal {
     if (this.activeTab === 'shocks') {
       const d = this.shocksData;
       if (!d) {
-        this.bodyEl.innerHTML = `<div class="sc-status-banner" role="status" aria-live="polite">Computing 3D Rankine-Hugoniot shock surfaces and Kang+07 dissipation...</div>`;
+        this.bodyEl.innerHTML = renderSkeletonCardStack({
+          label: 'Computing 3D Rankine-Hugoniot shock surfaces and Kang+07 dissipation',
+          cards: [
+            { titleWidth: 46, lineWidths: [82, 66] },
+            { titleWidth: 54, lineWidths: [76, 62] },
+            { titleWidth: 42, lineWidths: [88, 70] },
+          ],
+        });
         return;
       }
       this.sourcePillEl.textContent = d.source_label;
@@ -1262,7 +1270,7 @@ export class ShocksCavitiesModal {
               <span class="sc-panel-meta">${d.elapsed_ms.toFixed(1)} ms</span>
             </div>
             <div class="sc-canvas-wrap">
-              <canvas role="img" class="sc-canvas" data-canvas="shock-spectrum" aria-label="Shocks Cavities shock spectrum plot"></canvas>
+              <canvas role="img" class="sc-canvas" data-canvas="shock-spectrum" data-cursor="crosshair" aria-label="Shocks Cavities shock spectrum plot"></canvas>
             </div>
           </div>
           <div class="sc-panel">
@@ -1271,7 +1279,7 @@ export class ShocksCavitiesModal {
               <span class="sc-panel-meta">&plusmn;${d.half_extent_kpc.toFixed(0)} kpc</span>
             </div>
             <div class="sc-canvas-wrap">
-              <canvas role="img" class="sc-canvas" data-canvas="shock-map" aria-label="Shocks Cavities shock 2D spatial map plot"></canvas>
+              <canvas role="img" class="sc-canvas" data-canvas="shock-map" data-cursor="crosshair" aria-label="Shocks Cavities shock 2D spatial map plot"></canvas>
             </div>
           </div>
         </div>
@@ -1279,7 +1287,14 @@ export class ShocksCavitiesModal {
     } else if (this.activeTab === 'rps') {
       const d = this.rpsData;
       if (!d) {
-        this.bodyEl.innerHTML = `<div class="sc-status-banner" role="status" aria-live="polite">Computing Gunn &amp; Gott (1972) ram-pressure stripping profile...</div>`;
+        this.bodyEl.innerHTML = renderSkeletonCardStack({
+          label: 'Computing Gunn and Gott (1972) ram-pressure stripping profile',
+          cards: [
+            { titleWidth: 48, lineWidths: [80, 64] },
+            { titleWidth: 56, lineWidths: [74, 60] },
+            { titleWidth: 40, lineWidths: [84, 68] },
+          ],
+        });
         return;
       }
       this.sourcePillEl.textContent = d.source_label;
@@ -1332,7 +1347,7 @@ export class ShocksCavitiesModal {
               <span class="sc-panel-meta">${formatMathHtml(`R_strip = ${d.r_strip_kpc.toFixed(2)} kpc`)}</span>
             </div>
             <div class="sc-canvas-wrap">
-              <canvas role="img" class="sc-canvas" data-canvas="rps-profile" aria-label="Shocks Cavities rps profile plot"></canvas>
+              <canvas role="img" class="sc-canvas" data-canvas="rps-profile" data-cursor="crosshair" aria-label="Shocks Cavities rps profile plot"></canvas>
             </div>
           </div>
           <div class="sc-right-col">
@@ -1342,7 +1357,7 @@ export class ShocksCavitiesModal {
                 <span class="sc-panel-meta">offset ${d.tail_offset_kpc.toFixed(1)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
-                <canvas role="img" class="sc-canvas" data-canvas="rps-compass" aria-label="Shocks Cavities rps compass plot"></canvas>
+                <canvas role="img" class="sc-canvas" data-canvas="rps-compass" data-cursor="crosshair" aria-label="Shocks Cavities rps compass plot"></canvas>
               </div>
             </div>
             <div class="sc-table-wrap" style="flex: 0.9 1 0;">
@@ -1365,7 +1380,14 @@ export class ShocksCavitiesModal {
     } else {
       const d = this.cavitiesData;
       if (!d) {
-        this.bodyEl.innerHTML = `<div class="sc-status-banner" role="status" aria-live="polite">Fitting azimuthal beta-model and detecting AGN X-ray cavities...</div>`;
+        this.bodyEl.innerHTML = renderSkeletonCardStack({
+          label: 'Fitting azimuthal beta-model and detecting AGN X-ray cavities',
+          cards: [
+            { titleWidth: 50, lineWidths: [84, 66] },
+            { titleWidth: 44, lineWidths: [76, 58] },
+            { titleWidth: 58, lineWidths: [80, 68] },
+          ],
+        });
         return;
       }
       this.sourcePillEl.textContent = d.source_label;
@@ -1422,7 +1444,7 @@ export class ShocksCavitiesModal {
                 <span class="sc-panel-meta">&plusmn;${d.half_extent_kpc.toFixed(0)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
-                <canvas role="img" class="sc-canvas" data-canvas="cav-raw" aria-label="Shocks Cavities cav raw plot"></canvas>
+                <canvas role="img" class="sc-canvas" data-canvas="cav-raw" data-cursor="crosshair" aria-label="Shocks Cavities cav raw plot"></canvas>
               </div>
             </div>
             <div class="sc-panel">
@@ -1431,7 +1453,7 @@ export class ShocksCavitiesModal {
                 <span class="sc-panel-meta">Cavity contours &lt; &minus;${d.sigma_thresh.toFixed(1)}&sigma;</span>
               </div>
               <div class="sc-canvas-wrap">
-                <canvas role="img" class="sc-canvas" data-canvas="cav-residual" aria-label="Shocks Cavities cav residual plot"></canvas>
+                <canvas role="img" class="sc-canvas" data-canvas="cav-residual" data-cursor="crosshair" aria-label="Shocks Cavities cav residual plot"></canvas>
               </div>
             </div>
           </div>

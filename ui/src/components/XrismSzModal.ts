@@ -12,6 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type XrismSzTabId = 'spectrum' | 'sz_maps' | 'hydrostatic' | 'benchmarks';
 export type XrismPresetId =
   | 'perseus'
@@ -340,6 +341,7 @@ export class XrismSzModal {
   private statusEl!: HTMLElement;
   private presetSelect!: HTMLSelectElement;
   private kpiStripEl!: HTMLElement;
+  private specLoadingEl!: HTMLElement;
   private lineTableBodyEl!: HTMLElement;
   private benchTableBodyEl!: HTMLElement;
 
@@ -446,7 +448,7 @@ export class XrismSzModal {
           <div class="xrism-header-controls">
             <label class="xrism-preset-wrap">
               <span class="xrism-ctrl-label">Cluster</span>
-              <select class="xrism-select" data-slot="preset-select" aria-label="Cluster preset">
+              <select class="xrism-select" data-slot="preset-select" data-cursor="pointer" aria-label="Cluster preset">
                 <option value="perseus">Perseus (XRISM / Hitomi)</option>
                 <option value="a2029">Abell 2029 (XRISM PV)</option>
                 <option value="coma">Coma (A1656 / XRISM)</option>
@@ -455,29 +457,29 @@ export class XrismSzModal {
                 <option value="active_snapshot">TNG-Cluster Active Snapshot</option>
               </select>
             </label>
-            <button type="button" class="xrism-btn" data-action="export-csv" data-tooltip="Export spectrum & radial profiles as CSV">
+            <button type="button" class="xrism-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Export spectrum & radial profiles as CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
             </button>
-            <button type="button" class="xrism-btn" data-action="export-latex" data-tooltip="Export ApJ deluxetable* LaTeX">
+            <button type="button" class="xrism-btn" data-action="export-latex" data-cursor="pointer" data-tooltip="Export ApJ deluxetable* LaTeX">
               ${iconSvg('file', 12)}<span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="xrism-close-btn" data-action="close" aria-label="Close XRISM SZ Lab">
+            <button type="button" class="xrism-close-btn" data-action="close" data-cursor="pointer" aria-label="Close XRISM SZ Lab">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="xrism-tabs" role="tablist" aria-label="XRISM and SZ analysis views">
-          <button type="button" id="xrism-tab-spectrum" class="xrism-tab-btn active" role="tab" aria-selected="true" aria-controls="xrism-panel-spectrum" tabindex="0" data-tab="spectrum">
+          <button type="button" id="xrism-tab-spectrum" class="xrism-tab-btn active" role="tab" aria-selected="true" aria-controls="xrism-panel-spectrum" tabindex="0" data-tab="spectrum" data-cursor="pointer">
             <span>1. ${formatMathHtml('XRISM Resolve Fe-K (6.5–7.1 keV)')}</span>
           </button>
-          <button type="button" id="xrism-tab-sz_maps" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-sz_maps" tabindex="-1" data-tab="sz_maps">
+          <button type="button" id="xrism-tab-sz_maps" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-sz_maps" tabindex="-1" data-tab="sz_maps" data-cursor="pointer">
             <span>2. ${formatMathHtml('Compton-y tSZ & kSZ Maps')}</span>
           </button>
-          <button type="button" id="xrism-tab-hydrostatic" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-hydrostatic" tabindex="-1" data-tab="hydrostatic">
+          <button type="button" id="xrism-tab-hydrostatic" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-hydrostatic" tabindex="-1" data-tab="hydrostatic" data-cursor="pointer">
             <span>3. ${formatMathHtml('Hydrostatic Bias $b_{\\rm HSE}(r)$ & $P_{\\rm NT}/P_{\\rm tot}$')}</span>
           </button>
-          <button type="button" id="xrism-tab-benchmarks" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-benchmarks" tabindex="-1" data-tab="benchmarks">
+          <button type="button" id="xrism-tab-benchmarks" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-benchmarks" tabindex="-1" data-tab="benchmarks" data-cursor="pointer">
             <span>4. ${formatMathHtml('$Y_{500}$–$M_{500}$ & $L_X$–$T_X$ Benchmarks')}</span>
           </button>
         </nav>
@@ -491,7 +493,7 @@ export class XrismSzModal {
                 <label for="xrism-sigma">${formatMathHtml('Turbulence $\\sigma_{\\rm turb}$')}</label>
                 <span class="mono" data-val="sigma">164 km s<sup>&minus;1</sup></span>
               </div>
-              <input id="xrism-sigma" type="range" min="0" max="600" step="5" value="164" data-param="sigma" />
+              <input id="xrism-sigma" type="range" min="0" max="600" step="5" value="164" data-param="sigma" data-cursor="pointer" />
             </div>
 
             <div class="xrism-slider-row">
@@ -499,7 +501,7 @@ export class XrismSzModal {
                 <label for="xrism-kt">${formatMathHtml('Temperature $k_B T$')}</label>
                 <span class="mono" data-val="kt">4.05 keV</span>
               </div>
-              <input id="xrism-kt" type="range" min="1.5" max="12.0" step="0.05" value="4.05" data-param="kt" />
+              <input id="xrism-kt" type="range" min="1.5" max="12.0" step="0.05" value="4.05" data-param="kt" data-cursor="pointer" />
             </div>
 
             <div class="xrism-slider-row">
@@ -507,7 +509,7 @@ export class XrismSzModal {
                 <label for="xrism-zfe">${formatMathHtml('Iron Abundance $Z_{\\rm Fe}$')}</label>
                 <span class="mono" data-val="zfe">0.65 Z<sub>&#8857;</sub></span>
               </div>
-              <input id="xrism-zfe" type="range" min="0.10" max="1.50" step="0.05" value="0.65" data-param="zfe" />
+              <input id="xrism-zfe" type="range" min="0.10" max="1.50" step="0.05" value="0.65" data-param="zfe" data-cursor="pointer" />
             </div>
 
             <div class="xrism-slider-row">
@@ -515,7 +517,7 @@ export class XrismSzModal {
                 <label for="xrism-tauw">${formatMathHtml('Resonance Scattering $\\tau_w$')}</label>
                 <span class="mono" data-val="tauw">2.20</span>
               </div>
-              <input id="xrism-tauw" type="range" min="0.0" max="4.0" step="0.1" value="2.2" data-param="tauw" />
+              <input id="xrism-tauw" type="range" min="0.0" max="4.0" step="0.1" value="2.2" data-param="tauw" data-cursor="pointer" />
             </div>
 
             <div class="xrism-slider-row">
@@ -523,7 +525,7 @@ export class XrismSzModal {
                 <label for="xrism-vbulk">${formatMathHtml('Bulk Velocity $v_{\\rm bulk}$')}</label>
                 <span class="mono" data-val="vbulk">+0 km s<sup>&minus;1</sup></span>
               </div>
-              <input id="xrism-vbulk" type="range" min="-600" max="600" step="10" value="0" data-param="vbulk" />
+              <input id="xrism-vbulk" type="range" min="-600" max="600" step="10" value="0" data-param="vbulk" data-cursor="pointer" />
             </div>
 
             <div class="xrism-slider-row">
@@ -531,25 +533,25 @@ export class XrismSzModal {
                 <label for="xrism-exp">XRISM Exposure Time</label>
                 <span class="mono" data-val="exp">100 ks</span>
               </div>
-              <input id="xrism-exp" type="range" min="10" max="500" step="10" value="100" data-param="exp" />
+              <input id="xrism-exp" type="range" min="10" max="500" step="10" value="100" data-param="exp" data-cursor="pointer" />
             </div>
 
             <div class="xrism-section-head">Spectral Overlays</div>
             <div class="xrism-toggles">
-              <label class="xrism-check">
-                <input type="checkbox" data-toggle="components" checked />
+              <label class="xrism-check" data-cursor="pointer">
+                <input type="checkbox" data-toggle="components" data-cursor="pointer" checked />
                 <span>${formatMathHtml('Fe XXV ($w, x, y, z$) & Fe XXVI (Ly$\\alpha_{1,2}$)')}</span>
               </label>
-              <label class="xrism-check">
-                <input type="checkbox" data-toggle="thin" checked />
+              <label class="xrism-check" data-cursor="pointer">
+                <input type="checkbox" data-toggle="thin" data-cursor="pointer" checked />
                 <span>${formatMathHtml('Optically Thin Reference ($\\tau_w = 0$)')}</span>
               </label>
-              <label class="xrism-check">
-                <input type="checkbox" data-toggle="poisson" checked />
+              <label class="xrism-check" data-cursor="pointer">
+                <input type="checkbox" data-toggle="poisson" data-cursor="pointer" checked />
                 <span>Deterministic Poisson Counts</span>
               </label>
-              <label class="xrism-check">
-                <input type="checkbox" data-toggle="ccd" />
+              <label class="xrism-check" data-cursor="pointer">
+                <input type="checkbox" data-toggle="ccd" data-cursor="pointer" />
                 <span>Chandra ACIS CCD (130 eV) Overlay</span>
               </label>
             </div>
@@ -563,12 +565,25 @@ export class XrismSzModal {
           </aside>
 
           <main class="xrism-main">
-            <div class="xrism-kpi-strip" data-slot="kpi-strip"></div>
+            <div class="xrism-kpi-strip" data-slot="kpi-strip">
+              <div style="grid-column: 1 / -1;">
+                ${renderSkeletonCardStack({
+                  label: 'Loading XRISM and SZ cluster KPIs',
+                  cards: [{ titleWidth: 42, lineWidths: [76], compact: true }],
+                })}
+              </div>
+            </div>
 
             <!-- Tab 1: XRISM Resolve Fe-K Microcalorimeter -->
             <section id="xrism-panel-spectrum" class="xrism-panel active" role="tabpanel" aria-labelledby="xrism-tab-spectrum" data-panel="spectrum">
               <div class="xrism-canvas-wrap xrism-spec-wrap">
-                <canvas role="img" class="xrism-canvas" data-canvas="spectrum" aria-label="Xrism Sz spectrum plot"></canvas>
+                <canvas role="img" class="xrism-canvas" data-canvas="spectrum" data-cursor="crosshair" aria-label="Xrism Sz spectrum plot"></canvas>
+                <div data-slot="xrism-spec-loading" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;pointer-events:none;">
+                  ${renderSkeletonCardStack({
+                    label: 'Synthesizing XRISM Resolve Fe-K spectrum',
+                    cards: [{ titleWidth: 48, lineWidths: [82, 64] }],
+                  })}
+                </div>
               </div>
               <div class="xrism-table-wrap">
                 <table class="xrism-table">
@@ -584,7 +599,16 @@ export class XrismSzModal {
                       <th>Counts</th>
                     </tr>
                   </thead>
-                  <tbody data-slot="line-table"></tbody>
+                  <tbody data-slot="line-table">
+                    <tr>
+                      <td colspan="8">
+                        ${renderSkeletonLines({
+                          label: 'Loading Fe-K microcalorimeter line table',
+                          widths: [72, 86, 60],
+                        })}
+                      </td>
+                    </tr>
+                  </tbody>
                 </table>
               </div>
             </section>
@@ -595,20 +619,20 @@ export class XrismSzModal {
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Thermal SZ Compton-$y$ Map ($\\log_{10} y$)')}</div>
                   <div class="xrism-canvas-wrap xrism-map-wrap">
-                    <canvas role="img" class="xrism-canvas" data-canvas="tsz" aria-label="Xrism Sz tsz plot"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="tsz" data-cursor="crosshair" aria-label="Xrism Sz tsz plot"></canvas>
                   </div>
                 </div>
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Kinematic SZ $\\Delta T_{\\rm kSZ}$ Map ($\\mu$K)')}</div>
                   <div class="xrism-canvas-wrap xrism-map-wrap">
-                    <canvas role="img" class="xrism-canvas" data-canvas="ksz" aria-label="Xrism Sz ksz plot"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="ksz" data-cursor="crosshair" aria-label="Xrism Sz ksz plot"></canvas>
                   </div>
                 </div>
               </div>
               <div class="xrism-canvas-card xrism-radial-card">
                 <div class="xrism-card-title">${formatMathHtml('Radial Compton-$y(R)$ vs Analytical $\\beta$-Model & $|\\Delta T_{\\rm kSZ}(R)|$')}</div>
                 <div class="xrism-canvas-wrap xrism-radial-wrap">
-                  <canvas role="img" class="xrism-canvas" data-canvas="sz-radial" aria-label="Xrism Sz sz radial profile plot"></canvas>
+                  <canvas role="img" class="xrism-canvas" data-canvas="sz-radial" data-cursor="crosshair" aria-label="Xrism Sz sz radial profile plot"></canvas>
                 </div>
               </div>
             </section>
@@ -619,13 +643,13 @@ export class XrismSzModal {
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Enclosed Mass $M_{\\rm true}(r)$ vs Hydrostatic $M_{\\rm HSE}(r)$')}</div>
                   <div class="xrism-canvas-wrap xrism-tall-wrap">
-                    <canvas role="img" class="xrism-canvas" data-canvas="mass" aria-label="Xrism Sz mass plot"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="mass" data-cursor="crosshair" aria-label="Xrism Sz mass plot"></canvas>
                   </div>
                 </div>
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Hydrostatic Bias $1 - b(r)$ & Non-Thermal Support $P_{\\rm NT}/P_{\\rm tot}(r)$')}</div>
                   <div class="xrism-canvas-wrap xrism-tall-wrap">
-                    <canvas role="img" class="xrism-canvas" data-canvas="bias" aria-label="Xrism Sz bias plot"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="bias" data-cursor="crosshair" aria-label="Xrism Sz bias plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -637,13 +661,13 @@ export class XrismSzModal {
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('$Y_{500}$–$M_{500}$ Scaling (Planck / ACT / SPT / XRISM)')}</div>
                   <div class="xrism-canvas-wrap xrism-bench-wrap">
-                    <canvas role="img" class="xrism-canvas" data-canvas="ym" aria-label="Xrism Sz ym plot"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="ym" data-cursor="crosshair" aria-label="Xrism Sz ym plot"></canvas>
                   </div>
                 </div>
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('$L_X$–$T_X$ Scaling (REXCESS / eROSITA / XRISM)')}</div>
                   <div class="xrism-canvas-wrap xrism-bench-wrap">
-                    <canvas role="img" class="xrism-canvas" data-canvas="lxt" aria-label="Xrism Sz lxt plot"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="lxt" data-cursor="crosshair" aria-label="Xrism Sz lxt plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -658,7 +682,16 @@ export class XrismSzModal {
                       <th>Reference</th>
                     </tr>
                   </thead>
-                  <tbody data-slot="bench-table"></tbody>
+                  <tbody data-slot="bench-table">
+                    <tr>
+                      <td colspan="5">
+                        ${renderSkeletonLines({
+                          label: 'Loading XRISM and SZ cluster benchmarks',
+                          widths: [68, 82, 54],
+                        })}
+                      </td>
+                    </tr>
+                  </tbody>
                 </table>
               </div>
             </section>
@@ -670,6 +703,7 @@ export class XrismSzModal {
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
     this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
+    this.specLoadingEl = this.el.querySelector('[data-slot="xrism-spec-loading"]')!;
     this.lineTableBodyEl = this.el.querySelector('[data-slot="line-table"]')!;
     this.benchTableBodyEl = this.el.querySelector('[data-slot="bench-table"]')!;
 
@@ -855,6 +889,41 @@ export class XrismSzModal {
     return payload;
   }
 
+  private setColdLoadingSkeletons(active: boolean): void {
+    if (this.specLoadingEl) {
+      this.specLoadingEl.hidden = !active;
+      if (this.specLoadingEl.style) {
+        this.specLoadingEl.style.display = active ? 'flex' : 'none';
+      }
+    }
+    if (!this.specData || !this.szData) {
+      if (this.kpiStripEl) {
+        this.kpiStripEl.innerHTML = active
+          ? `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+              label: 'Loading XRISM and SZ cluster KPIs',
+              cards: [{ titleWidth: 42, lineWidths: [76], compact: true }],
+            })}</div>`
+          : '';
+      }
+    }
+    if (!this.specData && this.lineTableBodyEl) {
+      this.lineTableBodyEl.innerHTML = active
+        ? `<tr><td colspan="8">${renderSkeletonLines({
+            label: 'Loading Fe-K microcalorimeter line table',
+            widths: [72, 86, 60],
+          })}</td></tr>`
+        : '';
+    }
+    if (!this.benchmarks && this.benchTableBodyEl) {
+      this.benchTableBodyEl.innerHTML = active
+        ? `<tr><td colspan="5">${renderSkeletonLines({
+            label: 'Loading XRISM and SZ cluster benchmarks',
+            widths: [68, 82, 54],
+          })}</td></tr>`
+        : '';
+    }
+  }
+
   private async refreshAll(includeBenchmarks: boolean): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -863,6 +932,9 @@ export class XrismSzModal {
     const seq = ++this.reqSeq;
     this.loading = true;
     this.statusEl.textContent = 'Synthesizing...';
+    if (!this.specData || !this.szData) {
+      this.setColdLoadingSkeletons(true);
+    }
 
     try {
       const specReq = fetch(`${API_BASE}/api/xrism/spectrum`, {
@@ -899,6 +971,7 @@ export class XrismSzModal {
       this.specData = spec;
       this.szData = sz;
       this.benchmarks = bench;
+      this.setColdLoadingSkeletons(false);
       if (this.preset === 'active_snapshot') {
         if (!this.editedParams.has('kt') && Number.isFinite(spec.kt_kev)) this.ktKev = spec.kt_kev;
         if (!this.editedParams.has('sigma') && Number.isFinite(spec.sigma_turb_kms)) {
@@ -924,6 +997,7 @@ export class XrismSzModal {
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
+      this.setColdLoadingSkeletons(false);
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
@@ -961,7 +1035,14 @@ export class XrismSzModal {
     const s = this.specData;
     const h = this.szData;
     if (!s || !h) {
-      this.kpiStripEl.innerHTML = '';
+      if (this.loading) {
+        this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+          label: 'Loading XRISM and SZ cluster KPIs',
+          cards: [{ titleWidth: 42, lineWidths: [76], compact: true }],
+        })}</div>`;
+      } else {
+        this.kpiStripEl.innerHTML = '';
+      }
       return;
     }
 
@@ -1155,10 +1236,12 @@ export class XrismSzModal {
     ctx.fillRect(0, 0, w, h);
 
     if (!s || s.energy_rest_kev.length === 0) {
-      ctx.fillStyle = th.textMuted;
-      ctx.font = `12px ${UI_SANS}`;
-      ctx.textAlign = 'center';
-      ctx.fillText(this.loading ? 'Synthesizing XRISM Resolve Fe-K spectrum...' : 'No data', w / 2, h / 2);
+      if (!this.loading) {
+        ctx.fillStyle = th.textMuted;
+        ctx.font = `12px ${UI_SANS}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('No data', w / 2, h / 2);
+      }
       return;
     }
 
