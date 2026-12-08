@@ -384,6 +384,9 @@
 .help-cache-feedback.is-error {
   color: #f87171;
 }
+[data-theme='light'] .help-cache-feedback.is-error {
+  color: #b91c1c;
+}
 .help-cache-clear-btn {
   height: 27px;
   padding: 0 11px;
