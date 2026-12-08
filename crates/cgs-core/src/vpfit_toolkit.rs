@@ -1933,7 +1933,7 @@ pub fn execute_local_vpfit_binary(
     combined_text.push_str(&stdout_str);
 
     let parsed = parse_vpfit_text_output(&combined_text);
-    let mut applied_any = false;
+    let mut updated_components = false;
 
     if !parsed.components.is_empty() {
         let mut ion_cursors: BTreeMap<String, usize> = BTreeMap::new();
@@ -1951,9 +1951,64 @@ pub fn execute_local_vpfit_binary(
                 comp.b_total_kms = row.b_kms;
                 comp.log10_n_cm2 = row.log10_n_cm2;
                 *cursor = idx + 1;
-                applied_any = true;
+                updated_components = true;
             }
         }
+    }
+
+    let mut applied_any = updated_components;
+
+    // Re-evaluate per-ion spectral models, residuals, and equivalent widths from the fitted components
+    if updated_components {
+        let mut recomputed_chi2 = 0.0_f64;
+        for sp in &mut res.ion_spectra {
+            if let Some(ion_spec) = lookup_vpfit_ion(&sp.ion) {
+                let comps: Vec<&VpfitResolvedComponent> = res
+                    .resolved_components
+                    .iter()
+                    .filter(|c| c.ion == ion_spec.ion_id)
+                    .collect();
+                let flux_model =
+                    synthesize_ion_flux(&sp.vel_kms, &ion_spec, &comps, res.resolving_power);
+                let mut ion_chi2 = 0.0_f64;
+                let mut residuals_sigma = Vec::with_capacity(flux_model.len());
+                for ((&fo, &fe), &fm) in sp
+                    .flux_obs
+                    .iter()
+                    .zip(sp.flux_err.iter())
+                    .zip(flux_model.iter())
+                {
+                    let r = if fe > 0.0 { (fo - fm) / fe } else { 0.0 };
+                    ion_chi2 += r * r;
+                    residuals_sigma.push(r);
+                }
+                let n_pix = sp.vel_kms.len();
+                let mut ew_kms = 0.0_f64;
+                for i in 1..n_pix {
+                    let dv = (sp.vel_kms[i] - sp.vel_kms[i - 1]).abs();
+                    let a0 = (1.0 - flux_model[i - 1]).clamp(-0.5, 1.5);
+                    let a1 = (1.0 - flux_model[i]).clamp(-0.5, 1.5);
+                    ew_kms += 0.5 * (a0 + a1) * dv;
+                }
+                sp.flux_model = flux_model;
+                sp.residuals_sigma = residuals_sigma;
+                sp.chi2 = ion_chi2;
+                sp.chi2_red = if n_pix > 0 {
+                    ion_chi2 / (n_pix as f64)
+                } else {
+                    0.0
+                };
+                sp.rms_sigma = if n_pix > 0 {
+                    (ion_chi2 / (n_pix as f64)).sqrt()
+                } else {
+                    0.0
+                };
+                sp.ew_rest_ma = (sp.lambda_rest_a / C_KMS) * ew_kms * 1000.0;
+                recomputed_chi2 += ion_chi2;
+            }
+        }
+        res.chi2 = recomputed_chi2;
+        res.chi2_red = recomputed_chi2 / (res.dof.max(1) as f64);
     }
 
     if let Some(chi2) = parsed.chi2 {
@@ -1973,6 +2028,14 @@ pub fn execute_local_vpfit_binary(
         res.upstream_note = Some(msg.clone());
         return Err(msg);
     }
+
+    res.rms_sigma = if res.n_data > 0 {
+        (res.chi2 / (res.n_data as f64)).sqrt()
+    } else {
+        0.0
+    };
+    res.aic = res.chi2 + 2.0 * (res.n_free_params as f64);
+    res.bic = res.chi2 + (res.n_free_params as f64) * (res.n_data.max(1) as f64).ln();
 
     if let Ok(updated_f26) = format_vpfit_f26(
         res.z_sys,

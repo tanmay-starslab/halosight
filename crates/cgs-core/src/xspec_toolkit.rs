@@ -1995,26 +1995,118 @@ pub const LOCAL_XSPEC_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCAL_XSPEC_MAX_STDOUT_BYTES: usize = 512 * 1024;
 const LOCAL_XSPEC_MAX_STDERR_BYTES: usize = 64 * 1024;
 
-/// Format a non-interactive batch XSPEC command script (replaces interactive PGPLOT `/xs`
-/// with `/null` and ends cleanly with `show fit`, `show parameters`, `flux`, and `exit`).
-fn format_xspec_batch_xcm(raw_xcm: &str) -> String {
-    let mut out = String::with_capacity(raw_xcm.len() + 128);
+/// Format a non-interactive batch XSPEC command script that loads the staged OGIP `spectrum.pha`,
+/// builds a matching in-memory `dummyrsp` over `[0.3, 10.0]` keV (removing external RMF/ARF
+/// references that are not present in the isolated workspace), sets `cpd /null`, and ends cleanly
+/// with `show fit`, `show parameters`, and `exit`.
+fn format_xspec_batch_xcm(raw_xcm: &str, num_bins: usize, e_min: f64, e_max: f64) -> String {
+    let mut out = String::with_capacity(raw_xcm.len() + 192);
     out.push_str("query yes\n");
     out.push_str("cpd /null\n");
+    let mut emitted_dummyrsp = false;
     for line in raw_xcm.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("cpd ") || lower.starts_with("plot ") || lower.starts_with("setplot ")
+        if lower.starts_with("cpd ")
+            || lower.starts_with("plot ")
+            || lower.starts_with("setplot ")
+            || lower.starts_with("arf ")
         {
+            continue;
+        }
+        if lower.starts_with("response ") {
+            if !emitted_dummyrsp {
+                let _ = writeln!(out, "dummyrsp {e_min:.4} {e_max:.4} {num_bins} lin");
+                emitted_dummyrsp = true;
+            }
             continue;
         }
         out.push_str(&trimmed.replace('\0', ""));
         out.push('\n');
     }
+    if !emitted_dummyrsp {
+        let _ = writeln!(out, "dummyrsp {e_min:.4} {e_max:.4} {num_bins} lin");
+    }
     out.push_str("show fit\n");
     out.push_str("show parameters\n");
     out.push_str("exit\n");
     out
+}
+
+fn write_fits_card_80(buf: &mut Vec<u8>, card: &str) {
+    let mut fixed = [b' '; 80];
+    let bytes = card.as_bytes();
+    let n = bytes.len().min(80);
+    fixed[..n].copy_from_slice(&bytes[..n]);
+    buf.extend_from_slice(&fixed);
+}
+
+fn pad_fits_block(buf: &mut Vec<u8>, fill: u8) {
+    let rem = buf.len() % 2880;
+    if rem != 0 {
+        buf.resize(buf.len() + (2880 - rem), fill);
+    }
+}
+
+/// Write a standards-compliant OGIP Type-I FITS `spectrum.pha` (Primary HDU + `SPECTRUM`
+/// BINTABLE with `CHANNEL`, `COUNTS`, `STAT_ERR`) for real local HEASoft XSPEC ingestion.
+fn write_ogip_spectrum_pha(
+    path: &Path,
+    spectrum: &[XspecSpectralBin],
+    exposure_s: f64,
+) -> Result<(), String> {
+    let n_rows = spectrum.len();
+    let mut out = Vec::with_capacity(2880 * 3 + n_rows * 12);
+
+    // Primary HDU (empty)
+    write_fits_card_80(&mut out, "SIMPLE  =                    T / Standard FITS format");
+    write_fits_card_80(&mut out, "BITPIX  =                    8 / Binary data");
+    write_fits_card_80(&mut out, "NAXIS   =                    0 / No primary image");
+    write_fits_card_80(&mut out, "EXTEND  =                    T / Extensions present");
+    write_fits_card_80(&mut out, "END");
+    pad_fits_block(&mut out, b' ');
+
+    // SPECTRUM BINTABLE extension (3 columns: 1J CHANNEL + 1E COUNTS + 1E STAT_ERR = 12 bytes/row)
+    write_fits_card_80(&mut out, "XTENSION= 'BINTABLE'           / Binary table extension");
+    write_fits_card_80(&mut out, "BITPIX  =                    8 / 8-bit bytes");
+    write_fits_card_80(&mut out, "NAXIS   =                    2 / 2D binary table");
+    write_fits_card_80(&mut out, "NAXIS1  =                   12 / Width of table in bytes");
+    write_fits_card_80(&mut out, &format!("NAXIS2  = {n_rows:>20} / Number of channels"));
+    write_fits_card_80(&mut out, "PCOUNT  =                    0 / No heap");
+    write_fits_card_80(&mut out, "GCOUNT  =                    1 / One group");
+    write_fits_card_80(&mut out, "TFIELDS =                    3 / Columns: CHANNEL, COUNTS, STAT_ERR");
+    write_fits_card_80(&mut out, "EXTNAME = 'SPECTRUM'           / OGIP Type-I PHA spectrum");
+    write_fits_card_80(&mut out, "HDUCLASS= 'OGIP    '           / Format conforms to OGIP standard");
+    write_fits_card_80(&mut out, "HDUCLAS1= 'SPECTRUM'           / PHA dataset");
+    write_fits_card_80(&mut out, "HDUVERS = '1.2.1   '           / OGIP PHA version");
+    write_fits_card_80(&mut out, "TTYPE1  = 'CHANNEL '           / Channel number");
+    write_fits_card_80(&mut out, "TFORM1  = '1J      '           / 32-bit signed integer");
+    write_fits_card_80(&mut out, "TTYPE2  = 'COUNTS  '           / Counts per channel");
+    write_fits_card_80(&mut out, "TFORM2  = '1E      '           / 32-bit IEEE float");
+    write_fits_card_80(&mut out, "TTYPE3  = 'STAT_ERR'           / Statistical uncertainty");
+    write_fits_card_80(&mut out, "TFORM3  = '1E      '           / 32-bit IEEE float");
+    write_fits_card_80(&mut out, &format!("EXPOSURE= {exposure_s:>20.6E} / Exposure time (s)"));
+    write_fits_card_80(&mut out, "BACKSCAL=                  1.0 / Background scaling");
+    write_fits_card_80(&mut out, "AREASCAL=                  1.0 / Area scaling");
+    write_fits_card_80(&mut out, "CORRSCAL=                  0.0 / Correction scaling");
+    write_fits_card_80(&mut out, &format!("DETCHANS= {n_rows:>20} / Total detector channels"));
+    write_fits_card_80(&mut out, "CHANTYPE= 'PI      '           / Pulse invariant channels");
+    write_fits_card_80(&mut out, "POISSERR=                    F / Explicit STAT_ERR column");
+    write_fits_card_80(&mut out, "RESPFILE= 'none    '           / Using batch dummyrsp");
+    write_fits_card_80(&mut out, "ANCRFILE= 'none    '           / Using batch dummyrsp");
+    write_fits_card_80(&mut out, "END");
+    pad_fits_block(&mut out, b' ');
+
+    for (idx, b) in spectrum.iter().enumerate() {
+        let ch = (idx as i32) + 1;
+        let counts = (b.observed_rate * b.d_energy_kev * exposure_s).max(0.0) as f32;
+        let err = (b.observed_err * b.d_energy_kev * exposure_s).max(1.0) as f32;
+        out.extend_from_slice(&ch.to_be_bytes());
+        out.extend_from_slice(&counts.to_be_bytes());
+        out.extend_from_slice(&err.to_be_bytes());
+    }
+    pad_fits_block(&mut out, 0u8);
+    std::fs::write(path, out).map_err(|e| format!("Could not write spectrum.pha ({e})"))
 }
 
 #[derive(Debug, Default)]
@@ -2158,12 +2250,24 @@ pub fn execute_local_xspec_binary(
     let tmp_dir = crate::subprocess_probe::IsolatedTempDir::create("halosight_xspec_run")
         .map_err(|e| format!("Could not create isolated temp workspace for local XSPEC ({e})"))?;
 
-    let batch_xcm = format_xspec_batch_xcm(&resp.xspec_xcm);
+    let batch_xcm = format_xspec_batch_xcm(
+        &resp.xspec_xcm,
+        resp.spectrum.len().max(MIN_NUM_BINS),
+        resp.energy_min_kev,
+        resp.energy_max_kev,
+    );
     let xcm_path = tmp_dir.path().join("xspec_fit.xcm");
     std::fs::write(&xcm_path, &batch_xcm)
         .map_err(|e| format!("Could not write xspec_fit.xcm in temp workspace ({e})"))?;
 
-    // Export spectrum table for local batch execution
+    // Stage genuine OGIP Type-I FITS spectrum.pha referenced by `data 1:1 spectrum.pha`
+    write_ogip_spectrum_pha(
+        &tmp_dir.path().join("spectrum.pha"),
+        &resp.spectrum,
+        resp.exposure_ks * 1000.0,
+    )?;
+
+    // Also export ASCII spectrum.dat table for diagnostics/inspection
     let mut spec_buf = String::with_capacity(resp.spectrum.len() * 48);
     spec_buf.push_str("# energy_kev d_energy_kev observed_rate observed_err\n");
     for b in &resp.spectrum {
@@ -2227,68 +2331,60 @@ pub fn execute_local_xspec_binary(
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let parsed = parse_xspec_stdout(&stdout_str);
 
-    let mut applied_any = false;
+    // Require genuine fit-statistic or flux output from XSPEC (never accept printed initial
+    // parameter echoes alone as a completed upstream fit).
+    let has_fit_evidence = parsed.c_stat.is_some()
+        || parsed.chi2.is_some()
+        || parsed.flux_05_2_cgs.is_some()
+        || parsed.flux_2_10_cgs.is_some();
+    if !has_fit_evidence {
+        let msg = format!(
+            "Local XSPEC binary ('{bin_label}') exited 0 without parseable fit-statistic or flux outputs; showing Analytical Preview."
+        );
+        resp.upstream_note = Some(msg.clone());
+        return Err(msg);
+    }
+
     if let Some(v) = parsed.nh_1e22 {
         resp.fitted_params.nh_1e22 = v;
-        applied_any = true;
     }
     if let Some(v) = parsed.apec_kt_kev {
         resp.fitted_params.apec_kt_kev = v;
-        applied_any = true;
     }
     if let Some(v) = parsed.apec_z_solar {
         resp.fitted_params.apec_z_solar = v;
-        applied_any = true;
     }
     if let Some(v) = parsed.apec_norm {
         resp.fitted_params.apec_norm = v;
-        applied_any = true;
     }
     if let Some(v) = parsed.pl_gamma {
         resp.fitted_params.pl_gamma = v;
-        applied_any = true;
     }
     if let Some(v) = parsed.pl_norm {
         resp.fitted_params.pl_norm = v;
-        applied_any = true;
     }
     if let Some(v) = parsed.diskbb_tin_kev {
         resp.fitted_params.diskbb_tin_kev = v;
-        applied_any = true;
     }
     if let Some(v) = parsed.diskbb_norm {
         resp.fitted_params.diskbb_norm = v;
-        applied_any = true;
     }
     if let Some(dof) = parsed.dof {
         resp.fit_stats.dof = dof;
-        applied_any = true;
     }
     if let Some(cstat) = parsed.c_stat {
         resp.fit_stats.c_stat = cstat;
         resp.fit_stats.c_stat_reduced = cstat / (resp.fit_stats.dof.max(1) as f64);
-        applied_any = true;
     }
     if let Some(chi2) = parsed.chi2 {
         resp.fit_stats.chi2 = chi2;
         resp.fit_stats.chi2_reduced = chi2 / (resp.fit_stats.dof.max(1) as f64);
-        applied_any = true;
     }
     if let Some(f05) = parsed.flux_05_2_cgs {
         resp.fluxes.absorbed_05_2_cgs = f05;
-        applied_any = true;
     }
     if let Some(f210) = parsed.flux_2_10_cgs {
         resp.fluxes.absorbed_2_10_cgs = f210;
-        applied_any = true;
-    }
-
-    if !applied_any {
-        let msg = format!(
-            "Local XSPEC binary ('{bin_label}') exited 0 without parseable fit/parameter outputs; showing Analytical Preview."
-        );
-        resp.upstream_note = Some(msg.clone());
-        return Err(msg);
     }
 
     resp.xspec_xcm = format_xspec_xcm(resp.fitted_params, resp.instrument, resp.statistic);
@@ -3013,8 +3109,11 @@ set -e
 # Verify batch xspec_fit.xcm is non-interactive and spectrum.dat exists
 test "$PGPLOT_DEV" = "/null"
 test -f xspec_fit.xcm
+test -f spectrum.pha
+head -c 9 spectrum.pha | grep -q "SIMPLE  ="
 test -f spectrum.dat
 grep -q "cpd /null" xspec_fit.xcm
+grep -q "dummyrsp " xspec_fit.xcm
 grep -q "^exit$" xspec_fit.xcm
 ! grep -q "cpd /xs" xspec_fit.xcm
 cat <<'EOF'

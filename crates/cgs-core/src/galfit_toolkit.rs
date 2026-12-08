@@ -2960,6 +2960,44 @@ fn parse_galfit_output_text(text: &str, base: &GalfitModelSpec) -> ParsedGalfitO
     out
 }
 
+/// Parse a 2D numeric cutout grid (`.csv`, `.tsv`, `.txt`, `.dat`, `.ecsv`) into `(width, height, pixels)`.
+fn load_numeric_grid_2d(path: &std::path::Path) -> Result<(usize, usize, Vec<f64>), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read supplied numeric image grid: {e}"))?;
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let vals: Option<Vec<f64>> = trimmed
+            .split(|c: char| c == ',' || c == '\t' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|tok| tok.parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect();
+        if let Some(row) = vals {
+            if !row.is_empty() {
+                rows.push(row);
+            }
+        }
+    }
+    let height = rows.len();
+    let width = rows.first().map(|r| r.len()).unwrap_or(0);
+    if width < 4 || height < 4 || width > 512 || height > 512 {
+        return Err(format!(
+            "Supplied numeric grid dimensions ({width}x{height}) are out of supported [4..512] bounds for compiled GALFIT"
+        ));
+    }
+    if rows.iter().any(|r| r.len() != width) {
+        return Err("Supplied numeric image grid has ragged row widths".to_string());
+    }
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in rows {
+        pixels.extend(row);
+    }
+    Ok((width, height, pixels))
+}
+
 /// Execute a locally installed compiled `galfit` C binary in an isolated temp workspace
 /// on a sanitized `galfit.feedme` + 2D FITS cutout + Gaussian PSF FITS, with bounded
 /// timeout and real `galfit.01` / `fit.log` output parsing.
@@ -2974,18 +3012,23 @@ pub fn execute_local_galfit_binary(
         .map_err(|e| format!("Could not create isolated temp workspace for local GALFIT ({e})"))?;
 
     let cutout_path = tmp_dir.path().join("halosight_cutout.fits");
-    let copied_fits = confined_fits_image
-        .filter(|p| {
-            let lower = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            lower.ends_with(".fits") || lower.ends_with(".fit")
-        })
-        .map(|p| std::fs::copy(p, &cutout_path).is_ok())
-        .unwrap_or(false);
-    if !copied_fits {
+    if let Some(supplied) = confined_fits_image {
+        let lower = supplied
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower.ends_with(".fits") || lower.ends_with(".fit") {
+            std::fs::copy(supplied, &cutout_path)
+                .map_err(|e| format!("Failed to stage supplied FITS image for compiled GALFIT: {e}"))?;
+        } else {
+            let (w, h, pixels) = load_numeric_grid_2d(supplied)?;
+            resp.width = w;
+            resp.height = h;
+            resp.data_image = pixels;
+            write_minimal_2d_fits(&cutout_path, resp.width, resp.height, &resp.data_image)?;
+        }
+    } else {
         write_minimal_2d_fits(&cutout_path, resp.width, resp.height, &resp.data_image)?;
     }
 

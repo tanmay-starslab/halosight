@@ -2126,23 +2126,10 @@ pub fn execute_local_mesa_binary(
         return Err(msg);
     }
 
-    if let Some(last) = track.last() {
-        res.summary.total_lifetime_myr = last.age_yr / 1.0e6;
-        res.summary.final_mass_msun = last.mass_msun;
-        res.summary.total_mass_lost_msun = (res.config.initial_mass_msun - last.mass_msun).max(0.0);
+    if let Some(summary) = parsed.summary {
+        res.summary = summary;
     }
-    res.summary.peak_log_l = track
-        .iter()
-        .map(|p| p.log_l_lsun)
-        .fold(f64::NEG_INFINITY, f64::max);
-    res.summary.max_log_tc_k = track
-        .iter()
-        .map(|p| p.log_tc_k)
-        .fold(f64::NEG_INFINITY, f64::max);
-    res.summary.max_log_rhoc_cgs = track
-        .iter()
-        .map(|p| p.log_rhoc_cgs)
-        .fold(f64::NEG_INFINITY, f64::max);
+    res.markers = parsed.markers;
 
     let n_models = track.len();
     res.track = track;
