@@ -328,6 +328,55 @@ def _validate_real_sequence(seq: Sequence[float], name: str) -> list[float]:
     return out
 
 
+def _mirror_pad_grid(
+    v_grid: list[float],
+    f_grid: list[float],
+    half_window: float,
+) -> tuple[list[float], list[float]]:
+    """Extend a 1D spectrum by mirror (Neumann) reflection across both endpoints."""
+    n = len(v_grid)
+    v0 = v_grid[0]
+    vn = v_grid[-1]
+    span = vn - v0
+    period = 2 * (n - 1)
+
+    left_v: list[float] = []
+    left_f: list[float] = []
+    k = 1
+    while not left_v or (v0 - left_v[-1]) < half_window:
+        m = k % period
+        idx = m if m < n else period - m
+        wraps = k // (n - 1)
+        rem = k % (n - 1)
+        if wraps % 2 == 0:
+            dist = wraps * span + (v_grid[rem] - v0)
+        else:
+            dist = wraps * span + (vn - v_grid[n - 1 - rem])
+        left_v.append(v0 - dist)
+        left_f.append(f_grid[idx])
+        k += 1
+    left_v.reverse()
+    left_f.reverse()
+
+    right_v: list[float] = []
+    right_f: list[float] = []
+    k = 1
+    while not right_v or (right_v[-1] - vn) < half_window:
+        m = k % period
+        idx = (n - 1 - m) if m < n else (m - (n - 1))
+        wraps = k // (n - 1)
+        rem = k % (n - 1)
+        if wraps % 2 == 0:
+            dist = wraps * span + (vn - v_grid[n - 1 - rem])
+        else:
+            dist = wraps * span + (v_grid[rem] - v0)
+        right_v.append(vn + dist)
+        right_f.append(f_grid[idx])
+        k += 1
+
+    return left_v + v_grid + right_v, left_f + f_grid + right_f
+
+
 def convolve_gaussian_lsf(
     velocity_kms: Sequence[float],
     flux: Sequence[float],
@@ -335,7 +384,9 @@ def convolve_gaussian_lsf(
 ) -> list[float]:
     """Convolve a 1D spectrum with an area-conserving Gaussian LSF in velocity space.
 
-    Evaluates the quadrature-weighted discrete convolution
+    Evaluates the quadrature-weighted discrete convolution with mirror
+    (Neumann) reflection boundary conditions across the velocity-grid
+    endpoints:
 
     .. math::
 
@@ -344,14 +395,14 @@ def convolve_gaussian_lsf(
 
     where :math:`\\sigma = \\mathrm{FWHM} / (2\\sqrt{2\\ln 2})`,
     :math:`\\Delta v_j` are the trapezoidal integration weights on the
-    velocity grid, and the sum is truncated at :math:`\\pm 6\\sigma`
-    (:math:`\\exp(-18) \\approx 1.5 \\times 10^{-8}`).
+    mirror-extended velocity grid, and the sum is truncated at
+    :math:`\\pm 6\\sigma` (:math:`\\exp(-18) \\approx 1.5 \\times 10^{-8}`).
 
-    Normalizing by the local kernel sum guarantees that any flat continuum
-    (``flux == 1.0``) is preserved to machine precision across the entire grid
-    (including boundaries), while trapezoidal weighting conserves total
-    equivalent width :math:`\\int (1 - F)\\,dv` on uniform and near-uniform
-    velocity grids and reproduces exact Gaussian broadening
+    Mirror reflection guarantees that any flat continuum (``flux == 1.0``) is
+    preserved to machine precision across the entire grid, conserves total
+    trapezoidal equivalent width :math:`\\int (1 - F)\\,dv` even for
+    absorption features near velocity-grid boundaries, and reproduces exact
+    Gaussian broadening
     (:math:`\\sigma_{\\mathrm{out}}^2 = \\sigma_{\\mathrm{in}}^2 + \\sigma_{\\mathrm{LSF}}^2`).
 
     Args:
@@ -387,28 +438,42 @@ def convolve_gaussian_lsf(
                 f"velocity_kms[{i}]={v_grid[i]!r} <= velocity_kms[{i - 1}]={v_grid[i - 1]!r}"
             )
 
+    span = v_grid[-1] - v_grid[0]
+    # When sigma >= 3 * span, every non-DC Fourier mode of the mirror-reflected
+    # spectrum is attenuated by exp(-pi^2 * sigma^2 / (2 * span^2)) < 1e-19,
+    # so the exact convolved profile equals the trapezoidal mean flux.
+    if sigma >= 3.0 * span:
+        integral = 0.0
+        for i in range(1, n):
+            integral += 0.5 * (f_grid[i - 1] + f_grid[i]) * (v_grid[i] - v_grid[i - 1])
+        mean_flux = integral / span
+        return [mean_flux] * n
+
+    half_window = _KERNEL_TRUNCATION_SIGMA * sigma
+    pv, pf = _mirror_pad_grid(v_grid, f_grid, half_window)
+    m_len = len(pv)
+
     # Trapezoidal cell widths for area-conserving quadrature on uniform or near-uniform grids.
-    dv: list[float] = [0.0] * n
-    dv[0] = 0.5 * (v_grid[1] - v_grid[0])
-    for i in range(1, n - 1):
-        dv[i] = 0.5 * (v_grid[i + 1] - v_grid[i - 1])
-    dv[n - 1] = 0.5 * (v_grid[n - 1] - v_grid[n - 2])
+    dv: list[float] = [0.0] * m_len
+    dv[0] = 0.5 * (pv[1] - pv[0])
+    for i in range(1, m_len - 1):
+        dv[i] = 0.5 * (pv[i + 1] - pv[i - 1])
+    dv[m_len - 1] = 0.5 * (pv[m_len - 1] - pv[m_len - 2])
 
     inv_two_sigma2 = 0.5 / (sigma * sigma)
-    half_window = _KERNEL_TRUNCATION_SIGMA * sigma
 
     result: list[float] = [0.0] * n
     for i in range(n):
         vi = v_grid[i]
-        lo = bisect.bisect_left(v_grid, vi - half_window)
-        hi = bisect.bisect_right(v_grid, vi + half_window)
+        lo = bisect.bisect_left(pv, vi - half_window)
+        hi = bisect.bisect_right(pv, vi + half_window)
 
         weighted_flux = 0.0
         weight_sum = 0.0
         for j in range(lo, hi):
-            diff = v_grid[j] - vi
+            diff = pv[j] - vi
             w = math.exp(-diff * diff * inv_two_sigma2) * dv[j]
-            weighted_flux += w * f_grid[j]
+            weighted_flux += w * pf[j]
             weight_sum += w
 
         result[i] = weighted_flux / weight_sum if weight_sum > 0.0 else f_grid[i]

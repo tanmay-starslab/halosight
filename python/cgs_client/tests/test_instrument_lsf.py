@@ -170,6 +170,28 @@ class TestConvolveGaussianLsf:
         rel_err_near = abs(ew_near_after - ew_near_before) / ew_near_before
         assert rel_err_near < 0.005
 
+    def test_ew_conserved_near_grid_boundaries_and_wide_lsf(self) -> None:
+        v_grid = [-100.0 + 1.0 * i for i in range(201)]
+        # Line within ~1.8 sigma of the left boundary (FWHM=20 -> sigma~8.49 km/s)
+        flux_near_edge = [1.0 - 0.7 * math.exp(-0.5 * ((v + 85.0) / 2.0) ** 2) for v in v_grid]
+        ew_before = _trapezoid_ew(v_grid, flux_near_edge)
+        conv_near_edge = convolve_gaussian_lsf(v_grid, flux_near_edge, 20.0)
+        ew_after = _trapezoid_ew(v_grid, conv_near_edge)
+        assert abs(ew_after - ew_before) / ew_before < 1e-12
+
+        # Extreme boundary line right next to the right edge
+        flux_extreme = [1.0 - 0.7 * math.exp(-0.5 * ((v - 98.0) / 2.0) ** 2) for v in v_grid]
+        ew_ext_before = _trapezoid_ew(v_grid, flux_extreme)
+        conv_extreme = convolve_gaussian_lsf(v_grid, flux_extreme, 20.0)
+        ew_ext_after = _trapezoid_ew(v_grid, conv_extreme)
+        assert abs(ew_ext_after - ew_ext_before) / ew_ext_before < 1e-12
+
+        # Very wide LSF (sigma >> grid span) converges to exact trapezoidal mean & conserves EW
+        conv_wide = convolve_gaussian_lsf(v_grid, flux_near_edge, 5_000.0)
+        ew_wide = _trapezoid_ew(v_grid, conv_wide)
+        assert abs(ew_wide - ew_before) / ew_before < 1e-12
+        assert max(conv_wide) - min(conv_wide) < 1e-12
+
     def test_exact_gaussian_profile_broadening(self) -> None:
         sigma_in = 8.0
         fwhm_lsf = 20.0
