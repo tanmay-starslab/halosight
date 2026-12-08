@@ -13,6 +13,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type BlazarTabId = 'sed' | 'neutrino' | 'sequence' | 'catalog';
 export type BlazarPresetId =
   | 'txs0506_056'
@@ -416,7 +417,7 @@ export class BlazarNeutrinoModal {
           <div class="blz-header-controls">
             <div class="blz-select-wrap">
               <label class="blz-ctrl-label" for="blz-preset-select">Target</label>
-              <select id="blz-preset-select" class="blz-select" data-slot="preset-select">
+              <select id="blz-preset-select" class="blz-select" data-slot="preset-select" data-cursor="pointer">
                 <option value="txs0506_056">TXS 0506+056 (IceCube-170922A Blazar)</option>
                 <option value="ngc1068_seyfert">NGC 1068 (Obscured Seyfert II Corona)</option>
                 <option value="mrk421_hbl">Markarian 421 (TeV HBL Blazar)</option>
@@ -424,27 +425,27 @@ export class BlazarNeutrinoModal {
                 <option value="pks1424_240">PKS 1424+240 (IceCube Hot Spot BL Lac)</option>
               </select>
             </div>
-            <button class="blz-btn" type="button" data-action="export-csv" data-tooltip="Download broadband photon and neutrino SED as RFC-4180 CSV">CSV</button>
-            <button class="blz-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX multi-messenger benchmark table">ApJ LaTeX</button>
-            <button class="blz-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
-            <button class="blz-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active source preset">Reset</button>
-            <button class="blz-close-btn" type="button" data-action="close" aria-label="Close Blazar Neutrino Lab">
+            <button class="blz-btn" type="button" data-action="export-csv" data-cursor="pointer" data-tooltip="Download broadband photon and neutrino SED as RFC-4180 CSV">CSV</button>
+            <button class="blz-btn" type="button" data-action="export-latex" data-cursor="pointer" data-tooltip="Download ApJ deluxetable* LaTeX multi-messenger benchmark table">ApJ LaTeX</button>
+            <button class="blz-btn" type="button" data-action="export-bibtex" data-cursor="pointer" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="blz-btn" type="button" data-action="reset" data-cursor="pointer" data-tooltip="Reset sliders to active source preset">Reset</button>
+            <button class="blz-close-btn" type="button" data-action="close" data-cursor="pointer" aria-label="Close Blazar Neutrino Lab">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
         <div class="blz-tabs" role="tablist" aria-label="Multi-Messenger Blazar Neutrino Views">
-          <button class="blz-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="sed">
+          <button class="blz-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="sed" data-cursor="pointer">
             1. Multi-Messenger Photon + Neutrino SED
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="neutrino">
+          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="neutrino" data-cursor="pointer">
             2. IceCube Neutrino Spectrum &amp; Event Rate
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sequence">
+          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sequence" data-cursor="pointer">
             3. Blazar Sequence &amp; EBL Horizon
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog">
+          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog" data-cursor="pointer">
             4. Multi-Messenger Catalog &amp; Power Budget
           </button>
         </div>
@@ -458,7 +459,7 @@ export class BlazarNeutrinoModal {
                 <span>Redshift z</span>
                 <span class="mono" data-val="redshift">0.3365</span>
               </div>
-              <input type="range" min="0.002" max="2.5" step="0.002" value="0.3365" data-param="redshift" aria-label="Cosmological Redshift" />
+              <input type="range" min="0.002" max="2.5" step="0.002" value="0.3365" data-param="redshift" data-cursor="pointer" aria-label="Cosmological Redshift" />
             </div>
 
             <div class="blz-slider-row">
@@ -466,7 +467,7 @@ export class BlazarNeutrinoModal {
                 <span>Bulk Lorentz &#915;</span>
                 <span class="mono" data-val="gammaBulk">15.0</span>
               </div>
-              <input type="range" min="1.0" max="40.0" step="0.5" value="15.0" data-param="gammaBulk" aria-label="Bulk Lorentz Factor" />
+              <input type="range" min="1.0" max="40.0" step="0.5" value="15.0" data-param="gammaBulk" data-cursor="pointer" aria-label="Bulk Lorentz Factor" />
             </div>
 
             <div class="blz-slider-row">
@@ -474,7 +475,7 @@ export class BlazarNeutrinoModal {
                 <span>Viewing Angle &#952;<sub>v</sub></span>
                 <span class="mono" data-val="thetaV">2.2&#176;</span>
               </div>
-              <input type="range" min="0.0" max="30.0" step="0.1" value="2.2" data-param="thetaV" aria-label="Jet Viewing Angle" />
+              <input type="range" min="0.0" max="30.0" step="0.1" value="2.2" data-param="thetaV" data-cursor="pointer" aria-label="Jet Viewing Angle" />
             </div>
 
             <div class="blz-slider-row">
@@ -482,7 +483,7 @@ export class BlazarNeutrinoModal {
                 <span>Declination &#948; (IceCube)</span>
                 <span class="mono" data-val="declination">+5.7&#176;</span>
               </div>
-              <input type="range" min="-70.0" max="70.0" step="0.5" value="5.69" data-param="declination" aria-label="Source Declination" />
+              <input type="range" min="-70.0" max="70.0" step="0.5" value="5.69" data-param="declination" data-cursor="pointer" aria-label="Source Declination" />
             </div>
 
             <div class="blz-section-head">Magnetic &amp; Leptonic Zone</div>
@@ -492,7 +493,7 @@ export class BlazarNeutrinoModal {
                 <span>Magnetic Field B</span>
                 <span class="mono" data-val="bField">0.80 G</span>
               </div>
-              <input type="range" min="0.05" max="50.0" step="0.05" value="0.80" data-param="bField" aria-label="Magnetic Field Strength" />
+              <input type="range" min="0.05" max="50.0" step="0.05" value="0.80" data-param="bField" data-cursor="pointer" aria-label="Magnetic Field Strength" />
             </div>
 
             <div class="blz-slider-row">
@@ -500,7 +501,7 @@ export class BlazarNeutrinoModal {
                 <span>log<sub>10</sub> R<sub>blob</sub></span>
                 <span class="mono" data-val="logRBlob">16.00 cm</span>
               </div>
-              <input type="range" min="13.2" max="17.5" step="0.05" value="16.0" data-param="logRBlob" aria-label="Emitting Blob Radius" />
+              <input type="range" min="13.2" max="17.5" step="0.05" value="16.0" data-param="logRBlob" data-cursor="pointer" aria-label="Emitting Blob Radius" />
             </div>
 
             <div class="blz-slider-row">
@@ -508,7 +509,7 @@ export class BlazarNeutrinoModal {
                 <span>Electron Break log<sub>10</sub> &#947;<sub>b</sub></span>
                 <span class="mono" data-val="logGammaB">3.60</span>
               </div>
-              <input type="range" min="1.5" max="5.8" step="0.05" value="3.6" data-param="logGammaB" aria-label="Electron Break Lorentz Factor" />
+              <input type="range" min="1.5" max="5.8" step="0.05" value="3.6" data-param="logGammaB" data-cursor="pointer" aria-label="Electron Break Lorentz Factor" />
             </div>
 
             <div class="blz-slider-row">
@@ -516,7 +517,7 @@ export class BlazarNeutrinoModal {
                 <span>log<sub>10</sub> L<sub>e</sub> (Electrons)</span>
                 <span class="mono" data-val="logLe">44.35 erg/s</span>
               </div>
-              <input type="range" min="41.5" max="47.0" step="0.05" value="44.35" data-param="logLe" aria-label="Electron Luminosity" />
+              <input type="range" min="41.5" max="47.0" step="0.05" value="44.35" data-param="logLe" data-cursor="pointer" aria-label="Electron Luminosity" />
             </div>
 
             <div class="blz-slider-row">
@@ -524,7 +525,7 @@ export class BlazarNeutrinoModal {
                 <span>External Field log<sub>10</sub> u<sub>ext</sub></span>
                 <span class="mono" data-val="logUExt">-4.20</span>
               </div>
-              <input type="range" min="-8.0" max="2.0" step="0.1" value="-4.2" data-param="logUExt" aria-label="External Photon Energy Density" />
+              <input type="range" min="-8.0" max="2.0" step="0.1" value="-4.2" data-param="logUExt" data-cursor="pointer" aria-label="External Photon Energy Density" />
             </div>
 
             <div class="blz-section-head">Hadronic Protons &amp; Neutrinos</div>
@@ -534,7 +535,7 @@ export class BlazarNeutrinoModal {
                 <span>log<sub>10</sub> L<sub>p</sub> (Protons)</span>
                 <span class="mono" data-val="logLp">46.85 erg/s</span>
               </div>
-              <input type="range" min="42.0" max="49.0" step="0.05" value="46.85" data-param="logLp" aria-label="Proton Luminosity" />
+              <input type="range" min="42.0" max="49.0" step="0.05" value="46.85" data-param="logLp" data-cursor="pointer" aria-label="Proton Luminosity" />
             </div>
 
             <div class="blz-slider-row">
@@ -542,24 +543,24 @@ export class BlazarNeutrinoModal {
                 <span>log<sub>10</sub> (E<sub>p,max</sub> / eV)</span>
                 <span class="mono" data-val="logEpMax">15.80</span>
               </div>
-              <input type="range" min="13.0" max="18.5" step="0.05" value="15.8" data-param="logEpMax" aria-label="Maximum Proton Energy" />
+              <input type="range" min="13.0" max="18.5" step="0.05" value="15.8" data-param="logEpMax" data-cursor="pointer" aria-label="Maximum Proton Energy" />
             </div>
 
             <div class="blz-toggles">
-              <label class="blz-check">
-                <input type="checkbox" checked data-toggle="sensitivities" />
+              <label class="blz-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="sensitivities" data-cursor="pointer" />
                 <span>Fermi-LAT / CTA / IceCube Limits</span>
               </label>
-              <label class="blz-check">
-                <input type="checkbox" checked data-toggle="eblIntrinsic" />
+              <label class="blz-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="eblIntrinsic" data-cursor="pointer" />
                 <span>Intrinsic (Unattenuated) VHE</span>
               </label>
-              <label class="blz-check">
-                <input type="checkbox" checked data-toggle="icecubeObs" />
+              <label class="blz-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="icecubeObs" data-cursor="pointer" />
                 <span>IceCube TXS 0506 / NGC 1068 Data</span>
               </label>
-              <label class="blz-check">
-                <input type="checkbox" checked data-toggle="diffuseFlux" />
+              <label class="blz-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="diffuseFlux" data-cursor="pointer" />
                 <span>IceCube Diffuse Benchmark</span>
               </label>
             </div>
@@ -584,7 +585,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="sed-badge">Lepto-Hadronic</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas role="img" class="blz-canvas" data-canvas="sed" aria-label="Blazar Neutrino SED plot"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="sed" data-cursor="crosshair" aria-label="Blazar Neutrino SED plot"></canvas>
                   </div>
                 </div>
                 <div class="blz-canvas-card">
@@ -593,7 +594,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="doppler-badge">&#948;D = 22.5</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas role="img" class="blz-canvas" data-canvas="doppler" aria-label="Blazar Neutrino doppler plot"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="doppler" data-cursor="crosshair" aria-label="Blazar Neutrino doppler plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -608,7 +609,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="nu-badge">p&#947; + pp</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas role="img" class="blz-canvas" data-canvas="nuSpec" aria-label="Blazar Neutrino nuSpec plot"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="nuSpec" data-cursor="crosshair" aria-label="Blazar Neutrino nuSpec plot"></canvas>
                   </div>
                 </div>
                 <div class="blz-canvas-card">
@@ -617,7 +618,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="aeff-badge">IC86 Point Source</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas role="img" class="blz-canvas" data-canvas="aeff" aria-label="Blazar Neutrino aeff plot"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="aeff" data-cursor="crosshair" aria-label="Blazar Neutrino aeff plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -632,7 +633,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="seq-badge">FSRQ / LBL / IBL / HBL</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas role="img" class="blz-canvas" data-canvas="seq" aria-label="Blazar Neutrino seq plot"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="seq" data-cursor="crosshair" aria-label="Blazar Neutrino seq plot"></canvas>
                   </div>
                 </div>
                 <div class="blz-canvas-card">
@@ -641,7 +642,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="ebl-badge">&#964;(1 TeV) = 3.4</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas role="img" class="blz-canvas" data-canvas="ebl" aria-label="Blazar Neutrino ebl plot"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="ebl" data-cursor="crosshair" aria-label="Blazar Neutrino ebl plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -701,6 +702,35 @@ export class BlazarNeutrinoModal {
     this.aeffCanvas = this.el.querySelector('[data-canvas="aeff"]')!;
     this.seqCanvas = this.el.querySelector('[data-canvas="seq"]')!;
     this.eblCanvas = this.el.querySelector('[data-canvas="ebl"]')!;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.data) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading multi-messenger blazar and neutrino telemetry',
+        cards: [{ titleWidth: 42, lineWidths: [76, 54], compact: true }],
+      })}</div>`;
+      this.catalogBodyEl.innerHTML = `<tr><td colspan="14">${renderSkeletonCardStack({
+        label: 'Loading multi-messenger blazar catalog',
+        cards: [
+          { titleWidth: 46, lineWidths: [82], compact: true },
+          { titleWidth: 38, lineWidths: [74], compact: true },
+        ],
+      })}</td></tr>`;
+      this.budgetCardEl.innerHTML = renderSkeletonLines({
+        label: 'Computing blazar jet power budget',
+        widths: [56, 84, 72, 60],
+        includeTitle: true,
+      });
+    }
+    if (!this.benchmarks) {
+      this.refsCardEl.innerHTML = renderSkeletonLines({
+        label: 'Loading blazar and IceCube literature references',
+        widths: [60, 88, 76, 64],
+        includeTitle: true,
+      });
+    }
   }
 
   private bindEvents(): void {
@@ -965,13 +995,18 @@ export class BlazarNeutrinoModal {
     this.benchAbortCtrl = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/blazar-neutrino/benchmarks`, { signal: ctrl.signal });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (!this.benchmarks) this.refsCardEl.innerHTML = '';
+        return;
+      }
       const bench = (await res.json()) as BlazarBenchmarksBundle;
       if (ctrl.signal.aborted) return;
       this.benchmarks = bench;
       this.renderCatalogTab();
     } catch {
-      // Non-fatal fallback
+      if (!ctrl.signal.aborted && !this.benchmarks) {
+        this.refsCardEl.innerHTML = '';
+      }
     } finally {
       if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
@@ -983,6 +1018,7 @@ export class BlazarNeutrinoModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing SED...';
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/blazar-neutrino/analyze`, {
         method: 'POST',
@@ -1000,6 +1036,11 @@ export class BlazarNeutrinoModal {
       this.renderActiveTabVisuals();
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.catalogBodyEl.innerHTML = '';
+        this.budgetCardEl.innerHTML = '';
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
@@ -2339,7 +2380,7 @@ export class BlazarNeutrinoModal {
             row.icecube_sigma >= 3.0 ? 'blz-pill-high' : 'blz-pill-low';
           const decSign = row.declination_deg >= 0 ? '+' : '';
           return `
-            <tr class="blz-row-click ${active ? 'blz-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
+            <tr class="blz-row-click ${active ? 'blz-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${active}">
               <td><strong>${escapeHtml(row.name)}</strong></td>
               <td>${escapeHtml(row.source_class)}</td>
               <td class="mono">${row.redshift < 0.05 ? row.redshift.toFixed(4) : row.redshift.toFixed(3)}</td>
@@ -2421,6 +2462,14 @@ export class BlazarNeutrinoModal {
     }
 
     const refs = this.benchmarks?.bibtex_refs ?? [];
+    if (!this.benchmarks && this.benchAbortCtrl !== null && refs.length === 0) {
+      this.refsCardEl.innerHTML = renderSkeletonLines({
+        label: 'Loading blazar and IceCube literature references',
+        widths: [60, 88, 76, 64],
+        includeTitle: true,
+      });
+      return;
+    }
     this.refsCardEl.innerHTML = `
       <div class="blz-diag-head">
         <span class="blz-diag-title">Multi-Messenger Blazar &amp; IceCube Literature</span>

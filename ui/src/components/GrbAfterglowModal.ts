@@ -12,6 +12,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type GrbTabId = 'lightcurves' | 'sed' | 'closure' | 'benchmarks';
 export type GrbPresetId =
   | 'grb170817a_gw'
@@ -417,7 +418,7 @@ export class GrbAfterglowModal {
           <div class="grb-header-controls">
             <div class="grb-select-wrap">
               <label class="grb-ctrl-label" for="grb-preset-select">GRB Preset</label>
-              <select id="grb-preset-select" class="grb-select" data-slot="preset-select">
+              <select id="grb-preset-select" class="grb-select" data-slot="preset-select" data-cursor="pointer">
                 <option value="grb170817a_gw">GRB 170817A / GW170817 (Off-Axis BNS)</option>
                 <option value="grb221009a_boat">GRB 221009A (BOAT 10&#x2075;&#x2075; erg VHE)</option>
                 <option value="grb190114c_tev">GRB 190114C (MAGIC TeV SSC)</option>
@@ -425,27 +426,27 @@ export class GrbAfterglowModal {
                 <option value="grb090510_short">GRB 090510 (On-Axis Short GeV)</option>
               </select>
             </div>
-            <button class="grb-btn" type="button" data-action="export-csv" data-tooltip="Download multi-band afterglow light curves as RFC-4180 CSV">CSV</button>
-            <button class="grb-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX GRB energetics scorecard">ApJ LaTeX</button>
-            <button class="grb-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
-            <button class="grb-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active preset values">Reset</button>
-            <button class="grb-close-btn" type="button" data-action="close" aria-label="Close Observatory">
+            <button class="grb-btn" type="button" data-action="export-csv" data-cursor="pointer" data-tooltip="Download multi-band afterglow light curves as RFC-4180 CSV">CSV</button>
+            <button class="grb-btn" type="button" data-action="export-latex" data-cursor="pointer" data-tooltip="Download ApJ deluxetable* LaTeX GRB energetics scorecard">ApJ LaTeX</button>
+            <button class="grb-btn" type="button" data-action="export-bibtex" data-cursor="pointer" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="grb-btn" type="button" data-action="reset" data-cursor="pointer" data-tooltip="Reset sliders to active preset values">Reset</button>
+            <button class="grb-close-btn" type="button" data-action="close" data-cursor="pointer" aria-label="Close Observatory">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
         <div class="grb-tabs" role="tablist" aria-label="GRB Afterglow Observatory Views">
-          <button class="grb-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="lightcurves">
+          <button class="grb-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="lightcurves" data-cursor="pointer">
             1. Multi-Band Light Curves &amp; Off-Axis Jet
           </button>
-          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sed">
+          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sed" data-cursor="pointer">
             2. Broadband Synchrotron + SSC SED
           </button>
-          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="closure">
+          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="closure" data-cursor="pointer">
             3. Closure Relations (&#945;-&#946;) &amp; Amati Plane
           </button>
-          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
+          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
             4. GRB Benchmarks &amp; Relativistic Budget
           </button>
         </div>
@@ -456,7 +457,7 @@ export class GrbAfterglowModal {
 
             <div class="grb-field-row">
               <label class="grb-field-label" for="grb-medium-select">Circumburst Profile</label>
-              <select id="grb-medium-select" class="grb-select grb-select-full" data-slot="medium-select">
+              <select id="grb-medium-select" class="grb-select grb-select-full" data-slot="medium-select" data-cursor="pointer">
                 <option value="ism">Uniform ISM (k = 0)</option>
                 <option value="wind">Stellar Wind (k = 2)</option>
               </select>
@@ -464,7 +465,7 @@ export class GrbAfterglowModal {
 
             <div class="grb-field-row">
               <label class="grb-field-label" for="grb-structure-select">Jet Angular Profile</label>
-              <select id="grb-structure-select" class="grb-select grb-select-full" data-slot="structure-select">
+              <select id="grb-structure-select" class="grb-select grb-select-full" data-slot="structure-select" data-cursor="pointer">
                 <option value="gaussian">Gaussian Structured Jet</option>
                 <option value="power_law">Power-Law Structured Jet</option>
                 <option value="top_hat">Uniform Top-Hat Jet</option>
@@ -476,7 +477,7 @@ export class GrbAfterglowModal {
                 <span>log<sub>10</sub> E<sub>K,iso</sub></span>
                 <span class="mono" data-val="logEk">52.48 erg</span>
               </div>
-              <input type="range" min="49.0" max="55.5" step="0.05" value="52.48" data-param="logEk" aria-label="Log10 Isotropic Kinetic Energy" />
+              <input type="range" min="49.0" max="55.5" step="0.05" value="52.48" data-param="logEk" data-cursor="pointer" aria-label="Log10 Isotropic Kinetic Energy" />
             </div>
 
             <div class="grb-slider-row">
@@ -484,7 +485,7 @@ export class GrbAfterglowModal {
                 <span data-slot="density-label">log<sub>10</sub> n<sub>0</sub></span>
                 <span class="mono" data-val="logDens">-3.00 cm<sup>-3</sup></span>
               </div>
-              <input type="range" min="-5.0" max="2.0" step="0.05" value="-3.0" data-param="logDens" aria-label="Log10 Circumburst Density" />
+              <input type="range" min="-5.0" max="2.0" step="0.05" value="-3.0" data-param="logDens" data-cursor="pointer" aria-label="Log10 Circumburst Density" />
             </div>
 
             <div class="grb-slider-row">
@@ -492,7 +493,7 @@ export class GrbAfterglowModal {
                 <span>Initial Lorentz &#915;<sub>0</sub></span>
                 <span class="mono" data-val="gamma0">250</span>
               </div>
-              <input type="range" min="30" max="1000" step="10" value="250" data-param="gamma0" aria-label="Initial Bulk Lorentz Factor" />
+              <input type="range" min="30" max="1000" step="10" value="250" data-param="gamma0" data-cursor="pointer" aria-label="Initial Bulk Lorentz Factor" />
             </div>
 
             <div class="grb-section-head">Jet Geometry &amp; Viewing Angle</div>
@@ -502,7 +503,7 @@ export class GrbAfterglowModal {
                 <span>Jet Core Angle &#952;<sub>j</sub></span>
                 <span class="mono" data-val="thetaJ">4.5&#176;</span>
               </div>
-              <input type="range" min="0.8" max="20.0" step="0.1" value="4.5" data-param="thetaJ" aria-label="Jet Half-Opening Angle" />
+              <input type="range" min="0.8" max="20.0" step="0.1" value="4.5" data-param="thetaJ" data-cursor="pointer" aria-label="Jet Half-Opening Angle" />
             </div>
 
             <div class="grb-slider-row">
@@ -510,7 +511,7 @@ export class GrbAfterglowModal {
                 <span>Viewing Angle &#952;<sub>v</sub></span>
                 <span class="mono" data-val="thetaV">22.0&#176;</span>
               </div>
-              <input type="range" min="0.0" max="45.0" step="0.5" value="22.0" data-param="thetaV" aria-label="Observer Viewing Angle" />
+              <input type="range" min="0.0" max="45.0" step="0.5" value="22.0" data-param="thetaV" data-cursor="pointer" aria-label="Observer Viewing Angle" />
             </div>
 
             <div class="grb-slider-row">
@@ -518,7 +519,7 @@ export class GrbAfterglowModal {
                 <span>Redshift z</span>
                 <span class="mono" data-val="redshift">0.0099</span>
               </div>
-              <input type="range" min="0.005" max="4.5" step="0.005" value="0.0099" data-param="redshift" aria-label="Cosmological Redshift" />
+              <input type="range" min="0.005" max="4.5" step="0.005" value="0.0099" data-param="redshift" data-cursor="pointer" aria-label="Cosmological Redshift" />
             </div>
 
             <div class="grb-section-head">Shock Microphysics &amp; SED Epoch</div>
@@ -528,7 +529,7 @@ export class GrbAfterglowModal {
                 <span>Electron Index p</span>
                 <span class="mono" data-val="electronP">2.17</span>
               </div>
-              <input type="range" min="2.05" max="2.90" step="0.01" value="2.17" data-param="electronP" aria-label="Electron Power-Law Index" />
+              <input type="range" min="2.05" max="2.90" step="0.01" value="2.17" data-param="electronP" data-cursor="pointer" aria-label="Electron Power-Law Index" />
             </div>
 
             <div class="grb-slider-row">
@@ -536,7 +537,7 @@ export class GrbAfterglowModal {
                 <span>log<sub>10</sub> &#949;<sub>e</sub></span>
                 <span class="mono" data-val="logEpsE">-1.00</span>
               </div>
-              <input type="range" min="-3.0" max="-0.3" step="0.05" value="-1.0" data-param="logEpsE" aria-label="Log10 Electron Energy Fraction" />
+              <input type="range" min="-3.0" max="-0.3" step="0.05" value="-1.0" data-param="logEpsE" data-cursor="pointer" aria-label="Log10 Electron Energy Fraction" />
             </div>
 
             <div class="grb-slider-row">
@@ -544,7 +545,7 @@ export class GrbAfterglowModal {
                 <span>log<sub>10</sub> &#949;<sub>B</sub></span>
                 <span class="mono" data-val="logEpsB">-3.00</span>
               </div>
-              <input type="range" min="-5.5" max="-0.5" step="0.05" value="-3.0" data-param="logEpsB" aria-label="Log10 Magnetic Energy Fraction" />
+              <input type="range" min="-5.5" max="-0.5" step="0.05" value="-3.0" data-param="logEpsB" data-cursor="pointer" aria-label="Log10 Magnetic Energy Fraction" />
             </div>
 
             <div class="grb-slider-row">
@@ -552,24 +553,24 @@ export class GrbAfterglowModal {
                 <span>SED Epoch t<sub>obs</sub></span>
                 <span class="mono" data-val="sedEpoch">155.0 d</span>
               </div>
-              <input type="range" min="-2.0" max="2.8" step="0.02" value="2.19" data-param="sedEpoch" aria-label="SED Snapshot Observer Epoch" />
+              <input type="range" min="-2.0" max="2.8" step="0.02" value="2.19" data-param="sedEpoch" data-cursor="pointer" aria-label="SED Snapshot Observer Epoch" />
             </div>
 
             <div class="grb-toggles">
-              <label class="grb-check">
-                <input type="checkbox" checked data-toggle="gwObs" />
+              <label class="grb-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="gwObs" data-cursor="pointer" />
                 <span>GW170817 VLA / Chandra Data</span>
               </label>
-              <label class="grb-check">
-                <input type="checkbox" checked data-toggle="onAxisRef" />
+              <label class="grb-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="onAxisRef" data-cursor="pointer" />
                 <span>On-Axis 3 GHz Reference</span>
               </label>
-              <label class="grb-check">
-                <input type="checkbox" checked data-toggle="observatories" />
+              <label class="grb-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="observatories" data-cursor="pointer" />
                 <span>VLA / Rubin / Swift / CTA Limits</span>
               </label>
-              <label class="grb-check">
-                <input type="checkbox" checked data-toggle="eblAtten" />
+              <label class="grb-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="eblAtten" data-cursor="pointer" />
                 <span>EBL TeV Attenuation</span>
               </label>
             </div>
@@ -594,7 +595,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="lc-badge">Off-Axis Peak</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas role="img" class="grb-canvas" data-canvas="lightcurves" aria-label="Grb Afterglow lightcurves plot"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="lightcurves" data-cursor="crosshair" aria-label="Grb Afterglow lightcurves plot"></canvas>
                   </div>
                 </div>
                 <div class="grb-canvas-card">
@@ -603,7 +604,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="jet-badge">Gaussian Core</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas role="img" class="grb-canvas" data-canvas="jet" aria-label="Grb Afterglow jet plot"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="jet" data-cursor="crosshair" aria-label="Grb Afterglow jet plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -618,7 +619,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="sed-badge">t = 155 d</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas role="img" class="grb-canvas" data-canvas="sed" aria-label="Grb Afterglow SED plot"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="sed" data-cursor="crosshair" aria-label="Grb Afterglow SED plot"></canvas>
                   </div>
                 </div>
                 <div class="grb-canvas-card">
@@ -627,7 +628,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="nu-badge">Slow Cooling</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas role="img" class="grb-canvas" data-canvas="nu" aria-label="Grb Afterglow nu plot"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="nu" data-cursor="crosshair" aria-label="Grb Afterglow nu plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -642,7 +643,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="closure-badge">F<sub>&#957;</sub> ~ t<sup>-&#945;</sup> &#957;<sup>-&#946;</sup></span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas role="img" class="grb-canvas" data-canvas="closure" aria-label="Grb Afterglow closure plot"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="closure" data-cursor="crosshair" aria-label="Grb Afterglow closure plot"></canvas>
                   </div>
                 </div>
                 <div class="grb-canvas-card">
@@ -651,7 +652,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="amati-badge">14 Landmark GRBs</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas role="img" class="grb-canvas" data-canvas="amati" aria-label="Grb Afterglow amati plot"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="amati" data-cursor="crosshair" aria-label="Grb Afterglow amati plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -713,6 +714,35 @@ export class GrbAfterglowModal {
     this.nuCanvas = this.el.querySelector('[data-canvas="nu"]')!;
     this.closureCanvas = this.el.querySelector('[data-canvas="closure"]')!;
     this.amatiCanvas = this.el.querySelector('[data-canvas="amati"]')!;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.data) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading GRB relativistic jet and afterglow telemetry',
+        cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+      this.benchBodyEl.innerHTML = `<tr><td colspan="13">${renderSkeletonCardStack({
+        label: 'Loading GRB afterglow benchmarks',
+        cards: [
+          { titleWidth: 46, lineWidths: [82], compact: true },
+          { titleWidth: 38, lineWidths: [74], compact: true },
+        ],
+      })}</td></tr>`;
+      this.budgetCardEl.innerHTML = renderSkeletonLines({
+        label: 'Computing GRB relativistic energetics and closure relations',
+        widths: [56, 86, 72, 64],
+        includeTitle: true,
+      });
+    }
+    if (!this.benchmarks) {
+      this.refsCardEl.innerHTML = renderSkeletonLines({
+        label: 'Loading ADS literature references',
+        widths: [60, 88, 74, 62],
+        includeTitle: true,
+      });
+    }
   }
 
   private bindEvents(): void {
@@ -988,13 +1018,18 @@ export class GrbAfterglowModal {
     this.benchAbortCtrl = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/grb/benchmarks`, { signal: ctrl.signal });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (!this.benchmarks) this.refsCardEl.innerHTML = '';
+        return;
+      }
       const bench = (await res.json()) as GrbBenchmarksBundle;
       if (ctrl.signal.aborted) return;
       this.benchmarks = bench;
       this.renderBenchmarksTab();
     } catch {
-      // Non-fatal fallback
+      if (!ctrl.signal.aborted && !this.benchmarks) {
+        this.refsCardEl.innerHTML = '';
+      }
     } finally {
       if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
@@ -1006,6 +1041,7 @@ export class GrbAfterglowModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating EATS...';
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/grb/analyze`, {
         method: 'POST',
@@ -1023,6 +1059,11 @@ export class GrbAfterglowModal {
       this.renderActiveTabVisuals();
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.benchBodyEl.innerHTML = '';
+        this.budgetCardEl.innerHTML = '';
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
@@ -2383,7 +2424,7 @@ export class GrbAfterglowModal {
           const active = row.preset_id === this.preset;
           const isShort = row.grb_class.includes('Short');
           return `
-            <tr class="grb-row-click ${active ? 'grb-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
+            <tr class="grb-row-click ${active ? 'grb-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${active}">
               <td><strong>${escapeHtml(row.name)}</strong></td>
               <td><span class="grb-class-pill ${isShort ? 'grb-pill-short' : 'grb-pill-long'}">${escapeHtml(row.grb_class)}</span></td>
               <td class="mono">${escapeHtml(row.medium)}</td>
@@ -2490,7 +2531,13 @@ export class GrbAfterglowModal {
                     `<div class="grb-ref-item"><strong>${escapeHtml(r.key)}</strong>${escapeHtml(r.citation)}</div>`,
                 )
                 .join('')
-            : '<div class="grb-ref-item">Loading ADS references...</div>'
+            : this.benchAbortCtrl !== null
+              ? renderSkeletonLines({
+                  label: 'Loading ADS literature references',
+                  widths: [60, 88, 74, 62],
+                  includeTitle: true,
+                })
+              : '<div class="grb-ref-item">No ADS references available.</div>'
         }
       </div>
     `;

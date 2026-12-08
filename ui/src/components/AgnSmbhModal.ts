@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type AgnTabId = 'sed' | 'reverberation' | 'scaling' | 'feedback';
 export type BlrGeometryId = 'thin_shell' | 'keplerian_disk' | 'biconical_outflow';
 export type AgnPresetId =
@@ -553,34 +554,34 @@ export class AgnSmbhModal {
             <span class="agn-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="agn-header-controls">
-            <select class="agn-select" data-slot="preset-select" aria-label="AGN Benchmark Preset">
+            <select class="agn-select" data-slot="preset-select" data-cursor="pointer" aria-label="AGN Benchmark Preset">
               ${PRESETS.map((p) => `<option value="${p.id}">${escapeHtml(p.label)}</option>`).join('')}
             </select>
-            <button type="button" class="agn-btn" data-action="export-csv" data-tooltip="Download SED, ICCF & SMBH Scaling CSV">
+            <button type="button" class="agn-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Download SED, ICCF & SMBH Scaling CSV">
               ${iconSvg('download', 12)}
               <span>CSV</span>
             </button>
-            <button type="button" class="agn-btn" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX">
+            <button type="button" class="agn-btn" data-action="export-latex" data-cursor="pointer" data-tooltip="Download ApJ deluxetable* LaTeX">
               ${iconSvg('file', 12)}
               <span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="agn-close-btn" data-action="close" aria-label="Close AGN and SMBH Studio">
+            <button type="button" class="agn-close-btn" data-action="close" data-cursor="pointer" aria-label="Close AGN and SMBH Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
         <div class="agn-tabs" role="tablist" aria-label="AGN Observatory Tabs">
-          <button type="button" class="agn-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="sed">
+          <button type="button" class="agn-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="sed" data-cursor="pointer">
             ${formatMathHtml('1. Accretion Disk + Clumpy Torus SED ($\\nu L_\\nu$)')}
           </button>
-          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="reverberation">
+          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="reverberation" data-cursor="pointer">
             ${formatMathHtml('2. BLR Reverberation & ICCF Lag')}
           </button>
-          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="scaling">
+          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="scaling" data-cursor="pointer">
             ${formatMathHtml('3. $M_{\\rm BH}$–$\\sigma_*$ & $M_{\\rm BH}$–$M_\\star$ (JWST LRDs)')}
           </button>
-          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="feedback">
+          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="feedback" data-cursor="pointer">
             ${formatMathHtml('4. Bondi Accretion, Jet Power & Quenching')}
           </button>
         </div>
@@ -598,7 +599,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-readout mono" data-slot="sed-readout">Hover spectrum to inspect bands</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas role="img" class="agn-canvas agn-interactive-canvas" data-canvas="sed-main" aria-label="Agn Smbh SED diagnostic plot"></canvas>
+                  <canvas role="img" class="agn-canvas agn-interactive-canvas" data-canvas="sed-main" data-cursor="crosshair" aria-label="Agn Smbh SED diagnostic plot"></canvas>
                 </div>
               </div>
               <div class="agn-sed-side">
@@ -607,7 +608,7 @@ export class AgnSmbhModal {
                     <span class="agn-panel-title">${formatMathHtml('Kerr Spin $\\eta(a_*)$ & $r_{\\rm ISCO}(a_*)$')}</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas role="img" class="agn-canvas" data-canvas="spin-curve" aria-label="Agn Smbh spin curve plot"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="spin-curve" data-cursor="crosshair" aria-label="Agn Smbh spin curve plot"></canvas>
                   </div>
                 </div>
                 <div class="agn-panel">
@@ -615,7 +616,7 @@ export class AgnSmbhModal {
                     <span class="agn-panel-title">AGN Unification &amp; Sightline Geometry</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas role="img" class="agn-canvas" data-canvas="torus-geom" aria-label="Agn Smbh torus geom plot"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="torus-geom" data-cursor="crosshair" aria-label="Agn Smbh torus geom plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -628,10 +629,10 @@ export class AgnSmbhModal {
                 <div class="agn-panel">
                   <div class="agn-panel-head">
                     <span class="agn-panel-title">${formatMathHtml('DRW Continuum $L_{5100}(t)$ & Convolved Broad-Line Echo')}</span>
-                    <span class="agn-panel-readout mono" data-slot="reverb-readout">Running ICCF...</span>
+                    <span class="agn-panel-readout mono" data-slot="reverb-readout">Syncing ICCF…</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas role="img" class="agn-canvas" data-canvas="reverb-lc" aria-label="Agn Smbh reverb light curve plot"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="reverb-lc" data-cursor="crosshair" aria-label="Agn Smbh reverb light curve plot"></canvas>
                   </div>
                 </div>
                 <div class="agn-panel">
@@ -639,7 +640,7 @@ export class AgnSmbhModal {
                     <span class="agn-panel-title">${formatMathHtml('Transfer Function $\\Psi(\\tau)$ & Interpolated Cross-Correlation $\\mathrm{ICCF}(\\tau)$')}</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas role="img" class="agn-canvas" data-canvas="reverb-iccf" aria-label="Agn Smbh reverb iccf plot"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="reverb-iccf" data-cursor="crosshair" aria-label="Agn Smbh reverb iccf plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -648,7 +649,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-title">${formatMathHtml('Bentz+13 $R_{\\rm BLR}$–$L_{5100}$ & Virial $M_{\\rm BH}$')}</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas role="img" class="agn-canvas" data-canvas="reverb-bentz" aria-label="Agn Smbh reverb bentz plot"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="reverb-bentz" data-cursor="crosshair" aria-label="Agn Smbh reverb bentz plot"></canvas>
                 </div>
               </div>
             </div>
@@ -659,10 +660,10 @@ export class AgnSmbhModal {
               <div class="agn-panel">
                 <div class="agn-panel-head">
                   <span class="agn-panel-title">${formatMathHtml('$M_{\\rm BH}$–$\\sigma_*$ (Kormendy & Ho 2013 + EHT / GRAVITY)')}</span>
-                  <span class="agn-panel-readout mono" data-slot="scaling-readout">Computing...</span>
+                  <span class="agn-panel-readout mono" data-slot="scaling-readout">Syncing scaling…</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas role="img" class="agn-canvas" data-canvas="m-sigma" aria-label="Agn Smbh m sigma plot"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="m-sigma" data-cursor="crosshair" aria-label="Agn Smbh m sigma plot"></canvas>
                 </div>
               </div>
               <div class="agn-panel">
@@ -670,7 +671,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-title">${formatMathHtml('$M_{\\rm BH}$–$M_\\star$ (Reines+15 Local vs JWST High-$z$ Overmassive BHs)')}</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas role="img" class="agn-canvas" data-canvas="m-star" aria-label="Agn Smbh m star plot"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="m-star" data-cursor="crosshair" aria-label="Agn Smbh m star plot"></canvas>
                 </div>
               </div>
             </div>
@@ -681,10 +682,10 @@ export class AgnSmbhModal {
               <div class="agn-panel">
                 <div class="agn-panel-head">
                   <span class="agn-panel-title">${formatMathHtml('Kinetic-Jet Power $P_{\\rm jet}$ vs Core Cooling $L_{\\rm cool}$ (Weinberger+17)')}</span>
-                  <span class="agn-panel-readout mono" data-slot="feedback-readout" role="status" aria-live="polite">Computing...</span>
+                  <span class="agn-panel-readout mono" data-slot="feedback-readout" role="status" aria-live="polite">Syncing feedback…</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas role="img" class="agn-canvas" data-canvas="fb-power" aria-label="Agn Smbh fb power plot"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="fb-power" data-cursor="crosshair" aria-label="Agn Smbh fb power plot"></canvas>
                 </div>
               </div>
               <div class="agn-panel">
@@ -692,7 +693,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-title">${formatMathHtml('Quenching Energy Balance ($E_{\\rm AGN} / E_{\\rm bind}$) & Bondi Accretion')}</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas role="img" class="agn-canvas" data-canvas="fb-quench" aria-label="Agn Smbh fb quench plot"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="fb-quench" data-cursor="crosshair" aria-label="Agn Smbh fb quench plot"></canvas>
                 </div>
               </div>
             </div>
@@ -729,6 +730,16 @@ export class AgnSmbhModal {
     this.feedbackReadoutEl = this.el.querySelector('[data-slot="feedback-readout"]')!;
 
     this.renderControlsBar();
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.sedData || !this.reverbData || !this.scalingData) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading AGN accretion, reverberation, and SMBH scaling telemetry',
+        cards: [{ titleWidth: 42, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+    }
   }
 
   private bindEvents(): void {
@@ -835,45 +846,45 @@ export class AgnSmbhModal {
       this.controlsBarEl.innerHTML = `
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log M_{\\rm BH}/M_\\odot$')} <strong class="mono" data-val="mbh">${this.logMBh.toFixed(2)}</strong></span>
-          <input type="range" min="5.5" max="10.5" step="0.05" value="${this.logMBh}" data-ctrl="mbh" />
+          <input type="range" min="5.5" max="10.5" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log \\lambda_{\\rm Edd}$')} <strong class="mono" data-val="edd">${this.logLambdaEdd.toFixed(2)}</strong></span>
-          <input type="range" min="-5.0" max="0.5" step="0.05" value="${this.logLambdaEdd}" data-ctrl="edd" />
+          <input type="range" min="-5.0" max="0.5" step="0.05" value="${this.logLambdaEdd}" data-ctrl="edd" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Kerr Spin $a_*$')} <strong class="mono" data-val="spin">${this.spinA.toFixed(3)}</strong></span>
-          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" />
+          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Inclination $i$')} <strong class="mono" data-val="inc">${Math.round(this.inclinationDeg)}&deg;</strong></span>
-          <input type="range" min="0" max="90" step="1" value="${this.inclinationDeg}" data-ctrl="inc" />
+          <input type="range" min="0" max="90" step="1" value="${this.inclinationDeg}" data-ctrl="inc" data-cursor="pointer" />
         </label>
         <div class="agn-seg-group" role="group" aria-label="Radio Loudness">
-          <button type="button" class="agn-seg-btn ${!this.radioLoud ? 'active' : ''}" data-radio="quiet">Radio-Quiet</button>
-          <button type="button" class="agn-seg-btn ${this.radioLoud ? 'active' : ''}" data-radio="loud">Radio-Loud Jet</button>
+          <button type="button" class="agn-seg-btn ${!this.radioLoud ? 'active' : ''}" data-radio="quiet" data-cursor="pointer">Radio-Quiet</button>
+          <button type="button" class="agn-seg-btn ${this.radioLoud ? 'active' : ''}" data-radio="loud" data-cursor="pointer">Radio-Loud Jet</button>
         </div>
       `;
     } else if (this.activeTab === 'reverberation') {
       this.controlsBarEl.innerHTML = `
         <div class="agn-seg-group" role="group" aria-label="BLR Transfer Geometry">
-          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'thin_shell' ? 'active' : ''}" data-geom="thin_shell">Thin Shell</button>
-          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'keplerian_disk' ? 'active' : ''}" data-geom="keplerian_disk">Keplerian Disk</button>
-          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'biconical_outflow' ? 'active' : ''}" data-geom="biconical_outflow">Biconical Outflow</button>
+          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'thin_shell' ? 'active' : ''}" data-geom="thin_shell" data-cursor="pointer">Thin Shell</button>
+          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'keplerian_disk' ? 'active' : ''}" data-geom="keplerian_disk" data-cursor="pointer">Keplerian Disk</button>
+          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'biconical_outflow' ? 'active' : ''}" data-geom="biconical_outflow" data-cursor="pointer">Biconical Outflow</button>
         </div>
         <div class="agn-seg-group" role="group" aria-label="Broad Emission Line">
-          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'Hbeta' ? 'active' : ''}" data-line="Hbeta">${formatMathHtml('H$\\beta$ 4861 Å')}</button>
-          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'CIV' ? 'active' : ''}" data-line="CIV">${formatMathHtml('C IV 1549 Å')}</button>
+          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'Hbeta' ? 'active' : ''}" data-line="Hbeta" data-cursor="pointer">${formatMathHtml('H$\\beta$ 4861 Å')}</button>
+          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'CIV' ? 'active' : ''}" data-line="CIV" data-cursor="pointer">${formatMathHtml('C IV 1549 Å')}</button>
         </div>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log M_{\\rm BH}$')} <strong class="mono" data-val="mbh">${this.logMBh.toFixed(2)}</strong></span>
-          <input type="range" min="5.5" max="10.0" step="0.05" value="${this.logMBh}" data-ctrl="mbh" />
+          <input type="range" min="5.5" max="10.0" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Inclination $i$')} <strong class="mono" data-val="inc">${Math.round(this.inclinationDeg)}&deg;</strong></span>
-          <input type="range" min="10" max="80" step="1" value="${this.inclinationDeg}" data-ctrl="inc" />
+          <input type="range" min="10" max="80" step="1" value="${this.inclinationDeg}" data-ctrl="inc" data-cursor="pointer" />
         </label>
-        <button type="button" class="agn-btn" data-action="reseed-drw">
+        <button type="button" class="agn-btn" data-action="reseed-drw" data-cursor="pointer">
           ${iconSvg('refresh', 12)}
           <span>New DRW Realization</span>
         </button>
@@ -882,15 +893,15 @@ export class AgnSmbhModal {
       this.controlsBarEl.innerHTML = `
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log M_{\\rm BH}/M_\\odot$')} <strong class="mono" data-val="mbh">${this.logMBh.toFixed(2)}</strong></span>
-          <input type="range" min="5.5" max="10.6" step="0.05" value="${this.logMBh}" data-ctrl="mbh" />
+          <input type="range" min="5.5" max="10.6" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Host $\\sigma_*$')} <strong class="mono" data-val="sigma">${Math.round(this.sigmaKms)} km/s</strong></span>
-          <input type="range" min="50" max="380" step="5" value="${this.sigmaKms}" data-ctrl="sigma" />
+          <input type="range" min="50" max="380" step="5" value="${this.sigmaKms}" data-ctrl="sigma" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Host $\\log M_\\star/M_\\odot$')} <strong class="mono" data-val="mstar">${this.logMStar.toFixed(2)}</strong></span>
-          <input type="range" min="8.0" max="12.2" step="0.05" value="${this.logMStar}" data-ctrl="mstar" />
+          <input type="range" min="8.0" max="12.2" step="0.05" value="${this.logMStar}" data-ctrl="mstar" data-cursor="pointer" />
         </label>
         <span class="agn-inline-note mono">${formatMathHtml(`Active $\\lambda_{\\rm Edd} = ${lambdaStr}$`)}</span>
       `;
@@ -898,19 +909,19 @@ export class AgnSmbhModal {
       this.controlsBarEl.innerHTML = `
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Core $n_e$')} <strong class="mono" data-val="ne">${this.ambientNe.toFixed(3)} cm<sup>-3</sup></strong></span>
-          <input type="range" min="0.002" max="0.40" step="0.002" value="${this.ambientNe}" data-ctrl="ne" />
+          <input type="range" min="0.002" max="0.40" step="0.002" value="${this.ambientNe}" data-ctrl="ne" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log(T_{\\rm gas}/\\mathrm{K})$')} <strong class="mono" data-val="temp">${this.logTempK.toFixed(2)}</strong></span>
-          <input type="range" min="6.0" max="8.0" step="0.05" value="${this.logTempK}" data-ctrl="temp" />
+          <input type="range" min="6.0" max="8.0" step="0.05" value="${this.logTempK}" data-ctrl="temp" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Halo $\\log M_{200c}/M_\\odot$')} <strong class="mono" data-val="mhalo">${this.logMHalo.toFixed(2)}</strong></span>
-          <input type="range" min="11.2" max="15.2" step="0.05" value="${this.logMHalo}" data-ctrl="mhalo" />
+          <input type="range" min="11.2" max="15.2" step="0.05" value="${this.logMHalo}" data-ctrl="mhalo" data-cursor="pointer" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Kerr Spin $a_*$')} <strong class="mono" data-val="spin">${this.spinA.toFixed(2)}</strong></span>
-          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" />
+          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" data-cursor="pointer" />
         </label>
       `;
     }
@@ -1061,6 +1072,7 @@ export class AgnSmbhModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing...';
+    this.renderColdSkeletons();
     try {
       const benchPromise = this.benchmarks
         ? Promise.resolve(this.benchmarks)
@@ -1115,6 +1127,9 @@ export class AgnSmbhModal {
       this.drawActiveTab();
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!this.sedData || !this.reverbData || !this.scalingData) {
+        this.kpiStripEl.innerHTML = '';
+      }
       this.statusEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
@@ -1142,6 +1157,9 @@ export class AgnSmbhModal {
       this.drawActiveTab();
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!this.sedData || !this.reverbData || !this.scalingData) {
+        this.kpiStripEl.innerHTML = '';
+      }
       this.statusEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
