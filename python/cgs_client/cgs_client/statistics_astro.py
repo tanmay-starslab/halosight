@@ -373,6 +373,9 @@ def weighted_linear_fit(
     if len(sigmas) != len(xs):
         raise ValueError(f"sigma_y length ({len(sigmas)}) must match x length ({len(xs)})")
 
+    if all(xi == xs[0] for xi in xs):
+        raise ValueError("x values must not all be identical (singular weighted design matrix)")
+
     weights: list[float] = []
     for i, s in enumerate(sigmas):
         if s <= 0.0:

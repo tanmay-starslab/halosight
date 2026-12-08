@@ -302,6 +302,9 @@ class TestWeightedLinearFit:
         with pytest.raises(ValueError):
             weighted_linear_fit([5.0, 5.0, 5.0], [1.0, 2.0, 3.0], [0.1, 0.1, 0.1])
         with pytest.raises(ValueError):
+            # Non-binary-exact constant x must still be rejected before floating-point centering
+            weighted_linear_fit([0.1, 0.1, 0.1], [0.0, 1.0, 2.0], [0.1, 0.1, 0.1])
+        with pytest.raises(ValueError):
             weighted_linear_fit([1.0, math.nan], [1.0, 2.0], [0.1, 0.1])
         with pytest.raises(ValueError):
             weighted_linear_fit([True, 2.0], [1.0, 2.0], [0.1, 0.1])  # type: ignore[list-item]
