@@ -820,6 +820,8 @@ export class IgmEorModal {
   private benchmarks: IgmEorBenchmarksBundle | null = null;
   private lyaData: LyaForestResult | null = null;
   private eorData: Eor21cmResult | null = null;
+  private lyaError: string | null = null;
+  private eorError: string | null = null;
 
   private lyaAbort: AbortController | null = null;
   private eorAbort: AbortController | null = null;
@@ -1641,6 +1643,7 @@ export class IgmEorModal {
     const ctrl = new AbortController();
     this.lyaAbort = ctrl;
     const seq = ++this.lyaSeq;
+    this.lyaError = null;
     this.statusEl.textContent = 'Computing Ly-alpha FFT...';
     if (!this.lyaData) {
       this.updateKpiStrip();
@@ -1684,15 +1687,14 @@ export class IgmEorModal {
       this.updateKpiStrip();
       this.redrawActiveTab();
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
-      this.statusEl.textContent = `Error: ${String(err)}`;
+      if ((err as Error).name === 'AbortError' || seq !== this.lyaSeq) return;
+      this.lyaError = String(err);
+      this.statusEl.textContent = `Error: ${this.lyaError}`;
       if (!this.lyaData) {
-        const msg = escapeHtml(String(err));
+        const msg = escapeHtml(this.lyaError);
         this.scorecardsEl.innerHTML = `<div class="igm-score-row">${msg}</div>`;
         this.heiiCardEl.innerHTML = `<div style="font-size:11px;color:var(--text-secondary);">${msg}</div>`;
-        if (this.activeTab === 'lya_p1d' || this.activeTab === 'thermal_tau') {
-          this.kpiStripEl.innerHTML = `<div class="igm-kpi" style="grid-column:1/-1"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">${msg}</span></div>`;
-        }
+        this.updateKpiStrip();
       }
     }
   }
@@ -1703,6 +1705,7 @@ export class IgmEorModal {
     const ctrl = new AbortController();
     this.eorAbort = ctrl;
     const seq = ++this.eorSeq;
+    this.eorError = null;
     this.statusEl.textContent = 'Computing 3D 21 cm EoR FFT...';
     if (!this.eorData) {
       this.updateKpiStrip();
@@ -1739,14 +1742,13 @@ export class IgmEorModal {
       this.updateKpiStrip();
       this.redrawActiveTab();
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
-      this.statusEl.textContent = `Error: ${String(err)}`;
+      if ((err as Error).name === 'AbortError' || seq !== this.eorSeq) return;
+      this.eorError = String(err);
+      this.statusEl.textContent = `Error: ${this.eorError}`;
       if (!this.eorData) {
-        const msg = escapeHtml(String(err));
+        const msg = escapeHtml(this.eorError);
         this.eorLimitsEl.innerHTML = `<div class="igm-score-row">${msg}</div>`;
-        if (this.activeTab === 'eor_power' || this.activeTab === 'eor_tomo') {
-          this.kpiStripEl.innerHTML = `<div class="igm-kpi" style="grid-column:1/-1"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">${msg}</span></div>`;
-        }
+        this.updateKpiStrip();
       }
     }
   }
@@ -1803,6 +1805,10 @@ export class IgmEorModal {
     if (isLya) {
       const d = this.lyaData;
       if (!d) {
+        if (this.lyaError) {
+          this.kpiStripEl.innerHTML = `<div class="igm-kpi" style="grid-column:1/-1"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">${escapeHtml(this.lyaError)}</span></div>`;
+          return;
+        }
         this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
           label: 'Loading Ly-alpha forest metrics',
           widths: [58, 86],
@@ -1840,6 +1846,10 @@ export class IgmEorModal {
     } else {
       const e = this.eorData;
       if (!e) {
+        if (this.eorError) {
+          this.kpiStripEl.innerHTML = `<div class="igm-kpi" style="grid-column:1/-1"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">${escapeHtml(this.eorError)}</span></div>`;
+          return;
+        }
         this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
           label: 'Loading 21 cm EoR metrics',
           widths: [56, 84],

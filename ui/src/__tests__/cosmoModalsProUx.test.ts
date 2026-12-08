@@ -148,6 +148,14 @@ describe('Wave 172B cosmology & IGM modals Pro-Studio UX', () => {
     assert.match(tableHtml, /aria-label="Loading DESI Y1 BAO benchmarks"/);
   });
 
+  it('preserves failed KPI error state in IgmEorModal instead of restoring aria-busy skeletons on tab switch', () => {
+    const igm = readComponent('IgmEorModal.ts');
+    assert.match(igm, /private lyaError: string \| null = null;/);
+    assert.match(igm, /private eorError: string \| null = null;/);
+    assert.match(igm, /if \(this\.lyaError\)/);
+    assert.match(igm, /if \(this\.eorError\)/);
+  });
+
   it('preserves WCAG touch target floor, dark/light contrast, contextual cursors, and reduced-motion rules', () => {
     const igm = readComponent('IgmEorModal.ts');
     assert.match(igm, /min-width:\s*24px;\s*\n\s*min-height:\s*24px;/);
