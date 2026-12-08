@@ -236,6 +236,16 @@ def test_modified_blackbody_ratio_rayleigh_jeans_and_wien_stability() -> None:
     expected_wien_pair = math.pow(801.0 / 800.0, 3.0 + beta) * math.exp(-1.0)
     assert r_wien_pair == pytest.approx(expected_wien_pair, rel=1e-12)
 
+    # Low-x target with Wien-tail reference (x0 = 699 <= 700) must not overflow intermediate expm1 ratio.
+    x_to_hz_30 = (KB_ERG_K * 30.0) / H_PLANCK_ERG_S
+    r_low_to_wien = modified_blackbody_ratio(1.0e-6 * x_to_hz_30, 699.0 * x_to_hz_30, 30.0)
+    assert math.isfinite(r_low_to_wien)
+    assert r_low_to_wien == pytest.approx(1.3132644547e267, rel=1e-9)
+
+    # Ultra-low x (< 1e-12) with Wien-tail reference (x0 = 699) also stays finite in log space.
+    r_rj_to_wien = modified_blackbody_ratio(1.0e-15 * x_to_hz_30, 699.0 * x_to_hz_30, 30.0)
+    assert math.isfinite(r_rj_to_wien) and r_rj_to_wien > 0.0
+
 
 def test_synchrotron_cooling_time_myr_reference_and_scaling() -> None:
     """Verify synchrotron cooling timescale formula and B^-2, gamma^-1 scaling."""

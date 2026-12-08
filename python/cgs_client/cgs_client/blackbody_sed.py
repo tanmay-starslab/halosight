@@ -325,21 +325,37 @@ def modified_blackbody_ratio(
     if x < _RAYLEIGH_JEANS_X and x0 < _RAYLEIGH_JEANS_X:
         return math.pow(nu_ratio, 2.0 + beta) * ((1.0 + 0.5 * x0) / (1.0 + 0.5 * x))
 
-    if x > _WIEN_UNDERFLOW_X or x0 > _WIEN_UNDERFLOW_X:
-        if x0 == 0.0:
-            return 0.0
-        if x == 0.0:
-            raise OverflowError("modified_blackbody_ratio overflowed float64 range")
+    if x < _RAYLEIGH_JEANS_X:
+        if x0 > _LOG_EXPM1_ASYMPTOTIC_X:
+            log_ratio = (
+                (2.0 + beta) * math.log(nu_ratio)
+                + _log_expm1(x0)
+                - math.log(x0)
+                - math.log1p(0.5 * x)
+            )
+            if log_ratio < -745.0:
+                return 0.0
+            return math.exp(log_ratio)
+        return math.pow(nu_ratio, 2.0 + beta) * (math.expm1(x0) / (x0 * (1.0 + 0.5 * x)))
+
+    if x0 < _RAYLEIGH_JEANS_X:
+        if x > _LOG_EXPM1_ASYMPTOTIC_X:
+            log_ratio = (
+                (2.0 + beta) * math.log(nu_ratio)
+                + math.log(x)
+                + math.log1p(0.5 * x0)
+                - _log_expm1(x)
+            )
+            if log_ratio < -745.0:
+                return 0.0
+            return math.exp(log_ratio)
+        return math.pow(nu_ratio, 2.0 + beta) * ((x * (1.0 + 0.5 * x0)) / math.expm1(x))
+
+    if x > _LOG_EXPM1_ASYMPTOTIC_X or x0 > _LOG_EXPM1_ASYMPTOTIC_X:
         log_ratio = (3.0 + beta) * math.log(nu_ratio) + _log_expm1(x0) - _log_expm1(x)
         if log_ratio < -745.0:
             return 0.0
         return math.exp(log_ratio)
-
-    if x < _RAYLEIGH_JEANS_X:
-        return math.pow(nu_ratio, 2.0 + beta) * (math.expm1(x0) / (x0 * (1.0 + 0.5 * x)))
-
-    if x0 < _RAYLEIGH_JEANS_X:
-        return math.pow(nu_ratio, 2.0 + beta) * ((x * (1.0 + 0.5 * x0)) / math.expm1(x))
 
     return math.pow(nu_ratio, 3.0 + beta) * (math.expm1(x0) / math.expm1(x))
 
