@@ -7,6 +7,7 @@ Find the right guide by what you want to do.
 | If You Want To... | Start Here |
 | :--- | :--- |
 | Install, browse all 901 objects, cast sightlines, and learn keyboard shortcuts | **[docs/GUIDE.md](GUIDE.md)** |
+| Master the 4-workspace Pro-Studio UX, SSH/remote anti-lag architecture, and 4-way Hosted Option B parity | **[docs/PRO_STUDIO_AND_REMOTE_PERF.md](PRO_STUDIO_AND_REMOTE_PERF.md)** |
 | Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), reverse proxy, or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
 | Cite simulations, verify CLOUDY `c17.03` (FG11) / `c23.01` (FG20) LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
 | See which 46 Dual-Engine Toolkits execute upstream packages vs. native Rust | **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** |

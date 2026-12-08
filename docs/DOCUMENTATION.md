@@ -4,6 +4,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 
 - **[docs/README.md](README.md)** — Master documentation hub
 - **[docs/GUIDE.md](GUIDE.md)** — Complete user guide, 901-object catalog, 3D layers, spectra, analysis &amp; keyboard shortcuts
+- **[docs/PRO_STUDIO_AND_REMOTE_PERF.md](PRO_STUDIO_AND_REMOTE_PERF.md)** — 4-Workspace Pro-Studio UX, SSH/remote anti-lag architecture (`CompressionLayer`, `StatusProbeCache`, `RequestCoalescer`, `scheduleIdleWarmup`) &amp; 4-way Hosted Option B parity reference
 - **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** — Docker, Apptainer/Slurm HPC (`halosight-hpc`), reverse-proxy auth/CORS &amp; Python SDK deployment
 - **[docs/API.md](API.md)** — HTTP REST, `/ws/telemetry`, `/ws/live` JSON-RPC 2.0, `cgs_client`, MCP &amp; `cgs-cli` reference
 - **[docs/CLI_COOKBOOK.md](CLI_COOKBOOK.md)** — Verified power-user `cgs` CLI recipes (`health`, `inspect`, `raycast`, `survey`, `map`, `volume`, `backends`, `toolkit`, `--json`, `--hi-model`, `--salsa-compat`)
