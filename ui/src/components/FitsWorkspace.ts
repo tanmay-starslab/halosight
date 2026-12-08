@@ -12,6 +12,7 @@ import {
   formatPhysicalLength,
   getCanonicalUnit,
   getPhysicalRayBounds,
+  inFlightTracker,
   unitToKpcFactor,
 } from '../api/client';
 import type { HostedSightlineEntry } from '../api/client';
@@ -762,7 +763,8 @@ function ensureFitsWorkspaceStyles(): void {
       background: var(--canvas-bg, #f4f4f4);
     }
     .cgs-fits-workspace.is-loading .cgs-fits-canvas {
-      opacity: 0.72;
+      opacity: 0.88;
+      pointer-events: auto;
       transition: opacity 140ms ease;
     }
     @media (max-width: 1320px) {
@@ -977,6 +979,7 @@ export class FitsWorkspace {
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
   private fetchAbort: AbortController | null = null;
+  private levelsAbort: AbortController | null = null;
   private fetchGen = 0;
   /** Bumped by every volume-cube map request; a projection result is applied only if it is still the latest. */
   private projGen = 0;
@@ -984,8 +987,13 @@ export class FitsWorkspace {
   private projInFlight = 0;
   private fetching = false;
   private loading = false;
+  private inFlightDone: (() => void) | null = null;
+  private canvasStageEl: HTMLElement | null = null;
+  private loadingHairlineEl: HTMLElement | null = null;
+  private computingPillEl: HTMLElement | null = null;
   private needsRefresh = true;
   private rafId: number | null = null;
+  private redrawRafId: number | null = null;
   private destroyed = false;
   private ds9LoadGen = 0;
   private viewport: Map2DViewport = { ...DEFAULT_MAP_2D_VIEWPORT };
@@ -1218,7 +1226,12 @@ export class FitsWorkspace {
         </div>
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
-        <div class="cgs-fits-canvas-stage" data-slot="canvas-stage">
+        <div class="cgs-fits-canvas-stage cgs-stale-surface" data-slot="canvas-stage">
+          <div class="cgs-loading-hairline" data-slot="fits-loading-hairline" hidden aria-hidden="true"></div>
+          <div class="cgs-computing-pill" data-slot="fits-computing-pill" role="status" aria-live="polite" hidden>
+            <span class="cgs-computing-dot" aria-hidden="true"></span>
+            <span data-slot="fits-computing-text">Computing…</span>
+          </div>
           <canvas class="cgs-fits-canvas" data-slot="fits-canvas" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
         </div>
       </div>
@@ -1233,6 +1246,9 @@ export class FitsWorkspace {
     this.fieldSelectEl = this.el.querySelector('[data-slot="field-select"]')!;
     this.ytModeSelectEl = this.el.querySelector('[data-slot="yt-mode-select"]')!;
     this.sliceOffsetGroupEl = this.el.querySelector('[data-slot="slice-offset-group"]')!;
+    this.canvasStageEl = this.el.querySelector('[data-slot="canvas-stage"]');
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="fits-loading-hairline"]');
+    this.computingPillEl = this.el.querySelector('[data-slot="fits-computing-pill"]');
     this.sliceOffsetLabelEl = this.el.querySelector('[data-slot="slice-offset-label"]')!;
     this.sliceOffsetSliderEl = this.el.querySelector('[data-slot="slice-offset-slider"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
@@ -1403,7 +1419,7 @@ export class FitsWorkspace {
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
         if (this.active) {
-          this.redrawCanvas();
+          this.scheduleRedraw();
         }
       });
       this.ro.observe(this.canvasEl);
@@ -2130,7 +2146,7 @@ export class FitsWorkspace {
         this.scheduleHostedLevelSync(debounceMs);
       }
       if (this.active) {
-        this.redrawCanvas();
+        this.scheduleRedraw();
       }
     };
 
@@ -2335,8 +2351,11 @@ export class FitsWorkspace {
         : null;
     if (!levels) {
       try {
+        this.levelsAbort?.abort();
         const ac = new AbortController();
+        this.levelsAbort = ac;
         levels = await listHostedGasLevels(obj, volField, ac.signal);
+        if (ac.signal.aborted || this.destroyed) return;
         this.hostedLevels = { objId: obj.id, field, levels };
       } catch {
         return;
@@ -2519,6 +2538,27 @@ export class FitsWorkspace {
     this.loading = next;
     this.el.classList.toggle('is-loading', next);
     this.syncBtnEl?.classList.toggle('is-loading', next);
+    this.canvasStageEl?.classList.toggle('is-stale-loading', next && this.currentMap !== null);
+    if (next) {
+      this.canvasStageEl?.setAttribute('aria-busy', 'true');
+    } else {
+      this.canvasStageEl?.removeAttribute('aria-busy');
+    }
+    if (this.loadingHairlineEl) this.loadingHairlineEl.hidden = !next;
+    if (this.computingPillEl) this.computingPillEl.hidden = !next;
+    if (next) {
+      if (!this.inFlightDone) {
+        this.inFlightDone = inFlightTracker.begin({
+          key: 'fits-2d-map',
+          label: 'Computing 2D map…',
+          workspace: 'fits',
+        });
+      }
+    } else if (this.inFlightDone) {
+      const done = this.inFlightDone;
+      this.inFlightDone = null;
+      done();
+    }
   }
 
   private async getOrFetchVolumeCube(
@@ -2815,10 +2855,12 @@ export class FitsWorkspace {
     if (hasHostedVizPack(obj)) {
       const volField = map2DFieldToVolumeField(field);
       if (volField) {
+        this.levelsAbort?.abort();
         const ac = new AbortController();
+        this.levelsAbort = ac;
         void listHostedGasLevels(obj, volField, ac.signal)
           .then((levels) => {
-            if (this.destroyed) return;
+            if (this.destroyed || ac.signal.aborted) return;
             this.hostedLevels = { objId: obj.id, field, levels };
             if (this.viewport.zoom > 1.001) {
               this.scheduleHostedLevelSync(0);
@@ -3636,6 +3678,21 @@ export class FitsWorkspace {
     return this.frameALimits.limits;
   }
 
+  /** Coalesce rapid pan/zoom/resize redraws into one animation frame per vsync. */
+  scheduleRedraw(): void {
+    if (this.destroyed) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawCanvas();
+      return;
+    }
+    if (this.redrawRafId !== null) return;
+    this.redrawRafId = requestAnimationFrame(() => {
+      this.redrawRafId = null;
+      if (this.destroyed || !this.active) return;
+      this.redrawCanvas();
+    });
+  }
+
   redrawCanvas(): void {
     const desc = this.getDisplayMap();
     if (!desc) {
@@ -3824,6 +3881,13 @@ export class FitsWorkspace {
   destroy(): void {
     this.destroyed = true;
     this.fetchAbort?.abort();
+    this.levelsAbort?.abort();
+    this.levelsAbort = null;
+    if (this.inFlightDone) {
+      const done = this.inFlightDone;
+      this.inFlightDone = null;
+      done();
+    }
     this.cancelFineLevelWork();
     disposeVolume2DProjection();
     this.rasterCache = null;
@@ -3838,6 +3902,10 @@ export class FitsWorkspace {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
+    }
+    if (this.redrawRafId !== null) {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
     }
     this.fetchGen = (this.fetchGen ?? 0) + 1;
     this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1;

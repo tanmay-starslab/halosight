@@ -1559,6 +1559,11 @@ export class SpectraPane {
   private copyLatexBtn!: HTMLButtonElement;
   private copyLatexTimer: number | null = null;
   private abortCtrl: AbortController | null = null;
+  private xcorrAbort: AbortController | null = null;
+  private castDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private sfMouseMoveRafId: number | null = null;
+  private loadingHairlineEl: HTMLElement | null = null;
+  private computingPillEl: HTMLElement | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
   private unsubComparison!: () => void;
   private unsubObservatory!: () => void;
@@ -1897,7 +1902,11 @@ export class SpectraPane {
           this.lastCastKey = nextKey;
           this.clampCaliperToWindow(state.spectraControls.velWindow);
           this.syncAnalysisView(state);
-          this.scheduleCast();
+          const isScrubOnly =
+            !changed.has('activeObject') &&
+            !changed.has('engineMode') &&
+            (changed.has('ray') || changed.has('spectraControls'));
+          this.scheduleCast(isScrubOnly ? 80 : 0);
         }
       } else if (changed.has('spectraControls') || changed.has('theme') || changed.has('ray')) {
         this.clampCaliperToWindow(state.spectraControls.velWindow);
@@ -3985,6 +3994,11 @@ export class SpectraPane {
           <span data-slot="spectra-retry-msg">Unable to refresh sightline spectra.</span>
           <button type="button" class="mini-pill-btn" data-spectra-retry>Retry</button>
         </div>
+        <div class="cgs-loading-hairline" data-slot="spectra-loading-hairline" hidden aria-hidden="true"></div>
+        <div class="cgs-computing-pill" data-slot="spectra-computing-pill" role="status" aria-live="polite" hidden>
+          <span class="cgs-computing-dot" aria-hidden="true"></span>
+          <span data-slot="spectra-computing-text">Computing…</span>
+        </div>
         <div class="spectra-loading" data-slot="spectra-loading" role="status">Loading spectra</div>
         <aside
           class="detect-ion-rail"
@@ -4227,6 +4241,8 @@ export class SpectraPane {
     this.provenanceDetailEl = this.el.querySelector('[data-slot="provenance-detail"]')!;
     this.rayIdBtn = this.el.querySelector('[data-action="copy-ray-id"]')!;
     this.loadingEl = this.el.querySelector('[data-slot="spectra-loading"]')!;
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="spectra-loading-hairline"]');
+    this.computingPillEl = this.el.querySelector('[data-slot="spectra-computing-pill"]');
     this.rayIdBtn.addEventListener('click', () => {
       const id = this.rayIdBtn.dataset.rayId;
       if (id) void copyTextWithFeedback(id, { button: this.rayIdBtn });
@@ -5246,20 +5262,28 @@ export class SpectraPane {
     this.xcorrLastKey = sigKey;
     const reqId = ++this.xcorrReqId;
     const maxLag = Math.min(240, Math.max(80, st.spectraControls.velWindow * 0.45));
+    this.xcorrAbort?.abort();
+    const xcorrCtrl = new AbortController();
+    this.xcorrAbort = xcorrCtrl;
 
     void computeVelocityXcorr({
       vel_kms: vArr,
       flux_a: fluxA,
       flux_b: fluxB,
       max_lag_kms: maxLag,
-    }).then((res) => {
-      if (reqId !== this.xcorrReqId) return;
-      this.xcorrResult = res;
-      this.applyXcorrReadout(res);
-      if (!this.xcorrPopoverEl.hidden) {
-        this.drawXcorrSparkline();
-      }
-    });
+      signal: xcorrCtrl.signal,
+    })
+      .then((res) => {
+        if (xcorrCtrl.signal.aborted || reqId !== this.xcorrReqId || this.destroyed) return;
+        this.xcorrResult = res;
+        this.applyXcorrReadout(res);
+        if (!this.xcorrPopoverEl.hidden) {
+          this.drawXcorrSparkline();
+        }
+      })
+      .catch(() => {
+        // Ignore aborted cross-correlation requests
+      });
   }
 
   private applyXcorrReadout(res: VelocityXcorrResult): void {
@@ -5959,15 +5983,34 @@ export class SpectraPane {
         this.selectFinderRow(row);
       }
     });
+    let pendingSfHoverIdx: number | null = null;
     this.sfListEl.addEventListener('mousemove', (e) => {
       const target = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.sf-row');
       if (!target) return;
       const idx = Number(target.dataset.sfRowIdx);
-      if (Number.isInteger(idx) && idx >= 0 && idx !== this.finderCursorIndex) {
-        this.finderCursorIndex = idx;
-        this.sfListEl.querySelectorAll<HTMLButtonElement>('.sf-row').forEach((el, i) => {
-          el.classList.toggle('is-cursor', i === idx);
-        });
+      if (!Number.isInteger(idx) || idx < 0 || idx === this.finderCursorIndex) return;
+      pendingSfHoverIdx = idx;
+      if (this.sfMouseMoveRafId !== null) return;
+      const applyCursor = (): void => {
+        this.sfMouseMoveRafId = null;
+        if (this.destroyed || pendingSfHoverIdx === null) return;
+        const nextIdx = pendingSfHoverIdx;
+        pendingSfHoverIdx = null;
+        if (nextIdx === this.finderCursorIndex) return;
+        const prevBtn = this.sfListEl.querySelector<HTMLButtonElement>(
+          `.sf-row[data-sf-row-idx="${this.finderCursorIndex}"]`,
+        );
+        const nextBtn = this.sfListEl.querySelector<HTMLButtonElement>(
+          `.sf-row[data-sf-row-idx="${nextIdx}"]`,
+        );
+        this.finderCursorIndex = nextIdx;
+        prevBtn?.classList.remove('is-cursor');
+        nextBtn?.classList.add('is-cursor');
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        this.sfMouseMoveRafId = requestAnimationFrame(applyCursor);
+      } else {
+        applyCursor();
       }
     });
     this.snapHostedBtn.addEventListener('click', () => {
@@ -7404,14 +7447,46 @@ export class SpectraPane {
     downloadTextFile(fitsToCsv(fits, meta), `halosight_fits_${st.activeObject.id}.csv`, 'text/csv;charset=utf-8');
   }
 
-  private scheduleCast(): void {
+  private scheduleCast(debounceMs = 0): void {
     if (this.destroyed) return;
-    if (this.pendingFrame) cancelAnimationFrame(this.pendingFrame);
+    if (this.castDebounceTimer !== null) {
+      clearTimeout(this.castDebounceTimer);
+      this.castDebounceTimer = null;
+    }
+    if (this.pendingFrame) {
+      cancelAnimationFrame(this.pendingFrame);
+      this.pendingFrame = 0;
+    }
+    if (debounceMs > 0) {
+      // Immediately abort superseded in-flight request so SSH tunnels never pile up
+      this.abortCtrl?.abort();
+      this.abortCtrl = null;
+      this.castDebounceTimer = setTimeout(() => {
+        this.castDebounceTimer = null;
+        if (this.destroyed) return;
+        void this.castRay();
+      }, debounceMs);
+      return;
+    }
     this.pendingFrame = requestAnimationFrame(() => {
       this.pendingFrame = 0;
       if (this.destroyed) return;
       void this.castRay();
     });
+  }
+
+  private setStaleLoadingUi(active: boolean): void {
+    const hasPrevious = this.spectra.length > 0;
+    if (this.canvasWrap) {
+      this.canvasWrap.classList.toggle('is-stale-loading', active && hasPrevious);
+      if (active) {
+        this.canvasWrap.setAttribute('aria-busy', 'true');
+      } else {
+        this.canvasWrap.removeAttribute('aria-busy');
+      }
+    }
+    if (this.loadingHairlineEl) this.loadingHairlineEl.hidden = !active;
+    if (this.computingPillEl) this.computingPillEl.hidden = !active;
   }
 
   private deriveClientAnomalies(spectra: IonSpectrum[]): SightlineAnomalyFlag[] {
@@ -7699,11 +7774,8 @@ export class SpectraPane {
 
     const st = store.get();
     const sentLsfKey = this.buildLsfKey(st);
-    // Stale-while-loading zero-flash continuity: dim prior plot instead of clearing canvas
-    if (this.spectra.length > 0 && this.canvasWrap) {
-      this.canvasWrap.classList.add('is-stale-loading');
-      this.canvasWrap.setAttribute('aria-busy', 'true');
-    }
+    // Stale-while-loading zero-flash continuity: keep prior plot visible & interactive with hairline + shimmer pill
+    this.setStaleLoadingUi(true);
     if (this.retryBarEl) {
       this.retryBarEl.hidden = true;
     }
@@ -7814,8 +7886,7 @@ export class SpectraPane {
       }
       this.refreshZoomModal(latestState);
       this.syncSalsaBanner();
-      this.canvasWrap?.classList.remove('is-stale-loading');
-      this.canvasWrap?.removeAttribute('aria-busy');
+      this.setStaleLoadingUi(false);
       this.draw();
       this.settleCustomRay(st.activeObject.id, selectedSid, res);
       this.emitSpectraCast(st.activeObject.id, res.error ?? null);
@@ -7833,8 +7904,7 @@ export class SpectraPane {
         hostedImpactKpc: null,
         error: err instanceof Error ? err.message : 'Sightline synthesis failed',
       });
-      this.canvasWrap?.classList.remove('is-stale-loading');
-      this.canvasWrap?.removeAttribute('aria-busy');
+      this.setStaleLoadingUi(false);
       if (this.retryBarEl && this.retryMsgEl) {
         const msg = err instanceof Error ? err.message : 'Sightline synthesis failed';
         this.retryMsgEl.textContent = msg.slice(0, 90);
@@ -8863,9 +8933,19 @@ export class SpectraPane {
       cancelAnimationFrame(this.sightlineFinderRafId);
       this.sightlineFinderRafId = null;
     }
+    if (this.castDebounceTimer !== null) {
+      clearTimeout(this.castDebounceTimer);
+      this.castDebounceTimer = null;
+    }
+    if (this.sfMouseMoveRafId !== null) {
+      cancelAnimationFrame(this.sfMouseMoveRafId);
+      this.sfMouseMoveRafId = null;
+    }
     disconnectSwipePillIndicator(this.viewTablistEl);
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.xcorrAbort?.abort();
+    this.xcorrAbort = null;
     this.localSurveyAbort?.abort();
     this.localSurveyAbort = null;
     this.cancelHoverHighlight();

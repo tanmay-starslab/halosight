@@ -707,6 +707,7 @@ function ensureCameraPresetStyles(): void {
   height: 26px;
   padding: 0 10px;
   border-radius: 8px;
+  overflow: hidden;
   background: var(--bg-glass-strong, rgba(14, 14, 17, 0.86));
   backdrop-filter: blur(16px) saturate(150%);
   -webkit-backdrop-filter: blur(16px) saturate(150%);
@@ -718,6 +719,20 @@ function ensureCameraPresetStyles(): void {
   pointer-events: none;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
 }
+.v3d-loading-chip::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.11) 48%,
+    transparent 76%
+  );
+  transform: translateX(-120%);
+  animation: v3dChipShimmer 1.7s ease-in-out infinite;
+  pointer-events: none;
+}
 .v3d-loading-chip[hidden] {
   display: none !important;
 }
@@ -727,6 +742,14 @@ function ensureCameraPresetStyles(): void {
   color: #27272a;
   box-shadow: 0 6px 18px rgba(24, 24, 27, 0.12);
 }
+[data-theme="light"] .v3d-loading-chip::before {
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(180, 83, 9, 0.11) 48%,
+    transparent 76%
+  );
+}
 .v3d-loading-dot {
   width: 6px;
   height: 6px;
@@ -735,7 +758,12 @@ function ensureCameraPresetStyles(): void {
   animation: v3dPulseDot 1.1s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  .v3d-loading-dot { animation: none; }
+  .v3d-loading-dot,
+  .v3d-loading-chip::before { animation: none; }
+}
+@keyframes v3dChipShimmer {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(140%); }
 }
 @keyframes v3dPulseDot {
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
@@ -825,6 +853,7 @@ export class Viewport3D {
   private staleFrameEl: HTMLImageElement | null = null;
   private hudStatusLaneEl: HTMLElement | null = null;
   private loadingChipEl: HTMLElement | null = null;
+  private loadingHairlineEl: HTMLElement | null = null;
   private lodHudEl: HTMLElement | null = null;
   private lodHudLabelEl: HTMLElement | null = null;
   private lodHudBarFillEl: HTMLElement | null = null;
@@ -1677,8 +1706,17 @@ export class Viewport3D {
       this.staleFrameEl.src = frameDataUrl;
       this.staleFrameEl.hidden = false;
     } else if (this.iframe) {
-      this.iframe.style.opacity = '0.45';
+      this.iframe.style.opacity = '0.84';
     }
+    if (!this.loadingHairlineEl) {
+      const hairline = document.createElement('div');
+      hairline.className = 'cgs-loading-hairline';
+      hairline.setAttribute('data-slot', 'v3d-loading-hairline');
+      hairline.setAttribute('aria-hidden', 'true');
+      this.loadingHairlineEl = hairline;
+      this.el.appendChild(hairline);
+    }
+    this.loadingHairlineEl.hidden = false;
     if (!this.loadingChipEl) {
       const chip = document.createElement('div');
       chip.className = 'v3d-loading-chip';
@@ -1702,6 +1740,9 @@ export class Viewport3D {
     if (this.staleFrameEl) {
       this.staleFrameEl.hidden = true;
       this.staleFrameEl.removeAttribute('src');
+    }
+    if (this.loadingHairlineEl) {
+      this.loadingHairlineEl.hidden = true;
     }
     if (this.loadingChipEl) {
       this.loadingChipEl.hidden = true;
@@ -3631,6 +3672,8 @@ export class Viewport3D {
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
+    this.loadingHairlineEl?.remove();
+    this.loadingHairlineEl = null;
     if (this.lodHudSettleTimer !== null) {
       window.clearTimeout(this.lodHudSettleTimer);
       this.lodHudSettleTimer = null;
