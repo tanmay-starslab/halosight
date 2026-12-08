@@ -1141,6 +1141,11 @@ export class RadexToolkitModal {
     }
   }
 
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.tableEl) this.tableEl.innerHTML = '';
+  }
+
   private async runSolver(): Promise<void> {
     this.runAbortController?.abort();
     const controller = new AbortController();
@@ -1177,6 +1182,9 @@ export class RadexToolkitModal {
     } catch (err) {
       if (controller.signal.aborted || reqGen !== this.runRequestGen) return;
       this.errorMsg = err instanceof Error ? err.message : 'Solver error';
+      if (!this.result) {
+        this.clearColdSkeletonsOnError();
+      }
       if (this.statusEl) {
         this.statusEl.textContent = `Error: ${this.errorMsg}`;
       }

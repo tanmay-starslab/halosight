@@ -1010,7 +1010,12 @@ export class PdrAstrochemModal {
     } catch {
       // Ignore transient network errors; primary analyze endpoint supplies full data
     } finally {
-      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
+      if (this.benchAbortCtrl === ctrl) {
+        this.benchAbortCtrl = null;
+        if (!this.benchmarks && this.data && !ctrl.signal.aborted) {
+          this.renderBenchmarksTab();
+        }
+      }
     }
   }
 
@@ -1040,6 +1045,13 @@ export class PdrAstrochemModal {
         cards: [{ titleWidth: 46, lineWidths: [86, 72], compact: true }],
       });
     }
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.benchBodyEl) this.benchBodyEl.innerHTML = '';
+    if (this.budgetCardEl) this.budgetCardEl.innerHTML = '';
+    if (this.refsCardEl) this.refsCardEl.innerHTML = '';
   }
 
   private async fetchAnalysis(): Promise<void> {
@@ -1072,6 +1084,9 @@ export class PdrAstrochemModal {
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : 'Request failed';
+      if (!this.data) {
+        this.clearColdSkeletonsOnError();
+      }
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -2314,11 +2329,13 @@ export class PdrAstrochemModal {
                     `<div class="pdr-ref-item"><strong>[${escapeHtml(r.key)}]</strong>${escapeHtml(r.citation)}</div>`,
                 )
                 .join('')
-            : renderSkeletonLines({
-                label: 'Loading ADS astrochemistry bibliography',
-                widths: [86, 72, 64],
-                compact: true,
-              })
+            : this.benchAbortCtrl
+              ? renderSkeletonLines({
+                  label: 'Loading ADS astrochemistry bibliography',
+                  widths: [86, 72, 64],
+                  compact: true,
+                })
+              : '<div class="pdr-ref-item">ADS bibliography unavailable.</div>'
         }
       </div>
     `;

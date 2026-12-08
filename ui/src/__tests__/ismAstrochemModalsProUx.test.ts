@@ -84,6 +84,16 @@ describe('Wave 172D ISM, Dust & Astrochemistry modals Pro-Studio UX', () => {
         modal.coldGuardPattern,
         `${modal.name} must guard renderColdSkeletons() so warm updates never blank active results`,
       );
+      assert.match(
+        src,
+        /private clearColdSkeletonsOnError\(\): void/,
+        `${modal.name} must define clearColdSkeletonsOnError() to clear aria-busy skeletons on terminal failure`,
+      );
+      assert.match(
+        src,
+        /this\.clearColdSkeletonsOnError\(\);/,
+        `${modal.name} must clear cold-load skeletons on terminal fetch failure`,
+      );
 
       for (const label of modal.skeletonLabels) {
         assert.ok(

@@ -989,6 +989,12 @@ export class DustPolarizationModal {
     }
   }
 
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.dcfTableBodyEl) this.dcfTableBodyEl.innerHTML = '';
+    if (!this.benchmarks && this.benchTableBodyEl) this.benchTableBodyEl.innerHTML = '';
+  }
+
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
     if (this.destroyed) return;
     this.pendingRefresh = false;
@@ -1047,6 +1053,9 @@ export class DustPolarizationModal {
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.synthData || !this.hroDcfData) {
+        this.clearColdSkeletonsOnError();
+      }
       this.statusEl.textContent = `Error: ${msg}`;
       this.opts.onNotify?.('Dust Polarization API error', msg);
     } finally {

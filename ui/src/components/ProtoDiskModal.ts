@@ -994,6 +994,13 @@ export class ProtoDiskModal {
     }
   }
 
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.gapTableBodyEl) this.gapTableBodyEl.innerHTML = '';
+    if (this.snowTableBodyEl) this.snowTableBodyEl.innerHTML = '';
+    if (!this.benchmarks && this.benchTableBodyEl) this.benchTableBodyEl.innerHTML = '';
+  }
+
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -1045,6 +1052,9 @@ export class ProtoDiskModal {
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.data) {
+        this.clearColdSkeletonsOnError();
+      }
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
