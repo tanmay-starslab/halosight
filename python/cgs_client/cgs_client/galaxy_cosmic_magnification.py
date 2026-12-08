@@ -349,7 +349,7 @@ def magnification_bias_number_ratio(mu_abs: float, count_slope_alpha: float) -> 
     mu = _validate_positive(mu_abs, "mu_abs")
     alpha = _validate_non_negative(count_slope_alpha, "count_slope_alpha")
     try:
-        ratio = mu ** (alpha - NEUTRAL_COUNT_SLOPE_ALPHA)
+        ratio = math.pow(mu, alpha - NEUTRAL_COUNT_SLOPE_ALPHA)
     except OverflowError as exc:
         raise ValueError(
             f"Magnification bias overflow for mu_abs={mu_abs!r}, "
