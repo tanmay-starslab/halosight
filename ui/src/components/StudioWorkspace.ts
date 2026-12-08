@@ -252,6 +252,41 @@ function ensureStudioWorkspaceStyles(): void {
       line-height: 1.38;
       color: var(--text-secondary);
     }
+    .cgs-studio-empty {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--text-secondary);
+    }
+    .cgs-studio-empty-msg {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+    .cgs-studio-empty-btn {
+      min-height: 28px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid #1d5fa3;
+      background: #1d5fa3;
+      color: #ffffff;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .cgs-studio-empty-btn:hover {
+      background: #174d85;
+    }
+    .cgs-studio-empty-btn:focus-visible {
+      outline: 2px solid var(--accent, #38bdf8);
+      outline-offset: 2px;
+    }
   
     @media (prefers-reduced-motion: reduce) {
       .cgs-studio-card {
@@ -413,6 +448,19 @@ export class StudioWorkspace {
 
     this.gridEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+      const clearBtn = target.closest<HTMLButtonElement>('[data-action="clear-studio-filter"]');
+      if (clearBtn) {
+        this.starredOnly = false;
+        this.category = 'all';
+        this.query = '';
+        this.searchEl.value = '';
+        this.syncCategoryPills();
+        this.syncStarredPill();
+        uisfx.play('select');
+        this.renderCards();
+        this.searchEl.focus();
+        return;
+      }
       const starBtn = target.closest<HTMLButtonElement>('[data-action="toggle-star"]');
       if (starBtn) {
         e.stopPropagation();
@@ -480,7 +528,12 @@ export class StudioWorkspace {
       const msg = this.starredOnly
         ? 'No starred labs yet. Click the star on any lab card to pin it here.'
         : 'No matching labs found.';
-      this.gridEl.innerHTML = `<div class="cgs-studio-card-desc">${msg}</div>`;
+      this.gridEl.innerHTML = `
+        <div class="cgs-studio-empty" data-slot="studio-empty" role="status" aria-live="polite">
+          <p class="cgs-studio-empty-msg">${msg}</p>
+          <button type="button" class="cgs-studio-empty-btn" data-action="clear-studio-filter">Show all labs</button>
+        </div>
+      `;
       return;
     }
 
