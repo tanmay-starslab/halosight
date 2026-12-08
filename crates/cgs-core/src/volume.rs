@@ -336,13 +336,13 @@ impl VolumeCube {
             out.par_chunks_mut(CHUNK_F32 * 4)
                 .zip(self.data.par_chunks(CHUNK_F32))
                 .for_each(|(dst, src)| {
-                    for (d, &v) in dst.chunks_exact_mut(4).zip(src.iter()) {
-                        d.copy_from_slice(&v.to_le_bytes());
+                    for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                        *d = v.to_le_bytes();
                     }
                 });
         } else {
-            for (d, &v) in out.chunks_exact_mut(4).zip(self.data.iter()) {
-                d.copy_from_slice(&v.to_le_bytes());
+            for (d, &v) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.data.iter()) {
+                *d = v.to_le_bytes();
             }
         }
         out
