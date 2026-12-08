@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   formatEngineProvenance,
   triggerToolkitEnvInstall,
@@ -649,6 +650,8 @@ function ensureStyles(): void {
   color: var(--text-primary, #f1f5f9);
   border-radius: 8px;
   padding: 6px 12px;
+  min-height: 24px;
+  min-width: 24px;
   font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
@@ -725,6 +728,9 @@ function ensureStyles(): void {
   color: var(--text-secondary, #cbd5e1);
   border-radius: 999px;
   padding: 2px 8px;
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
   font-size: 0.72rem;
   font-weight: 600;
   cursor: pointer;
@@ -886,6 +892,9 @@ function ensureStyles(): void {
   color: var(--text-primary, #e2e8f0);
   border-radius: 999px;
   padding: 3px 10px;
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
   font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
@@ -953,6 +962,7 @@ function ensureStyles(): void {
   color: var(--text-secondary, #cbd5e1);
   border-radius: 8px;
   padding: 5px 10px;
+  min-height: 24px;
   font-size: 0.78rem;
   font-weight: 600;
   cursor: pointer;
@@ -1107,6 +1117,7 @@ export class VoigtfitToolkitModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.el.style.display = 'none';
     document.body.appendChild(this.el);
+    this.renderColdSkeletons();
   }
 
   public open(opts?: { popout?: boolean }): void {
@@ -1190,9 +1201,9 @@ export class VoigtfitToolkitModal {
           </div></div>
           <div class="vf-tk-header-actions">
             <span id="vf-tk-bridge-badge" class="vf-tk-badge" data-tooltip="Built-in Rust Faddeeva + LM Analytical Preview and optional upstream Python VoigtFit bridge">Analytical Preview</span>
-            <button type="button" id="vf-install-env" class="vf-tk-btn" style="display:none;" data-tooltip="Install the managed uv cgm environment with VoigtFit">Install cgm env (uv)</button>
-            <button type="button" id="vf-tk-popout" class="vf-tk-btn" data-tooltip="Open VoigtFit in a dedicated browser window">Pop Out</button>
-            <button type="button" id="vf-tk-close" class="vf-tk-btn" aria-label="Close VoigtFit modal" data-tooltip="Close VoigtFit">Close</button>
+            <button type="button" id="vf-install-env" class="vf-tk-btn" data-cursor="pointer" style="display:none;" data-tooltip="Install the managed uv cgm environment with VoigtFit">Install cgm env (uv)</button>
+            <button type="button" id="vf-tk-popout" class="vf-tk-btn" data-cursor="pointer" data-tooltip="Open VoigtFit in a dedicated browser window">Pop Out</button>
+            <button type="button" id="vf-tk-close" class="vf-tk-btn" data-cursor="pointer" aria-label="Close VoigtFit modal" data-tooltip="Close VoigtFit">Close</button>
           </div>
         </header>
         <div class="vf-tk-body">
@@ -1201,7 +1212,7 @@ export class VoigtfitToolkitModal {
               <h3 class="vf-tk-section-title">Astrophysical Preset</h3>
               <div class="vf-tk-field">
                 <label for="vf-preset">System Template</label>
-                <select id="vf-preset" class="vf-tk-select">
+                <select id="vf-preset" class="vf-tk-select" data-cursor="pointer">
                   ${VOIGTFIT_PRESET_IDS.map((id) => `<option value="${id}">${escapeHtml(PRESET_MAP[id].label)}</option>`).join('')}
                   <option value="custom" disabled hidden>Custom</option>
                 </select>
@@ -1228,29 +1239,29 @@ export class VoigtfitToolkitModal {
               </div>
               <div class="vf-tk-field">
                 <label for="vf-lsf">Instrument LSF Kernel</label>
-                <select id="vf-lsf" class="vf-tk-select">
+                <select id="vf-lsf" class="vf-tk-select" data-cursor="pointer">
                   <option value="gaussian">Gaussian (c / R)</option>
                   <option value="cos_g130m_lp4">HST/COS G130M LP4 (FUV)</option>
                   <option value="cos_g160m_lp4">HST/COS G160M LP4 (FUV)</option>
                 </select>
               </div>
-              <label class="vf-tk-check">
-                <input id="vf-run-lm" type="checkbox" checked />
+              <label class="vf-tk-check" data-cursor="pointer">
+                <input id="vf-run-lm" type="checkbox" data-cursor="pointer" checked />
                 <span>Run Levenberg-Marquardt fit</span>
               </label>
-              <label class="vf-tk-check">
-                <input id="vf-fit-temp" type="checkbox" checked />
+              <label class="vf-tk-check" data-cursor="pointer">
+                <input id="vf-fit-temp" type="checkbox" data-cursor="pointer" checked />
                 <span>Joint thermal + turbulent b decomposition</span>
               </label>
-              <button type="button" id="vf-run-btn" class="vf-tk-btn primary" data-tooltip="Synthesize profiles and run Levenberg-Marquardt minimization">Run VoigtFit</button>
-              <button type="button" id="vf-run-upstream" class="vf-tk-btn" disabled data-tooltip="Run local Python VoigtFit on the same data and compare against the native Rust fit">Compare Upstream VoigtFit</button>
+              <button type="button" id="vf-run-btn" class="vf-tk-btn primary" data-cursor="pointer" data-tooltip="Synthesize profiles and run Levenberg-Marquardt minimization">Run VoigtFit</button>
+              <button type="button" id="vf-run-upstream" class="vf-tk-btn" data-cursor="pointer" disabled data-tooltip="Run local Python VoigtFit on the same data and compare against the native Rust fit">Compare Upstream VoigtFit</button>
             </section>
             <section class="vf-tk-section">
               <h3 class="vf-tk-section-title">Observed Spectrum</h3>
               <div class="vf-tk-obs-row">
                 <input id="vf-upload-input" type="file" accept=".dat,.txt,.csv,.tsv,.fits,.fit,.fits.gz" hidden />
-                <button type="button" id="vf-upload-btn" class="vf-tk-btn" data-tooltip="Upload a 1D ASCII, CSV, TSV, or FITS spectrum into observed_lines">Upload Spectrum</button>
-                <button type="button" id="vf-clear-obs" class="vf-tk-btn" style="display:none;" data-tooltip="Clear uploaded observed data and revert to synthetic mock spectra">Clear Observed</button>
+                <button type="button" id="vf-upload-btn" class="vf-tk-btn" data-cursor="pointer" data-tooltip="Upload a 1D ASCII, CSV, TSV, or FITS spectrum into observed_lines">Upload Spectrum</button>
+                <button type="button" id="vf-clear-obs" class="vf-tk-btn" data-cursor="pointer" style="display:none;" data-tooltip="Clear uploaded observed data and revert to synthetic mock spectra">Clear Observed</button>
               </div>
               <div id="vf-obs-status" class="vf-tk-obs-status">Mock spectrum (seeded)</div>
             </section>
@@ -1261,7 +1272,7 @@ export class VoigtfitToolkitModal {
             <section class="vf-tk-section">
               <div class="vf-tk-comp-head">
                 <h3 class="vf-tk-section-title">Tied Components</h3>
-                <button type="button" id="vf-add-comp" class="vf-tk-btn" data-tooltip="Add a tied-kinematics velocity component">Add Component</button>
+                <button type="button" id="vf-add-comp" class="vf-tk-btn" data-cursor="pointer" data-tooltip="Add a tied-kinematics velocity component">Add Component</button>
               </div>
               <div id="vf-comp-list"></div>
             </section>
@@ -1297,7 +1308,7 @@ export class VoigtfitToolkitModal {
                 <div id="vf-line-pills" class="vf-tk-line-pills" aria-label="Transition selector"></div>
               </div>
               <div id="vf-canvas-wrap" class="vf-tk-canvas-wrap">
-                <canvas role="img" id="vf-canvas" aria-label="Multi-Component Velocity Profile & Normalized Residuals plot"></canvas>
+                <canvas role="img" id="vf-canvas" data-cursor="crosshair" aria-label="Multi-Component Velocity Profile & Normalized Residuals plot"></canvas>
               </div>
             </section>
 
@@ -1346,14 +1357,14 @@ export class VoigtfitToolkitModal {
             <section class="vf-tk-section">
               <div class="vf-tk-tabs">
                 <div class="vf-tk-tablist" role="tablist" aria-label="VoigtFit export formats">
-                  <button type="button" id="vf-tab-latex" class="vf-tk-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="vf-export-code" data-vf-tab="latex">LaTeX Table</button>
-                  <button type="button" id="vf-tab-csv" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-vf-tab="csv">CSV Table</button>
-                  <button type="button" id="vf-tab-python" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-vf-tab="python">run_voigtfit.py</button>
-                  <button type="button" id="vf-tab-bibtex" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-vf-tab="bibtex">BibTeX</button>
+                  <button type="button" id="vf-tab-latex" class="vf-tk-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="vf-export-code" data-cursor="pointer" data-vf-tab="latex">LaTeX Table</button>
+                  <button type="button" id="vf-tab-csv" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-cursor="pointer" data-vf-tab="csv">CSV Table</button>
+                  <button type="button" id="vf-tab-python" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-cursor="pointer" data-vf-tab="python">run_voigtfit.py</button>
+                  <button type="button" id="vf-tab-bibtex" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-cursor="pointer" data-vf-tab="bibtex">BibTeX</button>
                 </div>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" id="vf-copy-export" class="vf-tk-btn" data-tooltip="Copy current export to clipboard">Copy</button>
-                  <button type="button" id="vf-download-export" class="vf-tk-btn" data-tooltip="Download current export file">Download</button>
+                  <button type="button" id="vf-copy-export" class="vf-tk-btn" data-cursor="pointer" data-tooltip="Copy current export to clipboard">Copy</button>
+                  <button type="button" id="vf-download-export" class="vf-tk-btn" data-cursor="pointer" data-tooltip="Download current export file">Download</button>
                 </div>
               </div>
               <pre id="vf-export-code" class="vf-tk-code" role="tabpanel" aria-labelledby="vf-tab-latex"></pre>
@@ -1531,7 +1542,7 @@ export class VoigtfitToolkitModal {
     picker.innerHTML = this.supportedLines
       .map((l) => {
         const active = selected.has(l.line_tag.toLowerCase());
-        return `<button type="button" class="vf-tk-line-chip" aria-pressed="${active ? 'true' : 'false'}" data-vf-pick="${escapeHtml(l.line_tag)}" data-tooltip="${escapeHtml(l.label)} (${l.lambda_rest_a.toFixed(2)} A, f=${l.f_osc})">${escapeHtml(l.line_tag.replace('_', ' '))}</button>`;
+        return `<button type="button" class="vf-tk-line-chip" data-cursor="pointer" aria-pressed="${active ? 'true' : 'false'}" data-vf-pick="${escapeHtml(l.line_tag)}" data-tooltip="${escapeHtml(l.label)} (${l.lambda_rest_a.toFixed(2)} A, f=${l.f_osc})">${escapeHtml(l.line_tag.replace('_', ' '))}</button>`;
       })
       .join('');
     picker.querySelectorAll<HTMLButtonElement>('[data-vf-pick]').forEach((btn) => {
@@ -1700,7 +1711,7 @@ export class VoigtfitToolkitModal {
           <div class="vf-tk-comp-card">
             <div class="vf-tk-comp-head">
               <span>Component ${idx + 1}</span>
-              ${this.req.components.length > 1 ? `<button type="button" class="vf-tk-btn" data-vf-del="${idx}" data-tooltip="Remove component ${idx + 1}">Remove</button>` : ''}
+              ${this.req.components.length > 1 ? `<button type="button" class="vf-tk-btn" data-cursor="pointer" data-vf-del="${idx}" data-tooltip="Remove component ${idx + 1}">Remove</button>` : ''}
             </div>
             <div class="vf-tk-grid2">
               <div class="vf-tk-field">
@@ -1853,6 +1864,49 @@ export class VoigtfitToolkitModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    const pills = this.q<HTMLDivElement>('#vf-line-pills');
+    if (pills) {
+      pills.innerHTML = renderSkeletonLines({
+        label: 'Loading VoigtFit transition velocity profiles',
+        widths: [100],
+        compact: true,
+      });
+    }
+    const tbody = this.q<HTMLTableSectionElement>('#vf-comp-tbody');
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="10">${renderSkeletonCardStack({
+        label: 'Loading VoigtFit tied-component parameters',
+        cards: [
+          { titleWidth: 42, lineWidths: [84, 66], compact: true },
+          { titleWidth: 36, lineWidths: [76, 58], compact: true },
+        ],
+      })}</td></tr>`;
+    }
+    const exportPre = this.q<HTMLPreElement>('#vf-export-code');
+    if (exportPre) {
+      exportPre.innerHTML = renderSkeletonLines({
+        label: 'Loading VoigtFit LaTeX and Python export deck',
+        widths: [56, 86, 72, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    const pills = this.q<HTMLDivElement>('#vf-line-pills');
+    if (pills) pills.innerHTML = '';
+    const tbody = this.q<HTMLTableSectionElement>('#vf-comp-tbody');
+    if (tbody) {
+      tbody.innerHTML = '<tr><td colspan="10">VoigtFit component table unavailable.</td></tr>';
+    }
+    const exportPre = this.q<HTMLPreElement>('#vf-export-code');
+    if (exportPre) {
+      exportPre.textContent = 'VoigtFit export unavailable.';
+    }
+  }
+
   private async runFit(withUpstream = false): Promise<void> {
     if (this.runController) this.runController.abort();
     const ctrl = new AbortController();
@@ -1865,6 +1919,9 @@ export class VoigtfitToolkitModal {
     if (withUpstream && upBtn) {
       upBtn.disabled = true;
       upBtn.textContent = 'Running Python VoigtFit...';
+    }
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
     }
 
     try {
@@ -1883,6 +1940,9 @@ export class VoigtfitToolkitModal {
         if (errBox) {
           errBox.textContent = String(payload?.error ?? `VoigtFit request failed (${res.status})`);
           errBox.style.display = 'block';
+        }
+        if (!this.lastResult) {
+          this.clearColdSkeletons();
         }
         return;
       }
@@ -1904,6 +1964,9 @@ export class VoigtfitToolkitModal {
       if (errBox) {
         errBox.textContent = `VoigtFit error: ${(err as Error)?.message ?? 'network failure'}`;
         errBox.style.display = 'block';
+      }
+      if (!this.lastResult) {
+        this.clearColdSkeletons();
       }
     } finally {
       if (withUpstream && upBtn && gen === this.runRequestGen) {
@@ -1950,7 +2013,7 @@ export class VoigtfitToolkitModal {
       pills.innerHTML = res.lines
         .map(
           (l, idx) =>
-            `<button type="button" class="vf-tk-line-pill" aria-pressed="${idx === this.selectedLineIdx ? 'true' : 'false'}" data-vf-line="${idx}">${escapeHtml(l.label)}</button>`,
+            `<button type="button" class="vf-tk-line-pill" data-cursor="pointer" aria-pressed="${idx === this.selectedLineIdx ? 'true' : 'false'}" data-vf-line="${idx}">${escapeHtml(l.label)}</button>`,
         )
         .join('');
       pills.querySelectorAll<HTMLButtonElement>('[data-vf-line]').forEach((btn) => {

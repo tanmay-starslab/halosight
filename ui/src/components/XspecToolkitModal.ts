@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -409,6 +410,7 @@ function ensureStylesInjected(): void {
     }
     .xspec-btn {
       min-height: 28px;
+      min-width: 24px;
       padding: 4px 10px;
       border-radius: 6px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -491,6 +493,7 @@ function ensureStylesInjected(): void {
     }
     .xspec-tab {
       min-height: 26px;
+      min-width: 24px;
       padding: 3px 9px;
       border-radius: 6px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));
@@ -579,6 +582,14 @@ function ensureStylesInjected(): void {
       border-color: #0369a1;
       color: #ffffff;
     }
+    @media (prefers-reduced-motion: reduce) {
+      .xspec-btn,
+      .xspec-close-btn,
+      .xspec-tab {
+        transition: none;
+        animation: none;
+      }
+    }
   `;
   document.head.appendChild(style);
 }
@@ -622,6 +633,7 @@ export class XspecToolkitModal {
     this.backdrop.setAttribute('aria-hidden', 'true');
     this.backdrop.innerHTML = this.renderShellHtml();
     document.body.appendChild(this.backdrop);
+    this.renderColdSkeletons();
 
     this.bindEvents();
 
@@ -732,10 +744,10 @@ export class XspecToolkitModal {
             <h2 id="xspec-modal-title" class="xspec-title">XSPEC / Sherpa X-Ray Spectral Fitting Studio</h2>
             <span class="xspec-formula">phabs(N<sub>H</sub>) &times; (apec + powerlaw + diskbb) [0.3&ndash;10 keV]</span>
             <span class="xspec-engine-badge" data-xspec-engine>Analytical Preview</span>
-            <button type="button" class="xspec-btn" data-xspec-install style="display:none;" data-tooltip="Copy HEASoft XSPEC binary install command">Install XSPEC</button>
-            <button type="button" class="xspec-btn" data-xspec-upstream style="display:none;" disabled data-tooltip="No server-side XSPEC/Sherpa worker is available yet; export xspec_fit.xcm or run_sherpa.py to run locally">Run Upstream</button>
+            <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-install style="display:none;" data-tooltip="Copy HEASoft XSPEC binary install command">Install XSPEC</button>
+            <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-upstream style="display:none;" disabled data-tooltip="No server-side XSPEC/Sherpa worker is available yet; export xspec_fit.xcm or run_sherpa.py to run locally">Run Upstream</button>
           </div>
-          <button type="button" class="xspec-close-btn" data-xspec-close aria-label="Close XSPEC Spectral Fitting Studio">
+          <button type="button" class="xspec-close-btn" data-cursor="pointer" data-xspec-close aria-label="Close XSPEC Spectral Fitting Studio">
             ${iconSvg('close', 14)}
           </button>
         </div>
@@ -745,7 +757,7 @@ export class XspecToolkitModal {
               <div class="xspec-panel-title">Observatory &amp; Preset</div>
               <div class="xspec-field">
                 <label for="xspec-preset">Source Preset</label>
-                <select id="xspec-preset">
+                <select id="xspec-preset" data-cursor="pointer">
                   <option value="seyfert_agn">Seyfert 1 AGN</option>
                   <option value="galaxy_cluster">Galaxy Cluster ICM</option>
                   <option value="bh_xrb_soft">BH XRB High/Soft</option>
@@ -754,7 +766,7 @@ export class XspecToolkitModal {
               </div>
               <div class="xspec-field">
                 <label for="xspec-instrument">Response Matrix (ARF / RMF)</label>
-                <select id="xspec-instrument">
+                <select id="xspec-instrument" data-cursor="pointer">
                   <option value="xmm_epic">XMM-Newton EPIC-pn</option>
                   <option value="chandra_acis">Chandra ACIS-S</option>
                   <option value="xrism_resolve">XRISM Resolve (5 eV)</option>
@@ -763,7 +775,7 @@ export class XspecToolkitModal {
               <div class="xspec-param-grid">
                 <div class="xspec-field">
                   <label for="xspec-stat">Statistic</label>
-                  <select id="xspec-stat">
+                  <select id="xspec-stat" data-cursor="pointer">
                     <option value="cstat">C-stat (Cash)</option>
                     <option value="chi2">&chi;&sup2;</option>
                   </select>
@@ -812,8 +824,8 @@ export class XspecToolkitModal {
                 </div>
               </div>
               <div class="xspec-actions">
-                <button type="button" class="xspec-btn xspec-btn-primary" data-xspec-fit>Fit Model</button>
-                <button type="button" class="xspec-btn" data-xspec-eval>Evaluate</button>
+                <button type="button" class="xspec-btn xspec-btn-primary" data-cursor="pointer" data-xspec-fit>Fit Model</button>
+                <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-eval>Evaluate</button>
               </div>
               <div class="xspec-status" data-xspec-status aria-live="polite">Ready</div>
             </div>
@@ -822,8 +834,8 @@ export class XspecToolkitModal {
               <div class="xspec-panel-title">User X-Ray Spectrum</div>
               <input id="xspec-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-xspec-file style="display:none;" aria-label="Upload observed X-ray spectrum file" />
               <div class="xspec-actions">
-                <button type="button" class="xspec-btn" data-xspec-upload data-tooltip="Upload X-ray spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Data</button>
-                <button type="button" class="xspec-btn" data-xspec-clear-upload style="display:none;">Clear</button>
+                <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-upload data-tooltip="Upload X-ray spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Data</button>
+                <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-clear-upload style="display:none;">Clear</button>
               </div>
               <div class="xspec-status" data-xspec-upload-status aria-live="polite">No user spectrum loaded</div>
             </div>
@@ -839,21 +851,21 @@ export class XspecToolkitModal {
             </div>
 
             <div class="xspec-canvas-wrap">
-              <canvas role="img" data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
+              <canvas role="img" data-cursor="crosshair" data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
             </div>
 
             <div class="xspec-script-box">
               <div class="xspec-script-bar">
                 <div class="xspec-tabs" role="tablist" aria-label="Script exports">
-                  <button type="button" id="xspec-tab-xcm" role="tab" tabindex="0" aria-selected="true" aria-controls="xspec-script-panel" class="xspec-tab active" data-xspec-tab="xcm">xspec_fit.xcm</button>
-                  <button type="button" id="xspec-tab-sherpa" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="sherpa">run_sherpa.py</button>
-                  <button type="button" id="xspec-tab-bibtex" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="bibtex">BibTeX</button>
+                  <button type="button" id="xspec-tab-xcm" role="tab" tabindex="0" aria-selected="true" aria-controls="xspec-script-panel" class="xspec-tab active" data-cursor="pointer" data-xspec-tab="xcm">xspec_fit.xcm</button>
+                  <button type="button" id="xspec-tab-sherpa" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-cursor="pointer" data-xspec-tab="sherpa">run_sherpa.py</button>
+                  <button type="button" id="xspec-tab-bibtex" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-cursor="pointer" data-xspec-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="xspec-actions">
-                  <button type="button" class="xspec-btn" data-xspec-export-csv data-tooltip="Download folded spectrum and residuals as CSV">Export CSV</button>
-                  <button type="button" class="xspec-btn" data-xspec-export-json data-tooltip="Download full X-ray fit payload with provenance as JSON">Export JSON</button>
-                  <button type="button" class="xspec-btn" data-xspec-copy>Copy</button>
-                  <button type="button" class="xspec-btn" data-xspec-download>Download</button>
+                  <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-export-csv data-tooltip="Download folded spectrum and residuals as CSV">Export CSV</button>
+                  <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-export-json data-tooltip="Download full X-ray fit payload with provenance as JSON">Export JSON</button>
+                  <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-copy>Copy</button>
+                  <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-download>Download</button>
                 </div>
               </div>
               <pre id="xspec-script-panel" class="xspec-code" role="tabpanel" aria-labelledby="xspec-tab-xcm" tabindex="0" data-xspec-code></pre>
@@ -1236,6 +1248,45 @@ export class XspecToolkitModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    const kpiRow = this.backdrop.querySelector<HTMLElement>('[data-xspec-kpis]');
+    if (kpiRow) {
+      kpiRow.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading XSPEC X-ray spectral fit statistics and fluxes',
+        cards: [
+          { titleWidth: 44, lineWidths: [82, 64], compact: true },
+          { titleWidth: 38, lineWidths: [74, 58], compact: true },
+        ],
+      })}</div>`;
+    }
+    const codePre = this.backdrop.querySelector<HTMLElement>('[data-xspec-code]');
+    if (codePre) {
+      codePre.innerHTML = renderSkeletonLines({
+        label: 'Loading XSPEC and Sherpa spectral fitting script',
+        widths: [58, 86, 72, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    const kpiRow = this.backdrop.querySelector<HTMLElement>('[data-xspec-kpis]');
+    if (kpiRow) {
+      kpiRow.innerHTML = `
+        <div class="xspec-kpi"><div class="xspec-kpi-label">C-stat / dof</div><div class="xspec-kpi-val">&mdash;</div></div>
+        <div class="xspec-kpi"><div class="xspec-kpi-label">&chi;&sup2; / dof</div><div class="xspec-kpi-val">&mdash;</div></div>
+        <div class="xspec-kpi"><div class="xspec-kpi-label">F<sub>0.5&ndash;2</sub> unabs</div><div class="xspec-kpi-val">&mdash;</div></div>
+        <div class="xspec-kpi"><div class="xspec-kpi-label">F<sub>2&ndash;10</sub> unabs</div><div class="xspec-kpi-val">&mdash;</div></div>
+        <div class="xspec-kpi"><div class="xspec-kpi-label">Fitted &Gamma; / N<sub>H</sub></div><div class="xspec-kpi-val">&mdash;</div></div>
+      `;
+    }
+    const codePre = this.backdrop.querySelector<HTMLElement>('[data-xspec-code]');
+    if (codePre) {
+      codePre.textContent = 'XSPEC / Sherpa script unavailable.';
+    }
+  }
+
   private async runModel(runFit: boolean): Promise<void> {
     this.upstreamResult = null;
     this.activeEngineMode = 'analytical_preview';
@@ -1247,6 +1298,9 @@ export class XspecToolkitModal {
     this.runFit = runFit;
     const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
     if (statusEl) statusEl.textContent = runFit ? 'Fitting spectrum...' : 'Evaluating model...';
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/xspec/run`, {
@@ -1290,6 +1344,9 @@ export class XspecToolkitModal {
       }
       const msg = err instanceof Error ? err.message : 'Request failed';
       if (statusEl) statusEl.textContent = `Error: ${msg}`;
+      if (!this.lastResult) {
+        this.clearColdSkeletons();
+      }
     } finally {
       if (this.runAbortController === controller) {
         this.runAbortController = null;
