@@ -10,6 +10,7 @@ Find the right guide by what you want to do.
 | Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), reverse proxy, or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
 | Cite simulations, verify CLOUDY `c17.03` (FG11) / `c23.01` (FG20) LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
 | See which 46 Dual-Engine Toolkits execute upstream packages vs. native Rust | **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** |
+| Inspect measured live latency, gzip compression, and hosted raycast verification on `sc021` | **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** |
 | Understand `fast` vs. mass-conservative `exact_cubic` / `exact_wendland` SPH deposition | **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** |
 | Review SALSA almanac catalog parity and TNG Web API subhalo search fields | **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** |
 | See what the spectra are validated against (THOR, SALSA, atomic data) | **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** |

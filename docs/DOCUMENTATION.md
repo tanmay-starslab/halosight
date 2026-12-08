@@ -8,6 +8,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/API.md](API.md)** — HTTP REST, `/ws/telemetry`, `/ws/live` JSON-RPC 2.0, `cgs_client`, MCP &amp; `cgs-cli` reference
 - **[docs/CLI_COOKBOOK.md](CLI_COOKBOOK.md)** — Verified power-user `cgs` CLI recipes (`health`, `inspect`, `raycast`, `survey`, `map`, `volume`, `backends`, `toolkit`, `--json`, `--hi-model`, `--salsa-compat`)
 - **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** — Live execution matrix for all 46 Dual-Engine Toolkits &amp; upstream workbenches
+- **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** — Live-server latency, gzip compression &amp; `#2172` hosted raycast verification matrix (`sc021`)
 - **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** — Fast vs. mass-conservative `exact_cubic` / `exact_wendland` 2D/3D SPH kernel deposition
 - **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** — Live SALSA almanac catalog parity &amp; IllustrisTNG Web API subhalo search fields
 - **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** — Closed-form THOR/SALSA absorption, Voigt &amp; curve-of-growth validation
