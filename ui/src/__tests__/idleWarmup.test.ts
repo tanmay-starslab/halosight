@@ -14,9 +14,9 @@ import {
 } from '../lib/idleWarmup';
 import {
   fetchBackendsStatusJson,
-  fetchEnvsStatusJson,
   invalidateStatusCaches,
 } from '../api/coreClient';
+import { fetchEnvs } from '../lib/managedEnvs';
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -356,7 +356,7 @@ describe('scheduleIdleWarmup', () => {
     }
   });
 
-  it('warms statusRequestCoalescer caches so subsequent Settings/Envs opens hit in 0 ms', async () => {
+  it('warms statusRequestCoalescer caches so subsequent Settings/Envs/Toolkit opens hit in 0 ms', async () => {
     const fetchedUrls: string[] = [];
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
@@ -366,6 +366,15 @@ describe('scheduleIdleWarmup', () => {
       }
       if (url.endsWith('/api/envs')) {
         return makeJsonResponse({ root: '/tmp/envs', uv: '/usr/bin/uv', python: '3.12', groups: [] });
+      }
+      if (url.endsWith('/api/envs?sizes=1')) {
+        return makeJsonResponse({
+          root: '/tmp/envs',
+          uv: '/usr/bin/uv',
+          python: '3.12',
+          free_bytes: 1024,
+          groups: [],
+        });
       }
       return makeJsonResponse({ error: 'unexpected' }, 404);
     };
@@ -393,21 +402,28 @@ describe('scheduleIdleWarmup', () => {
     assert.deepEqual(fetchedUrls.slice().sort(), [
       'http://127.0.0.1:8080/api/backends/status',
       'http://127.0.0.1:8080/api/envs',
+      'http://127.0.0.1:8080/api/envs?sizes=1',
     ]);
 
-    // Opening Settings / Managed Envs now hits warm coalescer cache with ZERO new network calls
+    // Opening Settings, Toolkit modals (fetchEnvs(false)), and ManagedEnvsSection (fetchEnvs(true))
+    // now hits warm coalescer caches with ZERO new network calls.
     const backends = await fetchBackendsStatusJson<{ installed_packages: number }>({
       apiBase: 'http://127.0.0.1:8080',
       fetchImpl: mockFetch,
     });
-    const envs = await fetchEnvsStatusJson<{ python: string }>({
+    const toolkitEnvs = await fetchEnvs(false, {
+      apiBase: 'http://127.0.0.1:8080',
+      fetchImpl: mockFetch,
+    });
+    const managedEnvs = await fetchEnvs(true, {
       apiBase: 'http://127.0.0.1:8080',
       fetchImpl: mockFetch,
     });
 
     assert.equal(backends.installed_packages, 18);
-    assert.equal(envs.python, '3.12');
-    assert.equal(fetchedUrls.length, 2, 'warm cache should serve both calls with 0 extra fetches');
+    assert.equal(toolkitEnvs.python, '3.12');
+    assert.equal(managedEnvs.free_bytes, 1024);
+    assert.equal(fetchedUrls.length, 3, 'warm cache should serve all three callers with 0 extra fetches');
   });
 });
 

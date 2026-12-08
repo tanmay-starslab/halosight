@@ -116,6 +116,7 @@ export function createDefaultStatusWarmupTasks(
   return [
     (signal) => fetchBackendsStatusJson({ ...opts, signal }),
     (signal) => fetchEnvsStatusJson({ ...opts, signal }),
+    (signal) => fetchEnvsStatusJson({ ...opts, sizes: true, signal }),
   ];
 }
 
