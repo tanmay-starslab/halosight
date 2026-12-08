@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   augmentScriptWithUpload,
   createRealDataBridgeBar,
@@ -332,6 +333,7 @@ function ensureStyles(): void {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 24px;
   font-size: 12px;
   color: var(--text-secondary, #c0c6d2);
   cursor: pointer;
@@ -607,19 +609,19 @@ export class CloudyToolkitModal {
             <span class="cloudy-tk-status" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="cloudy-tk-header-controls">
-            <select class="cloudy-tk-select" data-slot="preset" aria-label="Model Preset">
+            <select class="cloudy-tk-select" data-slot="preset" data-cursor="pointer" aria-label="Model Preset">
               <option value="cgm_cool_cloud">Cool CGM Absorber (FG11)</option>
               <option value="cgm_warm_hot">Warm-Hot O VI Halo (FG20)</option>
               <option value="agn_nlr">AGN Narrow-Line Cloud</option>
               <option value="hii_starburst">Starburst H II Region</option>
               <option value="high_z_dla">High-z Lyman Limit / DLA</option>
             </select>
-            <button type="button" class="cloudy-tk-btn cloudy-tk-btn-primary" data-action="run-upstream" style="display:none" data-tooltip="Run the detected local CLOUDY binary on halosight_cloudy.in">Run Local CLOUDY</button>
-            <button type="button" class="cloudy-tk-btn cloudy-tk-btn-primary" data-action="export-in">Export .in</button>
-            <button type="button" class="cloudy-tk-btn" data-action="export-sh">run_cloudy.sh</button>
-            <button type="button" class="cloudy-tk-btn" data-action="export-bib">BibTeX</button>
-            <button type="button" class="cloudy-tk-btn" data-action="popout" data-tooltip="Open full-window toolkit">Pop-out</button>
-            <button type="button" class="cloudy-tk-close" data-action="close" aria-label="Close">&times;</button>
+            <button type="button" class="cloudy-tk-btn cloudy-tk-btn-primary" data-action="run-upstream" data-cursor="pointer" style="display:none" data-tooltip="Run the detected local CLOUDY binary on halosight_cloudy.in">Run Local CLOUDY</button>
+            <button type="button" class="cloudy-tk-btn cloudy-tk-btn-primary" data-action="export-in" data-cursor="pointer">Export .in</button>
+            <button type="button" class="cloudy-tk-btn" data-action="export-sh" data-cursor="pointer">run_cloudy.sh</button>
+            <button type="button" class="cloudy-tk-btn" data-action="export-bib" data-cursor="pointer">BibTeX</button>
+            <button type="button" class="cloudy-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open full-window toolkit">Pop-out</button>
+            <button type="button" class="cloudy-tk-close" data-action="close" data-cursor="pointer" aria-label="Close">&times;</button>
           </div>
         </div>
 
@@ -629,7 +631,7 @@ export class CloudyToolkitModal {
               <div class="cloudy-tk-field-row">
                 <label for="cloudy-sed">Incident SED</label>
               </div>
-              <select id="cloudy-sed" class="cloudy-tk-select" data-ctrl="sed">
+              <select id="cloudy-sed" class="cloudy-tk-select" data-ctrl="sed" data-cursor="pointer">
                 <option value="fg11">FG11 UVB (Faucher-Gigu&egrave;re et al. 2009/2011)</option>
                 <option value="fg20">FG20 UVB (Faucher-Gigu&egrave;re 2020)</option>
                 <option value="hm12">HM12 UVB (Haardt &amp; Madau 2012, deck)</option>
@@ -644,7 +646,7 @@ export class CloudyToolkitModal {
                 <label for="cloudy-bb"><i>T</i><sub>BB</sub> (K)</label>
                 <span class="cloudy-tk-val" data-val="blackbody_temp_k">45000 K</span>
               </div>
-              <input id="cloudy-bb" class="cloudy-tk-range" type="range" min="10000" max="150000" step="1000" value="45000" data-ctrl="blackbody_temp_k" />
+              <input id="cloudy-bb" class="cloudy-tk-range" type="range" min="10000" max="150000" step="1000" value="45000" data-ctrl="blackbody_temp_k" data-cursor="pointer" />
             </div>
 
             <div class="cloudy-tk-field" data-cond="agn_power_law" style="display:none">
@@ -652,7 +654,7 @@ export class CloudyToolkitModal {
                 <label for="cloudy-aox">&alpha;<sub>ox</sub></label>
                 <span class="cloudy-tk-val" data-val="agn_alpha_ox">&minus;1.40</span>
               </div>
-              <input id="cloudy-aox" class="cloudy-tk-range" type="range" min="-2.0" max="-0.9" step="0.05" value="-1.4" data-ctrl="agn_alpha_ox" />
+              <input id="cloudy-aox" class="cloudy-tk-range" type="range" min="-2.0" max="-0.9" step="0.05" value="-1.4" data-ctrl="agn_alpha_ox" data-cursor="pointer" />
             </div>
 
             <div class="cloudy-tk-field">
@@ -660,7 +662,7 @@ export class CloudyToolkitModal {
                 <label for="cloudy-nh">log<sub>10</sub>(<i>n</i><sub>H</sub> / cm<sup>&minus;3</sup>) (hden)</label>
                 <span class="cloudy-tk-val" data-val="log_nh">&minus;3.00</span>
               </div>
-              <input id="cloudy-nh" class="cloudy-tk-range" type="range" min="-6.0" max="4.0" step="0.1" value="-3.0" data-ctrl="log_nh" />
+              <input id="cloudy-nh" class="cloudy-tk-range" type="range" min="-6.0" max="4.0" step="0.1" value="-3.0" data-ctrl="log_nh" data-cursor="pointer" />
             </div>
 
             <div class="cloudy-tk-field">
@@ -668,7 +670,7 @@ export class CloudyToolkitModal {
                 <label for="cloudy-z">log<sub>10</sub>(<i>Z</i> / Z<sub>&#9737;</sub>) (metals)</label>
                 <span class="cloudy-tk-val" data-val="log_z_sun">&minus;0.50</span>
               </div>
-              <input id="cloudy-z" class="cloudy-tk-range" type="range" min="-3.0" max="1.0" step="0.1" value="-0.5" data-ctrl="log_z_sun" />
+              <input id="cloudy-z" class="cloudy-tk-range" type="range" min="-3.0" max="1.0" step="0.1" value="-0.5" data-ctrl="log_z_sun" data-cursor="pointer" />
             </div>
 
             <div class="cloudy-tk-field">
@@ -676,7 +678,7 @@ export class CloudyToolkitModal {
                 <label for="cloudy-t">Eval log<sub>10</sub>(<i>T</i> / K)</label>
                 <span class="cloudy-tk-val" data-val="log_t_eval">4.30</span>
               </div>
-              <input id="cloudy-t" class="cloudy-tk-range" type="range" min="3.5" max="8.5" step="0.05" value="4.3" data-ctrl="log_t_eval" />
+              <input id="cloudy-t" class="cloudy-tk-range" type="range" min="3.5" max="8.5" step="0.05" value="4.3" data-ctrl="log_t_eval" data-cursor="pointer" />
             </div>
 
             <div class="cloudy-tk-field">
@@ -684,7 +686,7 @@ export class CloudyToolkitModal {
                 <label for="cloudy-red">Redshift <i>z</i></label>
                 <span class="cloudy-tk-val" data-val="redshift">0.20</span>
               </div>
-              <input id="cloudy-red" class="cloudy-tk-range" type="range" min="0.0" max="5.0" step="0.05" value="0.2" data-ctrl="redshift" />
+              <input id="cloudy-red" class="cloudy-tk-range" type="range" min="0.0" max="5.0" step="0.05" value="0.2" data-ctrl="redshift" data-cursor="pointer" />
             </div>
 
             <div class="cloudy-tk-field">
@@ -692,31 +694,31 @@ export class CloudyToolkitModal {
                 <label for="cloudy-stop">Stop log<sub>10</sub>(<i>N</i><sub>H</sub> / cm<sup>&minus;2</sup>)</label>
                 <span class="cloudy-tk-val" data-val="stop_column_density">19.00</span>
               </div>
-              <input id="cloudy-stop" class="cloudy-tk-range" type="range" min="15.0" max="23.0" step="0.1" value="19.0" data-ctrl="stop_column_density" />
+              <input id="cloudy-stop" class="cloudy-tk-range" type="range" min="15.0" max="23.0" step="0.1" value="19.0" data-ctrl="stop_column_density" data-cursor="pointer" />
             </div>
 
             <div class="cloudy-tk-field">
               <div class="cloudy-tk-field-row">
-                <label class="cloudy-tk-check">
-                  <input type="checkbox" data-ctrl="use_custom_u" />
+                <label class="cloudy-tk-check" data-cursor="pointer">
+                  <input type="checkbox" data-ctrl="use_custom_u" data-cursor="pointer" />
                   <span>Override log<sub>10</sub> <i>U</i></span>
                 </label>
                 <span class="cloudy-tk-val" data-val="log_u">Auto</span>
               </div>
-              <input id="cloudy-log-u" class="cloudy-tk-range" type="range" min="-5.5" max="1.5" step="0.1" value="-2.0" data-ctrl="log_u" aria-label="Override ionization parameter log10 U" disabled />
+              <input id="cloudy-log-u" class="cloudy-tk-range" type="range" min="-5.5" max="1.5" step="0.1" value="-2.0" data-ctrl="log_u" data-cursor="pointer" aria-label="Override ionization parameter log10 U" disabled />
             </div>
 
             <div class="cloudy-tk-toggles">
-              <label class="cloudy-tk-check">
-                <input type="checkbox" checked data-ctrl="include_cmb" />
+              <label class="cloudy-tk-check" data-cursor="pointer">
+                <input type="checkbox" checked data-ctrl="include_cmb" data-cursor="pointer" />
                 <span>CMB <i>z</i></span>
               </label>
-              <label class="cloudy-tk-check">
-                <input type="checkbox" data-ctrl="cosmic_rays" />
+              <label class="cloudy-tk-check" data-cursor="pointer">
+                <input type="checkbox" data-ctrl="cosmic_rays" data-cursor="pointer" />
                 <span>Cosmic Rays</span>
               </label>
-              <label class="cloudy-tk-check">
-                <input type="checkbox" data-ctrl="grains" />
+              <label class="cloudy-tk-check" data-cursor="pointer">
+                <input type="checkbox" data-ctrl="grains" data-cursor="pointer" />
                 <span>ISM Grains</span>
               </label>
             </div>
@@ -731,14 +733,14 @@ export class CloudyToolkitModal {
                   <span>Ionization Fractions vs. log<sub>10</sub>(<i>T</i> / K)</span>
                   <span style="font-weight:400;opacity:0.75">10 CGM/ISM Ions</span>
                 </div>
-                <canvas role="img" class="cloudy-tk-canvas" data-canvas="ions" aria-label="Cloudy ions plot"></canvas>
+                <canvas role="img" class="cloudy-tk-canvas" data-canvas="ions" data-cursor="crosshair" aria-label="Cloudy ions plot"></canvas>
               </div>
               <div class="cloudy-tk-plot-box">
                 <div class="cloudy-tk-plot-head">
                   <span>Cooling &amp; Heating &Lambda;(<i>T</i>, <i>n</i><sub>H</sub>, <i>Z</i>, <i>U</i>)</span>
                   <span style="font-weight:400;opacity:0.75">erg cm<sup>3</sup> s<sup>&minus;1</sup></span>
                 </div>
-                <canvas role="img" class="cloudy-tk-canvas" data-canvas="cooling" aria-label="Cloudy cooling plot"></canvas>
+                <canvas role="img" class="cloudy-tk-canvas" data-canvas="cooling" data-cursor="crosshair" aria-label="Cloudy cooling plot"></canvas>
               </div>
             </div>
 
@@ -765,7 +767,7 @@ export class CloudyToolkitModal {
               <div class="cloudy-tk-panel">
                 <div class="cloudy-tk-plot-head">
                   <span>halosight_cloudy.in</span>
-                  <button type="button" class="cloudy-tk-btn" data-action="copy-in" style="height:24px;font-size:11px">Copy</button>
+                  <button type="button" class="cloudy-tk-btn" data-action="copy-in" data-cursor="pointer" style="height:24px;font-size:11px">Copy</button>
                 </div>
                 <pre class="cloudy-tk-pre" data-slot="deck" tabindex="0" aria-label="Generated halosight_cloudy.in deck"></pre>
               </div>
@@ -784,6 +786,7 @@ export class CloudyToolkitModal {
     this.deckPre = this.el.querySelector<HTMLElement>('[data-slot="deck"]')!;
     this.presetSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="preset"]')!;
     this.runUpstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    this.renderColdSkeletons();
 
     const card = this.el.querySelector<HTMLElement>('.cloudy-tk-card');
     const bodyEl = this.el.querySelector<HTMLElement>('.cloudy-tk-body');
@@ -1092,6 +1095,7 @@ export class CloudyToolkitModal {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.statusEl.textContent = preferUpstream ? 'Running local CLOUDY...' : 'Running...';
+    this.renderColdSkeletons();
     try {
       const payload: CloudyToolkitParams = { ...this.params, prefer_upstream: preferUpstream };
       const resp = await fetch(`${API_BASE}/api/toolkits/cloudy/run`, {
@@ -1127,6 +1131,7 @@ export class CloudyToolkitModal {
       ) {
         return;
       }
+      this.clearColdSkeletons();
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('CLOUDY Studio error', String(err));
     } finally {
@@ -1134,6 +1139,33 @@ export class CloudyToolkitModal {
         this.abortCtrl = null;
       }
     }
+  }
+
+  private renderColdSkeletons(): void {
+    if (this.data) return;
+    this.kpiEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+      label: 'Loading CLOUDY photoionization and cooling telemetry',
+      cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+    })}</div>`;
+    this.ionTableBody.innerHTML = `<tr><td colspan="4">${renderSkeletonCardStack({
+      label: 'Loading CLOUDY ionization state table',
+      cards: [
+        { titleWidth: 46, lineWidths: [82], compact: true },
+        { titleWidth: 38, lineWidths: [72], compact: true },
+      ],
+    })}</td></tr>`;
+    this.deckPre.innerHTML = renderSkeletonLines({
+      label: 'Generating halosight_cloudy.in input deck',
+      widths: [56, 86, 74, 62],
+      includeTitle: true,
+    });
+  }
+
+  private clearColdSkeletons(): void {
+    if (this.data) return;
+    this.kpiEl.innerHTML = '';
+    this.ionTableBody.innerHTML = '';
+    this.deckPre.textContent = '';
   }
 
   private renderResults(): void {
