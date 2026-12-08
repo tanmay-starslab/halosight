@@ -3344,7 +3344,7 @@ pub(crate) async fn hosted_spectrum_handler(
 
     // Try lightweight per-sightline slice `c/<sid>.json` first, then fall back to `components.json`
     let slice_rel = format!("c/{}.json", entry.id);
-    let comp_raw: Option<(&'static str, Vec<u8>)> = match fetch_hosted_asset_bytes(
+    let (comp_raw, comp_cache, comp_degraded) = match fetch_hosted_asset_bytes(
         &state,
         &base_url,
         &slice_rel,
@@ -3352,8 +3352,8 @@ pub(crate) async fn hosted_spectrum_handler(
     )
     .await
     {
-        Ok((bytes, _)) => Some(("slice", bytes)),
-        Err(_) => match fetch_hosted_asset_bytes(
+        Ok((bytes, c)) => (Some(("slice", bytes)), Some(c), false),
+        Err((st1, _)) => match fetch_hosted_asset_bytes(
             &state,
             &base_url,
             "components.json",
@@ -3361,19 +3361,28 @@ pub(crate) async fn hosted_spectrum_handler(
         )
         .await
         {
-            Ok((bytes, _)) => Some(("full", bytes)),
-            Err(_) => None,
+            Ok((bytes, c)) => (Some(("full", bytes)), Some(c), false),
+            Err((st2, _)) => (
+                None,
+                None,
+                entry.has_components
+                    || st1 != StatusCode::NOT_FOUND
+                    || st2 != StatusCode::NOT_FOUND,
+            ),
         },
     };
 
-    let cache_status = if bin_cache == "STALE" || cat_cache == "STALE" {
-        "STALE"
-    } else if bin_cache == "HIT" || cat_cache == "HIT" {
-        "HIT"
-    } else {
-        bin_cache
-    };
-    let cache_control = if cache_status == "STALE" {
+    let cache_status =
+        if bin_cache == "STALE" || cat_cache == "STALE" || comp_cache == Some("STALE") {
+            "STALE"
+        } else if bin_cache == "HIT" || cat_cache == "HIT" {
+            "HIT"
+        } else {
+            bin_cache
+        };
+    let cache_control = if comp_degraded {
+        "no-cache"
+    } else if cache_status == "STALE" {
         "public, max-age=300"
     } else {
         "public, max-age=86400"
@@ -6120,7 +6129,7 @@ mod tests {
         .unwrap();
 
         let state = AppState::new("ui/dist", &tmp_cache);
-        let app = crate::build_router(state);
+        let app = crate::build_router(state.clone());
         let base_url =
             "https://huggingface.co/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/900001/";
 
@@ -6276,6 +6285,7 @@ mod tests {
 
         // Mismatched If-None-Match -> 200 OK with full body and deterministic identical ETag
         let s4 = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri(&spec_uri)
@@ -6289,5 +6299,45 @@ mod tests {
         assert_eq!(s4.headers().get(header::ETAG).unwrap(), spec_etag.as_str());
         let s4_body = s4.into_body().collect().await.unwrap().to_bytes();
         assert!(!s4_body.is_empty());
+
+        // Degraded component retrieval (entry.has_components == true, components.json missing,
+        // and upstream circuit open): requires revalidation (`no-cache`) instead of 24h max-age,
+        // emits a new ETag, and still honors If-None-Match -> 304 Not Modified without network I/O.
+        std::fs::remove_file(hf_obj_dir.join("components.json")).unwrap();
+        for _ in 0..5 {
+            state.circuit_breaker.record_failure("huggingface.co");
+        }
+        let s5 = app
+            .clone()
+            .oneshot(Request::builder().uri(&spec_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(s5.status(), StatusCode::OK);
+        assert_eq!(
+            s5.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache",
+            "degraded spectrum with missing components must require revalidation"
+        );
+        let degraded_etag = s5
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(degraded_etag, spec_etag);
+        let s6 = app
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(header::IF_NONE_MATCH, &degraded_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s6.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(s6.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert!(s6.into_body().collect().await.unwrap().to_bytes().is_empty());
     }
 }
