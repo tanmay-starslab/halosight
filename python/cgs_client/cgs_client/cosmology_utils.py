@@ -279,7 +279,7 @@ def r200c_kpc(
     """Virial radius :math:`R_{200c}` in physical kpc for overdensity :math:`200\\,\\rho_{\\mathrm{crit}}(z)`."""
     mass = _validate_positive(m200c_msun, "m200c_msun")
     rho_c = _rho_crit_msun_kpc3(z, h0=h0, omega_m=omega_m, omega_lambda=omega_lambda)
-    return ((3.0 * mass) / (4.0 * math.pi * 200.0 * rho_c)) ** (1.0 / 3.0)
+    return math.pow((3.0 * mass) / (4.0 * math.pi * 200.0 * rho_c), 1.0 / 3.0)
 
 
 def v200c_kms(
