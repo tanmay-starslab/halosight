@@ -356,6 +356,93 @@ export const LITERATURE_REGISTRY = [
     assert "duplicate_id" in lit_codes
 
 
+def test_standalone_json_and_csv_validate_covering_fraction_bounds(tmp_path: Path) -> None:
+    good_json = tmp_path / "good_fc.json"
+    good_json.write_text(
+        json.dumps(
+            {
+                "citation": "Tumlinson et al. 2011",
+                "entries": [{"id": "bin1", "z": 0.2, "b_kpc": 40.0, "fc": 0.85}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert auditor.audit_obs_json_file(good_json).ok
+
+    bad_json = tmp_path / "bad_fc.json"
+    bad_json.write_text(
+        json.dumps(
+            {
+                "citation": "Tumlinson et al. 2011",
+                "entries": [
+                    {"id": "bin1", "z": 0.2, "b_kpc": 40.0, "fc": 1.5},
+                    {"id": "bin2", "z": 0.2, "b_kpc": 80.0, "f_c": -0.1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    s_json = auditor.audit_obs_json_file(bad_json)
+    assert not s_json.ok
+    assert sum(1 for v in s_json.violations if v.code == "out_of_range_fc") == 2
+
+    bad_csv = tmp_path / "bad_fc.csv"
+    bad_csv.write_text(
+        "# citation: Bordoloi et al. 2014\n"
+        "id,z,b_kpc,fc\n"
+        "B1,0.05,20.0,1.25\n"
+        "B2,0.05,40.0,NaN\n",
+        encoding="utf-8",
+    )
+    s_csv = auditor.audit_obs_csv_file(bad_csv)
+    csv_codes = {v.code for v in s_csv.violations}
+    assert not s_csv.ok
+    assert "out_of_range_fc" in csv_codes
+    assert "non_finite_value" in csv_codes
+
+
+def test_rust_obs_benchmarks_flags_unparseable_literal_point_expr(tmp_path: Path) -> None:
+    rs_file = tmp_path / "obs_benchmarks_expr.rs"
+    rs_file.write_text(
+        """
+pub fn builtin_obs_surveys() -> Vec<ObsSurvey> {
+    vec![build_expr_survey()]
+}
+
+fn build_expr_survey() -> ObsSurvey {
+    let points = vec![
+        pt(0.12, Some(26.0), 18.75 + 100.0, 0.25, 0.25, Detection, "HI", "All", "CUBS-J0028"),
+    ];
+    ObsSurvey {
+        id: "expr_survey".to_string(),
+        name: "Expr Survey".to_string(),
+        short_label: "Expr".to_string(),
+        citation: "Chen et al. 2020".to_string(),
+        bibcode: "2020MNRAS.497..498C".to_string(),
+        doi: None,
+        bibtex: "@ARTICLE{2020MNRAS.497..498C, year={2020}}".to_string(),
+        redshift_range: "0.40 - 1.00".to_string(),
+        domain: ObsDomain::CgmRadial,
+        x_label: "b / R_vir".to_string(),
+        y_label: "log10 N".to_string(),
+        x_unit: "R_vir".to_string(),
+        x_alt_unit: Some("kpc".to_string()),
+        y_unit: "dex".to_string(),
+        ions: vec!["HI".to_string()],
+        sub_samples: vec!["All".to_string()],
+        is_custom: false,
+        points,
+        bands: vec![],
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    summary = auditor.audit_rust_obs_benchmarks(rs_file)
+    assert not summary.ok
+    assert any(v.code == "unparseable_point_expr" for v in summary.violations)
+
+
 def test_cli_returns_nonzero_when_extra_corrupted_fixture_supplied(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

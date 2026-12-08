@@ -66,6 +66,7 @@ RUST_OBS_BENCHMARKS_PATH = "crates/cgs-core/src/obs_benchmarks.rs"
 REDSHIFT_KEYS: Tuple[str, ...] = ("z", "redshift", "z_abs", "z_gal")
 IMPACT_PARAM_KEYS: Tuple[str, ...] = ("b", "b_kpc", "b_rvir", "b_r_vir", "impact_param", "impact_parameter")
 LOG_N_KEYS: Tuple[str, ...] = ("logn", "log_n", "log10_n", "logn_cm2", "col_dens", "log10n")
+COVERING_FRAC_KEYS: Tuple[str, ...] = ("fc", "f_c", "covering_fraction", "covering_frac")
 ERROR_KEYS: Tuple[str, ...] = ("y_err_lo", "y_err_hi", "err_lo", "err_hi", "logn_err", "sigma", "err")
 
 
@@ -507,6 +508,9 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
             if not math.isfinite(c1) or c1 < MIN_IMPACT_PARAM:
                 summary.add("invalid_impact_param", f"{tag}.{cname}: invalid b_kpc={c1}")
 
+        has_array_grid = _extract_rust_float_array(fn_body, "r500_grid") is not None
+        has_stacked_slice = bool(re.search(r"let\s+stacked\s*:\s*&\[[^\]]+\]\s*=\s*&\[", fn_body))
+
         # Parse literal pt(...) calls
         seen_point_keys: Set[Tuple[str, str, str]] = set()
         pt_count_for_survey = 0
@@ -551,9 +555,19 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
                 if m_lbl and m_lbl.group(1) in const_map:
                     lbl_str = const_map[m_lbl.group(1)][2]
 
-            # Skip loop-generated pt(...) calls whose expressions are runtime variables;
-            # those are validated via their source arrays below.
+            # Exempt only loop-generated pt(...) calls whose values come from validated
+            # r500_grid / stacked arrays; flag any other unparseable point expression.
+            is_known_loop_pt = (
+                (has_array_grid and args[0].strip() == "x")
+                or (has_stacked_slice and args[0].strip() == "lm500")
+            )
             if x_val is None or y_val is None or ylo_val is None or yhi_val is None:
+                if is_known_loop_pt:
+                    continue
+                summary.add(
+                    "unparseable_point_expr",
+                    f"{tag}:{ion_str}/{sub_str}/{lbl_str or '?'}: unsupported numeric expression in pt({args[0]}, ..., {args[2]}, {args[3]}, {args[4]})",
+                )
                 continue
 
             pt_count_for_survey += 1
@@ -1063,6 +1077,12 @@ def _validate_obs_record_fields(
                         "out_of_range_logN",
                         f"{rec_tag}.{raw_key}={val} outside [{LOG_N_MIN}, {LOG_N_MAX}]",
                     )
+        elif k in COVERING_FRAC_KEYS:
+            summary.points_checked += 1
+            if not _is_finite_number(val):
+                summary.add("non_finite_value", f"{rec_tag}.{raw_key}: non-finite covering fraction {val!r}")
+            elif not (0.0 <= float(val) <= 1.0):
+                summary.add("out_of_range_fc", f"{rec_tag}.{raw_key}={val} not in [0, 1]")
         elif k in ERROR_KEYS:
             summary.points_checked += 1
             if not _is_finite_number(val):
@@ -1173,7 +1193,13 @@ def audit_obs_csv_file(path: Path, display_source: Optional[str] = None) -> Cata
         summary.add("missing_citation", "CSV/TSV missing `# citation:` header comment or citation column")
 
     seen_ids: Set[str] = set()
-    numeric_cols = set(REDSHIFT_KEYS) | set(IMPACT_PARAM_KEYS) | set(LOG_N_KEYS) | set(ERROR_KEYS)
+    numeric_cols = (
+        set(REDSHIFT_KEYS)
+        | set(IMPACT_PARAM_KEYS)
+        | set(LOG_N_KEYS)
+        | set(COVERING_FRAC_KEYS)
+        | set(ERROR_KEYS)
+    )
 
     for row_idx, row in enumerate(reader, start=1):
         summary.records_checked += 1
