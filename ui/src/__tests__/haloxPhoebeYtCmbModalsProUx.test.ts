@@ -218,6 +218,11 @@ describe('Wave 175C HaloX, PHOEBE, yt Workbench & CMB modals Pro-Studio UX', () 
       /btn\.setAttribute\('data-cursor', 'pointer'\);/,
       'YtWorkbenchModal dynamically created browser items must carry data-cursor="pointer"',
     );
+    assert.match(
+      ytSrc,
+      /if \(\(err as Error\)\.name === 'AbortError'\) \{\s*if \(gen === this\.loadRequestGen && !this\.loadedDataset\) \{\s*this\.clearColdSkeletonsOnError\('load'\);\s*\}/,
+      'YtWorkbenchModal must clear dataset metadata skeleton when a cold load is aborted on close',
+    );
   });
 
   it('produces WCAG-accessible role="status" aria-busy="true" skeleton markup for modal cold-load panes', () => {

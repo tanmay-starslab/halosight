@@ -836,6 +836,9 @@ export class YtWorkbenchModal {
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.isOpenFlag = false;
     this.abortPendingRequests();
+    if (!this.loadedDataset) {
+      this.clearColdSkeletonsOnError('load');
+    }
     this.backdropEl?.classList.remove('open');
     this.backdropEl?.setAttribute('aria-hidden', 'true');
   }
@@ -2011,7 +2014,12 @@ export class YtWorkbenchModal {
       this.renderDatasetMeta();
       this.opts.onNotify?.('yt Dataset Loaded', `${body.basename} (${body.sim_code_label})`);
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
+      if ((err as Error).name === 'AbortError') {
+        if (gen === this.loadRequestGen && !this.loadedDataset) {
+          this.clearColdSkeletonsOnError('load');
+        }
+        return;
+      }
       this.loadError = `Dataset load failed: ${(err as Error).message}`;
       if (!this.loadedDataset) {
         this.clearColdSkeletonsOnError('load');
