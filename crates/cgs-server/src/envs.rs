@@ -826,6 +826,9 @@ pub struct EnvsManager {
     timeout: Duration,
     ops: Mutex<HashMap<String, Arc<Op>>>,
     seq: AtomicU64,
+    /// Monotonic counter incremented whenever a managed environment is activated, removed,
+    /// or its cache is cleared so status-probe caches invalidate immediately.
+    generation: AtomicU64,
 }
 
 enum StepEnd {
@@ -849,7 +852,18 @@ impl EnvsManager {
             timeout: UV_TIMEOUT,
             ops: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic environment-mutation generation counter for status-probe cache validation.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Increment the environment generation counter, invalidating cached status probes.
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn from_env() -> Self {
@@ -1702,6 +1716,7 @@ impl EnvsManager {
             std::fs::write(gdir.join("previous"), old)?;
         }
         self.sweep_locked(&gdir, group);
+        self.bump_generation();
         Ok(())
     }
 
@@ -1752,6 +1767,7 @@ impl EnvsManager {
         let freed = dir_size(&gdir);
         std::fs::remove_dir_all(&gdir)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.bump_generation();
         Ok(freed)
     }
 
@@ -1794,6 +1810,7 @@ impl EnvsManager {
         let freed = dir_size(&cache);
         std::fs::remove_dir_all(&cache)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.bump_generation();
         Ok(freed)
     }
 }
@@ -1909,13 +1926,19 @@ pub async fn envs_action_handler(
     }
     match action.as_str() {
         "install" | "update" | "repair" => match state.envs.start(&group, &action).await {
-            Ok(op_id) => (StatusCode::ACCEPTED, Json(json!({ "op_id": op_id }))).into_response(),
+            Ok(op_id) => {
+                state.invalidate_status_probe_caches();
+                (StatusCode::ACCEPTED, Json(json!({ "op_id": op_id }))).into_response()
+            }
             Err((code, msg)) => json_error(code, msg),
         },
         "remove" => {
             let mgr = state.envs.clone();
             match tokio::task::spawn_blocking(move || mgr.remove(&group)).await {
-                Ok(Ok(freed)) => Json(json!({ "ok": true, "freed_bytes": freed })).into_response(),
+                Ok(Ok(freed)) => {
+                    state.invalidate_status_probe_caches();
+                    Json(json!({ "ok": true, "freed_bytes": freed })).into_response()
+                }
                 Ok(Err((code, msg))) => json_error(code, msg),
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
@@ -1931,7 +1954,10 @@ pub async fn envs_clear_cache_handler(State(state): State<AppState>) -> Response
     }
     let mgr = state.envs.clone();
     match tokio::task::spawn_blocking(move || mgr.clear_cache()).await {
-        Ok(Ok(freed)) => Json(json!({ "ok": true, "freed_bytes": freed })).into_response(),
+        Ok(Ok(freed)) => {
+            state.invalidate_status_probe_caches();
+            Json(json!({ "ok": true, "freed_bytes": freed })).into_response()
+        }
         Ok(Err((code, msg))) => json_error(code, msg),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

@@ -192,15 +192,9 @@ pub async fn backends_install_handler(
     let Ok(lock) = state.backends.install_lock.clone().try_lock_owned() else {
         return json_error(StatusCode::CONFLICT, "Another install is running.");
     };
+    let env_gen = state.envs.generation();
     let envs_now = state.envs.installed_envs();
-    let cached = state
-        .backends
-        .probe_cache
-        .lock()
-        .await
-        .as_ref()
-        .filter(|(_, envs_then, _)| *envs_then == envs_now)
-        .map(|(_, _, s)| s.clone());
+    let cached = state.backends.get_cached_probe(env_gen, &envs_now);
     let status = match cached {
         Some(s) => s,
         None => run_probe_uncached(&state.backends, &state.envs).await.0,
@@ -238,7 +232,7 @@ pub async fn backends_install_handler(
     let cmd = pip_command(&python, &requirements);
 
     let (mut tx, rx) = tokio::io::duplex(16 * 1024);
-    let backends = state.backends.clone();
+    let state_for_invalidate = state.clone();
     tokio::spawn(async move {
         let _lock = lock;
         let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -261,8 +255,8 @@ pub async fn backends_install_handler(
             Ok(code) => json!({ "t": "done", "ok": *code == Some(0), "code": code, "error": null }),
             Err(err) => json!({ "t": "done", "ok": false, "code": null, "error": err }),
         };
-        // New packages change the probe result across backends, Powderday, and upstream RT caches.
-        *backends.probe_cache.lock().await = None;
+        // New packages change the probe result across backends, toolkit status, Powderday, and upstream RT caches.
+        state_for_invalidate.invalidate_status_probe_caches();
         cgs_core::powderday_toolkit::invalidate_powderday_bridge_cache();
         crate::upstream_rt_api::invalidate_status_cache().await;
         crate::rockstar_toolkit_api::invalidate_status_cache().await;

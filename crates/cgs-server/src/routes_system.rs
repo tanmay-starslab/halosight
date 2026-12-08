@@ -743,6 +743,7 @@ pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<C
     .await
     .unwrap_or((0, 0));
     state.invalidate_stats_cache();
+    state.invalidate_status_probe_caches();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
     }
