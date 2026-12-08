@@ -34,7 +34,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -3433,9 +3433,18 @@ impl AiWorkspaceState {
 // HTTP Handlers
 // ============================================================================
 
+const AI_TOOLS_CACHE_CONTROL: &str = "private, no-cache";
+
 /// `GET /api/ai/tools`
-pub async fn tools_get_handler() -> Json<AiToolsManifest> {
-    Json(build_tools_manifest())
+pub async fn tools_get_handler(req_headers: HeaderMap) -> Response {
+    static CACHED: OnceLock<(axum::body::Bytes, String)> = OnceLock::new();
+    let (bytes, etag) = CACHED.get_or_init(|| {
+        let manifest = build_tools_manifest();
+        let raw = serde_json::to_vec(&manifest).unwrap_or_else(|_| b"{}".to_vec());
+        let etag = crate::compute_sha256_etag(&raw);
+        (axum::body::Bytes::from(raw), etag)
+    });
+    crate::bytes_sha256_etag_response(&req_headers, bytes.clone(), etag, AI_TOOLS_CACHE_CONTROL)
 }
 
 /// `GET /api/ai/tasks`
@@ -6068,7 +6077,11 @@ pub async fn execute_scientific_tool(
                 .await;
                 decode_handler_response(resp).await
             } else {
-                let resp = crate::labs_api::labs_list_handler(State(state.clone())).await;
+                let resp = crate::labs_api::labs_list_handler(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                )
+                .await;
                 decode_handler_response(resp).await
             }
         }
@@ -16723,5 +16736,128 @@ mod tests {
         assert_eq!(tk_fresh.status(), StatusCode::OK);
         let tk_fresh_body = read_json(tk_fresh).await;
         assert_eq!(tk_fresh_body["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn tools_get_handler_supports_rfc9110_etag_and_304() {
+        use axum::http::header;
+
+        let tmp = crate::test_temp::unique_test_dir("ai-tools-etag");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = crate::build_router(state);
+
+        // 1. Initial GET -> 200 OK with quoted strong SHA-256 ETag and MISS
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/ai/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/ai/tools must emit ETag")
+            .to_string();
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"') && etag.len() == 34,
+            "expected quoted 32-hex SHA-256 ETag, got {etag}"
+        );
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["mcp_compatible"], true);
+        assert!(!j1["tools"].as_array().unwrap().is_empty());
+
+        // 2. Conditional GET with exact If-None-Match -> 304 Not Modified with empty body
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/ai/tools")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r2.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        assert!(r2.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 3. Weak If-None-Match -> 304 Not Modified per RFC 9110 §13.1.2
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/ai/tools")
+                    .header(header::IF_NONE_MATCH, format!("W/{etag}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+        assert!(r3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 4. Non-matching If-None-Match -> 200 OK with MISS and identical ETag
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/ai/tools")
+                    .header(header::IF_NONE_MATCH, "\"00000000000000000000000000000000\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(
+            r4.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        assert_eq!(
+            r4.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let b4 = r4.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b4, b1);
     }
 }

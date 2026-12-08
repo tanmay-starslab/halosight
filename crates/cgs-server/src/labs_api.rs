@@ -17,7 +17,7 @@
 use axum::{
     body::Bytes,
     extract::{Path as AxumPath, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -454,7 +454,12 @@ async fn probe_upstream((python, env_group): (String, Option<String>), m: &LabMa
     })
 }
 
-pub(crate) async fn labs_list_handler(State(state): State<AppState>) -> Response {
+const LABS_LIST_CACHE_CONTROL: &str = "private, no-cache";
+
+pub(crate) async fn labs_list_handler(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Response {
     let dir = match toolkits_or_err(&state) {
         Ok(d) => d,
         Err(r) => return r,
@@ -472,7 +477,8 @@ pub(crate) async fn labs_list_handler(State(state): State<AppState>) -> Response
             Err(e) => errors.push(e),
         }
     }
-    Json(json!({ "labs": labs, "errors": errors })).into_response()
+    let payload = json!({ "labs": labs, "errors": errors });
+    crate::json_sha256_etag_response(&req_headers, &payload, LABS_LIST_CACHE_CONTROL)
 }
 
 pub(crate) async fn lab_get_handler(
@@ -1961,5 +1967,165 @@ def run_script(action, inputs, options):
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn labs_list_handler_supports_rfc9110_etag_304_and_invalidation() {
+        let root = tmp_dir("labs-list-etag");
+        let tk = demo_toolkits(&root);
+        let state = AppState::new(root.join("ui"), root.join("cache"));
+        state
+            .labs
+            .set_overrides(Some("nonexistent-python-for-etag-test".into()), Some(tk.clone()));
+        let app = crate::build_router(state);
+
+        // 1. Initial GET -> 200 OK with quoted strong SHA-256 ETag and MISS
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/labs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag1 = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/labs must emit ETag")
+            .to_string();
+        assert!(
+            etag1.starts_with('"') && etag1.ends_with('"') && etag1.len() == 34,
+            "expected quoted 32-hex SHA-256 ETag, got {etag1}"
+        );
+        let b1 = axum::body::to_bytes(r1.into_body(), 4 << 20).await.unwrap();
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["labs"].as_array().unwrap().len(), 1);
+        assert_eq!(j1["labs"][0]["id"], "demo");
+
+        // 2. Conditional GET with exact If-None-Match -> 304 Not Modified with empty body
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/labs")
+                    .header(header::IF_NONE_MATCH, &etag1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag1.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r2.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        let b2 = axum::body::to_bytes(r2.into_body(), 4 << 20).await.unwrap();
+        assert!(b2.is_empty(), "304 response must have empty body");
+
+        // 3. Weak If-None-Match -> 304 Not Modified per RFC 9110 §13.1.2
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/labs")
+                    .header(header::IF_NONE_MATCH, format!("W/{etag1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+        assert!(axum::body::to_bytes(r3.into_body(), 4 << 20)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 4. Non-matching If-None-Match -> 200 OK with MISS and same ETag
+        let r4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/labs")
+                    .header(header::IF_NONE_MATCH, "\"00000000000000000000000000000000\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(
+            r4.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        assert_eq!(
+            r4.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag1.as_str())
+        );
+
+        // 5. Mutate manifest -> stale ETag returns 200 OK with a new ETag
+        let manifest_path = tk.join("demo/toolkit.toml");
+        let updated = std::fs::read_to_string(&manifest_path)
+            .unwrap()
+            .replace("name = \"Demo\"", "name = \"Demo Updated\"");
+        std::fs::write(&manifest_path, updated).unwrap();
+
+        let r5 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/labs")
+                    .header(header::IF_NONE_MATCH, &etag1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), StatusCode::OK);
+        let etag2 = r5
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("updated GET /api/labs must emit ETag")
+            .to_string();
+        assert_ne!(etag1, etag2, "ETag must change when lab manifest changes");
+        let b5 = axum::body::to_bytes(r5.into_body(), 4 << 20).await.unwrap();
+        let j5: Value = serde_json::from_slice(&b5).unwrap();
+        assert_eq!(j5["labs"][0]["name"], "Demo Updated");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
