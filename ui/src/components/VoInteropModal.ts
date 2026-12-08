@@ -9,6 +9,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type VoInteropTabId = 'votable' | 'samp' | 'session' | 'bibtex';
 export type VoTableKind = 'components' | 'absorber_summary' | 'radial_profiles' | 'catalog';
 
@@ -199,6 +200,8 @@ function ensureVoInteropStyles(): void {
       font-size: 12px;
       font-weight: 560;
       padding: 5px 11px;
+      min-height: 28px;
+      min-width: 28px;
       border-radius: 6px;
       cursor: pointer;
       transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
@@ -471,6 +474,7 @@ function ensureVoInteropStyles(): void {
       color: var(--text-secondary);
       border-radius: 999px;
       padding: 4px 10px;
+      min-height: 26px;
       font-size: 11.5px;
       cursor: pointer;
       transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -772,11 +776,11 @@ export class VoInteropModal {
           </div>
           <div class="vo-header-right">
             <div class="vo-tabs" role="tablist" aria-label="VO Interoperability sections">
-              <button type="button" class="vo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-vo-tab="votable">IVOA VOTable &amp; SAMP Hub</button>
-              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="session">Session Bundle (.cgs.json)</button>
-              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="bibtex">Auto-BibTeX &amp; Methods</button>
+              <button type="button" class="vo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-vo-tab="votable" data-cursor="pointer">IVOA VOTable &amp; SAMP Hub</button>
+              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="session" data-cursor="pointer">Session Bundle (.cgs.json)</button>
+              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="bibtex" data-cursor="pointer">Auto-BibTeX &amp; Methods</button>
             </div>
-            <button type="button" class="icon-btn" data-vo-close aria-label="Close Virtual Observatory Studio" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn" data-vo-close data-cursor="pointer" aria-label="Close Virtual Observatory Studio" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -798,27 +802,27 @@ export class VoInteropModal {
                     <span class="vo-status-dot" role="status" aria-live="polite"></span>
                     <span>Checking ~/.samp...</span>
                   </span>
-                  <button type="button" class="mini-pill-btn" data-samp-refresh>
+                  <button type="button" class="mini-pill-btn" data-samp-refresh data-cursor="pointer">
                     ${iconSvg('refresh', 12)}
                     <span>Refresh Hub</span>
                   </button>
                 </div>
               </div>
-              <div class="vo-section-desc" data-samp-peers></div>
+              <div class="vo-section-desc" data-samp-peers>${renderSkeletonLines({ label: 'Checking local IVOA SAMP 1.3 hub', widths: [56, 72], compact: true })}</div>
 
               <div class="vo-broadcast-grid">
                 <div class="vo-broadcast-card">
                   <div style="display:flex;flex-direction:column;gap:5px;">
                     <div class="vo-broadcast-mtype">table.load.votable</div>
                     <div class="vo-section-title">Send Table to TOPCAT / Aladin</div>
-                    <select class="vo-select" data-samp-table-kind aria-label="SAMP table dataset">
+                    <select class="vo-select" data-samp-table-kind data-cursor="pointer" aria-label="SAMP table dataset">
                       <option value="components">Active Sightline Voigt Components</option>
                       <option value="absorber_summary">Active Absorber Summary</option>
                       <option value="radial_profiles">Radial Thermodynamic Profiles</option>
                       <option value="catalog">Sightline / Atlas Catalog</option>
                     </select>
                   </div>
-                  <button type="button" class="primary-btn" style="height:29px;font-size:12px;" data-samp-send="table.load.votable">
+                  <button type="button" class="primary-btn" style="height:29px;font-size:12px;" data-samp-send="table.load.votable" data-cursor="pointer">
                     Send via SAMP
                   </button>
                 </div>
@@ -827,14 +831,14 @@ export class VoInteropModal {
                   <div style="display:flex;flex-direction:column;gap:5px;">
                     <div class="vo-broadcast-mtype">image.load.fits</div>
                     <div class="vo-section-title">Send 2D FITS to DS9 / Aladin</div>
-                    <select class="vo-select" data-samp-map-kind aria-label="SAMP 2D FITS map">
+                    <select class="vo-select" data-samp-map-kind data-cursor="pointer" aria-label="SAMP 2D FITS map">
                       <option value="xray_sb">Soft X-Ray Surface Brightness</option>
                       <option value="compton_y">Thermal SZ Compton-y</option>
                       <option value="frb_dm">FRB Dispersion Measure (DM)</option>
                       <option value="faraday_rm">Faraday Rotation Measure (RM)</option>
                     </select>
                   </div>
-                  <button type="button" class="primary-btn" style="height:29px;font-size:12px;" data-samp-send="image.load.fits">
+                  <button type="button" class="primary-btn" style="height:29px;font-size:12px;" data-samp-send="image.load.fits" data-cursor="pointer">
                     Send 2D FITS
                   </button>
                 </div>
@@ -845,7 +849,7 @@ export class VoInteropModal {
                     <div class="vo-section-title">Send 1D Spectrum to SPLAT-VO</div>
                     <div class="vo-section-desc">Stages active sightline 1D absorption spectrum FITS table on loopback HTTP.</div>
                   </div>
-                  <button type="button" class="primary-btn" style="height:29px;font-size:12px;" data-samp-send="spectrum.load.ssa-generic">
+                  <button type="button" class="primary-btn" style="height:29px;font-size:12px;" data-samp-send="spectrum.load.ssa-generic" data-cursor="pointer">
                     Send 1D Spectrum
                   </button>
                 </div>
@@ -862,25 +866,25 @@ export class VoInteropModal {
                   </div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="mini-pill-btn" data-vo-copy-xml>Copy XML</button>
-                  <button type="button" class="primary-btn" style="height:29px;padding:0 12px;font-size:12px;" data-vo-download-vot>Download .vot</button>
+                  <button type="button" class="mini-pill-btn" data-vo-copy-xml data-cursor="pointer">Copy XML</button>
+                  <button type="button" class="primary-btn" style="height:29px;padding:0 12px;font-size:12px;" data-vo-download-vot data-cursor="pointer">Download .vot</button>
                 </div>
               </div>
 
               <div class="vo-kind-grid">
-                <button type="button" class="vo-kind-btn active" data-vot-kind="components">
+                <button type="button" class="vo-kind-btn active" data-vot-kind="components" data-cursor="pointer">
                   <span class="vo-kind-title">Voigt Components</span>
                   <span class="vo-kind-meta">${formatMathHtml('log N, b_D, v_0, W_r')}</span>
                 </button>
-                <button type="button" class="vo-kind-btn" data-vot-kind="absorber_summary">
+                <button type="button" class="vo-kind-btn" data-vot-kind="absorber_summary" data-cursor="pointer">
                   <span class="vo-kind-title">Absorber Summary</span>
                   <span class="vo-kind-meta">${formatMathHtml('HI..OVII, Delta v_90')}</span>
                 </button>
-                <button type="button" class="vo-kind-btn" data-vot-kind="radial_profiles">
+                <button type="button" class="vo-kind-btn" data-vot-kind="radial_profiles" data-cursor="pointer">
                   <span class="vo-kind-title">Radial Profiles</span>
                   <span class="vo-kind-meta">${formatMathHtml('n_e, T_mw, K, t_cool / t_ff')}</span>
                 </button>
-                <button type="button" class="vo-kind-btn" data-vot-kind="catalog">
+                <button type="button" class="vo-kind-btn" data-vot-kind="catalog" data-cursor="pointer">
                   <span class="vo-kind-title">Atlas / Catalog</span>
                   <span class="vo-kind-meta">Subhalos &amp; sightlines</span>
                 </button>
@@ -890,11 +894,11 @@ export class VoInteropModal {
                 <div class="vo-section-title" data-vot-meta>Generating IVOA VOTable 1.4...</div>
                 <div style="display:flex;align-items:center;gap:6px;">
                   <input type="file" accept=".vot,.xml,.votable" data-vot-upload-input hidden />
-                  <button type="button" class="mini-pill-btn" data-vot-upload-btn>Inspect Local .vot / .xml</button>
+                  <button type="button" class="mini-pill-btn" data-vot-upload-btn data-cursor="pointer">Inspect Local .vot / .xml</button>
                 </div>
               </div>
               <div class="vo-pill-row" data-vot-ucds></div>
-              <pre class="vo-code-box" data-vot-preview>Loading IVOA VOTable 1.4 XML...</pre>
+              <pre class="vo-code-box" data-vot-preview>${renderSkeletonLines({ label: 'Loading IVOA VOTable 1.4 XML', includeTitle: true, widths: [48, 92, 84, 76, 62] })}</pre>
               <div class="vo-status-msg" data-vot-parse-status role="status" aria-live="polite"></div>
             </div>
           </section>
@@ -912,17 +916,17 @@ export class VoInteropModal {
                 <span class="vo-hash-badge" data-session-hash>SHA-256: computing...</span>
               </div>
 
-              <div class="vo-kv-grid" data-session-kv></div>
+              <div class="vo-kv-grid" data-session-kv><div style="grid-column:1/-1;">${renderSkeletonCardStack({ label: 'Loading session summary metadata', cards: [{ titleWidth: 46, lineWidths: [72], compact: true }, { titleWidth: 42, lineWidths: [68], compact: true }] })}</div></div>
 
               <div class="vo-row">
                 <div style="display:flex;gap:7px;flex-wrap:wrap;">
-                  <button type="button" class="primary-btn" style="height:30px;padding:0 13px;font-size:12px;" data-session-export-file>Export .cgs.json</button>
-                  <button type="button" class="mini-pill-btn" data-session-copy-json>Copy Bundle JSON</button>
-                  <button type="button" class="mini-pill-btn" data-session-copy-link>Copy Shareable State Link</button>
+                  <button type="button" class="primary-btn" style="height:30px;padding:0 13px;font-size:12px;" data-session-export-file data-cursor="pointer">Export .cgs.json</button>
+                  <button type="button" class="mini-pill-btn" data-session-copy-json data-cursor="pointer">Copy Bundle JSON</button>
+                  <button type="button" class="mini-pill-btn" data-session-copy-link data-cursor="pointer">Copy Shareable State Link</button>
                 </div>
               </div>
 
-              <pre class="vo-code-box" style="max-height:150px;" data-session-preview>Building session bundle...</pre>
+              <pre class="vo-code-box" style="max-height:150px;" data-session-preview>${renderSkeletonLines({ label: 'Building reproducible session bundle', includeTitle: true, widths: [52, 86, 74, 60] })}</pre>
             </div>
 
             <div class="vo-dropzone" data-session-dropzone>
@@ -933,8 +937,8 @@ export class VoInteropModal {
                 </div>
                 <div style="display:flex;gap:6px;">
                   <input type="file" accept=".json,.cgs.json,.cgs-session.json" data-session-file-input hidden />
-                  <button type="button" class="mini-pill-btn" data-session-browse>Choose .cgs.json</button>
-                  <button type="button" class="primary-btn" style="height:29px;padding:0 11px;font-size:12px;" data-session-restore-paste>Validate &amp; Restore</button>
+                  <button type="button" class="mini-pill-btn" data-session-browse data-cursor="pointer">Choose .cgs.json</button>
+                  <button type="button" class="primary-btn" style="height:29px;padding:0 11px;font-size:12px;" data-session-restore-paste data-cursor="pointer">Validate &amp; Restore</button>
                 </div>
               </div>
               <textarea class="vo-textarea" data-session-paste aria-label="Paste .cgs.json session bundle contents" placeholder='Paste .cgs.json bundle contents here...'></textarea>
@@ -953,9 +957,9 @@ export class VoInteropModal {
                   </div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="mini-pill-btn" data-bib-copy-methods>Copy LaTeX Methods</button>
-                  <button type="button" class="mini-pill-btn" data-bib-copy-bib>Copy .bib</button>
-                  <button type="button" class="primary-btn" style="height:29px;padding:0 12px;font-size:12px;" data-bib-download>Download cosmic_gas_studio.bib</button>
+                  <button type="button" class="mini-pill-btn" data-bib-copy-methods data-cursor="pointer">Copy LaTeX Methods</button>
+                  <button type="button" class="mini-pill-btn" data-bib-copy-bib data-cursor="pointer">Copy .bib</button>
+                  <button type="button" class="primary-btn" style="height:29px;padding:0 12px;font-size:12px;" data-bib-download data-cursor="pointer">Download cosmic_gas_studio.bib</button>
                 </div>
               </div>
 
@@ -969,18 +973,18 @@ export class VoInteropModal {
 
             <div class="vo-section-card">
               <div class="vo-section-title">Matched Verified ADS References</div>
-              <div class="vo-cite-list" data-bib-list></div>
+              <div class="vo-cite-list" data-bib-list><div style="grid-column:1/-1;">${renderSkeletonCardStack({ label: 'Loading verified ADS references', cards: [{ titleWidth: 54, lineWidths: [82], compact: true }, { titleWidth: 46, lineWidths: [74], compact: true }] })}</div></div>
             </div>
 
             <div class="vo-section-card">
               <div class="vo-section-title">Ready-to-Paste AAS LaTeX Methods Paragraph &amp; \software{}</div>
-              <pre class="vo-code-box" style="max-height:130px;" data-bib-methods>Generating methods paragraph...</pre>
+              <pre class="vo-code-box" style="max-height:130px;" data-bib-methods>${renderSkeletonLines({ label: 'Generating AAS LaTeX methods paragraph', widths: [88, 94, 72], compact: true })}</pre>
               <pre class="vo-code-box" style="max-height:54px;" data-bib-software></pre>
             </div>
 
             <div class="vo-section-card">
               <div class="vo-section-title">BibTeX (cosmic_gas_studio.bib)</div>
-              <pre class="vo-code-box" style="max-height:200px;" data-bib-pre>Generating BibTeX...</pre>
+              <pre class="vo-code-box" style="max-height:200px;" data-bib-pre>${renderSkeletonLines({ label: 'Generating BibTeX entries', includeTitle: true, widths: [44, 86, 78, 66] })}</pre>
             </div>
           </section>
         </div>
@@ -1284,6 +1288,13 @@ export class VoInteropModal {
   private async fetchVotablePreview(): Promise<void> {
     const { ctrl, seq } = this.beginFetch('votable');
     this.votMetaEl.textContent = 'Building IVOA VOTable 1.4 XML...';
+    if (!this.lastVotable) {
+      this.votPreviewEl.innerHTML = renderSkeletonLines({
+        label: 'Loading IVOA VOTable 1.4 XML',
+        includeTitle: true,
+        widths: [48, 92, 84, 76, 62],
+      });
+    }
     try {
       const res = await fetch(`${API_BASE}/api/vo/votable`, {
         method: 'POST',
@@ -1383,6 +1394,13 @@ export class VoInteropModal {
 
   private async fetchSampStatus(): Promise<void> {
     const { ctrl, seq } = this.beginFetch('samp-status');
+    if (!this.lastSampStatus) {
+      this.sampPeersEl.innerHTML = renderSkeletonLines({
+        label: 'Checking local IVOA SAMP 1.3 hub',
+        widths: [56, 72],
+        compact: true,
+      });
+    }
     try {
       const res = await fetch(`${API_BASE}/api/vo/samp/status`, { signal: ctrl.signal });
       if (!this.isFetchCurrent('samp-status', ctrl, seq)) return;
@@ -1581,6 +1599,13 @@ export class VoInteropModal {
       .join('');
 
     const { ctrl, seq } = this.beginFetch('session-export');
+    if (!this.lastSessionBundle) {
+      this.sessionPreviewEl.innerHTML = renderSkeletonLines({
+        label: 'Building reproducible session bundle',
+        includeTitle: true,
+        widths: [52, 86, 74, 60],
+      });
+    }
     try {
       const res = await fetch(`${API_BASE}/api/vo/session/export`, {
         method: 'POST',
@@ -1780,15 +1805,15 @@ export class VoInteropModal {
   private renderCitationChips(): void {
     this.bibSurveyRowEl.innerHTML = SURVEY_TOGGLES.map(
       (s) =>
-        `<button type="button" class="vo-toggle-chip ${this.activeSurveys.has(s.id) ? 'active' : ''}" data-bib-survey="${escapeHtml(s.id)}">${escapeHtml(s.label)}</button>`,
+        `<button type="button" class="vo-toggle-chip ${this.activeSurveys.has(s.id) ? 'active' : ''}" data-bib-survey="${escapeHtml(s.id)}" data-cursor="pointer">${escapeHtml(s.label)}</button>`,
     ).join('');
 
     this.bibModuleRowEl.innerHTML = [
       ...MODULE_TOGGLES.map(
         (m) =>
-          `<button type="button" class="vo-toggle-chip ${this.activeModules.has(m.id) ? 'active' : ''}" data-bib-module="${escapeHtml(m.id)}">${escapeHtml(m.label)}</button>`,
+          `<button type="button" class="vo-toggle-chip ${this.activeModules.has(m.id) ? 'active' : ''}" data-bib-module="${escapeHtml(m.id)}" data-cursor="pointer">${escapeHtml(m.label)}</button>`,
       ),
-      `<button type="button" class="vo-toggle-chip ${this.includeVoInterop ? 'active' : ''}" data-bib-vo-toggle>IVOA VOTable &amp; SAMP Standards</button>`,
+      `<button type="button" class="vo-toggle-chip ${this.includeVoInterop ? 'active' : ''}" data-bib-vo-toggle data-cursor="pointer">IVOA VOTable &amp; SAMP Standards</button>`,
     ].join('');
 
     this.bibSurveyRowEl.querySelectorAll<HTMLButtonElement>('[data-bib-survey]').forEach((btn) => {
@@ -1825,6 +1850,25 @@ export class VoInteropModal {
 
   private async fetchCitations(): Promise<void> {
     const { ctrl, seq } = this.beginFetch('citations');
+    if (!this.lastCitations) {
+      this.bibListEl.innerHTML = `<div style="grid-column:1/-1;">${renderSkeletonCardStack({
+        label: 'Loading verified ADS references',
+        cards: [
+          { titleWidth: 54, lineWidths: [82], compact: true },
+          { titleWidth: 46, lineWidths: [74], compact: true },
+        ],
+      })}</div>`;
+      this.bibMethodsEl.innerHTML = renderSkeletonLines({
+        label: 'Generating AAS LaTeX methods paragraph',
+        widths: [88, 94, 72],
+        compact: true,
+      });
+      this.bibPreEl.innerHTML = renderSkeletonLines({
+        label: 'Generating BibTeX entries',
+        includeTitle: true,
+        widths: [44, 86, 78, 66],
+      });
+    }
     const st = store.get();
     const obj = st.activeObject;
     const ctx = this.opts.getContext();

@@ -17,6 +17,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type ScaleLadderLabAction =
   | 'exoplanetSpec'
   | 'protoDisk'
@@ -1286,6 +1287,7 @@ export class ScaleLadderModal {
           aria-selected="false"
           tabindex="-1"
           data-rung-id="${escapeHtml(rung.id)}"
+          data-cursor="pointer"
           style="--rung-accent: ${rung.accentDark};"
           data-tooltip="${escapeHtml(rung.title)} (${escapeHtml(rung.scaleRangeLabel)})"
         >
@@ -1311,10 +1313,10 @@ export class ScaleLadderModal {
           </div>
           <div class="sl-header-right">
             <div class="sl-mode-toggle" role="group" aria-label="Explanation detail level">
-              <button type="button" class="sl-mode-btn" data-sl-mode="explorer">Explorer</button>
-              <button type="button" class="sl-mode-btn active" data-sl-mode="research">Research</button>
+              <button type="button" class="sl-mode-btn" data-sl-mode="explorer" data-cursor="pointer">Explorer</button>
+              <button type="button" class="sl-mode-btn active" data-sl-mode="research" data-cursor="pointer">Research</button>
             </div>
-            <button type="button" class="sl-close-btn" data-action="close" aria-label="Close Cosmic Scale Ladder">
+            <button type="button" class="sl-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Cosmic Scale Ladder">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -1328,8 +1330,8 @@ export class ScaleLadderModal {
               <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc | Light travel: 517 kyr</span>
             </div>
             <div class="sl-ruler-step-btns">
-              <button type="button" class="sl-step-btn" data-action="prev-rung" data-tooltip="Zoom inward one cosmic rung">← Zoom In</button>
-              <button type="button" class="sl-step-btn" data-action="next-rung" data-tooltip="Zoom outward one cosmic rung">Zoom Out →</button>
+              <button type="button" class="sl-step-btn" data-action="prev-rung" data-cursor="pointer" data-tooltip="Zoom inward one cosmic rung">← Zoom In</button>
+              <button type="button" class="sl-step-btn" data-action="next-rung" data-cursor="pointer" data-tooltip="Zoom outward one cosmic rung">Zoom Out →</button>
             </div>
           </div>
 
@@ -1342,6 +1344,7 @@ export class ScaleLadderModal {
               type="range"
               class="sl-scrubber"
               data-slot="scrubber"
+              data-cursor="pointer"
               min="${LOG_MIN}"
               max="${LOG_MAX}"
               step="0.05"
@@ -1363,16 +1366,16 @@ export class ScaleLadderModal {
         <div class="sl-body">
           <div class="sl-visual-col">
             <div class="sl-canvas-frame">
-              <canvas role="img" class="sl-canvas" data-slot="viewport-canvas" aria-label="Animated nested cosmic scale schematic"></canvas>
+              <canvas role="img" class="sl-canvas" data-slot="viewport-canvas" data-cursor="crosshair" aria-label="Animated nested cosmic scale schematic"></canvas>
             </div>
 
             <div class="sl-converter-card" aria-label="Live astronomical unit converter">
               <div class="sl-kicker">Live Unit &amp; Light-Travel Converter</div>
-              <div class="sl-unit-grid" data-slot="unit-grid"></div>
+              <div class="sl-unit-grid" data-slot="unit-grid"><div style="grid-column:1/-1;">${renderSkeletonLines({ label: 'Loading astronomical unit conversions', widths: [64, 82], compact: true })}</div></div>
             </div>
           </div>
 
-          <section class="sl-detail-col" data-slot="detail-col"></section>
+          <section class="sl-detail-col" data-slot="detail-col">${renderSkeletonCardStack({ label: 'Loading cosmic scale regime details', cards: [{ titleWidth: 52, lineWidths: [88, 76] }, { titleWidth: 44, lineWidths: [72, 64], compact: true }] })}</section>
         </div>
       </div>
     `;
@@ -1583,6 +1586,7 @@ export class ScaleLadderModal {
             type="button"
             class="sl-launch-btn"
             data-jump-scale="${workbenchScale}"
+            data-cursor="pointer"
           >
             <span>Switch 3D Viewport to ${workbenchScale}</span>
             <span class="sl-launch-badge mono">${workbenchScale}</span>
@@ -1599,6 +1603,7 @@ export class ScaleLadderModal {
             type="button"
             class="sl-launch-btn${btn.primary ? ' is-primary' : ''}"
             data-launch-action="${escapeHtml(btn.action)}"
+            data-cursor="pointer"
           >
             <span>${escapeHtml(btn.label)}</span>
             ${btn.badge ? `<span class="sl-launch-badge mono">${escapeHtml(btn.badge)}</span>` : ''}

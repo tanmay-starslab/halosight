@@ -11,6 +11,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type PerfTabId = 'telemetry' | 'benchmarks' | 'memory' | 'hdf5';
 
 interface ActiveSnapshotPerf {
@@ -432,6 +433,7 @@ export class PerfProfilerModal {
               type="button"
               class="pp-btn is-active"
               data-action="toggle-auto"
+              data-cursor="pointer"
               data-tip-title="Auto-Refresh Telemetry"
               data-tip="Poll /api/perf/telemetry every 2 seconds for live RSS, cache hit rates, and rolling latency bars."
             >Live 2s: On</button>
@@ -439,6 +441,7 @@ export class PerfProfilerModal {
               type="button"
               class="pp-btn"
               data-action="refresh-now"
+              data-cursor="pointer"
               data-tip-title="Refresh Now"
               data-tip="Fetch an immediate live telemetry snapshot from the local Rust server."
             >${iconSvg('refresh', 13)}<span>Refresh</span></button>
@@ -446,6 +449,7 @@ export class PerfProfilerModal {
               type="button"
               class="pp-btn"
               data-action="toggle-hud"
+              data-cursor="pointer"
               data-tip-title="Toggle Compact GPU/FPS HUD"
               data-tip="Show or hide the compact floating WebGL2 FPS and RSS pill over the 3D viewport."
             >Compact HUD</button>
@@ -453,6 +457,7 @@ export class PerfProfilerModal {
               type="button"
               class="icon-btn"
               data-action="close"
+              data-cursor="pointer"
               aria-label="Close Performance Profiler Studio"
               data-tip-title="Close Profiler"
               data-tip="Dismiss the Performance & Memory Profiler Studio (Esc)."
@@ -461,19 +466,19 @@ export class PerfProfilerModal {
         </div>
 
         <div class="pp-tabs" role="tablist" aria-label="Profiler Studio Views">
-          <button type="button" class="pp-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="telemetry"
+          <button type="button" class="pp-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="telemetry" data-cursor="pointer"
             data-tip-title="Live Telemetry &amp; Latency Waterfall"
             data-tip="Inspect server process RSS, Rayon worker pool, active snapshot memory, GPU capabilities, and per-API p50/p95 latencies."
           >Live Telemetry &amp; Latency</button>
-          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks"
+          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer"
             data-tip-title="Engine Micro-Benchmarks"
             data-tip="Run a bounded pure-Rust benchmark suite testing Morton Z-order BVH, Rayon tile projection, vectorized Voigt, and Radix-2 FFT."
           >Engine Micro-Benchmarks</button>
-          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="memory"
+          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="memory" data-cursor="pointer"
             data-tip-title="Memory &amp; Cache Breakdown"
             data-tip="Visualize process RSS segments across gas buffers, spatial index, LRU caches, and persistent derived disk cache hit rates."
           >Memory &amp; Cache Breakdown</button>
-          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="hdf5"
+          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="hdf5" data-cursor="pointer"
             data-tip-title="Streaming HDF5 Planner"
             data-tip="Estimate Full-Load vs. Streaming Partial-Chunk RAM budgets and optimal hyperslab stride for TNG50-1, FIRE-2, and SIMBA-100."
           >Streaming HDF5 Planner</button>
@@ -521,10 +526,10 @@ export class PerfProfilerModal {
                   <div class="pp-section-title">Rolling API Latency Waterfall (p50 vs. p95 ms)</div>
                   <div class="pp-section-sub">Per-family rolling 256-request ring buffer across render, spectrum, profiles, labs, catalog, and I/O</div>
                 </div>
-                <button type="button" class="pp-btn" data-action="goto-bench">Open Micro-Benchmarks</button>
+                <button type="button" class="pp-btn" data-action="goto-bench" data-cursor="pointer">Open Micro-Benchmarks</button>
               </div>
               <div class="pp-canvas-wrap">
-                <canvas role="img" class="pp-canvas tall" data-canvas="latency" aria-label="Perf Profiler latency plot"></canvas>
+                <canvas role="img" class="pp-canvas tall" data-canvas="latency" data-cursor="crosshair" aria-label="Perf Profiler latency plot"></canvas>
               </div>
               <table class="pp-table" aria-label="Endpoint family latency summary">
                 <thead>
@@ -537,7 +542,7 @@ export class PerfProfilerModal {
                     <th class="num">Mean (ms)</th>
                   </tr>
                 </thead>
-                <tbody data-slot="latency-tbody"></tbody>
+                <tbody data-slot="latency-tbody"><tr><td colspan="6">${renderSkeletonLines({ label: 'Loading endpoint family latencies', widths: [68, 84, 56], compact: true })}</td></tr></tbody>
               </table>
             </div>
           </section>
@@ -548,25 +553,25 @@ export class PerfProfilerModal {
               <div class="pp-toolbar">
                 <div class="pp-btn-group">
                   <span class="pp-section-title" style="margin-right:6px;">Workload Size:</span>
-                  <button type="button" class="pp-btn is-active" data-bench-cells="16384"
+                  <button type="button" class="pp-btn is-active" data-bench-cells="16384" data-cursor="pointer"
                     data-tip-title="16,384 Gas Cells" data-tip="Fast sub-second synthetic CGM halo benchmark (16k cells)."
                   >16k cells</button>
-                  <button type="button" class="pp-btn" data-bench-cells="32768"
+                  <button type="button" class="pp-btn" data-bench-cells="32768" data-cursor="pointer"
                     data-tip-title="32,768 Gas Cells" data-tip="Medium CGM halo benchmark (32k cells)."
                   >32k cells</button>
-                  <button type="button" class="pp-btn" data-bench-cells="65536"
+                  <button type="button" class="pp-btn" data-bench-cells="65536" data-cursor="pointer"
                     data-tip-title="65,536 Gas Cells" data-tip="High-resolution halo benchmark (64k cells)."
                   >64k cells</button>
                 </div>
                 <div class="pp-btn-group">
-                  <button type="button" class="pp-btn is-primary" data-action="run-benchmark"
+                  <button type="button" class="pp-btn is-primary" data-action="run-benchmark" data-cursor="pointer"
                     data-tip-title="Run Pure-Rust Engine Benchmark"
                     data-tip="Executes Morton BVH build, 64-ray BVH query vs. linear scan, Rayon tile projection vs. single-thread, 4-wide Voigt, and Radix-2 FFT on the server."
                   >Run Engine Benchmark</button>
-                  <button type="button" class="pp-btn" data-action="export-bench-json" disabled
+                  <button type="button" class="pp-btn" data-action="export-bench-json" data-cursor="pointer" disabled
                     data-tip-title="Export Benchmark JSON" data-tip="Download full reproducible BenchmarkReport as JSON."
                   >Export JSON</button>
-                  <button type="button" class="pp-btn" data-action="export-bench-csv" disabled
+                  <button type="button" class="pp-btn" data-action="export-bench-csv" data-cursor="pointer" disabled
                     data-tip-title="Export Benchmark CSV" data-tip="Download stage timings, speedups, and Mcells/s throughput as CSV."
                   >Export CSV</button>
                 </div>
@@ -603,7 +608,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Higher is faster (dashed line = 1.0x parity)</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas role="img" class="pp-canvas" data-canvas="bench-speedup" aria-label="Perf Profiler bench speedup plot"></canvas>
+                  <canvas role="img" class="pp-canvas" data-canvas="bench-speedup" data-cursor="crosshair" aria-label="Perf Profiler bench speedup plot"></canvas>
                 </div>
               </div>
               <div class="pp-section">
@@ -612,7 +617,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Measured wall-clock throughput across Rayon workers</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas role="img" class="pp-canvas" data-canvas="bench-throughput" aria-label="Perf Profiler bench throughput plot"></canvas>
+                  <canvas role="img" class="pp-canvas" data-canvas="bench-throughput" data-cursor="crosshair" aria-label="Perf Profiler bench throughput plot"></canvas>
                 </div>
               </div>
             </div>
@@ -645,16 +650,16 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub" data-slot="svo-status-note" role="status" aria-live="polite">Measures octree construction, Rayon parallel brick voxelization, sparse VRAM compression, and 16-ray sightline traversal</div>
                 </div>
                 <div class="pp-btn-group">
-                  <button type="button" class="pp-btn" data-svo-depth="3"
+                  <button type="button" class="pp-btn" data-svo-depth="3" data-cursor="pointer"
                     data-tip-title="Octree Max Depth 3" data-tip="Fast 128-cubed equivalent adaptive octree depth."
                   >Depth 3</button>
-                  <button type="button" class="pp-btn is-active" data-svo-depth="4"
+                  <button type="button" class="pp-btn is-active" data-svo-depth="4" data-cursor="pointer"
                     data-tip-title="Octree Max Depth 4" data-tip="Standard 256-cubed equivalent adaptive octree depth."
                   >Depth 4</button>
-                  <button type="button" class="pp-btn" data-svo-depth="5"
+                  <button type="button" class="pp-btn" data-svo-depth="5" data-cursor="pointer"
                     data-tip-title="Octree Max Depth 5" data-tip="High-resolution 512-cubed equivalent adaptive octree depth."
                   >Depth 5</button>
-                  <button type="button" class="pp-btn is-primary" data-action="run-svo-benchmark"
+                  <button type="button" class="pp-btn is-primary" data-action="run-svo-benchmark" data-cursor="pointer"
                     data-tip-title="Run Adaptive Spatial SVO LOD Benchmark"
                     data-tip="Executes POST /api/svo/benchmark on the active simulation snapshot to measure octree build time, Rayon brick throughput, sparse compression, and 16-ray traversal."
                   >Run SVO Benchmark</button>
@@ -712,7 +717,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Snapshot SoA columns, spatial BVH/KD index, LRU caches &amp; runtime</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas role="img" class="pp-canvas tall" data-canvas="memory-donut" aria-label="Process RSS Memory Breakdown plot"></canvas>
+                  <canvas role="img" class="pp-canvas tall" data-canvas="memory-donut" data-cursor="crosshair" aria-label="Process RSS Memory Breakdown plot"></canvas>
                 </div>
               </div>
               <div class="pp-section">
@@ -721,7 +726,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Live resident memory vs. active HDF5 streaming savings projection</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas role="img" class="pp-canvas tall" data-canvas="memory-stacked" aria-label="Memory Budget Allocation & Streaming Savings plot"></canvas>
+                  <canvas role="img" class="pp-canvas tall" data-canvas="memory-stacked" data-cursor="crosshair" aria-label="Memory Budget Allocation & Streaming Savings plot"></canvas>
                 </div>
               </div>
             </div>
@@ -731,7 +736,7 @@ export class PerfProfilerModal {
                 <div class="pp-section-title">In-Memory &amp; Persistent Disk LRU Caches</div>
                 <div class="pp-section-sub">Live hit rates, evictions, and capacity utilization across all 4 studio cache tiers</div>
               </div>
-              <div class="pp-cache-grid" data-slot="cache-cards"></div>
+              <div class="pp-cache-grid" data-slot="cache-cards"><div style="grid-column:1/-1;">${renderSkeletonCardStack({ label: 'Loading cache tier utilization', cards: [{ titleWidth: 46, lineWidths: [82], compact: true }, { titleWidth: 52, lineWidths: [74], compact: true }] })}</div></div>
             </div>
           </section>
 
@@ -741,13 +746,13 @@ export class PerfProfilerModal {
               <div class="pp-toolbar">
                 <div class="pp-btn-group">
                   <span class="pp-section-title" style="margin-right:6px;">Survey Preset:</span>
-                  <button type="button" class="pp-btn is-active" data-hdf5-preset="tng50-1">TNG50-1 (16 Shards)</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="fire2-m12i">FIRE-2 (snapdir_600)</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="simba-100">SIMBA-100 (31 GB)</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="tng50-cutout">TNG50 Cutout #590218</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="active">Active Snapshot</button>
+                  <button type="button" class="pp-btn is-active" data-hdf5-preset="tng50-1" data-cursor="pointer">TNG50-1 (16 Shards)</button>
+                  <button type="button" class="pp-btn" data-hdf5-preset="fire2-m12i" data-cursor="pointer">FIRE-2 (snapdir_600)</button>
+                  <button type="button" class="pp-btn" data-hdf5-preset="simba-100" data-cursor="pointer">SIMBA-100 (31 GB)</button>
+                  <button type="button" class="pp-btn" data-hdf5-preset="tng50-cutout" data-cursor="pointer">TNG50 Cutout #590218</button>
+                  <button type="button" class="pp-btn" data-hdf5-preset="active" data-cursor="pointer">Active Snapshot</button>
                 </div>
-                <button type="button" class="pp-btn is-primary" data-action="recompute-plan">Compute Streaming Plan</button>
+                <button type="button" class="pp-btn is-primary" data-action="recompute-plan" data-cursor="pointer">Compute Streaming Plan</button>
               </div>
 
               <div class="pp-form-grid">
@@ -756,14 +761,14 @@ export class PerfProfilerModal {
                     <span>Peak RAM Budget</span>
                     <span class="mono" data-slot="budget-readout">1,024 MB</span>
                   </label>
-                  <input id="pp-budget-slider" class="pp-range" type="range" min="256" max="8192" step="128" value="1024" data-input="ram-budget" />
+                  <input id="pp-budget-slider" class="pp-range" type="range" min="256" max="8192" step="128" value="1024" data-input="ram-budget" data-cursor="pointer" />
                 </div>
                 <div class="pp-field-group">
                   <label class="pp-field-label" for="pp-subbox-slider">
                     <span>Spatial Sub-Box Fraction</span>
                     <span class="mono" data-slot="subbox-readout">15%</span>
                   </label>
-                  <input id="pp-subbox-slider" class="pp-range" type="range" min="2" max="100" step="1" value="15" data-input="subbox-pct" />
+                  <input id="pp-subbox-slider" class="pp-range" type="range" min="2" max="100" step="1" value="15" data-input="subbox-pct" data-cursor="pointer" />
                 </div>
                 <div class="pp-field-group">
                   <label class="pp-field-label" for="pp-path-input">
@@ -779,7 +784,7 @@ export class PerfProfilerModal {
                 <div class="pp-checks" data-slot="field-checks">
                   ${PLANNER_FIELDS.map(
                     (f) => `
-                    <label class="pp-check-chip">
+                    <label class="pp-check-chip" data-cursor="${f.locked ? 'not-allowed' : 'pointer'}">
                       <input type="checkbox" data-field-check="${f.key}" ${
                         this.plannerFields.has(f.key) ? 'checked' : ''
                       } ${f.locked ? 'disabled' : ''} />
@@ -819,7 +824,7 @@ export class PerfProfilerModal {
                 <div class="pp-section-sub" data-slot="plan-dataset-title">--</div>
               </div>
               <div class="pp-canvas-wrap">
-                <canvas role="img" class="pp-canvas" data-canvas="hdf5-plan" aria-label="Full-Load vs. Streaming Partial-Chunk RAM Comparison plot"></canvas>
+                <canvas role="img" class="pp-canvas" data-canvas="hdf5-plan" data-cursor="crosshair" aria-label="Full-Load vs. Streaming Partial-Chunk RAM Comparison plot"></canvas>
               </div>
               <ul class="pp-notes" data-slot="plan-notes"></ul>
             </div>
@@ -841,7 +846,7 @@ export class PerfProfilerModal {
                     <th>Status</th>
                   </tr>
                 </thead>
-                <tbody data-slot="plan-fields-tbody"></tbody>
+                <tbody data-slot="plan-fields-tbody"><tr><td colspan="7">${renderSkeletonLines({ label: 'Computing HDF5 streaming field plan', widths: [64, 88, 72], compact: true })}</td></tr></tbody>
               </table>
             </div>
           </section>
@@ -1250,6 +1255,16 @@ export class PerfProfilerModal {
     if (noteEl) {
       noteEl.textContent = `Executing 5-stage pure-Rust benchmark on ${this.selectedCells.toLocaleString()} cells...`;
     }
+    if (!this.benchmark) {
+      const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="bench-tbody"]');
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="7">${renderSkeletonLines({
+          label: 'Running 5-stage pure-Rust engine benchmark',
+          widths: [62, 86, 74],
+          compact: true,
+        })}</td></tr>`;
+      }
+    }
     uisfx.play('click');
 
     try {
@@ -1340,6 +1355,16 @@ export class PerfProfilerModal {
     }
     if (noteEl) {
       noteEl.textContent = `Running Depth ${this.selectedSvoDepth} octree build, Rayon brick voxelization, and 16-ray traversal...`;
+    }
+    if (!this.svoBenchmark) {
+      const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="svo-tbody"]');
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="3">${renderSkeletonLines({
+          label: 'Running adaptive spatial SVO benchmark',
+          widths: [58, 86, 70],
+          compact: true,
+        })}</td></tr>`;
+      }
     }
     uisfx.play('click');
 
@@ -1514,6 +1539,16 @@ export class PerfProfilerModal {
     const ctrl = new AbortController();
     this.hdf5PlanAbortCtrl = ctrl;
     const seq = ++this.hdf5PlanSeq;
+    if (!this.hdf5Plan) {
+      const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="plan-fields-tbody"]');
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="7">${renderSkeletonLines({
+          label: 'Computing HDF5 streaming field plan',
+          widths: [64, 88, 72],
+          compact: true,
+        })}</td></tr>`;
+      }
+    }
     try {
       const payload = {
         path: this.plannerPath || undefined,
@@ -1916,7 +1951,7 @@ export class PerfProfilerModal {
       ctx.fillStyle = pal.muted;
       ctx.font = `12.5px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText('Loading server memory telemetry...', width / 2, height / 2);
+      ctx.fillText('Awaiting server memory telemetry...', width / 2, height / 2);
       return;
     }
 
