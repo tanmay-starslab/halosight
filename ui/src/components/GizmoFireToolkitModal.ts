@@ -7,6 +7,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getModalFocusableElements, ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   augmentScriptWithUpload,
   createRealDataBridgeBar,
@@ -346,6 +347,8 @@ function ensureStyles(): void {
   border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.28));
   border-radius: 8px;
   padding: 6px 11px;
+  min-height: 24px;
+  min-width: 24px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
@@ -550,6 +553,15 @@ function ensureStyles(): void {
   background: #f7f7f2;
   border-color: rgba(17, 19, 24, 0.14);
   color: #1e293b;
+}
+@media (prefers-reduced-motion: reduce) {
+  .gizmo-fire-dialog *,
+  .gizmo-fire-dialog *::before,
+  .gizmo-fire-dialog *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 @media (max-width: 860px) {
   .gizmo-fire-body { grid-template-columns: 1fr; }
@@ -756,9 +768,9 @@ export class GizmoFireToolkitModal {
           </div>
           <div class="gizmo-fire-header-actions">
             <span class="gizmo-fire-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical FIRE-2 feedback preview; switches to Real Upstream when gizmo_analysis executes">Analytical Preview</span>
-            <button type="button" class="gizmo-fire-btn" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
-            <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
-            <button type="button" class="gizmo-fire-btn" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
+            <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
+            <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-cursor="pointer" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
+            <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
           </div>
         </header>
 
@@ -766,7 +778,7 @@ export class GizmoFireToolkitModal {
           <aside class="gizmo-fire-sidebar" aria-label="Simulation parameters">
             <div class="gizmo-fire-field">
               <label for="gf-preset">FIRE-2 Halo Preset</label>
-              <select id="gf-preset">${presetOptions}</select>
+              <select id="gf-preset" data-cursor="pointer">${presetOptions}</select>
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-halo-id">Halo Identifier</label>
@@ -774,78 +786,78 @@ export class GizmoFireToolkitModal {
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-mvir"><span>log<sub>10</sub>(M<sub>vir</sub> / M<sub>&odot;</sub>)</span><output id="gf-mvir-out">${this.config.log_mvir_msun.toFixed(2)}</output></label>
-              <input id="gf-mvir" type="range" min="8.5" max="13.5" step="0.05" value="${this.config.log_mvir_msun}" />
+              <input id="gf-mvir" type="range" data-cursor="pointer" min="8.5" max="13.5" step="0.05" value="${this.config.log_mvir_msun}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-mstar"><span>log<sub>10</sub>(M<sub>*</sub> / M<sub>&odot;</sub>)</span><output id="gf-mstar-out">${this.config.log_mstar_msun.toFixed(2)}</output></label>
-              <input id="gf-mstar" type="range" min="5.0" max="12.0" step="0.05" value="${this.config.log_mstar_msun}" />
+              <input id="gf-mstar" type="range" data-cursor="pointer" min="5.0" max="12.0" step="0.05" value="${this.config.log_mstar_msun}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-redshift"><span>Redshift z</span><output id="gf-redshift-out">${this.config.redshift.toFixed(2)}</output></label>
-              <input id="gf-redshift" type="range" min="0.0" max="6.0" step="0.05" value="${this.config.redshift}" />
+              <input id="gf-redshift" type="range" data-cursor="pointer" min="0.0" max="6.0" step="0.05" value="${this.config.redshift}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-fgas"><span>Gas Fraction f<sub>gas</sub></span><output id="gf-fgas-out">${this.config.gas_fraction.toFixed(2)}</output></label>
-              <input id="gf-fgas" type="range" min="0.02" max="0.85" step="0.01" value="${this.config.gas_fraction}" />
+              <input id="gf-fgas" type="range" data-cursor="pointer" min="0.02" max="0.85" step="0.01" value="${this.config.gas_fraction}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-z"><span>Metallicity Z / Z<sub>&odot;</sub></span><output id="gf-z-out">${this.config.metallicity_zsun.toFixed(2)}</output></label>
-              <input id="gf-z" type="range" min="0.02" max="2.5" step="0.02" value="${this.config.metallicity_zsun}" />
+              <input id="gf-z" type="range" data-cursor="pointer" min="0.02" max="2.5" step="0.02" value="${this.config.metallicity_zsun}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-burst"><span>SFH Burstiness &sigma;<sub>SFR</sub> (dex)</span><output id="gf-burst-out">${this.config.burstiness_dex.toFixed(2)}</output></label>
-              <input id="gf-burst" type="range" min="0.05" max="1.20" step="0.02" value="${this.config.burstiness_dex}" />
+              <input id="gf-burst" type="range" data-cursor="pointer" min="0.05" max="1.20" step="0.02" value="${this.config.burstiness_dex}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-sgas"><span>&Sigma;<sub>gas</sub> (M<sub>&odot;</sub> pc<sup>&minus;2</sup>)</span><output id="gf-sgas-out">${this.config.sigma_gas_msun_pc2.toFixed(1)}</output></label>
-              <input id="gf-sgas" type="range" min="1.0" max="2000.0" step="1.0" value="${this.config.sigma_gas_msun_pc2}" />
+              <input id="gf-sgas" type="range" data-cursor="pointer" min="1.0" max="2000.0" step="1.0" value="${this.config.sigma_gas_msun_pc2}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-fb"><span>Feedback Momentum Boost</span><output id="gf-fb-out">${this.config.feedback_boost.toFixed(2)}x</output></label>
-              <input id="gf-fb" type="range" min="0.2" max="4.0" step="0.05" value="${this.config.feedback_boost}" />
+              <input id="gf-fb" type="range" data-cursor="pointer" min="0.2" max="4.0" step="0.05" value="${this.config.feedback_boost}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-sfh-win"><span>SFH Window (Gyr)</span><output id="gf-sfh-win-out">${this.config.sfh_window_gyr.toFixed(2)} Gyr</output></label>
-              <input id="gf-sfh-win" type="range" min="0.2" max="6.0" step="0.1" value="${this.config.sfh_window_gyr}" />
+              <input id="gf-sfh-win" type="range" data-cursor="pointer" min="0.2" max="6.0" step="0.1" value="${this.config.sfh_window_gyr}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-sfh-bins"><span>SFH Time Bins</span><output id="gf-sfh-bins-out">${this.config.n_sfh_bins}</output></label>
-              <input id="gf-sfh-bins" type="range" min="24" max="240" step="8" value="${this.config.n_sfh_bins}" />
+              <input id="gf-sfh-bins" type="range" data-cursor="pointer" min="24" max="240" step="8" value="${this.config.n_sfh_bins}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-rad-bins"><span>CGM Radial Bins</span><output id="gf-rad-bins-out">${this.config.n_radial_bins}</output></label>
-              <input id="gf-rad-bins" type="range" min="10" max="64" step="2" value="${this.config.n_radial_bins}" />
+              <input id="gf-rad-bins" type="range" data-cursor="pointer" min="10" max="64" step="2" value="${this.config.n_radial_bins}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-seed"><span>Stochastic Burst Seed</span></label>
               <input id="gf-seed" type="number" min="1" max="999999" step="1" value="${this.config.seed}" />
             </div>
-            <label class="gizmo-fire-checkbox-row" for="gf-cr">
-              <input id="gf-cr" type="checkbox"${this.config.cr_feedback ? ' checked' : ''} />
+            <label class="gizmo-fire-checkbox-row" data-cursor="pointer" for="gf-cr">
+              <input id="gf-cr" type="checkbox" data-cursor="pointer"${this.config.cr_feedback ? ' checked' : ''} />
               <span>Enable FIRE-2+CR Cosmic Ray Pressure Support</span>
             </label>
           </aside>
 
           <section class="gizmo-fire-main" aria-label="GIZMO FIRE-2 diagnostics">
-            <div class="gizmo-fire-kpi-grid" id="gf-kpi-grid" aria-live="polite"></div>
+            <div class="gizmo-fire-kpi-grid" id="gf-kpi-grid"></div>
 
             <div class="gizmo-fire-tablist" role="tablist" aria-label="Analysis views">
-              <button type="button" id="gf-tab-sfh" class="gizmo-fire-tab" role="tab" data-tab="sfh" aria-controls="gf-canvas-wrap" aria-selected="true" tabindex="0">Bursty SFH &amp; Loading</button>
-              <button type="button" id="gf-tab-cgm" class="gizmo-fire-tab" role="tab" data-tab="cgm" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Multiphase CGM Profiles</button>
-              <button type="button" id="gf-tab-ks" class="gizmo-fire-tab" role="tab" data-tab="ks" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Kennicutt-Schmidt &amp; GMC</button>
-              <button type="button" id="gf-tab-script" class="gizmo-fire-tab" role="tab" data-tab="script" aria-controls="gf-script-pane" aria-selected="false" tabindex="-1">Python &amp; BibTeX</button>
+              <button type="button" id="gf-tab-sfh" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="sfh" aria-controls="gf-canvas-wrap" aria-selected="true" tabindex="0">Bursty SFH &amp; Loading</button>
+              <button type="button" id="gf-tab-cgm" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="cgm" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Multiphase CGM Profiles</button>
+              <button type="button" id="gf-tab-ks" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="ks" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Kennicutt-Schmidt &amp; GMC</button>
+              <button type="button" id="gf-tab-script" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="script" aria-controls="gf-script-pane" aria-selected="false" tabindex="-1">Python &amp; BibTeX</button>
             </div>
 
             <div class="gizmo-fire-canvas-wrap" id="gf-canvas-wrap" role="tabpanel" aria-labelledby="gf-tab-sfh">
-              <canvas role="img" id="gf-canvas" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
+              <canvas role="img" id="gf-canvas" data-cursor="crosshair" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
             </div>
 
             <div class="gizmo-fire-script-pane" id="gf-script-pane" role="tabpanel" aria-labelledby="gf-tab-script" style="display:none;">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>gizmo_analysis Python Script</strong>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gizmo-fire-btn" data-copy="gizmo">Copy Script</button>
-                  <button type="button" class="gizmo-fire-btn" data-download="gizmo">Download .py</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-copy="gizmo">Copy Script</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-download="gizmo">Download .py</button>
                 </div>
               </div>
               <pre class="gizmo-fire-code-block" id="gf-code-gizmo"></pre>
@@ -853,15 +865,15 @@ export class GizmoFireToolkitModal {
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>fire_studio Multiphase Rendering Script</strong>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gizmo-fire-btn" data-copy="studio">Copy Script</button>
-                  <button type="button" class="gizmo-fire-btn" data-download="studio">Download .py</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-copy="studio">Copy Script</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-download="studio">Download .py</button>
                 </div>
               </div>
               <pre class="gizmo-fire-code-block" id="gf-code-studio"></pre>
 
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>BibTeX Citations</strong>
-                <button type="button" class="gizmo-fire-btn" data-copy="bibtex">Copy BibTeX</button>
+                <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-copy="bibtex">Copy BibTeX</button>
               </div>
               <pre class="gizmo-fire-code-block" id="gf-code-bibtex"></pre>
             </div>
@@ -877,6 +889,7 @@ export class GizmoFireToolkitModal {
 
     document.body.appendChild(overlay);
     this.overlay = overlay;
+    this.renderColdSkeletons();
     this.bindEvents();
   }
 
@@ -1213,6 +1226,9 @@ export class GizmoFireToolkitModal {
 
     const statusEl = this.overlay?.querySelector<HTMLElement>('#gf-engine-status');
     if (statusEl) statusEl.textContent = 'Computing GIZMO / FIRE-2 feedback and outflow profiles...';
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const reqBody = this.uploadedRef
@@ -1249,9 +1265,63 @@ export class GizmoFireToolkitModal {
       }
     } catch (err) {
       if (controller.signal.aborted || gen !== this.runRequestGen) return;
+      if (!this.result) {
+        this.clearColdSkeletons();
+      }
       const msg = err instanceof Error ? err.message : 'Request failed';
       if (statusEl) statusEl.textContent = `Error: ${msg}`;
     }
+  }
+
+  private renderColdSkeletons(): void {
+    const grid = this.overlay?.querySelector<HTMLElement>('#gf-kpi-grid');
+    if (grid) {
+      grid.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading GIZMO FIRE-2 feedback and outflow KPIs',
+        cards: [
+          { titleWidth: 44, lineWidths: [76, 58], compact: true },
+          { titleWidth: 38, lineWidths: [72, 52], compact: true },
+        ],
+      })}</div>`;
+    }
+    const g = this.overlay?.querySelector<HTMLElement>('#gf-code-gizmo');
+    if (g) {
+      g.innerHTML = renderSkeletonLines({
+        label: 'Loading gizmo_analysis Python script preview',
+        widths: [56, 86, 72, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    const s = this.overlay?.querySelector<HTMLElement>('#gf-code-studio');
+    if (s) {
+      s.innerHTML = renderSkeletonLines({
+        label: 'Loading fire_studio rendering script preview',
+        widths: [52, 82, 70, 58],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    const b = this.overlay?.querySelector<HTMLElement>('#gf-code-bibtex');
+    if (b) {
+      b.innerHTML = renderSkeletonLines({
+        label: 'Loading GIZMO and FIRE-2 BibTeX citations',
+        widths: [44, 76, 62],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    const grid = this.overlay?.querySelector<HTMLElement>('#gf-kpi-grid');
+    if (grid) grid.innerHTML = '';
+    const g = this.overlay?.querySelector<HTMLElement>('#gf-code-gizmo');
+    if (g) g.textContent = 'gizmo_analysis script preview unavailable.';
+    const s = this.overlay?.querySelector<HTMLElement>('#gf-code-studio');
+    if (s) s.textContent = 'fire_studio script preview unavailable.';
+    const b = this.overlay?.querySelector<HTMLElement>('#gf-code-bibtex');
+    if (b) b.textContent = 'GIZMO / FIRE-2 BibTeX unavailable.';
   }
 
   private renderKpis(): void {
