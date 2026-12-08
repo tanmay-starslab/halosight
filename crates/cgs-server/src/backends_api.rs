@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -270,6 +270,8 @@ struct ProbeScriptPayload {
 pub struct BackendsStatusQuery {
     #[serde(default)]
     pub refresh: Option<String>,
+    #[serde(default)]
+    pub nocache: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,16 +301,23 @@ struct PersistedBackendsConfig {
 }
 
 #[derive(Clone)]
+pub(crate) struct BackendsProbeCacheEntry {
+    pub(crate) captured_at: Instant,
+    pub(crate) env_gen: u64,
+    pub(crate) envs_snapshot: Vec<(&'static str, String)>,
+    pub(crate) response: BackendsStatusResponse,
+}
+
+#[derive(Clone)]
 pub struct BackendsState {
     cache_dir: PathBuf,
     config_path: PathBuf,
     modes: Arc<RwLock<BTreeMap<String, BackendExecutionMode>>>,
     persist_lock: Arc<Mutex<()>>,
-    /// Last probe, with the managed envs installed at the time (`EnvsManager::installed_envs`),
-    /// so installing or removing an env is seen at once rather than after the TTL.
-    #[allow(clippy::type_complexity)]
-    pub(crate) probe_cache:
-        Arc<Mutex<Option<(Instant, Vec<(&'static str, String)>, BackendsStatusResponse)>>>,
+    /// Last probe, with the managed envs installed at the time (`EnvsManager::installed_envs`
+    /// plus `EnvsManager::generation`), so installing or removing an env is seen at once rather
+    /// than after the TTL. Uses `std::sync::RwLock` so concurrent reads do not serialize.
+    pub(crate) probe_cache: Arc<RwLock<Option<BackendsProbeCacheEntry>>>,
     semaphore: Arc<Semaphore>,
     /// Held for the whole run of one `POST /api/backends/install` (one pip at a time).
     pub(crate) install_lock: Arc<Mutex<()>>,
@@ -373,9 +382,34 @@ impl BackendsState {
             config_path,
             modes: Arc::new(RwLock::new(loaded_modes)),
             persist_lock: Arc::new(Mutex::new(())),
-            probe_cache: Arc::new(Mutex::new(None)),
+            probe_cache: Arc::new(RwLock::new(None)),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
             install_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Return a cached probe response when unexpired and matching the current env snapshot.
+    pub(crate) fn get_cached_probe(
+        &self,
+        env_gen: u64,
+        envs_now: &[(&'static str, String)],
+    ) -> Option<BackendsStatusResponse> {
+        let guard = self.probe_cache.read().ok()?;
+        let entry = guard.as_ref()?;
+        if entry.captured_at.elapsed() < PROBE_CACHE_TTL
+            && entry.env_gen == env_gen
+            && entry.envs_snapshot == envs_now
+        {
+            Some(entry.response.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Clear the in-memory backend probe cache immediately.
+    pub fn invalidate_probe_cache(&self) {
+        if let Ok(mut guard) = self.probe_cache.write() {
+            *guard = None;
         }
     }
 
@@ -994,32 +1028,43 @@ pub(crate) async fn run_probe_uncached(
 pub async fn backends_status_handler(
     State(state): State<AppState>,
     Query(query): Query<BackendsStatusQuery>,
-) -> Json<BackendsStatusResponse> {
-    let force_refresh = matches!(
-        query.refresh.as_deref().map(str::trim),
-        Some("1" | "true" | "yes")
-    );
+) -> Response {
+    let force_refresh = crate::status_cache::is_truthy_query_option(query.refresh.as_deref())
+        || crate::status_cache::is_truthy_query_option(query.nocache.as_deref());
     let modes = state.backends.snapshot_modes();
 
+    let env_gen = state.envs.generation();
     let envs_now = state.envs.installed_envs();
     if !force_refresh {
-        let guard = state.backends.probe_cache.lock().await;
-        if let Some((captured_at, envs_then, cached)) = guard.as_ref() {
-            if captured_at.elapsed() < PROBE_CACHE_TTL && *envs_then == envs_now {
-                let mut resp = cached.clone();
-                resp.probe_cached = true;
-                return Json(apply_modes_overlay(resp, &modes));
-            }
+        if let Some(mut resp) = state.backends.get_cached_probe(env_gen, &envs_now) {
+            resp.probe_cached = true;
+            let mut http_resp = Json(apply_modes_overlay(resp, &modes)).into_response();
+            http_resp.headers_mut().insert(
+                crate::status_cache::X_CGS_CACHE_HEADER,
+                HeaderValue::from_static("HIT"),
+            );
+            return http_resp;
         }
     }
 
     let (fresh, cacheable) = run_probe_uncached(&state.backends, &state.envs).await;
-    if cacheable {
-        let mut guard = state.backends.probe_cache.lock().await;
-        *guard = Some((Instant::now(), envs_now, fresh.clone()));
+    if cacheable && state.envs.generation() == env_gen {
+        if let Ok(mut guard) = state.backends.probe_cache.write() {
+            *guard = Some(BackendsProbeCacheEntry {
+                captured_at: Instant::now(),
+                env_gen,
+                envs_snapshot: envs_now,
+                response: fresh.clone(),
+            });
+        }
     }
     let latest_modes = state.backends.snapshot_modes();
-    Json(apply_modes_overlay(fresh, &latest_modes))
+    let mut http_resp = Json(apply_modes_overlay(fresh, &latest_modes)).into_response();
+    http_resp.headers_mut().insert(
+        crate::status_cache::X_CGS_CACHE_HEADER,
+        HeaderValue::from_static("MISS"),
+    );
+    http_resp
 }
 
 /// `POST /api/backends/mode`

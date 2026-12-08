@@ -107,6 +107,7 @@ pub mod shocks_api;
 pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod splats_api;
+pub mod status_cache;
 pub mod bridge_worker;
 pub mod star_hsml;
 pub mod starforge_api;
@@ -656,6 +657,8 @@ pub struct AppState {
     pub splats_stream_sem: Arc<tokio::sync::Semaphore>,
     /// Per-server metadata-validated cache of verified `.cgs-splat` status entries.
     pub splats_status_cache: Arc<splats_api::SplatStatusCache>,
+    /// Bounded, thread-safe TTL cache for `GET /api/toolkits/<id>/status` probe responses.
+    pub status_probe_cache: Arc<status_cache::StatusProbeCache>,
     /// Cached in-memory summary of currently indexed `.cgs-splat` packfiles
     /// (updated by `GET /api/splats/status` so `GET /api/splats/benchmark-summary`
     /// never performs blocking disk/CPU work on the request path).
@@ -835,6 +838,7 @@ impl AppState {
                 splats_api::MAX_CONCURRENT_SPLAT_STREAMS,
             )),
             splats_status_cache: Arc::new(splats_api::SplatStatusCache::new()),
+            status_probe_cache: Arc::new(status_cache::StatusProbeCache::new()),
             splats_index_summary: Arc::new(RwLock::new(
                 splats_api::LoadedSplatPackfilesSummary::default(),
             )),
@@ -1142,6 +1146,12 @@ impl AppState {
         if let Ok(mut guard) = self.stats_cache.lock() {
             *guard = None;
         }
+    }
+
+    /// Invalidate all backend and toolkit status-probe TTL caches immediately.
+    pub fn invalidate_status_probe_caches(&self) {
+        self.status_probe_cache.invalidate_all();
+        self.backends.invalidate_probe_cache();
     }
 
     pub fn with_portals_dir(mut self, portals_dir: impl Into<PathBuf>) -> Self {
@@ -3141,6 +3151,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let rate_limit_state = state.clone();
     let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())
         .layer(axum::middleware::from_fn(toolkit_engine_used_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            status_cache::status_probe_cache_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             remote_ssh::remote_tunnel_proxy_middleware,
