@@ -20,6 +20,7 @@ import {
 import { uisfx } from '../utils/uisfx';
 import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 
 const OBS_STYLES_ID = 'cgs-obs-overlay-w36a-styles';
 
@@ -489,6 +490,8 @@ export class ObsOverlayPicker {
   private selectedId: string | null = null;
   private selectedSubSample: string | null = null;
   private isOpen = false;
+  private loadingSurveys = false;
+  private disposed = false;
   private unsubSurveys: (() => void) | null = null;
   private closeActiveUploadModal: (() => void) | null = null;
   private docClickHandler: (e: MouseEvent) => void;
@@ -539,14 +542,23 @@ export class ObsOverlayPicker {
 
     this.unsubSurveys = subscribeObsSurveys((list) => {
       this.surveys = list;
+      this.loadingSurveys = false;
       if (this.isOpen) this.renderPopover();
       this.syncButtonLabel();
     });
 
     this.syncButtonLabel();
-    void fetchObsSurveys().catch(() => {
-      // handled gracefully if offline
-    });
+    if (this.surveys.length === 0) {
+      this.loadingSurveys = true;
+    }
+    void fetchObsSurveys()
+      .catch(() => {
+        // handled gracefully if offline
+      })
+      .finally(() => {
+        this.loadingSurveys = false;
+        if (this.isOpen && !this.disposed) this.renderPopover();
+      });
   }
 
   getSelection(): ObsOverlaySelection {
@@ -597,13 +609,21 @@ export class ObsOverlayPicker {
     if (!this.popoverEl.isConnected && document.body) {
       document.body.appendChild(this.popoverEl);
     }
+    if (this.surveys.length === 0) {
+      this.loadingSurveys = true;
+    }
     this.renderPopover();
     this.popoverEl.hidden = false;
     this.positionPopover();
     document.addEventListener('mousedown', this.docClickHandler);
     document.addEventListener('keydown', this.keyDownHandler, true);
     if (this.surveys.length === 0) {
-      void fetchObsSurveys(true).catch(() => {});
+      void fetchObsSurveys(true)
+        .catch(() => {})
+        .finally(() => {
+          this.loadingSurveys = false;
+          if (this.isOpen && !this.disposed) this.renderPopover();
+        });
     }
   }
 
@@ -619,6 +639,7 @@ export class ObsOverlayPicker {
   dispose(): void {
     this.closeActiveUploadModal?.();
     this.closeActiveUploadModal = null;
+    this.disposed = true;
     this.close();
     this.unsubSurveys?.();
     this.unsubSurveys = null;
@@ -692,12 +713,24 @@ export class ObsOverlayPicker {
         `
         : '';
 
+    const isColdLoading = this.loadingSurveys && list.length === 0;
+    const skeletonHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Loading observational benchmarks',
+          cards: [
+            { titleWidth: 56, lineWidths: [82], compact: true },
+            { titleWidth: 44, lineWidths: [74], compact: true },
+            { titleWidth: 50, lineWidths: [68], compact: true },
+          ],
+        })
+      : '';
+
     this.popoverEl.innerHTML = `
       <div class="obs-pop-head">
         <span>Observational Benchmarks</span>
-        <span>${list.length} available</span>
+        <span>${isColdLoading ? 'Syncing…' : `${list.length} available`}</span>
       </div>
-      <div>${itemsHtml}</div>
+      <div>${itemsHtml}${skeletonHtml}</div>
       ${subHtml}
       <div class="obs-pop-sep"></div>
       <button type="button" class="obs-pop-upload-btn" data-obs-open-upload>
