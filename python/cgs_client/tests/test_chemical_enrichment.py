@@ -136,9 +136,11 @@ def test_bracket_abundance_and_linear_ratio_round_trip() -> None:
         dex = bracket_abundance_dex(obs, oh_sun)
         assert linear_ratio_from_bracket_dex(dex, oh_sun) == pytest.approx(obs, rel=1e-14)
 
-    # Extreme ratio overflow/underflow safety in bracket_abundance_dex.
+    # Extreme ratio overflow/underflow safety in both directions.
     assert bracket_abundance_dex(1.0e300, 1.0e-100) == pytest.approx(400.0, rel=1e-14)
     assert bracket_abundance_dex(1.0e-300, 1.0e100) == pytest.approx(-400.0, rel=1e-14)
+    assert linear_ratio_from_bracket_dex(400.0, 1.0e-100) == pytest.approx(1.0e300, rel=1e-12)
+    assert linear_ratio_from_bracket_dex(-400.0, 1.0e100) == pytest.approx(1.0e-300, rel=1e-12)
 
 
 def test_asplund09_log_oh_and_metallicity_zsun_round_trip() -> None:

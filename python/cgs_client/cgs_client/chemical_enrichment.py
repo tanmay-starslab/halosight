@@ -110,7 +110,8 @@ def closed_box_metallicity(gas_fraction: float, true_yield_y: float) -> float:
     Parameters
     ----------
     gas_fraction : float
-        Baryonic gas fraction :math:`f_{\\mathrm{gas}} \\in (0, 1]`.
+        Baryonic gas fraction :math:`f_{\\mathrm{gas}} = M_{\\mathrm{gas}} /
+        (M_{\\mathrm{gas}} + M_*) \\in (0, 1]`.
     true_yield_y : float
         True nucleosynthetic metal yield :math:`y > 0` (dimensionless mass
         fraction).
@@ -149,7 +150,12 @@ def leaky_box_metallicity(
     Parameters
     ----------
     gas_fraction : float
-        Baryonic gas fraction :math:`f_{\\mathrm{gas}} \\in (0, 1]`.
+        Remaining gas mass fraction relative to the initial gas reservoir,
+        :math:`\\mu = M_{\\mathrm{gas}} / M_{\\mathrm{gas},0} \\in (0, 1]`
+        (Hartwick 1976; Pagel 2009). Note that for :math:`\\eta > 0`, the
+        retained baryonic fraction :math:`M_{\\mathrm{gas}} / (M_{\\mathrm{gas}} + M_*)`
+        differs from :math:`\\mu` because outflowing gas is lost from the
+        system.
     true_yield_y : float
         True nucleosynthetic metal yield :math:`y > 0`.
     mass_loading_eta : float
@@ -255,7 +261,13 @@ def linear_ratio_from_bracket_dex(bracket_dex: float, ratio_solar: float) -> flo
     """
     dex = _require_finite_float(bracket_dex, "bracket_dex")
     r_sun = _validate_positive(ratio_solar, "ratio_solar")
-    return r_sun * math.pow(10.0, dex)
+    if dex == 0.0:
+        return r_sun
+    if -300.0 <= dex <= 300.0:
+        out = r_sun * math.pow(10.0, dex)
+        if out > 0.0 and math.isfinite(out):
+            return out
+    return math.pow(10.0, dex + math.log10(r_sun))
 
 
 def metallicity_zsun_from_log_oh(
