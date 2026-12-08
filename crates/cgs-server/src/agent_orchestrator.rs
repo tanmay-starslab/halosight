@@ -1706,10 +1706,8 @@ fn prepare_live_tool_args(
                 }
             }
         }
-        "toolkit_run" => {
-            if !obj.contains_key("payload") {
-                obj.insert("payload".to_string(), json!({}));
-            }
+        "toolkit_run" if !obj.contains_key("payload") => {
+            obj.insert("payload".to_string(), json!({}));
         }
         _ => {}
     }
