@@ -70,6 +70,7 @@ import {
   type OffscreenStaticLayer,
   type RafScheduler,
 } from '../utils/canvasPerf';
+import { getCappedDpr } from '../utils/canvasHiDpi';
 import { safeExp, safeFixed, safePrecision } from '../utils/safeFormat';
 import { resolveEffectiveSplitLayout, workspaceRouter } from '../state/workspaceRouter';
 import {
@@ -7949,9 +7950,13 @@ export class SpectraPane {
     if (w <= 0 || h <= 0) return;
     this.canvasWrapCssW = w;
     this.canvasWrapCssH = h;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.round(w * dpr);
-    this.canvas.height = Math.round(h * dpr);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.draw();
   }
@@ -8089,7 +8094,13 @@ export class SpectraPane {
     const st = store.get();
     if (!hoverOnly) this.ensureFits(st);
     const pal = readThemePalette(st.theme === 'light');
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
 
     const visible = this.getVisibleSpectra();
     if (visible.length === 0) {

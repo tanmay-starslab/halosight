@@ -2073,4 +2073,34 @@ describe('R22 CSS Audit: caliper deduplication, modal specificity/fallback, casc
 
     assert.deepEqual(dupViolations, [], `Unintended cross-file CSS duplicates:\n${dupViolations.join('\n')}`);
   });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) Light Mode contrast on status/error/hover tokens across modal and drawer stylesheets', () => {
+    const lightThemeBlock = extractRuleBody(studioCss, "[data-theme='light']");
+    const canvas = parseHexRgb(getVarValue(lightThemeBlock, '--bg-canvas'));
+    const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
+    const surface2 = blendRgbaOver([233, 233, 226, 0.94], canvas);
+
+    const checks: Array<{ file: string; selector: string }> = [
+      { file: 'bayesian-absorber-modal.css', selector: "[data-theme='light'] .ba-status-pill.is-err" },
+      { file: 'bayesian-absorber-modal.css', selector: "[data-theme='light'] .ba-del-btn:hover" },
+      { file: 'enzo-grackle-toolkit-modal.css', selector: "[data-theme='light'] .enzo-icon" },
+      { file: 'help-modal.css', selector: "[data-theme='light'] .help-cache-feedback.is-error" },
+      { file: 'notebook-console-drawer.css', selector: "[data-theme='light'] .nb-btn-danger:hover:not(:disabled)" },
+      { file: 'radex-toolkit-modal.css', selector: "[data-theme='light'] .radex-status-line.is-warning" },
+      { file: 'voigt-lab-modal.css', selector: "[data-theme='light'] .vl-del-btn:hover" },
+    ];
+
+    for (const { file, selector } of checks) {
+      const rule = extractRuleBody(readStyle(file), selector);
+      const colorMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
+      assert.ok(colorMatch, `Expected explicit hex color in ${file} for ${selector}`);
+      const fg = parseHexRgb(colorMatch[1]);
+      const ratioSolid = contrastRatio(fg, lightSolid);
+      const ratioSurf2 = contrastRatio(fg, surface2);
+      assert.ok(
+        ratioSolid >= 4.5 && ratioSurf2 >= 4.5,
+        `Expected >= 4.5:1 Light Mode contrast for ${file} ${selector} (${colorMatch[1]}), got solid=${ratioSolid.toFixed(2)}:1, surface2=${ratioSurf2.toFixed(2)}:1`,
+      );
+    }
+  });
 });
