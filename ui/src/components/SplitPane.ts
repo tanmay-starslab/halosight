@@ -189,24 +189,25 @@ export class SplitPane {
     let dragging = false;
     let dragRect: DOMRect | null = null;
     let dragVertical = false;
-    let dragSwapped = false;
-    let dragMode: StudioState['layoutMode'] = 'split';
 
     const dragFrameScheduler = createRafScheduler(() => {
       if (!dragging) return;
-      this.applySizes(dragMode, dragSwapped);
+      const cur = store.get();
+      const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
+      this.applySizes(effectiveMode, cur.swapPanes);
       this.onResizeCb?.();
     });
 
     const onMove = (e: PointerEvent) => {
       if (!dragging) return;
+      const cur = store.get();
       const rect = dragRect ?? this.el.getBoundingClientRect();
       if (dragVertical) {
         if (rect.height <= 0) return;
-        this.ratio = computeSplitDragRatio(e.clientY, rect.top, rect.height, dragSwapped);
+        this.ratio = computeSplitDragRatio(e.clientY, rect.top, rect.height, cur.swapPanes);
       } else {
         if (rect.width <= 0) return;
-        this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, dragSwapped);
+        this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
       }
       dragFrameScheduler.schedule();
     };
@@ -227,6 +228,7 @@ export class SplitPane {
       if (!dragging) return;
       const hadPendingFrame = dragFrameScheduler.isPending();
       dragFrameScheduler.flush();
+      if (!dragging) return;
       detachDrag();
       persistSplitRatio(this.ratio);
       if (!hadPendingFrame) {
@@ -241,11 +243,8 @@ export class SplitPane {
     this.divider.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       if (dragging) detachDrag();
-      const cur = store.get();
       dragRect = this.el.getBoundingClientRect();
       dragVertical = this.isVerticalStack();
-      dragSwapped = cur.swapPanes;
-      dragMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
       dragging = true;
       this.el.classList.add('is-dragging');
       this.divider.classList.add('dragging');
