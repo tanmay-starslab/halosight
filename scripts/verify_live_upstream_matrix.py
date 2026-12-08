@@ -519,11 +519,13 @@ def run_verification(
     }
 
     # 3. All canonical /api/toolkits/<id>/status probes:
-    #    Pass 1 (cold / priming via ?refresh=true -> x-cgs-cache: MISS)
-    #    Pass 2 (warm second-pass -> x-cgs-cache: HIT)
+    #    Probe cold (?refresh=true -> x-cgs-cache: MISS) immediately followed by
+    #    warm (x-cgs-cache: HIT) per toolkit so primed entries cannot expire
+    #    against the 60s StatusProbeCache TTL on slow hosts.
     toolkit_status_rows: list[dict[str, Any]] = []
     for tid in toolkits:
         res = probe_http(base_url, f"/api/toolkits/{tid}/status?refresh=true", timeout=timeout)
+        warm_res = probe_http(base_url, f"/api/toolkits/{tid}/status", timeout=timeout)
         payload = res["json"] if isinstance(res["json"], dict) else {}
         prov = classify_status_provenance(payload)
         toolkit_status_rows.append(
@@ -540,21 +542,17 @@ def run_verification(
                 "wire_bytes": res["wire_bytes"],
                 "decoded_bytes": res["decoded_bytes"],
                 "gzip_savings_pct": res["gzip_savings_pct"],
+                "warm_status_code": warm_res["status_code"],
+                "warm_latency_ms": warm_res["latency_ms"],
+                "warm_cache_status": warm_res["cache_status"],
+                "warm_gzip_enabled": warm_res["gzip_enabled"],
+                "warm_wire_bytes": warm_res["wire_bytes"],
+                "warm_decoded_bytes": warm_res["decoded_bytes"],
+                "warm_gzip_savings_pct": warm_res["gzip_savings_pct"],
+                "cache_speedup_ratio": compute_speedup_ratio(
+                    res["latency_ms"], warm_res["latency_ms"]
+                ),
             }
-        )
-
-    for row in toolkit_status_rows:
-        tid = row["toolkit_id"]
-        warm_res = probe_http(base_url, f"/api/toolkits/{tid}/status", timeout=timeout)
-        row["warm_status_code"] = warm_res["status_code"]
-        row["warm_latency_ms"] = warm_res["latency_ms"]
-        row["warm_cache_status"] = warm_res["cache_status"]
-        row["warm_gzip_enabled"] = warm_res["gzip_enabled"]
-        row["warm_wire_bytes"] = warm_res["wire_bytes"]
-        row["warm_decoded_bytes"] = warm_res["decoded_bytes"]
-        row["warm_gzip_savings_pct"] = warm_res["gzip_savings_pct"]
-        row["cache_speedup_ratio"] = compute_speedup_ratio(
-            row["latency_ms"], warm_res["latency_ms"]
         )
 
     # 4. Representative POST /api/toolkits/<id>/run probes
