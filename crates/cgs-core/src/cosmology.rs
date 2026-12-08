@@ -165,9 +165,12 @@ impl FlatLcdmCosmology {
         })
     }
 
-    /// Hubble time $1/H_0$ in Gyr.
+    /// Hubble time $1/H_0$ in Gyr. Returns `0.0` for non-finite or non-positive $H_0$.
     #[inline]
     pub fn t_hubble_gyr(self) -> f64 {
+        if !self.h0_kms_mpc.is_finite() || self.h0_kms_mpc <= 0.0 {
+            return 0.0;
+        }
         HUBBLE_TIME_UNIT_GYR_KMS_MPC / self.h0_kms_mpc
     }
 
@@ -219,8 +222,14 @@ impl FlatLcdmCosmology {
     fn comoving_dimensionless_gl16(self, z_pos: f64) -> f64 {
         let sqrt_zp1 = (1.0 + z_pos).sqrt();
         let w_lo = 1.0 / sqrt_zp1;
-        // Cancellation-free 1 - (1 + z)^(-1/2) = z / (sqrt(1+z) * (sqrt(1+z) + 1))
-        let one_minus_w_lo = z_pos / (sqrt_zp1 * (sqrt_zp1 + 1.0));
+        // Cancellation-free 1 - (1 + z)^(-1/2) = z / (sqrt(1+z) * (sqrt(1+z) + 1));
+        // for z > 1e100, w_lo < 1e-50 so `1.0 - w_lo` has zero cancellation and avoids
+        // `sqrt_zp1 * (sqrt_zp1 + 1.0)` overflowing to +Inf at extreme z (e.g. f64::MAX).
+        let one_minus_w_lo = if z_pos > 1.0e100 {
+            1.0 - w_lo
+        } else {
+            z_pos / (sqrt_zp1 * (sqrt_zp1 + 1.0))
+        };
         let w_half = 0.5 * one_minus_w_lo;
         let w_mid = 0.5 * (1.0 + w_lo);
         let om = self.omega_m;
@@ -291,7 +300,8 @@ impl FlatLcdmCosmology {
         }
         let z_clamped = z.max(1.0e-5);
         let dc = self.comoving_dimensionless_gl16(z_clamped);
-        (1.0 + z_clamped) * hubble_distance_mpc * dc
+        let dl = (1.0 + z_clamped) * hubble_distance_mpc * dc;
+        if dl.is_finite() { dl } else { 0.0 }
     }
 
     /// Batch luminosity distances $d_L(z_i)$ in Mpc, bit-identical to calling
@@ -407,8 +417,12 @@ impl FlatLcdmCosmology {
     /// Critical density $\rho_{\mathrm{crit}}(z) = 3 H(z)^2 / (8\pi G)$ in $M_\odot\,\mathrm{kpc}^{-3}$.
     #[inline]
     pub fn rho_crit_msun_kpc3(self, z: f64) -> f64 {
+        if !self.h0_kms_mpc.is_finite() || self.h0_kms_mpc <= 0.0 {
+            return 0.0;
+        }
         let h = self.h0_kms_mpc * 0.01;
-        RHO_CRIT_0_H2_MSUN_KPC3 * h * h * self.e_z_sq(z)
+        let val = RHO_CRIT_0_H2_MSUN_KPC3 * h * h * self.e_z_sq(z);
+        if val.is_finite() { val } else { 0.0 }
     }
 
     /// Critical overdensity virial radius $R_{200c}(M_{200c}, z)$ in kpc.
@@ -431,6 +445,14 @@ impl FlatLcdmCosmology {
     #[inline]
     pub fn bryan_norman_delta_vir(self, z: f64) -> f64 {
         const EIGHTEEN_PI2: f64 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
+        if !z.is_finite()
+            || !self.omega_m.is_finite()
+            || !self.omega_l.is_finite()
+            || self.omega_m < 0.0
+            || self.omega_l < 0.0
+        {
+            return EIGHTEEN_PI2;
+        }
         let zp1 = 1.0 + z.max(0.0);
         let om_z_num = self.omega_m * zp1 * zp1 * zp1;
         let ez2 = om_z_num + self.omega_l;
@@ -479,9 +501,14 @@ impl FlatLcdmCosmology {
             return 0.0;
         }
         let m = m200c_msun.max(1.0);
-        let r200 = self.r200c_kpc(m, z).max(1.0e-6);
+        let r200_raw = self.r200c_kpc(m, z);
+        if !r200_raw.is_finite() || r200_raw <= 0.0 {
+            return 0.0;
+        }
+        let r200 = r200_raw.max(1.0e-6);
         let v200_sq = (G_KPC_KMS2_MSUN * m) / r200;
-        MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * v200_sq
+        let t = MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * v200_sq;
+        if t.is_finite() { t } else { 0.0 }
     }
 
     /// Bryan & Norman (1998) virial temperature
@@ -493,9 +520,14 @@ impl FlatLcdmCosmology {
             return 0.0;
         }
         let m = m_vir_msun.max(1.0);
-        let rvir = self.r_vir_bryan_norman_kpc(m, z).max(1.0e-6);
+        let rvir_raw = self.r_vir_bryan_norman_kpc(m, z);
+        if !rvir_raw.is_finite() || rvir_raw <= 0.0 {
+            return 0.0;
+        }
+        let rvir = rvir_raw.max(1.0e-6);
         let vvir_sq = (G_KPC_KMS2_MSUN * m) / rvir;
-        MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * vvir_sq
+        let t = MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * vvir_sq;
+        if t.is_finite() { t } else { 0.0 }
     }
 }
 
@@ -536,7 +568,11 @@ impl CosmicAgeKernel {
 /// velocity `v_kms` [km/s], using fully ionized primordial $\mu = 0.59$.
 #[inline]
 pub fn virial_temperature_from_v_kms(v_kms: f64) -> f64 {
-    MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * v_kms * v_kms
+    if !v_kms.is_finite() {
+        return 0.0;
+    }
+    let t = MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * v_kms * v_kms;
+    if t.is_finite() { t } else { 0.0 }
 }
 
 /// Canonical Planck 2018 critical density $\rho_{\mathrm{crit}}(z)$ in $M_\odot\,\mathrm{kpc}^{-3}$.
