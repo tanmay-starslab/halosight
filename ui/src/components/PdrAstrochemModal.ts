@@ -10,6 +10,7 @@ import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type PdrTabId = 'depth' | 'sled' | 'diagnostics' | 'benchmarks';
 export type PdrPresetId =
   | 'orion_bar_pdr'
@@ -520,7 +521,7 @@ export class PdrAstrochemModal {
           <div class="pdr-header-controls">
             <div class="pdr-select-wrap">
               <label class="pdr-ctrl-label" for="pdr-preset-select">Environment</label>
-              <select id="pdr-preset-select" class="pdr-select" data-slot="preset-select">
+              <select id="pdr-preset-select" class="pdr-select" data-slot="preset-select" data-cursor="pointer">
                 <option value="orion_bar_pdr">Orion Bar PDR (JWST ERS / Herschel)</option>
                 <option value="milky_way_gmc">Milky Way Quiescent GMC</option>
                 <option value="m82_starburst">M82 Nuclear Starburst</option>
@@ -528,27 +529,27 @@ export class PdrAstrochemModal {
                 <option value="low_z_dwarf_lmc">Low-Metallicity Dwarf (LMC / SMC 0.2 Z&#9737;)</option>
               </select>
             </div>
-            <button class="pdr-btn" type="button" data-action="export-csv" data-tooltip="Download depth stratification and non-LTE CO SLED as RFC-4180 CSV">CSV</button>
-            <button class="pdr-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX astrochemical scorecard">ApJ LaTeX</button>
-            <button class="pdr-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
-            <button class="pdr-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active environment preset">Reset</button>
-            <button class="pdr-close-btn" type="button" data-action="close" aria-label="Close Lab">
+            <button class="pdr-btn" type="button" data-action="export-csv" data-cursor="pointer" data-tooltip="Download depth stratification and non-LTE CO SLED as RFC-4180 CSV">CSV</button>
+            <button class="pdr-btn" type="button" data-action="export-latex" data-cursor="pointer" data-tooltip="Download ApJ deluxetable* LaTeX astrochemical scorecard">ApJ LaTeX</button>
+            <button class="pdr-btn" type="button" data-action="export-bibtex" data-cursor="pointer" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="pdr-btn" type="button" data-action="reset" data-cursor="pointer" data-tooltip="Reset sliders to active environment preset">Reset</button>
+            <button class="pdr-close-btn" type="button" data-action="close" data-cursor="pointer" aria-label="Close Lab">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
         <div class="pdr-tabs" role="tablist" aria-label="PDR and XDR Astrochemistry Views">
-          <button class="pdr-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="depth">
+          <button class="pdr-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="depth" data-cursor="pointer">
             1. PDR / XDR Chemical &amp; Thermal Depth
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sled">
+          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sled" data-cursor="pointer">
             2. Non-LTE LVG CO SLED (J=1-0 to 10-9)
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="diagnostics">
+          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="diagnostics" data-cursor="pointer">
             3. ALMA / Herschel Diagnostic Planes
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
+          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
             <span>4. Astrochemical Benchmarks &amp; &#945;<sub>CO</sub> Budget</span>
           </button>
         </div>
@@ -562,7 +563,7 @@ export class PdrAstrochemModal {
                 <span>Gas Density log<sub>10</sub> n<sub>H</sub></span>
                 <span class="mono" data-val="logNh">10<sup>4.70</sup> cm<sup>-3</sup></span>
               </div>
-              <input type="range" min="1.0" max="7.0" step="0.05" value="4.7" data-param="logNh" aria-label="Log10 Gas Hydrogen Density" />
+              <input type="range" min="1.0" max="7.0" step="0.05" value="4.7" data-param="logNh" data-cursor="pointer" aria-label="Log10 Gas Hydrogen Density" />
             </div>
 
             <div class="pdr-slider-row">
@@ -570,7 +571,7 @@ export class PdrAstrochemModal {
                 <span>Habing FUV log<sub>10</sub> G<sub>0</sub></span>
                 <span class="mono" data-val="logG0">4.50</span>
               </div>
-              <input type="range" min="0.0" max="6.0" step="0.05" value="4.5" data-param="logG0" aria-label="Log10 Habing FUV Field" />
+              <input type="range" min="0.0" max="6.0" step="0.05" value="4.5" data-param="logG0" data-cursor="pointer" aria-label="Log10 Habing FUV Field" />
             </div>
 
             <div class="pdr-slider-row">
@@ -578,7 +579,7 @@ export class PdrAstrochemModal {
                 <span>Metallicity Z / Z<sub>&#9737;</sub></span>
                 <span class="mono" data-val="metallicity">1.00 Z<sub>&#9737;</sub></span>
               </div>
-              <input type="range" min="0.05" max="3.0" step="0.05" value="1.0" data-param="metallicity" aria-label="Gas Metallicity Relative to Solar" />
+              <input type="range" min="0.05" max="3.0" step="0.05" value="1.0" data-param="metallicity" data-cursor="pointer" aria-label="Gas Metallicity Relative to Solar" />
             </div>
 
             <div class="pdr-section-head">Cosmic Rays, X-Rays (XDR) &amp; Turbulence</div>
@@ -588,7 +589,7 @@ export class PdrAstrochemModal {
                 <span>Cosmic Rays log<sub>10</sub> &#950;<sub>CR</sub></span>
                 <span class="mono" data-val="logZeta">10<sup>-16.50</sup> s<sup>-1</sup></span>
               </div>
-              <input type="range" min="-17.5" max="-13.0" step="0.1" value="-16.5" data-param="logZeta" aria-label="Log10 Cosmic Ray Ionization Rate" />
+              <input type="range" min="-17.5" max="-13.0" step="0.1" value="-16.5" data-param="logZeta" data-cursor="pointer" aria-label="Log10 Cosmic Ray Ionization Rate" />
             </div>
 
             <div class="pdr-slider-row">
@@ -596,7 +597,7 @@ export class PdrAstrochemModal {
                 <span>Incident X-Ray Flux F<sub>X</sub></span>
                 <span class="mono" data-val="xrayFlux">0.0 erg s<sup>-1</sup> cm<sup>-2</sup></span>
               </div>
-              <input type="range" min="0.0" max="100.0" step="0.5" value="0.0" data-param="xrayFlux" aria-label="Incident X-Ray Flux" />
+              <input type="range" min="0.0" max="100.0" step="0.5" value="0.0" data-param="xrayFlux" data-cursor="pointer" aria-label="Incident X-Ray Flux" />
             </div>
 
             <div class="pdr-slider-row">
@@ -604,7 +605,7 @@ export class PdrAstrochemModal {
                 <span>Microturbulence &#916;v</span>
                 <span class="mono" data-val="deltaV">2.5 km s<sup>-1</sup></span>
               </div>
-              <input type="range" min="0.5" max="40.0" step="0.5" value="2.5" data-param="deltaV" aria-label="Microturbulent Line Width" />
+              <input type="range" min="0.5" max="40.0" step="0.5" value="2.5" data-param="deltaV" data-cursor="pointer" aria-label="Microturbulent Line Width" />
             </div>
 
             <div class="pdr-slider-row">
@@ -612,29 +613,29 @@ export class PdrAstrochemModal {
                 <span>Redshift z (T<sub>CMB</sub> floor)</span>
                 <span class="mono" data-val="redshift">0.00</span>
               </div>
-              <input type="range" min="0.0" max="6.0" step="0.1" value="0.0" data-param="redshift" aria-label="Cosmological Redshift" />
+              <input type="range" min="0.0" max="6.0" step="0.1" value="0.0" data-param="redshift" data-cursor="pointer" aria-label="Cosmological Redshift" />
             </div>
 
             <div class="pdr-section-head">Display &amp; SLED Options</div>
 
             <div class="pdr-field-row">
               <label class="pdr-field-label" for="pdr-sled-norm">CO SLED Normalization</label>
-              <select id="pdr-sled-norm" class="pdr-select pdr-select-full" data-slot="sled-norm">
+              <select id="pdr-sled-norm" class="pdr-select pdr-select-full" data-slot="sled-norm" data-cursor="pointer">
                 <option value="peak">Normalized to SLED Peak (I / Imax)</option>
                 <option value="co10">Normalized to CO(1-0) (I / I1-0)</option>
               </select>
             </div>
 
             <div class="pdr-toggles">
-              <label class="pdr-check">
+              <label class="pdr-check" data-cursor="pointer">
                 <input type="checkbox" checked data-toggle="coDarkShade" />
                 <span>Shade CO-Dark H<sub>2</sub> Zone</span>
               </label>
-              <label class="pdr-check">
+              <label class="pdr-check" data-cursor="pointer">
                 <input type="checkbox" checked data-toggle="oxygenTrace" />
                 <span>Overlay O<sup>0</sup> &amp; H<sub>2</sub>O/OH</span>
               </label>
-              <label class="pdr-check">
+              <label class="pdr-check" data-cursor="pointer">
                 <input type="checkbox" checked data-toggle="obsOverlay" />
                 <span>ALMA / Herschel Galaxy Benchmarks</span>
               </label>
@@ -660,7 +661,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="co-dark-badge">CO-Dark Zone</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas role="img" class="pdr-canvas" data-canvas="chem" aria-label="Pdr Astrochem chem plot"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="chem" data-cursor="crosshair" aria-label="Pdr Astrochem chem plot"></canvas>
                   </div>
                 </div>
                 <div class="pdr-canvas-card">
@@ -669,7 +670,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="thermal-badge">PDR Thermal Balance</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas role="img" class="pdr-canvas" data-canvas="thermal" aria-label="Pdr Astrochem thermal plot"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="thermal" data-cursor="crosshair" aria-label="Pdr Astrochem thermal plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -684,7 +685,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="sled-badge">Jpeak</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas role="img" class="pdr-canvas" data-canvas="sled" aria-label="Pdr Astrochem sled plot"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="sled" data-cursor="crosshair" aria-label="Pdr Astrochem sled plot"></canvas>
                   </div>
                 </div>
                 <div class="pdr-canvas-card">
@@ -693,7 +694,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="tex-badge">RADEX LVG</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas role="img" class="pdr-canvas" data-canvas="tex" aria-label="Pdr Astrochem tex plot"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="tex" data-cursor="crosshair" aria-label="Pdr Astrochem tex plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -708,7 +709,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="cii-badge">[C II] Deficit</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas role="img" class="pdr-canvas" data-canvas="cii" aria-label="Pdr Astrochem cii plot"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="cii" data-cursor="crosshair" aria-label="Pdr Astrochem cii plot"></canvas>
                   </div>
                 </div>
                 <div class="pdr-canvas-card">
@@ -717,7 +718,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="xdr-badge">PDR / XDR Separator</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas role="img" class="pdr-canvas" data-canvas="pdrxdr" aria-label="Pdr Astrochem pdrxdr plot"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="pdrxdr" data-cursor="crosshair" aria-label="Pdr Astrochem pdrxdr plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -1009,8 +1010,48 @@ export class PdrAstrochemModal {
     } catch {
       // Ignore transient network errors; primary analyze endpoint supplies full data
     } finally {
-      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
+      if (this.benchAbortCtrl === ctrl) {
+        this.benchAbortCtrl = null;
+        if (!this.benchmarks && this.data && !ctrl.signal.aborted) {
+          this.renderBenchmarksTab();
+        }
+      }
     }
+  }
+
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Solving PDR and XDR astrochemistry metrics',
+        cards: [{ titleWidth: 42, lineWidths: [76, 54], compact: true }],
+      })}</div>`;
+    }
+    if (this.benchBodyEl) {
+      this.benchBodyEl.innerHTML = `<tr><td colspan="14">${renderSkeletonLines({
+        label: 'Loading astrochemical benchmark environments',
+        widths: [88, 72, 80],
+        compact: true,
+      })}</td></tr>`;
+    }
+    if (this.budgetCardEl) {
+      this.budgetCardEl.innerHTML = renderSkeletonCardStack({
+        label: 'Loading alpha_CO molecular gas scorecard',
+        cards: [{ titleWidth: 48, lineWidths: [82, 66, 74], compact: true }],
+      });
+    }
+    if (this.refsCardEl) {
+      this.refsCardEl.innerHTML = renderSkeletonCardStack({
+        label: 'Loading ADS astrochemistry bibliography',
+        cards: [{ titleWidth: 46, lineWidths: [86, 72], compact: true }],
+      });
+    }
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.benchBodyEl) this.benchBodyEl.innerHTML = '';
+    if (this.budgetCardEl) this.budgetCardEl.innerHTML = '';
+    if (this.refsCardEl) this.refsCardEl.innerHTML = '';
   }
 
   private async fetchAnalysis(): Promise<void> {
@@ -1018,6 +1059,9 @@ export class PdrAstrochemModal {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     this.statusEl.textContent = 'Solving LVG + PDR...';
     try {
       const resp = await fetch(`${API_BASE}/api/pdr/analyze`, {
@@ -1040,6 +1084,9 @@ export class PdrAstrochemModal {
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : 'Request failed';
+      if (!this.data) {
+        this.clearColdSkeletonsOnError();
+      }
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -2215,7 +2262,7 @@ export class PdrAstrochemModal {
         const isAct = row.preset_id === this.preset;
         const pillCls = row.xray_flux_cgs >= 5 ? 'pdr-pill-xdr' : 'pdr-pill-pdr';
         return `
-          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" data-preset-id="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${isAct}">
+          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" data-preset-id="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isAct}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td><span class="pdr-regime-pill ${pillCls}">${escapeHtml(row.regime)}</span></td>
             <td class="mono">${row.log10_nh_cm3.toFixed(2)}</td>
@@ -2282,7 +2329,13 @@ export class PdrAstrochemModal {
                     `<div class="pdr-ref-item"><strong>[${escapeHtml(r.key)}]</strong>${escapeHtml(r.citation)}</div>`,
                 )
                 .join('')
-            : '<div class="pdr-ref-item">Loading ADS bibliography...</div>'
+            : this.benchAbortCtrl
+              ? renderSkeletonLines({
+                  label: 'Loading ADS astrochemistry bibliography',
+                  widths: [86, 72, 64],
+                  compact: true,
+                })
+              : '<div class="pdr-ref-item">ADS bibliography unavailable.</div>'
         }
       </div>
     `;

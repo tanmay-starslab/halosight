@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type RadexMoleculeId = 'co' | 'hcn' | 'hco_plus' | 'cs';
 export type RadexGeometryId = 'lvg' | 'uniform_sphere' | 'plane_parallel_slab';
 export type RadexPresetId =
@@ -611,7 +612,7 @@ export class RadexToolkitModal {
     const presetButtons = (Object.keys(RADEX_PRESETS) as RadexPresetId[])
       .map(
         (id) =>
-          `<button type="button" class="radex-preset-btn" data-radex-preset="${id}">${escapeHtml(
+          `<button type="button" class="radex-preset-btn" data-radex-preset="${id}" data-cursor="pointer">${escapeHtml(
             RADEX_PRESETS[id].label,
           )}</button>`,
       )
@@ -626,9 +627,9 @@ export class RadexToolkitModal {
           </div>
           <div class="radex-header-actions">
             <span class="radex-bridge-badge" data-radex-bridge aria-live="polite">Analytical Preview</span>
-            <button type="button" class="radex-action-btn" data-radex-install-env aria-label="Install managed RADEX environment">Install RADEX Env</button>
-            <button type="button" class="radex-action-btn" data-radex-popout aria-label="Open in pop-out window">Pop Out</button>
-            <button type="button" class="radex-close-btn" data-radex-close aria-label="Close RADEX studio">Close</button>
+            <button type="button" class="radex-action-btn" data-radex-install-env data-cursor="pointer" aria-label="Install managed RADEX environment">Install RADEX Env</button>
+            <button type="button" class="radex-action-btn" data-radex-popout data-cursor="pointer" aria-label="Open in pop-out window">Pop Out</button>
+            <button type="button" class="radex-close-btn" data-radex-close data-cursor="pointer" aria-label="Close RADEX studio">Close</button>
           </div>
         </div>
 
@@ -640,7 +641,7 @@ export class RadexToolkitModal {
           <aside class="radex-controls" aria-label="Radiative transfer parameters">
             <div class="radex-field">
               <label for="radex-engine-mode">Execution Engine</label>
-              <select id="radex-engine-mode" data-radex-input="engine_mode">
+              <select id="radex-engine-mode" data-radex-input="engine_mode" data-cursor="pointer">
                 <option value="auto">Auto (Upstream pythonradex if installed)</option>
                 <option value="upstream">Upstream pythonradex (Managed Env)</option>
                 <option value="preview">Analytical Preview (Built-in Rust)</option>
@@ -654,7 +655,7 @@ export class RadexToolkitModal {
 
             <div class="radex-field">
               <label for="radex-molecule">Molecular Species</label>
-              <select id="radex-molecule" data-radex-input="molecule">
+              <select id="radex-molecule" data-radex-input="molecule" data-cursor="pointer">
                 <option value="co">CO (J=1-0 to 12-11)</option>
                 <option value="hcn">HCN (J=1-0 to 8-7)</option>
                 <option value="hco_plus">HCO+ (J=1-0 to 8-7)</option>
@@ -664,7 +665,7 @@ export class RadexToolkitModal {
 
             <div class="radex-field">
               <label for="radex-geometry">Escape Probability Geometry</label>
-              <select id="radex-geometry" data-radex-input="geometry">
+              <select id="radex-geometry" data-radex-input="geometry" data-cursor="pointer">
                 <option value="lvg">LVG (Expanding Velocity Gradient)</option>
                 <option value="uniform_sphere">Uniform Expanding Sphere</option>
                 <option value="plane_parallel_slab">Plane-Parallel Slab</option>
@@ -676,7 +677,7 @@ export class RadexToolkitModal {
                 <label for="radex-tkin">${formatRadexParamHtml('t_kin_k')}</label>
                 <output for="radex-tkin" data-radex-val="t_kin_k">15.0 K</output>
               </div>
-              <input id="radex-tkin" type="range" min="5" max="2000" step="1" value="15" data-radex-input="t_kin_k" />
+              <input id="radex-tkin" type="range" min="5" max="2000" step="1" value="15" data-radex-input="t_kin_k" data-cursor="pointer" />
             </div>
 
             <div class="radex-field">
@@ -684,7 +685,7 @@ export class RadexToolkitModal {
                 <label for="radex-nh2">${formatRadexParamHtml('log_n_h2')}</label>
                 <output for="radex-nh2" data-radex-val="log_n_h2">2.70</output>
               </div>
-              <input id="radex-nh2" type="range" min="1.0" max="9.0" step="0.05" value="2.7" data-radex-input="log_n_h2" />
+              <input id="radex-nh2" type="range" min="1.0" max="9.0" step="0.05" value="2.7" data-radex-input="log_n_h2" data-cursor="pointer" />
             </div>
 
             <div class="radex-field">
@@ -692,7 +693,7 @@ export class RadexToolkitModal {
                 <label for="radex-ncol">${formatRadexParamHtml('log_col_density')}</label>
                 <output for="radex-ncol" data-radex-val="log_col_density">17.50</output>
               </div>
-              <input id="radex-ncol" type="range" min="10.0" max="21.0" step="0.1" value="17.5" data-radex-input="log_col_density" />
+              <input id="radex-ncol" type="range" min="10.0" max="21.0" step="0.1" value="17.5" data-radex-input="log_col_density" data-cursor="pointer" />
             </div>
 
             <div class="radex-field">
@@ -700,7 +701,7 @@ export class RadexToolkitModal {
                 <label for="radex-dv">${formatRadexParamHtml('line_width_kms')}</label>
                 <output for="radex-dv" data-radex-val="line_width_kms">2.5 km s&#8315;&#185;</output>
               </div>
-              <input id="radex-dv" type="range" min="0.1" max="200.0" step="0.1" value="2.5" data-radex-input="line_width_kms" />
+              <input id="radex-dv" type="range" min="0.1" max="200.0" step="0.1" value="2.5" data-radex-input="line_width_kms" data-cursor="pointer" />
             </div>
 
             <div class="radex-field">
@@ -708,14 +709,14 @@ export class RadexToolkitModal {
                 <label for="radex-tbg">${formatRadexParamHtml('t_bg_k')}</label>
                 <output for="radex-tbg" data-radex-val="t_bg_k">2.73 K</output>
               </div>
-              <input id="radex-tbg" type="range" min="2.725" max="100.0" step="0.05" value="2.7255" data-radex-input="t_bg_k" />
+              <input id="radex-tbg" type="range" min="2.725" max="100.0" step="0.05" value="2.7255" data-radex-input="t_bg_k" data-cursor="pointer" />
             </div>
 
             <div class="radex-field">
               <label for="radex-upload">Upload LAMDA .dat / Observed SLED (.csv, .fits, .h5)</label>
               <div class="radex-upload-row">
-                <input id="radex-upload" type="file" accept=".dat,.csv,.tsv,.txt,.json,.fits,.fit,.hdf5,.h5" data-radex-upload />
-                <button type="button" class="radex-action-btn" data-radex-clear-upload>Clear</button>
+                <input id="radex-upload" type="file" accept=".dat,.csv,.tsv,.txt,.json,.fits,.fit,.hdf5,.h5" data-radex-upload data-cursor="pointer" />
+                <button type="button" class="radex-action-btn" data-radex-clear-upload data-cursor="pointer">Clear</button>
               </div>
               <span class="radex-upload-note" data-radex-upload-note>No custom LAMDA .dat or observed SLED uploaded.</span>
             </div>
@@ -730,20 +731,20 @@ export class RadexToolkitModal {
             <div class="radex-kpi-strip" data-radex-kpis></div>
 
             <div class="radex-tabs" role="tablist" aria-label="RADEX output views">
-              <button type="button" role="tab" tabindex="0" id="radex-tab-sled" aria-selected="true" aria-controls="radex-panel-sled" class="radex-tab-btn is-active" data-radex-tab="sled">Molecular SLED & Table</button>
-              <button type="button" role="tab" tabindex="-1" id="radex-tab-diagnostics" aria-selected="false" aria-controls="radex-panel-diagnostics" class="radex-tab-btn" data-radex-tab="diagnostics">T_ex & Optical Depth</button>
-              <button type="button" role="tab" tabindex="-1" id="radex-tab-scripts" aria-selected="false" aria-controls="radex-panel-scripts" class="radex-tab-btn" data-radex-tab="scripts">radex.inp / DESPOTIC / BibTeX</button>
+              <button type="button" role="tab" tabindex="0" id="radex-tab-sled" aria-selected="true" aria-controls="radex-panel-sled" class="radex-tab-btn is-active" data-radex-tab="sled" data-cursor="pointer">Molecular SLED & Table</button>
+              <button type="button" role="tab" tabindex="-1" id="radex-tab-diagnostics" aria-selected="false" aria-controls="radex-panel-diagnostics" class="radex-tab-btn" data-radex-tab="diagnostics" data-cursor="pointer">T_ex & Optical Depth</button>
+              <button type="button" role="tab" tabindex="-1" id="radex-tab-scripts" aria-selected="false" aria-controls="radex-panel-scripts" class="radex-tab-btn" data-radex-tab="scripts" data-cursor="pointer">radex.inp / DESPOTIC / BibTeX</button>
             </div>
 
             <div id="radex-panel-sled" role="tabpanel" aria-labelledby="radex-tab-sled" class="radex-panel" data-radex-panel="sled">
               <div class="radex-canvas-wrap">
-                <canvas role="img" class="radex-canvas" data-radex-sled-canvas aria-label="Molecular Spectral Line Energy Distribution chart"></canvas>
+                <canvas role="img" class="radex-canvas" data-radex-sled-canvas data-cursor="crosshair" aria-label="Molecular Spectral Line Energy Distribution chart"></canvas>
               </div>
               <div class="radex-table-toolbar">
                 <span class="radex-upload-note" data-radex-obs-summary></span>
                 <div class="radex-export-btns">
-                  <button type="button" class="radex-action-btn" data-radex-export-csv>Export CSV</button>
-                  <button type="button" class="radex-action-btn" data-radex-export-json>Export JSON</button>
+                  <button type="button" class="radex-action-btn" data-radex-export-csv data-cursor="pointer">Export CSV</button>
+                  <button type="button" class="radex-action-btn" data-radex-export-json data-cursor="pointer">Export JSON</button>
                 </div>
               </div>
               <div class="radex-table-wrap" data-radex-table></div>
@@ -751,7 +752,7 @@ export class RadexToolkitModal {
 
             <div id="radex-panel-diagnostics" role="tabpanel" aria-labelledby="radex-tab-diagnostics" class="radex-panel" data-radex-panel="diagnostics" hidden>
               <div class="radex-canvas-wrap radex-canvas-tall">
-                <canvas role="img" class="radex-canvas" data-radex-diag-canvas aria-label="Excitation temperature and optical depth diagnostics chart"></canvas>
+                <canvas role="img" class="radex-canvas" data-radex-diag-canvas data-cursor="crosshair" aria-label="Excitation temperature and optical depth diagnostics chart"></canvas>
               </div>
             </div>
 
@@ -760,8 +761,8 @@ export class RadexToolkitModal {
                 <div class="radex-export-head">
                   <h3>RADEX Input Deck (radex.inp)</h3>
                   <div class="radex-export-btns">
-                    <button type="button" class="radex-action-btn" data-radex-copy="radex_inp">Copy</button>
-                    <button type="button" class="radex-action-btn" data-radex-download="radex_inp">Download</button>
+                    <button type="button" class="radex-action-btn" data-radex-copy="radex_inp" data-cursor="pointer">Copy</button>
+                    <button type="button" class="radex-action-btn" data-radex-download="radex_inp" data-cursor="pointer">Download</button>
                   </div>
                 </div>
                 <pre class="radex-code" data-radex-inp-pre></pre>
@@ -771,8 +772,8 @@ export class RadexToolkitModal {
                 <div class="radex-export-head">
                   <h3>DESPOTIC Python Script (run_despotic.py)</h3>
                   <div class="radex-export-btns">
-                    <button type="button" class="radex-action-btn" data-radex-copy="run_despotic_py">Copy</button>
-                    <button type="button" class="radex-action-btn" data-radex-download="run_despotic_py">Download</button>
+                    <button type="button" class="radex-action-btn" data-radex-copy="run_despotic_py" data-cursor="pointer">Copy</button>
+                    <button type="button" class="radex-action-btn" data-radex-download="run_despotic_py" data-cursor="pointer">Download</button>
                   </div>
                 </div>
                 <pre class="radex-code" data-radex-despotic-pre></pre>
@@ -782,7 +783,7 @@ export class RadexToolkitModal {
                 <div class="radex-export-head">
                   <h3>BibTeX Citations</h3>
                   <div class="radex-export-btns">
-                    <button type="button" class="radex-action-btn" data-radex-copy="bibtex">Copy BibTeX</button>
+                    <button type="button" class="radex-action-btn" data-radex-copy="bibtex" data-cursor="pointer">Copy BibTeX</button>
                   </div>
                 </div>
                 <pre class="radex-code" data-radex-bibtex-pre></pre>
@@ -1122,6 +1123,29 @@ export class RadexToolkitModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Solving RADEX statistical equilibrium metrics',
+        cards: [{ titleWidth: 42, lineWidths: [74, 56], compact: true }],
+      })}</div>`;
+    }
+    if (this.tableEl) {
+      this.tableEl.innerHTML = renderSkeletonCardStack({
+        label: 'Loading molecular line transition table',
+        cards: [
+          { titleWidth: 46, lineWidths: [86, 72] },
+          { titleWidth: 38, lineWidths: [80, 64], compact: true },
+        ],
+      });
+    }
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.tableEl) this.tableEl.innerHTML = '';
+  }
+
   private async runSolver(): Promise<void> {
     this.runAbortController?.abort();
     const controller = new AbortController();
@@ -1129,6 +1153,9 @@ export class RadexToolkitModal {
     const reqGen = ++this.runRequestGen;
 
     this.errorMsg = null;
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
     if (this.statusEl) {
       this.statusEl.textContent = 'Solving statistical equilibrium...';
     }
@@ -1155,6 +1182,9 @@ export class RadexToolkitModal {
     } catch (err) {
       if (controller.signal.aborted || reqGen !== this.runRequestGen) return;
       this.errorMsg = err instanceof Error ? err.message : 'Solver error';
+      if (!this.result) {
+        this.clearColdSkeletonsOnError();
+      }
       if (this.statusEl) {
         this.statusEl.textContent = `Error: ${this.errorMsg}`;
       }
