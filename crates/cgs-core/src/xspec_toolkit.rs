@@ -2131,7 +2131,7 @@ fn parse_first_f64_after(haystack: &str, needle: &str) -> Option<f64> {
     let idx = lower.find(&needle.to_ascii_lowercase())?;
     let rest = &haystack[idx + needle.len()..];
     for tok in rest.split_whitespace() {
-        let cleaned = tok.trim_matches(|c: char| matches!(c, '=' | ':' | '(' | ')' | ',' | ';'));
+        let cleaned = tok.trim_matches(['=', ':', '(', ')', ',', ';']);
         if let Ok(v) = cleaned.parse::<f64>() {
             if v.is_finite() {
                 return Some(v);

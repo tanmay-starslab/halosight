@@ -1764,7 +1764,7 @@ fn extract_labeled_f64(line: &str, labels: &[&str]) -> Option<f64> {
                 c.is_ascii_whitespace() || c == '=' || c == ':'
             });
             if let Some(tok) = cleaned.split_whitespace().next() {
-                let tok = tok.trim_end_matches(|c: char| matches!(c, ',' | ';' | ')'));
+                let tok = tok.trim_end_matches([',', ';', ')']);
                 if let Ok(v) = tok.parse::<f64>() {
                     if v.is_finite() && v >= 0.0 {
                         return Some(v);

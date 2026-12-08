@@ -2792,7 +2792,7 @@ fn parse_galfit_field_f64s(after_paren: &str) -> Vec<f64> {
     let code = after_paren.split('#').next().unwrap_or("");
     code.split_whitespace()
         .filter_map(|tok| {
-            let cleaned = tok.trim_matches(|c: char| matches!(c, '*' | '[' | ']' | ',' | ';'));
+            let cleaned = tok.trim_matches(['*', '[', ']', ',', ';']);
             cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
         })
         .collect()
