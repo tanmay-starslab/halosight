@@ -48,7 +48,6 @@ __all__ = [
     "DEFAULT_COULOMB_LOG",
     "KM_CM",
     "PC_CM",
-    "SPITZER_COULOMB_LN_REF",
     "SPITZER_ETA_M_PREFACTOR_CM2_S",
     "lundquist_number",
     "magnetic_jeans_mass_ratio",
@@ -67,11 +66,9 @@ PC_CM: float = (648_000.0 / math.pi) * AU_CM
 #: Exact kilometer [cm].
 KM_CM: float = 1.0e5
 
-#: Classical Spitzer magnetic diffusivity prefactor at ln(Lambda) = 10, T = 1 K [cm^2 s^-1].
+#: Classical Spitzer parallel magnetic diffusivity prefactor [cm^2 s^-1 K^(3/2)]
+#: (5.2e7 m^2 s^-1 in SI, Priest 2014 / Spitzer 1962).
 SPITZER_ETA_M_PREFACTOR_CM2_S: float = 5.2e11
-
-#: Reference Coulomb logarithm for the Spitzer magnetic diffusivity normalization.
-SPITZER_COULOMB_LN_REF: float = 10.0
 
 #: Default astrophysical Coulomb logarithm for warm/hot ionized plasma.
 DEFAULT_COULOMB_LOG: float = 20.0
@@ -210,12 +207,15 @@ def spitzer_magnetic_diffusivity_cm2_s(
     """Classical Spitzer magnetic diffusivity :math:`\\eta_m` in :math:`\\mathrm{cm^2\\,s^{-1}}`.
 
     Evaluates the resistive magnetic diffusion coefficient for a fully ionized
-    hydrogen plasma (Spitzer 1962; Priest 2014, Ch. 2):
+    hydrogen plasma (Spitzer 1962; Priest 2014, Ch. 2, where
+    :math:`\\eta = 5.2 \\times 10^7 \\ln\\Lambda\\,T^{-3/2}\\,\\mathrm{m^2\\,s^{-1}}`):
 
     .. math::
-        \\eta_m = 5.2 \\times 10^{11}
-        \\left(\\frac{\\ln\\Lambda}{10}\\right)
+        \\eta_m = 5.2 \\times 10^{11}\\,\\ln\\Lambda
         \\left(\\frac{T}{\\mathrm{K}}\\right)^{-3/2}\\,\\mathrm{cm^2\\,s^{-1}}.
+
+    At :math:`T = 10^6\\,\\mathrm{K}` and :math:`\\ln\\Lambda = 20`,
+    :math:`\\eta_m = 1.04 \\times 10^4\\,\\mathrm{cm^2\\,s^{-1}}`.
 
     Parameters
     ----------
@@ -238,7 +238,7 @@ def spitzer_magnetic_diffusivity_cm2_s(
     """
     t = _validate_positive(temp_k, "temp_k")
     ln_l = _validate_positive(coulomb_ln, "coulomb_ln")
-    return SPITZER_ETA_M_PREFACTOR_CM2_S * (ln_l / SPITZER_COULOMB_LN_REF) * math.pow(t, -1.5)
+    return SPITZER_ETA_M_PREFACTOR_CM2_S * ln_l * math.pow(t, -1.5)
 
 
 def magnetic_reynolds_number(

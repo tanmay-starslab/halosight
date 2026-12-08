@@ -12,7 +12,6 @@ from cgs_client.mhd_waves import (
     DEFAULT_COULOMB_LOG,
     KM_CM,
     PC_CM,
-    SPITZER_COULOMB_LN_REF,
     SPITZER_ETA_M_PREFACTOR_CM2_S,
     lundquist_number,
     magnetic_jeans_mass_ratio,
@@ -126,16 +125,21 @@ def test_magnetosonic_oblique_closed_form_symmetry_and_extreme_regimes() -> None
 
 
 def test_spitzer_magnetic_diffusivity_benchmark_and_scaling() -> None:
-    # Exact normalization at T = 10^4 K, ln(Lambda) = 10 -> 5.2e11 * 10^-6 = 5.2e5 cm^2 s^-1.
-    eta_1e4_ln10 = spitzer_magnetic_diffusivity_cm2_s(1.0e4, coulomb_ln=SPITZER_COULOMB_LN_REF)
-    assert eta_1e4_ln10 == pytest.approx(5.2e5, rel=1e-15)
+    # Exact normalization at T = 10^6 K, ln(Lambda) = 20 -> 5.2e11 * 20 * 10^-9 = 1.04e4 cm^2 s^-1
+    # (equivalent to 1.04 m^2 s^-1, matching Priest 2014: eta = 5.2e7 * ln(Lambda) * T^(-3/2) m^2/s).
+    eta_1e6_default = spitzer_magnetic_diffusivity_cm2_s(1.0e6)
+    assert DEFAULT_COULOMB_LOG == 20.0
+    assert eta_1e6_default == pytest.approx(1.04e4, rel=1e-15)
+
+    # Exact benchmark at T = 10^4 K, ln(Lambda) = 10 -> 5.2e11 * 10 * 10^-6 = 5.2e6 cm^2 s^-1.
+    eta_1e4_ln10 = spitzer_magnetic_diffusivity_cm2_s(1.0e4, coulomb_ln=10.0)
+    assert eta_1e4_ln10 == pytest.approx(5.2e6, rel=1e-15)
 
     # Default coulomb_ln = 20.0 doubles the ln(Lambda) = 10 value.
     eta_default = spitzer_magnetic_diffusivity_cm2_s(1.0e4)
-    assert DEFAULT_COULOMB_LOG == 20.0
     assert eta_default == pytest.approx(2.0 * eta_1e4_ln10, rel=1e-15)
     assert eta_default == pytest.approx(
-        SPITZER_ETA_M_PREFACTOR_CM2_S * 2.0 * math.pow(1.0e4, -1.5), rel=1e-15
+        SPITZER_ETA_M_PREFACTOR_CM2_S * 20.0 * math.pow(1.0e4, -1.5), rel=1e-15
     )
 
     # Exact T^(-3/2) scaling: increasing T by 4x decreases eta_m by 8x; 100x decreases by 1000x.
