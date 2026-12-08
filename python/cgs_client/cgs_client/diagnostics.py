@@ -543,7 +543,7 @@ def _fmt_edge(val: Any) -> str:
 
 def _fmt_asymmetric(center: Any, lo: Any, hi: Any, *, precision: int = 2) -> str:
     if not _is_finite_number(center):
-        return r"\cdots"
+        return r"$\cdots$"
     c = float(center)
     if _is_finite_number(lo) and _is_finite_number(hi):
         err_hi = max(0.0, float(hi) - c)
@@ -623,7 +623,7 @@ def format_radial_profile_latex(
                 precision=2,
             )
             mean_raw = row.get("mean", math.nan)
-            mean_cell = f"${float(mean_raw):.2f}$" if _is_finite_number(mean_raw) else r"\cdots"
+            mean_cell = f"${float(mean_raw):.2f}$" if _is_finite_number(mean_raw) else r"$\cdots$"
             lines.append(f"{b_range} & {n_val} & {med_cell} & {mean_cell} & {fc_cell} \\\\")
         else:
             k_raw = row.get("k", 0)

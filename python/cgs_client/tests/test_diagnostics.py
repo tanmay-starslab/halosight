@@ -284,8 +284,8 @@ class TestFormatRadialProfileLatex:
         assert r"\textbackslash\{\}" not in latex
         assert r"O\_VI 100\% profile \& stats (\$z=0\$)" in latex
         assert r"Median (O\_VI \& C\_IV)" in latex
-        # Empty 3rd bin renders \cdots
-        assert r"\cdots" in latex
+        # Empty 3rd bin renders math-mode $\cdots$ (never bare \cdots in text-mode tabular cells)
+        assert r"& 0 & $\cdots$ & $\cdots$ & $\cdots$ \\" in latex
 
     def test_formats_covering_fraction_bins_directly(self) -> None:
         cf = covering_fraction(
