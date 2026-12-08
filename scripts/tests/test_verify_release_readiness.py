@@ -332,6 +332,55 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
             self.assertEqual(len(violations), 1, f"Expected 1 violation, got: {violations}")
             self.assertIn("NewWidgetModal.ts:2", violations[0])
 
+    def test_ignores_local_title_variables_and_iframe_but_catches_spaced_and_multiline_html_title(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _scaffold_valid_repo(Path(td))
+            comp = repo / "ui/src/components/NebularPlotModal.ts"
+            comp.write_text(
+                "export function render(mode: string, tip: string): string {\n"
+                "  let title = 'Classic BPT ([N II]) Diagram';\n"
+                "  if (mode === 'sii') {\n"
+                "    title = 'VO87 [S II] Diagram';\n"
+                "  }\n"
+                "  const compact = 'ok';\n"
+                "  let title='compact';\n"
+                "  title='reassigned';\n"
+                '  const bib = `title   = "{The IllustrisTNG simulations}",`;\n'
+                '  const frame = `<iframe title="Interactive story" src="/story"></iframe>`;\n'
+                '  const badSpaced = `<button class="x" title = "Spaced raw tooltip">A</button>`;\n'
+                '  const badMultiline = `<button\n'
+                '    class="y"\n'
+                '    title="Multiline raw tooltip"\n'
+                '  >B</button>`;\n'
+                '  const badDynamic = `<span title=${tip}>C</span>`;\n'
+                "  return title + compact + bib + frame + badSpaced + badMultiline + badDynamic;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            _, violations = vrr.check_no_raw_title_in_new_ui_components(
+                repo,
+                extra_ui_paths=[comp],
+            )
+            self.assertEqual(len(violations), 3, f"Expected 3 genuine HTML title violations, got: {violations}")
+            joined = "\n".join(violations)
+            self.assertIn("NebularPlotModal.ts:11", joined)
+            self.assertIn("NebularPlotModal.ts:14", joined)
+            self.assertIn("NebularPlotModal.ts:16", joined)
+            self.assertNotIn("Classic BPT", joined)
+            self.assertNotIn("VO87", joined)
+            self.assertNotIn("Interactive story", joined)
+
+    def test_real_jwst_nebular_modal_passes_raw_title_check(self) -> None:
+        jwst_modal = ROOT / "ui/src/components/JwstNebularModal.ts"
+        if not jwst_modal.is_file():
+            self.skipTest("JwstNebularModal.ts not present")
+        _, violations = vrr.check_no_raw_title_in_new_ui_components(
+            ROOT,
+            extra_ui_paths=[jwst_modal],
+        )
+        self.assertEqual(violations, [], f"Expected zero violations on JwstNebularModal.ts, got: {violations}")
+
     def test_cli_returns_nonzero_when_repo_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _scaffold_valid_repo(Path(td))
