@@ -1156,6 +1156,18 @@ export class PerfProfilerModal {
         statusBadge.textContent = 'Offline / Hosted Mode';
         statusBadge.classList.remove('is-ok');
       }
+      if (!this.telemetry) {
+        const latencyTbody = this.el?.querySelector?.<HTMLElement>('[data-slot="latency-tbody"]');
+        if (latencyTbody) {
+          latencyTbody.innerHTML =
+            '<tr><td colspan="6" style="color:var(--text-secondary);">Live telemetry unavailable in offline/hosted mode.</td></tr>';
+        }
+        const cacheCards = this.el?.querySelector?.<HTMLElement>('[data-slot="cache-cards"]');
+        if (cacheCards) {
+          cacheCards.innerHTML =
+            '<div style="grid-column:1/-1;color:var(--text-secondary);font-size:12px;">Cache telemetry unavailable in offline/hosted mode.</div>';
+        }
+      }
     } finally {
       if (this.telemetryAbortCtrl === ctrl) {
         this.telemetryAbortCtrl = null;
@@ -1286,6 +1298,12 @@ export class PerfProfilerModal {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (noteEl) noteEl.textContent = `Benchmark failed: ${msg}`;
+      if (!this.benchmark) {
+        const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="bench-tbody"]');
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-secondary);">Benchmark failed: ${escapeHtml(msg)}</td></tr>`;
+        }
+      }
       this.options.onNotify?.('Benchmark failed', msg);
     } finally {
       this.benchRunning = false;
@@ -1391,6 +1409,12 @@ export class PerfProfilerModal {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (noteEl) noteEl.textContent = `SVO benchmark failed: ${msg}`;
+      if (!this.svoBenchmark) {
+        const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="svo-tbody"]');
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="3" style="color:var(--text-secondary);">SVO benchmark failed: ${escapeHtml(msg)}</td></tr>`;
+        }
+      }
       this.options.onNotify?.('SVO benchmark failed', msg);
     } finally {
       this.svoBenchRunning = false;
@@ -1573,6 +1597,12 @@ export class PerfProfilerModal {
     } catch (err) {
       if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.hdf5Plan) {
+        const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="plan-fields-tbody"]');
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-secondary);">Streaming plan unavailable: ${escapeHtml(msg)}</td></tr>`;
+        }
+      }
       this.options.onNotify?.('Streaming plan error', msg);
     } finally {
       if (this.hdf5PlanAbortCtrl === ctrl) {

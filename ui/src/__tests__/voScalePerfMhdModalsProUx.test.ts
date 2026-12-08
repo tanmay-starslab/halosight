@@ -207,6 +207,56 @@ describe('Wave 174H VO Interop, Scale Ladder, Perf Profiler & MHD Topology modal
     }
   });
 
+  it('PerfProfilerModal clears loading skeletons when benchmark or HDF5 plan requests fail', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('fail', { status: 503 })) as typeof fetch;
+
+    try {
+      const benchTbody = { innerHTML: '' };
+      const svoTbody = { innerHTML: '' };
+      const planTbody = { innerHTML: '' };
+      const modal = Object.create(PerfProfilerModal.prototype) as Record<string, unknown>;
+      modal.openFlag = true;
+      modal.benchRunning = false;
+      modal.svoBenchRunning = false;
+      modal.selectedCells = 16384;
+      modal.selectedSvoDepth = 4;
+      modal.benchmark = null;
+      modal.svoBenchmark = null;
+      modal.hdf5Plan = null;
+      modal.hdf5PlanAbortCtrl = null;
+      modal.hdf5PlanSeq = 0;
+      modal.plannerPath = '';
+      modal.plannerPreset = 'tng50-1';
+      modal.plannerBudgetMb = 1024;
+      modal.plannerSubboxPct = 15;
+      modal.plannerFields = new Set(['coordinates']);
+      modal.options = {};
+      modal.el = {
+        querySelector: (sel: string) => {
+          if (sel === '[data-slot="bench-tbody"]') return benchTbody;
+          if (sel === '[data-slot="svo-tbody"]') return svoTbody;
+          if (sel === '[data-slot="plan-fields-tbody"]') return planTbody;
+          return null;
+        },
+      };
+
+      await (modal as unknown as { runBenchmark: () => Promise<void> }).runBenchmark();
+      assert.doesNotMatch(benchTbody.innerHTML, /aria-busy="true"/);
+      assert.match(benchTbody.innerHTML, /Benchmark failed/);
+
+      await (modal as unknown as { runSvoBenchmark: () => Promise<void> }).runSvoBenchmark();
+      assert.doesNotMatch(svoTbody.innerHTML, /aria-busy="true"/);
+      assert.match(svoTbody.innerHTML, /SVO benchmark failed/);
+
+      await (modal as unknown as { fetchHdf5Plan: () => Promise<void> }).fetchHdf5Plan();
+      assert.doesNotMatch(planTbody.innerHTML, /aria-busy="true"/);
+      assert.match(planTbody.innerHTML, /Streaming plan unavailable/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   it('MhdTopologyModal wires shimmer skeletons, crosshair/orbit cursors, and setElementCursor', () => {
     const src = readUiFile('src/components/MhdTopologyModal.ts');
 

@@ -757,6 +757,9 @@ export class MhdTopologyModal {
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       this.setCanvasSkeletonsVisible(false);
+      if (!this.data) {
+        this.kpiEl.innerHTML = '';
+      }
       this.statusEl.textContent = `Analysis failed: ${(err as Error).message}`;
     }
   }

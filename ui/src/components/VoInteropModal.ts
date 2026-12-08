@@ -1913,6 +1913,10 @@ export class VoInteropModal {
     } catch (err) {
       if (!this.isFetchCurrent('citations', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.lastCitations) {
+        this.bibListEl.innerHTML = '';
+        this.bibMethodsEl.textContent = `Citations unavailable: ${msg}`;
+      }
       this.bibPreEl.textContent = `Could not generate citations: ${msg}`;
     }
   }
