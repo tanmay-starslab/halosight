@@ -12,6 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type LssBaoTabId = 'pk' | 'rsd' | 'bao' | 'hmf';
 export type LssPresetId =
   | 'planck18_tng300'
@@ -505,7 +506,7 @@ export class LssBaoModal {
           <div class="lss-header-controls">
             <label class="lss-select-wrap" data-tip-title="Cosmology &amp; Survey Preset" data-tip="Load calibrated Planck 2018, DESI Y1 w0waCDM, SIMBA AGN-Jets, Euclid z=1, or FLAMINGO cluster parameters.">
               <span class="lss-ctrl-label">Preset</span>
-              <select class="lss-select" data-slot="preset-select" aria-label="Cosmology Preset">
+              <select class="lss-select" data-slot="preset-select" data-cursor="pointer" aria-label="Cosmology Preset">
                 <option value="planck18_tng300">Planck18 + TNG300</option>
                 <option value="desi_y1_w0wa">DESI Y1 w0waCDM</option>
                 <option value="simba_agn_jets">SIMBA AGN-Jets</option>
@@ -515,7 +516,7 @@ export class LssBaoModal {
             </label>
             <label class="lss-select-wrap" data-tip-title="Hydrodynamical Baryonic Feedback Model" data-tip="Select baryonic suppression ratio P(hydro) / P(DMO) calibrated to cosmological hydro suites.">
               <span class="lss-ctrl-label">Baryons</span>
-              <select class="lss-select" data-slot="baryon-select" aria-label="Baryonic Feedback Model">
+              <select class="lss-select" data-slot="baryon-select" data-cursor="pointer" aria-label="Baryonic Feedback Model">
                 <option value="tng300">IllustrisTNG TNG300</option>
                 <option value="dmo">DMO / Planck18</option>
                 <option value="simba_agn_jets">SIMBA AGN-Jets</option>
@@ -523,26 +524,26 @@ export class LssBaoModal {
                 <option value="flamingo_strong_agn">FLAMINGO-Strong-AGN</option>
               </select>
             </label>
-            <button type="button" class="lss-btn" data-action="export-csv" data-tip-title="Export Matter P(k) &amp; RSD CSV" data-tip="Download RFC-4180 CSV of linear, nonlinear, hydro P(k), baryonic suppression, and RSD multipoles.">CSV</button>
-            <button type="button" class="lss-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing sound horizon, BAO distance ratios, AP dilations, fσ₈, and chi-squared.">ApJ TeX</button>
-            <button type="button" class="lss-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Eisenstein &amp; Hu 1998, Kaiser 1987, Tinker+08/10, Planck18, DESI Y1, TNG300, SIMBA, FLAMINGO).">BibTeX</button>
-            <button type="button" class="lss-close-btn" data-action="close" aria-label="Close Large-Scale Structure Observatory">
+            <button type="button" class="lss-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Matter P(k) &amp; RSD CSV" data-tip="Download RFC-4180 CSV of linear, nonlinear, hydro P(k), baryonic suppression, and RSD multipoles.">CSV</button>
+            <button type="button" class="lss-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing sound horizon, BAO distance ratios, AP dilations, fσ₈, and chi-squared.">ApJ TeX</button>
+            <button type="button" class="lss-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Eisenstein &amp; Hu 1998, Kaiser 1987, Tinker+08/10, Planck18, DESI Y1, TNG300, SIMBA, FLAMINGO).">BibTeX</button>
+            <button type="button" class="lss-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Large-Scale Structure Observatory">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="lss-tabs" role="tablist" aria-label="Large-Scale Structure Observatory Views">
-          <button type="button" class="lss-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="pk">
+          <button type="button" class="lss-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="pk" data-cursor="pointer">
             1. Matter <i>P</i>(<i>k</i>) &amp; Baryonic Feedback
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rsd">
+          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rsd" data-cursor="pointer">
             2. 2D RSD <i>P</i>(<i>k</i><sub>⊥</sub>, <i>k</i><sub>∥</sub>) &amp; Multipoles
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bao">
+          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bao" data-cursor="pointer">
             3. BAO <i>ξ</i>(<i>r</i>) Peak &amp; DESI Y1 <i>f</i><i>σ</i><sub>8</sub>(<i>z</i>)
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hmf">
+          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hmf" data-cursor="pointer">
             4. Halo Mass Function &amp; Bias
           </button>
         </nav>
@@ -661,7 +662,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="pk-badge">EH98 + Halofit</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="pk" aria-label="Lss Bao pk plot"></canvas>
+                    <canvas role="img" data-canvas="pk" data-cursor="crosshair" aria-label="Lss Bao pk plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -670,7 +671,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="sbary-badge">TNG300 | SIMBA | FLAMINGO</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="sbary" aria-label="Lss Bao sbary plot"></canvas>
+                    <canvas role="img" data-canvas="sbary" data-cursor="crosshair" aria-label="Lss Bao sbary plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -708,7 +709,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="rsd2d-badge">Kaiser + FoG</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="rsd2d" aria-label="Lss Bao rsd2d plot"></canvas>
+                    <canvas role="img" data-canvas="rsd2d" data-cursor="crosshair" aria-label="Lss Bao rsd2d plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -717,7 +718,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="rsdmult-badge">Gauss-Legendre</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="rsdmult" aria-label="Lss Bao rsdmult plot"></canvas>
+                    <canvas role="img" data-canvas="rsdmult" data-cursor="crosshair" aria-label="Lss Bao rsdmult plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -752,7 +753,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="xi-badge">r<sub>BAO</sub> ~ 103 h<sup>−1</sup> Mpc</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="xi" aria-label="Lss Bao xi plot"></canvas>
+                    <canvas role="img" data-canvas="xi" data-cursor="crosshair" aria-label="Lss Bao xi plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -761,7 +762,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="fs8-badge">Exact Growth ODE</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="fs8" aria-label="Lss Bao fs8 plot"></canvas>
+                    <canvas role="img" data-canvas="fs8" data-cursor="crosshair" aria-label="Lss Bao fs8 plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -801,7 +802,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="hmf-badge">10<sup>10</sup>–10<sup>16</sup> h<sup>−1</sup> M☉</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="hmf" aria-label="Lss Bao hmf plot"></canvas>
+                    <canvas role="img" data-canvas="hmf" data-cursor="crosshair" aria-label="Lss Bao hmf plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -810,7 +811,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="bias-badge">Peak Height ν = δ<sub>c</sub>/σ</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas role="img" data-canvas="bias" aria-label="Lss Bao bias plot"></canvas>
+                    <canvas role="img" data-canvas="bias" data-cursor="crosshair" aria-label="Lss Bao bias plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -1010,8 +1011,48 @@ export class LssBaoModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
+      label: 'Loading LSS and BAO metrics',
+      widths: [58, 86],
+      includeTitle: true,
+      compact: true,
+    })}</div>`;
+    this.baryonTableBodyEl.innerHTML = `<tr><td colspan="7">${renderSkeletonCardStack({
+      label: 'Loading baryonic feedback models',
+      cards: [
+        { titleWidth: 44, lineWidths: [80, 62], compact: true },
+        { titleWidth: 38, lineWidths: [72], compact: true },
+      ],
+    })}</td></tr>`;
+    this.rsdTableBodyEl.innerHTML = `<tr><td colspan="4">${renderSkeletonCardStack({
+      label: 'Loading RSD and AP diagnostics',
+      cards: [
+        { titleWidth: 46, lineWidths: [84, 58], compact: true },
+        { titleWidth: 40, lineWidths: [74], compact: true },
+      ],
+    })}</td></tr>`;
+    this.desiTableBodyEl.innerHTML = `<tr><td colspan="9">${renderSkeletonCardStack({
+      label: 'Loading DESI Y1 BAO benchmarks',
+      cards: [
+        { titleWidth: 42, lineWidths: [82, 66], compact: true },
+        { titleWidth: 36, lineWidths: [70], compact: true },
+      ],
+    })}</td></tr>`;
+    this.hmfTableBodyEl.innerHTML = `<tr><td colspan="8">${renderSkeletonCardStack({
+      label: 'Loading halo mass function table',
+      cards: [
+        { titleWidth: 44, lineWidths: [78, 60], compact: true },
+        { titleWidth: 38, lineWidths: [68], compact: true },
+      ],
+    })}</td></tr>`;
+  }
+
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
     this.statusEl.textContent = 'Computing...';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     const tasks: Array<Promise<void>> = [this.fetchAnalysis()];
     if (loadBenchmarks || !this.benchmarks) {
       tasks.push(this.fetchBenchmarks());
@@ -1033,6 +1074,11 @@ export class LssBaoModal {
       this.benchmarks = bench;
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError') return;
+      if (!this.benchmarks) {
+        const msg = escapeHtml(String(err));
+        this.baryonTableBodyEl.innerHTML = `<tr><td colspan="7">${msg}</td></tr>`;
+        this.desiTableBodyEl.innerHTML = `<tr><td colspan="9">${msg}</td></tr>`;
+      }
       this.opts.onNotify?.('LSS benchmarks unavailable', String(err));
     } finally {
       if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
@@ -1064,6 +1110,14 @@ export class LssBaoModal {
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        const msg = escapeHtml(String(err));
+        this.kpiStripEl.innerHTML = `<div class="lss-kpi" style="grid-column:1/-1"><div class="lss-kpi-label">Status</div><div class="lss-kpi-sub">${msg}</div></div>`;
+        this.baryonTableBodyEl.innerHTML = `<tr><td colspan="7">${msg}</td></tr>`;
+        this.rsdTableBodyEl.innerHTML = `<tr><td colspan="4">${msg}</td></tr>`;
+        this.desiTableBodyEl.innerHTML = `<tr><td colspan="9">${msg}</td></tr>`;
+        this.hmfTableBodyEl.innerHTML = `<tr><td colspan="8">${msg}</td></tr>`;
+      }
       this.opts.onNotify?.('LSS / BAO analysis failed', String(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -1172,7 +1226,7 @@ export class LssBaoModal {
         .map((m) => {
           const active = m.id === d.baryon_model_id;
           return `
-          <tr class="lss-row-click ${active ? 'lss-row-highlight' : ''}" data-baryon-row="${escapeHtml(m.id)}">
+          <tr class="lss-row-click ${active ? 'lss-row-highlight' : ''}" data-baryon-row="${escapeHtml(m.id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(m.label)}</strong></td>
             <td>${escapeHtml(m.suite)}</td>
             <td class="mono">${m.s_bary_k1_z0.toFixed(3)}</td>
@@ -1308,7 +1362,7 @@ export class LssBaoModal {
             }
           }
           const zAttr =
-            typeof pt.z_eff === 'number' && Number.isFinite(pt.z_eff) ? ` data-desi-z="${pt.z_eff.toFixed(3)}"` : '';
+            typeof pt.z_eff === 'number' && Number.isFinite(pt.z_eff) ? ` data-desi-z="${pt.z_eff.toFixed(3)}" data-cursor="pointer"` : '';
           const rowCls = `${zAttr ? 'lss-row-click ' : ''}${near ? 'lss-row-highlight' : ''}`.trim();
           return `
           <tr class="${rowCls}"${zAttr}>

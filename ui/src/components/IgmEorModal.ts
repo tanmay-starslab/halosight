@@ -9,6 +9,7 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type IgmEorTabId = 'lya_p1d' | 'thermal_tau' | 'eor_power' | 'eor_tomo';
 export type IgmSourceId = 'synthetic_igm' | 'active';
 export type P1dAxisUnit = 'velocity' | 'comoving';
@@ -476,6 +477,8 @@ function ensureIgmEorStyles(): void {
       background: var(--bg-input);
     }
     .igm-seg-btn {
+      min-width: 24px;
+      min-height: 24px;
       height: 24px;
       padding: 0 8px;
       border: none;
@@ -894,6 +897,7 @@ export class IgmEorModal {
               type="button"
               class="igm-action-btn"
               data-igm-export="csv"
+              data-cursor="pointer"
               data-tip-title="Export CSV Table"
               data-tip="Download Ly-alpha P_1D(k) and 21 cm Delta^2_21(k) summary data as CSV."
             >
@@ -904,6 +908,7 @@ export class IgmEorModal {
               type="button"
               class="igm-action-btn"
               data-igm-export="latex"
+              data-cursor="pointer"
               data-tip-title="Export ApJ LaTeX Table"
               data-tip="Copy publication-ready AAS/ApJ deluxetable with DESI/eBOSS/HERA citations."
             >
@@ -913,6 +918,7 @@ export class IgmEorModal {
               type="button"
               class="igm-action-btn"
               data-igm-export="bibtex"
+              data-cursor="pointer"
               data-tip-title="Copy Benchmark BibTeX"
               data-tip="Copy BibTeX citations for Ravoux+23, Karacayli+24, Chabanier+19, Bosman+22, Becker+13, Furlanetto+06, HERA, LOFAR, and MWA."
             >
@@ -922,6 +928,7 @@ export class IgmEorModal {
               type="button"
               class="icon-btn"
               data-igm-close
+              data-cursor="pointer"
               aria-label="Close IGM and 21 cm EoR Observatory"
               data-tooltip="Close (Esc)"
             >
@@ -937,6 +944,7 @@ export class IgmEorModal {
             role="tab" tabindex="0"
             aria-selected="true"
             data-igm-tab="lya_p1d"
+            data-cursor="pointer"
             data-tip-title="Ly-alpha 1D Flux Power Spectrum"
             data-tip="Log-log k_par P_1D / pi with DESI EDR (Ravoux+23, Karacayli+24) and eBOSS DR14 (Chabanier+19) overlays."
           >
@@ -948,6 +956,7 @@ export class IgmEorModal {
             role="tab" tabindex="-1"
             aria-selected="false"
             data-igm-tab="thermal_tau"
+            data-cursor="pointer"
             data-tip-title="Optical Depth & Thermal State"
             data-tip="Effective optical depth tau_eff(z) vs Becker+13 & XQR-30 Bosman+22, T-Delta contour, flux PDF, dark gaps, and He II / H I opacity ratio."
           >
@@ -959,6 +968,7 @@ export class IgmEorModal {
             role="tab" tabindex="-1"
             aria-selected="false"
             data-igm-tab="eor_power"
+            data-cursor="pointer"
             data-tip-title="21 cm EoR Power Spectrum & Wedge"
             data-tip="Spherical Delta^2_21(k) vs HERA/LOFAR/MWA upper limits and 2D cylindrical P(k_perp, k_par) foreground-wedge horizon."
           >
@@ -970,6 +980,7 @@ export class IgmEorModal {
             role="tab" tabindex="-1"
             aria-selected="false"
             data-igm-tab="eor_tomo"
+            data-cursor="pointer"
             data-tip-title="EoR Ionized Bubble Tomography"
             data-tip="2D delta T_b tomographic slice map, x_HII ionization slider, spin-temperature regime, and Mesinger & Furlanetto (2007) bubble sizes."
           >
@@ -982,7 +993,7 @@ export class IgmEorModal {
           <div class="igm-ctrl-group">
             <label class="igm-ctrl-label">
               <span>Source</span>
-              <select class="igm-select" data-igm-lya-source aria-label="IGM Ly-alpha source">
+              <select class="igm-select" data-igm-lya-source data-cursor="pointer" aria-label="IGM Ly-alpha source">
                 <option value="synthetic_igm" selected>Synthetic High-z IGM</option>
                 <option value="active">Active Snapshot</option>
               </select>
@@ -1011,6 +1022,7 @@ export class IgmEorModal {
               type="button"
               class="igm-toggle-btn active"
               data-igm-rescale-tau
+              data-cursor="pointer"
               aria-pressed="true"
               data-tip-title="Bisection Optical-Depth Rescaling"
               data-tip="Rescale tau -> A tau via bisection to match Becker+13 / Bosman+22 empirical tau_eff(z) to < 1e-4."
@@ -1019,10 +1031,10 @@ export class IgmEorModal {
             </button>
 
             <div class="igm-seg" role="group" aria-label="Wavenumber units">
-              <button type="button" class="igm-seg-btn active" data-igm-p1d-unit="velocity" aria-pressed="true">
+              <button type="button" class="igm-seg-btn active" data-igm-p1d-unit="velocity" data-cursor="pointer" aria-pressed="true">
                 s km<sup>&minus;1</sup>
               </button>
-              <button type="button" class="igm-seg-btn" data-igm-p1d-unit="comoving" aria-pressed="false">
+              <button type="button" class="igm-seg-btn" data-igm-p1d-unit="comoving" data-cursor="pointer" aria-pressed="false">
                 h Mpc<sup>&minus;1</sup>
               </button>
             </div>
@@ -1079,6 +1091,7 @@ export class IgmEorModal {
                 type="button"
                 class="igm-seg-btn active"
                 data-igm-spin="saturated"
+                data-cursor="pointer"
                 aria-pressed="true"
                 data-tip-title="Saturated Emission"
                 data-tip="X-ray heated IGM with T_s >> T_CMB: positive delta T_b emission."
@@ -1089,6 +1102,7 @@ export class IgmEorModal {
                 type="button"
                 class="igm-seg-btn"
                 data-igm-spin="cold_absorption"
+                data-cursor="pointer"
                 aria-pressed="false"
                 data-tip-title="Cold Absorption"
                 data-tip="Adiabatically cooled IGM with T_s < T_CMB: deep negative delta T_b absorption."
@@ -1099,6 +1113,7 @@ export class IgmEorModal {
                 type="button"
                 class="igm-seg-btn"
                 data-igm-spin="equilibrium"
+                data-cursor="pointer"
                 aria-pressed="false"
                 data-tip-title="CMB Equilibrium Null"
                 data-tip="T_s = T_CMB null test where 21 cm brightness temperature vanishes identically."
@@ -1129,6 +1144,7 @@ export class IgmEorModal {
               type="button"
               class="igm-toggle-btn active"
               data-igm-rsd
+              data-cursor="pointer"
               aria-pressed="true"
               data-tip-title="Redshift-Space Distortions"
               data-tip="Toggle Zel'dovich peculiar velocity gradient term [1 + (1/H) dv∥/dr∥]⁻¹."
@@ -1154,7 +1170,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-p1d-canvas" aria-label="Igm Eor igm p1d plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-p1d-canvas" data-cursor="crosshair" aria-label="Igm Eor igm p1d plot"></canvas>
                 </div>
               </section>
 
@@ -1177,7 +1193,7 @@ export class IgmEorModal {
                     <span class="igm-panel-readout">${formatMathHtml('H I 1216 Å vs He II 304 Å')}</span>
                   </div>
                   <div class="igm-canvas-wrap">
-                    <canvas role="img" class="igm-canvas" data-slot="igm-skewer-canvas" aria-label="Igm Eor igm skewer plot"></canvas>
+                    <canvas role="img" class="igm-canvas" data-slot="igm-skewer-canvas" data-cursor="crosshair" aria-label="Igm Eor igm skewer plot"></canvas>
                   </div>
                 </section>
               </div>
@@ -1195,7 +1211,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout">Becker+13 (SDSS) | Bosman+22 (XQR-30)</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-tau-canvas" aria-label="Igm Eor igm tau plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-tau-canvas" data-cursor="crosshair" aria-label="Igm Eor igm tau plot"></canvas>
                 </div>
               </section>
 
@@ -1209,7 +1225,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-tdelta-canvas" aria-label="Igm Eor igm tdelta plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-tdelta-canvas" data-cursor="crosshair" aria-label="Igm Eor igm tdelta plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1221,7 +1237,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout">${formatMathHtml('∫$_0^1 P(F)\\,dF = 1$')}</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-pdf-canvas" aria-label="Igm Eor igm pdf plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-pdf-canvas" data-cursor="crosshair" aria-label="Igm Eor igm pdf plot"></canvas>
                 </div>
               </section>
 
@@ -1231,7 +1247,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout" data-slot="igm-gap-readout">Neutral-island probe</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-gap-canvas" aria-label="Igm Eor igm gap plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-gap-canvas" data-cursor="crosshair" aria-label="Igm Eor igm gap plot"></canvas>
                 </div>
               </section>
 
@@ -1257,7 +1273,7 @@ export class IgmEorModal {
                     <span class="igm-panel-readout">HERA | LOFAR | MWA Limits + SKA1-Low</span>
                   </div>
                   <div class="igm-canvas-wrap">
-                    <canvas role="img" class="igm-canvas" data-slot="igm-eor-sph-canvas" aria-label="Igm Eor igm eor sph plot"></canvas>
+                    <canvas role="img" class="igm-canvas" data-slot="igm-eor-sph-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor sph plot"></canvas>
                   </div>
                 </section>
 
@@ -1280,7 +1296,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-cyl-canvas" aria-label="Igm Eor igm eor cyl plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-cyl-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor cyl plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1299,7 +1315,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-slice-canvas" aria-label="Igm Eor igm eor midplane slice plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-slice-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor midplane slice plot"></canvas>
                 </div>
               </section>
 
@@ -1313,7 +1329,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-bubble-canvas" aria-label="Igm Eor igm eor bubble plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-bubble-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor bubble plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1626,6 +1642,22 @@ export class IgmEorModal {
     this.lyaAbort = ctrl;
     const seq = ++this.lyaSeq;
     this.statusEl.textContent = 'Computing Ly-alpha FFT...';
+    if (!this.lyaData) {
+      this.updateKpiStrip();
+      this.scorecardsEl.innerHTML = renderSkeletonCardStack({
+        label: 'Loading Ly-alpha benchmark scorecards',
+        cards: [
+          { titleWidth: 52, lineWidths: [82], compact: true },
+          { titleWidth: 44, lineWidths: [74], compact: true },
+        ],
+      });
+      this.heiiCardEl.innerHTML = renderSkeletonLines({
+        label: 'Loading He II to H I opacity diagnostics',
+        widths: [46, 78, 64, 72],
+        includeTitle: true,
+        compact: true,
+      });
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/igm/lya-p1d`, {
@@ -1654,6 +1686,14 @@ export class IgmEorModal {
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       this.statusEl.textContent = `Error: ${String(err)}`;
+      if (!this.lyaData) {
+        const msg = escapeHtml(String(err));
+        this.scorecardsEl.innerHTML = `<div class="igm-score-row">${msg}</div>`;
+        this.heiiCardEl.innerHTML = `<div style="font-size:11px;color:var(--text-secondary);">${msg}</div>`;
+        if (this.activeTab === 'lya_p1d' || this.activeTab === 'thermal_tau') {
+          this.kpiStripEl.innerHTML = `<div class="igm-kpi" style="grid-column:1/-1"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">${msg}</span></div>`;
+        }
+      }
     }
   }
 
@@ -1664,6 +1704,16 @@ export class IgmEorModal {
     this.eorAbort = ctrl;
     const seq = ++this.eorSeq;
     this.statusEl.textContent = 'Computing 3D 21 cm EoR FFT...';
+    if (!this.eorData) {
+      this.updateKpiStrip();
+      this.eorLimitsEl.innerHTML = renderSkeletonCardStack({
+        label: 'Loading 21 cm observatory upper limits',
+        cards: [
+          { titleWidth: 50, lineWidths: [84], compact: true },
+          { titleWidth: 42, lineWidths: [72], compact: true },
+        ],
+      });
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/igm/eor-21cm`, {
@@ -1691,6 +1741,13 @@ export class IgmEorModal {
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       this.statusEl.textContent = `Error: ${String(err)}`;
+      if (!this.eorData) {
+        const msg = escapeHtml(String(err));
+        this.eorLimitsEl.innerHTML = `<div class="igm-score-row">${msg}</div>`;
+        if (this.activeTab === 'eor_power' || this.activeTab === 'eor_tomo') {
+          this.kpiStripEl.innerHTML = `<div class="igm-kpi" style="grid-column:1/-1"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">${msg}</span></div>`;
+        }
+      }
     }
   }
 
@@ -1746,7 +1803,12 @@ export class IgmEorModal {
     if (isLya) {
       const d = this.lyaData;
       if (!d) {
-        this.kpiStripEl.innerHTML = `<div class="igm-kpi"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">Loading Ly-alpha forest...</span></div>`;
+        this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
+          label: 'Loading Ly-alpha forest metrics',
+          widths: [58, 86],
+          includeTitle: true,
+          compact: true,
+        })}</div>`;
         return;
       }
       this.kpiStripEl.innerHTML = `
@@ -1778,7 +1840,12 @@ export class IgmEorModal {
     } else {
       const e = this.eorData;
       if (!e) {
-        this.kpiStripEl.innerHTML = `<div class="igm-kpi"><span class="igm-kpi-label">Status</span><span class="igm-kpi-val">Loading 21 cm EoR cube...</span></div>`;
+        this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
+          label: 'Loading 21 cm EoR metrics',
+          widths: [56, 84],
+          includeTitle: true,
+          compact: true,
+        })}</div>`;
         return;
       }
       const peakD2 = e.spherical_power.reduce((m, b) => Math.max(m, b.delta2_21_mk2), 0);

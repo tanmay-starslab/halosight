@@ -12,6 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type ReionizationTabId = 'history' | 'uvlf' | 'signal21' | 'benchmarks';
 export type ReionizationPresetId =
   | 'fiducial_jwst_planck'
@@ -429,7 +430,7 @@ export class ReionizationModal {
           <div class="reion-header-controls">
             <label class="reion-select-wrap" data-tip-title="Reionization &amp; Cosmic Dawn Preset" data-tip="Switch between 5 physically calibrated reionization &amp; 21 cm scenarios spanning Planck18 fiducial, FIRE-2 bursty UV stochasticity, THESAN late EoR, early high escape fraction, and cold low-X-ray IGM.">
               <span class="reion-ctrl-label">Preset</span>
-              <select class="reion-select" data-slot="preset-select" aria-label="Reionization Preset">
+              <select class="reion-select" data-slot="preset-select" data-cursor="pointer" aria-label="Reionization Preset">
                 <option value="fiducial_jwst_planck">JWST + Planck18 Fiducial</option>
                 <option value="bursty_fire_z12">FIRE-2 Bursty UV (z &gt; 10)</option>
                 <option value="late_reionization_thesan">THESAN Late &amp; Rapid EoR</option>
@@ -439,31 +440,31 @@ export class ReionizationModal {
             </label>
             <label class="reion-select-wrap" data-tip-title="High-z UVLF Functional Form" data-tip="Compare Schechter exponential bright-end cutoff against Double-Power-Law (DPL) galaxy luminosity functions.">
               <span class="reion-ctrl-label">UVLF</span>
-              <select class="reion-select" data-slot="uvlf-select" aria-label="UVLF Functional Model">
+              <select class="reion-select" data-slot="uvlf-select" data-cursor="pointer" aria-label="UVLF Functional Model">
                 <option value="schechter">Schechter</option>
                 <option value="double_power_law">Double Power Law</option>
               </select>
             </label>
-            <button type="button" class="reion-btn" data-action="export-csv" data-tip-title="Export History CSV" data-tip="Download RFC-4180 CSV of z=4-20 reionization history, UV luminosity density, SFRD, ionizing emissivity, and cumulative CMB optical depth.">CSV</button>
-            <button type="button" class="reion-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing active model and all 5 presets against Planck18 and 21 cm milestones.">ApJ TeX</button>
-            <button type="button" class="reion-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download 10 verified ADS BibTeX citations (Madau+99, Robertson+15/24, Planck 2020, Bouwens+21, Harikane+23, Furlanetto+06, Pritchard &amp; Loeb 2012, Kannan+22, Sun+23).">BibTeX</button>
-            <button type="button" class="reion-close-btn" data-action="close" aria-label="Close Cosmic Dawn and Reionization Lab">
+            <button type="button" class="reion-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export History CSV" data-tip="Download RFC-4180 CSV of z=4-20 reionization history, UV luminosity density, SFRD, ionizing emissivity, and cumulative CMB optical depth.">CSV</button>
+            <button type="button" class="reion-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing active model and all 5 presets against Planck18 and 21 cm milestones.">ApJ TeX</button>
+            <button type="button" class="reion-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download 10 verified ADS BibTeX citations (Madau+99, Robertson+15/24, Planck 2020, Bouwens+21, Harikane+23, Furlanetto+06, Pritchard &amp; Loeb 2012, Kannan+22, Sun+23).">BibTeX</button>
+            <button type="button" class="reion-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Cosmic Dawn and Reionization Lab">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="reion-tabs" role="tablist" aria-label="Cosmic Dawn and Reionization Views">
-          <button type="button" class="reion-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="history">
+          <button type="button" class="reion-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="history" data-cursor="pointer">
             1. Reionization&nbsp;<i>x</i><sub>HI</sub>(<i>z</i>)&nbsp;&amp; Planck&nbsp;<i>τ</i><sub>e</sub>
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="uvlf">
+          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="uvlf" data-cursor="pointer">
             2. JWST High-<i>z</i>&nbsp;UV Luminosity Function
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="signal21">
+          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="signal21" data-cursor="pointer">
             3. 21 cm Global Signal&nbsp;<i>δT</i><sub>b</sub>(<i>ν</i>)
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
+          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
             4. Survey Benchmarks &amp; Model Budget
           </button>
         </nav>
@@ -576,7 +577,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-xhi">z = 4.5–16</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas role="img" class="reion-canvas" data-canvas="xhi" aria-label="Reionization xhi plot"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="xhi" data-cursor="crosshair" aria-label="Reionization xhi plot"></canvas>
                   </div>
                 </div>
 
@@ -587,7 +588,7 @@ export class ReionizationModal {
                       <span class="reion-badge mono" data-slot="badge-budget">Madau+99 ODE</span>
                     </div>
                     <div class="reion-canvas-wrap reion-half-wrap">
-                      <canvas role="img" class="reion-canvas" data-canvas="budget" aria-label="Reionization budget plot"></canvas>
+                      <canvas role="img" class="reion-canvas" data-canvas="budget" data-cursor="crosshair" aria-label="Reionization budget plot"></canvas>
                     </div>
                   </div>
 
@@ -597,7 +598,7 @@ export class ReionizationModal {
                       <span class="reion-badge mono" data-slot="badge-tau">τ = 0.054 ± 0.007</span>
                     </div>
                     <div class="reion-canvas-wrap reion-half-wrap">
-                      <canvas role="img" class="reion-canvas" data-canvas="tau" aria-label="Reionization tau plot"></canvas>
+                      <canvas role="img" class="reion-canvas" data-canvas="tau" data-cursor="crosshair" aria-label="Reionization tau plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -613,7 +614,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-uvlf">z = 6, 8, 10, 12</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas role="img" class="reion-canvas" data-canvas="uvlf" aria-label="Reionization uvlf plot"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="uvlf" data-cursor="crosshair" aria-label="Reionization uvlf plot"></canvas>
                   </div>
                 </div>
 
@@ -623,7 +624,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-rhouv">Madau &amp; Dickinson 14</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas role="img" class="reion-canvas" data-canvas="rhouv" aria-label="Reionization rhouv plot"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="rhouv" data-cursor="crosshair" aria-label="Reionization rhouv plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -638,7 +639,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-21cm">40–220 MHz</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas role="img" class="reion-canvas" data-canvas="signal21" aria-label="Reionization signal21 plot"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="signal21" data-cursor="crosshair" aria-label="Reionization signal21 plot"></canvas>
                   </div>
                 </div>
 
@@ -648,7 +649,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-thermal">Wouthuysen–Field + X-Ray</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas role="img" class="reion-canvas" data-canvas="thermal" aria-label="Reionization thermal plot"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="thermal" data-cursor="crosshair" aria-label="Reionization thermal plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -898,6 +899,35 @@ export class ReionizationModal {
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving ODE...';
+    if (!this.data) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
+        label: 'Loading cosmic dawn and reionization metrics',
+        widths: [58, 86],
+        includeTitle: true,
+        compact: true,
+      })}</div>`;
+      this.presetTableBodyEl.innerHTML = `<tr><td colspan="12">${renderSkeletonCardStack({
+        label: 'Loading reionization preset scorecard',
+        cards: [
+          { titleWidth: 46, lineWidths: [82, 60], compact: true },
+          { titleWidth: 38, lineWidths: [72], compact: true },
+        ],
+      })}</td></tr>`;
+      this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
+        label: 'Loading neutral fraction constraints',
+        cards: [
+          { titleWidth: 44, lineWidths: [78], compact: true },
+          { titleWidth: 36, lineWidths: [68], compact: true },
+        ],
+      })}</td></tr>`;
+      this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
+        label: 'Loading 21 cm radio experiments',
+        cards: [
+          { titleWidth: 42, lineWidths: [76], compact: true },
+          { titleWidth: 34, lineWidths: [66], compact: true },
+        ],
+      })}</td></tr>`;
+    }
     try {
       const tasks: Array<Promise<unknown>> = [
         fetch(`${API_BASE}/api/reionization/analyze`, {
@@ -932,6 +962,13 @@ export class ReionizationModal {
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        const msg = escapeHtml(String(err));
+        this.kpiStripEl.innerHTML = `<div class="reion-kpi" style="grid-column:1/-1"><span class="reion-kpi-label">Status</span><span class="reion-kpi-sub">${msg}</span></div>`;
+        this.presetTableBodyEl.innerHTML = `<tr><td colspan="12">${msg}</td></tr>`;
+        this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
+        this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
+      }
       this.opts.onNotify?.('Reionization solver error', String(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -1014,7 +1051,7 @@ export class ReionizationModal {
         const sigClass = Math.abs(row.tau_planck_sigma) <= 1.2 ? 'reion-sig-good' : 'reion-sig-warn';
         const uvlfTag = row.uvlf_model_id === 'double_power_law' ? 'DPL' : 'Schechter';
         return `
-          <tr class="reion-bench-click ${isCurrent ? 'reion-row-highlight' : ''}" data-pick-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${isCurrent}">
+          <tr class="reion-bench-click ${isCurrent ? 'reion-row-highlight' : ''}" data-pick-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isCurrent}">
             <td><strong>${formatPresetNameHtml(row.preset_name)}</strong></td>
             <td class="mono">${uvlfTag}</td>
             <td class="mono">${row.f_esc.toFixed(3)}</td>
