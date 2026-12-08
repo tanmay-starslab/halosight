@@ -182,31 +182,58 @@ def _eval_python_numeric_ast(node: ast.AST, env: Mapping[str, float]) -> float:
 
 
 def _strip_rust_comments(text: str) -> str:
-    """Remove Rust line comments (`// ...`) while preserving string literals."""
-    out_lines: List[str] = []
-    for line in text.splitlines():
-        in_str = False
-        escaped = False
-        cut = len(line)
-        i = 0
-        while i < len(line):
-            ch = line[i]
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
+    """Remove Rust line comments (`// ...`) and nested block comments (`/* ... */`) while preserving strings."""
+    out: List[str] = []
+    n = len(text)
+    i = 0
+    in_str = False
+    escaped = False
+    block_depth = 0
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
             else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
-                    cut = i
-                    break
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
             i += 1
-        out_lines.append(line[:cut])
-    return "\n".join(out_lines)
+            continue
+
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+
+    return "".join(out)
 
 
 _RUST_TOKEN_RE = re.compile(

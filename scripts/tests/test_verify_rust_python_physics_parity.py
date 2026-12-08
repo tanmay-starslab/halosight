@@ -327,6 +327,26 @@ def test_missing_source_file_returns_exit_code_2(
     assert "Missing Rust source file" in payload["error"]
 
 
+def test_rust_block_comments_do_not_mask_drifted_live_constant(tmp_path: Path) -> None:
+    fake_root = _clone_physics_sources(tmp_path)
+    _replace_once(
+        fake_root / auditor.RUST_KINEMATICS_REL,
+        "pub const AOD_CONST: f64 = 3.767_885e14;",
+        (
+            "/* Legacy value kept in nested block comment:\n"
+            "   /* nested: pub const AOD_CONST: f64 = 3.767_885e14; */\n"
+            "   pub const AOD_CONST: f64 = 3.767_885e14;\n"
+            "*/\n"
+            "pub const AOD_CONST: f64 = 9.0e14;"
+        ),
+    )
+
+    report = auditor.audit_repository(fake_root)
+    assert report.passed is False
+    assert [v.name for v in report.violations] == ["constants.AOD_PREFACTOR_CM2_KMS_A"]
+    assert report.violations[0].rust_value == pytest.approx(9.0e14)
+
+
 def test_rust_numeric_expr_evaluator() -> None:
     val = auditor._eval_rust_numeric_expr(
         "(1.672_621_923_69e-24 * 1.0e10) / (2.0 * 1.380_649e-16)",
