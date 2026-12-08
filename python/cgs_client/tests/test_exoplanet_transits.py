@@ -166,6 +166,18 @@ def test_transit_duration_earth_and_grazing_limits() -> None:
         2.0 * t14_earth, rel=1e-14
     )
 
+    # Exact noncentral close-in benchmark (Winn 2010 Eq. 14 with sin(i) = sqrt(1 - (b R_*/a)^2)):
+    # P = 0.33 d, R_p/R_* = 0.1, a/R_* = 2.0, b = 0.8 -> T_14 = 1.0702045 hr.
+    r_p_usp = 0.1 * (R_SUN_KM / R_EARTH_KM)
+    a_usp = 2.0 * (R_SUN_KM / AU_KM)
+    t14_usp = transit_duration_hours(0.33, 1.0, r_p_usp, a_usp, impact_b=0.8)
+    expected_usp = (
+        (0.33 * HOURS_PER_DAY / math.pi)
+        * math.asin(math.sqrt((1.1**2 - 0.8**2) / (2.0**2 - 0.8**2)))
+    )
+    assert t14_usp == pytest.approx(expected_usp, rel=1e-13)
+    assert t14_usp == pytest.approx(1.0702045, rel=1e-6)
+
     # Monotonic decrease with impact parameter b up to grazing limit b_max = 1 + R_p / R_*.
     r_p_rearth = R_JUPITER_REARTH  # k ~ 0.1028 so grazing zone is well-resolved
     k = (r_p_rearth * R_EARTH_KM) / R_SUN_KM

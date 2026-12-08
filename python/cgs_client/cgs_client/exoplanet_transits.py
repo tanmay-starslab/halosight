@@ -315,17 +315,19 @@ def transit_duration_hours(
 ) -> float:
     """Total circular transit duration :math:`T_{14}` in hours.
 
-    Computes the first-to-fourth contact transit duration for a circular orbit
-    (Seager & Mallén-Ornelas 2003; Winn 2010):
+    Computes the exact first-to-fourth contact transit duration for a circular
+    orbit (Seager & Mallén-Ornelas 2003; Winn 2010, Eq. 14):
 
     .. math::
         T_{14} = \\frac{P}{\\pi}
         \\arcsin\\!\\left(
-            \\frac{\\sqrt{(R_* + R_p)^2 - (b R_*)^2}}{a}
+            \\frac{\\sqrt{(R_* + R_p)^2 - (b R_*)^2}}{a \\sin i}
         \\right),
+        \\qquad \\cos i = \\frac{b R_*}{a},
 
-    converted from days to hours. When :math:`b \\ge 1 + R_p / R_*` (external
-    tangency or non-transiting impact parameter), returns ``0.0``.
+    where :math:`a \\sin i = \\sqrt{a^2 - (b R_*)^2}`, converted from days to
+    hours. When :math:`b \\ge 1 + R_p / R_*` (external tangency or
+    non-transiting impact parameter), returns ``0.0``.
 
     Parameters
     ----------
@@ -368,7 +370,9 @@ def transit_duration_hours(
     if b_r_star_km >= sum_radii_km:
         return 0.0
 
-    # Use (sum - b*R_*) * (sum + b*R_*) to preserve precision near the grazing limit.
+    # Use (sum - b*R_*) * (sum + b*R_*) to preserve precision near the grazing limit,
+    # and include a * sin(i) = sqrt(a^2 - (b * R_*)^2) for exact noncentral geometry.
     chord_half_km = math.sqrt((sum_radii_km - b_r_star_km) * (sum_radii_km + b_r_star_km))
-    sin_half_angle = chord_half_km / a_km
+    a_sin_i_km = math.sqrt((a_km - b_r_star_km) * (a_km + b_r_star_km))
+    sin_half_angle = chord_half_km / a_sin_i_km
     return ((period * HOURS_PER_DAY) / math.pi) * math.asin(sin_half_angle)
