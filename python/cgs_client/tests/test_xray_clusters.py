@@ -67,9 +67,9 @@ class TestEzFlatLcdm:
 class TestVikhlinin09M500FromTx:
     def test_pivot_value_at_5_kev_z0_h072(self) -> None:
         m500 = xc.vikhlinin09_m500_from_tx_msun(5.0, redshift=0.0, h=0.72)
-        expected = 2.95e14 / 0.72
+        expected = 3.02e14 / 0.72
         assert m500 == pytest.approx(expected, rel=1e-14)
-        assert m500 == pytest.approx(4.10e14, rel=1e-3)
+        assert m500 == pytest.approx(4.194e14, rel=1e-3)
 
     def test_power_law_slope_alpha_153(self) -> None:
         m_low = xc.vikhlinin09_m500_from_tx_msun(2.5)
@@ -114,9 +114,9 @@ class TestVikhlinin09M500FromTx:
 class TestVikhlinin09M500FromYx:
     def test_pivot_value_at_3e14_z0_h072(self) -> None:
         m500 = xc.vikhlinin09_m500_from_yx_msun(3.0e14, redshift=0.0, h=0.72)
-        expected = 5.77e14 / math.sqrt(0.72)
+        expected = 5.77e14 * math.sqrt(0.72)
         assert m500 == pytest.approx(expected, rel=1e-14)
-        assert m500 == pytest.approx(6.80e14, rel=1e-3)
+        assert m500 == pytest.approx(4.896e14, rel=1e-3)
 
     def test_power_law_slope_alpha_057(self) -> None:
         m1 = xc.vikhlinin09_m500_from_yx_msun(1.5e14)
@@ -130,7 +130,16 @@ class TestVikhlinin09M500FromYx:
         assert m_z1 / m_z0 == pytest.approx(ez1 ** (-0.4), rel=1e-14)
 
         m_h1 = xc.vikhlinin09_m500_from_yx_msun(4.0e14, redshift=0.0, h=1.0)
-        assert m_z0 / m_h1 == pytest.approx(1.0 / math.sqrt(0.72), rel=1e-14)
+        assert m_z0 / m_h1 == pytest.approx(math.sqrt(0.72), rel=1e-14)
+
+    def test_tx_and_yx_mass_estimators_physically_consistent(self) -> None:
+        # For a 5 keV cluster with typical f_gas ~ 0.12 at z=0, h=0.72,
+        # M500(T_X) and M500(Y_X) should agree to within ~10%.
+        tx = 5.0
+        m_tx = xc.vikhlinin09_m500_from_tx_msun(tx, redshift=0.0, h=0.72)
+        yx = xc.kravtsov06_yx_msun_kev(0.12 * m_tx, tx)
+        m_yx = xc.vikhlinin09_m500_from_yx_msun(yx, redshift=0.0, h=0.72)
+        assert m_yx == pytest.approx(m_tx, rel=0.10)
 
     @pytest.mark.parametrize(
         "kwargs",

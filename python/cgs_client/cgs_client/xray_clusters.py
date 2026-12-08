@@ -63,7 +63,7 @@ __all__ = [
     "VIKHLININ09_MT_M0_MSUN_H_INV",
     "VIKHLININ09_MT_TX_PIVOT_KEV",
     "VIKHLININ09_MYX_ALPHA",
-    "VIKHLININ09_MYX_M0_MSUN_H_HALF_INV",
+    "VIKHLININ09_MYX_M0_MSUN_H_HALF",
     "VIKHLININ09_MYX_PIVOT_MSUN_KEV",
     "BetaModelProfile",
     "ClusterCosmology",
@@ -126,17 +126,17 @@ DEFAULT_MU_ICM: float = 0.59
 # Published scaling-relation constants
 # ---------------------------------------------------------------------------
 
-#: Vikhlinin et al. (2009, Table 3) M_500-T_X normalization M_0 [h^-1 M_sun].
-VIKHLININ09_MT_M0_MSUN_H_INV: float = 2.95e14
+#: Vikhlinin et al. (2009, Table 3, free-slope fit) M_500-T_X normalization M_0 [h^-1 M_sun].
+VIKHLININ09_MT_M0_MSUN_H_INV: float = 3.02e14
 
-#: Vikhlinin et al. (2009, Table 3) M_500-T_X power-law slope alpha.
+#: Vikhlinin et al. (2009, Table 3, free-slope fit) M_500-T_X power-law slope alpha.
 VIKHLININ09_MT_ALPHA: float = 1.53
 
 #: Vikhlinin et al. (2009, Table 3) M_500-T_X pivot temperature [keV].
 VIKHLININ09_MT_TX_PIVOT_KEV: float = 5.0
 
-#: Vikhlinin et al. (2009, Table 3) M_500-Y_X normalization M_0 [h^-1/2 M_sun].
-VIKHLININ09_MYX_M0_MSUN_H_HALF_INV: float = 5.77e14
+#: Vikhlinin et al. (2009, Table 3) M_500-Y_X normalization M_0 [h^(1/2) M_sun].
+VIKHLININ09_MYX_M0_MSUN_H_HALF: float = 5.77e14
 
 #: Vikhlinin et al. (2009, Table 3) M_500-Y_X power-law slope alpha.
 VIKHLININ09_MYX_ALPHA: float = 0.57
@@ -440,9 +440,9 @@ def vikhlinin09_m500_from_tx_msun(
 
         M_{500} = M_0 \\left(\\frac{T_X}{5\\,\\mathrm{keV}}\\right)^{\\alpha} E(z)^{-1}
 
-    with :math:`M_0 = 2.95 \\times 10^{14} h^{-1}\\,M_\\odot` and
-    :math:`\\alpha = 1.53`, assuming a flat :math:`\\Lambda`CDM cosmology with
-    :math:`\\Omega_\\Lambda = 1 - \\Omega_m`.
+    with :math:`M_0 = 3.02 \\times 10^{14} h^{-1}\\,M_\\odot` and
+    :math:`\\alpha = 1.53` (the free-slope calibration in Table 3), assuming a
+    flat :math:`\\Lambda`CDM cosmology with :math:`\\Omega_\\Lambda = 1 - \\Omega_m`.
 
     Parameters
     ----------
@@ -498,9 +498,11 @@ def vikhlinin09_m500_from_yx_msun(
 
         M_{500} = M_0 \\left(\\frac{Y_X}{3 \\times 10^{14}\\,M_\\odot\\,\\mathrm{keV}}\\right)^{\\alpha} E(z)^{-2/5}
 
-    with :math:`M_0 = 5.77 \\times 10^{14} h^{-1/2}\\,M_\\odot` and
-    :math:`\\alpha = 0.57`, assuming a flat :math:`\\Lambda`CDM cosmology with
-    :math:`\\Omega_\\Lambda = 1 - \\Omega_m`.
+    with :math:`M_0 = 5.77 \\times 10^{14} h^{1/2}\\,M_\\odot` and
+    :math:`\\alpha = 0.57` (since :math:`M_{500} \\propto h^{-1}` while
+    :math:`Y_X = M_{\\mathrm{gas}} T_X \\propto h^{-5/2}` gives
+    :math:`M_0 \\propto h^{-1} / (h^{-5/2})^{3/5} = h^{1/2}`), assuming a flat
+    :math:`\\Lambda`CDM cosmology with :math:`\\Omega_\\Lambda = 1 - \\Omega_m`.
 
     Parameters
     ----------
@@ -531,7 +533,7 @@ def vikhlinin09_m500_from_yx_msun(
     om = _validate_flat_omega_m(omega_m)
 
     ez = ez_flat_lcdm(z, omega_m=om, omega_lambda=1.0 - om)
-    m0 = VIKHLININ09_MYX_M0_MSUN_H_HALF_INV / math.sqrt(h_val)
+    m0 = VIKHLININ09_MYX_M0_MSUN_H_HALF * math.sqrt(h_val)
     return (
         m0
         * math.pow(yx / VIKHLININ09_MYX_PIVOT_MSUN_KEV, VIKHLININ09_MYX_ALPHA)
