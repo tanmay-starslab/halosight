@@ -250,6 +250,150 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 }),
             },
             AiToolSpec {
+                name: "hosted_raycast".into(),
+                title: "Cast Hosted Option B Sightline Ray".into(),
+                category: "spectroscopy".into(),
+                method: "POST".into(),
+                endpoint: "/api/hosted/raycast".into(),
+                description: "Cast a custom physical sightline through a hosted Hugging Face Option B (CGS1) gas bundle via real Rust cgs-core raycasting + CLOUDY + SPICE, with SSRF-confined local SSD caching and honest HostedRayCastUnavailable diagnostics when a bundle is absent or offline.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "object_id": {
+                            "type": "string",
+                            "description": "Hosted catalog object identifier (e.g. 'tng50_488530')."
+                        },
+                        "galaxy_id": {
+                            "type": "string",
+                            "description": "Optional alias for object_id."
+                        },
+                        "base_url": {
+                            "type": "string",
+                            "description": "Optional hosted catalog base URL (strictly SSRF-confined to the trusted Hugging Face prefix)."
+                        },
+                        "bundle_url": {
+                            "type": "string",
+                            "description": "Optional explicit Option B CGS1 gas bundle URL (strictly SSRF-confined to the trusted Hugging Face prefix)."
+                        },
+                        "p0": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Custom 2-point sightline start coordinates [x, y, z] in kpc (requires p1)."
+                        },
+                        "p1": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Custom 2-point sightline end coordinates [x, y, z] in kpc (requires p0)."
+                        },
+                        "ray": {
+                            "type": "object",
+                            "description": "Optional full RaySpec object (origin_kpc, direction, length_kpc)."
+                        },
+                        "impact_b": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "description": "Normalized angular impact parameter b / (box/2)."
+                        },
+                        "azimuth_deg": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 360.0,
+                            "description": "Azimuthal angle of the sightline in degrees."
+                        },
+                        "inclination_deg": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 90.0,
+                            "description": "Halo viewing inclination angle in degrees (0 = face-on, 90 = edge-on)."
+                        },
+                        "num_samples": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Optional line-of-sight sample count."
+                        },
+                        "scale": {
+                            "type": "string",
+                            "description": "Optional object scale preset (ISM, CGM, ICM, IGM)."
+                        },
+                        "suite": {
+                            "type": "string",
+                            "description": "Optional simulation suite identifier."
+                        },
+                        "box_size": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "description": "Optional box size override in kpc."
+                        },
+                        "ions": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of ion IDs/names to return (defaults to all 16 ions when omitted)."
+                        },
+                        "instrument": {
+                            "type": "string",
+                            "description": "Optional instrument preset shorthand (e.g. 'COS-G130M', 'STIS-E140M', 'HIRES', 'XRISM-Resolve')."
+                        },
+                        "snr": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "description": "Optional continuum S/N shorthand override."
+                        },
+                        "synthesis": {
+                            "type": "object",
+                            "description": "Optional full SynthesisConfig object."
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional ionization model (e.g. 'cloudy', 'cie', 'pie', 'hm12', 'fg20')."
+                        },
+                        "hi_model": {
+                            "type": "string",
+                            "description": "Optional HI self-shielding model override."
+                        },
+                        "include_samples": {
+                            "type": "boolean",
+                            "description": "Whether to include per-cell sightline samples."
+                        },
+                        "include_flux_true": {
+                            "type": "boolean",
+                            "description": "Whether to include noiseless true flux arrays (default true)."
+                        },
+                        "include_flux_lsf": {
+                            "type": "boolean",
+                            "description": "Whether to include LSF-convolved flux arrays (default true)."
+                        },
+                        "include_absorbers": {
+                            "type": "boolean",
+                            "description": "Whether to run SPICE absorber extraction (default true)."
+                        },
+                        "spice": {
+                            "type": "object",
+                            "description": "Optional SPICE absorber extraction configuration."
+                        },
+                        "attribution": {
+                            "type": "object",
+                            "description": "Optional optical-depth cell attribution request."
+                        },
+                        "prefer_local": {
+                            "type": "boolean",
+                            "description": "When true, only consult the local confined SSD cache without making network requests."
+                        }
+                    },
+                    "anyOf": [
+                        { "required": ["object_id"] },
+                        { "required": ["galaxy_id"] }
+                    ]
+                }),
+            },
+            AiToolSpec {
                 name: "voigt_fit".into(),
                 title: "Voigt Profile Fit".into(),
                 category: "spectroscopy".into(),
@@ -830,7 +974,29 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "sizes": { "type": "boolean", "description": "Include disk size computation for Python/cache directories." }
+                        "sizes": { "type": "boolean", "description": "Include disk size computation for Python/cache directories." },
+                        "refresh": { "type": "boolean", "description": "When true, invalidate cached backend and toolkit status probes before inspecting managed environments." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "backends_status".into(),
+                title: "Local Backends Status".into(),
+                category: "environments".into(),
+                method: "GET".into(),
+                endpoint: "/api/backends/status".into(),
+                description: "Query local Python/native backend availability, installed astronomy packages, and execution mode overrides via GET /api/backends/status with optional bounded TTL cache bypass (?refresh=true).".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "refresh": {
+                            "type": "boolean",
+                            "description": "When true, bypass the bounded status-probe TTL cache and force a fresh backend probe (?refresh=true)."
+                        }
                     }
                 }),
             },
@@ -4613,6 +4779,11 @@ const EXECUTABLE_TOOLS: &[ExecutableToolMeta] = &[
         requires_confirmation: false,
     },
     ExecutableToolMeta {
+        name: "hosted_raycast",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
         name: "voigt_fit",
         read_only: true,
         requires_confirmation: false,
@@ -4694,6 +4865,11 @@ const EXECUTABLE_TOOLS: &[ExecutableToolMeta] = &[
     },
     ExecutableToolMeta {
         name: "envs_status",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "backends_status",
         read_only: true,
         requires_confirmation: false,
     },
@@ -5321,6 +5497,41 @@ pub async fn execute_scientific_tool(
                 (st, val)
             }
         },
+        "hosted_raycast" => {
+            let mut normalized = args.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                let has_object_id = obj
+                    .get("object_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_object_id {
+                    if let Some(gid) = obj
+                        .get("galaxy_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                    {
+                        obj.insert("object_id".to_string(), json!(gid));
+                    }
+                }
+            }
+            match serde_json::from_value::<crate::hosted_raycast::HostedRayCastRequest>(normalized) {
+                Ok(hosted_req) => {
+                    let resp = crate::hosted_raycast::hosted_raycast_handler(
+                        State(state.clone()),
+                        HeaderMap::new(),
+                        Json(hosted_req),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid hosted_raycast arguments: {err}") }),
+                ),
+            }
+        }
         "voigt_fit" => match (parse_voigt_max_components(args), build_voigt_request(args)) {
             (Err(msg), _) | (_, Err(msg)) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
             (Ok(max_components), Ok(voigt_req)) => {
@@ -5774,13 +5985,47 @@ pub async fn execute_scientific_tool(
             ),
         },
         "envs_status" => {
-            let sizes = args.get("sizes").and_then(Value::as_bool).map(u8::from);
-            let resp = crate::envs::envs_status_handler(
-                State(state.clone()),
-                Query(crate::envs::StatusQuery { sizes }),
-            )
-            .await;
-            decode_handler_response(resp).await
+            let refresh_opt = match args.get("refresh") {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err("envs_status 'refresh' must be a boolean"),
+            };
+            match refresh_opt {
+                Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+                Ok(refresh) => {
+                    if refresh {
+                        state.invalidate_status_probe_caches();
+                    }
+                    let sizes = args.get("sizes").and_then(Value::as_bool).map(u8::from);
+                    let resp = crate::envs::envs_status_handler(
+                        State(state.clone()),
+                        Query(crate::envs::StatusQuery { sizes }),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+            }
+        }
+        "backends_status" => {
+            let refresh_opt = match args.get("refresh") {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err("backends_status 'refresh' must be a boolean"),
+            };
+            match refresh_opt {
+                Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+                Ok(refresh) => {
+                    let resp = crate::backends_api::backends_status_handler(
+                        State(state.clone()),
+                        Query(crate::backends_api::BackendsStatusQuery {
+                            refresh: refresh.then(|| "true".to_string()),
+                            nocache: None,
+                        }),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+            }
         }
         "envs_action" => {
             let group = args
@@ -16100,5 +16345,381 @@ mod tests {
         );
         assert_eq!(explicit_false["upstream_executed"], false);
         assert_eq!(explicit_false["fallback_reason"], "statmorph missing");
+    }
+
+    #[tokio::test]
+    async fn test_w168d_mcp_hosted_raycast_and_status_refresh_parity() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("w168d-mcp")));
+
+        // 1. GET /api/ai/tools advertises hosted_raycast and status tools with refresh boolean schema
+        let tools_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/ai/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tools_resp.status(), StatusCode::OK);
+        let tools_body = read_json(tools_resp).await;
+        let tools = tools_body["tools"].as_array().expect("tools array");
+
+        let hosted_spec = tools
+            .iter()
+            .find(|t| t["name"] == "hosted_raycast")
+            .expect("hosted_raycast tool in /api/ai/tools");
+        assert_eq!(hosted_spec["method"], "POST");
+        assert_eq!(hosted_spec["endpoint"], "/api/hosted/raycast");
+        assert_eq!(hosted_spec["read_only"], true);
+        assert_eq!(hosted_spec["requires_confirmation"], false);
+        assert_eq!(hosted_spec["executable"], true);
+        let hosted_props = &hosted_spec["input_schema"]["properties"];
+        assert_eq!(hosted_props["object_id"]["type"], "string");
+        assert_eq!(hosted_props["galaxy_id"]["type"], "string");
+        assert_eq!(hosted_props["base_url"]["type"], "string");
+        assert_eq!(hosted_props["bundle_url"]["type"], "string");
+        assert_eq!(hosted_props["p0"]["type"], "array");
+        assert_eq!(hosted_props["p1"]["type"], "array");
+        assert_eq!(hosted_props["impact_b"]["type"], "number");
+        assert_eq!(hosted_props["ions"]["type"], "array");
+        assert_eq!(hosted_props["prefer_local"]["type"], "boolean");
+
+        for status_tool in ["backends_status", "envs_status", "toolkit_status"] {
+            let spec = tools
+                .iter()
+                .find(|t| t["name"] == status_tool)
+                .unwrap_or_else(|| panic!("missing {status_tool} in /api/ai/tools"));
+            assert_eq!(spec["executable"], true);
+            assert_eq!(
+                spec["input_schema"]["properties"]["refresh"]["type"], "boolean",
+                "{status_tool} must expose optional refresh: boolean"
+            );
+        }
+
+        // 2. hosted_raycast offline prefer_local=true returns structured HostedRayCastUnavailable
+        let offline_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "hosted_raycast",
+                            "arguments": {
+                                "object_id": "tng50_uncached_w168d",
+                                "impact_b": 0.25,
+                                "ions": ["HI", "OVI"],
+                                "prefer_local": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(offline_resp.status(), StatusCode::NOT_FOUND);
+        let offline_body = read_json(offline_resp).await;
+        assert_eq!(offline_body["ok"], false);
+        assert_eq!(offline_body["tool"], "hosted_raycast");
+        assert_eq!(offline_body["result"]["available"], false);
+        assert_eq!(
+            offline_body["result"]["source"],
+            "hosted_option_b_unavailable"
+        );
+        assert_eq!(offline_body["result"]["object_id"], "tng50_uncached_w168d");
+        assert!(offline_body["result"]["fallback_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(offline_body["result"]["checked_urls"]
+            .as_array()
+            .is_some_and(|u| !u.is_empty()));
+
+        // 3. hosted_raycast supports galaxy_id alias
+        let alias_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "hosted_raycast",
+                            "arguments": {
+                                "galaxy_id": "tng50_alias_w168d",
+                                "p0": [-50.0, 20.0, -50.0],
+                                "p1": [50.0, 20.0, 50.0],
+                                "prefer_local": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_resp.status(), StatusCode::NOT_FOUND);
+        let alias_body = read_json(alias_resp).await;
+        assert_eq!(alias_body["result"]["available"], false);
+        assert_eq!(alias_body["result"]["object_id"], "tng50_alias_w168d");
+
+        // 4. hosted_raycast rejects untrusted SSRF bundle_url with 400 and confines untrusted base_url
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://evil.example.com/gas.cgs1",
+        ] {
+            let ssrf_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "tool": "hosted_raycast",
+                                "arguments": {
+                                    "object_id": "tng50_488530",
+                                    "bundle_url": bad_url,
+                                    "prefer_local": true
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                ssrf_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 SSRF rejection for bundle_url={bad_url}"
+            );
+            let ssrf_body = read_json(ssrf_resp).await;
+            assert_eq!(ssrf_body["ok"], false);
+            assert!(ssrf_body["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()));
+        }
+
+        let untrusted_base_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "hosted_raycast",
+                            "arguments": {
+                                "object_id": "tng50_488530",
+                                "base_url": "https://evil.example.com/catalog",
+                                "prefer_local": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untrusted_base_resp.status(), StatusCode::NOT_FOUND);
+        let untrusted_base_body = read_json(untrusted_base_resp).await;
+        let checked = untrusted_base_body["result"]["checked_urls"]
+            .as_array()
+            .expect("checked_urls");
+        assert!(
+            checked
+                .iter()
+                .all(|u| !u.as_str().unwrap_or("").contains("evil.example.com")),
+            "untrusted base_url must never enter checked_urls: {checked:?}"
+        );
+
+        // 5. hosted_raycast rejects missing object_id/galaxy_id
+        let missing_id = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "hosted_raycast",
+                            "arguments": { "prefer_local": true }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_id.status(), StatusCode::BAD_REQUEST);
+
+        // 6. backends_status caches probes by default and bypasses TTL cache on refresh=true
+        let b1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "backends_status", "arguments": {} }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b1.status(), StatusCode::OK);
+        let b1_body = read_json(b1).await;
+        assert_eq!(b1_body["ok"], true);
+        assert_eq!(b1_body["result"]["probe_cached"], false);
+
+        let b2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "backends_status", "arguments": { "refresh": false } })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b2.status(), StatusCode::OK);
+        let b2_body = read_json(b2).await;
+        assert_eq!(b2_body["ok"], true);
+        assert_eq!(b2_body["result"]["probe_cached"], true);
+
+        let b3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "backends_status", "arguments": { "refresh": true } })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b3.status(), StatusCode::OK);
+        let b3_body = read_json(b3).await;
+        assert_eq!(b3_body["ok"], true);
+        assert_eq!(b3_body["result"]["probe_cached"], false);
+
+        let bad_b_refresh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "backends_status", "arguments": { "refresh": "yes" } })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_b_refresh.status(), StatusCode::BAD_REQUEST);
+
+        // 7. envs_status accepts refresh=true (and rejects non-boolean refresh)
+        let e_refresh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "envs_status", "arguments": { "refresh": true } })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(e_refresh.status(), StatusCode::OK);
+        let e_refresh_body = read_json(e_refresh).await;
+        assert_eq!(e_refresh_body["ok"], true);
+
+        let bad_e_refresh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "envs_status", "arguments": { "refresh": 123 } })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_e_refresh.status(), StatusCode::BAD_REQUEST);
+
+        // 8. toolkit_status works with refresh=false (cached) and refresh=true (fresh probe)
+        let tk_cached = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_status",
+                            "arguments": { "toolkit_id": "pyigm", "refresh": false }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tk_cached.status(), StatusCode::OK);
+        let tk_cached_body = read_json(tk_cached).await;
+        assert_eq!(tk_cached_body["ok"], true);
+
+        let tk_fresh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_status",
+                            "arguments": { "toolkit_id": "pyigm", "refresh": true }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tk_fresh.status(), StatusCode::OK);
+        let tk_fresh_body = read_json(tk_fresh).await;
+        assert_eq!(tk_fresh_body["ok"], true);
     }
 }
