@@ -40,8 +40,17 @@ type BackendsStatusListener = (payload: BackendsStatusPayload | null) => void;
 
 let cachedPayload: BackendsStatusPayload | null = null;
 let cachedAtMs = 0;
+let lastProbeReachable: boolean | null = null;
 let inflightFetch: Promise<BackendsStatusPayload | null> | null = null;
 const listeners = new Set<BackendsStatusListener>();
+
+/**
+ * Returns whether the most recent `/api/backends/status` probe reached the
+ * backend (`true`), failed/timed out (`false`), or has not yet run (`null`).
+ */
+export function isBackendsStatusReachable(): boolean | null {
+  return lastProbeReachable;
+}
 
 function emitStatusChange(): void {
   for (const fn of listeners) {
@@ -338,19 +347,27 @@ export async function fetchBackendsStatus(
   const base = opts.apiBase ?? API_BASE;
   const url = opts.force ? `${base}/api/backends/status?refresh=1` : `${base}/api/backends/status`;
 
+  const markUnreachable = (): BackendsStatusPayload | null => {
+    const changed = lastProbeReachable !== false;
+    lastProbeReachable = false;
+    if (changed) emitStatusChange();
+    return cachedPayload;
+  };
+
   let req: Promise<BackendsStatusPayload | null> | null = null;
   req = (async (): Promise<BackendsStatusPayload | null> => {
     try {
       const resp = await fetcher(url);
-      if (!resp.ok) return cachedPayload;
+      if (!resp.ok) return markUnreachable();
       const data = (await resp.json()) as BackendsStatusPayload;
-      if (!data || !Array.isArray(data.packages)) return cachedPayload;
+      if (!data || !Array.isArray(data.packages)) return markUnreachable();
       cachedPayload = cloneBackendsStatusPayload(data);
       cachedAtMs = Date.now();
+      lastProbeReachable = true;
       emitStatusChange();
       return cachedPayload;
     } catch {
-      return cachedPayload;
+      return markUnreachable();
     } finally {
       if (inflightFetch === req) {
         inflightFetch = null;
@@ -368,6 +385,7 @@ export async function fetchBackendsStatus(
 export function resetBackendsStatusCacheForTests(): void {
   cachedPayload = null;
   cachedAtMs = 0;
+  lastProbeReachable = null;
   inflightFetch = null;
   listeners.clear();
 }

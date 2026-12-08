@@ -1,4 +1,5 @@
 import '../styles/fits-workspace-tactile.css';
+import { sanitizeErrorMessage } from './ErrorBoundary';
 import { hashSeed } from '../utils/sharedHelpers';
 import {
   API_BASE,
@@ -767,6 +768,83 @@ function ensureFitsWorkspaceStyles(): void {
       pointer-events: auto;
       transition: opacity 140ms ease;
     }
+    .cgs-fits-empty-state {
+      position: absolute;
+      inset: 16px;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 20px;
+      text-align: center;
+      pointer-events: auto;
+    }
+    .cgs-fits-empty-state[hidden] {
+      display: none !important;
+    }
+    .cgs-fits-empty-card {
+      max-width: 440px;
+      padding: 18px 20px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.28));
+      background: var(--bg-surface, #171a21);
+      color: var(--text-primary, #f3f4f6);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    }
+    .cgs-fits-empty-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary, #f3f4f6);
+    }
+    .cgs-fits-empty-desc {
+      margin: 0;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--text-secondary, #cbd5e1);
+    }
+    .cgs-fits-empty-actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .cgs-fits-empty-btn {
+      min-height: 28px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.35));
+      background: var(--bg-surface-2, #1f2430);
+      color: var(--text-primary, #f3f4f6);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .cgs-fits-empty-btn:hover {
+      background: var(--bg-hover, #2a3140);
+    }
+    .cgs-fits-empty-btn.is-primary {
+      background: #1d5fa3;
+      border-color: #1d5fa3;
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .cgs-fits-empty-btn.is-primary:hover {
+      background: #174d85;
+    }
+    .cgs-fits-empty-btn:focus-visible {
+      outline: 2px solid var(--accent, #38bdf8);
+      outline-offset: 2px;
+    }
     @media (max-width: 1320px) {
       .cgs-fits-header {
         padding: 5px 10px;
@@ -957,6 +1035,10 @@ export class FitsWorkspace {
   private sliceOffsetLabelEl!: HTMLElement;
   private sliceOffsetSliderEl!: HTMLInputElement;
   private fileInputEl!: HTMLInputElement;
+  private emptyStateEl!: HTMLElement;
+  private emptyTitleEl!: HTMLElement;
+  private emptyDescEl!: HTMLElement;
+  private emptySwitchNhBtn!: HTMLButtonElement;
   private ytMode: Volume2DDisplayMode = 'column';
   private ytModePinnedByUser = false;
   private sliceOffsetFrac = 0.5;
@@ -1232,7 +1314,18 @@ export class FitsWorkspace {
             <span class="cgs-computing-dot" aria-hidden="true"></span>
             <span data-slot="fits-computing-text">Computing…</span>
           </div>
-          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
+          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" tabindex="0" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
+          <div class="cgs-fits-empty-state" data-slot="fits-empty-state" role="status" aria-live="polite" hidden>
+            <div class="cgs-fits-empty-card">
+              <p class="cgs-fits-empty-title" data-slot="fits-empty-title">No 2D map available</p>
+              <p class="cgs-fits-empty-desc" data-slot="fits-empty-desc">Load a local FITS image or HDF5 snapshot, or switch to a supported field.</p>
+              <div class="cgs-fits-empty-actions">
+                <button type="button" class="cgs-fits-empty-btn is-primary" data-action="empty-open-fits">Open Local FITS</button>
+                <button type="button" class="cgs-fits-empty-btn" data-action="empty-switch-nh">Switch to nH</button>
+                <button type="button" class="cgs-fits-empty-btn" data-action="empty-retry">Retry</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     `;
@@ -1253,6 +1346,29 @@ export class FitsWorkspace {
     this.sliceOffsetSliderEl = this.el.querySelector('[data-slot="slice-offset-slider"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
     this.canvasEl = this.el.querySelector('[data-slot="fits-canvas"]')!;
+    this.emptyStateEl = this.el.querySelector('[data-slot="fits-empty-state"]')!;
+    this.emptyTitleEl = this.el.querySelector('[data-slot="fits-empty-title"]')!;
+    this.emptyDescEl = this.el.querySelector('[data-slot="fits-empty-desc"]')!;
+    this.emptySwitchNhBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-switch-nh"]')!;
+
+    this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-open-fits"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.fileInputEl.click();
+    });
+    this.emptySwitchNhBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      const res = this.syncCtrl.setField('nH');
+      if (res.returnedFromFits) {
+        this.loadedFits = null;
+        this.opts.onFitsChange?.(null);
+      }
+      this.syncToolbarUi();
+      this.refreshFromActiveObject();
+    });
+    this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-retry"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.refreshFromActiveObject();
+    });
 
     const headerEl = this.el.querySelector('.cgs-fits-header')!;
     const bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
@@ -1266,7 +1382,7 @@ export class FitsWorkspace {
       this.canvasEl,
       (w, h) => this.computeMapRect(w, h),
       undefined,
-      undefined,
+      () => this.canvasEl.focus?.({ preventScroll: true }),
       (w, h) => this.computeViewMapRectForCanvas(w, h),
     );
     this.detachViewport = this.attachViewportGestures();
@@ -1909,7 +2025,7 @@ export class FitsWorkspace {
       a.remove();
       this.opts.onNotify?.('Exported 2x HiDPI 2D Map PNG', filename);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err, 'Unable to export PNG.');
       this.opts.onNotify?.('PNG export failed', msg);
     }
   }
@@ -1993,10 +2109,30 @@ export class FitsWorkspace {
       return true;
     } catch (err) {
       if (this.destroyed || loadGen !== this.fetchGen) return false;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err, 'Unable to parse FITS file.');
       this.opts.onNotify?.('Failed to read FITS file', msg);
       return false;
     }
+  }
+
+  /** Undo the last 2D aperture or region edit. */
+  undoAperture(): boolean {
+    return this.inspector.undoRegion();
+  }
+
+  /** Redo the last undone 2D aperture or region edit. */
+  redoAperture(): boolean {
+    return this.inspector.redoRegion();
+  }
+
+  /** Delete the currently selected 2D aperture or region. */
+  deleteSelectedAperture(): boolean {
+    return this.inspector.deleteActiveRegion();
+  }
+
+  /** Clear all drawn 2D apertures and regions (undoable). */
+  clearApertures(): void {
+    this.inspector.clearRegions();
   }
 
   loadDs9RegionsText(text: string, label: string): boolean {
@@ -2024,7 +2160,7 @@ export class FitsWorkspace {
       return this.loadDs9RegionsText(text, file.name);
     } catch (err) {
       if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err, 'Unable to parse DS9 region file.');
       this.opts.onNotify?.('Failed to read DS9 region file', msg);
       return false;
     }
@@ -2168,6 +2304,7 @@ export class FitsWorkspace {
 
     const onPointerDown = (ev: PointerEvent) => {
       if (!this.currentMap) return;
+      if (ev.defaultPrevented || this.inspector.isInteractingWithRegion()) return;
       const { rect, x, y } = getLocalPos(ev);
       if (rect.width <= 0 || rect.height <= 0) return;
       const mapRect = this.computeMapRect(rect.width, rect.height);
@@ -3142,6 +3279,13 @@ export class FitsWorkspace {
     this.noMapText = `No ${fieldLabel} map for this object`;
     this.titleEl.textContent = `${obj.name} | ${fieldLabel}`;
     this.metaEl.textContent = '';
+    if (this.emptyStateEl) {
+      this.emptyTitleEl.textContent = `No ${fieldLabel} map for ${obj.name}`;
+      this.emptyDescEl.textContent =
+        'This field requires a loaded local HDF5 snapshot or FITS image. Open a local FITS file, switch to a supported field, or retry.';
+      this.emptySwitchNhBtn.hidden = this.syncCtrl.getSnapshot().field === 'nH';
+      this.emptyStateEl.hidden = false;
+    }
     this.syncToolbarUi();
     this.inspector.onMapDataUpdated();
     if (this.active) this.redrawCanvas();
@@ -3149,6 +3293,9 @@ export class FitsWorkspace {
 
   private setActiveMap(next: Map2DDescriptor): void {
     this.noMapText = null;
+    if (this.emptyStateEl) {
+      this.emptyStateEl.hidden = true;
+    }
     if (this.currentMap && this.currentMapReal && this.currentMap.label !== next.label) {
       this.referenceMap = this.currentMap;
     }

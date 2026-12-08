@@ -279,6 +279,10 @@ pub struct VpfitRequest {
     pub allow_empty_components: bool,
     #[serde(default)]
     pub observed_spectra: Option<Vec<VpfitObservedIon>>,
+    /// When `true`, attempt to execute a locally installed compiled `vpfit` binary (`VPFIT_EXE` or `PATH`)
+    /// in an isolated temp directory on the generated `vpfit.f26` deck.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 fn default_preset() -> String {
@@ -313,6 +317,7 @@ impl Default for VpfitRequest {
             components: Vec::new(),
             allow_empty_components: false,
             observed_spectra: None,
+            prefer_upstream: false,
         }
     }
 }
@@ -397,6 +402,26 @@ pub struct VpfitResult {
     pub presets: Vec<VpfitPresetSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Execution provenance mode (`"analytical_preview"` or `"upstream"`).
+    #[serde(default = "default_vpfit_engine_mode")]
+    pub engine_mode: String,
+    /// Path-free human-readable engine label.
+    #[serde(default = "default_vpfit_engine_used")]
+    pub engine_used: String,
+    /// `true` iff a real local compiled VPFIT binary executed and produced parseable outputs.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Optional provenance / fallback explanation (never contains raw host paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_note: Option<String>,
+}
+
+fn default_vpfit_engine_mode() -> String {
+    "analytical_preview".to_string()
+}
+
+fn default_vpfit_engine_used() -> String {
+    "Analytical Preview (cgs-core::vpfit_toolkit)".to_string()
 }
 
 /// Built-in scientifically realistic multi-ion absorber presets.
@@ -1686,7 +1711,348 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
         bibtex,
         presets,
         warnings,
+        engine_mode: default_vpfit_engine_mode(),
+        engine_used: default_vpfit_engine_used(),
+        upstream_executed: false,
+        upstream_note: None,
     })
+}
+
+/// Default bounded wall-clock timeout for local compiled VPFIT execution.
+pub const LOCAL_VPFIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCAL_VPFIT_MAX_STDOUT_BYTES: usize = 512 * 1024;
+const LOCAL_VPFIT_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Resolve a locally installed compiled VPFIT binary via `VPFIT_EXE` or `PATH`
+/// (rejecting directories and non-executable files).
+pub fn resolve_vpfit_binary() -> Option<std::path::PathBuf> {
+    crate::subprocess_probe::probe_external_binary(Some("VPFIT_EXE"), &["vpfit", "vpfit12"])
+}
+
+fn parse_vpfit_numeric_token(tok: &str) -> Option<f64> {
+    let trimmed = tok
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val = trimmed.parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+#[derive(Debug, Clone)]
+struct ParsedVpfitRow {
+    ion: String,
+    z_abs: f64,
+    b_kms: f64,
+    log10_n_cm2: f64,
+}
+
+#[derive(Debug, Default)]
+struct ParsedVpfitOutput {
+    components: Vec<ParsedVpfitRow>,
+    chi2: Option<f64>,
+    chi2_red: Option<f64>,
+}
+
+fn extract_labeled_f64(line: &str, labels: &[&str]) -> Option<f64> {
+    let lower = line.to_ascii_lowercase();
+    for label in labels {
+        if let Some(idx) = lower.find(label) {
+            let rest = &line[idx + label.len()..];
+            let cleaned = rest.trim_start_matches(|c: char| {
+                c.is_ascii_whitespace() || c == '=' || c == ':'
+            });
+            if let Some(tok) = cleaned.split_whitespace().next() {
+                let tok = tok.trim_end_matches([',', ';', ')']);
+                if let Ok(v) = tok.parse::<f64>() {
+                    if v.is_finite() && v >= 0.0 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_vpfit_text_output(text: &str) -> ParsedVpfitOutput {
+    let mut parsed = ParsedVpfitOutput::default();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed == "%%" {
+            continue;
+        }
+        if let Some(v) = extract_labeled_f64(
+            trimmed,
+            &["chi2_nu", "reduced chisq", "reduced chi2", "chi^2/dof"],
+        ) {
+            parsed.chi2_red = Some(v);
+        }
+        if let Some(v) = extract_labeled_f64(trimmed, &["chisq", "chi^2", "chi2"]) {
+            if parsed.chi2.is_none() {
+                parsed.chi2 = Some(v);
+            }
+        }
+        // Strip inline `!` comment before checking for fort.26 component rows
+        let code_part = trimmed.split('!').next().unwrap_or("").trim();
+        if code_part.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = code_part.split_whitespace().collect();
+        if cols.len() >= 6 {
+            let ion_tok = cols[0];
+            if ion_tok.eq_ignore_ascii_case("T") || ion_tok.starts_with('*') {
+                continue;
+            }
+            if let Some(ion_spec) = lookup_vpfit_ion(ion_tok) {
+                if let (Some(z_abs), Some(b_kms), Some(log10_n)) = (
+                    parse_vpfit_numeric_token(cols[1]),
+                    parse_vpfit_numeric_token(cols[3]),
+                    parse_vpfit_numeric_token(cols[5]),
+                ) {
+                    if z_abs >= 0.0
+                        && b_kms > 0.0
+                        && b_kms <= 500.0
+                        && (5.0..=25.0).contains(&log10_n)
+                    {
+                        parsed.components.push(ParsedVpfitRow {
+                            ion: ion_spec.ion_id,
+                            z_abs,
+                            b_kms,
+                            log10_n_cm2: log10_n,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    parsed
+}
+
+/// Execute a locally installed compiled VPFIT binary in an isolated temp directory on
+/// `res.vpfit_f26` with a bounded wall-clock timeout and parse `fort.26` / stdout outputs.
+///
+/// Updates `res` in place on success and returns `Ok(())`; on failure leaves analytical preview
+/// physics intact, records an honest path-free `upstream_note`, and returns `Err(reason)`.
+pub fn execute_local_vpfit_binary(
+    bin_path: &std::path::Path,
+    res: &mut VpfitResult,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let bin_label = crate::subprocess_probe::path_free_binary_label(bin_path, "vpfit");
+    let tmp_dir = crate::subprocess_probe::IsolatedTempDir::create("halosight_vpfit_run")
+        .map_err(|e| format!("Could not create isolated temp workspace for local VPFIT ({e})"))?;
+
+    // Write sanitized fort.26 deck (ensure no NUL bytes)
+    let safe_deck = res.vpfit_f26.replace('\0', "");
+    let deck_path = tmp_dir.path().join("vpfit.f26");
+    std::fs::write(&deck_path, &safe_deck)
+        .map_err(|e| format!("Could not write vpfit.f26 in temp workspace ({e})"))?;
+
+    // Write per-ion ASCII spectra (<ion>_spec.dat: wavelength_A flux_obs flux_err)
+    for sp in &res.ion_spectra {
+        let safe_ion: String = sp
+            .ion
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if safe_ion.is_empty() {
+            continue;
+        }
+        let mut buf = String::with_capacity(sp.vel_kms.len() * 32);
+        for ((&v, &f), &e) in sp
+            .vel_kms
+            .iter()
+            .zip(sp.flux_obs.iter())
+            .zip(sp.flux_err.iter())
+        {
+            let lam_obs = sp.lambda_rest_a * (1.0 + res.z_sys) * (1.0 + v / C_KMS);
+            let _ = writeln!(buf, "{lam_obs:.6} {f:.6} {e:.6}");
+        }
+        let _ = std::fs::write(tmp_dir.path().join(format!("{safe_ion}_spec.dat")), buf);
+    }
+
+    let mut cmd = std::process::Command::new(bin_path);
+    cmd.current_dir(tmp_dir.path());
+    let deadline = std::time::Instant::now() + timeout;
+    let output = crate::subprocess_probe::run_bounded_command_until_with_stdin(
+        &mut cmd,
+        Some(safe_deck.into_bytes()),
+        deadline,
+        LOCAL_VPFIT_MAX_STDOUT_BYTES,
+        LOCAL_VPFIT_MAX_STDERR_BYTES,
+    )
+    .map_err(|err| match err {
+        crate::subprocess_probe::BoundedProbeError::Timeout => {
+            let msg = format!(
+                "Local VPFIT binary ('{bin_label}') timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs()
+            );
+            res.upstream_note = Some(msg.clone());
+            msg
+        }
+        crate::subprocess_probe::BoundedProbeError::Spawn(e) => {
+            let msg = format!(
+                "Failed to spawn local VPFIT binary ('{bin_label}'): {e}; showing Analytical Preview."
+            );
+            res.upstream_note = Some(msg.clone());
+            msg
+        }
+        crate::subprocess_probe::BoundedProbeError::Io(e) => {
+            let msg = format!(
+                "I/O error while reading local VPFIT binary ('{bin_label}') output: {e}; showing Analytical Preview."
+            );
+            res.upstream_note = Some(msg.clone());
+            msg
+        }
+    })?;
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let msg = format!(
+            "Local VPFIT binary ('{bin_label}') exited with status {code}; showing Analytical Preview."
+        );
+        res.upstream_note = Some(msg.clone());
+        return Err(msg);
+    }
+
+    // Prefer fort.26 written by VPFIT in the working directory; also inspect vpfit.f26.out and stdout.
+    let mut combined_text = String::new();
+    for fname in ["fort.26", "vpfit.f26.out"] {
+        if let Ok(content) = std::fs::read_to_string(tmp_dir.path().join(fname)) {
+            combined_text.push_str(&content);
+            combined_text.push('\n');
+        }
+    }
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    combined_text.push_str(&stdout_str);
+
+    let parsed = parse_vpfit_text_output(&combined_text);
+    let mut updated_components = false;
+
+    if !parsed.components.is_empty() {
+        let mut ion_cursors: BTreeMap<String, usize> = BTreeMap::new();
+        for row in &parsed.components {
+            let cursor = ion_cursors.entry(row.ion.clone()).or_insert(0);
+            if let Some((idx, comp)) = res
+                .resolved_components
+                .iter_mut()
+                .enumerate()
+                .skip(*cursor)
+                .find(|(_, c)| c.ion == row.ion)
+            {
+                comp.z_abs = row.z_abs;
+                comp.v_kms = C_KMS * (row.z_abs - res.z_sys) / (1.0 + res.z_sys);
+                comp.b_total_kms = row.b_kms;
+                comp.log10_n_cm2 = row.log10_n_cm2;
+                *cursor = idx + 1;
+                updated_components = true;
+            }
+        }
+    }
+
+    let mut applied_any = updated_components;
+
+    // Re-evaluate per-ion spectral models, residuals, and equivalent widths from the fitted components
+    if updated_components {
+        let mut recomputed_chi2 = 0.0_f64;
+        for sp in &mut res.ion_spectra {
+            if let Some(ion_spec) = lookup_vpfit_ion(&sp.ion) {
+                let comps: Vec<&VpfitResolvedComponent> = res
+                    .resolved_components
+                    .iter()
+                    .filter(|c| c.ion == ion_spec.ion_id)
+                    .collect();
+                let flux_model =
+                    synthesize_ion_flux(&sp.vel_kms, &ion_spec, &comps, res.resolving_power);
+                let mut ion_chi2 = 0.0_f64;
+                let mut residuals_sigma = Vec::with_capacity(flux_model.len());
+                for ((&fo, &fe), &fm) in sp
+                    .flux_obs
+                    .iter()
+                    .zip(sp.flux_err.iter())
+                    .zip(flux_model.iter())
+                {
+                    let r = if fe > 0.0 { (fo - fm) / fe } else { 0.0 };
+                    ion_chi2 += r * r;
+                    residuals_sigma.push(r);
+                }
+                let n_pix = sp.vel_kms.len();
+                let mut ew_kms = 0.0_f64;
+                for i in 1..n_pix {
+                    let dv = (sp.vel_kms[i] - sp.vel_kms[i - 1]).abs();
+                    let a0 = (1.0 - flux_model[i - 1]).clamp(-0.5, 1.5);
+                    let a1 = (1.0 - flux_model[i]).clamp(-0.5, 1.5);
+                    ew_kms += 0.5 * (a0 + a1) * dv;
+                }
+                sp.flux_model = flux_model;
+                sp.residuals_sigma = residuals_sigma;
+                sp.chi2 = ion_chi2;
+                sp.chi2_red = if n_pix > 0 {
+                    ion_chi2 / (n_pix as f64)
+                } else {
+                    0.0
+                };
+                sp.rms_sigma = if n_pix > 0 {
+                    (ion_chi2 / (n_pix as f64)).sqrt()
+                } else {
+                    0.0
+                };
+                sp.ew_rest_ma = (sp.lambda_rest_a / C_KMS) * ew_kms * 1000.0;
+                recomputed_chi2 += ion_chi2;
+            }
+        }
+        res.chi2 = recomputed_chi2;
+        res.chi2_red = recomputed_chi2 / (res.dof.max(1) as f64);
+    }
+
+    if let Some(chi2) = parsed.chi2 {
+        res.chi2 = chi2;
+        res.chi2_red = chi2 / (res.dof.max(1) as f64);
+        applied_any = true;
+    }
+    if let Some(chi2_red) = parsed.chi2_red {
+        res.chi2_red = chi2_red;
+        applied_any = true;
+    }
+
+    if !applied_any {
+        let msg = format!(
+            "Local VPFIT binary ('{bin_label}') exited 0 without parseable fort.26 or chi^2 outputs; showing Analytical Preview."
+        );
+        res.upstream_note = Some(msg.clone());
+        return Err(msg);
+    }
+
+    res.rms_sigma = if res.n_data > 0 {
+        (res.chi2 / (res.n_data as f64)).sqrt()
+    } else {
+        0.0
+    };
+    res.aic = res.chi2 + 2.0 * (res.n_free_params as f64);
+    res.bic = res.chi2 + (res.n_free_params as f64) * (res.n_data.max(1) as f64).ln();
+
+    if let Ok(updated_f26) = format_vpfit_f26(
+        res.z_sys,
+        res.resolving_power,
+        &res.tie_groups,
+        &res.resolved_components,
+        res.chi2_red,
+    ) {
+        res.vpfit_f26 = updated_f26;
+    }
+    res.engine_mode = "upstream".to_string();
+    res.engine_used = format!("upstream_vpfit ({bin_label})");
+    res.upstream_executed = true;
+    res.upstream_note = Some(format!(
+        "Executed real local compiled VPFIT binary ('{bin_label}') on vpfit.f26 in an isolated temp workspace and parsed fitted outputs."
+    ));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2612,5 +2978,79 @@ mod tests {
             "Expected underdetermined dof warning, got: {:?}",
             underdet_res.warnings
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_local_vpfit_binary_parses_fort26_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock_dir =
+            crate::subprocess_probe::IsolatedTempDir::create("cgs_vpfit_mock_bin").unwrap();
+        let ok_bin = mock_dir.path().join("vpfit12");
+        std::fs::write(
+            &ok_bin,
+            r#"#!/bin/sh
+set -e
+# Verify isolated temp workspace has vpfit.f26 and HI_spec.dat
+test -f vpfit.f26
+test -f HI_spec.dat
+# Drain stdin (vpfit.f26)
+cat >/dev/null
+cat > fort.26 <<'EOF'
+! VPFIT 12.4 fitted output
+! chi2_nu = 1.042
+%%
+HI     0.2249100a 0.000005 18.250A 0.200 15.1250 0.0150
+CIV    0.2249100a 0.000005 11.420A 0.180 14.0850 0.0120
+%%
+EOF
+echo "Chisq = 124.50  dof = 120  reduced chisq = 1.042"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut res = evaluate_vpfit_studio(&VpfitRequest::default()).unwrap();
+        assert_eq!(res.engine_mode, "analytical_preview");
+        assert!(!res.upstream_executed);
+
+        execute_local_vpfit_binary(&ok_bin, &mut res, std::time::Duration::from_secs(5))
+            .expect("mock vpfit should succeed");
+        assert_eq!(res.engine_mode, "upstream");
+        assert_eq!(res.engine_used, "upstream_vpfit (vpfit12)");
+        assert!(res.upstream_executed);
+        assert!((res.chi2 - 124.50).abs() < 1e-6);
+        assert!((res.chi2_red - 1.042).abs() < 1e-6);
+        let hi_comp = res
+            .resolved_components
+            .iter()
+            .find(|c| c.ion == "HI")
+            .unwrap();
+        assert!((hi_comp.z_abs - 0.2249100).abs() < 1e-7);
+        assert!((hi_comp.b_total_kms - 18.250).abs() < 1e-3);
+        assert!((hi_comp.log10_n_cm2 - 15.1250).abs() < 1e-4);
+        assert!(
+            !res.upstream_note
+                .as_deref()
+                .unwrap_or("")
+                .contains(mock_dir.path().to_str().unwrap()),
+            "upstream_note must never leak raw host paths"
+        );
+
+        // Verify timeout enforcement kills hung binary and leaves analytical preview intact
+        let hang_bin = mock_dir.path().join("vpfit_hang");
+        std::fs::write(&hang_bin, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut res_hang = evaluate_vpfit_studio(&VpfitRequest::default()).unwrap();
+        let err = execute_local_vpfit_binary(
+            &hang_bin,
+            &mut res_hang,
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("hung vpfit binary must time out");
+        assert!(err.contains("timed out"));
+        assert!(!res_hang.upstream_executed);
+        assert_eq!(res_hang.engine_mode, "analytical_preview");
     }
 }

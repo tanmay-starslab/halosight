@@ -18,6 +18,7 @@ function ensureSpectraInspectorStyles(): Promise<boolean> {
   return spectraInspectorCssPromise;
 }
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { sanitizeErrorMessage } from './ErrorBoundary';
 import { isTrustedViewportKeydownMessage, isTrustedViewportRayMessage } from '../lib/mainLifecycleGuards';
 import {
   buildLutClampNotice,
@@ -3993,6 +3994,7 @@ export class SpectraPane {
         <div class="spectra-retry-bar" data-spectra-retry-bar role="alert" hidden>
           <span data-slot="spectra-retry-msg">Unable to refresh sightline spectra.</span>
           <button type="button" class="mini-pill-btn" data-spectra-retry>Retry</button>
+          <button type="button" class="mini-pill-btn" data-spectra-retry-dismiss aria-label="Dismiss spectra error">Dismiss</button>
         </div>
         <div class="cgs-loading-hairline" data-slot="spectra-loading-hairline" hidden aria-hidden="true"></div>
         <div class="cgs-computing-pill" data-slot="spectra-computing-pill" role="status" aria-live="polite" hidden>
@@ -4354,6 +4356,10 @@ export class SpectraPane {
       this.retryBarEl.hidden = true;
       uisfx.play('ray');
       void this.castRay();
+    });
+    this.el.querySelector<HTMLButtonElement>('[data-spectra-retry-dismiss]')?.addEventListener('click', () => {
+      this.retryBarEl.hidden = true;
+      uisfx.play('select');
     });
 
     // Keyboard velocity-cursor probing when spectra canvas is focused (ArrowLeft/Right, Shift+Arrows, Enter)
@@ -5672,10 +5678,17 @@ export class SpectraPane {
     let fitHtml = '';
     if (st.spectraControls.showFitComponents) {
       const fit = this.fitShown.get(spec.ionId);
+      const isExternalSalsaNoiseless =
+        this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null;
+      const fitKey = fitCacheKey(this.fitInputFor(spec, st));
       // SALSA spectra are noiseless flux_lsf with no stated R or noise: nothing honest to fit against.
-      const failed = this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null
+      const failed = isExternalSalsaNoiseless
         ? 'SALSA spectra carry no noise or resolving power to fit against'
-        : this.fitFailed.get(fitCacheKey(this.fitInputFor(spec, st)));
+        : this.fitFailed.get(fitKey);
+      const retryFitBtn =
+        failed && !isExternalSalsaNoiseless
+          ? '<button type="button" class="icon-btn-flat" data-action="retry-fit" style="height:24px;padding:0 8px;font-size:10px;">Retry fit</button>'
+          : '';
       const body = fit
         ? fit.nComp === 0
           ? '<span>no significant absorption (one component lowers the BIC by less than 6)</span>'
@@ -5683,7 +5696,7 @@ export class SpectraPane {
               .map((c) => `<span class="spectra-fit-chip" style="padding:1px 6px;border-radius:4px;background:var(--bg-surface-2);border:1px solid var(--border-hairline);white-space:nowrap;">${escapeHtml(formatFitComponent(c))}</span>`)
               .join('')
         : failed
-          ? `<span style="color:var(--text-muted);">fit unavailable: ${escapeHtml(failed)}</span>`
+          ? `<span style="color:var(--text-secondary);">fit unavailable: ${escapeHtml(failed)}</span>${retryFitBtn}`
           : '<span style="color:var(--text-muted);">fitting…</span>';
       const head = fit
         ? `Fit: ${fit.nComp} ${fit.nComp === 1 ? 'comp' : 'comps'}, χ²<sub>ν</sub> ${fit.chi2nu.toFixed(2)}`
@@ -5751,6 +5764,16 @@ export class SpectraPane {
     this.inspectorEl.querySelector('[data-action="fit-csv"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.exportFitsCsv();
+    });
+
+    this.inspectorEl.querySelector('[data-action="retry-fit"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const currentSt = store.get();
+      const key = fitCacheKey(this.fitInputFor(spec, currentSt));
+      this.fitFailed.delete(key);
+      uisfx.play('select');
+      this.draw();
+      this.syncInspector();
     });
 
     this.inspectorEl.querySelector('[data-action="close-inspector"]')?.addEventListener('click', (e) => {
@@ -7363,7 +7386,7 @@ export class SpectraPane {
       const r = done[i];
       if (r.status === 'fulfilled') this.fitCache.set(key, r.value);
       else if (!ctl.signal.aborted) {
-        const msg = String((r.reason as Error)?.message ?? r.reason);
+        const msg = sanitizeErrorMessage(r.reason, 'Voigt fit request failed');
         this.fitFailed.set(key, `${msg}. Fits run in the HaloSight engine (desktop app or local server).`);
       }
     });
@@ -7821,7 +7844,10 @@ export class SpectraPane {
       this.lastNoiseSeed = BigInt(res.noiseSeed ?? 42);
       this.lastProvenance = sanitizeDots(res.provenance);
       if (res.error && this.retryBarEl && this.retryMsgEl) {
-        this.retryMsgEl.textContent = `Server unavailable: ${res.error}`.slice(0, 90);
+        this.retryMsgEl.textContent = sanitizeErrorMessage(
+          `Server unavailable: ${res.error}`,
+          'Server unavailable.',
+        ).slice(0, 120);
         this.retryBarEl.hidden = false;
       }
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
@@ -7906,8 +7932,8 @@ export class SpectraPane {
       });
       this.setStaleLoadingUi(false);
       if (this.retryBarEl && this.retryMsgEl) {
-        const msg = err instanceof Error ? err.message : 'Sightline synthesis failed';
-        this.retryMsgEl.textContent = msg.slice(0, 90);
+        const msg = sanitizeErrorMessage(err, 'Sightline synthesis failed');
+        this.retryMsgEl.textContent = msg.slice(0, 120);
         this.retryBarEl.hidden = false;
       }
       if (this.loadingEl) this.loadingEl.hidden = true;

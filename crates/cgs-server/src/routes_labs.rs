@@ -1031,8 +1031,9 @@ pub mod toolkit_upload_api {
     ];
 
     const ALLOWED_EXTENSIONS: &[&str] = &[
-        ".athdf", ".hdf5", ".h5", ".fits", ".fit", ".fits.gz", ".csv", ".tsv", ".dat", ".txt", ".in",
-        ".ovr", ".ski", ".inp", ".cfg", ".nml", ".par", ".param", ".ini", ".mhd",
+        ".athdf", ".hdf5", ".h5", ".fits", ".fit", ".fits.gz", ".csv", ".ecsv", ".tsv", ".json",
+        ".dat", ".txt", ".in", ".ovr", ".ski", ".inp", ".cfg", ".nml", ".par", ".param", ".ini",
+        ".mhd",
     ];
 
     #[derive(Debug, Deserialize)]
@@ -1125,10 +1126,12 @@ pub mod toolkit_upload_api {
             "fits_gz"
         } else if filename_lower.ends_with(".fits") || filename_lower.ends_with(".fit") {
             "fits"
-        } else if filename_lower.ends_with(".csv") {
+        } else if filename_lower.ends_with(".csv") || filename_lower.ends_with(".ecsv") {
             "csv"
         } else if filename_lower.ends_with(".tsv") {
             "tsv"
+        } else if filename_lower.ends_with(".json") {
+            "json"
         } else if filename_lower.ends_with(".in") {
             "cloudy_in"
         } else if filename_lower.ends_with(".ovr") {
@@ -1254,6 +1257,28 @@ pub mod toolkit_upload_api {
         }
     }
 
+    /// Parse a single-quoted FITS string value, decoding doubled quotes (`''` -> `'`).
+    fn parse_fits_quoted_string(raw_val: &str) -> String {
+        let Some(rest) = raw_val.strip_prefix('\'') else {
+            return raw_val.split('/').next().unwrap_or("").trim().to_string();
+        };
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out.trim().to_string()
+    }
+
     /// Parse a FITS 80-byte card block (primary HDU) in pure Rust.
     pub fn parse_fits_primary_header(bytes: &[u8]) -> Result<FitsHduInfo, String> {
         if bytes.len() < 80 {
@@ -1286,19 +1311,35 @@ pub mod toolkit_upload_api {
             }
             let raw_val_lossy = String::from_utf8_lossy(&card[10..]);
             let raw_val = raw_val_lossy.trim();
-            let val_str = if let Some(rest) = raw_val.strip_prefix('\'') {
-                // Quoted FITS string value
-                rest.split('\'').next().unwrap_or("").trim().to_string()
-            } else {
-                raw_val.split('/').next().unwrap_or("").trim().to_string()
-            };
+            let val_str = parse_fits_quoted_string(raw_val);
 
             if key == "BITPIX" {
-                bitpix = val_str.parse::<i64>().ok();
+                let parsed = val_str.parse::<i64>().map_err(|_| {
+                    format!("Malformed FITS header: invalid BITPIX value '{val_str}'.")
+                })?;
+                if !matches!(parsed, 8 | 16 | 32 | 64 | -32 | -64) {
+                    return Err(format!(
+                        "Malformed FITS header: unsupported BITPIX={parsed} (expected 8, 16, 32, 64, -32, or -64)."
+                    ));
+                }
+                bitpix = Some(parsed);
             } else if key == "NAXIS" {
-                naxis = val_str.parse::<i64>().ok();
+                let parsed = val_str.parse::<i64>().map_err(|_| {
+                    format!("Malformed FITS header: invalid NAXIS value '{val_str}'.")
+                })?;
+                if !(0..=999).contains(&parsed) {
+                    return Err(format!(
+                        "Malformed FITS header: NAXIS={parsed} must be in 0..=999."
+                    ));
+                }
+                naxis = Some(parsed);
             } else if let Some(axis_s) = key.strip_prefix("NAXIS") {
                 if let (Ok(axis_idx), Ok(dim_val)) = (axis_s.parse::<usize>(), val_str.parse::<i64>()) {
+                    if dim_val < 0 {
+                        return Err(format!(
+                            "Malformed FITS header: negative dimension NAXIS{axis_idx}={dim_val}."
+                        ));
+                    }
                     dims_map.push((axis_idx, dim_val));
                 }
             } else if key == "EXTNAME" && !val_str.is_empty() {
@@ -1314,12 +1355,24 @@ pub mod toolkit_upload_api {
                     | "CTYPE1"
                     | "CTYPE2"
                     | "CTYPE3"
+                    | "CUNIT1"
+                    | "CUNIT2"
+                    | "CUNIT3"
+                    | "CRPIX1"
+                    | "CRPIX2"
+                    | "CRPIX3"
                     | "CRVAL1"
                     | "CRVAL2"
                     | "CRVAL3"
                     | "CDELT1"
                     | "CDELT2"
                     | "CDELT3"
+                    | "CD1_1"
+                    | "CD1_2"
+                    | "CD2_1"
+                    | "CD2_2"
+                    | "RESTFRQ"
+                    | "RESTWAV"
                     | "REDSHIFT"
                     | "Z"
             ) {
@@ -1961,31 +2014,31 @@ pub mod toolkit_upload_api {
         (columns, row_count, preview_lines, detected, summary)
     }
 
-    const H5PY_INSPECT_SCRIPT: &str = r#"
-    import json, sys
-    try:
-        import h5py
-    except Exception as exc:
-        print(json.dumps({"h5py_available": False, "error": str(exc)}))
-        sys.exit(0)
+    const H5PY_INSPECT_SCRIPT: &str = r#"import json, sys
+try:
+    import h5py
+except Exception as exc:
+    print(json.dumps({"h5py_available": False, "error": str(exc)}))
+    sys.exit(0)
 
-    path = sys.argv[1]
-    groups = []
-    datasets = []
-    header_attrs = {}
-    athena_attrs = {}
+path = sys.argv[1]
+groups = []
+datasets = []
+header_attrs = {}
+athena_attrs = {}
 
-    def _scalar(val):
-        if hasattr(val, "tolist"):
-            val = val.tolist()
-        if isinstance(val, (bytes, bytearray)):
-            return val.decode("utf-8", errors="replace")
-        if isinstance(val, (int, float, str, bool)):
-            return val
-        if isinstance(val, list) and len(val) <= 16:
-            return [_scalar(v) for v in val]
-        return str(val)[:120]
+def _scalar(val):
+    if hasattr(val, "tolist"):
+        val = val.tolist()
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8", errors="replace")
+    if isinstance(val, (int, float, str, bool)):
+        return val
+    if isinstance(val, list) and len(val) <= 16:
+        return [_scalar(v) for v in val]
+    return str(val)[:120]
 
+try:
     with h5py.File(path, "r") as f:
         groups = [str(k) for k in list(f.keys())[:32]]
         if "Header" in f:
@@ -2006,20 +2059,36 @@ pub mod toolkit_upload_api {
                     "dtype": str(obj.dtype),
                 })
         f.visititems(_visit)
+except Exception as exc:
+    print(json.dumps({"h5py_available": True, "open_error": str(exc)}))
+    sys.exit(0)
 
-    print(json.dumps({
-        "h5py_available": True,
-        "groups": groups,
-        "datasets": datasets,
-        "header_attrs": header_attrs,
-        "athena_attrs": athena_attrs,
-    }))
-    "#;
+print(json.dumps({
+    "h5py_available": True,
+    "groups": groups,
+    "datasets": datasets,
+    "header_attrs": header_attrs,
+    "athena_attrs": athena_attrs,
+}))
+"#;
+
+    enum Hdf5InspectOutcome {
+        Inspected {
+            groups: Vec<String>,
+            datasets: Vec<Hdf5DatasetInfo>,
+            detected: Map<String, Value>,
+            warnings: Vec<String>,
+        },
+        MalformedFile(String),
+        H5pyUnavailable {
+            warnings: Vec<String>,
+        },
+    }
 
     async fn inspect_hdf5_with_python(
         state: &AppState,
         path: &Path,
-    ) -> (bool, Vec<String>, Vec<Hdf5DatasetInfo>, Map<String, Value>, Vec<String>) {
+    ) -> Hdf5InspectOutcome {
         let mut warnings = Vec::new();
         let (py_exe, group) = match state.envs.managed_python_for_group("cgm") {
             Some(exe) => (exe, Some("cgm")),
@@ -2045,7 +2114,7 @@ pub mod toolkit_upload_api {
                 warnings.push(format!(
                     "HDF5 signature verified; h5py probe could not spawn ({err})."
                 ));
-                return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+                return Hdf5InspectOutcome::H5pyUnavailable { warnings };
             }
         };
         let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
@@ -2094,7 +2163,7 @@ pub mod toolkit_upload_api {
                     warnings.push(format!(
                         "HDF5 signature verified; h5py probe failed ({err})."
                     ));
-                    return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+                    return Hdf5InspectOutcome::H5pyUnavailable { warnings };
                 }
                 Err(_) => {
                     pg_guard.kill_now();
@@ -2102,7 +2171,7 @@ pub mod toolkit_upload_api {
                     let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
                     pg_guard.disarm();
                     warnings.push("HDF5 signature verified; h5py inspection timed out after 10s.".to_string());
-                    return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+                    return Hdf5InspectOutcome::H5pyUnavailable { warnings };
                 }
             };
 
@@ -2110,12 +2179,12 @@ pub mod toolkit_upload_api {
             warnings.push(
                 "HDF5 signature verified; h5py inspection returned a non-zero exit status.".to_string(),
             );
-            return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+            return Hdf5InspectOutcome::H5pyUnavailable { warnings };
         }
 
         let Ok(val) = serde_json::from_slice::<Value>(&stdout_bytes) else {
             warnings.push("HDF5 signature verified; h5py inspection produced unreadable output.".to_string());
-            return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+            return Hdf5InspectOutcome::H5pyUnavailable { warnings };
         };
 
         let h5py_ok = val
@@ -2127,7 +2196,13 @@ pub mod toolkit_upload_api {
                 "HDF5 signature verified; install the managed cgm environment (h5py) to inspect internal datasets and Header attributes."
                     .to_string(),
             );
-            return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+            return Hdf5InspectOutcome::H5pyUnavailable { warnings };
+        }
+
+        if let Some(open_err) = val.get("open_error").and_then(Value::as_str) {
+            return Hdf5InspectOutcome::MalformedFile(format!(
+                "Malformed or truncated HDF5 file: {open_err}"
+            ));
         }
 
         let groups: Vec<String> = val
@@ -2212,7 +2287,12 @@ pub mod toolkit_upload_api {
             }
         }
 
-        (true, groups, datasets, detected, warnings)
+        Hdf5InspectOutcome::Inspected {
+            groups,
+            datasets,
+            detected,
+            warnings,
+        }
     }
 
     /// `POST /api/toolkit-upload/inspect?toolkit=<id>&filename=<name>`
@@ -2311,24 +2391,51 @@ pub mod toolkit_upload_api {
                         "Not a valid HDF5 file: missing standard 8-byte HDF5 magic signature.",
                     );
                 }
-                let (ok, groups, datasets, detected, mut warns) =
-                    inspect_hdf5_with_python(&state, &file_path).await;
-                h5py_available = Some(ok);
-                h5_groups = groups;
-                h5_datasets = datasets;
-                detected_params = detected;
-                warnings.append(&mut warns);
-                if ok {
-                    inspection_engine = "h5py".to_string();
-                    summary = format!(
-                        "HDF5 verified ({} top-level groups, {} datasets inspected)",
-                        h5_groups.len(),
-                        h5_datasets.len()
+                if body.len() < 48 {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return bad_request(
+                        "Malformed or truncated HDF5 file: shorter than minimum 48-byte superblock.",
                     );
-                } else {
-                    inspection_engine = "magic_header_only".to_string();
-                    summary = "HDF5 signature verified (install managed cgm env for h5py inspection)"
-                        .to_string();
+                }
+                if body[8] > 3 {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return bad_request(format!(
+                        "Malformed HDF5 file: invalid superblock version {} (expected 0..=3).",
+                        body[8]
+                    ));
+                }
+                match inspect_hdf5_with_python(&state, &file_path).await {
+                    Hdf5InspectOutcome::Inspected {
+                        groups,
+                        datasets,
+                        detected,
+                        warnings: mut mut_warns,
+                    } => {
+                        h5py_available = Some(true);
+                        h5_groups = groups;
+                        h5_datasets = datasets;
+                        detected_params = detected;
+                        warnings.append(&mut mut_warns);
+                        inspection_engine = "h5py".to_string();
+                        summary = format!(
+                            "HDF5 verified ({} top-level groups, {} datasets inspected)",
+                            h5_groups.len(),
+                            h5_datasets.len()
+                        );
+                    }
+                    Hdf5InspectOutcome::MalformedFile(msg) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return bad_request(msg);
+                    }
+                    Hdf5InspectOutcome::H5pyUnavailable {
+                        warnings: mut mut_warns,
+                    } => {
+                        h5py_available = Some(false);
+                        warnings.append(&mut mut_warns);
+                        inspection_engine = "magic_header_only".to_string();
+                        summary = "HDF5 signature verified (install managed cgm env for h5py inspection)"
+                            .to_string();
+                    }
                 }
             }
             "fits" | "fits_gz" => {
@@ -2376,6 +2483,65 @@ pub mod toolkit_upload_api {
                         return bad_request(msg);
                     }
                 }
+            }
+            "json" => {
+                let text = match std::str::from_utf8(&body) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return bad_request(format!("Invalid UTF-8 in JSON file: {err}"));
+                    }
+                };
+                let parsed: Value = match serde_json::from_str(text) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return bad_request(format!("Malformed JSON file: {err}"));
+                    }
+                };
+                preview_lines = text
+                    .lines()
+                    .take(12)
+                    .map(|l| truncate_preview_line(l, 200))
+                    .collect();
+                match &parsed {
+                    Value::Object(obj) => {
+                        table_columns = obj.keys().take(64).cloned().collect();
+                        if let Some(z) = obj
+                            .get("redshift")
+                            .or_else(|| obj.get("z"))
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                        {
+                            detected_params.insert("redshift".to_string(), Value::from(z));
+                        }
+                        row_count = obj
+                            .values()
+                            .find_map(|v| v.as_array().map(Vec::len))
+                            .unwrap_or(1);
+                        summary = format!(
+                            "JSON object verified ({} top-level keys, {} rows)",
+                            obj.len(),
+                            row_count
+                        );
+                    }
+                    Value::Array(arr) => {
+                        row_count = arr.len();
+                        if let Some(Value::Object(first)) = arr.first() {
+                            table_columns = first.keys().take(64).cloned().collect();
+                        }
+                        summary = format!(
+                            "JSON array verified ({} records, {} columns)",
+                            arr.len(),
+                            table_columns.len()
+                        );
+                    }
+                    _ => {
+                        row_count = 1;
+                        summary = "JSON scalar value verified".to_string();
+                    }
+                }
+                inspection_engine = "native_json_parser".to_string();
             }
             _ => {
                 let text = match std::str::from_utf8(&body) {
@@ -2428,6 +2594,31 @@ pub mod toolkit_upload_api {
         use axum::http::Request;
         use http_body_util::BodyExt;
         use tower::ServiceExt;
+
+        fn make_test_hdf5_bytes(tmp: &Path, name: &str) -> Vec<u8> {
+            let h5_fixture = tmp.join(name);
+            let has_iso_h5py = std::process::Command::new("python3")
+                .args(["-I", "-c", "import h5py"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if has_iso_h5py {
+                let script = format!(
+                    "import h5py\nwith h5py.File({h5_fixture:?}, 'w') as f:\n    f.create_group('Header').attrs['Redshift'] = 0.0\n"
+                );
+                if std::process::Command::new("python3")
+                    .args(["-I", "-c", &script])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    if let Ok(bytes) = std::fs::read(&h5_fixture) {
+                        return bytes;
+                    }
+                }
+            }
+            let mut buf = b"\x89HDF\r\n\x1a\n".to_vec();
+            buf.extend_from_slice(&[0u8; 64]);
+            buf
+        }
 
         fn make_minimal_fits(naxis1: i64, naxis2: i64, object: &str) -> Vec<u8> {
             let mut block = Vec::new();
@@ -2600,9 +2791,8 @@ pub mod toolkit_upload_api {
                     .unwrap();
             assert_eq!(inp_val["detected_params"]["n_photons"], 2_500_000);
 
-            // 8. COLOSSUS HDF5 inspection (valid 8-byte magic header)
-            let mut h5_bytes = b"\x89HDF\r\n\x1a\n".to_vec();
-            h5_bytes.extend_from_slice(&[0u8; 64]);
+            // 8. COLOSSUS HDF5 inspection (valid HDF5 superblock / real file when h5py available)
+            let h5_bytes = make_test_hdf5_bytes(&tmp, "colossus_fixture.hdf5");
             let col_h5_req = Request::builder()
                 .method("POST")
                 .uri("/api/toolkit-upload/inspect?toolkit=colossus&filename=halo_catalog.hdf5")
@@ -2617,8 +2807,7 @@ pub mod toolkit_upload_api {
             assert_eq!(col_h5_val["format"], "hdf5");
 
             // 9. Athena++ .athdf magic check + athinput / pluto.ini parameter extraction
-            let mut athdf_bytes = b"\x89HDF\r\n\x1a\n\x00\x00\x00\x00".to_vec();
-            athdf_bytes.extend_from_slice(&[0u8; 32]);
+            let athdf_bytes = make_test_hdf5_bytes(&tmp, "athdf_fixture.athdf");
             let athdf_req = Request::builder()
                 .method("POST")
                 .uri("/api/toolkit-upload/inspect?toolkit=athena&filename=blast.out1.00010.athdf")
@@ -2688,8 +2877,7 @@ pub mod toolkit_upload_api {
             assert_eq!(gf_fits_val["format"], "fits");
             assert_eq!(gf_fits_val["detected_params"]["redshift"], 2.35);
 
-            let mut valid_h5 = b"\x89HDF\r\n\x1a\n".to_vec();
-            valid_h5.extend_from_slice(&[0u8; 64]);
+            let valid_h5 = make_test_hdf5_bytes(&tmp, "snapshot_600_fixture.hdf5");
             let h5_req = Request::builder()
                 .method("POST")
                 .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=snapshot_600.hdf5")
