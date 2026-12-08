@@ -22,6 +22,7 @@ import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -429,6 +430,7 @@ class _StdlibWebSocket:
         self._buf = bytearray()
 
     def _close_sock_raw(self) -> None:
+        self._buf.clear()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -444,7 +446,8 @@ class _StdlibWebSocket:
         if any(ch in self.host for ch in ("\r", "\n")):
             raise ValueError("WebSocket host must not contain CR or LF characters")
 
-        self._buf.clear()
+        self._close_sock_raw()
+        deadline = time.monotonic() + self.timeout
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         self._sock = sock
         try:
@@ -452,7 +455,10 @@ class _StdlibWebSocket:
                 ctx = self.ssl_context if self.ssl_context is not None else ssl.create_default_context()
                 sock = ctx.wrap_socket(sock, server_hostname=self.host)
                 self._sock = sock
-            sock.settimeout(self.timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("WebSocket handshake timed out")
+            sock.settimeout(remaining)
 
             sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
             expected_accept = base64.b64encode(
@@ -477,6 +483,10 @@ class _StdlibWebSocket:
                     raise ConnectionError(
                         f"WebSocket handshake headers exceeded {MAX_WS_HANDSHAKE_BYTES} byte limit"
                     )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("WebSocket handshake timed out")
+                self._sock.settimeout(remaining)
                 chunk = self._sock.recv(4096)
                 if not chunk:
                     raise ConnectionError("WebSocket handshake closed before response headers")
@@ -506,12 +516,14 @@ class _StdlibWebSocket:
                     resp_headers[k.strip().lower()] = v.strip()
             if resp_headers.get("sec-websocket-accept", "") != expected_accept:
                 raise ConnectionError("Invalid Sec-WebSocket-Accept during WebSocket handshake")
+            self._sock.settimeout(self.timeout)
         except Exception:
             self._close_sock_raw()
             raise
 
     def _read_exact(self, n: int, *, deadline: float | None = None) -> bytes:
-        assert self._sock is not None
+        if self._sock is None:
+            raise ConnectionError("WebSocket is not connected")
         while len(self._buf) < n:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -527,7 +539,9 @@ class _StdlibWebSocket:
         return out
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
-        assert self._sock is not None
+        if self._sock is None:
+            raise ConnectionError("WebSocket is not connected")
+        self._sock.settimeout(self.timeout)
         hdr = bytearray([0x80 | (opcode & 0x0F)])
         length = len(payload)
         if length < 126:
@@ -553,55 +567,86 @@ class _StdlibWebSocket:
         fragments: list[bytes] = []
         total_bytes = 0
         control_frames = 0
-        while True:
-            remaining = effective_deadline - time.monotonic()
-            if remaining <= 0.0:
-                raise TimeoutError("WebSocket receive timed out")
-            b1, b2 = self._read_exact(2, deadline=effective_deadline)
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._read_exact(2, deadline=effective_deadline))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8, deadline=effective_deadline))[0]
-            if length > MAX_WS_FRAME_BYTES:
-                self._close_sock_raw()
-                raise ConnectionError(
-                    f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_BYTES} byte limit"
-                )
-            mask = self._read_exact(4, deadline=effective_deadline) if masked else b""
-            payload = self._read_exact(length, deadline=effective_deadline) if length > 0 else b""
-            if masked:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        try:
+            while True:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("WebSocket receive timed out")
+                b1, b2 = self._read_exact(2, deadline=effective_deadline)
+                if b1 & 0x70:
+                    self._close_sock_raw()
+                    raise ConnectionError("Unsupported non-zero WebSocket RSV bits")
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", self._read_exact(2, deadline=effective_deadline))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", self._read_exact(8, deadline=effective_deadline))[0]
+                if opcode in (0x8, 0x9, 0xA):
+                    if not fin:
+                        self._close_sock_raw()
+                        raise ConnectionError("Fragmented WebSocket control frame is not allowed")
+                    if length > 125:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            f"WebSocket control frame payload length {length} exceeds 125 byte limit"
+                        )
+                if length > MAX_WS_FRAME_BYTES:
+                    self._close_sock_raw()
+                    raise ConnectionError(
+                        f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_BYTES} byte limit"
+                    )
+                mask = self._read_exact(4, deadline=effective_deadline) if masked else b""
+                payload = self._read_exact(length, deadline=effective_deadline) if length > 0 else b""
+                if masked:
+                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
 
-            if opcode == 0x8:
-                self.close()
-                raise ConnectionError("WebSocket closed by server")
-            if opcode in (0x9, 0xA):
-                control_frames += 1
-                if control_frames > MAX_WS_CONTROL_FRAMES:
+                if opcode == 0x8:
+                    self.close()
+                    raise ConnectionError("WebSocket closed by server")
+                if opcode in (0x9, 0xA):
+                    control_frames += 1
+                    if control_frames > MAX_WS_CONTROL_FRAMES:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            f"WebSocket exceeded {MAX_WS_CONTROL_FRAMES} consecutive control frames"
+                        )
+                    if opcode == 0x9:
+                        self._send_frame(0xA, payload)
+                    continue
+                if opcode in (0x0, 0x1, 0x2):
+                    if opcode == 0x0 and not fragments:
+                        self._close_sock_raw()
+                        raise ConnectionError("Unexpected WebSocket continuation frame")
+                    if opcode in (0x1, 0x2) and fragments:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            "Received new WebSocket data frame before previous fragmented message completed"
+                        )
+                    total_bytes += len(payload)
+                    if total_bytes > MAX_WS_FRAME_BYTES:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            f"WebSocket message payload exceeded {MAX_WS_FRAME_BYTES} byte limit"
+                        )
+                    fragments.append(payload)
+                    if fin:
+                        try:
+                            return b"".join(fragments).decode("utf-8")
+                        except UnicodeDecodeError:
+                            self._close_sock_raw()
+                            raise
+                else:
                     self._close_sock_raw()
-                    raise ConnectionError(
-                        f"WebSocket exceeded {MAX_WS_CONTROL_FRAMES} consecutive control frames"
-                    )
-                if opcode == 0x9:
-                    self._send_frame(0xA, payload)
-                continue
-            if opcode in (0x0, 0x1, 0x2):
-                total_bytes += len(payload)
-                if total_bytes > MAX_WS_FRAME_BYTES:
-                    self._close_sock_raw()
-                    raise ConnectionError(
-                        f"WebSocket message payload exceeded {MAX_WS_FRAME_BYTES} byte limit"
-                    )
-                fragments.append(payload)
-                if fin:
-                    return b"".join(fragments).decode("utf-8")
-            else:
-                self._close_sock_raw()
-                raise ConnectionError(f"Unsupported WebSocket opcode 0x{opcode:x}")
+                    raise ConnectionError(f"Unsupported WebSocket opcode 0x{opcode:x}")
+        finally:
+            if self._sock is not None:
+                try:
+                    self._sock.settimeout(self.timeout)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def close(self) -> None:
         if self._sock is not None:
@@ -614,6 +659,7 @@ class _StdlibWebSocket:
             except Exception:  # noqa: BLE001
                 pass
             self._sock = None
+        self._buf.clear()
 
 
 def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, int, int]]:
@@ -744,6 +790,7 @@ class CgsClient:
         self.retry_backoff_s = float(retry_backoff_s)
         self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
         self._ws: _StdlibWebSocket | None = None
+        self._ws_lock = threading.RLock()
         self._rpc_id = 1
         self.notifications: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=MAX_NOTIFICATIONS
@@ -754,9 +801,11 @@ class CgsClient:
         self._opener = urllib.request.build_opener(*handlers)
 
     def close(self) -> None:
-        if self._ws is not None:
-            self._ws.close()
+        with self._ws_lock:
+            ws = self._ws
             self._ws = None
+            if ws is not None:
+                ws.close()
 
     def __enter__(self) -> CgsClient:
         return self
@@ -885,6 +934,8 @@ class CgsClient:
             except urllib.error.HTTPError as exc:
                 try:
                     raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
+                except (http.client.HTTPException, OSError, TimeoutError):
+                    raw_bytes = b""
                 finally:
                     try:
                         exc.close()
@@ -978,72 +1029,81 @@ class CgsClient:
             ValueError / json.JSONDecodeError: On malformed, non-object, or non-finite JSON frames.
         """
         ws_token = self.live_token if self.live_token is not None else self.token
-        for attempt in range(2):
-            reused_socket = self._ws is not None
-            if self._ws is None:
-                ws = _StdlibWebSocket(
-                    self._ws_url(),
-                    token=ws_token,
-                    timeout=self.timeout,
-                    ssl_context=self._ssl_context,
-                )
-                ws.connect()
-                self._ws = ws
+        with self._ws_lock:
+            for attempt in range(2):
+                reused_socket = self._ws is not None
+                if self._ws is None:
+                    ws = _StdlibWebSocket(
+                        self._ws_url(),
+                        token=ws_token,
+                        timeout=self.timeout,
+                        ssl_context=self._ssl_context,
+                    )
+                    ws.connect()
+                    self._ws = ws
 
-            req_id = self._rpc_id
-            self._rpc_id += 1
-            deadline = time.monotonic() + self.timeout
-            skipped_notifications = 0
-            received_any_frame = False
-            try:
-                self._ws.send_text(
-                    _json_dumps_strict(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "method": method,
-                            "params": params or {},
-                        }
-                    )
-                )
-                while True:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"JSON-RPC call '{method}' timed out")
-                    raw_text = (
-                        self._ws.recv_text(deadline=deadline)
-                        if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
-                        else self._ws.recv_text()
-                    )
-                    received_any_frame = True
-                    msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
-                    if not isinstance(msg, dict):
-                        raise ValueError("Expected JSON-RPC object frame")
-                    if msg.get("id") == req_id:
-                        if "error" in msg and msg["error"] is not None:
-                            err = msg["error"]
-                            raise LiveRpcError(
-                                int(err.get("code", -32000)),
-                                str(err.get("message", "Unknown JSON-RPC error")),
-                                err.get("data"),
-                            )
-                        return cast(dict[str, Any], wrap_response(msg.get("result"), endpoint=f"rpc:{method}"))
-                    skipped_notifications += 1
-                    if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
-                        raise ConnectionError(
-                            f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+                req_id = self._rpc_id
+                self._rpc_id += 1
+                deadline = time.monotonic() + self.timeout
+                skipped_notifications = 0
+                received_any_frame = False
+                try:
+                    self._ws.send_text(
+                        _json_dumps_strict(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": method,
+                                "params": params or {},
+                            }
                         )
-                    self.notifications.append(msg)
-            except LiveRpcError:
-                raise
-            except (ConnectionError, OSError):
-                self.close()
-                if reused_socket and attempt == 0 and not received_any_frame:
-                    continue
-                raise
-            except Exception:
-                self.close()
-                raise
-        raise ConnectionError(f"JSON-RPC call '{method}' failed after reconnect")
+                    )
+                    while True:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"JSON-RPC call '{method}' timed out")
+                        raw_text = (
+                            self._ws.recv_text(deadline=deadline)
+                            if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
+                            else self._ws.recv_text()
+                        )
+                        received_any_frame = True
+                        msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+                        if not isinstance(msg, dict):
+                            raise ValueError("Expected JSON-RPC object frame")
+                        msg_id = msg.get("id")
+                        if not isinstance(msg_id, bool) and msg_id == req_id:
+                            if "error" in msg and msg["error"] is not None:
+                                err = msg["error"]
+                                if not isinstance(err, dict):
+                                    raise ValueError("Expected JSON-RPC error object")
+                                raw_code = err.get("code", -32000)
+                                code = int(raw_code) if isinstance(raw_code, int) and not isinstance(raw_code, bool) else -32000
+                                raise LiveRpcError(
+                                    code,
+                                    str(err.get("message", "Unknown JSON-RPC error")),
+                                    err.get("data"),
+                                )
+                            return cast(dict[str, Any], wrap_response(msg.get("result"), endpoint=f"rpc:{method}"))
+                        skipped_notifications += 1
+                        if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
+                            raise ConnectionError(
+                                f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+                            )
+                        self.notifications.append(msg)
+                except LiveRpcError:
+                    raise
+                except (TimeoutError, socket.timeout):
+                    self.close()
+                    raise
+                except (ConnectionError, OSError):
+                    self.close()
+                    if reused_socket and attempt == 0 and not received_any_frame:
+                        continue
+                    raise
+                except Exception:
+                    self.close()
+                    raise
+            raise ConnectionError(f"JSON-RPC call '{method}' failed after reconnect")
 
     # ── Core REST Methods ──────────────────────────────────────────────────
 

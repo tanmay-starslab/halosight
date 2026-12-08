@@ -801,33 +801,40 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: Dict[str, UserToolSpec] = {}
+        self._lock = threading.RLock()
 
     def register(self, spec: UserToolSpec, *, replace: bool = False) -> UserToolSpec:
-        if not replace and spec.name in self._tools:
-            raise ToolRegistrationError(f"Tool '{spec.name}' is already registered.")
-        self._tools[spec.name] = spec
-        return spec
+        with self._lock:
+            if not replace and spec.name in self._tools:
+                raise ToolRegistrationError(f"Tool '{spec.name}' is already registered.")
+            self._tools[spec.name] = spec
+            return spec
 
     def unregister(self, name: str) -> bool:
-        return self._tools.pop(name, None) is not None
+        with self._lock:
+            return self._tools.pop(name, None) is not None
 
     def get(self, name: str) -> Optional[UserToolSpec]:
-        return self._tools.get(name)
+        with self._lock:
+            return self._tools.get(name)
 
     def has(self, name: str) -> bool:
-        return name in self._tools
+        with self._lock:
+            return name in self._tools
 
     def list_tools(self) -> List[UserToolSpec]:
-        return list(self._tools.values())
+        with self._lock:
+            return list(self._tools.values())
 
     def names(self) -> List[str]:
-        return list(self._tools.keys())
+        with self._lock:
+            return list(self._tools.keys())
 
     def to_manifest(self) -> List[Dict[str, Any]]:
-        return [spec.to_manifest_spec() for spec in self._tools.values()]
+        return [spec.to_manifest_spec() for spec in self.list_tools()]
 
     def to_mcp_tools(self, policy: str = "auto_readonly") -> List[Dict[str, Any]]:
-        return [spec.to_mcp_tool(policy=policy) for spec in self._tools.values()]
+        return [spec.to_mcp_tool(policy=policy) for spec in self.list_tools()]
 
     def call(
         self,
@@ -836,19 +843,23 @@ class ToolRegistry:
         *,
         timeout_s: Optional[float] = None,
     ) -> Any:
-        spec = self._tools.get(name)
+        with self._lock:
+            spec = self._tools.get(name)
         if spec is None:
             raise KeyError(f"Unknown user tool: '{name}'")
         return spec.invoke(arguments, timeout_s=timeout_s)
 
     def clear(self) -> None:
-        self._tools.clear()
+        with self._lock:
+            self._tools.clear()
 
     def __len__(self) -> int:
-        return len(self._tools)
+        with self._lock:
+            return len(self._tools)
 
     def __contains__(self, name: object) -> bool:
-        return isinstance(name, str) and name in self._tools
+        with self._lock:
+            return isinstance(name, str) and name in self._tools
 
 
 DEFAULT_REGISTRY = ToolRegistry()
