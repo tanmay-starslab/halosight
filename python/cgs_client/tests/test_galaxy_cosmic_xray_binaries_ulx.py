@@ -94,7 +94,7 @@ class TestSlimDiskLuminosityRatio:
     def test_strictly_monotonically_increasing(self) -> None:
         grid = [0.01, 0.2, 0.8, 1.0, 1.5, 5.0, 10.0, 30.0, 100.0]
         vals = [slim_disk_eddington_luminosity_ratio(m) for m in grid]
-        assert all(a < b for a, b in zip(vals[:-1], vals[1:], strict=True))
+        assert all(vals[i] < vals[i + 1] for i in range(len(vals) - 1))
 
     @pytest.mark.parametrize("bad", INVALID_POSITIVE_VALUES)
     def test_validation(self, bad: Any) -> None:
@@ -133,7 +133,7 @@ class TestKing09BeamingFactor:
     def test_monotonically_decreasing_above_crit(self) -> None:
         grid = [8.5, 10.0, 20.0, 50.0, 100.0]
         vals = [king09_beaming_factor(m) for m in grid]
-        assert all(a > b for a, b in zip(vals[:-1], vals[1:], strict=True))
+        assert all(vals[i] > vals[i + 1] for i in range(len(vals) - 1))
 
     @pytest.mark.parametrize("bad", INVALID_POSITIVE_VALUES)
     def test_validation(self, bad: Any) -> None:
@@ -183,11 +183,11 @@ class TestULXApparentLuminosity:
     def test_monotonic_in_mass_and_mdot(self) -> None:
         masses = [1.4, 5.0, 10.0, 30.0]
         l_by_m = [ulx_apparent_luminosity_erg_s(m, 20.0) for m in masses]
-        assert all(a < b for a, b in zip(l_by_m[:-1], l_by_m[1:], strict=True))
+        assert all(l_by_m[i] < l_by_m[i + 1] for i in range(len(l_by_m) - 1))
 
         mdots = [0.2, 1.0, 5.0, 8.5, 15.0, 40.0]
         l_by_mdot = [ulx_apparent_luminosity_erg_s(10.0, m) for m in mdots]
-        assert all(a < b for a, b in zip(l_by_mdot[:-1], l_by_mdot[1:], strict=True))
+        assert all(l_by_mdot[i] < l_by_mdot[i + 1] for i in range(len(l_by_mdot) - 1))
 
     @pytest.mark.parametrize("bad", INVALID_POSITIVE_VALUES)
     def test_validation(self, bad: Any) -> None:
