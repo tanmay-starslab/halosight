@@ -69,6 +69,7 @@ class MockServerConfig:
     gzip_assets: bool = True
     gzip_api: bool = True
     corrupt_health_gzip: bool = False
+    truncate_envs_chunked: bool = False
     backends_always_miss: bool = False
     backends_ignore_refresh: bool = False
     index_html: str = SAMPLE_INDEX_HTML
@@ -196,6 +197,16 @@ def run_mock_server(config: Optional[MockServerConfig] = None) -> Iterator[str]:
                 return
 
             if path == "/api/envs":
+                if cfg.truncate_envs_chunked:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    # Advertise a 64-byte chunk (0x40) but close after 4 bytes.
+                    self.wfile.write(b"40\r\n{\"en")
+                    self.wfile.flush()
+                    return
                 self._send_payload(
                     200,
                     SAMPLE_ENVS_JSON,
@@ -395,6 +406,24 @@ def test_fails_when_cors_expose_headers_incomplete() -> None:
     assert by_name["index_html_revalidation"].passed is False
     assert by_name["json_api:/api/health"].passed is False
     assert any("Access-Control-Expose-Headers" in err for err in by_name["json_api:/api/health"].errors)
+
+
+def test_truncated_chunked_response_reported_as_failed_check(tmp_path: Path) -> None:
+    cfg = MockServerConfig(truncate_envs_chunked=True)
+    out_file = tmp_path / "truncated_report.json"
+    with run_mock_server(cfg) as base_url:
+        rc = verifier.main(["--url", base_url, "--output", str(out_file)])
+
+    assert rc == 1
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["passed"] is False
+    by_name = {c["name"]: c for c in payload["checks"]}
+    assert by_name["json_api:/api/envs"]["passed"] is False
+    assert any("Incomplete HTTP response" in err for err in by_name["json_api:/api/envs"]["errors"])
+    # Remaining checks still executed and passed.
+    assert by_name["index_html_revalidation"]["passed"] is True
+    assert by_name["json_api:/api/health"]["passed"] is True
+    assert by_name["backends_status_cache_lifecycle"]["passed"] is True
 
 
 def test_cli_json_output_and_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

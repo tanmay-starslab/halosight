@@ -31,6 +31,7 @@ import argparse
 import dataclasses
 import gzip
 import html.parser
+import http.client
 import json
 import re
 import sys
@@ -334,7 +335,7 @@ def http_get(
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         try:
             body = exc.read(max_bytes)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             body = b""
         return HttpResponse(
             url=url,
@@ -344,7 +345,23 @@ def http_get(
             elapsed_ms=elapsed_ms,
             error=f"HTTP {exc.code}: {exc.reason}",
         )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except http.client.IncompleteRead as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        partial = (exc.partial or b"")[:max_bytes]
+        return HttpResponse(
+            url=url,
+            status=None,
+            headers={},
+            raw_body=partial,
+            elapsed_ms=elapsed_ms,
+            error=f"Incomplete HTTP response: {exc}",
+        )
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+    ) as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return HttpResponse(
             url=url,
