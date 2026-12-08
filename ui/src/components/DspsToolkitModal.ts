@@ -222,20 +222,28 @@ export const DSPS_PRESET_MAP: Readonly<Record<string, DspsToolkitRequest>> = {
   },
 };
 
+function fmtDspsFixed(v: number, digits: number): string {
+  return Number.isFinite(v) ? v.toFixed(digits) : '';
+}
+
+function fmtDspsExp(v: number, digits: number): string {
+  return Number.isFinite(v) ? v.toExponential(digits) : '';
+}
+
 export function buildDspsCsv(result: DspsToolkitResult): string {
   const header =
     'wave_rest_A,wave_obs_A,log10_Lnu_intrinsic,log10_Lnu_attenuated,fnu_obs_uJy,dust_atten_mag,dlog10Lnu_dlgm_crit,dlog10Lnu_dt_quench,dlog10Lnu_dAv';
   const rows = result.sed_profile.map((pt) =>
     [
-      pt.wave_rest_a.toFixed(2),
-      pt.wave_obs_a.toFixed(2),
-      pt.log10_lnu_intrinsic.toFixed(5),
-      pt.log10_lnu_attenuated.toFixed(5),
-      pt.fnu_obs_ujy.toExponential(4),
-      pt.dust_atten_mag.toFixed(4),
-      pt.dlog10_lnu_dlgm_crit.toFixed(5),
-      pt.dlog10_lnu_dt_quench.toFixed(5),
-      pt.dlog10_lnu_da_v.toFixed(5),
+      fmtDspsFixed(pt.wave_rest_a, 2),
+      fmtDspsFixed(pt.wave_obs_a, 2),
+      fmtDspsFixed(pt.log10_lnu_intrinsic, 5),
+      fmtDspsFixed(pt.log10_lnu_attenuated, 5),
+      fmtDspsExp(pt.fnu_obs_ujy, 4),
+      fmtDspsFixed(pt.dust_atten_mag, 4),
+      fmtDspsFixed(pt.dlog10_lnu_dlgm_crit, 5),
+      fmtDspsFixed(pt.dlog10_lnu_dt_quench, 5),
+      fmtDspsFixed(pt.dlog10_lnu_da_v, 5),
     ].join(','),
   );
   return [header, ...rows].join('\n');

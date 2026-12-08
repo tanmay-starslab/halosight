@@ -74,7 +74,7 @@ impl Default for ImageFitsMeta {
     fn default() -> Self {
         Self {
             object: "CGS-Projection".to_string(),
-            bunit: "dimensionless".to_string(),
+            bunit: String::new(),
             ctype1: "OFFSET-X".to_string(),
             ctype2: "OFFSET-Y".to_string(),
             cunit1: "kpc".to_string(),
@@ -443,7 +443,12 @@ pub fn write_spectrum_fits_1d(
     // Preserve IEEE NaN for non-finite values per FITS Standard §4.4.1 / §5.3 (BITPIX = -32).
     for row in [lam_obs, f_arr, e_arr, t_arr] {
         for &val in row {
-            let f = if val.is_finite() { val as f32 } else { f32::NAN };
+            let f = if val.is_finite() {
+                let c = val as f32;
+                if c.is_finite() { c } else { f32::NAN }
+            } else {
+                f32::NAN
+            };
             out.extend_from_slice(&f.to_be_bytes());
         }
     }
@@ -473,8 +478,13 @@ pub fn write_image_fits_2d(
     } else {
         meta.object.trim()
     };
-    // An empty BUNIT is the FITS spelling of a dimensionless quantity.
-    let bunit_str = meta.bunit.trim();
+    // An empty BUNIT is the FITS spelling of a dimensionless quantity; astropy rejects 'dimensionless'.
+    let bunit_trimmed = meta.bunit.trim();
+    let bunit_str = if bunit_trimmed.eq_ignore_ascii_case("dimensionless") {
+        ""
+    } else {
+        bunit_trimmed
+    };
     let ctype1_str = if meta.ctype1.trim().is_empty() {
         "OFFSET-X"
     } else {

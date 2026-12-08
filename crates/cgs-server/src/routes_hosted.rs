@@ -1277,7 +1277,7 @@ async fn fetch_and_cache_to_disk(
         .await
 }
 
-async fn fetch_and_cache_to_disk_with_opts(
+pub(crate) async fn fetch_and_cache_to_disk_with_opts(
     state: &AppState,
     upstream_url: &str,
     cache_path: &Path,
@@ -1690,7 +1690,7 @@ pub(crate) async fn atomic_write_disk_cache(cache: &Arc<DiskCache>, dest: &std::
 }
 
 /// Sanitize a relative path into safe normal components, rejecting path traversal (`..`, root, prefix).
-fn safe_join_relative(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn safe_join_relative(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
     let trimmed = rel.trim_start_matches('/');
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
         return None;

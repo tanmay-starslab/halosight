@@ -1765,10 +1765,14 @@ export interface CastSightlineResult {
   /** Server base noise seed (decimal u64), for client-side re-convolution. */
   noiseSeed?: string;
   absorbers?: SpiceAbsorber[];
-  /** Server-reported snapshot source ('rust-object-local', 'rust-loaded', etc.). */
+  /** Server-reported snapshot source ('rust-object-local', 'rust-loaded', 'hosted_option_b', etc.). */
   serverSource?: string;
   /** True when the server synthesized spectra from a procedural/demo snapshot instead of real simulation cells. */
   serverSynthetic?: boolean;
+  /** Resolved Hugging Face Option B CGS1 gas bundle URL when `serverSource === 'hosted_option_b'`. */
+  bundleUrl?: string;
+  /** Structured explanation when `/api/hosted/raycast` had no Option B bundle yet and fell back to procedural preview. */
+  fallbackReason?: string;
   /** Why the server was not used, when `source` is 'synthetic'. */
   error?: string;
 }
@@ -3320,7 +3324,7 @@ export async function castSightlineRay(params: {
   let lastError: string | undefined;
 
   // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
-  if (!isLocalSnapshot && !customRay) {
+  if (!isLocalSnapshot && !customRay && !rayEndpoints) {
     try {
       const hostedRes = await fetchRealHostedSightlineSpectrum({
         object,
@@ -3340,7 +3344,10 @@ export async function castSightlineRay(params: {
     }
   }
 
-  // 2. Live Rust SALSA + CLOUDY raycast (Local HDF5 via /api/ray/cast, or custom ray / fallback via /api/spectrum)
+  // 2. Live Rust SALSA + CLOUDY raycast:
+  //    - Local HDF5 via POST /api/ray/cast
+  //    - Hosted catalog custom ray via POST /api/hosted/raycast (real HF Option B CGS1 gas cells),
+  //      cleanly falling back to POST /api/spectrum procedural preview only when no Option B bundle exists.
   const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
 
   const phi = (ray.azimuthDeg * Math.PI) / 180;
@@ -3388,39 +3395,89 @@ export async function castSightlineRay(params: {
       rayLengthKpc = vlen;
     }
   }
+  const rayPayload = {
+    origin_kpc: originKpc,
+    direction: rayDir,
+    length_kpc: rayLengthKpc,
+    num_samples: 256,
+  };
+  const synthesisPayload = {
+    v_min_kms: -controls.velWindow,
+    v_max_kms: controls.velWindow,
+    num_pixels: 241,
+    b_turb_kms: 5.0,
+    resolving_power: bypassLsf ? 0 : controls.rUV,
+    resolving_power_euv: bypassLsf ? 0 : controls.rEUV,
+    resolving_power_xray: bypassLsf ? 0 : controls.rXray,
+    ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
+      ? { lsf: controls.uvLsf }
+      : {}),
+    redshift:
+      typeof zObs === 'number' && Number.isFinite(zObs) && zObs > 0
+        ? zObs
+        : Number.isFinite(object.redshift) && object.redshift > 0
+          ? object.redshift
+          : 0,
+    snr: controls.snr,
+    noise_seed: 42,
+    run_voigt_fit: false,
+  };
+
+  let hostedFallbackReason: string | undefined;
+  if (!isLocalSnapshot) {
+    try {
+      const hostedRaycastRes = await fetch(`${API_BASE}/api/hosted/raycast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+        body: JSON.stringify({
+          object_id: object.id,
+          ...(object.baseUrl ? { base_url: object.baseUrl } : {}),
+          ...(rayEndpoints ? { p0: rayEndpoints.p0, p1: rayEndpoints.p1 } : {}),
+          ray: rayPayload,
+          ...(model ? { model } : {}),
+          synthesis: synthesisPayload,
+          include_samples: false,
+          include_absorbers: true,
+          scale: object.scale,
+          suite: object.suite,
+          box_size: halfBoxKpc * 2,
+        }),
+        signal,
+      });
+      if (hostedRaycastRes.ok) {
+        const json = await readPayload<any>(hostedRaycastRes);
+        if (
+          Array.isArray(json.spectra) &&
+          json.spectra.length > 0 &&
+          json.synthetic !== true &&
+          json.source === 'hosted_option_b'
+        ) {
+          return parseRustRayCastResponse(json, t0, undefined);
+        }
+      } else {
+        const body = (await hostedRaycastRes.json().catch(() => ({}))) as {
+          fallback_reason?: string;
+          error?: string;
+        };
+        const reason = body.fallback_reason || body.error;
+        if (typeof reason === 'string' && reason.trim()) {
+          hostedFallbackReason = reason.trim();
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      // Network or endpoint error: fall through cleanly to /api/spectrum procedural preview
+    }
+  }
+
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
       body: JSON.stringify({
-        ray: {
-          origin_kpc: originKpc,
-          direction: rayDir,
-          length_kpc: rayLengthKpc,
-          num_samples: 256,
-        },
+        ray: rayPayload,
         ...(model ? { model } : {}),
-        synthesis: {
-          v_min_kms: -controls.velWindow,
-          v_max_kms: controls.velWindow,
-          num_pixels: 241,
-          b_turb_kms: 5.0,
-          resolving_power: bypassLsf ? 0 : controls.rUV,
-          resolving_power_euv: bypassLsf ? 0 : controls.rEUV,
-          resolving_power_xray: bypassLsf ? 0 : controls.rXray,
-          ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
-            ? { lsf: controls.uvLsf }
-            : {}),
-          redshift:
-            typeof zObs === 'number' && Number.isFinite(zObs) && zObs > 0
-              ? zObs
-              : Number.isFinite(object.redshift) && object.redshift > 0
-                ? object.redshift
-                : 0,
-          snr: controls.snr,
-          noise_seed: 42,
-          run_voigt_fit: false,
-        },
+        synthesis: synthesisPayload,
         include_samples: false,
         include_absorbers: true,
         ...(!isLocalSnapshot
@@ -3438,91 +3495,7 @@ export async function castSightlineRay(params: {
     if (res.ok) {
       const json = await readPayload<any>(res);
       if (Array.isArray(json.spectra) && json.spectra.length > 0) {
-        const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
-        const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
-        const rawLos = Array.isArray(json.los_profile) ? (json.los_profile as Array<Record<string, unknown>>) : null;
-        const parsedLos: LosProfileSample[] = [];
-        if (rawLos) {
-          for (const item of rawLos) {
-            if (!item || typeof item !== 'object') continue;
-            const s_kpc = Number(item.s_kpc);
-            const log_nh = Number(item.log_nh);
-            const log_t = Number(item.log_t);
-            const log_z = Number(item.log_z);
-            const v_los_kms = Number(item.v_los_kms);
-            if (
-              Number.isFinite(s_kpc) &&
-              Number.isFinite(log_nh) &&
-              Number.isFinite(log_t) &&
-              Number.isFinite(log_z) &&
-              Number.isFinite(v_los_kms)
-            ) {
-              const dm_cum = Number(item.dm_cum);
-              const rm_cum = Number(item.rm_cum);
-              const y_cum = Number(item.y_cum);
-              parsedLos.push({
-                s_kpc,
-                log_nh,
-                log_t,
-                log_z,
-                v_los_kms,
-                ...(Number.isFinite(dm_cum) ? { dm_cum } : {}),
-                ...(Number.isFinite(rm_cum) ? { rm_cum } : {}),
-                ...(Number.isFinite(y_cum) ? { y_cum } : {}),
-              });
-            }
-          }
-        }
-        const parsedCapsule =
-          json.provenance && typeof json.provenance === 'object'
-            ? (json.provenance as SightlineProvenanceCapsule)
-            : null;
-        const parsedAnomalies = Array.isArray(json.anomalies)
-          ? (json.anomalies as SightlineAnomalyFlag[])
-          : [];
-        const rawMm =
-          json.multi_messenger && typeof json.multi_messenger === 'object'
-            ? (json.multi_messenger as Record<string, unknown>)
-            : null;
-        const parsedMultiMessenger: MultiMessengerIntegrals | null =
-          rawMm &&
-          Number.isFinite(Number(rawMm.dm_pc_cm3)) &&
-          Number.isFinite(Number(rawMm.compton_y)) &&
-          Number.isFinite(Number(rawMm.ksz_dt_uk))
-            ? {
-                dm_pc_cm3: Number(rawMm.dm_pc_cm3),
-                rm_rad_m2: Number.isFinite(Number(rawMm.rm_rad_m2)) ? Number(rawMm.rm_rad_m2) : 0,
-                compton_y: Number(rawMm.compton_y),
-                ksz_b: Number.isFinite(Number(rawMm.ksz_b)) ? Number(rawMm.ksz_b) : 0,
-                ksz_dt_uk: Number(rawMm.ksz_dt_uk),
-                has_bfield: Boolean(rawMm.has_bfield),
-                path_length_kpc: Number.isFinite(Number(rawMm.path_length_kpc))
-                  ? Number(rawMm.path_length_kpc)
-                  : 0,
-              }
-            : null;
-        const serverSource = typeof json.source === 'string' ? json.source : undefined;
-        const serverSynthetic =
-          typeof json.synthetic === 'boolean'
-            ? json.synthetic
-            : isProceduralServerSnapshot({
-                serverSource,
-                provenanceCapsule: parsedCapsule,
-              });
-        return {
-          spectra,
-          latencyMs,
-          source: 'rust-local',
-          provenance: serverSynthetic ? PROCEDURAL_OBJECT_PROVENANCE : LIVE_RUST_PROVENANCE,
-          losProfile: parsedLos.length > 0 ? parsedLos : null,
-          provenanceCapsule: parsedCapsule,
-          anomalies: parsedAnomalies,
-          multiMessenger: parsedMultiMessenger,
-          ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
-          absorbers: parseSpiceAbsorbers(json.absorbers),
-          ...(serverSource ? { serverSource } : {}),
-          serverSynthetic,
-        };
+        return parseRustRayCastResponse(json, t0, hostedFallbackReason);
       }
       lastError = 'Server returned no spectra';
     } else {
@@ -3540,11 +3513,114 @@ export async function castSightlineRay(params: {
     latencyMs: performance.now() - t0,
     source: 'synthetic',
     provenance: OFFLINE_PREVIEW_PROVENANCE,
+    ...(hostedFallbackReason ? { fallbackReason: hostedFallbackReason } : {}),
     error: lastError,
   };
 }
 
+function parseRustRayCastResponse(
+  json: any,
+  t0: number,
+  fallbackReason?: string,
+): CastSightlineResult {
+  const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
+  const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
+  const rawLos = Array.isArray(json.los_profile) ? (json.los_profile as Array<Record<string, unknown>>) : null;
+  const parsedLos: LosProfileSample[] = [];
+  if (rawLos) {
+    for (const item of rawLos) {
+      if (!item || typeof item !== 'object') continue;
+      const s_kpc = Number(item.s_kpc);
+      const log_nh = Number(item.log_nh);
+      const log_t = Number(item.log_t);
+      const log_z = Number(item.log_z);
+      const v_los_kms = Number(item.v_los_kms);
+      if (
+        Number.isFinite(s_kpc) &&
+        Number.isFinite(log_nh) &&
+        Number.isFinite(log_t) &&
+        Number.isFinite(log_z) &&
+        Number.isFinite(v_los_kms)
+      ) {
+        const dm_cum = Number(item.dm_cum);
+        const rm_cum = Number(item.rm_cum);
+        const y_cum = Number(item.y_cum);
+        parsedLos.push({
+          s_kpc,
+          log_nh,
+          log_t,
+          log_z,
+          v_los_kms,
+          ...(Number.isFinite(dm_cum) ? { dm_cum } : {}),
+          ...(Number.isFinite(rm_cum) ? { rm_cum } : {}),
+          ...(Number.isFinite(y_cum) ? { y_cum } : {}),
+        });
+      }
+    }
+  }
+  const parsedCapsule =
+    json.provenance && typeof json.provenance === 'object'
+      ? (json.provenance as SightlineProvenanceCapsule)
+      : null;
+  const parsedAnomalies = Array.isArray(json.anomalies)
+    ? (json.anomalies as SightlineAnomalyFlag[])
+    : [];
+  const rawMm =
+    json.multi_messenger && typeof json.multi_messenger === 'object'
+      ? (json.multi_messenger as Record<string, unknown>)
+      : null;
+  const parsedMultiMessenger: MultiMessengerIntegrals | null =
+    rawMm &&
+    Number.isFinite(Number(rawMm.dm_pc_cm3)) &&
+    Number.isFinite(Number(rawMm.compton_y)) &&
+    Number.isFinite(Number(rawMm.ksz_dt_uk))
+      ? {
+          dm_pc_cm3: Number(rawMm.dm_pc_cm3),
+          rm_rad_m2: Number.isFinite(Number(rawMm.rm_rad_m2)) ? Number(rawMm.rm_rad_m2) : 0,
+          compton_y: Number(rawMm.compton_y),
+          ksz_b: Number.isFinite(Number(rawMm.ksz_b)) ? Number(rawMm.ksz_b) : 0,
+          ksz_dt_uk: Number(rawMm.ksz_dt_uk),
+          has_bfield: Boolean(rawMm.has_bfield),
+          path_length_kpc: Number.isFinite(Number(rawMm.path_length_kpc))
+            ? Number(rawMm.path_length_kpc)
+            : 0,
+        }
+      : null;
+  const serverSource = typeof json.source === 'string' ? json.source : undefined;
+  const serverSynthetic =
+    typeof json.synthetic === 'boolean'
+      ? json.synthetic
+      : isProceduralServerSnapshot({
+          serverSource,
+          provenanceCapsule: parsedCapsule,
+        });
+  const isHostedOptionB = !serverSynthetic && serverSource === 'hosted_option_b';
+  const bundleUrl = typeof json.bundle_url === 'string' ? json.bundle_url : undefined;
+  return {
+    spectra,
+    latencyMs,
+    source: 'rust-local',
+    provenance: serverSynthetic
+      ? PROCEDURAL_OBJECT_PROVENANCE
+      : isHostedOptionB
+        ? HOSTED_OPTION_B_PROVENANCE
+        : LIVE_RUST_PROVENANCE,
+    losProfile: parsedLos.length > 0 ? parsedLos : null,
+    provenanceCapsule: parsedCapsule,
+    anomalies: parsedAnomalies,
+    multiMessenger: parsedMultiMessenger,
+    ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
+    absorbers: parseSpiceAbsorbers(json.absorbers),
+    ...(serverSource ? { serverSource } : {}),
+    serverSynthetic,
+    ...(bundleUrl ? { bundleUrl } : {}),
+    ...(fallbackReason ? { fallbackReason } : {}),
+  };
+}
+
 export const LIVE_RUST_PROVENANCE = 'Live Rust SALSA + CLOUDY';
+/** Label for real Hugging Face Option B CGS1 gas-cell raycasts cast via `POST /api/hosted/raycast`. */
+export const HOSTED_OPTION_B_PROVENANCE = 'Hosted Option B (HF)';
 /** Label for server-side procedural/demo snapshots: Rust synthesized spectra from synthetic cells, not real simulation data. */
 export const PROCEDURAL_OBJECT_PROVENANCE = 'Procedural object model (not simulation data)';
 /** Label for client-side procedural spectra: no backend was reached, so this is not simulation data. */
