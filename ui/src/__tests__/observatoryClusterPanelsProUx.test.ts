@@ -110,7 +110,7 @@ describe('Wave 173C Observatory & Cluster Panels Pro-Studio UX', () => {
     const src = readUiFile('src/components/Observatory2DInspector.ts');
 
     it('imports shared skeletonMarkup and cursorState helpers and removes raw canvas.style.cursor writes', () => {
-      assert.match(src, /import \{ setElementCursor \} from '\.\.\/lib\/cursorState';/);
+      assert.match(src, /import \{ setElementCursor, type CursorToken \} from '\.\.\/lib\/cursorState';/);
       assert.match(src, /import \{ renderSkeletonLines \} from '\.\.\/lib\/skeletonMarkup';/);
       assert.doesNotMatch(src, /canvas\.style\.cursor\s*=/);
       assert.match(src, /label: `Computing \$\{region\.kind\} region statistics`/);
@@ -154,6 +154,16 @@ describe('Wave 173C Observatory & Cluster Panels Pro-Studio UX', () => {
         const mapCanvas = document.createElement('canvas');
         const detach = inspector.attachCanvas(mapCanvas, () => ({ x: 0, y: 0, w: 64, h: 64 }));
         assert.equal(mapCanvas.dataset.cursor, 'crosshair');
+
+        // Host-selected pan/zoom cursor (e.g. FitsWorkspace grab/zoom-in) is preserved outside aperture interactions
+        mapCanvas.dataset.cursor = 'grab';
+        mapCanvas.getBoundingClientRect = () =>
+          ({ left: 0, top: 0, width: 64, height: 64, right: 64, bottom: 64, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+        const moveEv = new Event('pointermove', { bubbles: true }) as PointerEvent;
+        Object.defineProperties(moveEv, { clientX: { value: 10 }, clientY: { value: 10 } });
+        mapCanvas.dispatchEvent(moveEv);
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(mapCanvas.dataset.cursor, 'grab');
 
         // Adding a region enables Undo and Clear and flips their semantic cursors to pointer
         inspector.addRegion({ kind: 'circle', cx: 20, cy: 20, r: 8 });

@@ -2,7 +2,7 @@ import '../styles/observatory-2d-inspector.css';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
 import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
-import { setElementCursor } from '../lib/cursorState';
+import { setElementCursor, type CursorToken } from '../lib/cursorState';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { renderSkeletonLines } from '../lib/skeletonMarkup';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -1336,7 +1336,26 @@ export class Observatory2DInspector {
       moved: boolean;
     } | null = null;
     this.attachedCanvasEl = canvas;
-    setElementCursor(canvas, 'crosshair');
+    let inspectorCursorOverride: CursorToken | null = null;
+    let hostCursorBeforeOverride: CursorToken | null = null;
+    const applyInspectorCursor = (token: CursorToken) => {
+      if (inspectorCursorOverride === null) {
+        hostCursorBeforeOverride = (canvas.dataset.cursor as CursorToken | undefined) ?? null;
+      }
+      inspectorCursorOverride = token;
+      setElementCursor(canvas, token);
+    };
+    const clearInspectorCursor = () => {
+      if (inspectorCursorOverride === null) return;
+      if (canvas.dataset.cursor === inspectorCursorOverride) {
+        setElementCursor(canvas, hostCursorBeforeOverride);
+      }
+      inspectorCursorOverride = null;
+      hostCursorBeforeOverride = null;
+    };
+    if (!canvas.dataset.cursor) {
+      setElementCursor(canvas, 'crosshair');
+    }
 
     const toNormAndPix = (
       ev: MouseEvent,
@@ -1394,7 +1413,7 @@ export class Observatory2DInspector {
           };
           this.interactingWithRegion = true;
           canvas.setPointerCapture?.(ev.pointerId);
-          setElementCursor(canvas, hit.mode === 'move' ? 'grabbing' : 'ew-resize');
+          applyInspectorCursor(hit.mode === 'move' ? 'grabbing' : 'ew-resize');
           const map = this.opts.getActiveMap();
           this.lastPhotometry = this.computeActivePhotometry(map, this.regions[hit.index]);
           this.opts.onRedraw();
@@ -1453,9 +1472,15 @@ export class Observatory2DInspector {
         this.opts.onRedraw();
       } else if (this.tool === 'cursor' && pt && this.regions.length > 0) {
         const hoverHit = hitTestApertureRegions(this.regions, pt.px, pt.py, pt.hitTolPx, this.activeRegionIdx);
-        setElementCursor(canvas, hoverHit ? (hoverHit.mode === 'move' ? 'grab' : 'ew-resize') : 'crosshair');
+        if (hoverHit) {
+          applyInspectorCursor(hoverHit.mode === 'move' ? 'grab' : 'ew-resize');
+        } else {
+          clearInspectorCursor();
+        }
+      } else if (this.tool !== 'cursor' && pt) {
+        applyInspectorCursor('crosshair');
       } else {
-        setElementCursor(canvas, 'crosshair');
+        clearInspectorCursor();
       }
     });
 
@@ -1471,7 +1496,7 @@ export class Observatory2DInspector {
       dragging = false;
       startPix = null;
       this.interactingWithRegion = false;
-      setElementCursor(canvas, 'crosshair');
+      clearInspectorCursor();
     };
     this.cancelActivePointerEdit = cancelEditSession;
 
@@ -1482,7 +1507,7 @@ export class Observatory2DInspector {
         const drag = editDrag;
         editDrag = null;
         this.interactingWithRegion = false;
-        setElementCursor(canvas, 'crosshair');
+        clearInspectorCursor();
         const map = this.opts.getActiveMap();
         const pt = toNormAndPix(ev, true);
         if (ev.type === 'pointerup' && pt && map) {
