@@ -853,7 +853,7 @@ function ensureFitsWorkspaceStyles(): void {
       }
       .cgs-fits-body > .obs2d-drawer > .obs2d-card {
         flex: 1 1 0;
-        min-height: 144px;
+        min-height: 176px;
       }
       .cgs-fits-body > .obs2d-drawer .obs2d-profiler-body {
         grid-template-columns: minmax(0, 1fr);

@@ -64,6 +64,11 @@ describe('Wave 161: 2D Maps Full-Width Responsive Layout & Adaptive Canvas Fill'
       /\.cgs-fits-body\.is-rail-collapsed[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\);/,
       'Collapsed inspector rail must expand canvas stage to full 1fr width',
     );
+    assert.match(
+      fitsSrc,
+      /\.cgs-fits-body\s*>\s*\.obs2d-drawer\s*>\s*\.obs2d-card\s*\{[^}]*min-height:\s*176px;/,
+      'Docked inspector cards must reserve >= 176px min-height so stacked KPI + 76px histogram never clips',
+    );
   });
 
   it('preserves exact 1:1 physical aspect ratio, symmetric composite centering, and zero HUD overlap across all 4 viewports + FHD/ultrawide', () => {
