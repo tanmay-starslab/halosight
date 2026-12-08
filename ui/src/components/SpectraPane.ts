@@ -1443,6 +1443,8 @@ export class SpectraPane {
     startVel: number;
     curVel: number;
     vWin: number;
+    vMin: number;
+    vMax: number;
     ionLabel?: string;
     dragging: boolean;
   } | null = null;
@@ -3246,7 +3248,9 @@ export class SpectraPane {
     }
 
     uisfx.play('select');
+    this.flushPendingWheelHistory();
     store.selectSightline(nextSid, rayPatch);
+    this.recordHistorySnapshot();
 
     if (opts?.dispatchEvent !== false) {
       window.dispatchEvent(
@@ -6578,6 +6582,8 @@ export class SpectraPane {
             startVel,
             curVel: startVel,
             vWin: sl.vWin,
+            vMin: -sl.vWin,
+            vMax: sl.vWin,
             ionLabel: hit?.strip.spec.label,
             dragging: false,
           };
@@ -6596,7 +6602,9 @@ export class SpectraPane {
         const plotX = layout.pad.left + col * layout.cellW + 11;
         const plotW = Math.max(1, layout.cellW - 22);
         const vWin = store.get().spectraControls.velWindow;
-        const startVel = pixelXToVelocity(x, plotX, plotW, vWin);
+        const [vMin, vMax] = this.getVelocityViewRange(vWin);
+        const localFrac = Math.max(0, Math.min(1, (x - plotX) / plotW));
+        const startVel = vMin + localFrac * (vMax - vMin);
         this.velocityBrushDrag = {
           pointerId: e.pointerId,
           mode: 'grid',
@@ -6606,6 +6614,8 @@ export class SpectraPane {
           startVel,
           curVel: startVel,
           vWin,
+          vMin,
+          vMax,
           ionLabel: visible[idx]?.label,
           dragging: false,
         };
@@ -6690,7 +6700,8 @@ export class SpectraPane {
         this.suppressNextCanvasClick = true;
         const rect = this.canvas.getBoundingClientRect();
         const x = e.clientX - rect.left;
-        const endVel = pixelXToVelocity(x, drag.plotX, drag.plotW, drag.vWin);
+        const localFrac = Math.max(0, Math.min(1, (x - drag.plotX) / Math.max(1, drag.plotW)));
+        const endVel = drag.vMin + localFrac * (drag.vMax - drag.vMin);
         const win = normalizeVelocityWindow(drag.startVel, endVel, drag.vWin, 2);
         if (win) {
           velocityBrushStore.setVelocityWindow(win[0], win[1], {
@@ -6989,12 +7000,13 @@ export class SpectraPane {
           this.velocityBrushDrag.dragging = true;
         }
         if (this.velocityBrushDrag.dragging) {
-          const curVel = pixelXToVelocity(
-            x,
-            this.velocityBrushDrag.plotX,
-            this.velocityBrushDrag.plotW,
-            this.velocityBrushDrag.vWin,
+          const localFrac = Math.max(
+            0,
+            Math.min(1, (x - this.velocityBrushDrag.plotX) / Math.max(1, this.velocityBrushDrag.plotW)),
           );
+          const curVel =
+            this.velocityBrushDrag.vMin +
+            localFrac * (this.velocityBrushDrag.vMax - this.velocityBrushDrag.vMin);
           this.velocityBrushDrag.curVel = curVel;
           this.hoverVel = curVel;
           const vLo = Math.min(this.velocityBrushDrag.startVel, curVel);

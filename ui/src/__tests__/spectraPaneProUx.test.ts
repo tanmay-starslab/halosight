@@ -183,5 +183,13 @@ describe('Wave 165B: Hosted Option B custom sightline provenance & UX', () => {
       src,
       /cacheStatus:\s*!isLocal && entry\.source === CUSTOM_RAY_SOURCE \? 'HOSTED-OPTION-B' : 'LOCAL-SURVEY'/,
     );
+    // Shift+Drag velocity brush maps through zoomed [vMin, vMax] viewport
+    assert.match(src, /vMin:\s*number;\s*\n\s*vMax:\s*number;/);
+    assert.match(src, /drag\.vMin \+ localFrac \* \(drag\.vMax - drag\.vMin\)/);
+    // Sightline transitions flush wheel history and record a snapshot so Undo stays on the active sightline
+    assert.match(
+      src,
+      /this\.flushPendingWheelHistory\(\);\s*\n\s*store\.selectSightline\(nextSid, rayPatch\);\s*\n\s*this\.recordHistorySnapshot\(\);/,
+    );
   });
 });
