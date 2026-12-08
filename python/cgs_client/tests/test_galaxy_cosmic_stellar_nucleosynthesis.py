@@ -170,7 +170,7 @@ class TestWeinberg17AnalyticalEquations:
         # Monotonically approaches Z_eq
         times = [0.0, 0.1, 0.5, 1.0, 3.0, 10.0, 50.0]
         vals = [weinberg17_cc_abundance_evolution(t, m_o, t_dep, eta, return_fraction_r=r_val) for t in times]
-        assert all(a < b for a, b in zip(vals[:-1], vals[1:], strict=True))
+        assert all(vals[i] < vals[i + 1] for i in range(len(vals) - 1))
         assert math.isclose(vals[-1], z_eq, rel_tol=1e-12)
 
     def test_o_fe_plateau_dex(self) -> None:
