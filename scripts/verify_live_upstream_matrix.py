@@ -4,11 +4,15 @@
 Probes a running HaloSight ``cgs-server`` instance (default ``http://127.0.0.1:8790``)
 using only the Python standard library and records:
 
-1. Core health, ``/api/backends/status``, and ``/api/envs`` telemetry.
+1. Core health, ``/api/backends/status`` (cold ``?refresh=true``, warm ``HIT``,
+   and explicit ``?refresh=true`` cache-bypass verification), and ``/api/envs``
+   telemetry.
 2. End-to-end verification of ``#2172`` ``POST /api/hosted/raycast`` (Option B CGS1
    bundle lookup, ``prefer_local`` cache-only check, SSRF prefix confinement) and
    hosted catalog/spectrum endpoints with gzip payload-savings measurements.
-3. All 46 canonical ``/api/toolkits/<id>/status`` endpoints, tracking the 35/46
+3. All 46 canonical ``/api/toolkits/<id>/status`` endpoints across both a cold
+   (``?refresh=true``, ``x-cgs-cache: MISS``) pass and a warm second-pass
+   (``x-cgs-cache: HIT``) to measure TTL cache speedup, tracking the 35/46
    ``uv``-managed upstream toolkits and 8/8 compiled binary probes.
 4. Representative ``POST /api/toolkits/<id>/run`` and ``/upstream`` execution probes
    with measured latency (ms), HTTP status, gzip compression ratio, and honest
@@ -177,6 +181,13 @@ def compute_gzip_savings_pct(wire_bytes: int, decoded_bytes: int) -> float:
     if decoded_bytes <= 0 or wire_bytes <= 0:
         return 0.0
     return round((1.0 - (wire_bytes / decoded_bytes)) * 100.0, 2)
+
+
+def compute_speedup_ratio(cold_ms: float, warm_ms: float) -> float | None:
+    """Return ``cold_ms / warm_ms`` rounded to 2 decimals, or ``None`` if non-positive."""
+    if cold_ms <= 0.0 or warm_ms <= 0.0:
+        return None
+    return round(cold_ms / warm_ms, 2)
 
 
 def _decode_body(raw: bytes, content_encoding: str) -> bytes:
@@ -370,10 +381,31 @@ def run_verification(
     """Run the full live verification and benchmark matrix against ``base_url``."""
     started_at = datetime.now(timezone.utc).isoformat()
 
-    # 1. Core endpoints
+    # 1. Core endpoints (including #2201 cold/warm/refresh TTL cache verification)
     health_res = probe_http(base_url, "/api/health", timeout=timeout)
-    backends_res = probe_http(base_url, "/api/backends/status", timeout=timeout)
+    backends_res = probe_http(base_url, "/api/backends/status?refresh=true", timeout=timeout)
+    backends_warm_res = probe_http(base_url, "/api/backends/status", timeout=timeout)
+    backends_refresh_res = probe_http(base_url, "/api/backends/status?refresh=true", timeout=timeout)
     envs_res = probe_http(base_url, "/api/envs", timeout=timeout)
+
+    backends_cache_header_present = any(
+        r["cache_status"] is not None
+        for r in (backends_res, backends_warm_res, backends_refresh_res)
+    )
+    backends_cache_summary = {
+        "cold_cache_status": backends_res["cache_status"],
+        "cold_latency_ms": backends_res["latency_ms"],
+        "warm_cache_status": backends_warm_res["cache_status"],
+        "warm_latency_ms": backends_warm_res["latency_ms"],
+        "refresh_cache_status": backends_refresh_res["cache_status"],
+        "refresh_latency_ms": backends_refresh_res["latency_ms"],
+        "speedup_ratio": compute_speedup_ratio(
+            backends_res["latency_ms"], backends_warm_res["latency_ms"]
+        ),
+        "cache_header_present": backends_cache_header_present,
+        "warm_hit_verified": backends_warm_res["cache_status"] == "HIT",
+        "refresh_bypass_verified": backends_refresh_res["cache_status"] == "MISS",
+    }
 
     backends_json = backends_res["json"] if isinstance(backends_res["json"], dict) else {}
     envs_json = envs_res["json"] if isinstance(envs_res["json"], dict) else {}
@@ -486,10 +518,12 @@ def run_verification(
         },
     }
 
-    # 3. All canonical /api/toolkits/<id>/status probes
+    # 3. All canonical /api/toolkits/<id>/status probes:
+    #    Pass 1 (cold / priming via ?refresh=true -> x-cgs-cache: MISS)
+    #    Pass 2 (warm second-pass -> x-cgs-cache: HIT)
     toolkit_status_rows: list[dict[str, Any]] = []
     for tid in toolkits:
-        res = probe_http(base_url, f"/api/toolkits/{tid}/status", timeout=timeout)
+        res = probe_http(base_url, f"/api/toolkits/{tid}/status?refresh=true", timeout=timeout)
         payload = res["json"] if isinstance(res["json"], dict) else {}
         prov = classify_status_provenance(payload)
         toolkit_status_rows.append(
@@ -501,11 +535,26 @@ def run_verification(
                 "provenance": prov,
                 "status_code": res["status_code"],
                 "latency_ms": res["latency_ms"],
+                "cache_status": res["cache_status"],
                 "gzip_enabled": res["gzip_enabled"],
                 "wire_bytes": res["wire_bytes"],
                 "decoded_bytes": res["decoded_bytes"],
                 "gzip_savings_pct": res["gzip_savings_pct"],
             }
+        )
+
+    for row in toolkit_status_rows:
+        tid = row["toolkit_id"]
+        warm_res = probe_http(base_url, f"/api/toolkits/{tid}/status", timeout=timeout)
+        row["warm_status_code"] = warm_res["status_code"]
+        row["warm_latency_ms"] = warm_res["latency_ms"]
+        row["warm_cache_status"] = warm_res["cache_status"]
+        row["warm_gzip_enabled"] = warm_res["gzip_enabled"]
+        row["warm_wire_bytes"] = warm_res["wire_bytes"]
+        row["warm_decoded_bytes"] = warm_res["decoded_bytes"]
+        row["warm_gzip_savings_pct"] = warm_res["gzip_savings_pct"]
+        row["cache_speedup_ratio"] = compute_speedup_ratio(
+            row["latency_ms"], warm_res["latency_ms"]
         )
 
     # 4. Representative POST /api/toolkits/<id>/run probes
@@ -562,11 +611,53 @@ def run_verification(
 
     # Aggregate summary
     status_ok = sum(1 for r in toolkit_status_rows if r["status_code"] == 200)
+    status_warm_ok = sum(1 for r in toolkit_status_rows if r["warm_status_code"] == 200)
+    status_cold_miss = sum(1 for r in toolkit_status_rows if r["cache_status"] == "MISS")
+    status_warm_hit = sum(1 for r in toolkit_status_rows if r["warm_cache_status"] == "HIT")
+    status_cache_header_present = any(
+        r["cache_status"] is not None or r["warm_cache_status"] is not None
+        for r in toolkit_status_rows
+    )
     status_gzip = sum(1 for r in toolkit_status_rows if r["gzip_enabled"])
     status_real_upstream = sum(1 for r in toolkit_status_rows if r["provenance"] == "real_upstream")
     uv_status_rows = [r for r in toolkit_status_rows if r["uv_managed"]]
     bin_status_rows = [r for r in toolkit_status_rows if r["compiled_binary"]]
     run_ok = sum(1 for r in toolkit_run_rows if r["status_code"] == 200)
+
+    status_cold_summary = _summarize_latencies([r["latency_ms"] for r in toolkit_status_rows])
+    status_warm_summary = _summarize_latencies([r["warm_latency_ms"] for r in toolkit_status_rows])
+    total_cold_ms = round(sum(r["latency_ms"] for r in toolkit_status_rows), 2)
+    total_warm_ms = round(sum(r["warm_latency_ms"] for r in toolkit_status_rows), 2)
+    status_cache_speedup = {
+        "median_speedup": compute_speedup_ratio(
+            status_cold_summary["median_ms"], status_warm_summary["median_ms"]
+        ),
+        "p95_speedup": compute_speedup_ratio(
+            status_cold_summary["p95_ms"], status_warm_summary["p95_ms"]
+        ),
+        "max_speedup": compute_speedup_ratio(
+            status_cold_summary["max_ms"], status_warm_summary["max_ms"]
+        ),
+        "total_cold_ms": total_cold_ms,
+        "total_warm_ms": total_warm_ms,
+        "total_speedup": compute_speedup_ratio(total_cold_ms, total_warm_ms),
+    }
+
+    backends_cache_ok = (
+        not backends_cache_header_present
+        or (
+            backends_res["cache_status"] == "MISS"
+            and backends_warm_res["cache_status"] == "HIT"
+            and backends_refresh_res["cache_status"] == "MISS"
+        )
+    )
+    status_cache_ok = (
+        not status_cache_header_present
+        or (
+            status_cold_miss == len(toolkit_status_rows)
+            and status_warm_hit == len(toolkit_status_rows)
+        )
+    )
 
     hosted_live_ok = (
         hosted_raycast_live_res["status_code"] == 200 and live_rc_json.get("available") is True
@@ -588,6 +679,9 @@ def run_verification(
     overall_ok = (
         health_res["status_code"] == 200
         and backends_res["status_code"] == 200
+        and backends_warm_res["status_code"] == 200
+        and backends_refresh_res["status_code"] == 200
+        and backends_cache_ok
         and envs_res["status_code"] == 200
         and hosted_catalog_res["status_code"] == 200
         and hosted_spectrum_res["status_code"] == 200
@@ -595,12 +689,14 @@ def run_verification(
         and hosted_local_ok
         and hosted_section["raycast_ssrf_reject"]["rejected_400"]
         and status_ok == len(toolkit_status_rows)
+        and status_warm_ok == len(toolkit_status_rows)
+        and status_cache_ok
         and run_ok == len(toolkit_run_rows)
         and upstream_exec_ok
     )
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "timestamp_utc": started_at,
         "base_url": base_url,
         "overall_ok": overall_ok,
@@ -620,6 +716,9 @@ def run_verification(
                 "installed_python_packages": installed_python_pkgs,
                 "compiled_binary_probes": binary_probes,
             },
+            "backends_status_warm": _strip_json_payload(backends_warm_res),
+            "backends_status_refresh": _strip_json_payload(backends_refresh_res),
+            "backends_status_cache": backends_cache_summary,
             "envs": {
                 **_strip_json_payload(envs_res),
                 "groups": env_groups,
@@ -633,6 +732,9 @@ def run_verification(
         "summary": {
             "toolkits_probed": len(toolkit_status_rows),
             "toolkits_status_200": status_ok,
+            "toolkits_status_warm_200": status_warm_ok,
+            "toolkits_status_cold_miss": status_cold_miss,
+            "toolkits_status_warm_hit": status_warm_hit,
             "toolkits_status_gzip": status_gzip,
             "toolkits_status_real_upstream": status_real_upstream,
             "toolkits_status_analytical_preview": len(toolkit_status_rows) - status_real_upstream,
@@ -642,7 +744,10 @@ def run_verification(
             "compiled_binaries_200": sum(1 for r in bin_status_rows if r["status_code"] == 200),
             "run_probes_total": len(toolkit_run_rows),
             "run_probes_200": run_ok,
-            "status_latency": _summarize_latencies([r["latency_ms"] for r in toolkit_status_rows]),
+            "status_latency": status_cold_summary,
+            "status_warm_latency": status_warm_summary,
+            "status_cache_speedup": status_cache_speedup,
+            "backends_status_cache": backends_cache_summary,
             "run_latency": _summarize_latencies([r["latency_ms"] for r in toolkit_run_rows]),
         },
     }
@@ -653,6 +758,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     s = report["summary"]
     core = report["core"]
     hosted = report["hosted"]
+    bcache = s.get("backends_status_cache", {})
+    scache = s.get("status_cache_speedup", {})
+    warm_lat = s.get("status_warm_latency", {})
+    b_speedup = f"{bcache['speedup_ratio']}x" if bcache.get("speedup_ratio") is not None else "n/a"
+    med_speedup = f"{scache['median_speedup']}x" if scache.get("median_speedup") is not None else "n/a"
+    p95_speedup = f"{scache['p95_speedup']}x" if scache.get("p95_speedup") is not None else "n/a"
+    max_speedup = f"{scache['max_speedup']}x" if scache.get("max_speedup") is not None else "n/a"
     lines: list[str] = [
         "# Live Upstream Toolkit & Hosted Raycast Verification Matrix",
         "",
@@ -666,11 +778,18 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| Metric | Measured Value |",
         "| --- | --- |",
         f"| Canonical `/api/toolkits/<id>/status` 200 OK | `{s['toolkits_status_200']}/{s['toolkits_probed']}` |",
+        f"| Canonical `/api/toolkits/<id>/status` warm `HIT` | `{s.get('toolkits_status_warm_hit', 0)}/{s['toolkits_probed']}` |",
         f"| `uv`-managed upstream toolkits status 200 OK | `{s['uv_managed_200']}/{s['uv_managed_probed']}` |",
         f"| Compiled binary probes status 200 OK | `{s['compiled_binaries_200']}/{s['compiled_binaries_probed']}` |",
         f"| Representative `/api/toolkits/<id>/run` 200 OK | `{s['run_probes_200']}/{s['run_probes_total']}` |",
-        f"| Status latency (median / p95 / max) | `{s['status_latency']['median_ms']} ms` / "
+        f"| `/api/backends/status` cold (`{bcache.get('cold_cache_status')}`) vs warm (`{bcache.get('warm_cache_status')}`) | "
+        f"`{bcache.get('cold_latency_ms', 0.0)} ms` -> `{bcache.get('warm_latency_ms', 0.0)} ms` (`{b_speedup}`) |",
+        f"| `/api/backends/status?refresh=true` bypass | `{bcache.get('refresh_cache_status')}` (`{bcache.get('refresh_latency_ms', 0.0)} ms`) |",
+        f"| Status cold (`MISS`) latency (median / p95 / max) | `{s['status_latency']['median_ms']} ms` / "
         f"`{s['status_latency']['p95_ms']} ms` / `{s['status_latency']['max_ms']} ms` |",
+        f"| Status warm (`HIT`) latency (median / p95 / max) | `{warm_lat.get('median_ms', 0.0)} ms` / "
+        f"`{warm_lat.get('p95_ms', 0.0)} ms` / `{warm_lat.get('max_ms', 0.0)} ms` |",
+        f"| Status warm-cache speedup (median / p95 / max) | `{med_speedup}` / `{p95_speedup}` / `{max_speedup}` |",
         f"| Run latency (median / p95 / max) | `{s['run_latency']['median_ms']} ms` / "
         f"`{s['run_latency']['p95_ms']} ms` / `{s['run_latency']['max_ms']} ms` |",
         f"| Hosted raycast SSRF confinement (`400`) | `{'PASS' if hosted['raycast_ssrf_reject']['rejected_400'] else 'FAIL'}` |",
@@ -800,10 +919,13 @@ def main(argv: list[str] | None = None) -> int:
         args.markdown_out.write_text(render_markdown(report), encoding="utf-8")
 
     summary = report["summary"]
+    bcache = summary["backends_status_cache"]
     print(
         f"[verify_live_upstream_matrix] base_url={report['base_url']} "
         f"overall_ok={report['overall_ok']} "
         f"status_200={summary['toolkits_status_200']}/{summary['toolkits_probed']} "
+        f"warm_hit={summary['toolkits_status_warm_hit']}/{summary['toolkits_probed']} "
+        f"backends_cache={bcache['cold_cache_status']}->{bcache['warm_cache_status']}->{bcache['refresh_cache_status']} "
         f"uv_managed={summary['uv_managed_200']}/{summary['uv_managed_probed']} "
         f"binaries={summary['compiled_binaries_200']}/{summary['compiled_binaries_probed']} "
         f"run_200={summary['run_probes_200']}/{summary['run_probes_total']}"

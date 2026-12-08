@@ -9,7 +9,9 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -22,16 +24,43 @@ import verify_live_upstream_matrix as mod  # noqa: E402
 
 
 class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
-    """Minimal mocked HaloSight HTTP server supporting gzip compression."""
+    """Minimal mocked HaloSight HTTP server supporting gzip compression and #2201 TTL cache."""
 
     fail_health: bool = False
     allow_ssrf_bug: bool = False
     hosted_raycast_available: bool = False
     fail_hosted_catalog: bool = False
     fail_upstream_exec: bool = False
+    emit_status_cache_headers: bool = True
+    break_warm_cache: bool = False
+    break_refresh_bypass: bool = False
+    cold_delay_s: float = 0.0
+    cache_lock: threading.Lock
+    warm_cache_keys: set[str]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def _resolve_status_cache_header(self, cache_key: str, query_string: str) -> dict[str, str] | None:
+        if not self.emit_status_cache_headers:
+            return None
+        params = urllib.parse.parse_qs(query_string)
+        refresh = any(v.lower() in {"1", "true", "yes"} for v in params.get("refresh", []))
+        with self.cache_lock:
+            is_warm = cache_key in self.warm_cache_keys
+            if refresh:
+                if self.break_refresh_bypass and is_warm:
+                    return {"x-cgs-cache": "HIT"}
+                self.warm_cache_keys.add(cache_key)
+                if self.cold_delay_s > 0.0:
+                    time.sleep(self.cold_delay_s)
+                return {"x-cgs-cache": "MISS"}
+            if is_warm and not self.break_warm_cache:
+                return {"x-cgs-cache": "HIT"}
+            self.warm_cache_keys.add(cache_key)
+            if self.cold_delay_s > 0.0:
+                time.sleep(self.cold_delay_s)
+            return {"x-cgs-cache": "MISS"}
 
     def _send_json(
         self,
@@ -57,7 +86,7 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
-        path = self.path.split("?", 1)[0]
+        path, _, query_string = self.path.partition("?")
         if path == "/api/health":
             if self.fail_health:
                 self._send_json(503, {"status": "error"})
@@ -66,6 +95,7 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/backends/status":
+            cache_headers = self._resolve_status_cache_header("backends_status", query_string)
             packages = [
                 {"id": "yt", "toolkit_id": "trident-yt", "kind": "python", "installed": True, "version": "4.4.0"},
                 {"id": "trident", "toolkit_id": "trident-yt", "kind": "python", "installed": True, "version": "1.4.2"},
@@ -92,6 +122,7 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
                     "toolkit_count": 46,
                     "packages": packages,
                 },
+                extra_headers=cache_headers,
             )
             return
 
@@ -130,6 +161,7 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
 
         if path.startswith("/api/toolkits/") and path.endswith("/status"):
             tid = path.split("/")[3]
+            cache_headers = self._resolve_status_cache_header(f"toolkit:{tid}", query_string)
             if tid in {"trident-yt", "ramses", "arepo-sublink"}:
                 self._send_json(
                     200,
@@ -139,6 +171,7 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
                         "external_bridge_ready": True,
                         "env_group": "cgm",
                     },
+                    extra_headers=cache_headers,
                 )
             else:
                 self._send_json(
@@ -149,6 +182,7 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
                         "external_available": False,
                         "env_group": "dyn" if tid in mod.UV_MANAGED_TOOLKITS else None,
                     },
+                    extra_headers=cache_headers,
                 )
             return
 
@@ -257,6 +291,10 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
         hosted_raycast_available: bool = False,
         fail_hosted_catalog: bool = False,
         fail_upstream_exec: bool = False,
+        emit_status_cache_headers: bool = True,
+        break_warm_cache: bool = False,
+        break_refresh_bypass: bool = False,
+        cold_delay_s: float = 0.0,
     ) -> tuple[_ReusableTCPServer, str]:
         handler_cls = type(
             "BoundMockHandler",
@@ -267,6 +305,12 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
                 "hosted_raycast_available": hosted_raycast_available,
                 "fail_hosted_catalog": fail_hosted_catalog,
                 "fail_upstream_exec": fail_upstream_exec,
+                "emit_status_cache_headers": emit_status_cache_headers,
+                "break_warm_cache": break_warm_cache,
+                "break_refresh_bypass": break_refresh_bypass,
+                "cold_delay_s": cold_delay_s,
+                "cache_lock": threading.Lock(),
+                "warm_cache_keys": set(),
             },
         )
         server = _ReusableTCPServer(("127.0.0.1", 0), handler_cls)
@@ -289,6 +333,9 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
         self.assertEqual(mod.compute_gzip_savings_pct(200, 1000), 80.0)
         self.assertEqual(mod.compute_gzip_savings_pct(0, 1000), 0.0)
         self.assertEqual(mod.compute_gzip_savings_pct(100, 0), 0.0)
+        self.assertEqual(mod.compute_speedup_ratio(120.0, 0.5), 240.0)
+        self.assertIsNone(mod.compute_speedup_ratio(0.0, 1.0))
+        self.assertIsNone(mod.compute_speedup_ratio(10.0, 0.0))
 
         self.assertEqual(
             mod.classify_status_provenance({"native_available": True, "external_available": False}),
@@ -363,6 +410,9 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
         summary = report["summary"]
         self.assertEqual(summary["toolkits_probed"], 46)
         self.assertEqual(summary["toolkits_status_200"], 46)
+        self.assertEqual(summary["toolkits_status_warm_200"], 46)
+        self.assertEqual(summary["toolkits_status_cold_miss"], 46)
+        self.assertEqual(summary["toolkits_status_warm_hit"], 46)
         self.assertEqual(summary["toolkits_status_gzip"], 46)
         self.assertEqual(summary["toolkits_status_real_upstream"], 3)
         self.assertEqual(summary["uv_managed_probed"], 35)
@@ -370,6 +420,18 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
         self.assertEqual(summary["compiled_binaries_probed"], 8)
         self.assertEqual(summary["compiled_binaries_200"], 8)
         self.assertEqual(summary["run_probes_200"], len(mod.DEFAULT_RUN_SAMPLE_TOOLKITS))
+
+        # Status-probe TTL cache (#2201) assertions
+        bcache = report["core"]["backends_status_cache"]
+        self.assertEqual(bcache["cold_cache_status"], "MISS")
+        self.assertEqual(bcache["warm_cache_status"], "HIT")
+        self.assertEqual(bcache["refresh_cache_status"], "MISS")
+        self.assertTrue(bcache["warm_hit_verified"])
+        self.assertTrue(bcache["refresh_bypass_verified"])
+        self.assertIsNotNone(bcache["speedup_ratio"])
+        self.assertEqual(report["toolkit_status_matrix"][0]["cache_status"], "MISS")
+        self.assertEqual(report["toolkit_status_matrix"][0]["warm_cache_status"], "HIT")
+        self.assertIsNotNone(summary["status_cache_speedup"]["median_speedup"])
 
         # Hosted checks & gzip compression
         self.assertEqual(report["hosted"]["catalog"]["status_code"], 200)
@@ -427,6 +489,57 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
             ["--base-url", bad_upstream_url, "--toolkits", "trident-yt", "--skip-upstream-exec"]
         )
         self.assertEqual(rc_up_skip, 0)
+
+    def test_status_cache_miss_hit_speedup_and_refresh_bypass(self) -> None:
+        # Cold delay ensures measurable speedup ratio (> 1.0x) on warm HIT pass.
+        _, base_url = self._start_server(cold_delay_s=0.015)
+        report = mod.run_verification(
+            base_url,
+            toolkits=("trident-yt", "cloudy", "agama"),
+            run_sample_toolkits=("cloudy",),
+            skip_upstream_exec=True,
+        )
+        self.assertTrue(report["overall_ok"])
+        bcache = report["core"]["backends_status_cache"]
+        self.assertEqual(bcache["cold_cache_status"], "MISS")
+        self.assertEqual(bcache["warm_cache_status"], "HIT")
+        self.assertEqual(bcache["refresh_cache_status"], "MISS")
+        self.assertTrue(bcache["warm_hit_verified"])
+        self.assertTrue(bcache["refresh_bypass_verified"])
+        self.assertGreater(bcache["speedup_ratio"], 2.0)
+
+        s = report["summary"]
+        self.assertEqual(s["toolkits_status_cold_miss"], 3)
+        self.assertEqual(s["toolkits_status_warm_hit"], 3)
+        self.assertGreater(s["status_cache_speedup"]["median_speedup"], 2.0)
+        self.assertGreater(s["status_cache_speedup"]["total_speedup"], 2.0)
+
+    def test_status_cache_regression_failures_and_legacy_no_header_compat(self) -> None:
+        # ?refresh=true returning HIT must fail overall_ok.
+        _, broken_refresh_url = self._start_server(break_refresh_bypass=True)
+        rc_refresh = mod.main(
+            ["--base-url", broken_refresh_url, "--toolkits", "cloudy", "--skip-upstream-exec"]
+        )
+        self.assertEqual(rc_refresh, 1)
+
+        # Warm second-pass returning MISS when x-cgs-cache is enabled must fail overall_ok.
+        _, broken_warm_url = self._start_server(break_warm_cache=True)
+        rc_warm = mod.main(
+            ["--base-url", broken_warm_url, "--toolkits", "cloudy", "--skip-upstream-exec"]
+        )
+        self.assertEqual(rc_warm, 1)
+
+        # Pre-#2201 servers without x-cgs-cache headers still pass gracefully.
+        _, legacy_url = self._start_server(emit_status_cache_headers=False)
+        legacy_report = mod.run_verification(
+            legacy_url,
+            toolkits=("cloudy",),
+            run_sample_toolkits=("cloudy",),
+            skip_upstream_exec=True,
+        )
+        self.assertTrue(legacy_report["overall_ok"])
+        self.assertFalse(legacy_report["core"]["backends_status_cache"]["cache_header_present"])
+        self.assertEqual(legacy_report["summary"]["toolkits_status_warm_hit"], 0)
 
 
 if __name__ == "__main__":
