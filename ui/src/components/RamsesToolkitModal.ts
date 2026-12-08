@@ -1716,22 +1716,28 @@ export class RamsesToolkitModal {
         plotSkel.innerHTML = '';
       }
     }
-    if (active) {
-      const kpiEl = this.root.querySelector<HTMLElement>('[data-role="kpi"]');
-      if (kpiEl) {
+    const kpiEl = this.root.querySelector<HTMLElement>('[data-role="kpi"]');
+    if (kpiEl) {
+      if (active) {
         kpiEl.innerHTML = renderSkeletonCardStack({
           label: 'Computing RAMSES AMR summary metrics',
           className: 'ramses-kpi-skeleton',
           cards: [{ titleWidth: 48, lineWidths: [84, 66], compact: true }],
         });
+      } else if (kpiEl.innerHTML.includes('cgs-skeleton-stack')) {
+        kpiEl.innerHTML = '';
       }
-      const tbody = this.root.querySelector<HTMLElement>('[data-role="octree-table"]');
-      if (tbody) {
+    }
+    const tbody = this.root.querySelector<HTMLElement>('[data-role="octree-table"]');
+    if (tbody) {
+      if (active) {
         tbody.innerHTML = `<tr><td colspan="6">${renderSkeletonLines({
           label: 'Loading RAMSES AMR octree levels',
           widths: [88, 76, 68, 60],
           compact: true,
         })}</td></tr>`;
+      } else if (tbody.innerHTML.includes('cgs-skeleton-stack')) {
+        tbody.innerHTML = '';
       }
     }
   }

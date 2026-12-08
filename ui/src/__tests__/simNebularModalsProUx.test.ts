@@ -172,6 +172,7 @@ describe('Wave 174E simulation & nebular toolkit modals shimmer skeletons & sema
     assert.equal(slots['phase-skeleton'].innerHTML, '');
     assert.equal(slots['shmf-skeleton'].hidden, true);
     assert.equal(slots['mah-skeleton'].hidden, true);
+    assert.equal(slots['catalog-rows'].innerHTML, '');
   });
 
   it('PynbodyToolkitModal wires shimmer skeletons, crosshair canvases, and pointer controls', () => {
@@ -231,6 +232,7 @@ describe('Wave 174E simulation & nebular toolkit modals shimmer skeletons & sema
     assert.equal(slots['vcirc-skeleton'].hidden, true);
     assert.equal(slots['vcirc-skeleton'].innerHTML, '');
     assert.equal(slots['tangos-dt-skeleton'].hidden, true);
+    assert.equal(slots['alignment-table'].innerHTML, '');
   });
 
   it('RamsesToolkitModal wires shimmer skeletons, crosshair canvas, and pointer controls', () => {
@@ -289,6 +291,8 @@ describe('Wave 174E simulation & nebular toolkit modals shimmer skeletons & sema
     setColdLoading(false);
     assert.equal(roles['plot-skeleton'].hidden, true);
     assert.equal(roles['plot-skeleton'].innerHTML, '');
+    assert.equal(roles.kpi.innerHTML, '');
+    assert.equal(roles['octree-table'].innerHTML, '');
   });
 
   it('preserves reduced-motion, dark/light skeleton contrast, and contextual cursor CSS rules', () => {

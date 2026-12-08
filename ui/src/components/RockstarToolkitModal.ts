@@ -1633,14 +1633,16 @@ export class RockstarToolkitModal {
         el.innerHTML = '';
       }
     }
-    if (active) {
-      const tbody = this.backdrop.querySelector<HTMLElement>('[data-slot="catalog-rows"]');
-      if (tbody) {
+    const tbody = this.backdrop.querySelector<HTMLElement>('[data-slot="catalog-rows"]');
+    if (tbody) {
+      if (active) {
         tbody.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
           label: 'Loading ROCKSTAR halo catalog',
           widths: [86, 74, 62],
           compact: true,
         })}</td></tr>`;
+      } else if (tbody.innerHTML.includes('cgs-skeleton-stack')) {
+        tbody.innerHTML = '';
       }
     }
   }

@@ -1469,14 +1469,16 @@ export class PynbodyToolkitModal {
         el.innerHTML = '';
       }
     }
-    if (active) {
-      const alignSlot = this.backdrop.querySelector<HTMLElement>('[data-slot="alignment-table"]');
-      if (alignSlot) {
+    const alignSlot = this.backdrop.querySelector<HTMLElement>('[data-slot="alignment-table"]');
+    if (alignSlot) {
+      if (active) {
         alignSlot.innerHTML = renderSkeletonLines({
           label: 'Computing angular momentum alignment diagnostics',
           widths: [60, 88, 76, 82, 68],
           includeTitle: true,
         });
+      } else if (alignSlot.innerHTML.includes('cgs-skeleton-stack')) {
+        alignSlot.innerHTML = '';
       }
     }
   }
