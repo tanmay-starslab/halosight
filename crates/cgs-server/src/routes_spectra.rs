@@ -135,7 +135,7 @@ pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, B
 
 /// Re-evaluate per-cell 16-ion densities and integrated column densities on a completed
 /// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
-fn apply_ionization_model_to_raycast(
+pub(crate) fn apply_ionization_model_to_raycast(
     rc: &mut RayCastResult,
     snapshot: &GasSnapshot,
     redshift: f64,
@@ -1390,7 +1390,7 @@ pub struct RayCastApiRequest {
 }
 
 /// Validated SPICE extraction for the `include_absorbers` flag; sending `spice` also opts in.
-fn absorbers_for(
+pub(crate) fn absorbers_for(
     include: bool,
     spice: Option<SpiceConfig>,
 ) -> Result<Option<SpiceConfig>, Box<Response>> {
@@ -1410,7 +1410,7 @@ fn default_true() -> bool {
 
 /// Clear `flux_true` / `flux_lsf` after kinematics and diagnostics have been computed
 /// when the caller opted out of arrays it does not draw.
-fn trim_unrequested_flux_arrays(
+pub(crate) fn trim_unrequested_flux_arrays(
     spectra: &mut [IonSpectrumWithKinematics],
     include_flux_true: bool,
     include_flux_lsf: bool,
@@ -1528,7 +1528,7 @@ pub(crate) async fn resolve_snapshot_for_request(
     }
 }
 
-fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
+pub(crate) fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
     if !ray.origin_kpc.iter().all(|v| v.is_finite()) {
         return Err("ray.origin_kpc must contain finite coordinates".to_string());
     }
@@ -1568,7 +1568,7 @@ fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
+pub(crate) fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
     if synth.num_pixels == 0 {
         return Err("synthesis.num_pixels must be >= 1".to_string());
     }
@@ -1610,7 +1610,7 @@ fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String> {
+pub(crate) fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String> {
     if !attr.v_lo_kms.is_finite() || !attr.v_hi_kms.is_finite() {
         return Err("attribution.v_lo_kms and attribution.v_hi_kms must be finite".to_string());
     }
@@ -2526,7 +2526,7 @@ pub struct SpectrumPostRequest {
 pub(crate) const MAX_NUM_PIXELS: usize = 4096;
 
 /// Which ion and velocity window to trace back to ray cells.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AttributionRequest {
     pub ion: cgs_core::IonId,
     pub v_lo_kms: f64,
@@ -2592,14 +2592,14 @@ fn default_ray_samples() -> usize {
 /// Default sightline length [kpc]: the per-scale preset (`2 R_vir` for CGM/ICM, one box crossing
 /// for ISM/IGM, clamped to the box) when the scale is known and gives a positive length, otherwise
 /// the historical `1.1 x box`.
-fn default_ray_length_kpc(scale: &str, rvir_kpc: f64, box_size_kpc: f64) -> f64 {
+pub(crate) fn default_ray_length_kpc(scale: &str, rvir_kpc: f64, box_size_kpc: f64) -> f64 {
     cgs_core::ScaleLinePreset::from_name(scale)
         .map(|p| p.sightline_length_kpc(rvir_kpc, box_size_kpc))
         .filter(|l| *l > 0.0)
         .unwrap_or_else(|| box_size_kpc.max(2e-3) * 1.1)
 }
 
-fn build_ray_from_angles(
+pub(crate) fn build_ray_from_angles(
     box_size_kpc: f64,
     length_kpc: f64,
     impact_b_frac: f64,

@@ -1,0 +1,1120 @@
+//! `POST /api/hosted/raycast` — Live Rust `cgs-core` (`cast_ray` + CLOUDY + SPICE)
+//! sightline synthesis on real Hugging Face Option B (`CGS1`) gas bundles, with
+//! confined `DiskCache` + in-memory LRU caching and optional `CGS_ORACLE_RAYCAST_URL`
+//! upstream proxy support.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{
+    absorbers::{spice_extract_ions_with_report, Absorber, SpiceConfig},
+    atlas::AtlasScale,
+    diagnostics::{
+        flag_sightline_anomalies_with_model, spice_non_finite_anomaly, AnomalyFlag,
+        ProvenanceCapsule,
+    },
+    kinematics::SpectrumKinematics,
+    raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
+    voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
+    GasSnapshot, SimFormat, SpatialIndex, ALL_IONS,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    routes_hosted::{
+        confined_upstream_url, fetch_and_cache_to_disk_with_opts, safe_join_relative,
+    },
+    routes_spectra::{
+        absorbers_for, apply_ionization_model_to_raycast, attach_kinematics,
+        build_ray_from_angles, default_ray_length_kpc, resolve_hi_model,
+        resolve_ionization_model, trim_unrequested_flux_arrays, validate_attribution_request,
+        validate_ray_spec, validate_synthesis_config, AttributionRequest,
+        IonSpectrumWithKinematics, MAX_NUM_PIXELS,
+    },
+    AppState, LoadedSnapshot, HF_ALLOWED_PREFIX,
+};
+
+fn default_true() -> bool {
+    true
+}
+
+/// Request payload for `POST /api/hosted/raycast`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HostedRayCastRequest {
+    pub object_id: String,
+    /// Optional hosted catalog base URL (must be under `HF_ALLOWED_PREFIX` to be used).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Optional explicit Option B CGS1 gas bundle URL (strictly confined to `HF_ALLOWED_PREFIX`).
+    #[serde(default)]
+    pub bundle_url: Option<String>,
+    /// Optional two-point custom ray start endpoint in kpc (disk/halo frame).
+    #[serde(default)]
+    pub p0: Option<[f64; 3]>,
+    /// Optional two-point custom ray end endpoint in kpc (disk/halo frame).
+    #[serde(default)]
+    pub p1: Option<[f64; 3]>,
+    /// Optional explicit ray specification (same schema as `POST /api/ray/cast`).
+    #[serde(default)]
+    pub ray: Option<RaySpec>,
+    /// Optional angular ray fallback: normalized impact parameter `b / (box/2)`.
+    #[serde(default)]
+    pub impact_b: Option<f64>,
+    #[serde(default)]
+    pub azimuth_deg: Option<f64>,
+    #[serde(default)]
+    pub inclination_deg: Option<f64>,
+    #[serde(default)]
+    pub num_samples: Option<usize>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    /// Optional list of ion IDs/names to return (defaults to all 16 ions when omitted/empty).
+    #[serde(default)]
+    pub ions: Option<Vec<String>>,
+    /// Optional instrument preset shorthand (e.g. `COS-G130M`, `STIS-E140M`, `HIRES`, `XRISM-Resolve`).
+    #[serde(default)]
+    pub instrument: Option<String>,
+    /// Optional S/N shorthand override applied to `synthesis.snr`.
+    #[serde(default)]
+    pub snr: Option<f64>,
+    #[serde(default)]
+    pub synthesis: SynthesisConfig,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub hi_model: Option<String>,
+    #[serde(default)]
+    pub include_samples: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
+    #[serde(default = "default_true")]
+    pub include_absorbers: bool,
+    #[serde(default)]
+    pub spice: Option<SpiceConfig>,
+    #[serde(default)]
+    pub attribution: Option<AttributionRequest>,
+    /// When `true`, only consult the local confined SSD cache without making network requests.
+    #[serde(default)]
+    pub prefer_local: Option<bool>,
+}
+
+/// Response payload for `POST /api/hosted/raycast` on real Option B gas cells.
+#[derive(Debug, Serialize)]
+pub struct HostedRayCastResponse {
+    pub available: bool,
+    pub source: String,
+    pub object_id: String,
+    pub snapshot_source: String,
+    pub bundle_url: String,
+    pub cache_status: String,
+    pub oracle_proxied: bool,
+    pub synthetic: bool,
+    pub model: &'static str,
+    pub model_label: &'static str,
+    pub hi_source: &'static str,
+    pub abundance_source: &'static str,
+    pub raycast_ms: f64,
+    pub voigt_ms: f64,
+    pub total_ms: f64,
+    pub total_nh_cm2: f64,
+    pub column_densities_cm2: [f64; 16],
+    pub num_cells_intersected: usize,
+    pub samples: Vec<cgs_core::RayCellSample>,
+    pub los_profile: Vec<LosSample>,
+    pub spectra: Vec<IonSpectrumWithKinematics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceCapsule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_messenger: Option<MultiMessengerIntegrals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<cgs_core::tau_attribution::TauAttribution>,
+    pub noise_seed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absorbers: Option<Vec<Absorber>>,
+}
+
+/// Structured fallback response when no Option B gas bundle exists for an object yet.
+#[derive(Debug, Serialize)]
+pub struct HostedRayCastUnavailable {
+    pub available: bool,
+    pub source: &'static str,
+    pub object_id: String,
+    pub fallback_reason: String,
+    pub checked_urls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oracle_note: Option<String>,
+    pub error: String,
+}
+
+fn allowed_hf_prefix(state: &AppState) -> &str {
+    #[cfg(test)]
+    if let Some(ref p) = state.hosted_raycast_prefix_override {
+        return p.as_str();
+    }
+    let _ = state;
+    HF_ALLOWED_PREFIX
+}
+
+/// Strip canonical UI scale prefix (`cgm-`, `icm-`, `igm-`, `ism-`) to obtain the raw HF folder ID.
+pub(crate) fn normalize_hosted_object_id(object_id: &str) -> Result<String, String> {
+    let trimmed = object_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("object_id must be a non-empty string up to 128 characters".to_string());
+    }
+    if trimmed.contains(['/', '\\', '\0', '?', '#', '\r', '\n'])
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(
+            "object_id contains disallowed path or control characters".to_string(),
+        );
+    }
+    let stripped = trimmed
+        .strip_prefix("cgm-")
+        .or_else(|| trimmed.strip_prefix("icm-"))
+        .or_else(|| trimmed.strip_prefix("igm-"))
+        .or_else(|| trimmed.strip_prefix("ism-"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err("object_id cannot be only a scale prefix".to_string());
+    }
+    Ok(stripped.to_string())
+}
+
+fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(parsed) = AtlasScale::from_slug(s) {
+            return parsed;
+        }
+    }
+    let lower = object_id.trim().to_ascii_lowercase();
+    if lower.starts_with("icm-") {
+        AtlasScale::Icm
+    } else if lower.starts_with("igm-") {
+        AtlasScale::Igm
+    } else if lower.starts_with("ism-") {
+        AtlasScale::Ism
+    } else {
+        AtlasScale::Cgm
+    }
+}
+
+/// Resolve ordered, deduplicated Option B CGS1 bundle candidate URLs strictly under `allowed_prefix`.
+pub(crate) fn resolve_option_b_candidate_urls(
+    state: &AppState,
+    object_id: &str,
+    raw_id: &str,
+    scale: Option<&str>,
+    base_url: Option<&str>,
+    bundle_url: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let prefix = allowed_hf_prefix(state);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_confined = |candidate: &str| {
+        if candidate.contains(['\r', '\n', '\0']) || candidate.ends_with('/') {
+            return false;
+        }
+        if let Some(clean) = confined_upstream_url(candidate, prefix) {
+            if seen.insert(clean.clone()) {
+                out.push(clean);
+            }
+            return true;
+        }
+        false
+    };
+
+    if let Some(raw_bundle) = bundle_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if !push_confined(raw_bundle) {
+            return Err(format!(
+                "Invalid bundle_url: must be a file URL under {prefix}"
+            ));
+        }
+        return Ok(out);
+    }
+
+    if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_base.starts_with(prefix) && !raw_base.contains(['\r', '\n', '\0']) {
+            let trimmed_base = raw_base.trim_end_matches('/');
+            let _ = push_confined(&format!("{trimmed_base}/gas.cgs1"));
+            let _ = push_confined(&format!("{trimmed_base}/cells.cgs1"));
+        }
+    }
+
+    let atlas_scale = parse_scale(scale, object_id);
+    if let Some(entry) = state.registry.get(atlas_scale) {
+        let trimmed_hf = entry.hf_base_url.trim_end_matches('/');
+        if trimmed_hf.starts_with(prefix) {
+            if raw_id == entry.default_object_id {
+                let _ = push_confined(&format!("{trimmed_hf}/gas.cgs1"));
+            }
+            let _ = push_confined(&format!("{trimmed_hf}/{raw_id}/gas.cgs1"));
+            let _ = push_confined(&format!("{trimmed_hf}/{raw_id}/cells.cgs1"));
+        }
+    }
+
+    // Well-known default CGM TNG50 benchmark repo fallback if registry base was customized
+    if raw_id == "488530" {
+        let _ = push_confined(&format!("{prefix}tng50-sub488530-viz/resolve/main/gas.cgs1"));
+        let _ = push_confined(&format!(
+            "{prefix}tng50-sub488530-viz/resolve/main/488530/gas.cgs1"
+        ));
+    }
+
+    Ok(out)
+}
+
+fn apply_instrument_shorthand(synth: &mut SynthesisConfig, instrument: Option<&str>) {
+    let Some(inst) = instrument.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let lower = inst.to_ascii_lowercase();
+    if synth.resolving_power.is_none() {
+        if lower.contains("cos") {
+            synth.resolving_power = Some(18_000.0);
+        } else if lower.contains("stis") {
+            synth.resolving_power = Some(45_800.0);
+        } else if lower.contains("hires") {
+            synth.resolving_power = Some(45_000.0);
+        } else if lower.contains("uves") {
+            synth.resolving_power = Some(50_000.0);
+        } else if lower.contains("espresso") {
+            synth.resolving_power = Some(140_000.0);
+        }
+    }
+    if synth.resolving_power_xray.is_none() {
+        if lower.contains("xrism") || lower.contains("resolve") {
+            synth.resolving_power_xray = Some(1_200.0);
+        } else if lower.contains("athena") || lower.contains("x-ifu") || lower.contains("xifu") {
+            synth.resolving_power_xray = Some(2_800.0);
+        } else if lower.contains("lem") {
+            synth.resolving_power_xray = Some(3_000.0);
+        } else if lower.contains("chandra") || lower.contains("letg") {
+            synth.resolving_power_xray = Some(1_000.0);
+        }
+    }
+}
+
+fn build_hosted_ray_spec(
+    req: &HostedRayCastRequest,
+    snap: &GasSnapshot,
+) -> Result<RaySpec, String> {
+    if let (Some(p0), Some(p1)) = (req.p0, req.p1) {
+        if !p0.iter().all(|v| v.is_finite()) || !p1.iter().all(|v| v.is_finite()) {
+            return Err("p0 and p1 must contain finite coordinates".to_string());
+        }
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dz = p1[2] - p0[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !len.is_finite() || len <= 1e-6 {
+            return Err("p0 and p1 must define a non-zero ray segment".to_string());
+        }
+        let ray = RaySpec {
+            origin_kpc: p0,
+            direction: [dx / len, dy / len, dz / len],
+            length_kpc: len,
+            num_samples: Some(req.num_samples.unwrap_or(256).clamp(32, 2048)),
+            step_kpc: None,
+            redshift: req.ray.as_ref().and_then(|r| r.redshift),
+            hubble_flow: req.ray.as_ref().is_some_and(|r| r.hubble_flow),
+        };
+        validate_ray_spec(&ray)?;
+        return Ok(ray);
+    }
+    if req.p0.is_some() || req.p1.is_some() {
+        return Err("Both p0 and p1 must be provided for two-point raycast".to_string());
+    }
+    if let Some(ref ray) = req.ray {
+        validate_ray_spec(ray)?;
+        return Ok(ray.clone());
+    }
+
+    let impact_b = req.impact_b.unwrap_or(0.25);
+    let azimuth_deg = req.azimuth_deg.unwrap_or(0.0);
+    let inclination_deg = req.inclination_deg.unwrap_or(60.0);
+    if !impact_b.is_finite() || impact_b < 0.0 {
+        return Err(format!("impact_b must be finite and >= 0, got {impact_b}"));
+    }
+    if !azimuth_deg.is_finite() || !inclination_deg.is_finite() {
+        return Err("azimuth_deg and inclination_deg must be finite".to_string());
+    }
+    let scale_str = req.scale.as_deref().unwrap_or("CGM");
+    let box_kpc = if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
+        snap.meta.box_size_kpc
+    } else {
+        req.box_size
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(400.0)
+    };
+    let length_kpc = default_ray_length_kpc(scale_str, snap.meta.rvir_kpc, box_kpc);
+    let ray = build_ray_from_angles(
+        box_kpc,
+        length_kpc,
+        impact_b,
+        azimuth_deg,
+        inclination_deg,
+        req.num_samples.unwrap_or(256),
+    );
+    validate_ray_spec(&ray)?;
+    Ok(ray)
+}
+
+fn ion_matches_filter(ion_id: &str, filter: &[String]) -> bool {
+    let norm = ion_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    filter.iter().any(|f| {
+        let f_norm = f
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        !f_norm.is_empty() && norm == f_norm
+    })
+}
+
+async fn try_oracle_upstream_proxy(
+    state: &AppState,
+    req: &HostedRayCastRequest,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(ref raw_oracle) = state.oracle_raycast_url else {
+        return Ok(None);
+    };
+    if req.prefer_local.unwrap_or(false) {
+        return Ok(None);
+    }
+    let trimmed = raw_oracle.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let endpoint = if trimmed.ends_with("/api/hosted/raycast") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/api/hosted/raycast")
+    };
+
+    let body_bytes = serde_json::to_vec(req)
+        .map_err(|e| format!("Failed serializing Oracle upstream request: {e}"))?;
+    let mut http_req = state
+        .http_client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(60))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes);
+    if let Some(ref tok) = state.oracle_raycast_token {
+        http_req = http_req.bearer_auth(tok);
+    }
+    let resp = http_req
+        .send()
+        .await
+        .map_err(|e| format!("Oracle upstream unreachable ({endpoint}): {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Oracle upstream returned HTTP {status}"));
+    }
+    let resp_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Oracle upstream response body: {e}"))?;
+    let mut val: serde_json::Value = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| format!("Oracle upstream returned invalid JSON: {e}"))?;
+    let has_spectra = val
+        .get("spectra")
+        .and_then(|s| s.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let is_synthetic = val
+        .get("synthetic")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    if !has_spectra || is_synthetic {
+        return Err("Oracle upstream did not return real non-synthetic spectra".to_string());
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("available".to_string())
+            .or_insert(serde_json::Value::Bool(true));
+        obj.entry("source".to_string())
+            .or_insert(serde_json::Value::String("hosted_option_b".to_string()));
+        obj.insert(
+            "oracle_proxied".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        obj.entry("cache_status".to_string())
+            .or_insert(serde_json::Value::String("ORACLE".to_string()));
+    }
+    Ok(Some(val))
+}
+
+async fn load_or_fetch_hosted_bundle(
+    state: &AppState,
+    candidates: &[String],
+    prefer_local: bool,
+) -> Result<(Arc<LoadedSnapshot>, String, String), (StatusCode, Vec<String>, String)> {
+    let prefix = allowed_hf_prefix(state);
+    let hf_cache_root = state.cache.root().join("hf");
+    let mut checked = Vec::with_capacity(candidates.len());
+    let mut saw_network_or_5xx = false;
+    let mut last_err = String::new();
+
+    for url in candidates {
+        checked.push(url.clone());
+        let Some(suffix) = url.strip_prefix(prefix) else {
+            last_err = format!("Candidate URL outside allowed prefix: {url}");
+            continue;
+        };
+        let Some(cache_path) = safe_join_relative(&hf_cache_root, suffix) else {
+            last_err = format!("Invalid cache path for {url}");
+            continue;
+        };
+
+        // Fast-path: already parsed and KD-tree indexed in memory LRU cache
+        let mem_key = format!("hosted-option-b:{url}");
+        if let Ok(mut guard) = state.object_cache.write() {
+            if let Some(loaded) = guard.get(&mem_key) {
+                state.inc_object_cache_hit();
+                return Ok((Arc::clone(loaded), url.clone(), "MEMORY-HIT".to_string()));
+            }
+        }
+
+        // Download or hit confined DiskCache
+        let cache_header = match fetch_and_cache_to_disk_with_opts(
+            state,
+            url,
+            &cache_path,
+            Some(Duration::from_secs(30)),
+            prefer_local,
+            true,
+        )
+        .await
+        {
+            Ok((_file, hdr)) => hdr.to_string(),
+            Err((status, msg)) => {
+                if status == StatusCode::SERVICE_UNAVAILABLE
+                    || status == StatusCode::BAD_GATEWAY
+                    || status == StatusCode::GATEWAY_TIMEOUT
+                    || status.is_server_error()
+                {
+                    saw_network_or_5xx = true;
+                }
+                last_err = format!("{url}: HTTP {} ({msg})", status.as_u16());
+                continue;
+            }
+        };
+
+        // Load real CGS1 gas cells and build KD-tree on blocking pool
+        let load_path = cache_path.clone();
+        let source_label = format!("hf-option-b:{url}");
+        let loaded_res = tokio::task::spawn_blocking(move || {
+            let snap = GasSnapshot::load_cgs1_file(&load_path)
+                .map_err(|e| format!("Invalid Option B CGS1 bundle: {e}"))?;
+            if snap.is_empty() {
+                return Err("Option B CGS1 bundle contains zero gas cells".to_string());
+            }
+            if snap.meta.format == SimFormat::Synthetic {
+                return Err(
+                    "Refusing Option B bundle marked as Synthetic rather than real simulation cells"
+                        .to_string(),
+                );
+            }
+            let index = SpatialIndex::build(&snap);
+            Ok::<Arc<LoadedSnapshot>, String>(Arc::new(LoadedSnapshot {
+                snapshot: snap,
+                index,
+                source: source_label,
+                version: 0,
+            }))
+        })
+        .await;
+
+        match loaded_res {
+            Ok(Ok(loaded)) => {
+                let est_bytes = crate::estimate_loaded_snapshot_bytes(&loaded);
+                if let Ok(mut guard) = state.object_cache.write() {
+                    let _evictions = guard.insert(mem_key, Arc::clone(&loaded), est_bytes);
+                    state.inc_object_cache_miss();
+                }
+                return Ok((loaded, url.clone(), cache_header));
+            }
+            Ok(Err(e)) => {
+                last_err = format!("{url}: {e}");
+                continue;
+            }
+            Err(e) => {
+                saw_network_or_5xx = true;
+                last_err = format!("{url}: CGS1 load worker panicked: {e}");
+                continue;
+            }
+        }
+    }
+
+    let status = if saw_network_or_5xx {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    if last_err.is_empty() {
+        last_err = "No candidate Option B CGS1 bundle URLs resolved for this object".to_string();
+    }
+    Err((status, checked, last_err))
+}
+
+/// `POST /api/hosted/raycast`
+///
+/// Resolves an object's Hugging Face Option B (`CGS1`) gas bundle (or optional
+/// `CGS_ORACLE_RAYCAST_URL` upstream), downloads & caches it via `DiskCache`,
+/// loads the real gas cells, and runs the real Rust `cgs-core` `cast_ray` +
+/// CLOUDY + SPICE pipeline.
+pub(crate) async fn hosted_raycast_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<HostedRayCastRequest>,
+) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+
+    let raw_id = match normalize_hosted_object_id(&req.object_id) {
+        Ok(id) => id,
+        Err(msg) => return bad(msg),
+    };
+    let object_id = req.object_id.trim().to_string();
+
+    if let Some(snr) = req.snr {
+        if !snr.is_finite() || snr < 0.0 {
+            return bad(format!("snr must be a finite non-negative number, got {snr}"));
+        }
+        req.synthesis.snr = Some(snr);
+    }
+    apply_instrument_shorthand(&mut req.synthesis, req.instrument.as_deref());
+    if let Err(msg) = validate_synthesis_config(&req.synthesis) {
+        return bad(msg);
+    }
+    req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
+
+    if let Some(ref attr) = req.attribution {
+        if let Err(msg) = validate_attribution_request(attr) {
+            return bad(msg);
+        }
+    }
+    if let Some(ref ray) = req.ray {
+        if let Err(msg) = validate_ray_spec(ray) {
+            return bad(msg);
+        }
+    }
+    if req.p0.is_some() != req.p1.is_some() {
+        return bad("Both p0 and p1 must be provided for two-point raycast".to_string());
+    }
+    if let (Some(p0), Some(p1)) = (req.p0, req.p1) {
+        if !p0.iter().all(|v| v.is_finite()) || !p1.iter().all(|v| v.is_finite()) {
+            return bad("p0 and p1 must contain finite coordinates".to_string());
+        }
+        let len = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
+            .sqrt();
+        if !len.is_finite() || len <= 1e-6 {
+            return bad("p0 and p1 must define a non-zero ray segment".to_string());
+        }
+    }
+
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let hi_model = match resolve_hi_model(req.hi_model.as_deref()) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
+    let spice = match absorbers_for(req.include_absorbers, req.spice.clone()) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+
+    // Validate candidate URLs early so malformed explicit `bundle_url` returns 400 immediately
+    let candidates = match resolve_option_b_candidate_urls(
+        &state,
+        &object_id,
+        &raw_id,
+        req.scale.as_deref(),
+        req.base_url.as_deref(),
+        req.bundle_url.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(msg) => return bad(msg),
+    };
+
+    // 1. Optional Oracle upstream proxy (`CGS_ORACLE_RAYCAST_URL`)
+    let oracle_note = match try_oracle_upstream_proxy(&state, &req).await {
+        Ok(Some(json_val)) => return (StatusCode::OK, Json(json_val)).into_response(),
+        Ok(None) => None,
+        Err(note) => Some(note),
+    };
+
+    // 2. Download / cache / load real HF Option B CGS1 gas bundle
+    let prefer_local = req.prefer_local.unwrap_or(false);
+    let (loaded, bundle_url, cache_status) =
+        match load_or_fetch_hosted_bundle(&state, &candidates, prefer_local).await {
+            Ok(v) => v,
+            Err((status, checked_urls, detail)) => {
+                let fallback_reason = if status == StatusCode::SERVICE_UNAVAILABLE {
+                    format!(
+                        "Hugging Face Option B bundle for {object_id} is not in local cache and upstream is currently unreachable ({detail})."
+                    )
+                } else {
+                    format!(
+                        "No Option B CGS1 gas bundle is published on Hugging Face yet for {object_id}. Use procedural preview or open a local HDF5 cutout."
+                    )
+                };
+                return (
+                    status,
+                    Json(HostedRayCastUnavailable {
+                        available: false,
+                        source: "hosted_option_b_unavailable",
+                        object_id,
+                        fallback_reason,
+                        checked_urls,
+                        oracle_note,
+                        error: detail,
+                    }),
+                )
+                    .into_response();
+            }
+        };
+
+    let ray_spec = match build_hosted_ray_spec(&req, &loaded.snapshot) {
+        Ok(r) => r,
+        Err(msg) => return bad(msg),
+    };
+
+    // 3. Execute real Rust `cgs-core` `cast_ray` + CLOUDY + SPICE on blocking pool
+    let counters = state.counters.clone();
+    let ion_filter = req.ions.clone();
+    let include_samples = req.include_samples;
+    let include_flux_true = req.include_flux_true;
+    let include_flux_lsf = req.include_flux_lsf;
+    let attribution_req = req.attribution.clone();
+    let synthesis_in = req.synthesis.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let t_total = std::time::Instant::now();
+        let mut rc: RayCastResult =
+            loaded
+                .index
+                .cast_ray_with_hi_model(&loaded.snapshot, &ray_spec, hi_model);
+        let z_red = ray_spec.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model, hi_model);
+
+        let t_voigt = std::time::Instant::now();
+        let mut synthesis = synthesis_in;
+        if !(synthesis.redshift.is_finite() && synthesis.redshift > 0.0)
+            && z_red.is_finite()
+            && z_red > 0.0
+        {
+            synthesis.redshift = z_red;
+        }
+        let mut raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
+        if let Some(ref filter) = ion_filter {
+            if !filter.is_empty() {
+                raw_spectra.retain(|s| {
+                    let spec = s.ion.spec();
+                    ion_matches_filter(spec.name, filter)
+                        || ion_matches_filter(&format!("{:?}", s.ion), filter)
+                });
+            }
+        }
+        let mut spectra = attach_kinematics(raw_spectra, &synthesis);
+        let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
+        let kin_refs: Vec<&SpectrumKinematics> = spectra.iter().map(|s| &s.kinematics).collect();
+        let diag = flag_sightline_anomalies_with_model(
+            &loaded.snapshot,
+            &rc.samples,
+            &spec_refs,
+            Some(&kin_refs),
+            ray_spec.redshift,
+            model,
+        );
+        let attribution = attribution_req.as_ref().map(|a| {
+            cgs_core::tau_attribution::attribute_tau(
+                a.ion,
+                &rc.samples,
+                &synthesis,
+                a.v_lo_kms,
+                a.v_hi_kms,
+            )
+        });
+        let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+
+        counters.set_last_raycast_ms(rc.elapsed_ms);
+        counters.set_last_voigt_ms(voigt_ms);
+        counters.add_raycasts(1);
+
+        trim_unrequested_flux_arrays(&mut spectra, include_flux_true, include_flux_lsf);
+        let mut anomalies = diag.anomalies;
+        let absorbers = spice.map(|cfg| {
+            let report = spice_extract_ions_with_report(&rc.samples, &ALL_IONS, &cfg);
+            if let Some(flag) =
+                spice_non_finite_anomaly(report.non_finite_cells_skipped, cfg.non_finite_cells)
+            {
+                anomalies.push(flag);
+            }
+            report.absorbers
+        });
+
+        HostedRayCastResponse {
+            available: true,
+            source: "hosted_option_b".to_string(),
+            object_id,
+            snapshot_source: bundle_url.clone(),
+            bundle_url,
+            cache_status,
+            oracle_proxied: false,
+            synthetic: false,
+            model: model.id(),
+            model_label: model.label(),
+            hi_source: loaded.snapshot.hi_source_for(hi_model),
+            abundance_source: loaded.snapshot.abundance_source(),
+            raycast_ms: rc.elapsed_ms,
+            voigt_ms,
+            total_ms,
+            total_nh_cm2: rc.total_nh_cm2,
+            column_densities_cm2: rc.column_densities_cm2,
+            num_cells_intersected: rc.samples.len(),
+            samples: if include_samples {
+                rc.samples
+            } else {
+                Vec::new()
+            },
+            los_profile: rc.los_profile,
+            spectra,
+            provenance: Some(diag.provenance),
+            anomalies,
+            multi_messenger: Some(rc.multi_messenger),
+            attribution,
+            noise_seed: synthesis.noise_seed.to_string(),
+            absorbers,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => crate::binary_payload::respond(&headers, payload),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Hosted raycast worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::Request,
+        routing::{get, post},
+        Router,
+    };
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    fn make_real_arepo_cgs1_bytes() -> Vec<u8> {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(400, 7);
+        snap.meta.format = SimFormat::ArepoTng;
+        snap.meta.name = "tng50_sub488530_optionb".to_string();
+        snap.meta.box_size_kpc = 400.0;
+        snap.meta.rvir_kpc = 200.0;
+        snap.meta.redshift = 0.0;
+        snap.to_cgs1_bytes().expect("serialize real CGS1 fixture")
+    }
+
+    async fn post_json(app: &Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!("expected JSON response (status={status}): {e}; body={}", String::from_utf8_lossy(&bytes))
+        });
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_serves_cached_hf_option_b_cgs1_and_hits_memory_cache() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-cache");
+        let cache_dir = tmp.join("cache");
+        let cgs_bytes = make_real_arepo_cgs1_bytes();
+
+        // Pre-populate confined DiskCache under HF_ALLOWED_PREFIX path for cgm-488530
+        let cached_file = cache_dir
+            .join("hf")
+            .join("tng50-sub488530-viz")
+            .join("resolve")
+            .join("main")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&cached_file, &cgs_bytes).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), cache_dir);
+        let app = crate::build_router(state);
+
+        let payload = serde_json::json!({
+            "object_id": "cgm-488530",
+            "p0": [20.0, -150.0, 0.0],
+            "p1": [20.0, 150.0, 0.0],
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "snr": 30.0,
+            "include_absorbers": true,
+            "prefer_local": true
+        });
+
+        let (status1, body1) = post_json(&app, "/api/hosted/raycast", payload.clone()).await;
+        assert_eq!(status1, StatusCode::OK, "body={body1}");
+        assert_eq!(body1["available"], true);
+        assert_eq!(body1["source"], "hosted_option_b");
+        assert_eq!(body1["synthetic"], false);
+        assert_eq!(body1["oracle_proxied"], false);
+        assert_eq!(body1["cache_status"], "HIT");
+        assert_eq!(
+            body1["bundle_url"],
+            "https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/gas.cgs1"
+        );
+        assert_eq!(body1["spectra"].as_array().unwrap().len(), 16);
+        assert!(body1["num_cells_intersected"].as_u64().unwrap() > 0);
+        assert!(body1["absorbers"].is_array());
+        assert_eq!(body1["provenance"]["snapshot_format"], "ArepoTng");
+
+        // Second raycast on same object hits in-memory KD-tree cache
+        let (status2, body2) = post_json(&app, "/api/hosted/raycast", payload).await;
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(body2["cache_status"], "MEMORY-HIT");
+        assert_eq!(body2["source"], "hosted_option_b");
+        assert_eq!(body2["synthetic"], false);
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_downloads_from_mock_hf_caches_and_supports_ion_filter_and_404_fallback() {
+        let cgs_bytes = Arc::new(make_real_arepo_cgs1_bytes());
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let bytes_route = Arc::clone(&cgs_bytes);
+        let hits_route = Arc::clone(&dl_hits);
+
+        let mock_hf = Router::new().route(
+            "/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/342447/gas.cgs1",
+            get(move || {
+                let b = Arc::clone(&bytes_route);
+                let h = Arc::clone(&hits_route);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                        (*b).clone(),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hf).await;
+        });
+
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let base_url = format!("{prefix}tng50-mwm31-web-3/resolve/main/342447/");
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-mock-http");
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_hosted_raycast_prefix(&prefix);
+        state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(state);
+
+        // 1. Live download + angular ray + ion filter + instrument shorthand
+        let (status, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-342447",
+                "base_url": base_url,
+                "impact_b": 0.2,
+                "azimuth_deg": 45.0,
+                "inclination_deg": 75.0,
+                "ions": ["HI", "OVI"],
+                "instrument": "COS-G130M",
+                "snr": 25.0
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["source"], "hosted_option_b");
+        assert_eq!(body["synthetic"], false);
+        assert_eq!(body["cache_status"], "MISS");
+        assert_eq!(body["spectra"].as_array().unwrap().len(), 2);
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Second request must NOT re-download from mock HF
+        let (status2, body2) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-342447",
+                "base_url": base_url,
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0]
+            }),
+        )
+        .await;
+        assert_eq!(status2, StatusCode::OK, "body={body2}");
+        assert_eq!(body2["cache_status"], "MEMORY-HIT");
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Missing Option B bundle returns clean structured 404 fallback reason
+        let missing_base = format!("{prefix}tng50-mwm31-web-3/resolve/main/999999/");
+        let (status3, body3) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-999999",
+                "base_url": missing_base,
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0]
+            }),
+        )
+        .await;
+        assert_eq!(status3, StatusCode::NOT_FOUND, "body={body3}");
+        assert_eq!(body3["available"], false);
+        assert_eq!(body3["source"], "hosted_option_b_unavailable");
+        assert!(body3["fallback_reason"].as_str().unwrap().contains("No Option B"));
+        assert!(!body3["checked_urls"].as_array().unwrap().is_empty());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_rejects_untrusted_bundle_urls_and_invalid_inputs() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-validation");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = crate::build_router(state);
+
+        // Disallowed host
+        let (st1, _) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "bundle_url": "https://evil.example/datasets/tanmay-starslab/gas.cgs1"
+            }),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::BAD_REQUEST);
+
+        // Path traversal in object_id
+        let (st2, _) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({ "object_id": "../etc/passwd" }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::BAD_REQUEST);
+
+        // Only p0 without p1
+        let (st3, _) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({ "object_id": "cgm-488530", "p0": [0.0, 0.0, 0.0] }),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::BAD_REQUEST);
+
+        // Zero-length p0 == p1
+        let (st4, _) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "p0": [10.0, 10.0, 10.0],
+                "p1": [10.0, 10.0, 10.0]
+            }),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_supports_oracle_upstream_proxy_and_local_fallthrough() {
+        let oracle_ok = Router::new().route(
+            "/api/hosted/raycast",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "available": true,
+                        "source": "hosted_option_b",
+                        "object_id": "cgm-488530",
+                        "synthetic": false,
+                        "spectra": [{ "ion": "HI", "velocity_kms": [0.0], "flux_lsf": [0.9] }]
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, oracle_ok).await;
+        });
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-oracle");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_oracle_raycast_url(format!("http://{addr}"));
+        let app = crate::build_router(state);
+
+        let (status, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "p0": [20.0, -100.0, 0.0],
+                "p1": [20.0, 100.0, 0.0]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["oracle_proxied"], true);
+        assert_eq!(body["source"], "hosted_option_b");
+        assert_eq!(body["cache_status"], "ORACLE");
+
+        srv.abort();
+    }
+}

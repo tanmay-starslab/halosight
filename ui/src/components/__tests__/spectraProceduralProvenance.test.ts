@@ -6,6 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import {
   castSightlineRay,
   isProceduralServerSnapshot,
+  HOSTED_OPTION_B_PROVENANCE,
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
 } from '../../api/coreClient';
@@ -251,5 +252,97 @@ describe('Issue #1612: honest procedural provenance for server snapshots', () =>
     const html = readFileSync(resolve(process.cwd(), '../portals/unified3d/index.html'), 'utf8');
     assert.match(html, /isSyntheticLocal/);
     assert.match(html, /Procedural object model \(not simulation data\)/);
+  });
+
+  it('castSightlineRay tries /api/hosted/raycast first on hosted custom rays and displays Hosted Option B (HF) provenance', async () => {
+    const seenUrls: string[] = [];
+    globalThis.fetch = (async (u: string | URL | Request) => {
+      seenUrls.push(String(u));
+      return makeServerSpectrumResponse({
+        source: 'hosted_option_b',
+        snapshot_source: 'https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/gas.cgs1',
+        synthetic: false,
+        provenance: capsule('ArepoTng'),
+      });
+    }) as typeof fetch;
+
+    const res = await castSightlineRay({
+      engineMode: 'hf-cloud',
+      object: catalogObject,
+      ray: { impactB: 0.25, azimuthDeg: 30, inclinationDeg: 60 },
+      controls,
+      customRay: true,
+      rayEndpoints: { p0: [20, -100, 0], p1: [20, 100, 0] },
+    });
+
+    assert.equal(seenUrls.length, 1);
+    assert.match(seenUrls[0], /\/api\/hosted\/raycast$/);
+    assert.equal(res.source, 'rust-local');
+    assert.equal(res.serverSource, 'hosted_option_b');
+    assert.equal(res.serverSynthetic, false);
+    assert.equal(res.provenance, HOSTED_OPTION_B_PROVENANCE);
+
+    const hostedOptionBView = resolveSpectraProvenanceDisplay(
+      baseDisplayInput({
+        isLocal: false,
+        isCustomRay: true,
+        lastProvenance: HOSTED_OPTION_B_PROVENANCE,
+        serverSource: 'hosted_option_b',
+        serverSynthetic: false,
+        provenanceCapsule: capsule('ArepoTng'),
+      }),
+    );
+    assert.equal(hostedOptionBView.badgeText, HOSTED_OPTION_B_PROVENANCE);
+    assert.equal(hostedOptionBView.badgeColor, 'var(--emerald)');
+    assert.match(hostedOptionBView.detailHtml, /Hosted Option B \(HF\)/);
+  });
+
+  it('castSightlineRay cleanly falls back to /api/spectrum procedural preview with fallbackReason when /api/hosted/raycast returns 404', async () => {
+    const seenUrls: string[] = [];
+    globalThis.fetch = (async (u: string | URL | Request) => {
+      const url = String(u);
+      seenUrls.push(url);
+      if (url.endsWith('/api/hosted/raycast')) {
+        return new Response(
+          JSON.stringify({
+            available: false,
+            source: 'hosted_option_b_unavailable',
+            fallback_reason: 'No Option B CGS1 gas bundle is published on Hugging Face yet for cgm-488530.',
+          }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return makeServerSpectrumResponse({
+        source: 'rust-object-local',
+        synthetic: true,
+        provenance: capsule('Synthetic'),
+      });
+    }) as typeof fetch;
+
+    const res = await castSightlineRay({
+      engineMode: 'hf-cloud',
+      object: catalogObject,
+      ray: { impactB: 0.25, azimuthDeg: 30, inclinationDeg: 60 },
+      controls,
+      customRay: true,
+      rayEndpoints: { p0: [20, -100, 0], p1: [20, 100, 0] },
+    });
+
+    assert.equal(seenUrls.length, 2);
+    assert.match(seenUrls[0], /\/api\/hosted\/raycast$/);
+    assert.match(seenUrls[1], /\/api\/spectrum$/);
+    assert.equal(res.serverSynthetic, true);
+    assert.equal(res.provenance, PROCEDURAL_OBJECT_PROVENANCE);
+    assert.match(res.fallbackReason ?? '', /No Option B CGS1 gas bundle/);
+
+    const fallbackView = resolveSpectraProvenanceDisplay(
+      baseDisplayInput({
+        isCustomRay: true,
+        hostedFallbackReason: res.fallbackReason,
+      }),
+    );
+    assert.equal(fallbackView.badgeText, 'Procedural object model');
+    assert.equal(fallbackView.badgeColor, 'var(--gold)');
+    assert.match(fallbackView.detailTip ?? '', /No Option B CGS1 gas bundle/);
   });
 });
