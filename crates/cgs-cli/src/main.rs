@@ -8191,7 +8191,7 @@ fn build_hosted_raycast_sweep_entry(
                 let log10_n_cm2 = spec
                     .get("log10_n_cm2")
                     .and_then(|v| v.as_f64())
-                    .filter(|v| v.is_finite() && *v > 0.0);
+                    .filter(|v| v.is_finite());
                 let kin = spec.get("kinematics");
                 let ew_ma = kin
                     .and_then(|k| k.get("ew_ma"))
@@ -12635,6 +12635,31 @@ mod tests {
         assert!(lines[1].starts_with("15.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,18.4000,412.000,14.3200,185.600,"));
         assert!(lines[2].starts_with("30.000,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,"));
         assert!(lines[2].ends_with("\"bundle missing, prefer_local=true\""));
+
+        // 4. Preserve finite negative log10_n_cm2 for weak columns (< 1 cm^-2)
+        let weak_entry = build_hosted_raycast_sweep_entry(
+            Some(200.0),
+            "cgm-488530",
+            200,
+            serde_json::json!({
+                "available": true,
+                "source": "hosted_option_b",
+                "object_id": "cgm-488530",
+                "spectra": [
+                    {
+                        "label": "Mg II 2796",
+                        "log10_n_cm2": -1.25,
+                        "kinematics": { "ew_ma": 0.0 }
+                    }
+                ]
+            }),
+            None,
+            None,
+        );
+        let weak_json = hosted_raycast_sweep_to_json(std::slice::from_ref(&weak_entry));
+        assert_eq!(weak_json[0]["ions"][0]["log10_n_cm2"], -1.25);
+        let weak_csv = format_hosted_raycast_sweep_csv(&[weak_entry]);
+        assert!(weak_csv.contains("-1.2500,0.000"), "weak_csv={weak_csv}");
     }
 
     #[tokio::test]
