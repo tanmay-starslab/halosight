@@ -219,6 +219,26 @@ class TestEilers17ProximityZone:
         )
         assert r_p == pytest.approx(5.2, rel=1e-15)
 
+        # Eilers+17 Eq. 7 empirical luminosity fit (4.71 pMpc, alpha = 1/3.42) at M1450 = -28, z = 6
+        r_eq7 = qp.eilers17_scaled_proximity_zone_pmpc(
+            -28.0,
+            6.0,
+            r_p_ref_pmpc=4.71,
+            alpha_lum=1.0 / 3.42,
+            gamma_z=0.0,
+        )
+        assert r_eq7 == pytest.approx(4.71 * math.pow(10.0, 0.4 / 3.42), rel=1e-14)
+
+        # Eilers+17 Eq. 8 redshift fit (4.87 pMpc, alpha = 1/2.35, gamma_z = -1.44) at M1450 = -27, z = 6.5
+        r_eq8 = qp.eilers17_scaled_proximity_zone_pmpc(
+            -27.0,
+            6.5,
+            r_p_ref_pmpc=4.87,
+            alpha_lum=1.0 / 2.35,
+            gamma_z=-1.44,
+        )
+        assert r_eq8 == pytest.approx(4.87 * math.pow(7.5 / 7.0, -1.44), rel=1e-14)
+
     @pytest.mark.parametrize(
         "kwargs",
         [

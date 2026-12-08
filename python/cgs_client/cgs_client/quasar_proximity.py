@@ -366,7 +366,7 @@ def eilers17_scaled_proximity_zone_pmpc(
 
     Evaluates the luminosity- and redshift-scaled proximity-zone proper radius
     anchored at :math:`M_{1450} = -27` and :math:`z = 6`
-    (Eilers et al. 2017, ApJ, 840, 24):
+    (Eilers et al. 2017, ApJ, 840, 24, Eqs. 6–8):
 
     .. math::
 
@@ -374,6 +374,17 @@ def eilers17_scaled_proximity_zone_pmpc(
         = R_{p,\\mathrm{ref}}
         \\cdot 10^{-0.4 \\, \\alpha_{\\mathrm{lum}} \\, (M_{1450} + 27)}
         \\cdot \\left( \\frac{1 + z}{1 + 6} \\right)^{\\gamma_z}
+
+    The default arguments (``r_p_ref_pmpc=4.7``, ``alpha_lum=0.47``,
+    ``gamma_z=-1.44``) provide a convenient fiducial scaling anchored at
+    :math:`4.7\\,\\mathrm{pMpc}` for :math:`(M_{1450} = -27, z = 6)`. Callers
+    requiring a specific individual fit from Eilers et al. (2017, Eqs. 6–8)
+    can pass those parameters explicitly—for example,
+    ``alpha_lum=1.0 / 2.35`` (radiative-transfer luminosity correction, Eq. 6),
+    ``r_p_ref_pmpc=4.71, alpha_lum=1.0 / 3.42, gamma_z=0.0`` (empirical
+    luminosity fit at :math:`z \\approx 6`, Eq. 7), or
+    ``r_p_ref_pmpc=4.87, alpha_lum=1.0 / 2.35, gamma_z=-1.44`` (luminosity-corrected
+    redshift fit, Eq. 8).
 
     Parameters
     ----------
