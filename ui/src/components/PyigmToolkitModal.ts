@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -430,6 +431,8 @@ function ensureStyles(): void {
       border-color: rgba(52, 211, 153, 0.38);
     }
     .pyigm-tk-btn {
+      min-height: 28px;
+      min-width: 24px;
       padding: 6px 12px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -554,6 +557,8 @@ function ensureStyles(): void {
       padding-bottom: 8px;
     }
     .pyigm-tk-tab {
+      min-height: 28px;
+      min-width: 24px;
       padding: 6px 12px;
       border-radius: 8px;
       border: 1px solid transparent;
@@ -588,6 +593,20 @@ function ensureStyles(): void {
       position: relative;
       flex: 1;
       min-height: 320px;
+    }
+    .pyigm-tk-loading {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 16px;
+      border-radius: 8px;
+      background: rgba(7, 13, 25, 0.9);
+    }
+    .pyigm-tk-loading[hidden] {
+      display: none;
     }
     .pyigm-tk-canvas {
       width: 100%;
@@ -653,6 +672,9 @@ function ensureStyles(): void {
     [data-theme="light"] .pyigm-tk-canvas-card {
       background: #ffffff;
       border-color: #cbd5e1;
+    }
+    [data-theme="light"] .pyigm-tk-loading {
+      background: rgba(255, 255, 255, 0.94);
     }
     [data-theme="light"] .pyigm-tk-code {
       background: #f8fafc;
@@ -741,20 +763,20 @@ export class PyigmToolkitModal {
           </div></div>
           <div class="pyigm-tk-actions">
             <span class="pyigm-tk-badge" data-slot="bridge-badge">Analytical Preview</span>
-            <button type="button" class="pyigm-tk-btn" data-action="install-env" style="display:none;">Install Managed Env (cgm)</button>
-            <button type="button" class="pyigm-tk-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
-            <button type="button" class="pyigm-tk-btn" data-action="export-csv" data-tooltip="Download CDDF, incidence, and CGM tables as CSV">CSV</button>
-            <button type="button" class="pyigm-tk-btn" data-action="export-json" data-tooltip="Download full calculation payload as JSON">JSON</button>
-            <button type="button" class="pyigm-tk-btn" data-action="export-py" data-tooltip="Download canonical runnable Python pyigm script">Python</button>
-            <button type="button" class="pyigm-tk-btn" data-action="popout" data-tooltip="Open pyigm toolkit in a dedicated pop-out window">Pop Out</button>
-            <button type="button" class="pyigm-tk-btn" data-action="close" aria-label="Close pyigm studio" data-tooltip="Close pyigm studio">Close</button>
+            <button type="button" class="pyigm-tk-btn" data-action="install-env" data-cursor="pointer" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="pyigm-tk-btn" data-action="run-upstream" data-cursor="pointer" style="display:none;">Run Upstream</button>
+            <button type="button" class="pyigm-tk-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Download CDDF, incidence, and CGM tables as CSV">CSV</button>
+            <button type="button" class="pyigm-tk-btn" data-action="export-json" data-cursor="pointer" data-tooltip="Download full calculation payload as JSON">JSON</button>
+            <button type="button" class="pyigm-tk-btn" data-action="export-py" data-cursor="pointer" data-tooltip="Download canonical runnable Python pyigm script">Python</button>
+            <button type="button" class="pyigm-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open pyigm toolkit in a dedicated pop-out window">Pop Out</button>
+            <button type="button" class="pyigm-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close pyigm studio" data-tooltip="Close pyigm studio">Close</button>
           </div>
         </div>
         <div class="pyigm-tk-body">
           <aside class="pyigm-tk-sidebar">
             <div class="pyigm-tk-section-title">Survey Preset</div>
             <div class="pyigm-tk-field">
-              <select class="pyigm-tk-select" data-input="preset_id" aria-label="Select pyigm survey preset">
+              <select class="pyigm-tk-select" data-input="preset_id" data-cursor="pointer" aria-label="Select pyigm survey preset">
                 <option value="cos_halos_z02">COS-Halos L* CGM (z = 0.2)</option>
                 <option value="kbss_z24" selected>KBSS High-z CGM &amp; LLS (z = 2.4)</option>
                 <option value="inoue14_igm_z3">Inoue+14 IGM Opacity (z = 3.0)</option>
@@ -765,7 +787,7 @@ export class PyigmToolkitModal {
 
             <div class="pyigm-tk-section-title">H I CDDF f(N_HI, X) Model</div>
             <div class="pyigm-tk-field">
-              <select class="pyigm-tk-select" data-input="cddf_model" aria-label="Select H I CDDF model">
+              <select class="pyigm-tk-select" data-input="cddf_model" data-cursor="pointer" aria-label="Select H I CDDF model">
                 <option value="prochaska2014" selected>Prochaska+14 (Broken Power-Law)</option>
                 <option value="inoue2014">Inoue+14 (LAF + DLA Analytic)</option>
                 <option value="double_power_law">Double Power-Law (Custom)</option>
@@ -773,25 +795,25 @@ export class PyigmToolkitModal {
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-redshift">Redshift z <span class="pyigm-tk-val" data-val="redshift">2.40</span></label>
-              <input id="pyigm-redshift" class="pyigm-tk-range" type="range" min="0.0" max="6.0" step="0.1" value="2.4" data-input="redshift" aria-label="Redshift z" />
+              <input id="pyigm-redshift" class="pyigm-tk-range" type="range" min="0.0" max="6.0" step="0.1" value="2.4" data-input="redshift" data-cursor="pointer" aria-label="Redshift z" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-gamma-z">Evolution slope gamma_z <span class="pyigm-tk-val" data-val="gamma_z">1.50</span></label>
-              <input id="pyigm-gamma-z" class="pyigm-tk-range" type="range" min="0.0" max="3.5" step="0.1" value="1.5" data-input="gamma_z" aria-label="Evolution slope gamma_z" />
+              <input id="pyigm-gamma-z" class="pyigm-tk-range" type="range" min="0.0" max="3.5" step="0.1" value="1.5" data-input="gamma_z" data-cursor="pointer" aria-label="Evolution slope gamma_z" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-dpl-nstar">DPL pivot log N_* <span class="pyigm-tk-val" data-val="dpl_log_n_star">20.50</span></label>
-              <input id="pyigm-dpl-nstar" class="pyigm-tk-range" type="range" min="17.5" max="21.8" step="0.1" value="20.5" data-input="dpl_log_n_star" aria-label="DPL pivot log N_star" />
+              <input id="pyigm-dpl-nstar" class="pyigm-tk-range" type="range" min="17.5" max="21.8" step="0.1" value="20.5" data-input="dpl_log_n_star" data-cursor="pointer" aria-label="DPL pivot log N_star" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-dpl-beta1">DPL slopes beta_1 / beta_2 <span class="pyigm-tk-val" data-val="dpl_betas">1.25 / 2.65</span></label>
-              <input id="pyigm-dpl-beta1" class="pyigm-tk-range" type="range" min="1.0" max="2.1" step="0.05" value="1.25" data-input="dpl_beta_1" aria-label="DPL low-end slope beta_1" />
-              <input id="pyigm-dpl-beta2" class="pyigm-tk-range" type="range" min="1.8" max="4.0" step="0.05" value="2.65" data-input="dpl_beta_2" aria-label="DPL high-end slope beta_2" />
+              <input id="pyigm-dpl-beta1" class="pyigm-tk-range" type="range" min="1.0" max="2.1" step="0.05" value="1.25" data-input="dpl_beta_1" data-cursor="pointer" aria-label="DPL low-end slope beta_1" />
+              <input id="pyigm-dpl-beta2" class="pyigm-tk-range" type="range" min="1.8" max="4.0" step="0.05" value="2.65" data-input="dpl_beta_2" data-cursor="pointer" aria-label="DPL high-end slope beta_2" />
             </div>
 
             <div class="pyigm-tk-section-title">Radial CGM Covering Profile</div>
             <div class="pyigm-tk-field">
-              <select class="pyigm-tk-select" data-input="galaxy_population" aria-label="Select host galaxy population">
+              <select class="pyigm-tk-select" data-input="galaxy_population" data-cursor="pointer" aria-label="Select host galaxy population">
                 <option value="star_forming" selected>Star-Forming Halos</option>
                 <option value="quiescent">Quiescent Halos</option>
                 <option value="all">Combined Sample</option>
@@ -799,25 +821,25 @@ export class PyigmToolkitModal {
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-log-nhi-thresh">log N_HI threshold <span class="pyigm-tk-val" data-val="log_nhi_threshold">14.50</span></label>
-              <input id="pyigm-log-nhi-thresh" class="pyigm-tk-range" type="range" min="12.5" max="20.5" step="0.1" value="14.5" data-input="log_nhi_threshold" aria-label="log N_HI threshold" />
+              <input id="pyigm-log-nhi-thresh" class="pyigm-tk-range" type="range" min="12.5" max="20.5" step="0.1" value="14.5" data-input="log_nhi_threshold" data-cursor="pointer" aria-label="log N_HI threshold" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-rvir-kpc">Halo R_vir (kpc) <span class="pyigm-tk-val" data-val="r_vir_kpc">160</span></label>
-              <input id="pyigm-rvir-kpc" class="pyigm-tk-range" type="range" min="50" max="450" step="10" value="160" data-input="r_vir_kpc" aria-label="Halo virial radius R_vir in kpc" />
+              <input id="pyigm-rvir-kpc" class="pyigm-tk-range" type="range" min="50" max="450" step="10" value="160" data-input="r_vir_kpc" data-cursor="pointer" aria-label="Halo virial radius R_vir in kpc" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-log-mstar">Host log(M<sub>*</sub>/M<sub>&#8857;</sub>) <span class="pyigm-tk-val" data-val="log_mstar">10.40</span></label>
-              <input id="pyigm-log-mstar" class="pyigm-tk-range" type="range" min="9.0" max="11.6" step="0.1" value="10.4" data-input="log_mstar" aria-label="Host stellar mass log M_star" />
+              <input id="pyigm-log-mstar" class="pyigm-tk-range" type="range" min="9.0" max="11.6" step="0.1" value="10.4" data-input="log_mstar" data-cursor="pointer" aria-label="Host stellar mass log M_star" />
             </div>
 
-            <button type="button" class="pyigm-tk-btn primary" data-action="run" data-tooltip="Recompute IGM/CGM statistics">Run pyigm Model</button>
+            <button type="button" class="pyigm-tk-btn primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute IGM/CGM statistics">Run pyigm Model</button>
 
             <div class="pyigm-tk-section-title">User Absorber / Sightline Data</div>
             <div class="pyigm-tk-field">
               <input id="pyigm-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="pyigm-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
-                <button type="button" class="pyigm-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="pyigm-tk-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" class="pyigm-tk-btn" data-action="clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <div class="pyigm-tk-val" data-slot="upload-status" style="font-size:11px;">No user dataset loaded</div>
             </div>
@@ -835,16 +857,17 @@ export class PyigmToolkitModal {
             </div>
 
             <div class="pyigm-tk-tabs" role="tablist" aria-label="pyigm visualization views">
-              <button type="button" id="pyigm-tab-cddf" class="pyigm-tk-tab active" role="tab" aria-selected="true" aria-controls="pyigm-panel-canvas" tabindex="0" data-tab="cddf">H I CDDF f(N, X)</button>
-              <button type="button" id="pyigm-tab-incidence" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="incidence">l(z) &amp; Mean Free Path</button>
-              <button type="button" id="pyigm-tab-cgm" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="cgm">CGM Covering Fraction</button>
-              <button type="button" id="pyigm-tab-export" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-export" tabindex="-1" data-tab="export">Python &amp; BibTeX</button>
+              <button type="button" id="pyigm-tab-cddf" class="pyigm-tk-tab active" role="tab" aria-selected="true" aria-controls="pyigm-panel-canvas" tabindex="0" data-tab="cddf" data-cursor="pointer">H I CDDF f(N, X)</button>
+              <button type="button" id="pyigm-tab-incidence" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="incidence" data-cursor="pointer">l(z) &amp; Mean Free Path</button>
+              <button type="button" id="pyigm-tab-cgm" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="cgm" data-cursor="pointer">CGM Covering Fraction</button>
+              <button type="button" id="pyigm-tab-export" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-export" tabindex="-1" data-tab="export" data-cursor="pointer">Python &amp; BibTeX</button>
             </div>
 
             <div id="pyigm-panel-canvas" class="pyigm-tk-canvas-card" role="tabpanel" aria-labelledby="pyigm-tab-cddf" data-panel="canvas">
               <div class="pyigm-tk-canvas-title" data-slot="canvas-title">H I Column Density Distribution Function f(N_HI, X)</div>
               <div class="pyigm-tk-canvas-wrap">
-                <canvas role="img" class="pyigm-tk-canvas" data-slot="canvas" aria-label="Pyigm diagnostic plot"></canvas>
+                <div class="pyigm-tk-loading" data-slot="loading" hidden></div>
+                <canvas role="img" class="pyigm-tk-canvas" data-slot="canvas" data-cursor="crosshair" aria-label="Pyigm diagnostic plot"></canvas>
               </div>
             </div>
 
@@ -1040,12 +1063,31 @@ export class PyigmToolkitModal {
   }
 
   private abortPendingRequests(): void {
+    this.setColdLoadingVisible(false);
     this.statusAbort?.abort();
     this.statusAbort = null;
     this.runAbort?.abort();
     this.runAbort = null;
     this.upstreamAbort?.abort();
     this.upstreamAbort = null;
+  }
+
+  private setColdLoadingVisible(visible: boolean): void {
+    const el = this.overlay?.querySelector<HTMLElement>('[data-slot="loading"]');
+    if (!el) return;
+    if (visible) {
+      el.innerHTML = renderSkeletonCardStack({
+        label: 'Computing pyigm H I CDDF, cosmic incidence, and CGM profiles',
+        cards: [
+          { titleWidth: 48, lineWidths: [92, 84, 72] },
+          { titleWidth: 36, lineWidths: [78, 62], compact: true },
+        ],
+      });
+      el.hidden = false;
+    } else {
+      el.hidden = true;
+      el.innerHTML = '';
+    }
   }
 
   public open(): void {
@@ -1338,6 +1380,9 @@ export class PyigmToolkitModal {
     this.runAbort = ctrl;
     const gen = ++this.runRequestGen;
     this.setError('');
+    if (!this.result) {
+      this.setColdLoadingVisible(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pyigm/run`, {
@@ -1348,6 +1393,7 @@ export class PyigmToolkitModal {
       });
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
+        this.setColdLoadingVisible(false);
         const err = (await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }))) as {
           error?: string;
         };
@@ -1355,6 +1401,8 @@ export class PyigmToolkitModal {
         return;
       }
       this.result = (await resp.json()) as PyigmToolkitResult;
+      if (gen !== this.runRequestGen) return;
+      this.setColdLoadingVisible(false);
       this.upstreamResult = null;
       this.activeEngineMode = 'analytical_preview';
       this.renderBridgeBadge();
@@ -1364,6 +1412,8 @@ export class PyigmToolkitModal {
         this.renderCanvas();
       }
     } catch (err) {
+      if (gen !== this.runRequestGen) return;
+      this.setColdLoadingVisible(false);
       if ((err as { name?: string })?.name === 'AbortError') return;
       this.setError(err instanceof Error ? err.message : 'Failed to run pyigm model');
     }

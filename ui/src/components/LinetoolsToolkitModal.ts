@@ -11,6 +11,7 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   Wave3dRealToolsBar,
   type UploadedDatasetInspection,
@@ -545,6 +546,8 @@ function ensureStyles(): void {
   color: #a7f3d0;
 }
 .lt-tk-btn {
+  min-height: 28px;
+  min-width: 24px;
   padding: 6px 12px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
@@ -624,6 +627,10 @@ function ensureStyles(): void {
   gap: 6px;
 }
 .lt-tk-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  min-width: 24px;
   font-size: 11px;
   font-weight: 600;
   padding: 3px 8px;
@@ -646,6 +653,9 @@ function ensureStyles(): void {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
+}
+.lt-tk-kpis > .cgs-skeleton-stack {
+  grid-column: 1 / -1;
 }
 @media (max-width: 720px) {
   .lt-tk-kpis {
@@ -676,6 +686,8 @@ function ensureStyles(): void {
   flex-wrap: wrap;
 }
 .lt-tk-tab {
+  min-height: 28px;
+  min-width: 24px;
   padding: 6px 12px;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -885,6 +897,7 @@ export class LinetoolsToolkitModal {
   private request: LinetoolsToolkitRequest = defaultLinetoolsRequest();
   private result: LinetoolsToolkitResult | null = null;
   private bridgeStatus: LinetoolsBridgeStatus | null = null;
+  private loading = false;
   private errorMessage: string | null = null;
   private catalogFilter = '';
   private runController: AbortController | null = null;
@@ -929,6 +942,7 @@ export class LinetoolsToolkitModal {
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('popout-mode', this.popoutMode);
     uisfx.play('popover-open');
+    this.loading = !this.result;
     this.render();
     void this.fetchStatus();
     void this.realToolsBar?.refreshEnvStatus();
@@ -976,6 +990,7 @@ export class LinetoolsToolkitModal {
   }
 
   private abortPendingRequests(): void {
+    this.loading = false;
     if (this.runController) {
       this.runController.abort();
       this.runController = null;
@@ -1031,6 +1046,10 @@ export class LinetoolsToolkitModal {
     this.runController = ctrl;
     const gen = ++this.runRequestGen;
     this.errorMessage = null;
+    this.loading = true;
+    if (!this.result) {
+      this.render();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/linetools/run`, {
@@ -1042,14 +1061,17 @@ export class LinetoolsToolkitModal {
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
         const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+        this.loading = false;
         this.errorMessage = errJson.error ?? `Request failed (HTTP ${resp.status})`;
         this.render();
         return;
       }
       this.result = (await resp.json()) as LinetoolsToolkitResult;
+      this.loading = false;
       this.render();
     } catch (err) {
       if (gen !== this.runRequestGen) return;
+      this.loading = false;
       if ((err as Error).name !== 'AbortError') {
         this.errorMessage = 'Unable to reach linetools backend endpoint.';
         this.render();
@@ -1144,12 +1166,12 @@ export class LinetoolsToolkitModal {
             <span class="lt-tk-badge ${bridgeReady || upstreamActive ? 'bridge-ready' : ''}" data-lt-engine-badge data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Analytical Preview active; run upstream for real linetools execution')}">${bridgeLabel}</span>
             ${
               !this.popoutMode && this.opts.onPopOut
-                ? '<button type="button" class="lt-tk-btn" data-act="popout" data-tooltip="Open linetools in a dedicated window">Pop Out</button>'
+                ? '<button type="button" class="lt-tk-btn" data-act="popout" data-cursor="pointer" data-tooltip="Open linetools in a dedicated window">Pop Out</button>'
                 : ''
             }
             ${
               !this.popoutMode
-                ? '<button type="button" class="lt-tk-btn" data-act="close" aria-label="Close linetools studio">Close</button>'
+                ? '<button type="button" class="lt-tk-btn" data-act="close" data-cursor="pointer" aria-label="Close linetools studio">Close</button>'
                 : ''
             }
           </div>
@@ -1160,7 +1182,7 @@ export class LinetoolsToolkitModal {
           <aside class="lt-tk-sidebar">
             <div class="lt-tk-field">
               <label class="lt-tk-label" for="lt-preset">Astrophysical Preset</label>
-              <select id="lt-preset" class="lt-tk-select">
+              <select id="lt-preset" class="lt-tk-select" data-cursor="pointer">
                 ${presets
                   .map(
                     (p) =>
@@ -1209,25 +1231,32 @@ export class LinetoolsToolkitModal {
                 ${this.request.transitions
                   .map(
                     (id) =>
-                      `<button type="button" class="lt-tk-chip" data-remove-line="${escapeHtml(id)}" ${singleTransition ? 'disabled aria-disabled="true"' : ''} data-tooltip="${singleTransition ? 'At least one transition is required' : `Remove ${escapeHtml(id)} from sightline`}">${escapeHtml(id)} &times;</button>`,
+                      `<button type="button" class="lt-tk-chip" data-remove-line="${escapeHtml(id)}" data-cursor="pointer" ${singleTransition ? 'disabled aria-disabled="true"' : ''} data-tooltip="${singleTransition ? 'At least one transition is required' : `Remove ${escapeHtml(id)} from sightline`}">${escapeHtml(id)} &times;</button>`,
                   )
                   .join('')}
               </div>
             </div>
 
-            <button type="button" class="lt-tk-btn primary" data-act="run">Run linetools Analysis</button>
+            <button type="button" class="lt-tk-btn primary" data-act="run" data-cursor="pointer">Run linetools Analysis</button>
 
             <div class="lt-tk-grid2">
-              <button type="button" class="lt-tk-btn" data-act="csv" data-tooltip="Download AODM &amp; equivalent width table as CSV">Export CSV</button>
-              <button type="button" class="lt-tk-btn" data-act="json" data-tooltip="Download full AbsSystem payload as JSON">Export JSON</button>
+              <button type="button" class="lt-tk-btn" data-act="csv" data-cursor="pointer" data-tooltip="Download AODM &amp; equivalent width table as CSV">Export CSV</button>
+              <button type="button" class="lt-tk-btn" data-act="json" data-cursor="pointer" data-tooltip="Download full AbsSystem payload as JSON">Export JSON</button>
             </div>
-            <button type="button" class="lt-tk-btn" data-act="python" data-tooltip="Download reproducible run_linetools.py script">Export Python Script</button>
+            <button type="button" class="lt-tk-btn" data-act="python" data-cursor="pointer" data-tooltip="Download reproducible run_linetools.py script">Export Python Script</button>
           </aside>
 
           <section class="lt-tk-main">
             ${this.errorMessage ? `<div class="lt-tk-error" role="alert">${escapeHtml(this.errorMessage)}</div>` : ''}
 
             <div class="lt-tk-kpis">
+              ${
+                !res && this.loading
+                  ? renderSkeletonLines({
+                      label: 'Loading linetools AbsSystem summary metrics',
+                      widths: [46, 82, 64],
+                    })
+                  : `
               <div class="lt-tk-kpi">
                 <div class="lt-tk-kpi-label">AbsSystem z<sub>abs</sub></div>
                 <div class="lt-tk-kpi-val">${fmtFinite(res?.z_abs ?? this.request.z_abs, 4)}</div>
@@ -1243,14 +1272,15 @@ export class LinetoolsToolkitModal {
               <div class="lt-tk-kpi">
                 <div class="lt-tk-kpi-label">Max &Delta;v<sub>90</sub></div>
                 <div class="lt-tk-kpi-val">${res ? `${fmtFinite(res.abs_system.max_dv90_kms, 1)} km s<sup>&minus;1</sup>` : '--'}</div>
-              </div>
+              </div>`
+              }
             </div>
 
             <div class="lt-tk-tabs" role="tablist" aria-label="linetools analysis views">
-              <button type="button" id="lt-tab-stack" class="lt-tk-tab" role="tab" data-tab="stack" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'stack' ? '0' : '-1'}" aria-selected="${this.activeTab === 'stack'}">Velocity Stack</button>
-              <button type="button" id="lt-tab-aodm" class="lt-tk-tab" role="tab" data-tab="aodm" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'aodm' ? '0' : '-1'}" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
-              <button type="button" id="lt-tab-catalog" class="lt-tk-tab" role="tab" data-tab="catalog" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'catalog' ? '0' : '-1'}" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
-              <button type="button" id="lt-tab-export" class="lt-tk-tab" role="tab" data-tab="export" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'export' ? '0' : '-1'}" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
+              <button type="button" id="lt-tab-stack" class="lt-tk-tab" role="tab" data-tab="stack" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'stack' ? '0' : '-1'}" aria-selected="${this.activeTab === 'stack'}">Velocity Stack</button>
+              <button type="button" id="lt-tab-aodm" class="lt-tk-tab" role="tab" data-tab="aodm" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'aodm' ? '0' : '-1'}" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
+              <button type="button" id="lt-tab-catalog" class="lt-tk-tab" role="tab" data-tab="catalog" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'catalog' ? '0' : '-1'}" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
+              <button type="button" id="lt-tab-export" class="lt-tk-tab" role="tab" data-tab="export" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'export' ? '0' : '-1'}" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
             </div>
 
             <div class="lt-tk-panel" role="tabpanel" id="lt-tk-panel" aria-labelledby="lt-tab-${this.activeTab}">
@@ -1287,14 +1317,26 @@ export class LinetoolsToolkitModal {
   private renderTabContent(): string {
     const res = this.result;
     if (!res) {
-      return '<div class="lt-tk-canvas-card"><div class="lt-tk-canvas-title">Running native Rust linetools engine...</div></div>';
+      if (this.loading) {
+        return `<div class="lt-tk-canvas-card" data-lt-loading>${renderSkeletonCardStack({
+          label: 'Running linetools CGM absorption line analysis',
+          cards: [
+            { titleWidth: 46, lineWidths: [92, 86, 74] },
+            { titleWidth: 38, lineWidths: [84, 68], compact: true },
+          ],
+        })}</div>`;
+      }
+      if (this.errorMessage) {
+        return '';
+      }
+      return '<div class="lt-tk-canvas-card"><div class="lt-tk-canvas-title">No linetools analysis loaded. Run analysis to inspect transitions.</div></div>';
     }
 
     if (this.activeTab === 'stack') {
       return `
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Multi-Ion Rest-Frame Velocity Stack (Normalized Flux vs Velocity)</div>
-          <canvas role="img" id="lt-stack-canvas" class="lt-tk-canvas" style="height: ${Math.max(300, res.analyses.length * 76)}px" aria-label="Linetools lt stack plot"></canvas>
+          <canvas role="img" id="lt-stack-canvas" class="lt-tk-canvas" data-cursor="crosshair" style="height: ${Math.max(300, res.analyses.length * 76)}px" aria-label="Linetools lt stack plot"></canvas>
         </div>
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Transition Measurements (W<sub>r</sub>, AODM log<sub>10</sub> N<sub>a</sub>, Kinematics)</div>
@@ -1338,7 +1380,7 @@ export class LinetoolsToolkitModal {
       return `
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Apparent Column Density Profile log<sub>10</sub> N<sub>a</sub>(v) vs Velocity</div>
-          <canvas role="img" id="lt-aodm-canvas" class="lt-tk-canvas" aria-label="Linetools lt aodm plot"></canvas>
+          <canvas role="img" id="lt-aodm-canvas" class="lt-tk-canvas" data-cursor="crosshair" aria-label="Linetools lt aodm plot"></canvas>
         </div>
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Reconciled CGM AbsSystem: ${escapeHtml(res.abs_system.name)} (${res.abs_system.n_ions} ions)</div>
@@ -1471,7 +1513,7 @@ export class LinetoolsToolkitModal {
           <td>${fmtFinite(lObs, 2)}</td>
           <td>${fmtFinite(t.f_osc, 4)}</td>
           <td>${escapeHtml(t.source)}</td>
-          <td><button type="button" class="lt-tk-btn" data-toggle-line="${escapeHtml(t.id)}" ${disableRemove ? 'disabled aria-disabled="true"' : ''}>${active ? 'Remove' : 'Add'}</button></td>
+          <td><button type="button" class="lt-tk-btn" data-toggle-line="${escapeHtml(t.id)}" data-cursor="pointer" ${disableRemove ? 'disabled aria-disabled="true"' : ''}>${active ? 'Remove' : 'Add'}</button></td>
         </tr>`;
       })
       .join('');
