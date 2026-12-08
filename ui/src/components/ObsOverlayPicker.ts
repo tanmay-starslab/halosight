@@ -637,9 +637,9 @@ export class ObsOverlayPicker {
   }
 
   dispose(): void {
-    this.disposed = true;
     this.closeActiveUploadModal?.();
     this.closeActiveUploadModal = null;
+    this.disposed = true;
     this.close();
     this.unsubSurveys?.();
     this.unsubSurveys = null;
