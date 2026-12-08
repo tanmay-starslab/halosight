@@ -115,8 +115,25 @@ describe('two-point custom rays', () => {
     }
   });
 
-  test('provenance: only a server cast on real cells succeeds', () => {
+  test('provenance: only a server cast on real cells (local or Hosted Option B) succeeds', () => {
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('ArepoTng') }).ok, true);
+    const hostedOk = customRayOutcome({
+      source: 'rust-local',
+      serverSource: 'hosted_option_b',
+      serverSynthetic: false,
+      provenanceCapsule: capsule('ArepoTng'),
+    });
+    assert.equal(hostedOk.ok, true);
+    assert.match(hostedOk.message, /Hosted Option B \(HF\)/);
+    const hostedFallback = customRayOutcome({
+      source: 'rust-local',
+      serverSource: 'rust-object-local',
+      serverSynthetic: true,
+      provenanceCapsule: capsule('Synthetic'),
+      fallbackReason: 'No Option B CGS1 gas bundle published yet',
+    });
+    assert.equal(hostedFallback.ok, false);
+    assert.match(hostedFallback.message, /No Hosted Option B bundle yet/);
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('Synthetic') }).ok, false);
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: null }).ok, false);
     assert.equal(customRayOutcome({ source: 'synthetic', provenanceCapsule: capsule('ArepoTng') }).ok, false);
@@ -124,14 +141,18 @@ describe('two-point custom rays', () => {
     assert.equal(customRayProvenanceLabel(1), 'Custom two-point ray on local cells');
   });
 
-  test('hosted catalog objects get the honest needs-cell-data state, never a synthetic cast', () => {
+  test('hosted CGM catalog objects enable custom rays via Hosted Option B (HF), while Synthetic/ISM stay refused', () => {
     const hosted = { ...local, id: 'cgm-488530', hdf5Path: undefined, suite: 'TNG50-1' } as CosmicObject;
-    assert.deepEqual(customRaySupport(hosted), { ok: false, text: CUSTOM_RAY_NEEDS_CELLS });
+    const hostedSup = customRaySupport(hosted);
+    assert.equal(hostedSup.ok, true);
+    assert.match(hostedSup.text, /Hosted Option B \(HF\)/);
     assert.equal(customRaySupport({ ...local, suite: 'Synthetic' }).ok, false);
     assert.equal(customRaySupport({ ...local, scale: 'ISM', unit: 'pc' }).ok, false);
+    assert.equal(customRaySupport({ ...hosted, scale: 'ISM', unit: 'pc' }).ok, false);
     const ok = customRaySupport(local);
     assert.equal(ok.ok, true);
     assert.match(ok.text, /cutout_slim_R400_sub488530/);
+    assert.ok(CUSTOM_RAY_NEEDS_CELLS.length > 0);
   });
 
   test('2D projection draws the exact segment', () => {

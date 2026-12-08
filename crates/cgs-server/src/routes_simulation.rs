@@ -1593,7 +1593,8 @@ fn validate_confined_snapshot_topology(
                         || low.ends_with(".fit")
                         || low.ends_with(".npz")
                         || low.ends_with(".npy")
-                        || low.ends_with(".cgs-snap"));
+                        || low.ends_with(".cgs-snap")
+                        || low.ends_with(".cgs1"));
                 let is_matching_shard_sibling = target_shard_prefix.as_deref().is_some_and(|prefix| {
                     (low.ends_with(".hdf5") || low.ends_with(".h5"))
                         && entry

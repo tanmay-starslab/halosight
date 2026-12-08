@@ -764,15 +764,15 @@ export class PianistpyToolkitModal {
               </div>
             </div>
             <div class="hs-pianistpy-tabs" role="tablist" aria-label="PIANISTpy diagnostics">
-              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="0" aria-selected="true" data-tab="density">Density &amp; Anisotropy</button>
-              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="df">Phase-Space f(E,L)</button>
-              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="los">LOS Dispersion</button>
-              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="particles">3D Particle IC Preview</button>
+              <button type="button" id="pianistpy-tab-density" class="hs-pianistpy-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="pianistpy-tabpanel" data-tab="density">Density &amp; Anisotropy</button>
+              <button type="button" id="pianistpy-tab-df" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="df">Phase-Space f(E,L)</button>
+              <button type="button" id="pianistpy-tab-los" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="los">LOS Dispersion</button>
+              <button type="button" id="pianistpy-tab-particles" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="particles">3D Particle IC Preview</button>
             </div>
-            <div class="hs-pianistpy-canvas-wrap">
-              <canvas class="hs-pianistpy-canvas" data-role="canvas" aria-label="Pianistpy diagnostic plot"></canvas>
+            <div id="pianistpy-tabpanel" class="hs-pianistpy-canvas-wrap" role="tabpanel" aria-labelledby="pianistpy-tab-density">
+              <canvas role="img" class="hs-pianistpy-canvas" data-role="canvas" aria-label="Pianistpy diagnostic plot"></canvas>
             </div>
-            <div class="hs-pianistpy-status" data-role="status">Ready to solve spherical anisotropic halo equilibrium.</div>
+            <div class="hs-pianistpy-status" data-role="status" role="status" aria-live="polite">Ready to solve spherical anisotropic halo equilibrium.</div>
           </section>
         </div>
       </div>
@@ -1007,6 +1007,7 @@ export class PianistpyToolkitModal {
   private setActiveTab(tab: PianistpyTabId): void {
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
+    this.el.querySelector<HTMLElement>('#pianistpy-tabpanel')?.setAttribute('aria-labelledby', `pianistpy-tab-${tab}`);
     this.drawCanvas();
   }
 

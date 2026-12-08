@@ -526,6 +526,12 @@ pub fn validate_confined_local_path(
         ));
     }
 
+    if is_sensitive_home_path(&canonical) {
+        return Err(format!(
+            "Path '{label}' is in a restricted sensitive location"
+        ));
+    }
+
     if reject_leading_dash
         && canonical
             .file_name()
@@ -553,6 +559,12 @@ pub fn validate_existing_path_confined(
 
     if !is_within_allowed_roots(&canonical, allowed_roots) {
         return Err(format!("Path '{label}' is outside allowed data roots"));
+    }
+
+    if is_sensitive_home_path(&canonical) {
+        return Err(format!(
+            "Path '{label}' is in a restricted sensitive location"
+        ));
     }
 
     if reject_leading_dash

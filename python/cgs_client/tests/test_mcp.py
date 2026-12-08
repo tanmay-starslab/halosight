@@ -527,3 +527,253 @@ def test_grizli_mcp_tool_exposes_upstream_beams_fits_path() -> None:
     props = tool["input_schema"]["properties"]
     assert "beams_fits_path" in props
     assert "upstream grizli" in tool["description"].lower()
+
+
+def test_wave151_157_mcp_raycast_hi_model_and_salsa_compat() -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_http(
+        method: str,
+        url: str,
+        payload: Any,
+        headers: dict[str, str],
+        timeout_s: float,
+    ) -> tuple[int, dict[str, Any]]:
+        calls.append((method, url, payload))
+        return 200, {"hi_source": "cloudy_table", "absorbers": []}
+
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=fake_http)
+
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_raycast_two_point",
+                "arguments": {
+                    "p0_kpc": [-100.0, 0.0, 0.0],
+                    "p1_kpc": [100.0, 0.0, 0.0],
+                    "hi_model": "cloudy",
+                    "include_absorbers": True,
+                    "salsa_compat": True,
+                },
+            },
+        }
+    )
+    assert resp is not None and not resp["result"].get("isError")
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "http://127.0.0.1:8790/api/raycast"
+    assert calls[-1][2]["hi_model"] == "cloudy"
+    assert calls[-1][2]["include_absorbers"] is True
+    assert calls[-1][2]["spice"] == {"salsa_compat": True}
+
+    # Invalid hi_model / salsa_compat / spice rejected
+    for bad_args in (
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "hi_model": "invalid"},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "salsa_compat": "true"},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "spice": "bad"},
+    ):
+        err = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "halosight_raycast_two_point", "arguments": bad_args},
+            }
+        )
+        assert err is not None and err["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+
+def test_real_upstream_35_toolkits_mcp_schema_and_provenance() -> None:
+    from cgs_client import CANONICAL_TOOLKIT_SLUGS, REAL_UPSTREAM_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
+
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 46
+    assert len(REAL_UPSTREAM_TOOLKIT_SLUGS) == 35
+    assert set(REAL_UPSTREAM_TOOLKIT_SLUGS).issubset(set(CANONICAL_TOOLKIT_SLUGS))
+    assert list(REAL_UPSTREAM_TOOLKIT_SLUGS) == sorted(REAL_UPSTREAM_TOOLKIT_SLUGS)
+
+    # Every one of the 12 dedicated real-upstream toolkit MCP bridge tools exposes prefer_upstream & engine_mode.
+    for tool_name, slug in mcp._DEDICATED_TOOLKIT_BRIDGE_SLUGS.items():
+        if slug in REAL_UPSTREAM_TOOLKIT_SLUGS:
+            props = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]
+            assert "prefer_upstream" in props, f"{tool_name} missing prefer_upstream schema"
+            assert "engine_mode" in props, f"{tool_name} missing engine_mode schema"
+            assert props["engine_mode"]["enum"] == ["auto", "preview", "upstream"]
+
+    # halosight_orchestrator_dag_create advertises the real backend execution_mode enum ("live" | "simulated").
+    dag_create_props = mcp.BRIDGE_TOOL_SPECS["halosight_orchestrator_dag_create"]["input_schema"]["properties"]
+    assert dag_create_props["execution_mode"]["enum"] == ["live", "simulated"]
+
+    routes: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]] = {}
+    for slug in REAL_UPSTREAM_TOOLKIT_SLUGS:
+        subpath = TOOLKIT_STATUS_SUBPATH.get(slug, "status")
+        routes[("GET", f"http://127.0.0.1:8790/api/toolkits/{slug}/{subpath}?refresh=true")] = (
+            200,
+            {"toolkit": slug, "upstream_available": True},
+        )
+        routes[("POST", f"http://127.0.0.1:8790/api/toolkits/{slug}/run")] = (
+            200,
+            {
+                "ok": True,
+                "toolkit": slug,
+                "upstream_executed": slug in ("agama", "cigale", "galfit", "swift", "pyigm"),
+                "engine_mode": "upstream" if slug in ("agama", "cigale", "galfit", "swift", "pyigm") else "preview",
+                "execution_source": f"upstream:{slug}" if slug in ("agama", "cigale", "galfit", "swift", "pyigm") else "analytical_preview",
+                "fallback_reason": None if slug in ("agama", "cigale", "galfit", "swift", "pyigm") else "uv env not installed",
+            },
+        )
+
+    mock = _MockHttpClient(routes)
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=mock)
+
+    # Every single one of the 35 real-upstream toolkits is callable via status(refresh=True) & run(confirmed=True).
+    for slug in REAL_UPSTREAM_TOOLKIT_SLUGS:
+        st_resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": f"st-{slug}",
+                "method": "tools/call",
+                "params": {"name": "halosight_toolkit_status", "arguments": {"toolkit_id": slug, "refresh": True}},
+            }
+        )
+        assert st_resp is not None and st_resp["result"]["isError"] is False
+        assert st_resp["result"]["structuredContent"]["toolkit"] == slug
+        assert st_resp["result"]["structuredContent"]["upstream_available"] is True
+
+        run_resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": f"run-{slug}",
+                "method": "tools/call",
+                "params": {
+                    "name": "halosight_toolkit_run",
+                    "arguments": {
+                        "toolkit_id": slug,
+                        "prefer_upstream": True,
+                        "engine_mode": "upstream",
+                        "payload": {},
+                        "confirmed": True,
+                    },
+                },
+            }
+        )
+        assert run_resp is not None and run_resp["result"]["isError"] is False
+        prov = run_resp["result"]["structuredContent"]["mcp_provenance"]
+        assert prov["toolkit_id"] == slug
+        assert prov["real_upstream_supported"] is True
+        expected_up = slug in ("agama", "cigale", "galfit", "swift", "pyigm")
+        assert prov["upstream_executed"] is expected_up
+        if not expected_up:
+            assert prov["fallback_reason"] == "uv env not installed"
+
+    # Reject invalid refresh, prefer_upstream, engine_mode, and invalid DAG execution_mode.
+    for tool_name, bad_args in (
+        ("halosight_toolkit_status", {"toolkit_id": "pyigm", "refresh": "yes"}),
+        ("halosight_toolkit_run", {"toolkit_id": "pyigm", "prefer_upstream": "yes", "confirmed": True}),
+        ("halosight_toolkit_run", {"toolkit_id": "pyigm", "engine_mode": "bogus", "confirmed": True}),
+        ("halosight_pyigm_run", {"engine_mode": "bogus"}),
+        ("halosight_orchestrator_dag_create", {"template_id": "live-cgm-census-voigt-toolkit-export", "execution_mode": "live_local", "confirmed": True}),
+    ):
+        err = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": f"bad-{tool_name}",
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": bad_args},
+            }
+        )
+        assert err is not None and err["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+
+def test_multistep_scientific_agentic_workflow_over_mcp() -> None:
+    """End-to-end MCP workflow: sightline census -> raycast -> Voigt fit -> real-upstream toolkit -> citations."""
+    mock = _MockHttpClient(
+        {
+            ("GET", "http://127.0.0.1:8790/api/ai/tools"): (200, {"tools": []}),
+            ("POST", "http://127.0.0.1:8790/api/ai/execute"): (
+                200,
+                {"ok": True, "result": {"status": "ok", "citations": "@article{halosight2026}"}},
+            ),
+            ("POST", "http://127.0.0.1:8790/api/toolkits/swift/run"): (
+                200,
+                {
+                    "ok": True,
+                    "upstream_executed": True,
+                    "engine_mode": "upstream",
+                    "execution_source": "swiftsimio",
+                    "engine_provenance": "swiftsimio 10.0.0 (uv-managed)",
+                },
+            ),
+        }
+    )
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="auto_readonly", http_request=mock)
+
+    # 1. Sightline census -> 2. Raycast -> 3. Voigt fit
+    for step_id, tool_name, args in (
+        ("step-1", "survey_catalog", {"num_rays": 4, "confirmed": True}),
+        ("step-2", "raycast", {"impact_kpc": 50.0, "ions": ["HI"]}),
+        ("step-3", "voigt_fit", {"preset": "hi_lya", "max_iterations": 40}),
+    ):
+        resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": step_id, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+        )
+        assert resp is not None and resp["result"]["isError"] is False
+
+    # 4. Real-upstream toolkit run requires confirmation under auto_readonly, then succeeds with mcp_provenance
+    blocked = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "step-4-blocked",
+            "method": "tools/call",
+            "params": {"name": "halosight_toolkit_run", "arguments": {"toolkit_id": "swift", "prefer_upstream": True}},
+        }
+    )
+    assert blocked is not None and blocked["result"]["isError"] is True
+    assert blocked["result"]["structuredContent"]["requires_confirmation"] is True
+
+    tk_ok = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "step-4-ok",
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_toolkit_run",
+                "arguments": {"toolkit_id": "swift", "prefer_upstream": True, "engine_mode": "upstream", "confirmed": True},
+            },
+        }
+    )
+    assert tk_ok is not None and tk_ok["result"]["isError"] is False
+    prov = tk_ok["result"]["structuredContent"]["mcp_provenance"]
+    assert prov["toolkit_id"] == "swift"
+    assert prov["real_upstream_supported"] is True
+    assert prov["upstream_executed"] is True
+    assert prov["execution_source"] == "swiftsimio"
+
+    # 5. Export citation/provenance bundle
+    cite_ok = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": "step-5",
+            "method": "tools/call",
+            "params": {"name": "export_citations", "arguments": {"format": "bibtex"}},
+        }
+    )
+    assert cite_ok is not None and cite_ok["result"]["isError"] is False
+
+    # Verified handler upstream signals without explicit boolean (pyigm engine_used, galfit/voigtfit engine_mode)
+    pyigm_prov = mcp.extract_toolkit_provenance("pyigm", {"engine_used": "upstream_pyigm (1.4.0)"})
+    assert pyigm_prov["upstream_executed"] is True
+    assert pyigm_prov["engine_mode"] == "upstream"
+    assert pyigm_prov["execution_source"] == "upstream_pyigm (1.4.0)"
+
+    galfit_prov = mcp.extract_toolkit_provenance("galfit", {"engine_mode": "upstream"})
+    assert galfit_prov["upstream_executed"] is True
+    assert galfit_prov["engine_mode"] == "upstream"
+
+    fallback_prov = mcp.extract_toolkit_provenance(
+        "galfit",
+        {"engine_mode": "upstream", "fallback_reason": "statmorph not installed"},
+    )
+    assert fallback_prov["upstream_executed"] is False
+    assert fallback_prov["fallback_reason"] == "statmorph not installed"

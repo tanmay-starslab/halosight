@@ -1,6 +1,6 @@
 import '../styles/terminal-drawer.css';
 import { API_BASE } from '../api/client';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { ModalFocusTrap, resolveModalOpenerElement } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { terminalPresetState } from '../lib/controlRules';
 import { settingsStore, type StudioSettings } from '../state/settingsStore';
@@ -260,6 +260,9 @@ export class TerminalDrawer {
 
     this.statusPillEl = document.createElement('span');
     this.statusPillEl.className = 'terminal-status-pill is-disabled';
+    this.statusPillEl.setAttribute('role', 'status');
+    this.statusPillEl.setAttribute('aria-live', 'polite');
+    this.statusPillEl.setAttribute('aria-atomic', 'true');
     this.statusPillEl.textContent = 'Disabled';
 
     this.metaEl = document.createElement('div');
@@ -844,19 +847,31 @@ export class TerminalDrawer {
   open(): void {
     if (!this.openState) {
       const active = document.activeElement;
-      this.returnFocusEl = active instanceof HTMLElement ? active : null;
+      this.returnFocusEl = resolveModalOpenerElement(active instanceof HTMLElement ? active : null);
     }
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('is-open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate({ focusFirst: false });
+    if (!this.inputEl.disabled) {
+      this.inputEl.focus();
+    } else {
+      this.el.focus();
+    }
     uisfx.play('click');
     void this.refreshStatus().then(() => {
       if (this.openState) {
-        if (!this.inputEl.disabled) {
-          this.inputEl.focus();
-        } else {
-          this.el.focus();
+        const cur = document.activeElement;
+        const userMovedInside =
+          cur instanceof HTMLElement && cur !== this.el && this.el.contains(cur);
+        if (!userMovedInside) {
+          if (!this.inputEl.disabled) {
+            this.inputEl.focus();
+          } else {
+            this.el.focus();
+          }
         }
       }
     });

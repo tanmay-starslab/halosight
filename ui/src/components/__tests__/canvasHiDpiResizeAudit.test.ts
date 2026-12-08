@@ -3,10 +3,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { AnalysisView } from '../AnalysisView';
+import { FitsWorkspace } from '../FitsWorkspace';
 import { LenstronomyToolkitModal } from '../LenstronomyToolkitModal';
 import { MesaToolkitModal } from '../MesaToolkitModal';
 import { Observatory2DInspector } from '../Observatory2DInspector';
 import { ProspectorToolkitModal } from '../ProspectorToolkitModal';
+import { SpectraPane } from '../SpectraPane';
 
 const UI_SRC = resolve(process.cwd(), 'src');
 
@@ -276,5 +279,171 @@ describe('Canvas HiDPI, DPR Scaling & Resize Lifecycle Audit Regressions', () =>
     const sharedSrc = readFileSync(resolve(UI_SRC, 'utils', 'sharedHelpers.ts'), 'utf8');
     assert.doesNotMatch(sharedSrc, /export\s+function\s+downloadTextFile\b/);
     assert.match(sharedSrc, /export\s+function\s+hashSeed\b/);
+  });
+
+  it('uses getCappedDpr() and syncs backing stores on draw/DPR changes across FitsWorkspace, AnalysisView, and SpectraPane', () => {
+    for (const file of ['FitsWorkspace.ts', 'AnalysisView.ts', 'SpectraPane.ts']) {
+      const src = readComponent(file);
+      assert.match(src, /\bgetCappedDpr\(/, `${file}: must use shared getCappedDpr() for consistent capped DPR`);
+      assert.doesNotMatch(
+        src,
+        /window\.devicePixelRatio/,
+        `${file}: must use getCappedDpr() instead of raw window.devicePixelRatio`,
+      );
+    }
+
+    const g = globalThis as Record<string, unknown>;
+    const origWindow = g.window;
+    const origDocument = g.document;
+    const origGetComputedStyle = g.getComputedStyle;
+    g.document = {
+      documentElement: {
+        getAttribute: () => 'dark',
+      },
+    };
+    g.getComputedStyle = () => ({
+      getPropertyValue: () => '',
+    });
+    try {
+      // 1. FitsWorkspace.drawNoMap avoids redundant backing-store writes when dimensions are unchanged
+      g.window = { devicePixelRatio: 2 };
+      let fw = 300;
+      let fh = 150;
+      let fWrites = 0;
+      const fTransforms: number[][] = [];
+      const fitsMock = Object.create(FitsWorkspace.prototype) as Record<string, unknown>;
+      fitsMock.canvasEl = {
+        get width() {
+          return fw;
+        },
+        set width(v: number) {
+          fWrites += 1;
+          fw = v;
+        },
+        get height() {
+          return fh;
+        },
+        set height(v: number) {
+          fWrites += 1;
+          fh = v;
+        },
+        getBoundingClientRect: () => ({ width: 400, height: 240 }),
+        getContext: () => ({
+          setTransform: (...args: number[]) => fTransforms.push(args),
+          fillRect: () => {},
+          fillText: () => {},
+        }),
+      };
+      (fitsMock as unknown as { drawNoMap: (t: string) => void }).drawNoMap('No map');
+      assert.equal(fw, 800);
+      assert.equal(fh, 480);
+      assert.equal(fWrites, 2);
+      assert.deepEqual(fTransforms[0], [2, 0, 0, 2, 0, 0]);
+      // Second same-size draw should not reallocate width/height
+      (fitsMock as unknown as { drawNoMap: (t: string) => void }).drawNoMap('No map');
+      assert.equal(fWrites, 2);
+
+      // 2. AnalysisView.syncCanvasBackingStore updates backing store on DPR change (1x -> 2x) and skips no-op writes
+      const avMock = Object.create(AnalysisView.prototype) as {
+        syncCanvasBackingStore: (
+          canvas: HTMLCanvasElement,
+          ctx: CanvasRenderingContext2D,
+          cssW: number,
+          cssH: number,
+          dpr: number,
+        ) => void;
+      };
+      let aw = 300;
+      let ah = 150;
+      let aWrites = 0;
+      const aTransforms: number[][] = [];
+      const avCanvas = {
+        get width() {
+          return aw;
+        },
+        set width(v: number) {
+          aWrites += 1;
+          aw = v;
+        },
+        get height() {
+          return ah;
+        },
+        set height(v: number) {
+          aWrites += 1;
+          ah = v;
+        },
+      } as unknown as HTMLCanvasElement;
+      const avCtx = {
+        setTransform: (...args: number[]) => aTransforms.push(args),
+      } as unknown as CanvasRenderingContext2D;
+
+      avMock.syncCanvasBackingStore(avCanvas, avCtx, 500, 300, 1);
+      assert.equal(aw, 500);
+      assert.equal(ah, 300);
+      assert.equal(aWrites, 2);
+      // Same size/DPR should not reallocate
+      avMock.syncCanvasBackingStore(avCanvas, avCtx, 500, 300, 1);
+      assert.equal(aWrites, 2);
+      // DPR change to 2x reallocates and updates transform
+      avMock.syncCanvasBackingStore(avCanvas, avCtx, 500, 300, 2);
+      assert.equal(aw, 1000);
+      assert.equal(ah, 600);
+      assert.equal(aWrites, 4);
+      assert.deepEqual(aTransforms.at(-1), [2, 0, 0, 2, 0, 0]);
+
+      // 3. SpectraPane.draw() syncs canvas backing store before setTransform even if called before resize()
+      g.window = { devicePixelRatio: 3 }; // should cap at 2
+      let sw = 300;
+      let sh = 150;
+      let sWrites = 0;
+      const sTransforms: number[][] = [];
+      const spMock = Object.create(SpectraPane.prototype) as Record<string, unknown>;
+      spMock.loadingEl = null;
+      spMock.retryBarEl = null;
+      spMock.spectra = [];
+      spMock.viewMode = 'spectra';
+      spMock.canvasWrapCssW = 0;
+      spMock.canvasWrapCssH = 0;
+      spMock.canvasWrap = { clientWidth: 640, clientHeight: 320 };
+      spMock.canvas = {
+        get width() {
+          return sw;
+        },
+        set width(v: number) {
+          sWrites += 1;
+          sw = v;
+        },
+        get height() {
+          return sh;
+        },
+        set height(v: number) {
+          sWrites += 1;
+          sh = v;
+        },
+      };
+      spMock.ctx = {
+        setTransform: (...args: number[]) => sTransforms.push(args),
+        clearRect: () => {},
+        fillRect: () => {},
+      };
+      spMock.ensureFits = () => {};
+      spMock.getVisibleSpectra = () => [];
+
+      (spMock as unknown as SpectraPane).draw();
+      assert.equal(sw, 1280, 'SpectraPane.draw() must sync canvas.width to capped DPR (640 * 2)');
+      assert.equal(sh, 640, 'SpectraPane.draw() must sync canvas.height to capped DPR (320 * 2)');
+      assert.equal(sWrites, 2);
+      assert.deepEqual(sTransforms[0], [2, 0, 0, 2, 0, 0]);
+      // Repeat draw at same size/DPR does not reallocate backing store
+      (spMock as unknown as SpectraPane).draw();
+      assert.equal(sWrites, 2);
+    } finally {
+      if (origWindow === undefined) delete g.window;
+      else g.window = origWindow;
+      if (origDocument === undefined) delete g.document;
+      else g.document = origDocument;
+      if (origGetComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = origGetComputedStyle;
+    }
   });
 });

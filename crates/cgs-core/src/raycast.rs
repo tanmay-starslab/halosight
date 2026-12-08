@@ -545,6 +545,10 @@ impl SpatialIndex {
                 );
             }
             KdBackend::Partitioned(shards) => {
+                thread_local! {
+                    static NEAREST_K_SCRATCH: std::cell::RefCell<Vec<(f32, usize)>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
                 let ns = shards.len();
                 let mut order = [(0.0_f32, 0usize); MAX_KD_SHARDS];
                 for (i, s) in shards.iter().enumerate() {
@@ -552,38 +556,56 @@ impl SpatialIndex {
                 }
                 order[..ns].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-                let mut best: Vec<(f32, usize)> = Vec::with_capacity(qty * 2);
-                let mut threshold = f32::INFINITY;
-                for &(shard_d2, si) in &order[..ns] {
-                    if shard_d2 > threshold {
-                        break;
+                NEAREST_K_SCRATCH.with(|cell| {
+                    let mut best = cell.borrow_mut();
+                    best.clear();
+                    if best.capacity() < qty * 2 {
+                        best.reserve(qty * 2);
                     }
-                    let shard = &shards[si];
-                    let Some(nz_shard) = std::num::NonZeroUsize::new(qty.min(shard.orig_ids.len()))
-                    else {
-                        continue;
-                    };
-                    for nn in shard.tree.nearest_n::<SquaredEuclidean>(&point_kpc, nz_shard) {
-                        let orig = shard.orig_ids[nn.item as usize] as usize;
-                        if best.len() < qty || nn.distance <= threshold {
-                            best.push((nn.distance, orig));
+                    let mut threshold = f32::INFINITY;
+                    let mut is_sorted = true;
+                    for &(shard_d2, si) in &order[..ns] {
+                        if shard_d2 > threshold {
+                            break;
+                        }
+                        let shard = &shards[si];
+                        let Some(nz_shard) =
+                            std::num::NonZeroUsize::new(qty.min(shard.orig_ids.len()))
+                        else {
+                            continue;
+                        };
+                        let prev_len = best.len();
+                        for nn in shard.tree.nearest_n::<SquaredEuclidean>(&point_kpc, nz_shard) {
+                            let orig = shard.orig_ids[nn.item as usize] as usize;
+                            if best.len() < qty || nn.distance <= threshold {
+                                best.push((nn.distance, orig));
+                            }
+                        }
+                        if best.len() != prev_len {
+                            is_sorted = false;
+                        }
+                        if best.len() > qty {
+                            best.sort_unstable_by(|a, b| {
+                                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                            });
+                            best.truncate(qty);
+                            threshold = best[qty - 1].0;
+                            is_sorted = true;
+                        } else if best.len() == qty && !is_sorted {
+                            best.sort_unstable_by(|a, b| {
+                                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                            });
+                            threshold = best[qty - 1].0;
+                            is_sorted = true;
                         }
                     }
-                    if best.len() > qty {
+                    if !is_sorted {
                         best.sort_unstable_by(|a, b| {
                             a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
                         });
-                        best.truncate(qty);
                     }
-                    if best.len() == qty {
-                        best.sort_unstable_by(|a, b| {
-                            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-                        });
-                        threshold = best[qty - 1].0;
-                    }
-                }
-                best.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                out.extend(best.into_iter().map(|(d2, id)| (id, d2.sqrt())));
+                    out.extend(best.drain(..).map(|(d2, id)| (id, d2.sqrt())));
+                });
             }
         }
     }
@@ -906,6 +928,18 @@ impl SpatialIndex {
         periodic: bool,
         hi_model: crate::snapshot::HiModel,
     ) -> RayCastResult {
+        self.cast_ray_with_options(snapshot, spec, periodic, hi_model, None, true)
+    }
+
+    fn cast_ray_with_options(
+        &self,
+        snapshot: &GasSnapshot,
+        spec: &RaySpec,
+        periodic: bool,
+        hi_model: crate::snapshot::HiModel,
+        shared_lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+        parallel_samples: bool,
+    ) -> RayCastResult {
         let t0 = Instant::now();
         let has_bfield = snapshot.has_bfield();
         let d = spec.direction;
@@ -984,45 +1018,51 @@ impl SpatialIndex {
             self.trace_voronoi_bisector(snapshot, spec.origin_kpc, dir, spec.length_kpc)
         };
 
-        // Pre-slice the 4D CLOUDY LUT along redshift once for long sightlines (>= 512 segments)
-        let cloudy_lut = (coalesced.len() >= 512).then(|| {
-            crate::ionization::FixedRedshiftCloudyLut::new(
+        // Reuse caller-provided batch LUT when available; otherwise pre-slice the 4D CLOUDY
+        // LUT along redshift once for long sightlines (>= 512 segments).
+        let owned_lut = if shared_lut.is_none() && coalesced.len() >= 512 {
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(
                 z_red,
                 crate::ionization::IonizationModel::Cloudy17Fg11,
                 &crate::ionization::ALL_IONS,
-            )
-        });
+            ))
+        } else {
+            None
+        };
+        let cloudy_lut = shared_lut.or(owned_lut.as_ref());
 
-        // Compute cell physical properties & all 16 ion densities in parallel
-        let mut samples: Vec<RayCellSample> = coalesced
-            .into_par_iter()
-            .map(|(cell_idx, s_mid, dl_kpc)| {
-                let nh = snapshot.nh_cm3[cell_idx] as f64;
-                let temp = snapshot.temp_k[cell_idx] as f64;
-                let z_met = snapshot.metallicity_zsun[cell_idx] as f64;
-                let vx = snapshot.vx_kms[cell_idx] as f64;
-                let vy = snapshot.vy_kms[cell_idx] as f64;
-                let vz = snapshot.vz_kms[cell_idx] as f64;
-                let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
-                let ion_densities = snapshot.cell_ion_densities_with_hi_model(
-                    cell_idx,
-                    z_red,
-                    cloudy_lut.as_ref(),
-                    hi_model,
-                );
+        // Compute cell physical properties & all 16 ion densities (avoiding nested/short Rayon overhead)
+        let eval_segment = |(cell_idx, s_mid, dl_kpc): (usize, f64, f64)| -> RayCellSample {
+            let nh = snapshot.nh_cm3[cell_idx] as f64;
+            let temp = snapshot.temp_k[cell_idx] as f64;
+            let z_met = snapshot.metallicity_zsun[cell_idx] as f64;
+            let vx = snapshot.vx_kms[cell_idx] as f64;
+            let vy = snapshot.vy_kms[cell_idx] as f64;
+            let vz = snapshot.vz_kms[cell_idx] as f64;
+            let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
+            let ion_densities = snapshot.cell_ion_densities_with_hi_model(
+                cell_idx,
+                z_red,
+                cloudy_lut,
+                hi_model,
+            );
 
-                RayCellSample {
-                    s_kpc: s_mid,
-                    dl_kpc,
-                    v_los_kms: v_los,
-                    nh_cm3: nh,
-                    temp_k: temp,
-                    z_zsun: z_met,
-                    cell_index: cell_idx,
-                    ion_densities,
-                }
-            })
-            .collect();
+            RayCellSample {
+                s_kpc: s_mid,
+                dl_kpc,
+                v_los_kms: v_los,
+                nh_cm3: nh,
+                temp_k: temp,
+                z_zsun: z_met,
+                cell_index: cell_idx,
+                ion_densities,
+            }
+        };
+        let mut samples: Vec<RayCellSample> = if parallel_samples && coalesced.len() >= 128 {
+            coalesced.into_par_iter().map(eval_segment).collect()
+        } else {
+            coalesced.into_iter().map(eval_segment).collect()
+        };
 
         // Exact FP64 multi-messenger sightline integration + column densities in path order
         let inv_1pz = 1.0 / (1.0 + z_red.max(0.0));
@@ -1644,10 +1684,58 @@ impl SpatialIndex {
     }
 
     /// Trace a batch of rays in parallel.
+    ///
+    /// When multiple sightlines share a common redshift, pre-slices the 4D CLOUDY LUT once
+    /// across the batch and evaluates each ray's samples sequentially inside the outer
+    /// Rayon ray-parallel loop to avoid nested work-stealing overhead.
     pub fn cast_rays_batch(&self, snapshot: &GasSnapshot, specs: &[RaySpec]) -> Vec<RayCastResult> {
+        let snap_z = if snapshot.meta.redshift.is_finite() && snapshot.meta.redshift >= 0.0 {
+            snapshot.meta.redshift
+        } else {
+            0.0
+        };
+        let mut common_z: Option<f64> = None;
+        let mut all_same_z = true;
+        for spec in specs {
+            let z = match spec.redshift {
+                Some(z) if z.is_finite() && z >= 0.0 => z,
+                Some(_) => continue,
+                None => snap_z,
+            };
+            match common_z {
+                None => common_z = Some(z),
+                Some(prev) if prev.to_bits() == z.to_bits() => {}
+                Some(_) => {
+                    all_same_z = false;
+                    break;
+                }
+            }
+        }
+        let shared_lut =
+            if all_same_z && specs.len() >= 2 && !snapshot.is_empty() && self.num_cells > 0 {
+                common_z.map(|z_red| {
+                    crate::ionization::FixedRedshiftCloudyLut::new(
+                        z_red,
+                        crate::ionization::IonizationModel::Cloudy17Fg11,
+                        &crate::ionization::ALL_IONS,
+                    )
+                })
+            } else {
+                None
+            };
+        let parallel_samples = specs.len() <= 1;
         specs
             .par_iter()
-            .map(|spec| self.cast_ray(snapshot, spec))
+            .map(|spec| {
+                self.cast_ray_with_options(
+                    snapshot,
+                    spec,
+                    false,
+                    crate::snapshot::HiModel::Snapshot,
+                    shared_lut.as_ref(),
+                    parallel_samples,
+                )
+            })
             .collect()
     }
 }
@@ -5469,5 +5557,60 @@ mod tests {
             "covered={} vs expected spherical chord {expected_chord}",
             res.multi_messenger.covered_path_kpc
         );
+    }
+
+    #[test]
+    fn cast_rays_batch_shared_lut_matches_cast_ray_within_1e12() {
+        let snap = GasSnapshot::generate_synthetic_cgm(4096, 159);
+        let idx = SpatialIndex::build(&snap);
+        let specs: Vec<RaySpec> = (0..16)
+            .map(|i| {
+                let angle = (i as f64) * 2.0 * std::f64::consts::PI / 16.0;
+                let b = 15.0 + (i % 4) as f64 * 25.0;
+                RaySpec {
+                    origin_kpc: [b * angle.cos(), b * angle.sin(), -200.0],
+                    direction: [0.0, 0.0, 1.0],
+                    length_kpc: 400.0,
+                    step_kpc: None,
+                    num_samples: None,
+                    redshift: Some(0.35),
+                    hubble_flow: false,
+                }
+            })
+            .collect();
+
+        let batch = idx.cast_rays_batch(&snap, &specs);
+        assert_eq!(batch.len(), specs.len());
+        for (ray_i, (spec, got)) in specs.iter().zip(batch.iter()).enumerate() {
+            let expected = idx.cast_ray(&snap, spec);
+            assert_eq!(got.samples.len(), expected.samples.len(), "ray {ray_i}");
+            let nh_rel = (got.total_nh_cm2 - expected.total_nh_cm2).abs()
+                / expected.total_nh_cm2.abs().max(1e-30);
+            assert!(nh_rel <= 1e-12, "ray {ray_i} total_nh rel err {nh_rel}");
+            for ion_i in 0..NUM_IONS {
+                let a = got.column_densities_cm2[ion_i];
+                let b = expected.column_densities_cm2[ion_i];
+                let rel = (a - b).abs() / b.abs().max(1e-30);
+                assert!(
+                    rel <= 1e-12,
+                    "ray {ray_i} ion {ion_i}: batch={a:.15e} vs single={b:.15e} (rel={rel:.3e})"
+                );
+            }
+        }
+
+        // Mixed-redshift batch must fall back cleanly without sharing a mismatched LUT.
+        let mut mixed = specs[..4].to_vec();
+        mixed[1].redshift = Some(1.25);
+        mixed[2].redshift = None;
+        let mixed_batch = idx.cast_rays_batch(&snap, &mixed);
+        for (ray_i, (spec, got)) in mixed.iter().zip(mixed_batch.iter()).enumerate() {
+            let expected = idx.cast_ray(&snap, spec);
+            for ion_i in 0..NUM_IONS {
+                let a = got.column_densities_cm2[ion_i];
+                let b = expected.column_densities_cm2[ion_i];
+                let rel = (a - b).abs() / b.abs().max(1e-30);
+                assert!(rel <= 1e-12, "mixed ray {ray_i} ion {ion_i} rel={rel:.3e}");
+            }
+        }
     }
 }

@@ -1,0 +1,325 @@
+# HaloSight CLI Cookbook (`cgs`)
+
+A practical, copy-pasteable recipe book for `cgs` (`crates/cgs-cli`), the standalone Rust CLI for HaloSight. Every command in this cookbook has been verified directly against the `cgs` binary.
+
+> **Conventions**
+> - Examples assume `cgs` is on your `PATH` (or replace `cgs` with `./target/release/cgs` / `./target/debug/cgs`).
+> - Synthetic presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) work offline with no external HDF5 downloads; pass `--snapshot /path/to/snap.hdf5` (or `.cgs-snap`, `.npz`, `snapdir_*`) for real simulation data.
+> - Set `CGS_CACHE_DIR=/path/to/cache` to isolate cache and backend mode overrides from `$HOME`.
+
+---
+
+## 1. Setup, Version & Shell Completions
+
+```bash
+# Verify installed binary version
+cgs --version
+
+# Enable dynamic tab completions (bash / zsh / fish)
+eval "$(cgs completions bash)"
+# eval "$(cgs completions zsh)"
+# cgs completions fish | source
+```
+
+---
+
+## 2. Health, Preflight & Benchmarks
+
+### Local Engine Health
+Check in-process engine readiness, bundled CLOUDY models, ion count, and active cache directory:
+
+```bash
+cgs health
+cgs health --json
+```
+
+### Live `cgs serve` Health Probe
+Probe a running HaloSight server (including optional Bearer authentication via `--token` or `CGS_AUTH_TOKEN`):
+
+```bash
+cgs health --url http://127.0.0.1:8790 --json
+cgs health --url http://127.0.0.1:8790 --token "$CGS_AUTH_TOKEN" --timeout-ms 2000 --json
+```
+
+### Host / Slurm Cluster Status & Micro-Benchmarks
+
+```bash
+# Inspect local CPU/RAM and Slurm availability
+cgs cluster --json
+
+# Benchmark KD-tree build, 16-ion Voigt raycast, N^3 voxelization, and derived cache
+cgs bench --cells 10000 --resolution 32 --json
+```
+
+---
+
+## 3. Snapshot Inspection & Spatial Indexing
+
+Inspect snapshot metadata (`.hdf5`, `.h5`, `snapdir_*`, `.fits`, `.npz`, `.cgs-snap`) without loading full particle arrays:
+
+```bash
+cgs inspect /path/to/halo.cgs-snap
+cgs inspect /path/to/halo.cgs-snap --json
+```
+
+Build a `.cgs-idx` Morton spatial brick sidecar alongside a snapshot for fast repeated queries:
+
+```bash
+cgs build-index --snapshot /path/to/halo.cgs-snap --brick-cells 65536 --json
+```
+
+---
+
+## 4. 3D Sightline Raycasting, Voigt Fitting & SPICE Absorbers
+
+### Standard Origin + Direction Sightline
+
+```bash
+cgs raycast \
+  --snapshot demo-cgm \
+  --demo-cells 2000 \
+  --origin 25,0,-200 \
+  --direction 0,0,1 \
+  --length 400
+```
+
+### Two-Point Sightline (`--p0` / `--p1`) with 1D FITS Spectrum Export
+
+```bash
+cgs raycast \
+  --snapshot demo-cgm \
+  --demo-cells 2000 \
+  --p0 -25,0,-100 \
+  --p1 25,0,100 \
+  --export-ion OVI \
+  --out /tmp/ovi_sightline.fits \
+  --json
+```
+
+### H I Neutral-Fraction Model (`--hi-model`) & CLOUDY Grid (`--model`)
+Control whether H I uses the snapshot's native `NeutralHydrogenAbundance` (`snapshot`, default with CLOUDY fallback) or forces the CLOUDY LUT (`cloudy`), and switch between `c17-fg11` (default) and `c23-fg20`:
+
+```bash
+# Force CLOUDY c23.01 / FG20 ionization table for all ions including H I
+cgs raycast \
+  --demo-cells 2000 \
+  --model c23-fg20 \
+  --hi-model cloudy \
+  --json
+```
+
+### SPICE Absorber Extraction & Literal SALSA Compatibility (`--salsa-compat`)
+Extract absorption components along the sightline; `--salsa-compat` enables literal SALSA-compatible SPICE interval extraction (and automatically enables absorber extraction):
+
+```bash
+# Default SPICE absorber extraction
+cgs raycast --demo-cells 2000 --absorbers --json
+
+# Literal SALSA-compatible SPICE extraction
+cgs raycast --demo-cells 2000 --salsa-compat --json
+```
+
+### Hubble Flow, Multi-Component Voigt Fitting, CSV & ApJ LaTeX
+
+```bash
+# Add cosmological Hubble flow + multi-component Voigt fit
+cgs raycast --demo-cells 2000 --hubble-flow --fit --resolving-power 45000 --snr 30 --json
+
+# RFC-4180 CSV table of 16-ion column densities & kinematics
+cgs raycast --demo-cells 2000 --csv
+
+# Publication-ready LaTeX tabular
+cgs raycast --demo-cells 2000 --latex
+```
+
+---
+
+## 5. Monte Carlo Sightline Surveys & Radial Statistics
+
+### Monte Carlo Survey
+
+```bash
+cgs survey \
+  --demo-cells 2000 \
+  --n-rays 16 \
+  --b-min 10 \
+  --b-max 150 \
+  --seed 42 \
+  --model c23-fg20 \
+  --out /tmp/survey.csv \
+  --json
+```
+
+### SPICE Absorber Catalog (`--absorbers` & `--salsa-compat`)
+
+```bash
+# Standard SPICE absorber catalog as JSON
+cgs survey \
+  --demo-cells 2000 \
+  --n-rays 12 \
+  --seed 42 \
+  --absorbers \
+  --ions HI,OVI \
+  --radial-bins 4 \
+  --json
+
+# Literal SALSA-compatible SPICE absorber catalog as CSV
+cgs survey \
+  --demo-cells 2000 \
+  --n-rays 12 \
+  --seed 42 \
+  --salsa-compat \
+  --ions HI,OVI \
+  --csv
+```
+
+### Binned Radial Ensemble Statistics
+
+```bash
+# Plain text, CSV, JSON, or ApJ AASTeX deluxetable LaTeX
+cgs radial-stats \
+  --demo-cells 2000 \
+  --ion OVI \
+  --threshold 13.5 \
+  --bins 0,50,100,150,200 \
+  --rays-per-bin 8 \
+  --model c23-fg20 \
+  --latex
+```
+
+---
+
+## 6. 2D Projected Field Maps (`cgs map` / `cgs maps`)
+
+`cgs map` is a first-class alias for `cgs maps`.
+
+```bash
+# Mass-conservative cubic-spline SPH deposition to FITS
+cgs map \
+  --demo-cells 2000 \
+  --field nH \
+  --n-pix 64 \
+  --deposition exact_cubic \
+  --out /tmp/nh_map.fits \
+  --json
+
+# Ion column map with CLOUDY c23-fg20 and FITS 4.0 TAN WCS celestial coordinates
+cgs map \
+  --demo-cells 2000 \
+  --field OVI \
+  --model c23-fg20 \
+  --n-pix 64 \
+  --fits-2d \
+  --ra-deg 180.0 \
+  --dec-deg 25.0 \
+  --out /tmp/ovi_wcs.fits \
+  --json
+```
+
+---
+
+## 7. 3D Volume Voxelization (`cgs volume` / `cgs voxelize`)
+
+`cgs volume` is a first-class alias for `cgs voxelize`.
+
+```bash
+# 3D O VI density cube exported as FITS 4.0 WCS (3D)
+cgs volume \
+  --demo-cells 2000 \
+  --field OVI \
+  --model c23-fg20 \
+  --resolution 16 \
+  --center 0,0,0 \
+  --out /tmp/ovi_cube.fits \
+  --json
+
+# Derived hydrodynamic field (Mach number)
+cgs volume --demo-cells 2000 --field Mach --resolution 16 --json
+```
+
+---
+
+## 8. Scientific Backends, Managed Environments & Real-Tool Labs
+
+```bash
+# Probe local Python/native scientific backends
+cgs backends --json
+
+# Persist a per-toolkit execution mode override (auto | upstream | preview)
+cgs backends --set pyneb=preview --json
+
+# Reset all persisted mode overrides back to defaults
+cgs backends --reset --json
+
+# Inspect app-managed uv Python environment groups
+cgs envs status --json
+
+# List and inspect manifest-backed real-tool labs
+cgs labs list --json
+cgs labs inspect pyneb --json
+```
+
+---
+
+## 9. Dual-Engine Toolkits (`cgs toolkit` & Dedicated Subcommands)
+
+### Generic 46-Toolkit Dispatcher
+
+```bash
+# List all 46 mounted Dual-Engine toolkits and upstream-capable slugs
+cgs toolkit list --json
+
+# Check availability/bridge status for a toolkit
+cgs toolkit pyigm --status --json
+
+# Run any toolkit with an inline JSON payload (or --payload @request.json)
+cgs toolkit grizli --payload '{"preset_id":"niriss_glass_z185"}' --json
+```
+
+### Dedicated Toolkit Subcommands
+
+```bash
+# GalaPy panchromatic UV-to-radio SED
+cgs galapy --preset highz_dsfg --json
+
+# VoigtFit multi-component QSO/DLA fit as LaTeX table
+cgs voigtfit --preset dla_z25 --latex
+
+# THOR Voronoi Monte Carlo resonant-line RT
+cgs thor --preset mgii_galactic_wind --photons 200 --json
+
+# rbcodes CGM absorption spectroscopy
+cgs rbcodes --preset cos_ovi_cgm --json
+
+# CAMELS cosmological suite analysis
+cgs camels --set-kind 1P --json
+
+# Curated multi-step Agent Orchestrator workflow DAG templates
+cgs orchestrator --json
+```
+
+---
+
+## 10. Server Launch, JSON Error Envelope & Exit Codes
+
+### Starting the Workstation Server
+
+```bash
+CGS_AUTH_TOKEN="replace-with-strong-token" \
+  cgs serve --host 127.0.0.1 --port 8790 --snapshot demo-cgm --demo-cells 20000
+```
+
+### Exit-Code & `--json` Error Contract
+Every `--json` command adheres to a deterministic exit-code and error envelope contract for CI and shell pipelines:
+
+| Exit Code | Meaning | `--json` `stderr` Envelope |
+| :---: | :--- | :--- |
+| `0` | Success (`stdout` is valid JSON) | *(empty)* |
+| `1` | Runtime, I/O, or network failure (e.g., missing file, unreachable `--url`) | `{"ok":false,"exit_code":1,"error":"..."}` |
+| `2` | Usage or parameter validation error (e.g., unknown flag, invalid `--hi-model`, out-of-range `--snr`) | `{"ok":false,"exit_code":2,"error":"..."}` |
+
+```bash
+# Example: pipe JSON output straight into jq
+cgs raycast --demo-cells 2000 --hi-model cloudy --salsa-compat --json \
+  | jq '{hi_model, hi_source, salsa_compat, absorbers: (.absorbers | length)}'
+```

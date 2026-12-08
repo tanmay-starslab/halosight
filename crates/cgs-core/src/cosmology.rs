@@ -106,6 +106,38 @@ impl FlatLcdmCosmology {
         omega_l: 0.7,
     };
 
+    /// WMAP 9-year flat $\Lambda$CDM cosmology ($H_0 = 69.32$, $\Omega_m = 0.2865$, $\Omega_\Lambda = 0.7135$;
+    /// Hinshaw et al. 2013, ApJS 208, 19).
+    pub const WMAP9: Self = Self {
+        h0_kms_mpc: 69.32,
+        omega_m: 0.2865,
+        omega_l: 0.7135,
+    };
+
+    /// IllustrisTNG / Planck 2015 flat $\Lambda$CDM cosmology ($H_0 = 67.74$, $\Omega_m = 0.3089$, $\Omega_\Lambda = 0.6911$;
+    /// Planck Collaboration XIII 2016; Nelson et al. 2019, ComAC 6, 2).
+    pub const TNG_PLANCK15: Self = Self {
+        h0_kms_mpc: 67.74,
+        omega_m: 0.3089,
+        omega_l: 0.6911,
+    };
+
+    /// FIRE-2 flat $\Lambda$CDM cosmology ($H_0 = 70.2$, $\Omega_m = 0.272$, $\Omega_\Lambda = 0.728$;
+    /// Hopkins et al. 2018, MNRAS 480, 800).
+    pub const FIRE2: Self = Self {
+        h0_kms_mpc: 70.2,
+        omega_m: 0.272,
+        omega_l: 0.728,
+    };
+
+    /// SIMBA flat $\Lambda$CDM cosmology ($H_0 = 68.0$, $\Omega_m = 0.30$, $\Omega_\Lambda = 0.70$;
+    /// Davé et al. 2019, MNRAS 486, 2827).
+    pub const SIMBA: Self = Self {
+        h0_kms_mpc: 68.0,
+        omega_m: 0.30,
+        omega_l: 0.70,
+    };
+
     /// Cosmology written in a simulation header (`HubbleParam` = h, `Omega0`, `OmegaLambda`).
     /// `None` when a value is missing or non-physical, or when the header is not flat to 1e-3:
     /// this type has no curvature term. A flat header gets $\Omega_\Lambda = 1 - \Omega_m$ so
@@ -156,30 +188,39 @@ impl FlatLcdmCosmology {
         self.e_z_sq(z).max(0.0).sqrt()
     }
 
-    /// Luminosity distance $d_L(z)$ in Mpc via 16-point Gauss-Legendre quadrature
-    /// in the bounded variable $w = (1 + z')^{-1/2} \in [(1+z)^{-1/2}, 1]$:
-    /// $\int_0^z \frac{dz'}{\sqrt{\Omega_m (1+z')^3 + \Omega_\Lambda}} = \int_{(1+z)^{-1/2}}^1 \frac{2\,dw}{\sqrt{\Omega_m + \Omega_\Lambda w^6}}$.
-    pub fn luminosity_distance_mpc(self, z: f64) -> f64 {
-        self.luminosity_distance_kernel(z, C_KMS / self.h0_kms_mpc)
-    }
-
-    /// Shared Gauss-Legendre kernel for [`Self::luminosity_distance_mpc`] with the
-    /// redshift-invariant Hubble distance `c / H0` hoisted by the caller.
+    /// Hubble parameter $H(z) = H_0 E(z)$ in $\mathrm{km\,s^{-1}\,Mpc^{-1}}$.
+    /// Returns `0.0` for non-finite inputs or non-positive $H_0$.
     #[inline]
-    fn luminosity_distance_kernel(self, z: f64, hubble_distance_mpc: f64) -> f64 {
-        if !z.is_finite()
-            || !hubble_distance_mpc.is_finite()
-            || hubble_distance_mpc <= 0.0
-            || !self.omega_m.is_finite()
-            || !self.omega_l.is_finite()
-        {
+    pub fn hubble_kms_mpc(self, z: f64) -> f64 {
+        if !self.h0_kms_mpc.is_finite() || self.h0_kms_mpc <= 0.0 || !z.is_finite() {
             return 0.0;
         }
-        let z_clamped = z.max(1.0e-5);
-        let sqrt_zp1 = (1.0 + z_clamped).sqrt();
+        self.h0_kms_mpc * self.e_z(z)
+    }
+
+    /// Differential absorption path length $dX/dz = (1+z)^2 / E(z)$ (Bahcall & Peebles 1969).
+    /// Returns `0.0` for non-finite inputs or degenerate cosmologies with $E(z) \le 0$.
+    #[inline]
+    pub fn dx_dz(self, z: f64) -> f64 {
+        if !z.is_finite() {
+            return 0.0;
+        }
+        let ez = self.e_z(z);
+        if !ez.is_finite() || ez <= 0.0 {
+            return 0.0;
+        }
+        let zp1 = 1.0 + z.max(0.0);
+        (zp1 * zp1) / ez
+    }
+
+    /// Dimensionless line-of-sight comoving distance $\int_0^z dz' / E(z')$ via 16-point
+    /// Gauss-Legendre quadrature in the bounded variable $w = (1 + z')^{-1/2} \in [(1+z)^{-1/2}, 1]$.
+    #[inline]
+    fn comoving_dimensionless_gl16(self, z_pos: f64) -> f64 {
+        let sqrt_zp1 = (1.0 + z_pos).sqrt();
         let w_lo = 1.0 / sqrt_zp1;
         // Cancellation-free 1 - (1 + z)^(-1/2) = z / (sqrt(1+z) * (sqrt(1+z) + 1))
-        let one_minus_w_lo = z_clamped / (sqrt_zp1 * (sqrt_zp1 + 1.0));
+        let one_minus_w_lo = z_pos / (sqrt_zp1 * (sqrt_zp1 + 1.0));
         let w_half = 0.5 * one_minus_w_lo;
         let w_mid = 0.5 * (1.0 + w_lo);
         let om = self.omega_m;
@@ -201,7 +242,55 @@ impl FlatLcdmCosmology {
             // 1/sm + 1/sp = (sm + sp) / (sm * sp): halves the divisions in the inner loop
             sum += GL16_HALF_W[i] * ((sm + sp) / (sm * sp));
         }
-        let dc = 2.0 * w_half * sum;
+        2.0 * w_half * sum
+    }
+
+    /// Line-of-sight / transverse comoving distance $D_C(z) = (c/H_0) \int_0^z dz'/E(z')$ in Mpc.
+    /// Returns `0.0` for `z <= 0.0` or non-finite/degenerate inputs.
+    pub fn comoving_distance_mpc(self, z: f64) -> f64 {
+        if !z.is_finite()
+            || z <= 0.0
+            || !self.h0_kms_mpc.is_finite()
+            || self.h0_kms_mpc <= 0.0
+            || !self.omega_m.is_finite()
+            || !self.omega_l.is_finite()
+        {
+            return 0.0;
+        }
+        (C_KMS / self.h0_kms_mpc) * self.comoving_dimensionless_gl16(z)
+    }
+
+    /// Angular diameter distance $D_A(z) = D_C(z) / (1 + z)$ in Mpc.
+    /// Returns `0.0` for `z <= 0.0` or non-finite/degenerate inputs.
+    #[inline]
+    pub fn angular_diameter_distance_mpc(self, z: f64) -> f64 {
+        if !z.is_finite() || z <= 0.0 {
+            return 0.0;
+        }
+        self.comoving_distance_mpc(z) / (1.0 + z)
+    }
+
+    /// Luminosity distance $d_L(z)$ in Mpc via 16-point Gauss-Legendre quadrature
+    /// in the bounded variable $w = (1 + z')^{-1/2} \in [(1+z)^{-1/2}, 1]$:
+    /// $\int_0^z \frac{dz'}{\sqrt{\Omega_m (1+z')^3 + \Omega_\Lambda}} = \int_{(1+z)^{-1/2}}^1 \frac{2\,dw}{\sqrt{\Omega_m + \Omega_\Lambda w^6}}$.
+    pub fn luminosity_distance_mpc(self, z: f64) -> f64 {
+        self.luminosity_distance_kernel(z, C_KMS / self.h0_kms_mpc)
+    }
+
+    /// Shared Gauss-Legendre kernel for [`Self::luminosity_distance_mpc`] with the
+    /// redshift-invariant Hubble distance `c / H0` hoisted by the caller.
+    #[inline]
+    fn luminosity_distance_kernel(self, z: f64, hubble_distance_mpc: f64) -> f64 {
+        if !z.is_finite()
+            || !hubble_distance_mpc.is_finite()
+            || hubble_distance_mpc <= 0.0
+            || !self.omega_m.is_finite()
+            || !self.omega_l.is_finite()
+        {
+            return 0.0;
+        }
+        let z_clamped = z.max(1.0e-5);
+        let dc = self.comoving_dimensionless_gl16(z_clamped);
         (1.0 + z_clamped) * hubble_distance_mpc * dc
     }
 
@@ -259,6 +348,17 @@ impl FlatLcdmCosmology {
     #[inline]
     pub fn cosmic_age_gyr(self, z: f64) -> f64 {
         self.cosmic_age_kernel().eval(z)
+    }
+
+    /// Lookback time $t_{\mathrm{lb}}(z) = t(0) - t(z)$ in Gyr.
+    /// Returns `0.0` for `z <= 0.0` or non-finite inputs.
+    #[inline]
+    pub fn lookback_time_gyr(self, z: f64) -> f64 {
+        if !z.is_finite() || z <= 0.0 {
+            return 0.0;
+        }
+        let kernel = self.cosmic_age_kernel();
+        (kernel.eval(0.0) - kernel.eval(z)).max(0.0)
     }
 
     /// Exact closed-form inverse redshift $z(t)$ from cosmic age $t$ [Gyr]
@@ -845,7 +945,12 @@ mod tests {
         ] {
             for z in [0.0, 1.0, 5.0] {
                 assert!(deg.e_z(z).is_finite());
+                assert!(deg.hubble_kms_mpc(z).is_finite());
+                assert!(deg.comoving_distance_mpc(z).is_finite());
+                assert!(deg.angular_diameter_distance_mpc(z).is_finite());
                 assert!(deg.luminosity_distance_mpc(z).is_finite());
+                assert!(deg.lookback_time_gyr(z).is_finite());
+                assert!(deg.dx_dz(z).is_finite());
                 assert!(deg.bryan_norman_delta_vir(z).is_finite());
                 assert!(deg.r_vir_bryan_norman_kpc(1e12, z).is_finite());
                 assert!(deg.r200c_kpc(1e12, z).is_finite());
@@ -853,6 +958,135 @@ mod tests {
                 assert!(deg.t_vir_bryan_norman_k(1e12, z).is_finite());
             }
             assert!(deg.redshift_from_cosmic_age(1.0).is_finite());
+        }
+    }
+
+    #[test]
+    fn wave160a_astropy_cosmology_golden_parity_z0_to_z15() {
+        // Golden reference values generated with `astropy.cosmology.FlatLambdaCDM(H0=..., Om0=..., Tcmb0=0.0)`
+        // (astropy 6.1.3) for (z, H(z) [km/s/Mpc], D_C(z) [Mpc], D_A(z) [Mpc], D_L(z) [Mpc],
+        // t_lb(z) [Gyr], rho_crit(z) [Msun/kpc^3], dX/dz, X(z)).
+        type GoldenRow = (f64, f64, f64, f64, f64, f64, f64, f64, f64);
+
+        const ASTROPY_PLANCK18: &[GoldenRow] = &[
+            (0.0, 6.736000000000e+01, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 1.259286255352e+02, 1.000000000000e+00, 0.000000000000e+00),
+            (0.01, 6.768101062683e+01, 4.440055954682e+01, 4.396095004635e+01, 4.484456514229e+01, 1.440965397356e-01, 1.271317356981e+02, 1.015261671828e+00, 1.007632348388e-02),
+            (0.1, 7.078777438333e+01, 4.343590836345e+02, 3.948718942132e+02, 4.777949919980e+02, 1.350781864759e+00, 1.390710783891e+02, 1.151407862587e+00, 1.075957012917e-01),
+            (0.5, 8.907930235380e+01, 1.952345897901e+03, 1.301563931934e+03, 2.928518846852e+03, 5.212561423709e+00, 2.202287026594e+02, 1.701405332049e+00, 6.817553628060e-01),
+            (1.0, 1.206308337207e+02, 3.402692537398e+03, 1.701346268699e+03, 6.805385074797e+03, 7.954106828322e+00, 4.038656949539e+02, 2.233591459906e+00, 1.672138265707e+00),
+            (2.0, 2.042885657762e+02, 5.313909618676e+03, 1.771303206225e+03, 1.594172885603e+04, 1.052692442803e+01, 1.158266311947e+03, 2.967566969285e+00, 4.298102329373e+00),
+            (3.0, 3.076803952114e+02, 6.508079650734e+03, 1.627019912684e+03, 2.603231860294e+04, 1.165844950101e+01, 2.627362250303e+03, 3.502855615027e+00, 7.543507409129e+00),
+            (6.0, 7.027188134161e+02, 8.426349246775e+03, 1.203764178111e+03, 5.898444472742e+04, 1.287114422308e+01, 1.370513973142e+04, 4.696956929265e+00, 1.994351712115e+01),
+            (10.0, 1.381042640178e+03, 9.636145439884e+03, 8.760132218076e+02, 1.059975998387e+05, 1.332846138898e+01, 5.293397181509e+04, 5.901743916428e+00, 4.123567923027e+01),
+            (15.0, 2.421358711433e+03, 1.045230151321e+04, 6.532688445758e+02, 1.672368242114e+05, 1.353146403038e+01, 1.627191142355e+05, 7.121687471822e+00, 7.389055225695e+01),
+        ];
+
+        const ASTROPY_WMAP9: &[GoldenRow] = &[
+            (0.0, 6.932000000000e+01, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 1.333636319527e+02, 1.000000000000e+00, 0.000000000000e+00),
+            (0.01, 6.962024144844e+01, 4.315446750071e+01, 4.272719554526e+01, 4.358601217572e+01, 1.400524514764e-01, 1.345213931822e+02, 1.015700757837e+00, 1.007850712461e-02),
+            (0.1, 7.253242475807e+01, 4.229861525117e+02, 3.845328659197e+02, 4.652847677628e+02, 1.315368717838e+00, 1.460107052162e+02, 1.156409706139e+00, 1.078346976403e-01),
+            (0.5, 8.986068736828e+01, 1.916161406910e+03, 1.277440937940e+03, 2.874242110365e+03, 5.112490390698e+00, 2.241092482695e+02, 1.735686700913e+00, 6.895099429539e-01),
+            (1.0, 1.201757718644e+02, 3.363392514154e+03, 1.681696257077e+03, 6.726785028307e+03, 7.847325252812e+00, 4.008243958339e+02, 2.307287032139e+00, 1.707126919776e+00),
+            (2.0, 2.014935781051e+02, 5.292647870858e+03, 1.764215956953e+03, 1.587794361257e+04, 1.044355363309e+01, 1.126789326369e+03, 3.096277339790e+00, 4.436803631021e+00),
+            (3.0, 3.025522204328e+02, 6.505415742965e+03, 1.626353935741e+03, 2.602166297186e+04, 1.159261792374e+01, 2.540510506883e+03, 3.665879557630e+00, 7.829140871592e+00),
+            (6.0, 6.896660700217e+02, 8.458503649992e+03, 1.208357664285e+03, 5.920952554995e+04, 1.282721549458e+01, 1.320073238158e+04, 4.925108175748e+00, 2.082378138975e+01),
+            (10.0, 1.354926741048e+03, 9.691445768074e+03, 8.810405243704e+02, 1.066059034488e+05, 1.329327620806e+01, 5.095090876938e+04, 6.190533957216e+00, 4.315525643267e+01),
+            (15.0, 2.375378538712e+03, 1.052337173044e+04, 6.577107331524e+02, 1.683739476870e+05, 1.350020078291e+01, 1.565979105024e+05, 7.470775588309e+00, 7.740978979753e+01),
+        ];
+
+        const ASTROPY_TNG_PLANCK15: &[GoldenRow] = &[
+            (0.0, 6.774000000000e+01, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 1.273534430721e+02, 1.000000000000e+00, 0.000000000000e+00),
+            (0.01, 6.805628410598e+01, 4.415360492341e+01, 4.371644051822e+01, 4.459514097264e+01, 1.432950675510e-01, 1.285454686121e+02, 1.015359197284e+00, 1.007680857403e-02),
+            (0.1, 7.111880298767e+01, 4.321283550123e+02, 3.928439591021e+02, 4.753411905136e+02, 1.343834435190e+00, 1.403748104771e+02, 1.152513773526e+00, 1.076486306837e-01),
+            (0.5, 8.919167882653e+01, 1.945651591712e+03, 1.297101061141e+03, 2.918477387568e+03, 5.193918815884e+00, 2.207847046640e+02, 1.708847753572e+00, 6.834502810523e-01),
+            (1.0, 1.204610727309e+02, 3.396210970841e+03, 1.698105485420e+03, 6.792421941681e+03, 7.935690773050e+00, 4.027297930270e+02, 2.249357355511e+00, 1.679692870040e+00),
+            (2.0, 2.035741973302e+02, 5.312378251382e+03, 1.770792750461e+03, 1.593713475415e+04, 1.051499078635e+01, 1.150179885762e+03, 2.994780320863e+00, 4.327676220242e+00),
+            (3.0, 3.064117647730e+02, 6.511156066472e+03, 1.627789016618e+03, 2.604462426589e+04, 1.165086490936e+01, 2.605740592666e+03, 3.537200997497e+00, 7.604080129693e+00),
+            (6.0, 6.995407175804e+02, 8.437837747891e+03, 1.205405392556e+03, 5.906486423523e+04, 1.286885545896e+01, 1.358145511230e+04, 4.744913221750e+00, 2.012916478431e+01),
+            (10.0, 1.374699811545e+03, 9.653180827465e+03, 8.775618934059e+02, 1.061849891021e+05, 1.332826821715e+01, 5.244885993450e+04, 5.962421709209e+00, 4.163972702312e+01),
+            (15.0, 2.410197862632e+03, 1.047311047981e+04, 6.545694049880e+02, 1.675697676769e+05, 1.353220935713e+01, 1.612225181667e+05, 7.195027540628e+00, 7.463068496947e+01),
+        ];
+
+        const ASTROPY_FIRE2: &[GoldenRow] = &[
+            (0.0, 7.020000000000e+01, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 1.367711600533e+02, 1.000000000000e+00, 0.000000000000e+00),
+            (0.01, 7.048869607881e+01, 4.261813589272e+01, 4.219617415121e+01, 4.304431725165e+01, 1.383118290334e-01, 1.378984104477e+02, 1.015922041173e+00, 1.007960724297e-02),
+            (0.1, 7.329202751514e+01, 4.181383450841e+02, 3.801257682583e+02, 4.599521795926e+02, 1.300270703578e+00, 1.490849411352e+02, 1.158952793091e+00, 1.079558235273e-01),
+            (0.5, 9.006416512687e+01, 1.901888069204e+03, 1.267925379469e+03, 2.852832103806e+03, 5.072625950495e+00, 2.251253294477e+02, 1.753749671443e+00, 6.935424392097e-01),
+            (1.0, 1.196287095977e+02, 3.351019473129e+03, 1.675509736564e+03, 6.702038946258e+03, 7.810603218746e+00, 3.971834487947e+02, 2.347262634065e+00, 1.725766353753e+00),
+            (2.0, 1.994470829067e+02, 5.295231863669e+03, 1.765077287890e+03, 1.588569559101e+04, 1.042646306857e+01, 1.104016803950e+03, 3.167757536446e+00, 4.512565041992e+00),
+            (3.0, 2.989564072570e+02, 6.521628049800e+03, 1.630407012450e+03, 2.608651219920e+04, 1.158839142379e+01, 2.480481758726e+03, 3.757069501556e+00, 7.986858529446e+00),
+            (6.0, 6.807011333618e+02, 8.499562738574e+03, 1.214223248368e+03, 5.949693917002e+04, 1.283863135189e+01, 1.285977155285e+04, 5.053319043281e+00, 2.131518956210e+01),
+            (10.0, 1.337047415165e+03, 9.748890060550e+03, 8.862627327772e+02, 1.072377906660e+05, 1.331088231015e+01, 4.961510602092e+04, 6.352953458236e+00, 4.423102812571e+01),
+            (15.0, 2.343923231166e+03, 1.059196360562e+04, 6.619977253511e+02, 1.694714176899e+05, 1.352057931450e+01, 1.524779600738e+05, 7.667145306231e+00, 7.938534268917e+01),
+        ];
+
+        const ASTROPY_SIMBA: &[GoldenRow] = &[
+            (0.0, 6.800000000000e+01, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 0.000000000000e+00, 1.283329364385e+02, 1.000000000000e+00, 0.000000000000e+00),
+            (0.01, 6.830837098921e+01, 4.398771774949e+01, 4.355219579158e+01, 4.442759492699e+01, 1.427566854157e-01, 1.294995213306e+02, 1.015494865350e+00, 1.007748330762e-02),
+            (0.1, 7.129630565464e+01, 4.307619725579e+02, 3.916017932345e+02, 4.738381698137e+02, 1.339571015120e+00, 1.410763970268e+02, 1.154056991376e+00, 1.077224070144e-01),
+            (0.5, 8.898651583246e+01, 1.944173201696e+03, 1.296115467797e+03, 2.916259802544e+03, 5.188891986055e+00, 2.197701536509e+02, 1.719361619777e+00, 6.858338507339e-01),
+            (1.0, 1.197263546593e+02, 3.401000241355e+03, 1.700500120677e+03, 6.802000482709e+03, 7.942258680190e+00, 3.978321029593e+02, 2.271847336988e+00, 1.690403747035e+00),
+            (2.0, 2.017205988490e+02, 5.332210958951e+03, 1.777403652984e+03, 1.599663287685e+04, 1.054154385426e+01, 1.129329840659e+03, 3.033899381085e+00, 4.369954210752e+00),
+            (3.0, 3.033440291155e+02, 6.542617360894e+03, 1.635654340224e+03, 2.617046944358e+04, 1.168841136664e+01, 2.553825435126e+03, 3.586686717298e+00, 7.690981343642e+00),
+            (6.0, 6.921317793600e+02, 8.489476499664e+03, 1.212782357095e+03, 5.942633549765e+04, 1.291912485218e+01, 1.329529221503e+04, 4.814112137838e+00, 2.039646337778e+01),
+            (10.0, 1.360000000000e+03, 9.717904027177e+03, 8.834458206524e+02, 1.068969442989e+05, 1.338348190623e+01, 5.133317457539e+04, 6.050000000000e+00, 4.222222222222e+01),
+            (15.0, 2.384367421351e+03, 1.054670764659e+04, 6.591692279122e+02, 1.687473223455e+05, 1.358963011425e+01, 1.577853453511e+05, 7.300888212160e+00, 7.569828174350e+01),
+        ];
+
+        let suites: &[(&str, FlatLcdmCosmology, &[GoldenRow])] = &[
+            ("Planck18", FlatLcdmCosmology::PLANCK18, ASTROPY_PLANCK18),
+            ("WMAP9", FlatLcdmCosmology::WMAP9, ASTROPY_WMAP9),
+            ("TNG_PLANCK15", FlatLcdmCosmology::TNG_PLANCK15, ASTROPY_TNG_PLANCK15),
+            ("FIRE2", FlatLcdmCosmology::FIRE2, ASTROPY_FIRE2),
+            ("SIMBA", FlatLcdmCosmology::SIMBA, ASTROPY_SIMBA),
+        ];
+
+        let assert_rel = |preset: &str, qty: &str, z: f64, got: f64, expected: f64, tol: f64| {
+            let rel = (got - expected).abs() / expected.abs().max(1.0e-30);
+            assert!(
+                rel < tol,
+                "{preset} {qty}(z={z}) drifted vs astropy: got={got:.12e}, expected={expected:.12e} (rel={rel:.3e} >= {tol:.1e})"
+            );
+        };
+
+        for &(name, cosmo, table) in suites {
+            // Verify flatness invariant on every preset.
+            assert!(
+                (cosmo.omega_m + cosmo.omega_l - 1.0).abs() < 1e-15,
+                "{name} must be flat"
+            );
+            assert_eq!(cosmo.comoving_distance_mpc(-0.5), 0.0);
+            assert_eq!(cosmo.angular_diameter_distance_mpc(-0.5), 0.0);
+            assert_eq!(cosmo.lookback_time_gyr(-0.5), 0.0);
+
+            for &(z, h_ref, dc_ref, da_ref, dl_ref, tlb_ref, rho_ref, dxdz_ref, x_ref) in table {
+                assert_rel(name, "H(z)", z, cosmo.hubble_kms_mpc(z), h_ref, 1e-10);
+                assert_rel(name, "rho_crit(z)", z, cosmo.rho_crit_msun_kpc3(z), rho_ref, 1e-8);
+                assert_rel(name, "dX/dz", z, cosmo.dx_dz(z), dxdz_ref, 1e-10);
+
+                if z == 0.0 {
+                    assert_eq!(cosmo.comoving_distance_mpc(z), 0.0);
+                    assert_eq!(cosmo.angular_diameter_distance_mpc(z), 0.0);
+                    assert_eq!(cosmo.lookback_time_gyr(z), 0.0);
+                    assert_eq!(crate::raycast::absorption_path_length_dx(cosmo, 0.0, z), 0.0);
+                } else {
+                    let dc = cosmo.comoving_distance_mpc(z);
+                    let da = cosmo.angular_diameter_distance_mpc(z);
+                    let dl = cosmo.luminosity_distance_mpc(z);
+                    let tlb = cosmo.lookback_time_gyr(z);
+                    let x = crate::raycast::absorption_path_length_dx(cosmo, 0.0, z);
+
+                    assert_rel(name, "D_C(z)", z, dc, dc_ref, 1e-10);
+                    assert_rel(name, "D_A(z)", z, da, da_ref, 1e-10);
+                    assert_rel(name, "D_L(z)", z, dl, dl_ref, 1e-10);
+                    assert_rel(name, "t_lb(z)", z, tlb, tlb_ref, 1e-10);
+                    assert_rel(name, "X(z)", z, x, x_ref, 1e-7);
+
+                    // Etherington distance-duality identity: D_L = (1+z) D_C = (1+z)^2 D_A.
+                    assert_rel(name, "D_L/(1+z)-D_C", z, dl / (1.0 + z), dc, 1e-13);
+                    assert_rel(name, "D_L/(1+z)^2-D_A", z, dl / ((1.0 + z) * (1.0 + z)), da, 1e-13);
+                }
+            }
         }
     }
 }

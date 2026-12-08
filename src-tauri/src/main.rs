@@ -406,6 +406,163 @@ fn read_embedded_server_config(
     }
 }
 
+fn menu_action_requires_main_focus(action_id: &str) -> bool {
+    !matches!(action_id, "menu:toggle-theme" | "menu:toggle-perf-hud")
+}
+
+const MAX_PENDING_OPEN_FILES: usize = 32;
+
+fn is_supported_open_file_path(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.ends_with(".fits.gz") || lower.ends_with(".fit.gz") || lower.ends_with(".fts.gz") {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("fits" | "fit" | "fts" | "hdf5" | "h5" | "cgs1" | "cgs-snap")
+    )
+}
+
+fn extract_open_file_path_from_url(url: &tauri::Url) -> Option<String> {
+    if url.scheme() != "file" {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    if !is_supported_open_file_path(&path) {
+        return None;
+    }
+    path.to_str().map(ToString::to_string)
+}
+
+fn collect_open_file_paths_from_args<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut out = Vec::new();
+    for raw in args {
+        let Some(raw_str) = raw.as_ref().to_str() else {
+            continue;
+        };
+        let trimmed = raw_str.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let resolved = if trimmed.starts_with("file://") {
+            tauri::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| extract_open_file_path_from_url(&u))
+        } else {
+            let path = PathBuf::from(trimmed);
+            if is_supported_open_file_path(&path) {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        };
+        if let Some(p) = resolved {
+            if !out.contains(&p) {
+                out.push(p);
+                if out.len() >= MAX_PENDING_OPEN_FILES {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn collect_open_file_paths_from_urls(urls: &[tauri::Url]) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in urls {
+        if let Some(p) = extract_open_file_path_from_url(url) {
+            if !out.contains(&p) {
+                out.push(p);
+                if out.len() >= MAX_PENDING_OPEN_FILES {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+struct PendingOpenFilesState {
+    paths: Mutex<Vec<String>>,
+    frontend_ready: AtomicBool,
+}
+
+impl PendingOpenFilesState {
+    fn with_initial(initial: Vec<String>) -> Self {
+        Self {
+            paths: Mutex::new(initial),
+            frontend_ready: AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn queue_pending_open_files(queue: &Mutex<Vec<String>>, incoming: Vec<String>) {
+    if let Ok(mut guard) = queue.lock() {
+        for path in incoming {
+            if guard.len() >= MAX_PENDING_OPEN_FILES {
+                break;
+            }
+            if !guard.contains(&path) {
+                guard.push(path);
+            }
+        }
+    }
+}
+
+fn drain_pending_open_files(queue: &Mutex<Vec<String>>) -> Result<Vec<String>, String> {
+    let mut guard = queue
+        .lock()
+        .map_err(|_| "pending open files lock poisoned".to_string())?;
+    Ok(std::mem::take(&mut *guard))
+}
+
+#[tauri::command]
+fn take_pending_open_files(
+    state: tauri::State<'_, PendingOpenFilesState>,
+) -> Result<Vec<String>, String> {
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    drain_pending_open_files(&state.paths)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn dispatch_or_queue_open_files(app_handle: &tauri::AppHandle<tauri::Wry>, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(state) = app_handle.try_state::<PendingOpenFilesState>() else {
+        return;
+    };
+    if state.frontend_ready.load(Ordering::SeqCst) {
+        if let Some(window) = app_handle
+            .get_webview_window("main")
+            .or_else(|| app_handle.webview_windows().values().next().cloned())
+        {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            if window.emit("cgs-open-file", &paths).is_ok() {
+                return;
+            }
+        }
+    }
+    queue_pending_open_files(&state.paths, paths);
+}
+
 #[tauri::command]
 fn get_embedded_server_config(
     state: tauri::State<'_, EmbeddedServerState>,
@@ -1158,10 +1315,12 @@ fn main() {
     };
     let runtime_cleanup_for_exit = runtime_cleanup.clone();
 
+    let initial_open_files = collect_open_file_paths_from_args(std::env::args_os().skip(1));
     let app = tauri::Builder::default()
         .manage(EmbeddedServerState {
             status: server_status_slot,
         })
+        .manage(PendingOpenFilesState::with_initial(initial_open_files))
         .manage(oauth_state)
         .manage(runtime_cleanup)
         .manage(UpdateInstallState {
@@ -1212,6 +1371,7 @@ fn main() {
     let app = app
         .invoke_handler(tauri::generate_handler![
             get_embedded_server_config,
+            take_pending_open_files,
             start_openrouter_oauth_listener,
             await_openrouter_oauth_callback,
             cancel_openrouter_oauth_listener,
@@ -1237,6 +1397,10 @@ fn main() {
                     .get_webview_window("main")
                     .or_else(|| app_handle.webview_windows().values().next().cloned())
                 {
+                    if menu_action_requires_main_focus(action_id) {
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
                     let _ = window.emit("cgs-menu-action", action_id);
                 }
             });
@@ -1299,9 +1463,16 @@ fn main() {
         .build(desktop_context())
         .expect("error while building HaloSight desktop application");
 
-    app.run(move |_app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(move |#[allow(unused_variables)] app_handle, event| {
+        if let RunEvent::Exit = &event {
             runtime_cleanup_for_exit.shutdown_background_services();
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let RunEvent::Opened { urls } = &event {
+            let paths = collect_open_file_paths_from_urls(urls);
+            if !paths.is_empty() {
+                dispatch_or_queue_open_files(app_handle, paths);
+            }
         }
     });
 }
@@ -1706,6 +1877,7 @@ mod tests {
                 "core:event:allow-unlisten",
                 { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] },
                 "allow-get-embedded-server-config",
+                "allow-take-pending-open-files",
                 "allow-desktop-update-check",
                 "allow-desktop-update-install",
                 "allow-start-openrouter-oauth-listener",
@@ -1754,6 +1926,14 @@ mod tests {
             .is_some());
         assert!(authority
             .resolve_access(
+                "take_pending_open_files",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+        assert!(authority
+            .resolve_access(
                 "plugin:opener|open_url",
                 "main",
                 "main",
@@ -1766,6 +1946,14 @@ mod tests {
         assert!(authority
             .resolve_access(
                 "desktop_update_check",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "take_pending_open_files",
                 "main-created-1",
                 "main-created-1",
                 &tauri::ipc::Origin::Local
@@ -1848,6 +2036,9 @@ mod tests {
             .is_none());
         assert!(authority
             .resolve_access("get_embedded_server_config", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("take_pending_open_files", "main", "main", &remote)
             .is_none());
         assert!(authority
             .resolve_access("plugin:opener|open_url", "main-created-1", "main-created-1", &remote)
@@ -2426,5 +2617,107 @@ mod tests {
         // The key pair stays out of git; release CI merges the public key in.
         assert_eq!(updater["pubkey"], "");
         assert!(conf["bundle"].get("createUpdaterArtifacts").is_none());
+    }
+
+    #[test]
+    fn test_file_associations_cover_fits_hdf5_h5_and_cgs1() {
+        use std::collections::BTreeSet;
+        use tauri::utils::config::FileAssociation;
+
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        let raw_assocs = conf["bundle"]["fileAssociations"]
+            .as_array()
+            .expect("bundle.fileAssociations must be configured");
+        let assocs: Vec<FileAssociation> = raw_assocs
+            .iter()
+            .map(|entry| {
+                serde_json::from_value(entry.clone())
+                    .expect("file association must match Tauri v2 FileAssociation schema")
+            })
+            .collect();
+
+        let exts: BTreeSet<String> = assocs
+            .iter()
+            .flat_map(|a| a.ext.iter().map(|e| e.0.to_ascii_lowercase()))
+            .collect();
+        for required in ["fits", "hdf5", "h5", "cgs1"] {
+            assert!(
+                exts.contains(required),
+                "missing required file association for .{required}; got {exts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_collect_open_file_paths_from_args_and_urls_filters_flags_and_unsupported() {
+        let dir = std::env::temp_dir();
+        let fits_path = dir.join("m31_cube.FITS");
+        let h5_path = dir.join("snap_099.h5");
+        let cgs1_path = dir.join("halo_488530.cgs1");
+        let gz_fits = dir.join("jwst.fits.gz");
+        let bad_path = dir.join("notes.txt");
+
+        let fits_url = tauri::Url::from_file_path(&fits_path).expect("file url");
+        let bad_url = tauri::Url::from_file_path(&bad_path).expect("file url");
+        let https_url = tauri::Url::parse("https://example.com/snap.hdf5").expect("https url");
+
+        let from_args = collect_open_file_paths_from_args([
+            "--debug".to_string(),
+            "-v".to_string(),
+            fits_url.as_str().to_string(),
+            fits_path.to_string_lossy().to_string(),
+            h5_path.to_string_lossy().to_string(),
+            cgs1_path.to_string_lossy().to_string(),
+            gz_fits.to_string_lossy().to_string(),
+            bad_path.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(
+            from_args,
+            vec![
+                fits_path.to_string_lossy().to_string(),
+                h5_path.to_string_lossy().to_string(),
+                cgs1_path.to_string_lossy().to_string(),
+                gz_fits.to_string_lossy().to_string(),
+            ]
+        );
+
+        let from_urls =
+            collect_open_file_paths_from_urls(&[fits_url.clone(), bad_url, https_url, fits_url]);
+        assert_eq!(from_urls, vec![fits_path.to_string_lossy().to_string()]);
+    }
+
+    #[test]
+    fn test_pending_open_files_queue_deduplicates_and_drains() {
+        let queue = Mutex::new(vec!["/data/a.fits".to_string()]);
+        queue_pending_open_files(
+            &queue,
+            vec![
+                "/data/a.fits".to_string(),
+                "/data/b.hdf5".to_string(),
+                "/data/c.cgs1".to_string(),
+            ],
+        );
+        let first = drain_pending_open_files(&queue).expect("drain");
+        assert_eq!(
+            first,
+            vec![
+                "/data/a.fits".to_string(),
+                "/data/b.hdf5".to_string(),
+                "/data/c.cgs1".to_string(),
+            ]
+        );
+        assert!(drain_pending_open_files(&queue).expect("second drain").is_empty());
+    }
+
+    #[test]
+    fn test_menu_action_requires_main_focus() {
+        assert!(menu_action_requires_main_focus("menu:open-hdf5"));
+        assert!(menu_action_requires_main_focus("menu:export-figure"));
+        assert!(menu_action_requires_main_focus("menu:session"));
+        assert!(menu_action_requires_main_focus("menu:docs"));
+        assert!(menu_action_requires_main_focus("menu:updater"));
+        assert!(!menu_action_requires_main_focus("menu:toggle-theme"));
+        assert!(!menu_action_requires_main_focus("menu:toggle-perf-hud"));
     }
 }

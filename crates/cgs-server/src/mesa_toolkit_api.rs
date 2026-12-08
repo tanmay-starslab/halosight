@@ -60,6 +60,10 @@ pub struct MesaApiRunRequest {
     pub mixing_length_alpha: Option<f64>,
     pub n_steps: Option<usize>,
     pub project_name: Option<String>,
+    /// When `true`, attempt to execute a locally installed MESA runner under `$MESA_DIR`
+    /// in an isolated temp workspace on the sanitized `inlist_project`.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 /// Wire request for `POST /api/toolkits/mesa/upload`.
@@ -250,7 +254,17 @@ pub async fn mesa_status_handler(State(state): State<AppState>) -> Response {
 }
 
 /// `POST /api/toolkits/mesa/run`
-pub async fn mesa_run_handler(Json(req): Json<MesaApiRunRequest>) -> Response {
+pub async fn mesa_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<MesaApiRunRequest>,
+) -> Response {
+    use crate::backends_api::BackendExecutionMode;
+
+    let prefer_upstream = req.prefer_upstream;
+    let mode = state.backends.mode_for("mesa");
+    let want_upstream = (prefer_upstream && mode != BackendExecutionMode::Preview)
+        || mode == BackendExecutionMode::Upstream;
+
     let core_req = match req.into_core_request() {
         Ok(r) => r,
         Err(msg) => {
@@ -261,19 +275,83 @@ pub async fn mesa_run_handler(Json(req): Json<MesaApiRunRequest>) -> Response {
                 .into_response();
         }
     };
-    let res = tokio::task::spawn_blocking(move || -> MesaToolkitResult {
+    let mut payload = match tokio::task::spawn_blocking(move || -> MesaToolkitResult {
         run_mesa_toolkit(&core_req)
     })
-    .await;
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("MESA toolkit worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
 
-    match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("MESA toolkit worker failed: {e}") })),
-        )
-            .into_response(),
+    if want_upstream {
+        match cgs_core::mesa_toolkit::resolve_mesa_dir() {
+            Some(mesa_dir) => {
+                let exec_res = tokio::task::spawn_blocking(move || {
+                    let r = cgs_core::mesa_toolkit::execute_local_mesa_binary(
+                        &mesa_dir,
+                        &mut payload,
+                        cgs_core::mesa_toolkit::LOCAL_MESA_TIMEOUT,
+                    );
+                    (payload, r)
+                })
+                .await;
+                match exec_res {
+                    Ok((updated, Ok(()))) => {
+                        return (StatusCode::OK, Json(updated)).into_response();
+                    }
+                    Ok((updated, Err(reason))) => {
+                        if mode == BackendExecutionMode::Upstream {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({
+                                    "error": format!("Upstream MESA execution did not succeed in 'upstream' mode: {reason}"),
+                                    "engine_mode": "analytical_preview",
+                                    "upstream_executed": false,
+                                })),
+                            )
+                                .into_response();
+                        }
+                        return (StatusCode::OK, Json(updated)).into_response();
+                    }
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": format!("Local MESA execution task failed: {e}")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            None => {
+                let reason =
+                    "MESA_DIR is not configured to an existing local MESA directory; showing Analytical Preview."
+                        .to_string();
+                if mode == BackendExecutionMode::Upstream {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "error": format!("Upstream MESA unavailable in 'upstream' mode: {reason}"),
+                            "engine_mode": "analytical_preview",
+                            "upstream_executed": false,
+                        })),
+                    )
+                        .into_response();
+                }
+                payload.upstream_note = Some(reason);
+            }
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 /// `POST /api/toolkits/mesa/upload`
@@ -550,6 +628,80 @@ model_number star_age star_mass log_L log_Teff
             .unwrap();
         let empty_resp = app.oneshot(empty_req).await.unwrap();
         assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_toolkits_mesa_run_executes_local_mesa_dir_runner_with_honest_provenance() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("MESA_DIR", v),
+                    None => std::env::remove_var("MESA_DIR"),
+                }
+            }
+        }
+        let _restore = EnvRestore(std::env::var_os("MESA_DIR"));
+
+        let (app, tmp) = test_app();
+        let mock_mesa = tmp.join("mock_mesa");
+        std::fs::create_dir_all(mock_mesa.join("data")).unwrap();
+        std::fs::create_dir_all(mock_mesa.join("star").join("work")).unwrap();
+        std::fs::write(mock_mesa.join("data").join("version_number"), "r24.08.1\n").unwrap();
+        let star_bin = mock_mesa.join("star").join("work").join("star");
+        std::fs::write(
+            &star_bin,
+            r#"#!/bin/sh
+set -e
+test -f inlist
+test -f inlist_project
+mkdir -p LOGS
+cat > LOGS/history.data <<'EOF'
+         1          2
+version_number   compiler
+"r24.08.1"      "gfortran"
+
+         1          2          3          4          5
+model_number star_age star_mass log_L log_Teff
+         1  1.0e5   1.000  -0.14   3.758
+        25  4.5e9   0.996   0.01   3.761
+EOF
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&star_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("MESA_DIR", &mock_mesa);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/mesa/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset": "solar_1msun",
+                    "prefer_upstream": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            !raw_text.contains(mock_mesa.to_str().unwrap()),
+            "MESA response must never leak raw MESA_DIR path"
+        );
+        let val: serde_json::Value = serde_json::from_str(&raw_text).unwrap();
+        assert_eq!(val["engine_mode"], "upstream");
+        assert_eq!(val["engine_label"], "Upstream MESA (r24.08.1)");
+        assert_eq!(val["upstream_executed"], true);
+        assert_eq!(val["track"].as_array().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

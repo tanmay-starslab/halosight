@@ -249,6 +249,7 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
         "voxelize",
         "survey",
         "inspect",
+        "health",
         "completions",
         "backends",
         "cluster",
@@ -448,4 +449,368 @@ fn cli_rascas_subflags_status_python_cfg_and_invalid_args() {
         !bad_out.status.success(),
         "invalid --line must exit non-zero"
     );
+}
+
+#[test]
+fn test_cli_health_local_remote_auth_and_errors() {
+    // 1. Local text and --json health checks
+    let local_txt = Command::new(cgs_bin())
+        .args(["health"])
+        .output()
+        .expect("run cgs health");
+    assert!(
+        local_txt.status.success(),
+        "cgs health failed: {}",
+        String::from_utf8_lossy(&local_txt.stderr)
+    );
+    let txt = String::from_utf8_lossy(&local_txt.stdout);
+    assert!(txt.contains("HaloSight Health: ok (local)"), "stdout: {txt}");
+    assert!(txt.contains("c17-fg11, c23-fg20"), "stdout: {txt}");
+
+    let local_json = Command::new(cgs_bin())
+        .args(["health", "--json"])
+        .output()
+        .expect("run cgs health --json");
+    assert!(
+        local_json.status.success(),
+        "cgs health --json failed: {}",
+        String::from_utf8_lossy(&local_json.stderr)
+    );
+    let lj: serde_json::Value =
+        serde_json::from_slice(&local_json.stdout).expect("valid local health json");
+    assert_eq!(lj["status"], "ok");
+    assert_eq!(lj["mode"], "local");
+    assert_eq!(lj["engine"], "cgs-core-rust");
+    assert_eq!(lj["ions"], 16);
+
+    // 2. Invalid URL scheme exits with usage code 2 + JSON error envelope
+    let bad_url = Command::new(cgs_bin())
+        .args(["health", "--url", "ftp://127.0.0.1:8790", "--json"])
+        .output()
+        .expect("run cgs health invalid url");
+    assert_eq!(bad_url.status.code(), Some(2));
+    let env: serde_json::Value =
+        serde_json::from_slice(&bad_url.stderr).expect("json error envelope");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["exit_code"], 2);
+
+    // 3. Unreachable port exits with runtime code 1 + JSON error envelope
+    let closed_probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let closed_port = closed_probe.local_addr().unwrap().port();
+    drop(closed_probe);
+    let unreachable = Command::new(cgs_bin())
+        .args([
+            "health",
+            "--url",
+            &format!("http://127.0.0.1:{closed_port}"),
+            "--timeout-ms",
+            "500",
+            "--json",
+        ])
+        .output()
+        .expect("run cgs health unreachable");
+    assert_eq!(unreachable.status.code(), Some(1));
+    let uenv: serde_json::Value =
+        serde_json::from_slice(&unreachable.stderr).expect("unreachable error envelope");
+    assert_eq!(uenv["ok"], false);
+    assert_eq!(uenv["exit_code"], 1);
+
+    // 4. Live remote probe against `cgs serve` with auth token
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "cgs-cli-health-serve-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_cache);
+
+    let mut child = Command::new(cgs_bin())
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--snapshot",
+            "demo-cgm",
+            "--demo-cells",
+            "256",
+            "--cache-dir",
+            tmp_cache.to_str().unwrap(),
+        ])
+        .env("CGS_AUTH_TOKEN", "test-health-token-w159")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cgs serve for health probe");
+
+    let url = format!("http://127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut remote_ok = false;
+    while Instant::now() < deadline {
+        let out = Command::new(cgs_bin())
+            .args([
+                "health",
+                "--url",
+                &url,
+                "--token",
+                "test-health-token-w159",
+                "--timeout-ms",
+                "1000",
+                "--json",
+            ])
+            .output()
+            .expect("run cgs health --url");
+        if out.status.success() {
+            let rj: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("remote health json");
+            assert_eq!(rj["status"], "ok");
+            assert_eq!(rj["mode"], "remote");
+            assert_eq!(rj["url"], format!("{url}/api/health"));
+            assert!(rj["latency_ms"].as_f64().is_some());
+            remote_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp_cache);
+    assert!(remote_ok, "cgs health --url did not succeed against live cgs serve");
+}
+
+#[test]
+fn test_cli_raycast_and_survey_salsa_compat_and_hi_model_flags() {
+    // 1. Raycast with --hi-model cloudy and --salsa-compat (implies absorber extraction)
+    let rc_compat = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "--demo-cells",
+            "512",
+            "--hi-model",
+            "cloudy",
+            "--salsa-compat",
+            "--json",
+        ])
+        .output()
+        .expect("run cgs raycast --hi-model cloudy --salsa-compat --json");
+    assert!(
+        rc_compat.status.success(),
+        "cgs raycast --salsa-compat failed: {}",
+        String::from_utf8_lossy(&rc_compat.stderr)
+    );
+    let rj: serde_json::Value =
+        serde_json::from_slice(&rc_compat.stdout).expect("valid raycast compat json");
+    assert_eq!(rj["hi_model"], "cloudy");
+    assert_eq!(rj["hi_source"], "cloudy_table");
+    assert_eq!(rj["salsa_compat"], true);
+    assert!(rj["absorbers"].is_array());
+
+    // 2. Raycast tabular output with --salsa-compat prints salsa_compat tag
+    let rc_tab = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "--demo-cells",
+            "512",
+            "--salsa-compat",
+        ])
+        .output()
+        .expect("run cgs raycast --salsa-compat tabular");
+    assert!(
+        rc_tab.status.success(),
+        "cgs raycast --salsa-compat tabular failed: {}",
+        String::from_utf8_lossy(&rc_tab.stderr)
+    );
+    let tab_out = String::from_utf8_lossy(&rc_tab.stdout);
+    assert!(tab_out.contains("salsa_compat=true"), "stdout: {tab_out}");
+
+    // 3. Survey with --salsa-compat (implies --absorbers) passes spice.salsa_compat=true
+    let sv_compat = Command::new(cgs_bin())
+        .args([
+            "survey",
+            "--demo-cells",
+            "512",
+            "--n-rays",
+            "4",
+            "--seed",
+            "11",
+            "--ions",
+            "HI,OVI",
+            "--salsa-compat",
+            "--json",
+        ])
+        .output()
+        .expect("run cgs survey --salsa-compat --json");
+    assert!(
+        sv_compat.status.success(),
+        "cgs survey --salsa-compat failed: {}",
+        String::from_utf8_lossy(&sv_compat.stderr)
+    );
+    let sj: serde_json::Value =
+        serde_json::from_slice(&sv_compat.stdout).expect("valid survey compat json");
+    assert_eq!(sj["spice"]["salsa_compat"], true);
+    assert!(sj["catalog"].is_array());
+
+    // 4. Survey with --absorbers (without --salsa-compat) defaults to salsa_compat=false
+    let sv_default = Command::new(cgs_bin())
+        .args([
+            "survey",
+            "--demo-cells",
+            "512",
+            "--n-rays",
+            "4",
+            "--seed",
+            "11",
+            "--absorbers",
+            "--ions",
+            "HI",
+            "--json",
+        ])
+        .output()
+        .expect("run cgs survey --absorbers --json");
+    assert!(
+        sv_default.status.success(),
+        "cgs survey --absorbers failed: {}",
+        String::from_utf8_lossy(&sv_default.stderr)
+    );
+    let sdj: serde_json::Value =
+        serde_json::from_slice(&sv_default.stdout).expect("valid survey default json");
+    assert_eq!(sdj["spice"]["salsa_compat"], false);
+}
+
+#[test]
+fn test_cli_map_volume_aliases_inspect_backends_and_toolkit_e2e() {
+    let base = std::env::temp_dir().join(format!("cgs-cli-e2e-w159-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    // 1. `cgs map` alias for `cgs maps`
+    let map_fits = base.join("alias_map.fits");
+    let map_out = Command::new(cgs_bin())
+        .args([
+            "map",
+            "--demo-cells",
+            "512",
+            "--field",
+            "nH",
+            "--n-pix",
+            "16",
+            "--deposition",
+            "exact_cubic",
+            "--out",
+            map_fits.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run cgs map alias");
+    assert!(
+        map_out.status.success(),
+        "cgs map failed: {}",
+        String::from_utf8_lossy(&map_out.stderr)
+    );
+    let mj: serde_json::Value =
+        serde_json::from_slice(&map_out.stdout).expect("valid map alias json");
+    assert_eq!(mj["width"], 16);
+    assert_eq!(mj["height"], 16);
+    assert_eq!(mj["deposition"], "exact_cubic");
+    assert!(std::fs::read(&map_fits)
+        .expect("read alias map fits")
+        .starts_with(b"SIMPLE  =                    T"));
+
+    // 2. `cgs volume` alias for `cgs voxelize`
+    let vol_fits = base.join("alias_vol.fits");
+    let vol_out = Command::new(cgs_bin())
+        .args([
+            "volume",
+            "--demo-cells",
+            "512",
+            "--field",
+            "OVI",
+            "--resolution",
+            "16",
+            "--out",
+            vol_fits.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run cgs volume alias");
+    assert!(
+        vol_out.status.success(),
+        "cgs volume failed: {}",
+        String::from_utf8_lossy(&vol_out.stderr)
+    );
+    let vj: serde_json::Value =
+        serde_json::from_slice(&vol_out.stdout).expect("valid volume alias json");
+    assert_eq!(vj["field"], "OVI");
+    assert_eq!(vj["resolution"], 16);
+    assert!(std::fs::read(&vol_fits)
+        .expect("read alias volume fits")
+        .starts_with(b"SIMPLE  =                    T"));
+
+    // 3. `cgs inspect` on a real `.cgs-snap`
+    let snap = cgs_core::GasSnapshot::generate_synthetic_cgm(256, 7);
+    let snap_path = base.join("w159_inspect.cgs-snap");
+    std::fs::write(&snap_path, snap.to_cgs1_bytes().expect("cgs1 bytes")).expect("write snap");
+    let insp_out = Command::new(cgs_bin())
+        .args(["inspect", snap_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run cgs inspect --json");
+    assert!(
+        insp_out.status.success(),
+        "cgs inspect --json failed: {}",
+        String::from_utf8_lossy(&insp_out.stderr)
+    );
+    let ij: serde_json::Value =
+        serde_json::from_slice(&insp_out.stdout).expect("valid inspect json");
+    assert!(ij.is_object(), "expected inspect json object: {ij}");
+
+    // 4. `cgs backends` in isolated CGS_CACHE_DIR
+    let cache_dir = base.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+    let be_out = Command::new(cgs_bin())
+        .args(["backends", "--json"])
+        .env("CGS_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run cgs backends --json");
+    assert!(
+        be_out.status.success(),
+        "cgs backends --json failed: {}",
+        String::from_utf8_lossy(&be_out.stderr)
+    );
+    let bj: serde_json::Value =
+        serde_json::from_slice(&be_out.stdout).expect("valid backends json");
+    assert!(bj["toolkit_count"].as_u64().unwrap_or(0) > 0);
+
+    // 5. `cgs toolkit` list, status, and execution
+    let tk_list = Command::new(cgs_bin())
+        .args(["toolkit", "list", "--json"])
+        .output()
+        .expect("run cgs toolkit list --json");
+    assert!(tk_list.status.success());
+    let tlj: serde_json::Value =
+        serde_json::from_slice(&tk_list.stdout).expect("valid toolkit list json");
+    assert!(tlj["toolkits"].as_array().is_some_and(|a| a.len() >= 46));
+
+    let tk_status = Command::new(cgs_bin())
+        .args(["toolkit", "pyigm", "--status", "--json"])
+        .output()
+        .expect("run cgs toolkit pyigm --status --json");
+    assert!(
+        tk_status.status.success(),
+        "cgs toolkit pyigm --status failed: {}",
+        String::from_utf8_lossy(&tk_status.stderr)
+    );
+    let tsj: serde_json::Value =
+        serde_json::from_slice(&tk_status.stdout).expect("valid toolkit status json");
+    assert!(tsj.is_object());
+
+    let tk_bad = Command::new(cgs_bin())
+        .args(["toolkit", "not-a-real-toolkit", "--json"])
+        .output()
+        .expect("run cgs toolkit invalid slug");
+    assert_eq!(tk_bad.status.code(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&base);
 }

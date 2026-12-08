@@ -468,33 +468,35 @@ pub fn path_free_binary_label(path: &std::path::Path, fallback: &str) -> String 
 /// Default maximum size (2 MiB) when reading text outputs emitted by local external binaries.
 pub const DEFAULT_CONFINED_OUTPUT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// RAII-guarded isolated temporary directory for external binary execution.
+/// RAII-guarded isolated temporary directory for local external binary execution.
 ///
-/// Uses an atomic process-local sequence counter combined with PID so concurrent runs
-/// never collide, and removes the directory tree automatically on drop (including on panic).
+/// Creates a fresh unique directory under `std::env::temp_dir()` with owner-only
+/// permissions (`0o700` on Unix) using an atomic sequence counter + PID so concurrent runs
+/// never collide, and removes the entire tree automatically on drop (including on panic).
 #[derive(Debug)]
 pub struct IsolatedTempDir {
     path: std::path::PathBuf,
 }
 
 impl IsolatedTempDir {
-    /// Create a fresh isolated temporary directory under `std::env::temp_dir()`.
-    pub fn new(prefix: &str) -> io::Result<Self> {
+    /// Create a fresh isolated temporary directory with the given sanitized prefix.
+    pub fn create(prefix: &str) -> io::Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
 
         let safe_prefix: String = prefix
             .chars()
             .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                     c
                 } else {
                     '_'
                 }
             })
+            .take(32)
             .collect();
         let prefix_part = if safe_prefix.is_empty() {
-            "cgs-run"
+            "halosight_bin"
         } else {
             &safe_prefix
         };
@@ -502,14 +504,24 @@ impl IsolatedTempDir {
         let base = std::env::temp_dir();
 
         for _ in 0..16 {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
             let candidate = base.join(format!("cgs-{prefix_part}-{pid}-{seq}-{nanos}"));
             match std::fs::create_dir(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    return Ok(Self { path: candidate });
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -518,6 +530,11 @@ impl IsolatedTempDir {
             io::ErrorKind::AlreadyExists,
             "exhausted unique isolated temp directory attempts",
         ))
+    }
+
+    /// Alias for [`Self::create`].
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        Self::create(prefix)
     }
 
     pub fn path(&self) -> &std::path::Path {

@@ -651,11 +651,11 @@ export class SkirtToolkitModal {
           <section class="skirt-main">
             <div class="skirt-kpi-strip" data-role="kpi-strip"></div>
             <div class="skirt-tabs" role="tablist" aria-label="SKIRT Studio Views">
-              <button type="button" class="skirt-tab" role="tab" tabindex="0" data-tab="maps" aria-selected="true">2D Mock Maps</button>
-              <button type="button" class="skirt-tab" role="tab" tabindex="-1" data-tab="sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
-              <button type="button" class="skirt-tab" role="tab" tabindex="-1" data-tab="export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
+              <button type="button" id="skirt-tab-maps" class="skirt-tab" role="tab" tabindex="0" data-tab="maps" aria-controls="skirt-panel-maps" aria-selected="true">2D Mock Maps</button>
+              <button type="button" id="skirt-tab-sed" class="skirt-tab" role="tab" tabindex="-1" data-tab="sed" aria-controls="skirt-panel-sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
+              <button type="button" id="skirt-tab-export" class="skirt-tab" role="tab" tabindex="-1" data-tab="export" aria-controls="skirt-panel-export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
             </div>
-            <div class="skirt-pane active" data-pane="maps">
+            <div id="skirt-panel-maps" class="skirt-pane active" data-pane="maps" role="tabpanel" aria-labelledby="skirt-tab-maps">
               <div class="skirt-map-grid">
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
@@ -681,7 +681,7 @@ export class SkirtToolkitModal {
               </div>
               <div class="skirt-hover-bar" data-role="hover-readout">Hover any 2D map to inspect spatial coordinates, surface brightness, and optical depth τ<sub>V</sub>.</div>
             </div>
-            <div class="skirt-pane" data-pane="sed">
+            <div id="skirt-panel-sed" class="skirt-pane" data-pane="sed" role="tabpanel" aria-labelledby="skirt-tab-sed">
               <div class="skirt-sed-grid">
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
@@ -699,7 +699,7 @@ export class SkirtToolkitModal {
                 </div>
               </div>
             </div>
-            <div class="skirt-pane" data-pane="export">
+            <div id="skirt-panel-export" class="skirt-pane" data-pane="export" role="tabpanel" aria-labelledby="skirt-tab-export">
               <div class="skirt-hover-bar" data-role="engine-status">Analytical Preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
               <div class="skirt-code-bar">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">

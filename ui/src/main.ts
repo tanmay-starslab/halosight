@@ -24,6 +24,7 @@ import { createToolkitPopoutActivator } from './lib/toolkitPopoutActivator';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
+import { installGlobalErrorBoundary, sanitizeErrorMessage } from './components/ErrorBoundary';
 import { mountIconSprite } from './components/IconSprite';
 import type { LabsHubActions, LabsHubModalOptions } from './data/labsHubCatalog';
 import type { MacroPreviewTabId, MacroReplayStepResult } from './components/MacroRecorderModal';
@@ -264,6 +265,9 @@ interface TauriEventLike<T = unknown> {
 }
 
 interface TauriGlobalLike {
+  core?: {
+    invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
   event?: {
     listen?: (
       eventName: string,
@@ -409,6 +413,34 @@ function installWindowHdf5DropOverlay(
       const paths = Array.isArray(ev.payload) ? (ev.payload as string[]) : [];
       void controller.handleNativePaths(paths);
     });
+    // OS file-open associations (.fits, .hdf5, .h5, .cgs1) from macOS RunEvent::Opened or CLI launch
+    bindTauri('cgs-open-file', (ev) => {
+      const paths = Array.isArray(ev.payload)
+        ? (ev.payload as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : [];
+      if (paths.length > 0) {
+        void controller.handleNativePaths(paths);
+      }
+    });
+  }
+
+  const tauriInvoke = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.core?.invoke;
+  if (
+    typeof tauriInvoke === 'function' &&
+    !isPopoutSearch(window.location.search) &&
+    !parseToolkitFromSearch(window.location.search)
+  ) {
+    void tauriInvoke<string[]>('take_pending_open_files')
+      .then((pending) => {
+        if (tauriBag.disposed || !Array.isArray(pending) || pending.length === 0) return;
+        const paths = pending.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+        if (paths.length > 0) {
+          void controller.handleNativePaths(paths);
+        }
+      })
+      .catch(() => {
+        // Ignore ACL or unavailable command errors in non-main / browser contexts
+      });
   }
 
   return () => {
@@ -709,6 +741,17 @@ function bootstrap(): () => void {
   const labsHubActions: LabsHubActions = {};
 
   let openSettingsModal: (tab?: import('./components/SettingsModal').SettingsTabId) => void = () => {};
+  const errorBoundaryHandle = installGlobalErrorBoundary({
+    signal: bootstrapAc.signal,
+    onRetry: () => {
+      if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+        window.location.reload();
+      }
+    },
+    onOpenLocalFile: () => openUniversalImporter(),
+    onInstallManagedEnv: () => openSettingsModal('scientific_backends'),
+  });
+  disposers.push(() => errorBoundaryHandle.dispose());
   let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
     store.setUiMode(mode);
   };
@@ -5670,7 +5713,9 @@ function bootstrap(): () => void {
           .then(() => {
             const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
             if (late && store.get().activeObject.id !== late.id) {
-              store.selectObject(late);
+              workspaceRouter.runWithRemoteSyncSuppression(() => {
+                store.selectObject(late);
+              });
             }
           })
           .catch((err: unknown) => {
@@ -6914,7 +6959,11 @@ function bootstrap(): () => void {
   return cleanup;
 }
 
-function showDesktopStatusBanner(level: 'error' | 'warning', message: string): void {
+function showDesktopStatusBanner(
+  level: 'error' | 'warning',
+  message: string,
+  onRetry?: () => void,
+): void {
   if (typeof document === 'undefined' || !document.body) return;
   const existing = document.getElementById('cgs-desktop-status-banner');
   existing?.remove();
@@ -6932,30 +6981,58 @@ function showDesktopStatusBanner(level: 'error' | 'warning', message: string): v
   banner.style.borderRadius = '8px';
   banner.style.display = 'flex';
   banner.style.alignItems = 'center';
-  banner.style.gap = '12px';
+  banner.style.flexWrap = 'wrap';
+  banner.style.gap = '10px';
   banner.style.fontSize = '13px';
   banner.style.lineHeight = '1.4';
   banner.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.35)';
-  banner.style.color = '#fff';
-  banner.style.background = level === 'error' ? '#991b1b' : '#92400e';
+  banner.style.color = '#ffffff';
+  banner.style.background = level === 'error' ? '#7f1d1d' : '#78350f';
   banner.style.border = level === 'error' ? '1px solid #f87171' : '1px solid #fbbf24';
 
   const text = document.createElement('span');
-  text.textContent = message;
+  text.textContent = sanitizeErrorMessage(message, 'HaloSight desktop status alert.');
+
+  const actions = document.createElement('div');
+  actions.style.display = 'flex';
+  actions.style.alignItems = 'center';
+  actions.style.gap = '6px';
+  actions.style.marginLeft = 'auto';
+
+  if (level === 'error' && onRetry) {
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = 'Retry';
+    retry.dataset.action = 'desktop-banner-retry';
+    retry.style.minHeight = '28px';
+    retry.style.background = '#ffffff';
+    retry.style.color = '#7f1d1d';
+    retry.style.border = '1px solid #ffffff';
+    retry.style.borderRadius = '6px';
+    retry.style.padding = '0 10px';
+    retry.style.fontWeight = '600';
+    retry.style.cursor = 'pointer';
+    retry.addEventListener('click', () => {
+      banner.remove();
+      onRetry();
+    });
+    actions.appendChild(retry);
+  }
 
   const dismiss = document.createElement('button');
   dismiss.type = 'button';
   dismiss.textContent = 'Dismiss';
-  dismiss.style.marginLeft = 'auto';
-  dismiss.style.background = 'rgba(255, 255, 255, 0.16)';
-  dismiss.style.color = '#fff';
-  dismiss.style.border = '1px solid rgba(255, 255, 255, 0.35)';
+  dismiss.style.minHeight = '28px';
+  dismiss.style.background = level === 'error' ? '#450a0a' : '#451a03';
+  dismiss.style.color = '#ffffff';
+  dismiss.style.border = level === 'error' ? '1px solid #fca5a5' : '1px solid #fcd34d';
   dismiss.style.borderRadius = '6px';
-  dismiss.style.padding = '4px 10px';
+  dismiss.style.padding = '0 10px';
   dismiss.style.cursor = 'pointer';
   dismiss.addEventListener('click', () => banner.remove());
+  actions.appendChild(dismiss);
 
-  banner.append(text, dismiss);
+  banner.append(text, actions);
   document.body.appendChild(banner);
 }
 
@@ -6968,7 +7045,7 @@ if (typeof document !== 'undefined') {
       if (startupError) {
         showDesktopStatusBanner(
           'error',
-          `HaloSight embedded server failed to start: ${startupError}`,
+          `HaloSight embedded server failed to start: ${startupError}. Quit and relaunch HaloSight to retry.`,
         );
         return;
       }

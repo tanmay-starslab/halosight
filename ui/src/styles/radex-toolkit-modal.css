@@ -151,6 +151,10 @@
   font-weight: 600;
 }
 
+[data-theme='light'] .radex-status-line.is-warning {
+  color: #92400e;
+}
+
 .radex-provenance-note.is-warning {
   border-color: rgba(245, 158, 11, 0.55);
   background: rgba(245, 158, 11, 0.12);

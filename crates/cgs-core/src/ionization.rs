@@ -1053,17 +1053,15 @@ impl FixedRedshiftCloudyLut {
             let s0_start = ion_idx * LUT_ION_STRIDE + iz_r0 * LUT_Z_RED_STRIDE;
             let slice0 = &lut[s0_start..s0_start + Self::SLICE_LEN];
             if fz_r == 0.0 {
-                for &q0 in slice0 {
-                    data.push(decode_u8_logf(q0));
-                }
+                data.extend(slice0.iter().map(|&q0| decode_u8_logf(q0)));
             } else {
                 let s1_start = s0_start + LUT_Z_RED_STRIDE;
                 let slice1 = &lut[s1_start..s1_start + Self::SLICE_LEN];
-                for (&q0, &q1) in slice0.iter().zip(slice1.iter()) {
+                data.extend(slice0.iter().zip(slice1.iter()).map(|(&q0, &q1)| {
                     let v0 = decode_u8_logf(q0);
                     let v1 = decode_u8_logf(q1);
-                    data.push(v0 + (v1 - v0) * fz_r);
-                }
+                    v0 + (v1 - v0) * fz_r
+                }));
             }
         }
 
@@ -2354,6 +2352,10 @@ impl ExternalCloudyGridTable {
         let c01 = c010 + (c011 - c010) * fmet;
         let z0 = c00 + (c01 - c00) * fnh;
 
+        if fz_r == 0.0 {
+            return z0.clamp(LOGF_MIN, LOGF_MAX);
+        }
+
         let c100 = d[base1] + (d[base1 + 1] - d[base1]) * ft;
         let c101 = d[base1 + met_stride] + (d[base1 + met_stride + 1] - d[base1 + met_stride]) * ft;
         let c10 = c100 + (c101 - c100) * fmet;
@@ -2395,6 +2397,9 @@ impl ExternalCloudyGridTable {
     }
 
     /// Compute all 16 ion number densities `[cm^-3]` using this external or fallback table.
+    ///
+    /// Hoists the 3 `log10` evaluations, 4 monotonic axis binary searches, and 4D stride/offset
+    /// computation once per cell instead of repeating them across all 16 ions.
     pub fn eval_all_16_densities(
         &self,
         n_h_cm3: f64,
@@ -2411,10 +2416,87 @@ impl ExternalCloudyGridTable {
         } else {
             0.0
         };
-        for (idx, spec) in ION_SPECS.iter().enumerate() {
-            let f_ion = self.eval_fraction(spec.id, n_h_cm3, temp_k, z_pos, redshift);
-            let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
-            out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
+        let log_nh = n_h_cm3.max(1e-12).log10();
+        let log_z = if z_pos > 0.0 {
+            z_pos.max(1e-6).log10()
+        } else {
+            self.log_z[0]
+        };
+        let log_t = temp_k.max(10.0).log10();
+
+        let (iz0, fz_r) = Self::axis_bracket(&self.redshifts, redshift);
+        let (inh0, fnh) = Self::axis_bracket(&self.log_nh, log_nh);
+        let (imet0, fmet) = Self::axis_bracket(&self.log_z, log_z);
+        let (it0, ft) = Self::axis_bracket(&self.log_t, log_t);
+
+        let nt = self.log_t.len();
+        let nmet = self.log_z.len();
+        let nnh = self.log_nh.len();
+        let nz = self.redshifts.len();
+
+        let met_stride = nt;
+        let nh_stride = nmet * met_stride;
+        let z_stride = nnh * nh_stride;
+        let ion_stride = nz * z_stride;
+        let base_rel = iz0 * z_stride + inh0 * nh_stride + imet0 * met_stride + it0;
+        let d = &self.log10_fractions;
+
+        if fz_r == 0.0 {
+            for (idx, spec) in ION_SPECS.iter().enumerate() {
+                let base0 = idx * ion_stride + base_rel;
+                let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
+                let c001 = d[base0 + met_stride]
+                    + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
+                let c00 = c000 + (c001 - c000) * fmet;
+
+                let b01 = base0 + nh_stride;
+                let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
+                let c011 =
+                    d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
+                let c01 = c010 + (c011 - c010) * fmet;
+                let log_f = (c00 + (c01 - c00) * fnh).clamp(LOGF_MIN, LOGF_MAX);
+
+                if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
+                    let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
+                    let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
+                    out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
+                }
+            }
+        } else {
+            for (idx, spec) in ION_SPECS.iter().enumerate() {
+                let base0 = idx * ion_stride + base_rel;
+                let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
+                let c001 = d[base0 + met_stride]
+                    + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
+                let c00 = c000 + (c001 - c000) * fmet;
+
+                let b01 = base0 + nh_stride;
+                let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
+                let c011 =
+                    d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
+                let c01 = c010 + (c011 - c010) * fmet;
+                let z0 = c00 + (c01 - c00) * fnh;
+
+                let base1 = base0 + z_stride;
+                let c100 = d[base1] + (d[base1 + 1] - d[base1]) * ft;
+                let c101 = d[base1 + met_stride]
+                    + (d[base1 + met_stride + 1] - d[base1 + met_stride]) * ft;
+                let c10 = c100 + (c101 - c100) * fmet;
+
+                let b11 = base1 + nh_stride;
+                let c110 = d[b11] + (d[b11 + 1] - d[b11]) * ft;
+                let c111 =
+                    d[b11 + met_stride] + (d[b11 + met_stride + 1] - d[b11 + met_stride]) * ft;
+                let c11 = c110 + (c111 - c110) * fmet;
+                let z1 = c10 + (c11 - c10) * fnh;
+
+                let log_f = (z0 + (z1 - z0) * fz_r).clamp(LOGF_MIN, LOGF_MAX);
+                if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
+                    let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
+                    let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
+                    out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
+                }
+            }
         }
         out
     }
@@ -5902,5 +5984,38 @@ with h5py.File(out_path, "w") as hf:
             cap_err.contains("exceeded"),
             "expected stdout cap error, got: {cap_err}"
         );
+    }
+
+    #[test]
+    fn external_cloudy_grid_eval_all_16_matches_scalar_eval_fraction_within_1e12() {
+        let grid = ExternalCloudyGridTable::from_embedded_fallback(IonizationModel::Cloudy17Fg11);
+        let redshifts = [0.0, 0.35, 1.0, 2.4, 3.0];
+        let nhs = [1e-7, 1e-4, 1e-2, 1.0, 100.0];
+        let temps = [1e3, 1.5e4, 1e5, 3e5, 2e6, 3e7];
+        let zs = [0.0, 0.05, 0.3, 1.0, 2.5];
+
+        for &z_red in &redshifts {
+            for &nh in &nhs {
+                for &temp in &temps {
+                    for &z_met in &zs {
+                        let got = grid.eval_all_16_densities(nh, temp, z_met, z_red);
+                        for (idx, spec) in ION_SPECS.iter().enumerate() {
+                            let f_ion = grid.eval_fraction(spec.id, nh, temp, z_met, z_red);
+                            let z_factor = if spec.scales_with_z { z_met } else { 1.0 };
+                            let expected = nh * spec.solar_abundance * z_factor * f_ion;
+                            let rel = (got[idx] - expected).abs() / expected.abs().max(1e-30);
+                            assert!(
+                                rel <= 1e-12,
+                                "z={z_red} nh={nh:e} T={temp:e} Z={z_met} ion={}: got={:.15e} expected={:.15e} rel={:.3e}",
+                                spec.name,
+                                got[idx],
+                                expected,
+                                rel
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

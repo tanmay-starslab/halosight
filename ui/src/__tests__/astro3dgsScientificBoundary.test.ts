@@ -1205,10 +1205,12 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
       assert.ok(localResult.spectra.length > 0, '/api/ray/cast must return 1D ion spectra');
 
       // Verify outgoing HTTP requests strictly target native 1D spectroscopy endpoints
-      // and NEVER reference CGSSPLT1 or splat rendering state.
-      assert.equal(capturedRequests.length, 2);
-      assert.match(capturedRequests[0].url, /\/api\/spectrum$/);
-      assert.match(capturedRequests[1].url, /\/api\/ray\/cast$/);
+      // (trying /api/hosted/raycast first on hosted custom rays, then /api/spectrum fallback,
+      // and /api/ray/cast for local HDF5) and NEVER reference CGSSPLT1 or splat rendering state.
+      assert.equal(capturedRequests.length, 3);
+      assert.match(capturedRequests[0].url, /\/api\/hosted\/raycast$/);
+      assert.match(capturedRequests[1].url, /\/api\/spectrum$/);
+      assert.match(capturedRequests[2].url, /\/api\/ray\/cast$/);
 
       const forbiddenTokens = [
         CGS_SPLAT_MAGIC,

@@ -265,6 +265,9 @@ enum Commands {
         /// Extract SPICE absorption components across all 16 ions (included in --json output and summary).
         #[arg(long, default_value_t = false)]
         absorbers: bool,
+        /// Use literal SALSA-compatible SPICE absorber extraction (implies --absorbers).
+        #[arg(long, default_value_t = false)]
+        salsa_compat: bool,
         /// Output full JSON instead of tabular summary.
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
@@ -717,15 +720,19 @@ enum Commands {
     /// Dispatch any canonical Dual-Engine toolkit by slug (all 46 mounted toolkits).
     Toolkit(Box<ToolkitArgs>),
     /// Render a 2D temet-style projected physical field map offline.
+    #[command(visible_alias = "map")]
     Maps(Box<MapsArgs>),
     /// Run a CAMELS cosmological suite analysis (IllustrisTNG, SIMBA, Astrid) offline.
     Camels(Box<CamelsArgs>),
     /// Voxelize a 3D gas snapshot into an N^3 uniform grid offline.
+    #[command(visible_alias = "volume")]
     Voxelize(Box<VoxelizeArgs>),
     /// Cast a Monte Carlo sightline survey or extract a SPICE absorber catalog offline.
     Survey(Box<SurveyArgs>),
     /// Inspect a simulation snapshot file (.hdf5, snapdir_*, .fits, .npz, .cgs-snap) without full loading.
     Inspect(Box<InspectArgs>),
+    /// Check local HaloSight engine health or probe a running `cgs serve` instance via `--url`.
+    Health(Box<HealthArgs>),
     /// Generate shell completion scripts for bash, zsh, or fish.
     Completions {
         /// Target shell (`bash`, `zsh`, or `fish`).
@@ -1241,6 +1248,9 @@ struct SurveyArgs {
     /// Extract a SPICE absorber catalog (POST /api/survey/absorber-catalog) instead of raw column densities.
     #[arg(long, default_value_t = false)]
     absorbers: bool,
+    /// Use literal SALSA-compatible SPICE absorber extraction (implies --absorbers).
+    #[arg(long, default_value_t = false)]
+    salsa_compat: bool,
     /// Comma-separated ion list for --absorbers (e.g., "HI,MgII,CIV,OVI").
     #[arg(long)]
     ions: Option<String>,
@@ -1263,6 +1273,27 @@ struct InspectArgs {
     /// Path to snapshot file or directory (.hdf5, .h5, snapdir_*, .fits, .npz, .cgs-snap).
     path: PathBuf,
     /// Emit full machine-readable JSON manifest.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct HealthArgs {
+    /// Optional base URL of a running `cgs serve` instance (e.g. http://127.0.0.1:8790).
+    /// When omitted, checks local in-process HaloSight engine health.
+    #[arg(long)]
+    url: Option<String>,
+    /// Optional bearer token for authenticating `--url` probes (defaults to CGS_AUTH_TOKEN env var).
+    #[arg(long)]
+    token: Option<String>,
+    /// HTTP timeout in milliseconds for `--url` probes (100..=60000).
+    #[arg(
+        long,
+        default_value_t = 3_000,
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(100..=60_000)
+    )]
+    timeout_ms: u64,
+    /// Emit full machine-readable JSON health report.
     #[arg(long, default_value_t = false)]
     json: bool,
 }
@@ -2362,6 +2393,7 @@ impl Cli {
             Commands::Voxelize(args) => args.json,
             Commands::Survey(args) => args.json,
             Commands::Inspect(args) => args.json,
+            Commands::Health(args) => args.json,
             Commands::Backends(args) => args.json,
             Commands::Cluster(args) => args.json,
             Commands::Orchestrator(args) => args.json,
@@ -3864,6 +3896,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             fit,
             model,
             absorbers,
+            salsa_compat,
             json,
             latex,
             csv,
@@ -3928,12 +3961,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     compute_kinematics(v, &sp.flux_lsf, spec.lambda_a, spec.f_osc, snr_pix)
                 })
                 .collect();
-            let spice_absorbers = if absorbers {
-                Some(spice_extract_ions(
-                    &rc.samples,
-                    &ALL_IONS,
-                    &SpiceConfig::default(),
-                ))
+            let extract_absorbers = absorbers || salsa_compat;
+            let spice_absorbers = if extract_absorbers {
+                let spice_cfg = SpiceConfig {
+                    salsa_compat,
+                    ..SpiceConfig::default()
+                };
+                Some(spice_extract_ions(&rc.samples, &ALL_IONS, &spice_cfg))
             } else {
                 None
             };
@@ -3990,6 +4024,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 payload["hi_model"] = serde_json::json!(hi_model_enum.canonical_name());
                 payload["hi_source"] = serde_json::json!(hi_source);
                 payload["abundance_source"] = serde_json::json!(abundance_source);
+                payload["salsa_compat"] = serde_json::json!(salsa_compat);
                 if let Some(ref abs_list) = spice_absorbers {
                     payload["absorbers"] = serde_json::to_value(abs_list)?;
                 }
@@ -4042,7 +4077,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
                 if let Some(ref abs_list) = spice_absorbers {
                     let total_comp: usize = abs_list.len();
-                    println!("SPICE Absorbers: {total_comp} components across 16 ions (model={})", ion_model.id());
+                    let compat_tag = if salsa_compat { ", salsa_compat=true" } else { "" };
+                    println!(
+                        "SPICE Absorbers: {total_comp} components across 16 ions (model={}{compat_tag})",
+                        ion_model.id()
+                    );
                 }
                 if let Some((path, (bytes, fmt))) = exported_spectrum {
                     println!(
@@ -6428,6 +6467,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Inspect(args) => {
             run_inspect_command(*args).await?;
         }
+        Commands::Health(args) => {
+            run_health_command(*args).await?;
+        }
         Commands::Completions { shell } => {
             let script = generate_shell_completions(shell);
             print_with_single_trailing_newline(&script);
@@ -6731,6 +6773,7 @@ async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
         seed,
         model,
         absorbers,
+        salsa_compat,
         ions,
         radial_bins,
         csv,
@@ -6764,10 +6807,13 @@ async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
     let state = local_app_state();
     let _ = state.load_snapshot_blocking(snap, snapshot.clone());
 
-    if absorbers {
+    if absorbers || salsa_compat {
         let mut req_body = serde_json::json!({
             "num_rays": n_rays,
             "model": ion_model.id(),
+            "spice": {
+                "salsa_compat": salsa_compat,
+            },
         });
         if let Some(v) = b_min {
             req_body["b_min_kpc"] = serde_json::json!(v);
@@ -6907,8 +6953,9 @@ async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
                 .get("elapsed_ms")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
+            let compat_tag = if salsa_compat { " | salsa_compat=true" } else { "" };
             println!(
-                "SPICE Absorber Catalog | snapshot={snapshot} | rays={rays_done} | absorbers={n_abs} | model={} ({elapsed:.2} ms)",
+                "SPICE Absorber Catalog | snapshot={snapshot} | rays={rays_done} | absorbers={n_abs} | model={}{compat_tag} ({elapsed:.2} ms)",
                 ion_model.id()
             );
             if let Some((path, bytes, fmt)) = written {
@@ -7062,6 +7109,132 @@ async fn run_inspect_command(args: InspectArgs) -> Result<(), CliError> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
+    let HealthArgs {
+        url,
+        token,
+        timeout_ms,
+        json,
+    } = args;
+
+    if let Some(raw_url) = url {
+        let trimmed = raw_url.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return Err(CliError::Usage(format!(
+                "Invalid --url '{raw_url}': expected http:// or https:// URL"
+            )));
+        }
+        let probe_url = if trimmed.ends_with("/api/health") {
+            trimmed.to_string()
+        } else {
+            format!("{}/api/health", trimmed.trim_end_matches('/'))
+        };
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .build()
+            .map_err(|e| CliError::Runtime(format!("Failed to initialize HTTP client: {e}")))?;
+        let mut req = client.get(&probe_url);
+        let auth_token = token
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CGS_AUTH_TOKEN")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            });
+        if let Some(tok) = auth_token {
+            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+        }
+        let t0 = Instant::now();
+        let resp = req.send().await.map_err(|e| {
+            CliError::Runtime(format!("Health probe to '{probe_url}' failed: {e}"))
+        })?;
+        let status_code = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| {
+            CliError::Runtime(format!(
+                "Failed reading health response from '{probe_url}': {e}"
+            ))
+        })?;
+        let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+        if !(200..300).contains(&status_code) {
+            let preview = String::from_utf8_lossy(&bytes);
+            return Err(CliError::Runtime(format!(
+                "Health probe to '{probe_url}' returned HTTP {status_code}: {}",
+                preview.trim()
+            )));
+        }
+        let mut body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            CliError::Runtime(format!(
+                "Invalid JSON health response from '{probe_url}': {e}"
+            ))
+        })?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("mode".to_string(), serde_json::json!("remote"));
+            obj.insert("url".to_string(), serde_json::json!(probe_url));
+            obj.insert("latency_ms".to_string(), serde_json::json!(latency_ms));
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        } else {
+            let status = body
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let engine = body
+                .get("engine")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let version = body
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            println!("HaloSight Health: {status} (remote)");
+            println!("Endpoint:  {probe_url} ({latency_ms:.2} ms)");
+            println!("Engine:    {engine} v{version}");
+        }
+        return Ok(());
+    }
+
+    let cache_dir = resolve_cache_dir(None);
+    let state = local_app_state();
+    let (code, mut body) = invoke_local_api_json(state, "GET", "/api/health", None)
+        .await
+        .map_err(CliError::Runtime)?;
+    check_local_api_status(code, &body, "health")?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("mode".to_string(), serde_json::json!("local"));
+        obj.insert(
+            "cache_dir".to_string(),
+            serde_json::json!(cache_dir.display().to_string()),
+        );
+        obj.insert(
+            "cloudy_models".to_string(),
+            serde_json::json!(["c17-fg11", "c23-fg20"]),
+        );
+        obj.insert("ions".to_string(), serde_json::json!(ALL_IONS.len()));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        let status = body
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let engine = body
+            .get("engine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let version = body
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        println!("HaloSight Health: {status} (local)");
+        println!("Engine:    {engine} v{version}");
+        println!("Models:    c17-fg11, c23-fg20 ({} ions)", ALL_IONS.len());
+        println!("Cache dir: {}", cache_dir.display());
     }
     Ok(())
 }

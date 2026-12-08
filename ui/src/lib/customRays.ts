@@ -34,14 +34,19 @@ export interface CustomRaySupport {
 
 const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
 
-/** Whether the active object has cells the app can cast a new ray through, with the line the 3D card shows. */
+/** Whether the active object can cast a custom two-point ray, with the status line the 3D card shows. */
 export function customRaySupport(obj: CosmicObject): CustomRaySupport {
-  if (!isLocalObject(obj)) return { ok: false, text: CUSTOM_RAY_NEEDS_CELLS };
   if (/synthetic|demo/i.test(obj.suite)) {
     return { ok: false, text: 'This snapshot is a synthetic demo; custom rays need real cell data.' };
   }
   if (obj.scale !== 'CGM' || obj.unit !== 'kpc') {
     return { ok: false, text: 'Two-point rays use the CGM kpc frame (L 20 to 800 kpc); not available at this scale.' };
+  }
+  if (!isLocalObject(obj)) {
+    return {
+      ok: true,
+      text: `Rays cast via Hosted Option B (HF) gas cells for ${obj.name}, falling back to procedural preview if no Option B bundle is published yet.`,
+    };
   }
   return { ok: true, text: `Rays are cast on the cells of ${obj.name} (local ${obj.suite} snapshot).` };
 }
@@ -104,10 +109,13 @@ export const localSurveyOwnsImpact = (entries: HostedSightlineEntry[]): boolean 
 export const customRayProvenanceLabel = (n: number): string =>
   n > 1 ? `Custom two-point ray on local cells (${n} rays this session)` : 'Custom two-point ray on local cells';
 
-/** Success only when the server cast on real cells; a client fallback or a Synthetic snapshot is a failure. */
+/** Success only when the server cast on real cells (local HDF5 or Hosted Option B); a client fallback or a Synthetic snapshot is a failure. */
 export function customRayOutcome(res: {
   source: string | null;
   provenanceCapsule?: SightlineProvenanceCapsule | null;
+  serverSource?: string | null;
+  serverSynthetic?: boolean;
+  fallbackReason?: string | null;
   error?: string | null;
 }): { ok: boolean; message: string } {
   if (res.source !== 'rust-local') {
@@ -115,7 +123,18 @@ export function customRayOutcome(res: {
   }
   const fmt = res.provenanceCapsule?.snapshot_format ?? '';
   if (!fmt) return { ok: false, message: 'the server returned no snapshot provenance, so the cells cannot be confirmed' };
-  if (/synthetic/i.test(fmt)) return { ok: false, message: 'the server cast on a synthetic snapshot, not real cells' };
+  if (/synthetic/i.test(fmt) || res.serverSynthetic === true) {
+    if (res.fallbackReason) {
+      return {
+        ok: false,
+        message: `No Hosted Option B bundle yet (${res.fallbackReason}); showing procedural preview`,
+      };
+    }
+    return { ok: false, message: 'the server cast on a synthetic snapshot, not real cells' };
+  }
+  if (res.serverSource === 'hosted_option_b') {
+    return { ok: true, message: `cast on Hosted Option B (HF) ${fmt} cells` };
+  }
   return { ok: true, message: `cast on ${fmt} cells` };
 }
 
