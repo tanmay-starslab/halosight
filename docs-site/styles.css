@@ -297,7 +297,7 @@ a:focus-visible {
   top: calc(100% + 6px);
   left: 0;
   right: 0;
-  max-height: 440px;
+  max-height: min(440px, calc(100vh - var(--topbar-height) - 24px));
   overflow-y: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
@@ -644,6 +644,7 @@ code {
   border-radius: 4px;
   background: var(--bg-inline-code);
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .code-block {
@@ -717,6 +718,7 @@ pre code {
   background: transparent;
   padding: 0;
   font-size: inherit;
+  overflow-wrap: normal;
 }
 
 /* Tables */
@@ -794,6 +796,7 @@ tr:last-child td {
   }
 
   .docs-sidebar {
+    max-width: calc(100vw - 40px);
     transform: translateX(-100%);
     visibility: hidden;
     pointer-events: none;
@@ -877,5 +880,19 @@ tr:last-child td {
 
   .icon-btn {
     padding: 0 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .docs-sidebar {
+    transition: none;
+  }
+
+  .section-flash {
+    animation: none;
   }
 }
