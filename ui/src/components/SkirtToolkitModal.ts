@@ -12,6 +12,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   augmentScriptWithUpload,
   createRealDataBridgeBar,
@@ -248,7 +249,9 @@ function ensureSkirtStyles(): void {
       background: var(--bg-input, rgba(255,255,255,0.05));
       color: inherit;
       padding: 6px 8px;
+      min-height: 24px;
     }
+    .skirt-btn { min-width: 24px; }
     [data-theme="light"] .skirt-select,
     [data-theme="light"] .skirt-btn {
       background: #ffffff;
@@ -306,6 +309,7 @@ function ensureSkirtStyles(): void {
     .skirt-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border-subtle, rgba(255,255,255,0.12)); padding-bottom: 8px; }
     .skirt-tab {
       padding: 6px 12px;
+      min-height: 24px;
       border-radius: 6px;
       border: 1px solid transparent;
       background: transparent;
@@ -389,6 +393,13 @@ function ensureSkirtStyles(): void {
       background: #f8fafc;
       color: #0f172a;
       border-color: rgba(15, 23, 42, 0.16);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .skirt-btn,
+      .skirt-tab {
+        transition: none;
+        animation: none;
+      }
     }
   `;
   document.head.appendChild(style);
@@ -537,16 +548,16 @@ export class SkirtToolkitModal {
             <span class="skirt-val" data-role="status">Ready</span>
           </div>
           <div class="skirt-header-actions">
-            <button type="button" class="skirt-btn" data-action="download-ski">Export .ski</button>
-            <button type="button" class="skirt-btn" data-action="download-radmc3d">Export radmc3d.inp</button>
-            <button type="button" class="icon-btn" data-action="close" aria-label="Close SKIRT RADMC-3D studio">${iconSvg('close', 16)}</button>
+            <button type="button" class="skirt-btn" data-cursor="pointer" data-action="download-ski">Export .ski</button>
+            <button type="button" class="skirt-btn" data-cursor="pointer" data-action="download-radmc3d">Export radmc3d.inp</button>
+            <button type="button" class="icon-btn" data-cursor="pointer" data-action="close" aria-label="Close SKIRT RADMC-3D studio">${iconSvg('close', 16)}</button>
           </div>
         </header>
         <div class="skirt-body">
           <aside class="skirt-sidebar">
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-preset">Galaxy Preset</label></div>
-              <select id="skirt-preset" class="skirt-select" data-input="preset">
+              <select id="skirt-preset" class="skirt-select" data-cursor="pointer" data-input="preset">
                 <option value="mw_spiral">Milky Way Spiral (60°)</option>
                 <option value="edge_on_dust_lane">NGC 891 Edge-On Dust Lane (89°)</option>
                 <option value="starburst_ulirg">Arp 220 Starburst ULIRG</option>
@@ -560,16 +571,16 @@ export class SkirtToolkitModal {
                 <label for="skirt-inc">Inclination i</label>
                 <span class="skirt-val" data-readout="inclination_deg">60°</span>
               </div>
-              <input id="skirt-inc" type="range" min="0" max="90" step="1" value="60" data-input="inclination_deg" />
+              <input id="skirt-inc" type="range" min="0" max="90" step="1" value="60" data-cursor="pointer" data-input="inclination_deg" />
               <div class="skirt-btn-row">
-                <button type="button" class="skirt-btn" data-inc="0">0° Face</button>
-                <button type="button" class="skirt-btn" data-inc="60">60° Disk</button>
-                <button type="button" class="skirt-btn" data-inc="89">89° Edge</button>
+                <button type="button" class="skirt-btn" data-cursor="pointer" data-inc="0">0° Face</button>
+                <button type="button" class="skirt-btn" data-cursor="pointer" data-inc="60">60° Disk</button>
+                <button type="button" class="skirt-btn" data-cursor="pointer" data-inc="89">89° Edge</button>
               </div>
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-mix">Dust Grain Mix</label></div>
-              <select id="skirt-mix" class="skirt-select" data-input="dust_mix">
+              <select id="skirt-mix" class="skirt-select" data-cursor="pointer" data-input="dust_mix">
                 <option value="themis">THEMIS (Jones+17)</option>
                 <option value="zubko">Zubko+04 BARE-GR-S</option>
                 <option value="draine_li">Draine &amp; Li (2007) MW</option>
@@ -580,60 +591,60 @@ export class SkirtToolkitModal {
                 <label for="skirt-mstar">log₁₀(M<sub>★</sub> / M<sub>⊙</sub>)</label>
                 <span class="skirt-val" data-readout="log10_mstar">10.60</span>
               </div>
-              <input id="skirt-mstar" type="range" min="8.5" max="11.8" step="0.05" value="10.6" data-input="log10_mstar" />
+              <input id="skirt-mstar" type="range" min="8.5" max="11.8" step="0.05" value="10.6" data-cursor="pointer" data-input="log10_mstar" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-sfr">SFR (M<sub>⊙</sub> yr<sup>−1</sup>)</label>
                 <span class="skirt-val" data-readout="sfr">2.5</span>
               </div>
-              <input id="skirt-sfr" type="range" min="0.1" max="500" step="0.1" value="2.5" data-input="sfr" />
+              <input id="skirt-sfr" type="range" min="0.1" max="500" step="0.1" value="2.5" data-cursor="pointer" data-input="sfr" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-dtm">Dust-to-Metal Ratio</label>
                 <span class="skirt-val" data-readout="dtm">0.30</span>
               </div>
-              <input id="skirt-dtm" type="range" min="0.08" max="0.60" step="0.02" value="0.30" data-input="dtm" />
+              <input id="skirt-dtm" type="range" min="0.08" max="0.60" step="0.02" value="0.30" data-cursor="pointer" data-input="dtm" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-rd">Disk Scale Radius R<sub>d</sub> (kpc)</label>
                 <span class="skirt-val" data-readout="scale_radius_kpc">3.2</span>
               </div>
-              <input id="skirt-rd" type="range" min="0.8" max="8.0" step="0.1" value="3.2" data-input="scale_radius_kpc" />
+              <input id="skirt-rd" type="range" min="0.8" max="8.0" step="0.1" value="3.2" data-cursor="pointer" data-input="scale_radius_kpc" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-zd">Dust Scale Height z<sub>d</sub> (kpc)</label>
                 <span class="skirt-val" data-readout="dust_scale_height_kpc">0.22</span>
               </div>
-              <input id="skirt-zd" type="range" min="0.08" max="1.0" step="0.02" value="0.22" data-input="dust_scale_height_kpc" />
+              <input id="skirt-zd" type="range" min="0.08" max="1.0" step="0.02" value="0.22" data-cursor="pointer" data-input="dust_scale_height_kpc" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-zstar">Stellar Scale Height z<sub>★</sub> (kpc)</label>
                 <span class="skirt-val" data-readout="stellar_scale_height_kpc">0.55</span>
               </div>
-              <input id="skirt-zstar" type="range" min="0.10" max="4.0" step="0.05" value="0.55" data-input="stellar_scale_height_kpc" />
+              <input id="skirt-zstar" type="range" min="0.10" max="4.0" step="0.05" value="0.55" data-cursor="pointer" data-input="stellar_scale_height_kpc" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-beta">FIR Emissivity β</label>
                 <span class="skirt-val" data-readout="dust_beta">1.80</span>
               </div>
-              <input id="skirt-beta" type="range" min="1.2" max="2.3" step="0.05" value="1.80" data-input="dust_beta" />
+              <input id="skirt-beta" type="range" min="1.2" max="2.3" step="0.05" value="1.80" data-cursor="pointer" data-input="dust_beta" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-redshift">Redshift z</label>
                 <span class="skirt-val" data-readout="redshift">0.01</span>
               </div>
-              <input id="skirt-redshift" type="range" min="0" max="6" step="0.01" value="0.01" data-input="redshift" />
+              <input id="skirt-redshift" type="range" min="0" max="6" step="0.01" value="0.01" data-cursor="pointer" data-input="redshift" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-alma">ALMA Sub-mm Band</label></div>
-              <select id="skirt-alma" class="skirt-select" data-input="alma_band_um">
+              <select id="skirt-alma" class="skirt-select" data-cursor="pointer" data-input="alma_band_um">
                 <option value="870">870 μm (ALMA Band 7)</option>
                 <option value="1300">1300 μm (ALMA Band 6)</option>
                 <option value="450">450 μm (ALMA Band 9)</option>
@@ -641,7 +652,7 @@ export class SkirtToolkitModal {
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-nphot">MC Photon Packets</label></div>
-              <select id="skirt-nphot" class="skirt-select" data-input="num_photons">
+              <select id="skirt-nphot" class="skirt-select" data-cursor="pointer" data-input="num_photons">
                 <option value="200000">2 × 10⁵ (Fast)</option>
                 <option value="1000000" selected>1 × 10⁶ (Standard)</option>
                 <option value="5000000">5 × 10⁶ (Publication)</option>
@@ -651,9 +662,9 @@ export class SkirtToolkitModal {
           <section class="skirt-main">
             <div class="skirt-kpi-strip" data-role="kpi-strip"></div>
             <div class="skirt-tabs" role="tablist" aria-label="SKIRT Studio Views">
-              <button type="button" id="skirt-tab-maps" class="skirt-tab" role="tab" tabindex="0" data-tab="maps" aria-controls="skirt-panel-maps" aria-selected="true">2D Mock Maps</button>
-              <button type="button" id="skirt-tab-sed" class="skirt-tab" role="tab" tabindex="-1" data-tab="sed" aria-controls="skirt-panel-sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
-              <button type="button" id="skirt-tab-export" class="skirt-tab" role="tab" tabindex="-1" data-tab="export" aria-controls="skirt-panel-export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
+              <button type="button" id="skirt-tab-maps" class="skirt-tab" role="tab" tabindex="0" data-cursor="pointer" data-tab="maps" aria-controls="skirt-panel-maps" aria-selected="true">2D Mock Maps</button>
+              <button type="button" id="skirt-tab-sed" class="skirt-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="sed" aria-controls="skirt-panel-sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
+              <button type="button" id="skirt-tab-export" class="skirt-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="export" aria-controls="skirt-panel-export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
             </div>
             <div id="skirt-panel-maps" class="skirt-pane active" data-pane="maps" role="tabpanel" aria-labelledby="skirt-tab-maps">
               <div class="skirt-map-grid">
@@ -662,21 +673,21 @@ export class SkirtToolkitModal {
                     <span>Optical Continuum (0.55 μm)</span>
                     <span class="skirt-val" data-role="opt-peak">--</span>
                   </div>
-                  <canvas role="img" class="skirt-canvas" data-canvas="optical" aria-label="Skirt optical plot"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-cursor="crosshair" data-canvas="optical" aria-label="Skirt optical plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span data-role="alma-title">ALMA Sub-mm Dust (870 μm)</span>
                     <span class="skirt-val" data-role="alma-peak">--</span>
                   </div>
-                  <canvas role="img" class="skirt-canvas" data-canvas="alma" aria-label="Skirt alma plot"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-cursor="crosshair" data-canvas="alma" aria-label="Skirt alma plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Optical Depth τ<sub>V</sub>(x, y)</span>
                     <span class="skirt-val" data-role="tau-peak">--</span>
                   </div>
-                  <canvas role="img" class="skirt-canvas" data-canvas="tau" aria-label="Skirt tau plot"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-cursor="crosshair" data-canvas="tau" aria-label="Skirt tau plot"></canvas>
                 </div>
               </div>
               <div class="skirt-hover-bar" data-role="hover-readout">Hover any 2D map to inspect spatial coordinates, surface brightness, and optical depth τ<sub>V</sub>.</div>
@@ -688,14 +699,14 @@ export class SkirtToolkitModal {
                     <span>Emergent SED (0.1 to 1000 μm)</span>
                     <span class="skirt-val">λL<sub>λ</sub> (L<sub>⊙</sub>)</span>
                   </div>
-                  <canvas role="img" class="skirt-sed-canvas" data-canvas="sed" aria-label="Skirt SED plot"></canvas>
+                  <canvas role="img" class="skirt-sed-canvas" data-cursor="crosshair" data-canvas="sed" aria-label="Skirt SED plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Inclination Attenuation A<sub>V</sub>(i)</span>
                     <span class="skirt-val">mag vs deg</span>
                   </div>
-                  <canvas role="img" class="skirt-sed-canvas" data-canvas="inc" aria-label="Skirt inc plot"></canvas>
+                  <canvas role="img" class="skirt-sed-canvas" data-cursor="crosshair" data-canvas="inc" aria-label="Skirt inc plot"></canvas>
                 </div>
               </div>
             </div>
@@ -703,15 +714,15 @@ export class SkirtToolkitModal {
               <div class="skirt-hover-bar" data-role="engine-status">Analytical Preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
               <div class="skirt-code-bar">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="skirt-btn" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
-                  <button type="button" class="skirt-btn" data-export-tab="radmc3d_inp" aria-pressed="false">radmc3d.inp</button>
-                  <button type="button" class="skirt-btn" data-export-tab="run_py" aria-pressed="false">run_radmc3d.py</button>
-                  <button type="button" class="skirt-btn" data-export-tab="bibtex" aria-pressed="false">BibTeX</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="radmc3d_inp" aria-pressed="false">radmc3d.inp</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="run_py" aria-pressed="false">run_radmc3d.py</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="bibtex" aria-pressed="false">BibTeX</button>
                 </div>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="skirt-btn" data-action="run-upstream-radmc3d">Run Upstream RADMC-3D</button>
-                  <button type="button" class="skirt-btn" data-action="copy-code">Copy</button>
-                  <button type="button" class="skirt-btn" data-action="download-code">Download</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-action="run-upstream-radmc3d">Run Upstream RADMC-3D</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-action="copy-code">Copy</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-action="download-code">Download</button>
                 </div>
               </div>
               <pre class="skirt-code-pre" data-role="code-pre" tabindex="0" aria-label="Exported radiative transfer input deck preview"></pre>
@@ -839,6 +850,28 @@ export class SkirtToolkitModal {
       });
       card.insertBefore(this.realBridge.element, bodyEl);
     }
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading SKIRT and RADMC-3D radiative transfer KPIs',
+      cards: [
+        { titleWidth: 42, lineWidths: [78, 60], compact: true },
+        { titleWidth: 38, lineWidths: [72, 54], compact: true },
+      ],
+    })}</div>`;
+    this.codePreEl.innerHTML = renderSkeletonLines({
+      label: 'Loading SKIRT .ski and RADMC-3D export preview',
+      widths: [58, 86, 74, 66],
+      includeTitle: true,
+      compact: true,
+    });
+  }
+
+  private clearColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = '';
+    this.codePreEl.textContent = 'SKIRT / RADMC-3D preview unavailable.';
   }
 
   private bindEvents(): void {
@@ -1026,6 +1059,9 @@ export class SkirtToolkitModal {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.statusEl.textContent = 'Running...';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     try {
       const payload: Record<string, unknown> = {
         preset: this.preset,
@@ -1075,6 +1111,9 @@ export class SkirtToolkitModal {
         return;
       }
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        this.clearColdSkeletons();
+      }
       this.opts.onNotify?.('SKIRT preview failed', err instanceof Error ? err.message : String(err));
     } finally {
       if (this.abortCtrl === ctrl) {
