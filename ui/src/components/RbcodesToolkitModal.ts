@@ -1041,9 +1041,9 @@ export class RbcodesToolkitModal {
             </div>
 
             <div class="rbc-tk-tabs" role="tablist" aria-label="rbcodes analysis views">
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-selected="true" tabindex="0" data-tab="spectrum">Spectrum &amp; Continuum</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-selected="false" tabindex="-1" data-tab="aodm">AODM &amp; Kinematics</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-selected="false" tabindex="-1" data-tab="code">Python &amp; BibTeX</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-controls="rbc-panel-spectrum" aria-selected="true" tabindex="0" data-tab="spectrum">Spectrum &amp; Continuum</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-controls="rbc-panel-aodm" aria-selected="false" tabindex="-1" data-tab="aodm">AODM &amp; Kinematics</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-controls="rbc-panel-code" aria-selected="false" tabindex="-1" data-tab="code">Python &amp; BibTeX</button>
             </div>
 
             <section class="rbc-tk-panel active" id="rbc-panel-spectrum" role="tabpanel" aria-labelledby="rbc-tab-spectrum">

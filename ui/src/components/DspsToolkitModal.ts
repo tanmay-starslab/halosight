@@ -874,12 +874,12 @@ export class DspsToolkitModal {
 
           <section class="dsps-main">
             <div class="dsps-kpi-grid" data-dsps-kpis></div>
-            <div class="dsps-tabs" role="tablist">
-              <button type="button" class="dsps-tab active" role="tab" aria-selected="true" tabindex="0" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
-              <button type="button" class="dsps-tab" role="tab" aria-selected="false" tabindex="-1" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
-              <button type="button" class="dsps-tab" role="tab" aria-selected="false" tabindex="-1" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
+            <div class="dsps-tabs" role="tablist" aria-label="DSPS diagnostic views">
+              <button type="button" id="dsps-tab-sfh" class="dsps-tab active" role="tab" aria-selected="true" aria-controls="dsps-tabpanel" tabindex="0" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
+              <button type="button" id="dsps-tab-sed" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
+              <button type="button" id="dsps-tab-gradients" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
             </div>
-            <div class="dsps-canvas-wrap">
+            <div id="dsps-tabpanel" class="dsps-canvas-wrap" role="tabpanel" aria-labelledby="dsps-tab-sfh">
               <canvas role="img" class="dsps-canvas" data-dsps-canvas aria-label="Dsps diagnostic plot"></canvas>
             </div>
             <div class="dsps-table-wrap">
@@ -1003,6 +1003,7 @@ export class DspsToolkitModal {
         const next = (tab.dataset.dspsTab as DspsTabId) || 'sfh';
         this.activeTab = next;
         syncRovingTablistState(Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]')), (b) => b.dataset.dspsTab === next);
+        overlay.querySelector<HTMLElement>('#dsps-tabpanel')?.setAttribute('aria-labelledby', `dsps-tab-${next}`);
         this.drawActiveChart();
       });
     });
