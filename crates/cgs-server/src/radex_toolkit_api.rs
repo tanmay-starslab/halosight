@@ -365,6 +365,12 @@ pub async fn radex_upload_handler(
     State(state): State<AppState>,
     Json(payload): Json<RadexUploadRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if payload.content_base64.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Uploaded file is empty." })),
+        ));
+    }
     if payload.content_base64.len() > MAX_UPLOAD_BASE64_BYTES {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
