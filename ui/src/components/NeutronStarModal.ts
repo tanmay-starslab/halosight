@@ -12,6 +12,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type NeutronStarTabId = 'tov' | 'interior' | 'pulsar' | 'radio';
 export type EosPresetId = 'sly4' | 'ap4' | 'mpa1' | 'h4' | 'dd2';
 
@@ -406,7 +407,7 @@ export class NeutronStarModal {
           <div class="ns-header-controls">
             <div class="ns-select-wrap">
               <label class="ns-ctrl-label" for="ns-eos-select">Nuclear EoS</label>
-              <select id="ns-eos-select" class="ns-select" data-slot="eos-select">
+              <select id="ns-eos-select" class="ns-select" data-slot="eos-select" data-cursor="pointer">
                 <option value="sly4">SLy4 (Skyrme Fiducial)</option>
                 <option value="ap4">AP4 (Compact Variational)</option>
                 <option value="mpa1">MPA1 (Stiff-Medium DBHF)</option>
@@ -414,27 +415,27 @@ export class NeutronStarModal {
                 <option value="dd2">DD2 (RMF Stiff)</option>
               </select>
             </div>
-            <button class="ns-btn" type="button" data-action="export-csv" data-tooltip="Download TOV M-R-Lambda table as RFC-4180 CSV">CSV</button>
-            <button class="ns-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX EoS scorecard">ApJ LaTeX</button>
-            <button class="ns-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
-            <button class="ns-btn" type="button" data-action="reset" data-tooltip="Reset parameters to SLy4 fiducial & Crab pulsar">Reset</button>
-            <button class="ns-close-btn" type="button" data-action="close" aria-label="Close Observatory">
+            <button class="ns-btn" type="button" data-action="export-csv" data-cursor="pointer" data-tooltip="Download TOV M-R-Lambda table as RFC-4180 CSV">CSV</button>
+            <button class="ns-btn" type="button" data-action="export-latex" data-cursor="pointer" data-tooltip="Download ApJ deluxetable* LaTeX EoS scorecard">ApJ LaTeX</button>
+            <button class="ns-btn" type="button" data-action="export-bibtex" data-cursor="pointer" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="ns-btn" type="button" data-action="reset" data-cursor="pointer" data-tooltip="Reset parameters to SLy4 fiducial & Crab pulsar">Reset</button>
+            <button class="ns-close-btn" type="button" data-action="close" data-cursor="pointer" aria-label="Close Observatory">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
         <div class="ns-tabs" role="tablist" aria-label="Neutron Star Observatory Views">
-          <button class="ns-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="tov">
+          <button class="ns-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="tov" data-cursor="pointer">
             1. TOV Mass-Radius &amp; NICER Constraints
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="interior">
+          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="interior" data-cursor="pointer">
             2. Interior Structure &amp; Nuclear EoS
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="pulsar">
+          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="pulsar" data-cursor="pointer">
             3. Pulsar P-Pdot &amp; Magnetar Plane
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="radio">
+          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="radio" data-cursor="pointer">
             4. Dispersed Radio Pulse &amp; EoS Scorecard
           </button>
         </div>
@@ -448,7 +449,7 @@ export class NeutronStarModal {
                 <span>Nuclear Stiffness Scale</span>
                 <span class="mono" data-val="stiffness">1.00x</span>
               </div>
-              <input type="range" min="0.75" max="1.35" step="0.02" value="1.00" data-param="stiffness" aria-label="Nuclear Stiffness Scale" />
+              <input type="range" min="0.75" max="1.35" step="0.02" value="1.00" data-param="stiffness" data-cursor="pointer" aria-label="Nuclear Stiffness Scale" />
             </div>
 
             <div class="ns-slider-row">
@@ -456,20 +457,20 @@ export class NeutronStarModal {
                 <span>Target Mass M<sub>target</sub></span>
                 <span class="mono" data-val="targetMass">1.40 M<sub>&#9737;</sub></span>
               </div>
-              <input type="range" min="1.00" max="2.30" step="0.05" value="1.40" data-param="targetMass" aria-label="Target Neutron Star Mass" />
+              <input type="range" min="1.00" max="2.30" step="0.05" value="1.40" data-param="targetMass" data-cursor="pointer" aria-label="Target Neutron Star Mass" />
             </div>
 
             <div class="ns-toggles">
-              <label class="ns-check">
-                <input type="checkbox" checked data-toggle="comparison" />
+              <label class="ns-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="comparison" data-cursor="pointer" />
                 <span>Overlay All 5 Nuclear EoS Curves</span>
               </label>
-              <label class="ns-check">
-                <input type="checkbox" checked data-toggle="nicer" />
+              <label class="ns-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="nicer" data-cursor="pointer" />
                 <span>NICER &amp; GW170817 Contours</span>
               </label>
-              <label class="ns-check">
-                <input type="checkbox" checked data-toggle="limits" />
+              <label class="ns-check" data-cursor="pointer">
+                <input type="checkbox" checked data-toggle="limits" data-cursor="pointer" />
                 <span>Buchdahl &amp; Causal GR Limits</span>
               </label>
             </div>
@@ -480,7 +481,7 @@ export class NeutronStarModal {
               <div class="ns-slider-head">
                 <span>ATNF / McGill Target</span>
               </div>
-              <select class="ns-select ns-select-full" data-slot="pulsar-select" aria-label="Select ATNF or McGill Pulsar">
+              <select class="ns-select ns-select-full" data-slot="pulsar-select" data-cursor="pointer" aria-label="Select ATNF or McGill Pulsar">
                 <option value="crab">Crab Pulsar (PSR B0531+21)</option>
                 <option value="vela">Vela Pulsar (PSR B0833-45)</option>
                 <option value="b1919">First Pulsar (PSR B1919+21)</option>
@@ -503,7 +504,7 @@ export class NeutronStarModal {
                 <span>Dispersion Measure DM</span>
                 <span class="mono" data-val="dm">56.8 pc cm<sup>-3</sup></span>
               </div>
-              <input type="range" min="2" max="1500" step="1" value="57" data-param="dm" aria-label="Dispersion Measure DM" />
+              <input type="range" min="2" max="1500" step="1" value="57" data-param="dm" data-cursor="pointer" aria-label="Dispersion Measure DM" />
             </div>
 
             <div class="ns-slider-row">
@@ -511,7 +512,7 @@ export class NeutronStarModal {
                 <span>Intrinsic Pulse Width</span>
                 <span class="mono" data-val="pulseWidth">2.5 ms</span>
               </div>
-              <input type="range" min="0.5" max="15.0" step="0.5" value="2.5" data-param="pulseWidth" aria-label="Intrinsic Pulse Width" />
+              <input type="range" min="0.5" max="15.0" step="0.5" value="2.5" data-param="pulseWidth" data-cursor="pointer" aria-label="Intrinsic Pulse Width" />
             </div>
 
             <div class="ns-physics-box">
@@ -534,7 +535,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="mr-badge">SLy4</span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas role="img" class="ns-canvas" data-canvas="mr" aria-label="Neutron Star mr plot"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="mr" data-cursor="crosshair" aria-label="Neutron Star mr plot"></canvas>
                   </div>
                 </div>
                 <div class="ns-canvas-card">
@@ -543,7 +544,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="lambda-badge">GW170817 &#923;<sub>1.4</sub> &le; 580</span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas role="img" class="ns-canvas" data-canvas="lambda" aria-label="Neutron Star lambda plot"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="lambda" data-cursor="crosshair" aria-label="Neutron Star lambda plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -558,7 +559,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="interior-badge">M = 1.40 M<sub>&#9737;</sub></span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas role="img" class="ns-canvas" data-canvas="interior" aria-label="Neutron Star interior plot"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="interior" data-cursor="crosshair" aria-label="Neutron Star interior plot"></canvas>
                   </div>
                 </div>
                 <div class="ns-canvas-card">
@@ -567,7 +568,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="eos-badge">Causal c<sub>s</sub><sup>2</sup> &le; c<sup>2</sup></span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas role="img" class="ns-canvas" data-canvas="eos" aria-label="Neutron Star eos plot"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="eos" data-cursor="crosshair" aria-label="Neutron Star eos plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -582,7 +583,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono">Click any pulsar</span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas role="img" class="ns-canvas ns-canvas-clickable" data-canvas="ppdot" aria-label="Neutron Star ppdot plot"></canvas>
+                    <canvas role="img" class="ns-canvas ns-canvas-clickable" data-canvas="ppdot" data-cursor="crosshair" aria-label="Neutron Star ppdot plot"></canvas>
                   </div>
                 </div>
                 <div class="ns-stack-col">
@@ -593,7 +594,7 @@ export class NeutronStarModal {
                       <span class="ns-badge mono">I = 10<sup>45</sup> g cm<sup>2</sup></span>
                     </div>
                     <div class="ns-canvas-wrap ns-mid-wrap">
-                      <canvas role="img" class="ns-canvas" data-canvas="edot" aria-label="Neutron Star edot plot"></canvas>
+                      <canvas role="img" class="ns-canvas" data-canvas="edot" data-cursor="crosshair" aria-label="Neutron Star edot plot"></canvas>
                     </div>
                   </div>
                   <div class="ns-table-card">
@@ -631,7 +632,7 @@ export class NeutronStarModal {
                       <span class="ns-badge mono" data-badge="sweep-badge">DM 56.8</span>
                     </div>
                     <div class="ns-canvas-wrap ns-half-wrap">
-                      <canvas role="img" class="ns-canvas" data-canvas="waterfall" aria-label="Neutron Star waterfall plot"></canvas>
+                      <canvas role="img" class="ns-canvas" data-canvas="waterfall" data-cursor="crosshair" aria-label="Neutron Star waterfall plot"></canvas>
                     </div>
                   </div>
                   <div class="ns-canvas-card">
@@ -640,7 +641,7 @@ export class NeutronStarModal {
                       <span class="ns-badge mono" data-badge="scatter-badge">400 / 800 / 1400 MHz</span>
                     </div>
                     <div class="ns-canvas-wrap ns-half-wrap">
-                      <canvas role="img" class="ns-canvas" data-canvas="pulse" aria-label="Neutron Star pulse plot"></canvas>
+                      <canvas role="img" class="ns-canvas" data-canvas="pulse" data-cursor="crosshair" aria-label="Neutron Star pulse plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -694,6 +695,42 @@ export class NeutronStarModal {
     this.edotCanvas = this.el.querySelector('[data-canvas="edot"]')!;
     this.waterfallCanvas = this.el.querySelector('[data-canvas="waterfall"]')!;
     this.pulseCanvas = this.el.querySelector('[data-canvas="pulse"]')!;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.data) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading relativistic TOV neutron star and pulsar telemetry',
+        cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+      this.pulsarDiagEl.innerHTML = renderSkeletonLines({
+        label: 'Loading pulsar spin-down diagnostics',
+        widths: [52, 84, 70, 62],
+        includeTitle: true,
+      });
+      this.scorecardBodyEl.innerHTML = `<tr><td colspan="8">${renderSkeletonCardStack({
+        label: 'Computing nuclear EoS scorecard',
+        cards: [
+          { titleWidth: 42, lineWidths: [80], compact: true },
+          { titleWidth: 36, lineWidths: [72], compact: true },
+        ],
+      })}</td></tr>`;
+      this.radioReadoutEl.innerHTML = renderSkeletonLines({
+        label: 'Computing ISM dispersion and scattering diagnostics',
+        widths: [58, 82, 74, 60],
+        includeTitle: true,
+      });
+    }
+    if (!this.benchmarks && this.benchAbortCtrl !== null) {
+      this.pulsarTableBodyEl.innerHTML = `<tr><td colspan="6">${renderSkeletonCardStack({
+        label: 'Loading ATNF and McGill pulsar catalog',
+        cards: [
+          { titleWidth: 48, lineWidths: [78], compact: true },
+          { titleWidth: 40, lineWidths: [70], compact: true },
+        ],
+      })}</td></tr>`;
+    }
   }
 
   private bindEvents(): void {
@@ -890,9 +927,13 @@ export class NeutronStarModal {
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/neutron-star/benchmarks`, { signal: ctrl.signal });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (!this.benchmarks) this.pulsarTableBodyEl.innerHTML = '';
+        return;
+      }
       const bench = (await res.json()) as NeutronStarBenchmarksBundle;
       if (ctrl.signal.aborted) return;
       this.benchmarks = bench;
@@ -901,7 +942,9 @@ export class NeutronStarModal {
         this.renderActiveTabVisuals();
       }
     } catch {
-      // Non-fatal; retried on next open
+      if (!ctrl.signal.aborted && !this.benchmarks) {
+        this.pulsarTableBodyEl.innerHTML = '';
+      }
     } finally {
       if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
@@ -924,6 +967,7 @@ export class NeutronStarModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving TOV...';
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/neutron-star/analyze`, {
         method: 'POST',
@@ -942,6 +986,12 @@ export class NeutronStarModal {
       requestAnimationFrame(() => this.renderActiveTabVisuals());
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.pulsarDiagEl.innerHTML = '';
+        this.scorecardBodyEl.innerHTML = '';
+        this.radioReadoutEl.innerHTML = '';
+      }
       const msg = err instanceof Error ? err.message : 'Request failed';
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
@@ -1088,7 +1138,7 @@ export class NeutronStarModal {
       .map((p) => {
         const active = p.id === this.pulsarId;
         return `
-          <tr class="ns-row-click ${active ? 'ns-row-highlight' : ''}" data-pulsar-id="${escapeHtml(p.id)}">
+          <tr class="ns-row-click ${active ? 'ns-row-highlight' : ''}" data-pulsar-id="${escapeHtml(p.id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(p.common_name)}</strong></td>
             <td>${escapeHtml(p.class_name)}</td>
             <td class="mono">${p.period_s < 0.05 ? `${(p.period_s * 1000).toFixed(2)} ms` : `${p.period_s.toFixed(3)} s`}</td>
@@ -1131,7 +1181,7 @@ export class NeutronStarModal {
           (row.pass_nicer_j0437 ? 1 : 0);
         const nicerOk = nicerPassCount === 3;
         return `
-          <tr class="ns-row-click ${isActiveRow ? 'ns-row-highlight' : ''}" data-eos-id="${escapeHtml(row.preset_id)}">
+          <tr class="ns-row-click ${isActiveRow ? 'ns-row-highlight' : ''}" data-eos-id="${escapeHtml(row.preset_id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(row.preset_name)}</strong></td>
             <td class="mono">${row.m_tov_msun.toFixed(2)} M<sub>&#9737;</sub></td>
             <td class="mono">${row.r_14_km.toFixed(2)} km</td>
