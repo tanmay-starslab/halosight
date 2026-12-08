@@ -169,6 +169,9 @@ def thermal_sputtering_time_gyr(
     magnitude, whereas in hot intracluster plasma (:math:`T \\gtrsim 10^7\\,\\mathrm{K}`),
     the timescale approaches the high-temperature plateau
     :math:`0.17\\,(a/0.1\\,\\mu\\mathrm{m})\\,(10^{-3}/n_{\\mathrm{H}})\\,\\mathrm{Gyr}`.
+    Note that this parameterization anchors the ``0.17 Gyr`` reference directly
+    to ``n_H = 1e-3 cm^-3`` (whereas McKinnon et al. 2017 Eq. 2 anchors ``0.17 Gyr``
+    to gas mass density ``rho = 1e-27 g cm^-3``).
 
     Parameters
     ----------
@@ -378,46 +381,35 @@ def dust_mass_from_submm_flux_msun(
             f"freq_obs_ghz={freq_obs_ghz!r}, temp_dust_k={temp_dust_k!r}, redshift={redshift!r}"
         )
 
-    s_cgs = flux * MJY_TO_CGS
-    d_l_cm = d_l_mpc * MPC_CM
-    planck_const_factor = (2.0 * H_PLANCK_ERG_S) / (C_CM_S * C_CM_S)
+    log_nu_rest_hz = math.log(nu_rest_ghz) + math.log(GHZ_TO_HZ)
+    if x == 0.0:
+        # Exact Rayleigh-Jeans limit when h*nu/(k_B*T_d) underflows float64.
+        log_b_nu = (
+            math.log(2.0)
+            + 2.0 * log_nu_rest_hz
+            + math.log(KB_ERG_K)
+            + math.log(t_dust)
+            - 2.0 * math.log(C_CM_S)
+        )
+    else:
+        log_expm1_x = math.log(math.expm1(x)) if x <= _EXPM1_SAFE_MAX else x
+        planck_const_factor = (2.0 * H_PLANCK_ERG_S) / (C_CM_S * C_CM_S)
+        log_b_nu = math.log(planck_const_factor) + 3.0 * log_nu_rest_hz - log_expm1_x
 
-    if x <= _EXPM1_SAFE_MAX:
-        try:
-            if x == 0.0:
-                # Exact Rayleigh-Jeans limit when h*nu/(k_B*T_d) underflows float64.
-                b_nu_cgs = (2.0 * (nu_rest_hz * nu_rest_hz) * KB_ERG_K * t_dust) / (C_CM_S * C_CM_S)
-            else:
-                expm1_x = math.expm1(x)
-                nu_cubed = math.pow(nu_rest_hz, 3.0)
-                b_nu_cgs = (planck_const_factor * nu_cubed) / expm1_x
-            m_dust_msun = (s_cgs * (d_l_cm * d_l_cm)) / (one_plus_z * kappa * b_nu_cgs * MSUN_G)
-        except (OverflowError, ZeroDivisionError) as exc:
-            raise ValueError(
-                "dust_mass_from_submm_flux_msun overflowed float64 for the supplied parameters"
-            ) from exc
-        if not math.isfinite(m_dust_msun):
-            raise ValueError(
-                "dust_mass_from_submm_flux_msun overflowed float64 for the supplied parameters"
-            )
-        return m_dust_msun
-
-    # Deep Wien tail (x > 700): log(exp(x) - 1) == x to full float64 precision.
-    # Evaluate logarithms of inputs before unit scaling to avoid premature underflow/overflow.
+    # Evaluate in log-space throughout to prevent premature underflow of tiny fluxes
+    # (e.g., flux * MJY_TO_CGS) and premature overflow in the Wien tail.
     log_m_msun = (
         math.log(flux)
         + math.log(MJY_TO_CGS)
         + 2.0 * (math.log(d_l_mpc) + math.log(MPC_CM))
-        + x
         - math.log1p(z)
         - math.log(kappa)
-        - math.log(planck_const_factor)
-        - 3.0 * (math.log(nu_rest_ghz) + math.log(GHZ_TO_HZ))
+        - log_b_nu
         - math.log(MSUN_G)
     )
     if not math.isfinite(log_m_msun) or log_m_msun > _LOG_FLOAT64_MAX:
         raise ValueError(
-            "dust_mass_from_submm_flux_msun overflowed float64 in the extreme Wien regime "
+            "dust_mass_from_submm_flux_msun overflowed float64 for the supplied parameters "
             f"(h*nu / k_B*T_d = {x:.6g})"
         )
     return math.exp(log_m_msun)

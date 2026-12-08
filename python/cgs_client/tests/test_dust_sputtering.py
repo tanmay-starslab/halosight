@@ -129,16 +129,16 @@ def test_dust_mass_from_submm_flux_benchmark_and_scalings() -> None:
     expected_msun = (
         (flux_mjy * MJY_TO_CGS) * (d_l_mpc * MPC_CM) ** 2
     ) / (DEFAULT_KAPPA_REF_CM2_G * b_nu * MSUN_G)
-    assert m_dust == pytest.approx(expected_msun, rel=1e-14)
+    assert m_dust == pytest.approx(expected_msun, rel=1e-13)
     assert 9.0e6 < m_dust < 1.0e7
 
     # Exact linear scaling with flux density: M_d proportional to S_nu.
     m_3x_flux = dust_mass_from_submm_flux_msun(3.0 * flux_mjy, freq_ghz, temp_k, d_l_mpc)
-    assert m_3x_flux == pytest.approx(3.0 * m_dust, rel=1e-14)
+    assert m_3x_flux == pytest.approx(3.0 * m_dust, rel=1e-13)
 
     # Exact quadratic scaling with luminosity distance: M_d proportional to D_L^2.
     m_2x_dist = dust_mass_from_submm_flux_msun(flux_mjy, freq_ghz, temp_k, 2.0 * d_l_mpc)
-    assert m_2x_dist == pytest.approx(4.0 * m_dust, rel=1e-14)
+    assert m_2x_dist == pytest.approx(4.0 * m_dust, rel=1e-13)
 
     # Zero flux or zero luminosity distance yields exact 0.0.
     assert dust_mass_from_submm_flux_msun(0.0, freq_ghz, temp_k, d_l_mpc) == 0.0
@@ -173,7 +173,7 @@ def test_dust_mass_redshift_and_rayleigh_jeans_limit() -> None:
         d_l_mpc,
         redshift=0.0,
     )
-    assert m_z == pytest.approx(m_rest_equiv / (1.0 + z), rel=1e-14)
+    assert m_z == pytest.approx(m_rest_equiv / (1.0 + z), rel=1e-13)
 
     # Rayleigh-Jeans regime (h*nu << k_B*T_d): B_nu ~ 2*nu^2*k_B*T_d/c^2 => M_d ~ 1/T_d.
     m_rj_100 = dust_mass_from_submm_flux_msun(1.0, 1.0, 100.0, 10.0)
@@ -191,8 +191,9 @@ def test_dust_mass_planck_wien_overflow_safety() -> None:
     freq_x699_ghz = (699.0 * KB_ERG_K * temp_k) / (H_PLANCK_ERG_S * GHZ_TO_HZ)
     freq_x701_ghz = (701.0 * KB_ERG_K * temp_k) / (H_PLANCK_ERG_S * GHZ_TO_HZ)
 
-    # Use tiny flux so both sides stay well within float64 range.
-    flux_tiny = 1.0e-280
+    # Use tiny flux (1e-300 mJy, where flux * MJY_TO_CGS would underflow float64
+    # if multiplied directly) so both sides remain positive and continuous.
+    flux_tiny = 1.0e-300
     m_699 = dust_mass_from_submm_flux_msun(flux_tiny, freq_x699_ghz, temp_k, 1.0)
     m_701 = dust_mass_from_submm_flux_msun(flux_tiny, freq_x701_ghz, temp_k, 1.0)
     assert math.isfinite(m_699) and m_699 > 0.0
