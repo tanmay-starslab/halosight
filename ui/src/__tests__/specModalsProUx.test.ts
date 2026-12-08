@@ -55,8 +55,10 @@ describe('Wave 171B Spectral Modals Pro-Studio UX', () => {
       assert.match(src, /setAttribute\('aria-busy', showColdSkeleton \? 'true' : 'false'\)/);
       assert.match(src, /classList\.toggle\('is-stale-loading'/);
       assert.match(src, /beginAsyncTask\('cog'/);
+      assert.match(src, /this\.endAsyncTask\('cog'\);\s*const token = \+\+this\.cogFetchToken;\s*if \(!serverLine\) return;/);
       assert.match(src, /beginAsyncTask\('refit'/);
       assert.match(src, /beginAsyncTask\('thermal'/);
+      assert.match(src, /this\.endAsyncTask\('thermal'\);/);
       assert.match(src, /beginAsyncTask\('export'/);
     });
 

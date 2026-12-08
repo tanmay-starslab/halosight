@@ -4236,7 +4236,11 @@ export class IonZoomModal {
     const cached = cogDatasetCache.get(cacheKey);
     if (cached) {
       this.cogDataset = cached;
-      if (cached.source === 'rust') return;
+      if (cached.source === 'rust') {
+        ++this.cogFetchToken;
+        this.endAsyncTask('cog');
+        return;
+      }
     } else {
       // Immediate fast numerical fallback so Curve of Growth draws with zero blank frames
       const fallback = buildFallbackCogDataset(ionKey, atom);
@@ -4244,6 +4248,7 @@ export class IonZoomModal {
       this.cogDataset = fallback;
     }
 
+    this.endAsyncTask('cog');
     const token = ++this.cogFetchToken;
     if (!serverLine) return;
     this.beginAsyncTask('cog', 'Syncing Curve of Growth…');
@@ -5687,6 +5692,8 @@ export class IonZoomModal {
     }
 
     if (!chosen || activeMass === null) {
+      ++this.thermalFetchToken;
+      this.endAsyncTask('thermal');
       this.thermalMatches = [];
       this.thermalLightLabel = activeSpec.label;
       this.thermalHeavyLabel = 'Partner';
@@ -5705,6 +5712,9 @@ export class IonZoomModal {
     // Non-blocking sync with authoritative Rust POST /api/kinematics/thermal-decomp endpoint
     if (chosen.matches.length > 0) {
       this.syncThermalDecompWithRust(chosen.matches);
+    } else {
+      ++this.thermalFetchToken;
+      this.endAsyncTask('thermal');
     }
   }
 

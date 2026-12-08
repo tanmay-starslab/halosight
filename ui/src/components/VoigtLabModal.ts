@@ -1126,6 +1126,10 @@ export class VoigtLabModal {
   }
 
   private loadActiveSightlineIon(): void {
+    this.spectrumAbortCtrl?.abort();
+    this.spectrumAbortCtrl = null;
+    this.spectrumReqSeq++;
+    this.endAsyncTask('spectrum');
     const list = this.opts.getActiveSpectra?.() ?? [];
     if (list.length === 0) {
       this.opts.onNotify?.('No active sightline spectrum', 'Loaded HST/COS O VI demo instead');
