@@ -196,9 +196,17 @@ def test_pep440_version_validation(version: str, expected: bool) -> None:
         ("numpy", True, "numpy"),
         ("PyNeb>=1.1.30,<2.0", True, "pyneb"),
         ("astropy[all]>=6.0; sys_platform != 'win32'", True, "astropy"),
+        (
+            "mpich; (sys_platform == 'linux' or sys_platform == 'darwin') and python_version >= '3.12'",
+            True,
+            "mpich",
+        ),
         (f"pyigm @ git+https://github.com/pyigm/pyigm@{SAMPLE_GIT_REV}", True, "pyigm"),
         ("", False, None),
         ("numpy;", False, None),
+        ("numpy>=2.0.0; this is not a marker", False, None),
+        ("numpy; unknown_marker_var == 'linux'", False, None),
+        ("numpy; (sys_platform == 'linux'", False, None),
         ("numpy===not_a_ver", False, None),
         ("bad pkg name>=1.0", False, None),
         ("numpy @ ", False, None),
@@ -466,6 +474,36 @@ def test_detects_lab_manifest_env_and_package_mismatch(tmp_path: Path) -> None:
     report2 = mod.audit_repository(repo)
     assert not report2.ok
     assert "UNKNOWN_LAB_ENV_GROUP" in _violation_codes(report2)
+
+
+def test_fallback_toml_parser_rejects_duplicate_keys() -> None:
+    with pytest.raises(mod.TomlParseError, match="Duplicate TOML key"):
+        mod._parse_toml_fallback('[project]\nversion = "0"\nversion = "1"\n')
+    with pytest.raises(mod.TomlParseError, match="Duplicate inline table key"):
+        mod._parse_toml_fallback('source = { registry = "a", registry = "b" }\n')
+
+
+def test_detects_intersecting_resolution_markers_in_lockfile(tmp_path: Path) -> None:
+    repo = _build_minimal_repo(tmp_path)
+    lock_path = repo / "toolkits" / "envs" / "alpha" / "uv.lock"
+    base = lock_path.read_text(encoding="utf-8").replace(
+        'source = { registry = "https://pypi.org/simple" }\n',
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'resolution-markers = ["sys_platform == \'linux\'", "sys_platform == \'darwin\'"]\n',
+        1,
+    )
+    overlapping_pkg = (
+        "\n[[package]]\n"
+        'name = "numpy"\n'
+        'version = "2.1.3"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'resolution-markers = ["sys_platform == \'linux\'"]\n'
+        f'sdist = {{ url = "https://files.pythonhosted.org/numpy-2.1.3.tar.gz", hash = "sha256:{SAMPLE_SHA256}", size = 900 }}\n'
+    )
+    lock_path.write_text(base + overlapping_pkg, encoding="utf-8")
+    report = mod.audit_repository(repo)
+    assert not report.ok
+    assert "DUPLICATE_PACKAGE_CONFLICT" in _violation_codes(report)
 
 
 def test_cli_returns_nonzero_on_corrupted_repo(

@@ -93,6 +93,35 @@ PEP508_REQ_RE = re.compile(
     r"(?P<rest>.*)$"
 )
 
+PEP508_MARKER_VARS: Set[str] = {
+    "os_name",
+    "sys_platform",
+    "platform_machine",
+    "platform_python_implementation",
+    "platform_release",
+    "platform_system",
+    "platform_version",
+    "python_version",
+    "python_full_version",
+    "implementation_name",
+    "implementation_version",
+    "extra",
+}
+_MARKER_TOKEN_RE = re.compile(
+    r"""
+    \s*(?:
+        (?P<LPAREN>\()
+      | (?P<RPAREN>\))
+      | (?P<OP>===|==|!=|<=|>=|~=|<=|<|>|\bnot\s+in\b|\bin\b)
+      | (?P<BOOL>\band\b|\bor\b)
+      | (?P<STR>'[^']*'|"[^"]*")
+      | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
+      | (?P<BAD>\S)
+    )
+    """,
+    re.VERBOSE,
+)
+
 PYTHON_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 SHA256_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -258,6 +287,8 @@ def _parse_toml_value(raw: str) -> Any:
             if len(eq_parts) < 2:
                 raise TomlParseError(f"Invalid inline table entry: {pair_s!r}")
             k = eq_parts[0].strip().strip('"').strip("'")
+            if k in tbl:
+                raise TomlParseError(f"Duplicate inline table key: {k!r}")
             v_str = "=".join(eq_parts[1:]).strip()
             tbl[k] = _parse_toml_value(v_str)
         return tbl
@@ -375,6 +406,8 @@ def _parse_toml_fallback(text: str) -> Dict[str, Any]:
             raise TomlParseError(f"Unclosed bracket/brace for key {key!r}")
         if not key:
             raise TomlParseError(f"Empty key at line {idx}")
+        if key in current:
+            raise TomlParseError(f"Duplicate TOML key {key!r} at line {idx}")
         current[key] = _parse_toml_value(val_buf)
 
     return root
@@ -408,6 +441,66 @@ def is_valid_pep440_version(version: str) -> bool:
     return bool(version and PEP440_VERSION_RE.match(version.strip()))
 
 
+def is_valid_pep508_marker(marker: str) -> bool:
+    """Validate PEP 508 environment marker expression grammar."""
+    tokens: List[Tuple[str, str]] = []
+    for m in _MARKER_TOKEN_RE.finditer(marker):
+        kind = m.lastgroup
+        if kind is None or kind == "BAD":
+            return False
+        tokens.append((kind, m.group(kind)))
+    if not tokens:
+        return False
+
+    pos = 0
+    n = len(tokens)
+
+    def _parse_expr() -> bool:
+        nonlocal pos
+        if not _parse_term():
+            return False
+        while pos < n and tokens[pos] == ("BOOL", "or"):
+            pos += 1
+            if not _parse_term():
+                return False
+        return True
+
+    def _parse_term() -> bool:
+        nonlocal pos
+        if not _parse_item():
+            return False
+        while pos < n and tokens[pos] == ("BOOL", "and"):
+            pos += 1
+            if not _parse_item():
+                return False
+        return True
+
+    def _is_marker_atom(tok: Tuple[str, str]) -> bool:
+        return tok[0] == "STR" or (tok[0] == "IDENT" and tok[1] in PEP508_MARKER_VARS)
+
+    def _parse_item() -> bool:
+        nonlocal pos
+        if pos >= n:
+            return False
+        if tokens[pos][0] == "LPAREN":
+            pos += 1
+            if not _parse_expr():
+                return False
+            if pos >= n or tokens[pos][0] != "RPAREN":
+                return False
+            pos += 1
+            return True
+        if pos + 2 >= n:
+            return False
+        lhs, op, rhs = tokens[pos], tokens[pos + 1], tokens[pos + 2]
+        if not _is_marker_atom(lhs) or op[0] != "OP" or not _is_marker_atom(rhs):
+            return False
+        pos += 3
+        return True
+
+    return _parse_expr() and pos == n
+
+
 def parse_pep508_requirement(req: str) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Parse and validate a PEP 508 requirement string.
 
@@ -425,6 +518,8 @@ def parse_pep508_requirement(req: str) -> Tuple[Optional[str], Optional[str], Op
         marker = marker_part.strip()
         if not marker:
             return None, None, None, f"empty environment marker in {req!r}"
+        if not is_valid_pep508_marker(marker):
+            return None, None, None, f"invalid environment marker {marker!r} in {req!r}"
     else:
         req_part = raw
 
@@ -1149,7 +1244,7 @@ def audit_env_group(
     for norm_name, entries in sorted(by_norm_name.items()):
         if len(entries) <= 1:
             continue
-        seen_marker_sets: Set[Tuple[str, ...]] = set()
+        seen_markers: Set[str] = set()
         for entry in entries:
             raw_markers = entry.get("resolution-markers")
             if not isinstance(raw_markers, list) or not raw_markers or not all(
@@ -1161,14 +1256,15 @@ def audit_env_group(
                     f"Duplicate package {norm_name!r} (version {entry.get('version')!r}) in uv.lock without resolution-markers",
                 )
                 continue
-            marker_key = tuple(sorted(m.strip() for m in raw_markers))
-            if marker_key in seen_marker_sets:
+            entry_markers = [m.strip() for m in raw_markers]
+            overlap = sorted(m for m in entry_markers if m in seen_markers)
+            if overlap:
                 summary.add(
                     lock_rel,
                     "DUPLICATE_PACKAGE_CONFLICT",
-                    f"Duplicate package {norm_name!r} (version {entry.get('version')!r}) with overlapping resolution-markers {marker_key}",
+                    f"Duplicate package {norm_name!r} (version {entry.get('version')!r}) with overlapping resolution-markers {overlap}",
                 )
-            seen_marker_sets.add(marker_key)
+            seen_markers.update(entry_markers)
 
     # Check every direct dependency in pyproject.toml is present in uv.lock
     for dep_name in direct_deps:
