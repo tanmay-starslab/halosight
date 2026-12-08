@@ -164,10 +164,10 @@ export function computeFitsCanvasHudLayout(
   const safeW = Math.max(200, Math.floor(cssW));
   const safeH = Math.max(180, Math.floor(cssH));
   const compact = safeW < 680 || safeH < 360;
-  const padL = compact ? 12 : 18;
-  const padR = compact ? 82 : 102;
-  const padT = compact ? 28 : 30;
-  const padB = compact ? 12 : 16;
+  const padL = compact ? 8 : 12;
+  const padR = compact ? 78 : 96;
+  const padT = compact ? 26 : 28;
+  const padB = compact ? 8 : 10;
 
   const availW = Math.max(48, safeW - padL - padR);
   const availH = Math.max(48, safeH - padT - padB);
@@ -182,7 +182,10 @@ export function computeFitsCanvasHudLayout(
 
   const mapW = Math.max(1, Math.min(availW, Math.round(rw)));
   const mapH = Math.max(1, Math.min(availH, Math.round(rh)));
-  const mapX = Math.max(padL, Math.floor(padL + (availW - mapW) * 0.5));
+  // Center the (map + right colorbar gutter) composite symmetrically across the stage width
+  const compositeW = mapW + padR;
+  const idealMapX = Math.floor((safeW - compositeW) * 0.5);
+  const mapX = Math.max(padL, Math.min(safeW - padR - mapW, idealMapX));
   const mapY = Math.max(padT, Math.floor(padT + (availH - mapH) * 0.5));
   const mapRect: FitsCanvasRect = { x: mapX, y: mapY, w: mapW, h: mapH };
 
@@ -200,7 +203,7 @@ export function computeFitsCanvasHudLayout(
     h: provH,
   };
 
-  const cbGap = compact ? 10 : 14;
+  const cbGap = compact ? 10 : 12;
   const cbW = compact ? 10 : 12;
   const cbX = mapX + mapW + cbGap;
   const colorbarBarRect: FitsCanvasRect = { x: cbX, y: mapY, w: cbW, h: mapH };
@@ -505,6 +508,8 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-workspace {
       display: none;
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-width: 0;
       min-height: 0;
       flex-direction: column;
@@ -710,6 +715,8 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-body {
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-height: 0;
       min-width: 0;
       display: flex;
@@ -721,7 +728,7 @@ function ensureFitsWorkspaceStyles(): void {
       flex-shrink: 0;
       height: clamp(148px, 24vh, 220px);
       min-height: 140px;
-      margin: 0 10px 8px;
+      margin: 0 6px 6px;
     }
     .cgs-fits-body > .obs2d-pv-panel.visible {
       height: 168px;
@@ -741,10 +748,12 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-body > .obs2d-drawer {
       flex-shrink: 0;
-      margin: 0 10px 10px;
+      margin: 0 6px 6px;
     }
     .cgs-fits-canvas-stage {
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-width: 0;
       min-height: 0;
       position: relative;
@@ -752,7 +761,7 @@ function ensureFitsWorkspaceStyles(): void {
       align-items: center;
       justify-content: center;
       background: var(--bg-canvas);
-      padding: 8px 10px;
+      padding: 4px 6px;
       overflow: hidden;
     }
     .cgs-fits-canvas {
@@ -862,10 +871,10 @@ function ensureFitsWorkspaceStyles(): void {
         font-size: 11px;
       }
       .cgs-fits-canvas-stage {
-        padding: 6px 8px;
+        padding: 4px 6px;
       }
       .cgs-fits-body > .obs2d-drawer {
-        margin: 0 8px 8px;
+        margin: 0 6px 6px;
       }
     }
     @media (max-width: 960px) {
@@ -884,7 +893,80 @@ function ensureFitsWorkspaceStyles(): void {
         font-size: 10.5px;
       }
       .cgs-fits-canvas-stage {
+        padding: 4px 4px;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        margin: 0 4px 4px;
+      }
+    }
+    /* Desktop (>= 1024px): dock inspector & PV panel in a collapsible right rail so the
+       2D map canvas claims full vertical height and eliminates wasted left/right whitespace. */
+    @media (min-width: 1024px) {
+      .cgs-fits-body {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) clamp(280px, 24vw, 380px);
+        grid-template-rows: minmax(0, 1fr) auto;
+        gap: 0;
+      }
+      .cgs-fits-body.is-rail-collapsed,
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed):not(:has(> .obs2d-pv-panel.visible)) {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .cgs-fits-body > .cgs-fits-canvas-stage {
+        grid-column: 1;
+        grid-row: 1 / -1;
         padding: 4px 6px;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        grid-column: 2;
+        grid-row: 1;
+        display: flex;
+        flex-direction: column;
+        height: auto;
+        min-height: 0;
+        margin: 0;
+        padding: 6px 8px;
+        gap: 8px;
+        border-top: none;
+        border-left: 1px solid var(--border-subtle);
+        overflow-y: auto;
+        overflow-x: hidden;
+      }
+      .cgs-fits-body > .obs2d-drawer.collapsed {
+        display: none;
+      }
+      .cgs-fits-body > .obs2d-drawer > .obs2d-card {
+        flex: 1 1 0;
+        min-height: 176px;
+      }
+      .cgs-fits-body > .obs2d-drawer .obs2d-profiler-body {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+        padding: 6px;
+      }
+      .cgs-fits-body > .obs2d-drawer .obs2d-stats-body {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(76px, 1fr);
+        gap: 6px;
+        padding: 6px;
+      }
+      .cgs-fits-body > .obs2d-pv-panel.visible {
+        grid-column: 2;
+        grid-row: 2;
+        height: clamp(168px, 30vh, 260px);
+        min-height: 136px;
+        margin: 0;
+        border-radius: 0;
+        border: none;
+        border-top: 1px solid var(--border-subtle);
+        border-left: 1px solid var(--border-subtle);
+      }
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed) > .obs2d-pv-panel.visible {
+        grid-row: 1 / -1;
+        height: auto;
+        min-height: 0;
+        border-top: none;
       }
     }
   
@@ -1026,6 +1108,8 @@ export class FitsWorkspace {
   private currentMapReal = false;
   private blinkFrameIdx = 0;
   private inspector: Observatory2DInspector;
+  private bodyEl!: HTMLElement;
+  private canvasStageEl!: HTMLElement;
   private canvasEl!: HTMLCanvasElement;
   private titleEl!: HTMLElement;
   private metaEl!: HTMLElement;
@@ -1338,6 +1422,8 @@ export class FitsWorkspace {
     this.sliceOffsetLabelEl = this.el.querySelector('[data-slot="slice-offset-label"]')!;
     this.sliceOffsetSliderEl = this.el.querySelector('[data-slot="slice-offset-slider"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
+    this.bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
+    this.canvasStageEl = this.el.querySelector('[data-slot="canvas-stage"]')!;
     this.canvasEl = this.el.querySelector('[data-slot="fits-canvas"]')!;
     this.emptyStateEl = this.el.querySelector('[data-slot="fits-empty-state"]')!;
     this.emptyTitleEl = this.el.querySelector('[data-slot="fits-empty-title"]')!;
@@ -1364,12 +1450,13 @@ export class FitsWorkspace {
     });
 
     const headerEl = this.el.querySelector('.cgs-fits-header')!;
-    const bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
+    const bodyEl = this.bodyEl;
 
     headerEl.insertAdjacentElement('afterend', this.inspector.toolbarEl);
     bodyEl.appendChild(this.inspector.pvPanelEl);
     bodyEl.appendChild(this.inspector.drawerEl);
     this.el.appendChild(this.inspector.ds9OverlayEl);
+    this.syncBodyRailState();
 
     this.detachCanvas = this.inspector.attachCanvas(
       this.canvasEl,
@@ -1531,8 +1618,16 @@ export class FitsWorkspace {
           this.redrawCanvas();
         }
       });
+      this.ro.observe(this.canvasStageEl);
       this.ro.observe(this.canvasEl);
     }
+  }
+
+  private syncBodyRailState(): void {
+    if (!this.bodyEl || !this.inspector) return;
+    const drawerCollapsed = this.inspector.drawerEl?.classList?.contains('collapsed') ?? false;
+    const pvVisible = this.inspector.pvPanelEl?.classList?.contains('visible') ?? false;
+    this.bodyEl.classList.toggle('is-rail-collapsed', drawerCollapsed && !pvVisible);
   }
 
   toggleLiveSync(): void {
@@ -3881,6 +3976,7 @@ export class FitsWorkspace {
   }
 
   redrawCanvas(): void {
+    this.syncBodyRailState();
     const desc = this.getDisplayMap();
     if (!desc) {
       if (this.noMapText) this.drawNoMap(this.noMapText);
