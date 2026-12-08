@@ -1301,7 +1301,7 @@ export class FitsWorkspace {
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
         <div class="cgs-fits-canvas-stage" data-slot="canvas-stage">
-          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
+          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" tabindex="0" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
           <div class="cgs-fits-empty-state" data-slot="fits-empty-state" role="status" aria-live="polite" hidden>
             <div class="cgs-fits-empty-card">
               <p class="cgs-fits-empty-title" data-slot="fits-empty-title">No 2D map available</p>
@@ -1366,7 +1366,7 @@ export class FitsWorkspace {
       this.canvasEl,
       (w, h) => this.computeMapRect(w, h),
       undefined,
-      undefined,
+      () => this.canvasEl.focus?.({ preventScroll: true }),
       (w, h) => this.computeViewMapRectForCanvas(w, h),
     );
     this.detachViewport = this.attachViewportGestures();
@@ -2099,6 +2099,26 @@ export class FitsWorkspace {
     }
   }
 
+  /** Undo the last 2D aperture or region edit. */
+  undoAperture(): boolean {
+    return this.inspector.undoRegion();
+  }
+
+  /** Redo the last undone 2D aperture or region edit. */
+  redoAperture(): boolean {
+    return this.inspector.redoRegion();
+  }
+
+  /** Delete the currently selected 2D aperture or region. */
+  deleteSelectedAperture(): boolean {
+    return this.inspector.deleteActiveRegion();
+  }
+
+  /** Clear all drawn 2D apertures and regions (undoable). */
+  clearApertures(): void {
+    this.inspector.clearRegions();
+  }
+
   loadDs9RegionsText(text: string, label: string): boolean {
     if (this.destroyed) return false;
     const imported = this.inspector.importDs9Text(text, { notify: false });
@@ -2268,6 +2288,7 @@ export class FitsWorkspace {
 
     const onPointerDown = (ev: PointerEvent) => {
       if (!this.currentMap) return;
+      if (ev.defaultPrevented || this.inspector.isInteractingWithRegion()) return;
       const { rect, x, y } = getLocalPos(ev);
       if (rect.width <= 0 || rect.height <= 0) return;
       const mapRect = this.computeMapRect(rect.width, rect.height);

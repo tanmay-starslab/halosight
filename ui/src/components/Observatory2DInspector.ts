@@ -5,6 +5,20 @@ import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSyn
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
+import { isTerminalShortcutTarget } from '../lib/shortcutKeys';
+import {
+  ApertureHistory,
+  cloneRegion,
+  cloneRegions,
+  hitTestApertureRegions,
+  matchApertureShortcut,
+  resizeRegion,
+  translateRegion,
+  type ApertureHitMode,
+  type ApertureSnapshot,
+  type Region2D,
+  type Region2DMeta,
+} from '../lib/apertureHistory';
 import {
   FrameBlinkController,
   MAX_DS9_INPUT_CHARS,
@@ -87,19 +101,7 @@ export type InspectorToolMode =
   | 'polygon'
   | 'slit';
 
-export interface Region2DMeta {
-  label?: string;
-  color?: string;
-  exclude?: boolean;
-}
-
-export type Region2D =
-  | ({ kind: 'circle'; cx: number; cy: number; r: number } & Region2DMeta)
-  | ({ kind: 'annulus'; cx: number; cy: number; r_inner: number; r_outer: number } & Region2DMeta)
-  | ({ kind: 'box'; cx: number; cy: number; width: number; height: number; angle_deg: number } & Region2DMeta)
-  | ({ kind: 'ellipse'; cx: number; cy: number; rx: number; ry: number; angle_deg: number } & Region2DMeta)
-  | ({ kind: 'polygon'; vertices: Array<[number, number]> } & Region2DMeta)
-  | ({ kind: 'slit'; x0: number; y0: number; x1: number; y1: number; width_px: number } & Region2DMeta);
+export type { Region2D, Region2DMeta } from '../lib/apertureHistory';
 
 export interface RadialProfilePoint {
   r_px: number;
@@ -473,6 +475,10 @@ export class Observatory2DInspector {
   private activeRegionIdx = -1;
   private draftRegion: Region2D | null = null;
   private polyDraftVerts: Array<[number, number]> = [];
+  private apertureHistory = new ApertureHistory();
+  private interactingWithRegion = false;
+  private attachedCanvasEl: HTMLCanvasElement | null = null;
+  private cancelActivePointerEdit: (() => void) | null = null;
 
   private hoverPix: { ix: number; iy: number; nx: number; ny: number } | null = null;
   private frozen = false;
@@ -509,6 +515,10 @@ export class Observatory2DInspector {
   private blinkBtnEl!: HTMLButtonElement;
   private blinkRateSelectEl!: HTMLSelectElement;
   private blinkMatchBtnEl!: HTMLButtonElement;
+  private undoBtnEl?: HTMLButtonElement;
+  private redoBtnEl?: HTMLButtonElement;
+  private clearBtnEl?: HTMLButtonElement;
+  private clearCountEl?: HTMLElement;
   private matchFrameScale = true;
   private ds9FileInputEl!: HTMLInputElement;
   private profMetaEl!: HTMLElement;
@@ -571,6 +581,7 @@ export class Observatory2DInspector {
 
     this.bindToolbarEvents();
     this.syncBlinkUi();
+    this.syncRegionHistoryUi();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver((entries) => {
@@ -616,7 +627,8 @@ export class Observatory2DInspector {
             target.tagName === 'TEXTAREA' ||
             target.tagName === 'SELECT' ||
             target.isContentEditable)) ||
-        isEditableKeyTarget(target)
+        isEditableKeyTarget(target) ||
+        isTerminalShortcutTarget(target)
       ) {
         return;
       }
@@ -627,6 +639,26 @@ export class Observatory2DInspector {
         Boolean(targetDialog && targetDialog !== hostDialog)
       ) {
         return;
+      }
+      const apertureAction = matchApertureShortcut(e);
+      if (apertureAction === 'undo') {
+        if (this.canUndoRegions()) {
+          e.preventDefault();
+          this.undoRegion();
+          return;
+        }
+      } else if (apertureAction === 'redo') {
+        if (this.canRedoRegions()) {
+          e.preventDefault();
+          this.redoRegion();
+          return;
+        }
+      } else if (apertureAction === 'delete') {
+        if (this.isCanvasFocusedForShortcut(target) && this.activeRegionIdx >= 0 && this.regions[this.activeRegionIdx]) {
+          e.preventDefault();
+          this.deleteActiveRegion();
+          return;
+        }
       }
       if (e.key === 'f' || e.key === 'F') {
         if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -955,16 +987,154 @@ export class Observatory2DInspector {
     this.opts.onRedraw();
   }
 
+  private ensureHistory(): ApertureHistory {
+    if (!this.apertureHistory) {
+      this.apertureHistory = new ApertureHistory();
+    }
+    return this.apertureHistory;
+  }
+
+  private isCanvasFocusedForShortcut(target: HTMLElement | null): boolean {
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (this.attachedCanvasEl) {
+      if (target === this.attachedCanvasEl || activeEl === this.attachedCanvasEl) {
+        return true;
+      }
+      const stage = this.attachedCanvasEl.closest<HTMLElement>('.cgs-fits-workspace, [data-slot="canvas-stage"]');
+      if (stage && ((target && stage.contains(target)) || (activeEl && stage.contains(activeEl)))) {
+        return true;
+      }
+    }
+    if (this.toolbarEl && ((target && this.toolbarEl.contains(target)) || (activeEl && this.toolbarEl.contains(activeEl)))) {
+      return true;
+    }
+    return false;
+  }
+
+  private syncRegionHistoryUi(): void {
+    const hist = this.ensureHistory();
+    const canUndo = hist.canUndo;
+    const canRedo = hist.canRedo;
+    const count = this.regions.length;
+    if (this.undoBtnEl) {
+      this.undoBtnEl.disabled = !canUndo;
+      this.undoBtnEl.setAttribute('aria-disabled', String(!canUndo));
+    }
+    if (this.redoBtnEl) {
+      this.redoBtnEl.disabled = !canRedo;
+      this.redoBtnEl.setAttribute('aria-disabled', String(!canRedo));
+    }
+    if (this.clearBtnEl) {
+      this.clearBtnEl.disabled = count === 0;
+      this.clearBtnEl.setAttribute('aria-disabled', String(count === 0));
+      this.clearBtnEl.setAttribute('aria-label', count > 0 ? `Clear ${count} drawn 2D regions` : 'Clear drawn 2D regions');
+    }
+    if (this.clearCountEl) {
+      this.clearCountEl.textContent = count > 0 ? `(${count})` : '';
+    }
+  }
+
+  private applyHistorySnapshot(snap: ApertureSnapshot): void {
+    this.cancelActivePointerEdit?.();
+    this.regions = cloneRegions(snap.regions);
+    this.activeRegionIdx = snap.activeIndex;
+    this.draftRegion = null;
+    this.polyDraftVerts = [];
+    const activeMap = this.opts.getActiveMap();
+    const active = this.activeRegionIdx >= 0 ? this.regions[this.activeRegionIdx] ?? null : null;
+    if (active) {
+      this.lastPhotometry = this.computeActivePhotometry(activeMap, active);
+      if (active.kind === 'ellipse') {
+        this.clearRegionStats('ELLIPSE | Region stats unavailable');
+      } else {
+        this.clearRegionStats();
+      }
+      this.renderStatsPanel();
+      if (active.kind !== 'ellipse') {
+        void this.fetchRegionStats(active);
+      }
+      if (active.kind === 'slit' && this.opts.enablePvSlit) {
+        void this.fetchPvSlice(active);
+      } else if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
+      }
+    } else {
+      this.clearRegionStats('Select Circle / Box / Annulus / Poly');
+      this.lastPhotometry = null;
+      if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
+      }
+      this.renderStatsPanel();
+    }
+    this.syncRegionHistoryUi();
+    this.opts.onRedraw();
+  }
+
+  getActiveRegionIndex(): number {
+    return this.activeRegionIdx;
+  }
+
+  setActiveRegionIndex(idx: number): void {
+    const nextIdx = idx >= 0 && idx < this.regions.length ? idx : -1;
+    if (nextIdx === this.activeRegionIdx) return;
+    this.activeRegionIdx = nextIdx;
+    const active = nextIdx >= 0 ? this.regions[nextIdx] : null;
+    this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), active);
+    this.renderStatsPanel();
+    this.opts.onRedraw();
+  }
+
+  canUndoRegions(): boolean {
+    return this.ensureHistory().canUndo;
+  }
+
+  canRedoRegions(): boolean {
+    return this.ensureHistory().canRedo;
+  }
+
+  isInteractingWithRegion(): boolean {
+    return this.interactingWithRegion;
+  }
+
+  undoRegion(): boolean {
+    const snap = this.ensureHistory().undo();
+    if (!snap) return false;
+    uisfx.play('click');
+    this.applyHistorySnapshot(snap);
+    return true;
+  }
+
+  redoRegion(): boolean {
+    const snap = this.ensureHistory().redo();
+    if (!snap) return false;
+    uisfx.play('click');
+    this.applyHistorySnapshot(snap);
+    return true;
+  }
+
+  deleteActiveRegion(): boolean {
+    if (this.activeRegionIdx < 0 || this.activeRegionIdx >= this.regions.length) {
+      return false;
+    }
+    const snap = this.ensureHistory().deleteAt(this.activeRegionIdx);
+    if (!snap) return false;
+    uisfx.play('click');
+    this.applyHistorySnapshot(snap);
+    return true;
+  }
+
   /** Programmatically add a region (useful for DS9 import, demos, or QA automation). */
   addRegion(region: Region2D): void {
     this.regions.push(region);
     this.activeRegionIdx = this.regions.length - 1;
+    this.ensureHistory().commit(this.regions, this.activeRegionIdx);
     this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), region);
     if (region.kind === 'ellipse') {
       this.clearRegionStats('ELLIPSE | Region stats unavailable');
     } else {
       this.clearRegionStats();
     }
+    this.syncRegionHistoryUi();
     this.renderStatsPanel();
     this.opts.onRedraw();
     if (region.kind !== 'ellipse') {
@@ -1022,13 +1192,19 @@ export class Observatory2DInspector {
   }
 
   clearRegions(): void {
+    this.cancelActivePointerEdit?.();
+    const hadRegions = this.regions.length > 0;
     this.regions = [];
     this.activeRegionIdx = -1;
     this.draftRegion = null;
     this.polyDraftVerts = [];
+    if (hadRegions) {
+      this.ensureHistory().commit([], -1);
+    }
     this.clearRegionStats('Select Circle / Box / Annulus / Poly');
     this.lastPhotometry = null;
     this.clearPvState({ hidePanel: true });
+    this.syncRegionHistoryUi();
     this.renderStatsPanel();
     this.opts.onRedraw();
   }
@@ -1112,11 +1288,19 @@ export class Observatory2DInspector {
   ): () => void {
     let dragging = false;
     let startPix: [number, number] | null = null;
+    let editDrag: {
+      index: number;
+      mode: ApertureHitMode;
+      startPix: [number, number];
+      originRegion: Region2D;
+      moved: boolean;
+    } | null = null;
+    this.attachedCanvasEl = canvas;
 
     const toNormAndPix = (
       ev: MouseEvent,
       clampToBounds = false,
-    ): { nx: number; ny: number; px: number; py: number } | null => {
+    ): { nx: number; ny: number; px: number; py: number; hitTolPx: number } | null => {
       const map = this.opts.getActiveMap();
       if (!map) return null;
       const rect = canvas.getBoundingClientRect();
@@ -1130,7 +1314,23 @@ export class Observatory2DInspector {
       const ny = Math.max(0, Math.min(1, (my - view.y) / Math.max(1e-9, view.h)));
       const px = nx * map.width;
       const py = map.yUp ? (1 - ny) * map.height : ny * map.height;
-      return { nx, ny, px, py };
+      const hitTolPx = Math.max(2.0, (8 / Math.max(1e-6, view.w)) * map.width);
+      return { nx, ny, px, py, hitTolPx };
+    };
+
+    const applyEditDragPosition = (
+      drag: NonNullable<typeof editDrag>,
+      px: number,
+      py: number,
+      map: Map2DDescriptor,
+    ): Region2D => {
+      const bounds = { width: map.width, height: map.height };
+      const next =
+        drag.mode === 'move'
+          ? translateRegion(drag.originRegion, px - drag.startPix[0], py - drag.startPix[1], bounds)
+          : resizeRegion(drag.originRegion, drag.mode, px, py, bounds);
+      this.regions[drag.index] = next;
+      return next;
     };
 
     const onPointerDown = (ev: PointerEvent) => {
@@ -1140,6 +1340,25 @@ export class Observatory2DInspector {
       if (!pt) return;
 
       if (this.tool === 'cursor') {
+        const hit = hitTestApertureRegions(this.regions, pt.px, pt.py, pt.hitTolPx, this.activeRegionIdx);
+        if (hit && this.regions[hit.index]) {
+          ev.preventDefault();
+          this.activeRegionIdx = hit.index;
+          editDrag = {
+            index: hit.index,
+            mode: hit.mode,
+            startPix: [pt.px, pt.py],
+            originRegion: cloneRegion(this.regions[hit.index]),
+            moved: false,
+          };
+          this.interactingWithRegion = true;
+          canvas.setPointerCapture?.(ev.pointerId);
+          canvas.style.cursor = hit.mode === 'move' ? 'grabbing' : 'ew-resize';
+          const map = this.opts.getActiveMap();
+          this.lastPhotometry = this.computeActivePhotometry(map, this.regions[hit.index]);
+          this.opts.onRedraw();
+          return;
+        }
         onCursorClick?.({ nx: pt.nx, ny: pt.ny });
         return;
       }
@@ -1161,6 +1380,7 @@ export class Observatory2DInspector {
       }
 
       dragging = true;
+      this.interactingWithRegion = true;
       startPix = [pt.px, pt.py];
       canvas.setPointerCapture?.(ev.pointerId);
       this.draftRegion = this.buildDragRegion(startPix, [pt.px, pt.py]);
@@ -1172,16 +1392,29 @@ export class Observatory2DInspector {
       const ev = pendingMoveEv;
       pendingMoveEv = null;
       if (!ev) return;
-      const pt = toNormAndPix(ev, dragging);
+      const pt = toNormAndPix(ev, dragging || editDrag !== null);
       if (pt) {
         this.setHoverNorm({ nx: pt.nx, ny: pt.ny });
       }
-      if (dragging && startPix && pt) {
+      if (editDrag && pt) {
+        const map = this.opts.getActiveMap();
+        if (map) {
+          const updated = applyEditDragPosition(editDrag, pt.px, pt.py, map);
+          editDrag.moved = true;
+          this.lastPhotometry = this.computeActivePhotometry(map, updated);
+          this.opts.onRedraw();
+        }
+      } else if (dragging && startPix && pt) {
         this.draftRegion = this.buildDragRegion(startPix, [pt.px, pt.py]);
         this.opts.onRedraw();
       } else if (this.tool === 'polygon' && this.polyDraftVerts.length > 0 && pt) {
         this.draftRegion = { kind: 'polygon', vertices: [...this.polyDraftVerts, [pt.px, pt.py]] };
         this.opts.onRedraw();
+      } else if (this.tool === 'cursor' && pt && this.regions.length > 0) {
+        const hoverHit = hitTestApertureRegions(this.regions, pt.px, pt.py, pt.hitTolPx, this.activeRegionIdx);
+        if (hoverHit) {
+          canvas.style.cursor = hoverHit.mode === 'move' ? 'grab' : 'ew-resize';
+        }
       }
     });
 
@@ -1190,11 +1423,64 @@ export class Observatory2DInspector {
       moveScheduler.schedule();
     };
 
+    const cancelEditSession = () => {
+      moveScheduler.cancel();
+      pendingMoveEv = null;
+      editDrag = null;
+      dragging = false;
+      startPix = null;
+      this.interactingWithRegion = false;
+      canvas.style.cursor = '';
+    };
+    this.cancelActivePointerEdit = cancelEditSession;
+
     const finishDrag = (ev: PointerEvent) => {
       moveScheduler.cancel();
       pendingMoveEv = null;
+      if (editDrag) {
+        const drag = editDrag;
+        editDrag = null;
+        this.interactingWithRegion = false;
+        canvas.style.cursor = '';
+        const map = this.opts.getActiveMap();
+        const pt = toNormAndPix(ev, true);
+        if (ev.type === 'pointerup' && pt && map) {
+          const pointerDelta = Math.hypot(pt.px - drag.startPix[0], pt.py - drag.startPix[1]);
+          if (drag.moved || pointerDelta >= 0.5) {
+            applyEditDragPosition(drag, pt.px, pt.py, map);
+          }
+        } else if (ev.type === 'pointercancel') {
+          this.regions[drag.index] = drag.originRegion;
+        }
+        const active = this.regions[drag.index] ?? null;
+        if (ev.type === 'pointerup') {
+          const committed = this.ensureHistory().commit(this.regions, this.activeRegionIdx);
+          if (committed) {
+            uisfx.play('select');
+          }
+        }
+        this.lastPhotometry = this.computeActivePhotometry(map, active);
+        if (active && active.kind === 'ellipse') {
+          this.clearRegionStats('ELLIPSE | Region stats unavailable');
+        } else {
+          this.clearRegionStats();
+        }
+        this.syncRegionHistoryUi();
+        this.renderStatsPanel();
+        this.opts.onRedraw();
+        if (active && active.kind !== 'ellipse') {
+          void this.fetchRegionStats(active);
+        }
+        if (active && active.kind === 'slit' && this.opts.enablePvSlit) {
+          void this.fetchPvSlice(active);
+        } else if (this.hasActiveOrPendingPv()) {
+          this.clearPvState({ hidePanel: true });
+        }
+        return;
+      }
       if (!dragging || !startPix) return;
       dragging = false;
+      this.interactingWithRegion = false;
       const pt = toNormAndPix(ev, true);
       const endPix: [number, number] = pt ? [pt.px, pt.py] : startPix;
       const dist = Math.hypot(endPix[0] - startPix[0], endPix[1] - startPix[1]);
@@ -1213,7 +1499,7 @@ export class Observatory2DInspector {
     const onPointerLeave = () => {
       moveScheduler.cancel();
       pendingMoveEv = null;
-      if (!dragging) {
+      if (!dragging && !editDrag) {
         this.hoverPix = null;
         this.redrawProfiler();
       }
@@ -1234,8 +1520,13 @@ export class Observatory2DInspector {
     canvas.addEventListener('dblclick', onDblClick);
 
     return () => {
-      moveScheduler.cancel();
-      pendingMoveEv = null;
+      cancelEditSession();
+      if (this.cancelActivePointerEdit === cancelEditSession) {
+        this.cancelActivePointerEdit = null;
+      }
+      if (this.attachedCanvasEl === canvas) {
+        this.attachedCanvasEl = null;
+      }
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', finishDrag);
@@ -1905,7 +2196,9 @@ export class Observatory2DInspector {
         <button type="button" class="obs2d-chip-btn" data-obs2d-blink-match aria-pressed="true" aria-label="Match scale limits across blink frames" data-tooltip="DS9 frame match: show every blink frame with frame A scale limits" style="display:none">Match</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
         ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
-        <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-tip-title="Clear Regions" data-tip="Clear all drawn 2D regions.">Clear</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-undo disabled aria-disabled="true" data-tip-title="Undo Aperture" data-tip="Undo the last aperture or region edit." data-tip-shortcut="Mod+Z">Undo</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-redo disabled aria-disabled="true" data-tip-title="Redo Aperture" data-tip="Redo the last undone aperture or region edit." data-tip-shortcut="Mod+Shift+Z">Redo</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-clear disabled aria-disabled="true" data-tip-title="Clear Regions" data-tip="Clear all drawn 2D apertures and regions."><span data-obs2d-clear-label>Clear</span><span class="obs2d-clear-count" data-obs2d-clear-count aria-hidden="true"></span></button>
       </div>
 
       <div class="obs2d-group">
@@ -1950,6 +2243,10 @@ export class Observatory2DInspector {
     this.blinkBtnEl = bar.querySelector('[data-obs2d-blink]')!;
     this.blinkRateSelectEl = bar.querySelector('[data-obs2d-blink-rate]')!;
     this.blinkMatchBtnEl = bar.querySelector('[data-obs2d-blink-match]')!;
+    this.undoBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-undo]') ?? undefined;
+    this.redoBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-redo]') ?? undefined;
+    this.clearBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-clear]') ?? undefined;
+    this.clearCountEl = bar.querySelector<HTMLElement>('[data-obs2d-clear-count]') ?? undefined;
     return bar;
   }
 
@@ -2191,7 +2488,16 @@ export class Observatory2DInspector {
       void this.exportActiveMapFits(exportFitsBtn);
     });
 
+    this.undoBtnEl?.addEventListener('click', () => {
+      this.undoRegion();
+    });
+
+    this.redoBtnEl?.addEventListener('click', () => {
+      this.redoRegion();
+    });
+
     this.toolbarEl.querySelector('[data-obs2d-clear]')?.addEventListener('click', () => {
+      if (this.regions.length === 0) return;
       uisfx.play('click');
       this.clearRegions();
     });
@@ -3438,6 +3744,8 @@ export class Observatory2DInspector {
     this.ds9FrameSelectEl.value = resolvedFrame;
     this.regions = imported;
     this.activeRegionIdx = imported.length - 1;
+    this.ensureHistory().commit(this.regions, this.activeRegionIdx);
+    this.syncRegionHistoryUi();
     const active = this.regions[this.activeRegionIdx];
     this.lastPhotometry = this.computeActivePhotometry(map, active);
     if (active && active.kind === 'ellipse') {
