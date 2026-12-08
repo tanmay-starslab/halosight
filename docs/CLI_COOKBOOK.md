@@ -132,6 +132,28 @@ cgs raycast --demo-cells 2000 --csv
 cgs raycast --demo-cells 2000 --latex
 ```
 
+### Hosted Option B Raycasting (`cgs raycast hosted`)
+Cast a live Rust `cgs-core` sightline against a hosted Hugging Face Option B (`.cgs1`) gas bundle (in-process via local confined SSD cache, or against a running `cgs serve` with `--url`). If no `.cgs1` bundle is published or cached for that galaxy, `cgs raycast hosted` prints honest `HostedRayCastUnavailable` diagnostics (including `fallback_reason` and `checked_urls`):
+
+```bash
+# Impact parameter b in kpc with ion filter and local-cache-only mode (no network)
+cgs raycast hosted \
+  --galaxy cgm-488530 \
+  --b-kpc 45 \
+  --ions HI,MgII,CIV,OVI \
+  --prefer-local \
+  --json
+
+# Custom 2-point sightline against a running cgs serve instance
+cgs raycast hosted \
+  --url http://127.0.0.1:8790 \
+  --object-id cgm-488530 \
+  --p0 -25,0,-150 \
+  --p1 25,0,150 \
+  --instrument COS-G130M \
+  --snr 30
+```
+
 ---
 
 ## 5. Monte Carlo Sightline Surveys & Radial Statistics
@@ -242,8 +264,9 @@ cgs volume --demo-cells 2000 --field Mach --resolution 16 --json
 ## 8. Scientific Backends, Managed Environments & Real-Tool Labs
 
 ```bash
-# Probe local Python/native scientific backends
+# Probe local Python/native scientific backends (--refresh bypasses cached probes via ?refresh=true)
 cgs backends --json
+cgs backends --refresh --json
 
 # Persist a per-toolkit execution mode override (auto | upstream | preview)
 cgs backends --set pyneb=preview --json
@@ -269,8 +292,9 @@ cgs labs inspect pyneb --json
 # List all 46 mounted Dual-Engine toolkits and upstream-capable slugs
 cgs toolkit list --json
 
-# Check availability/bridge status for a toolkit
+# Check availability/bridge status for a toolkit (--refresh appends ?refresh=true)
 cgs toolkit pyigm --status --json
+cgs toolkit pyigm --status --refresh --json
 
 # Run any toolkit with an inline JSON payload (or --payload @request.json)
 cgs toolkit grizli --payload '{"preset_id":"niriss_glass_z185"}' --json

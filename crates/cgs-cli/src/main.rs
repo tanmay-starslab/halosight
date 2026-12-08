@@ -192,7 +192,10 @@ enum Commands {
         json: bool,
     },
     /// Trace a single 3D sightline and print 16-ion column densities & equivalent widths.
+    /// Use `cgs raycast hosted ...` for live Rust Option B raycasting on hosted `.cgs1` gas bundles.
     Raycast {
+        #[command(subcommand)]
+        subcommand: Option<RaycastSubcommand>,
         #[arg(short, long, default_value = "demo-cgm")]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
@@ -1058,6 +1061,9 @@ struct ToolkitArgs {
     /// Query toolkit availability/bridge status instead of running the solver.
     #[arg(long, default_value_t = false, conflicts_with = "upstream")]
     status: bool,
+    /// Bypass cached toolkit status probes (?refresh=true; requires --status).
+    #[arg(long, default_value_t = false, requires = "status", conflicts_with = "upstream")]
+    refresh: bool,
     /// Invoke the real upstream solver endpoint (/api/toolkits/<slug>/upstream) for supported toolkits.
     #[arg(long, default_value_t = false, conflicts_with = "status")]
     upstream: bool,
@@ -1416,6 +1422,113 @@ enum LabsSubcommand {
         #[arg(long, default_value_t = false)]
         cancel: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum RaycastSubcommand {
+    /// Cast a live Rust cgs-core sightline on a hosted Option B (CGS1) gas bundle via POST /api/hosted/raycast.
+    Hosted(Box<HostedRaycastArgs>),
+}
+
+#[derive(clap::Args)]
+struct HostedRaycastArgs {
+    /// Hosted galaxy / object identifier (e.g., `cgm-488530` or `488530`).
+    #[arg(long, alias = "galaxy", default_value = "cgm-488530")]
+    object_id: String,
+    /// Optional hosted catalog base URL (must be under the server's allowed Hugging Face prefix).
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Optional explicit Option B `.cgs1` gas bundle URL (confined to the server's allowed Hugging Face prefix).
+    #[arg(long)]
+    bundle_url: Option<String>,
+    /// Optional base URL of a running `cgs serve` instance (e.g., http://127.0.0.1:8790).
+    /// When omitted, executes `POST /api/hosted/raycast` in-process.
+    #[arg(long)]
+    url: Option<String>,
+    /// Optional bearer token for authenticating `--url` requests (defaults to CGS_AUTH_TOKEN env var).
+    #[arg(long)]
+    token: Option<String>,
+    /// HTTP timeout in milliseconds for `--url` requests (100..=300000).
+    #[arg(
+        long,
+        default_value_t = 60_000,
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(100..=300_000)
+    )]
+    timeout_ms: u64,
+    /// Impact parameter b in kpc (converted to an exact two-point ray p0->p1; conflicts with --p0/--p1/--impact-b).
+    #[arg(
+        short = 'b',
+        long,
+        alias = "impact-b-kpc",
+        allow_negative_numbers = true,
+        conflicts_with_all = ["p0", "p1", "impact_b"]
+    )]
+    b_kpc: Option<f64>,
+    /// Normalized angular impact parameter fraction b / (box/2) forwarded directly as `impact_b` (conflicts with --p0/--p1/--b-kpc).
+    #[arg(
+        long,
+        allow_negative_numbers = true,
+        conflicts_with_all = ["p0", "p1", "b_kpc"]
+    )]
+    impact_b: Option<f64>,
+    /// Ray path length in kpc when using `--b-kpc` (default 400.0).
+    #[arg(long, default_value_t = 400.0, allow_negative_numbers = true)]
+    length_kpc: f64,
+    /// Sightline azimuth angle in degrees (used with `--b-kpc` or `--impact-b`).
+    #[arg(long, allow_negative_numbers = true)]
+    azimuth_deg: Option<f64>,
+    /// Sightline inclination angle in degrees (used with `--b-kpc` or `--impact-b`).
+    #[arg(long, allow_negative_numbers = true)]
+    inclination_deg: Option<f64>,
+    /// Custom 2-point sightline start x,y,z in kpc (requires --p1; conflicts with --b-kpc/--impact-b).
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        requires = "p1",
+        conflicts_with_all = ["b_kpc", "impact_b"]
+    )]
+    p0: Option<String>,
+    /// Custom 2-point sightline end x,y,z in kpc (requires --p0; conflicts with --b-kpc/--impact-b).
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        requires = "p0",
+        conflicts_with_all = ["b_kpc", "impact_b"]
+    )]
+    p1: Option<String>,
+    /// Number of sample points along the ray (32..=2048).
+    #[arg(
+        long,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(32..=2048)
+    )]
+    num_samples: Option<usize>,
+    /// Optional atlas scale hint (CGM, ICM, IGM, ISM).
+    #[arg(long)]
+    scale: Option<String>,
+    /// Optional comma-separated ion filter (e.g., `HI,MgII,CIV,OVI`).
+    #[arg(long)]
+    ions: Option<String>,
+    /// Optional instrument preset shorthand (e.g., `COS-G130M`, `STIS-E140M`, `HIRES`, `XRISM-Resolve`).
+    #[arg(long)]
+    instrument: Option<String>,
+    /// Optional continuum S/N per resolution element override.
+    #[arg(long, allow_negative_numbers = true)]
+    snr: Option<f64>,
+    /// CLOUDY ionization model grid (`c17-fg11` or `c23-fg20`).
+    #[arg(long)]
+    model: Option<String>,
+    /// H I neutral-fraction source (`snapshot` or `cloudy`).
+    #[arg(long, value_parser = ["snapshot", "cloudy"])]
+    hi_model: Option<String>,
+    /// Disable SPICE absorption-component extraction (enabled by default).
+    #[arg(long, default_value_t = false)]
+    no_absorbers: bool,
+    /// Consult only the local confined SSD cache without making network requests.
+    #[arg(long, default_value_t = false)]
+    prefer_local: bool,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 fn escape_latex(input: &str) -> String {
@@ -2369,7 +2482,6 @@ impl Cli {
             Commands::Serve { .. } | Commands::Completions { .. } => false,
             Commands::Bench { json, .. }
             | Commands::BuildIndex { json, .. }
-            | Commands::Raycast { json, .. }
             | Commands::RadialStats { json, .. }
             | Commands::Grizli { json, .. }
             | Commands::Halox { json, .. }
@@ -2399,6 +2511,15 @@ impl Cli {
             Commands::Orchestrator(args) => args.json,
             Commands::Envs(args) => args.json,
             Commands::Labs(args) => args.json,
+            Commands::Raycast {
+                subcommand, json, ..
+            } => {
+                *json
+                    || matches!(
+                        subcommand,
+                        Some(RaycastSubcommand::Hosted(args)) if args.json
+                    )
+            }
         }
     }
 }
@@ -3878,6 +3999,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
 
         Commands::Raycast {
+            subcommand,
             snapshot,
             demo_cells,
             origin,
@@ -3901,6 +4023,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             latex,
             csv,
         } => {
+            if let Some(RaycastSubcommand::Hosted(mut ray_args)) = subcommand {
+                ray_args.json = ray_args.json || json;
+                return run_hosted_raycast_command(*ray_args).await;
+            }
             let ResolvedRaycastGeometry {
                 origin_kpc,
                 direction: dir,
@@ -6049,6 +6175,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let ToolkitArgs {
                 slug,
                 status,
+                refresh,
                 upstream,
                 payload,
                 json,
@@ -6098,8 +6225,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             };
             let state = local_app_state();
             let (code, body) = if status {
-                let subpath = toolkit_status_subpath(&norm);
-                invoke_local_api_json(state, "GET", &format!("/api/toolkits/{norm}/{subpath}"), None)
+                let uri = build_toolkit_status_uri(&norm, refresh);
+                invoke_local_api_json(state, "GET", &uri, None)
                     .await
                     .map_err(CliError::Runtime)?
             } else if upstream {
@@ -7235,6 +7362,493 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
         println!("Engine:    {engine} v{version}");
         println!("Models:    c17-fg11, c23-fg20 ({} ions)", ALL_IONS.len());
         println!("Cache dir: {}", cache_dir.display());
+    }
+    Ok(())
+}
+
+fn build_toolkit_status_uri(norm_slug: &str, refresh: bool) -> String {
+    let subpath = toolkit_status_subpath(norm_slug);
+    if refresh {
+        format!("/api/toolkits/{norm_slug}/{subpath}?refresh=true")
+    } else {
+        format!("/api/toolkits/{norm_slug}/{subpath}")
+    }
+}
+
+fn hosted_endpoints_from_b_kpc(
+    b_kpc: f64,
+    length_kpc: f64,
+    azimuth_deg: f64,
+    inclination_deg: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let phi = azimuth_deg.to_radians();
+    let theta = inclination_deg.to_radians();
+    let dx = theta.sin() * phi.cos();
+    let dy = theta.cos();
+    let dz = theta.sin() * phi.sin();
+
+    let (rx, ry, rz) = if dy.abs() > 0.9 {
+        (1.0, 0.0, 0.0)
+    } else {
+        (0.0, 1.0, 0.0)
+    };
+    let mut px = dy * rz - dz * ry;
+    let mut py = dz * rx - dx * rz;
+    let mut pz = dx * ry - dy * rx;
+    let plen = (px * px + py * py + pz * pz).sqrt().max(1e-9);
+    px /= plen;
+    py /= plen;
+    pz /= plen;
+
+    let half_len = 0.5 * length_kpc;
+    let p0 = [
+        px * b_kpc - dx * half_len,
+        py * b_kpc - dy * half_len,
+        pz * b_kpc - dz * half_len,
+    ];
+    let p1 = [
+        px * b_kpc + dx * half_len,
+        py * b_kpc + dy * half_len,
+        pz * b_kpc + dz * half_len,
+    ];
+    (p0, p1)
+}
+
+fn resolve_hosted_raycast_endpoint(raw_url: &str) -> Result<String, CliError> {
+    let trimmed = raw_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(CliError::Usage(format!(
+            "Invalid --url '{raw_url}': expected http:// or https:// URL"
+        )));
+    }
+    if trimmed.ends_with("/api/hosted/raycast") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{}/api/hosted/raycast", trimmed.trim_end_matches('/')))
+    }
+}
+
+fn build_hosted_raycast_request_body(args: &HostedRaycastArgs) -> Result<serde_json::Value, CliError> {
+    let object_id = args.object_id.trim();
+    if object_id.is_empty() {
+        return Err(CliError::Usage(
+            "Invalid --object-id: value must be non-empty".to_string(),
+        ));
+    }
+    if let Some(snr) = args.snr {
+        if !snr.is_finite() || snr < 0.0 {
+            return Err(CliError::Usage(format!(
+                "Invalid --snr {snr}: expected a finite non-negative number"
+            )));
+        }
+    }
+    if let Some(az) = args.azimuth_deg {
+        if !az.is_finite() {
+            return Err(CliError::Usage(format!(
+                "Invalid --azimuth-deg {az}: expected a finite number"
+            )));
+        }
+    }
+    if let Some(inc) = args.inclination_deg {
+        if !inc.is_finite() {
+            return Err(CliError::Usage(format!(
+                "Invalid --inclination-deg {inc}: expected a finite number"
+            )));
+        }
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "object_id".to_string(),
+        serde_json::Value::String(object_id.to_string()),
+    );
+
+    if let Some(ref raw) = args.base_url {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage(
+                "Invalid --base-url: value must be non-empty".to_string(),
+            ));
+        }
+        map.insert(
+            "base_url".to_string(),
+            serde_json::Value::String(trimmed.to_string()),
+        );
+    }
+    if let Some(ref raw) = args.bundle_url {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage(
+                "Invalid --bundle-url: value must be non-empty".to_string(),
+            ));
+        }
+        map.insert(
+            "bundle_url".to_string(),
+            serde_json::Value::String(trimmed.to_string()),
+        );
+    }
+
+    match (&args.p0, &args.p1) {
+        (Some(p0_raw), Some(p1_raw)) => {
+            let p0 = parse_vec3(p0_raw)
+                .map_err(|e| CliError::Usage(format!("Invalid --p0: {e}")))?;
+            let p1 = parse_vec3(p1_raw)
+                .map_err(|e| CliError::Usage(format!("Invalid --p1: {e}")))?;
+            let len = ((p1[0] - p0[0]).powi(2)
+                + (p1[1] - p0[1]).powi(2)
+                + (p1[2] - p0[2]).powi(2))
+            .sqrt();
+            if !len.is_finite() || len <= 1e-6 {
+                return Err(CliError::Usage(
+                    "Invalid --p0/--p1: endpoints must define a non-zero ray segment".to_string(),
+                ));
+            }
+            map.insert("p0".to_string(), serde_json::json!(p0));
+            map.insert("p1".to_string(), serde_json::json!(p1));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(CliError::Usage(
+                "Both --p0 and --p1 must be provided together".to_string(),
+            ));
+        }
+        (None, None) => {
+            if let Some(b_kpc) = args.b_kpc {
+                if !b_kpc.is_finite() || b_kpc < 0.0 {
+                    return Err(CliError::Usage(format!(
+                        "Invalid --b-kpc {b_kpc}: expected a finite non-negative number"
+                    )));
+                }
+                if !args.length_kpc.is_finite() || args.length_kpc <= 0.0 {
+                    return Err(CliError::Usage(format!(
+                        "Invalid --length-kpc {}: expected a finite positive number",
+                        args.length_kpc
+                    )));
+                }
+                let (p0, p1) = hosted_endpoints_from_b_kpc(
+                    b_kpc,
+                    args.length_kpc,
+                    args.azimuth_deg.unwrap_or(0.0),
+                    args.inclination_deg.unwrap_or(60.0),
+                );
+                map.insert("p0".to_string(), serde_json::json!(p0));
+                map.insert("p1".to_string(), serde_json::json!(p1));
+            } else {
+                if let Some(impact_b) = args.impact_b {
+                    if !impact_b.is_finite() || impact_b < 0.0 {
+                        return Err(CliError::Usage(format!(
+                            "Invalid --impact-b {impact_b}: expected a finite non-negative number"
+                        )));
+                    }
+                    map.insert("impact_b".to_string(), serde_json::json!(impact_b));
+                }
+                if let Some(az) = args.azimuth_deg {
+                    map.insert("azimuth_deg".to_string(), serde_json::json!(az));
+                }
+                if let Some(inc) = args.inclination_deg {
+                    map.insert("inclination_deg".to_string(), serde_json::json!(inc));
+                }
+            }
+        }
+    }
+
+    if let Some(n) = args.num_samples {
+        map.insert("num_samples".to_string(), serde_json::json!(n));
+    }
+    if let Some(ref scale) = args.scale {
+        let trimmed = scale.trim();
+        if !trimmed.is_empty() {
+            map.insert(
+                "scale".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    if let Some(ref raw_ions) = args.ions {
+        let ions: Vec<String> = raw_ions
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if ions.is_empty() {
+            return Err(CliError::Usage(
+                "Invalid --ions: provide at least one ion name (e.g., HI,MgII,CIV,OVI)"
+                    .to_string(),
+            ));
+        }
+        map.insert("ions".to_string(), serde_json::json!(ions));
+    }
+    if let Some(ref inst) = args.instrument {
+        let trimmed = inst.trim();
+        if !trimmed.is_empty() {
+            map.insert(
+                "instrument".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    if let Some(snr) = args.snr {
+        map.insert("snr".to_string(), serde_json::json!(snr));
+    }
+    if let Some(ref model) = args.model {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            map.insert(
+                "model".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    if let Some(ref hi_model) = args.hi_model {
+        map.insert(
+            "hi_model".to_string(),
+            serde_json::Value::String(hi_model.clone()),
+        );
+    }
+    if args.no_absorbers {
+        map.insert(
+            "include_absorbers".to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    if args.prefer_local {
+        map.insert("prefer_local".to_string(), serde_json::Value::Bool(true));
+    }
+
+    Ok(serde_json::Value::Object(map))
+}
+
+fn is_hosted_raycast_unavailable(body: &serde_json::Value) -> bool {
+    body.get("available").and_then(|v| v.as_bool()) == Some(false)
+        || body.get("source").and_then(|v| v.as_str()) == Some("hosted_option_b_unavailable")
+}
+
+fn format_hosted_raycast_summary(body: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let object_id = body
+        .get("object_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+
+    if is_hosted_raycast_unavailable(body) {
+        let reason = body
+            .get("fallback_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("No Option B CGS1 gas bundle is available for this object.");
+        let error = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unavailable");
+        let _ = writeln!(out, "Hosted Option B Raycast Unavailable: {object_id}");
+        let _ = writeln!(out, "Reason:  {reason}");
+        let _ = writeln!(out, "Detail:  {error}");
+        if let Some(note) = body.get("oracle_note").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "Oracle:  {note}");
+        }
+        if let Some(urls) = body.get("checked_urls").and_then(|v| v.as_array()) {
+            if !urls.is_empty() {
+                let _ = writeln!(out, "Checked URLs:");
+                for u in urls {
+                    if let Some(s) = u.as_str() {
+                        let _ = writeln!(out, "  - {s}");
+                    }
+                }
+            }
+        }
+        return out.trim_end().to_string();
+    }
+
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("hosted_option_b");
+    let cache_status = body
+        .get("cache_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let oracle_proxied = body
+        .get("oracle_proxied")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let bundle_url = body
+        .get("bundle_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let model_label = body
+        .get("model_label")
+        .and_then(|v| v.as_str())
+        .unwrap_or(model);
+    let hi_source = body
+        .get("hi_source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let num_cells = body
+        .get("num_cells_intersected")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_nh = body
+        .get("total_nh_cm2")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let log_nh_str = if total_nh.is_finite() && total_nh > 0.0 {
+        format!("{:.2}", total_nh.log10())
+    } else {
+        "---".to_string()
+    };
+    let raycast_ms = body
+        .get("raycast_ms")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let voigt_ms = body.get("voigt_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let total_ms = body.get("total_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+    let _ = writeln!(
+        out,
+        "Hosted Option B Raycast: {object_id} (source: {source}, cache: {cache_status}, oracle_proxied: {oracle_proxied})"
+    );
+    if !bundle_url.is_empty() {
+        let _ = writeln!(out, "Bundle:  {bundle_url}");
+    }
+    let _ = writeln!(
+        out,
+        "Model:   {model} ({model_label}) | HI: {hi_source} | Cells: {num_cells} | log10(N_H): {log_nh_str}"
+    );
+    let _ = writeln!(
+        out,
+        "Timing:  raycast {raycast_ms:.2} ms | voigt {voigt_ms:.2} ms | total {total_ms:.2} ms"
+    );
+
+    if let Some(spectra) = body.get("spectra").and_then(|v| v.as_array()) {
+        if !spectra.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{:<16} {:>12} {:>10} {:>11} {:>10}",
+                "Ion", "log N [cm-2]", "EW [mA]", "v_cen [km/s]", "dv90 [km/s]"
+            );
+            let _ = writeln!(out, "{}", "-".repeat(63));
+            for spec in spectra {
+                let label = spec
+                    .get("label")
+                    .or_else(|| spec.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let log_n = spec
+                    .get("log10_n_cm2")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "---".to_string());
+                let kin = spec.get("kinematics");
+                let ew_ma = kin
+                    .and_then(|k| k.get("ew_ma"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let v_cen = kin
+                    .and_then(|k| k.get("v_centroid_kms"))
+                    .or_else(|| spec.get("v_centroid_kms"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let dv90 = kin
+                    .and_then(|k| k.get("dv90_kms"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let _ = writeln!(
+                    out,
+                    "{label:<16} {log_n:>12} {ew_ma:>10.1} {v_cen:>11.1} {dv90:>10.1}"
+                );
+            }
+        }
+    }
+
+    if let Some(absorbers) = body.get("absorbers").and_then(|v| v.as_array()) {
+        let _ = writeln!(out, "\nSPICE absorbers: {}", absorbers.len());
+    }
+    if let Some(anomalies) = body.get("anomalies").and_then(|v| v.as_array()) {
+        if !anomalies.is_empty() {
+            let _ = writeln!(out, "Anomalies: {}", anomalies.len());
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), CliError> {
+    let json = ray_args.json;
+    let req_body = build_hosted_raycast_request_body(&ray_args)?;
+    let (status_code, body) = if let Some(ref raw_url) = ray_args.url {
+        let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(ray_args.timeout_ms))
+            .build()
+            .map_err(|e| {
+                CliError::Runtime(format!("Failed to initialize HTTP client: {e}"))
+            })?;
+        let body_bytes = serde_json::to_vec(&req_body)?;
+        let mut req = client
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+        let auth_token = ray_args
+            .token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CGS_AUTH_TOKEN")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            });
+        if let Some(tok) = auth_token {
+            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+        }
+        let resp = req.send().await.map_err(|e| {
+            CliError::Runtime(format!("Hosted raycast request to '{endpoint}' failed: {e}"))
+        })?;
+        let code = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| {
+            CliError::Runtime(format!(
+                "Failed reading hosted raycast response from '{endpoint}': {e}"
+            ))
+        })?;
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            let preview = String::from_utf8_lossy(&bytes);
+            CliError::Runtime(format!(
+                "Invalid JSON response from '{endpoint}' (HTTP {code}): {e} ({})",
+                preview.trim()
+            ))
+        })?;
+        (code, parsed)
+    } else {
+        let state = local_app_state();
+        invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(req_body))
+            .await
+            .map_err(CliError::Runtime)?
+    };
+
+    if status_code >= 400 && !is_hosted_raycast_unavailable(&body) {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                format!("hosted raycast failed with HTTP {status_code}: {body}")
+            });
+        return Err(if status_code == 400 || status_code == 422 {
+            CliError::Usage(msg)
+        } else {
+            CliError::Runtime(msg)
+        });
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        println!("{}", format_hosted_raycast_summary(&body));
     }
     Ok(())
 }
@@ -10367,5 +10981,397 @@ mod tests {
             Cli::try_parse_from(["cgs", "toolkit", "pyigm", "--status", "--upstream"]).is_err(),
             "--status and --upstream must conflict"
         );
+    }
+
+    #[test]
+    fn test_toolkit_status_refresh_flag_and_uri() {
+        let cli = Cli::try_parse_from(["cgs", "toolkit", "pyigm", "--status", "--refresh", "--json"])
+            .expect("parse toolkit --status --refresh");
+        assert!(cli.wants_json());
+        match cli.command {
+            Commands::Toolkit(args) => {
+                assert_eq!(args.slug, "pyigm");
+                assert!(args.status);
+                assert!(args.refresh);
+            }
+            _ => panic!("expected Commands::Toolkit"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["cgs", "toolkit", "pyigm", "--refresh"]).is_err(),
+            "--refresh must require --status"
+        );
+        assert!(
+            Cli::try_parse_from(["cgs", "toolkit", "pyigm", "--upstream", "--refresh"]).is_err(),
+            "--refresh must conflict with --upstream"
+        );
+
+        assert_eq!(
+            build_toolkit_status_uri("pyigm", false),
+            "/api/toolkits/pyigm/status"
+        );
+        assert_eq!(
+            build_toolkit_status_uri("pyigm", true),
+            "/api/toolkits/pyigm/status?refresh=true"
+        );
+        assert_eq!(
+            build_toolkit_status_uri("galpy-gala", true),
+            "/api/toolkits/galpy-gala/status?refresh=true"
+        );
+    }
+
+    #[test]
+    fn test_hosted_raycast_cli_parsing_and_conflicts() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--base-url",
+            "https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main",
+            "-b",
+            "45.0",
+            "--ions",
+            "HI,MgII,OVI",
+            "--prefer-local",
+            "--json",
+        ])
+        .expect("parse raycast hosted with -b");
+        assert!(cli.wants_json());
+        match cli.command {
+            Commands::Raycast {
+                subcommand: Some(RaycastSubcommand::Hosted(ray)),
+                ..
+            } => {
+                assert_eq!(ray.object_id, "cgm-488530");
+                assert_eq!(ray.b_kpc, Some(45.0));
+                assert_eq!(ray.ions.as_deref(), Some("HI,MgII,OVI"));
+                assert!(ray.prefer_local);
+                assert!(ray.json);
+            }
+            _ => panic!("expected Commands::Raycast hosted subcommand"),
+        }
+
+        let cli_p0p1 = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--object-id",
+            "cgm-488530",
+            "--p0",
+            "-25,0,-150",
+            "--p1",
+            "25,0,150",
+            "--instrument",
+            "COS-G130M",
+            "--snr",
+            "25",
+            "--model",
+            "c23-fg20",
+            "--hi-model",
+            "cloudy",
+            "--no-absorbers",
+        ])
+        .expect("parse raycast hosted with --p0/--p1");
+        assert!(!cli_p0p1.wants_json());
+
+        assert!(
+            Cli::try_parse_from(["cgs", "raycast", "hosted", "--p0", "0,0,-100"]).is_err(),
+            "--p0 without --p1 must fail"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "cgs",
+                "raycast",
+                "hosted",
+                "--b-kpc",
+                "30",
+                "--p0",
+                "0,0,-100",
+                "--p1",
+                "0,0,100"
+            ])
+            .is_err(),
+            "--b-kpc must conflict with --p0/--p1"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "cgs",
+                "raycast",
+                "hosted",
+                "--b-kpc",
+                "30",
+                "--impact-b",
+                "0.25"
+            ])
+            .is_err(),
+            "--b-kpc must conflict with --impact-b"
+        );
+    }
+
+    #[test]
+    fn test_hosted_raycast_payload_serialization_and_validation() {
+        // 1. Impact parameter in kpc converts to exact p0->p1 segment with impact parameter b_kpc
+        let cli_b = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--b-kpc",
+            "35.0",
+            "--length-kpc",
+            "300.0",
+            "--azimuth-deg",
+            "30.0",
+            "--inclination-deg",
+            "60.0",
+            "--ions",
+            "HI, OVI , CIV",
+            "--prefer-local",
+            "--no-absorbers",
+        ])
+        .expect("parse");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli_b.command
+        else {
+            panic!("expected Raycast hosted");
+        };
+        let payload = build_hosted_raycast_request_body(&ray).expect("build payload");
+        assert_eq!(payload["object_id"], "cgm-488530");
+        assert_eq!(payload["ions"], serde_json::json!(["HI", "OVI", "CIV"]));
+        assert_eq!(payload["prefer_local"], true);
+        assert_eq!(payload["include_absorbers"], false);
+        assert!(payload.get("impact_b").is_none());
+
+        let p0: [f64; 3] = serde_json::from_value(payload["p0"].clone()).unwrap();
+        let p1: [f64; 3] = serde_json::from_value(payload["p1"].clone()).unwrap();
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dz = p1[2] - p0[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        assert!((len - 300.0).abs() < 1e-6, "length={len}");
+        let b_actual = ray_impact_parameter_kpc(p0, [dx / len, dy / len, dz / len], [0.0, 0.0, 0.0]);
+        assert!((b_actual - 35.0).abs() < 1e-6, "b_actual={b_actual}");
+
+        // 2. Normalized --impact-b forwards angular fields directly
+        let cli_frac = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--object-id",
+            "cgm-488530",
+            "--impact-b",
+            "0.4",
+            "--azimuth-deg",
+            "45",
+            "--inclination-deg",
+            "75",
+            "--instrument",
+            "COS-G130M",
+            "--snr",
+            "20",
+            "--model",
+            "c23-fg20",
+            "--hi-model",
+            "cloudy",
+        ])
+        .expect("parse frac");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray_frac)),
+            ..
+        } = cli_frac.command
+        else {
+            panic!("expected Raycast hosted");
+        };
+        let payload_frac = build_hosted_raycast_request_body(&ray_frac).expect("build frac payload");
+        assert_eq!(payload_frac["impact_b"], 0.4);
+        assert_eq!(payload_frac["azimuth_deg"], 45.0);
+        assert_eq!(payload_frac["inclination_deg"], 75.0);
+        assert_eq!(payload_frac["instrument"], "COS-G130M");
+        assert_eq!(payload_frac["snr"], 20.0);
+        assert_eq!(payload_frac["model"], "c23-fg20");
+        assert_eq!(payload_frac["hi_model"], "cloudy");
+        assert!(payload_frac.get("p0").is_none());
+
+        // 3. Validation errors
+        let bad_b =
+            Cli::try_parse_from(["cgs", "raycast", "hosted", "--b-kpc", "-10.0"]).unwrap();
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(rb)),
+            ..
+        } = bad_b.command
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            build_hosted_raycast_request_body(&rb),
+            Err(CliError::Usage(_))
+        ));
+
+        let bad_ions =
+            Cli::try_parse_from(["cgs", "raycast", "hosted", "--ions", " , "]).unwrap();
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ri)),
+            ..
+        } = bad_ions.command
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            build_hosted_raycast_request_body(&ri),
+            Err(CliError::Usage(_))
+        ));
+
+        let bad_seg = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--p0",
+            "10,20,30",
+            "--p1",
+            "10,20,30",
+        ])
+        .unwrap();
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(rs)),
+            ..
+        } = bad_seg.command
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            build_hosted_raycast_request_body(&rs),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn test_hosted_raycast_endpoint_resolution() {
+        assert_eq!(
+            resolve_hosted_raycast_endpoint("http://127.0.0.1:8790").unwrap(),
+            "http://127.0.0.1:8790/api/hosted/raycast"
+        );
+        assert_eq!(
+            resolve_hosted_raycast_endpoint("https://api.example.org/").unwrap(),
+            "https://api.example.org/api/hosted/raycast"
+        );
+        assert_eq!(
+            resolve_hosted_raycast_endpoint("http://127.0.0.1:8790/api/hosted/raycast").unwrap(),
+            "http://127.0.0.1:8790/api/hosted/raycast"
+        );
+        assert!(matches!(
+            resolve_hosted_raycast_endpoint("ftp://example.org"),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn test_hosted_raycast_summary_formatting_success_and_unavailable() {
+        let ok_body = serde_json::json!({
+            "available": true,
+            "source": "hosted_option_b",
+            "object_id": "cgm-488530",
+            "bundle_url": "https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/gas.cgs1",
+            "cache_status": "disk_hit",
+            "oracle_proxied": false,
+            "model": "c23-fg20",
+            "model_label": "CLOUDY c23.01 / FG20",
+            "hi_source": "snapshot_xHI",
+            "num_cells_intersected": 42,
+            "total_nh_cm2": 1.0e20,
+            "raycast_ms": 1.25,
+            "voigt_ms": 2.50,
+            "total_ms": 3.75,
+            "spectra": [
+                {
+                    "label": "O VI 1032",
+                    "log10_n_cm2": 14.32,
+                    "v_centroid_kms": -12.4,
+                    "kinematics": {
+                        "ew_ma": 185.6,
+                        "v_centroid_kms": -12.4,
+                        "dv90_kms": 94.2
+                    }
+                }
+            ],
+            "absorbers": [
+                { "ion": "OVI", "log10_n_cm2": 14.32 }
+            ]
+        });
+        assert!(!is_hosted_raycast_unavailable(&ok_body));
+        let ok_summary = format_hosted_raycast_summary(&ok_body);
+        assert!(ok_summary.contains("Hosted Option B Raycast: cgm-488530"));
+        assert!(ok_summary.contains("cache: disk_hit"));
+        assert!(ok_summary.contains("log10(N_H): 20.00"));
+        assert!(ok_summary.contains("O VI 1032"));
+        assert!(ok_summary.contains("14.32"));
+        assert!(ok_summary.contains("SPICE absorbers: 1"));
+
+        let unavail_body = serde_json::json!({
+            "available": false,
+            "source": "hosted_option_b_unavailable",
+            "object_id": "cgm-999999",
+            "fallback_reason": "No Option B CGS1 gas bundle is published on Hugging Face yet for cgm-999999.",
+            "checked_urls": [
+                "https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/999999/gas.cgs1"
+            ],
+            "oracle_note": "Oracle upstream disabled",
+            "error": "cache miss with prefer_local=true"
+        });
+        assert!(is_hosted_raycast_unavailable(&unavail_body));
+        let unavail_summary = format_hosted_raycast_summary(&unavail_body);
+        assert!(unavail_summary.contains("Hosted Option B Raycast Unavailable: cgm-999999"));
+        assert!(unavail_summary.contains("No Option B CGS1 gas bundle"));
+        assert!(unavail_summary.contains("Oracle:  Oracle upstream disabled"));
+        assert!(unavail_summary.contains("999999/gas.cgs1"));
+    }
+
+    #[tokio::test]
+    async fn test_hosted_raycast_in_process_unavailable_with_prefer_local() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-cli-hosted-unavail-{}-{nanos}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist".to_string(), tmp.join("cache"));
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-uncached-999999",
+            "--b-kpc",
+            "40.0",
+            "--ions",
+            "HI,OVI",
+            "--prefer-local",
+            "--json",
+        ])
+        .expect("parse");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli.command
+        else {
+            panic!()
+        };
+        let payload = build_hosted_raycast_request_body(&ray).expect("payload");
+        let (code, body) =
+            invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(payload))
+                .await
+                .expect("in-process hosted raycast");
+        assert!(code == 404 || code == 503, "unexpected HTTP {code}: {body}");
+        assert!(is_hosted_raycast_unavailable(&body), "body={body}");
+        assert_eq!(body["available"], false);
+        assert_eq!(body["source"], "hosted_option_b_unavailable");
+        assert_eq!(body["object_id"], "cgm-uncached-999999");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
