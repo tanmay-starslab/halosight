@@ -612,14 +612,24 @@ pub fn analytical_beta_model_compton_y(
     beta: f64,
     kt_kev: f64,
 ) -> f64 {
-    if ne0_cm3 <= 0.0 || rc_kpc <= 0.0 || kt_kev <= 0.0 || beta <= 0.34 {
+    if !r_proj_kpc.is_finite()
+        || !ne0_cm3.is_finite()
+        || !rc_kpc.is_finite()
+        || !beta.is_finite()
+        || !kt_kev.is_finite()
+        || ne0_cm3 <= 0.0
+        || rc_kpc <= 0.0
+        || kt_kev <= 0.0
+        || beta <= 0.34
+    {
         return 0.0;
     }
     let rc_cm = rc_kpc * XRISM_KPC_TO_CM;
     let gamma_ratio = (ln_gamma(1.5 * beta - 0.5) - ln_gamma(1.5 * beta)).exp();
     let y0 = (XRISM_SIGMA_T_CM2 * kt_kev / XRISM_ME_KEV) * ne0_cm3 * rc_cm * PI.sqrt() * gamma_ratio;
     let x = r_proj_kpc / rc_kpc;
-    y0 * (1.0 + x * x).powf(0.5 - 1.5 * beta)
+    let y = y0 * (1.0 + x * x).powf(0.5 - 1.5 * beta);
+    if y.is_finite() && y >= 0.0 { y } else { 0.0 }
 }
 
 /// Planck constant $h$ in CGS [erg s].
@@ -707,7 +717,13 @@ pub fn tsz_spectral_distortion_gx_rel(x: f64, kt_kev: f64) -> f64 {
         + (11.0 / 30.0) * x5
         + s2 * (-(434.0 / 5.0) + (658.0 / 5.0) * x_coth - (242.0 / 5.0) * x2 + (143.0 / 30.0) * x3)
         + s4 * (-(44.0 / 5.0) + (187.0 / 60.0) * x_coth);
-    y0 + theta * y1 + theta * theta * y2
+    let res = y0 + theta * y1 + theta * theta * y2;
+    if res.is_finite() {
+        res
+    } else {
+        // Fallback to non-relativistic Wien limit when x^5 overflows in Itoh+98 expansion
+        y0
+    }
 }
 
 /// Relativistic thermal SZ CMB temperature shift
@@ -769,6 +785,9 @@ where
     FnNe: Fn(f64) -> f64,
     FnT: Fn(f64) -> f64,
 {
+    if !r_proj_kpc.is_finite() || !scale_kpc.is_finite() {
+        return 0.0;
+    }
     let a = r_proj_kpc.hypot(scale_kpc).max(1.0);
     // Two-segment midpoint rule over u in [0, 12] (96 steps, fine core resolution) and
     // u in [12, 180] (96 steps, smooth exponential tail) using symmetric LOS -> factor 2.
@@ -807,6 +826,9 @@ where
     FnNe: Fn(f64) -> f64,
     FnT: Fn(f64) -> f64,
 {
+    if !r_proj_kpc.is_finite() || !scale_kpc.is_finite() {
+        return (0.0, 0.0, 0.0);
+    }
     let a = r_proj_kpc.hypot(scale_kpc).max(1.0);
     let table = los_quad_table();
     let r_proj2 = r_proj_kpc * r_proj_kpc;
@@ -844,22 +866,31 @@ where
 /// $P_{\rm NT}/P_{\rm tot} = \frac{\mu m_p \sigma_{\rm turb}^2}{k_B T + \mu m_p \sigma_{\rm turb}^2}$.
 #[inline]
 pub fn non_thermal_pressure_fraction(kt_kev: f64, sigma_turb_kms: f64) -> f64 {
-    if kt_kev <= 0.0 {
+    if !kt_kev.is_finite() || kt_kev <= 0.0 || !sigma_turb_kms.is_finite() {
         return 0.0;
     }
     let v_over_c = sigma_turb_kms / XRISM_C_KMS;
     let p_nt_equiv_kev = XRISM_MU_ICM * XRISM_MP_KEV * v_over_c * v_over_c;
-    (p_nt_equiv_kev / (kt_kev + p_nt_equiv_kev)).clamp(0.0, 0.999)
+    if !p_nt_equiv_kev.is_finite() {
+        return 0.999;
+    }
+    let frac = p_nt_equiv_kev / (kt_kev + p_nt_equiv_kev);
+    if frac.is_finite() {
+        frac.clamp(0.0, 0.999)
+    } else {
+        0.999
+    }
 }
 
 /// Adiabatic ICM sound speed $c_s = \sqrt{\gamma k_B T / (\mu m_p)}$ [km/s] with $\gamma = 5/3$.
 #[inline]
 pub fn icm_sound_speed_kms(kt_kev: f64) -> f64 {
-    if kt_kev <= 0.0 {
+    if !kt_kev.is_finite() || kt_kev <= 0.0 {
         return 0.0;
     }
     let gamma = 5.0 / 3.0;
-    XRISM_C_KMS * (gamma * kt_kev / (XRISM_MU_ICM * XRISM_MP_KEV)).sqrt()
+    let cs = XRISM_C_KMS * (gamma * kt_kev / (XRISM_MU_ICM * XRISM_MP_KEV)).sqrt();
+    if cs.is_finite() { cs } else { 0.0 }
 }
 
 /// Compute hydrostatic equilibrium mass profile $M_{\rm HSE}(r)$ [$M_\odot$] from arbitrary

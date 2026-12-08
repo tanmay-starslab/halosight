@@ -62,7 +62,8 @@ pub const MACQUART_BETA: f64 = 3.0;
 /// Dimensionless Hubble expansion rate $E(z) = H(z) / H_0$ for flat Planck18 $\Lambda$CDM.
 #[inline]
 pub fn planck18_ez(z: f64) -> f64 {
-    let zp1 = 1.0 + z.max(0.0);
+    let z_eff = if z.is_finite() { z.max(0.0) } else { 0.0 };
+    let zp1 = 1.0 + z_eff;
     (PLANCK18_OMEGA_M * zp1 * zp1 * zp1 + PLANCK18_OMEGA_L).sqrt()
 }
 
@@ -84,6 +85,9 @@ pub fn mean_cosmic_ne0_cm3() -> f64 {
 /// near $z \approx 3.0$.
 #[inline]
 pub fn chi_e_of_z(z: f64) -> f64 {
+    if !z.is_finite() {
+        return CHI_E_LOWZ;
+    }
     let x_h = 0.75;
     let y_he = 0.25;
     // He II -> He III fraction transitions smoothly around z = 3.0 (width dz = 0.5)
@@ -1090,12 +1094,26 @@ pub fn scattering_timescale_ms(sm_kpc_m20_3: f64, freq_ghz: f64, z_lens: f64) ->
     if sm_kpc_m20_3 <= 0.0 || !sm_kpc_m20_3.is_finite() {
         return 0.0;
     }
-    let nu = freq_ghz.max(0.05);
-    let zp1 = (1.0 + z_lens.max(0.0)).powf(3.4);
+    let nu = if freq_ghz.is_finite() {
+        freq_ghz.max(0.05)
+    } else {
+        0.05
+    };
+    let z_eff = if z_lens.is_finite() {
+        z_lens.max(0.0)
+    } else {
+        0.0
+    };
+    let zp1 = (1.0 + z_eff).powf(3.4);
     // Cordes & Lazio / Macquart & Koay (2013) normalization:
     // SM_eff = 10^-3 kpc m^-20/3 -> tau_sc(1 GHz) ~ 0.14 ms for extragalactic CGM leverage
     let a_tau = 560.0; // ms at SM = 1 kpc m^-20/3, nu = 1 GHz
-    a_tau * sm_kpc_m20_3.powf(1.2) * nu.powf(-4.4) / zp1
+    let tau = a_tau * sm_kpc_m20_3.powf(1.2) * nu.powf(-4.4) / zp1;
+    if tau.is_finite() && tau >= 0.0 {
+        tau
+    } else {
+        0.0
+    }
 }
 
 /// Convert emission measure $\mathrm{EM} = \int n_e^2\,dl$ [$\mathrm{pc\,cm^{-6}}$] and turbulent
@@ -1112,7 +1130,16 @@ pub fn scattering_timescale_ms(sm_kpc_m20_3: f64, freq_ghz: f64, z_lens: f64) ->
 #[inline]
 pub fn emission_measure_to_sm(em_pc_cm6: f64, fluct_f_tilde: f64) -> f64 {
     const SM_EM_CONVERSION_KPC_M20_3: f64 = 1.836_193_415_414_591e-3;
-    SM_EM_CONVERSION_KPC_M20_3 * fluct_f_tilde.max(1.0e-6) * em_pc_cm6.max(0.0)
+    if !em_pc_cm6.is_finite() || em_pc_cm6 <= 0.0 {
+        return 0.0;
+    }
+    let f_eff = if fluct_f_tilde.is_finite() {
+        fluct_f_tilde.max(1.0e-6)
+    } else {
+        1.0e-6
+    };
+    let sm = SM_EM_CONVERSION_KPC_M20_3 * f_eff * em_pc_cm6;
+    if sm.is_finite() && sm >= 0.0 { sm } else { 0.0 }
 }
 
 /// A single radial impact-parameter bin of a halo DM / RM / scattering profile.
@@ -1149,16 +1176,21 @@ pub fn integrate_spherical_los<F>(rho_kpc: f64, r_max_kpc: f64, ne_fn: F) -> (f6
 where
     F: Fn(f64) -> f64,
 {
-    if rho_kpc >= r_max_kpc || r_max_kpc <= 0.0 {
+    if !rho_kpc.is_finite()
+        || !r_max_kpc.is_finite()
+        || r_max_kpc <= 0.0
+        || rho_kpc.abs() >= r_max_kpc
+    {
         return (0.0, 0.0);
     }
-    let rho_sq = rho_kpc * rho_kpc;
+    let rho_abs = rho_kpc.abs();
+    let rho_sq = rho_abs * rho_abs;
     let l_max = (r_max_kpc * r_max_kpc - rho_sq).max(0.0).sqrt();
-    if l_max <= 0.0 {
+    if !l_max.is_finite() || l_max <= 0.0 {
         return (0.0, 0.0);
     }
     // Split into inner core [0, l_split] and outer [l_split, l_max] for steep NFW accuracy
-    let l_split = (0.35 * rho_kpc.max(1.0)).min(0.5 * l_max);
+    let l_split = (0.35 * rho_abs.max(1.0)).min(0.5 * l_max);
     let simpson = |a: f64, b: f64, n: usize| -> (f64, f64) {
         if b <= a {
             return (0.0, 0.0);
@@ -1166,8 +1198,14 @@ where
         let h = (b - a) / (n as f64);
         let eval = |l: f64| -> (f64, f64) {
             let r = (rho_sq + l * l).sqrt();
-            let ne = ne_fn(r).max(0.0);
-            (ne, ne * ne)
+            let raw = ne_fn(r);
+            let ne = if raw.is_finite() && raw > 0.0 {
+                raw
+            } else {
+                0.0
+            };
+            let ne2 = ne * ne;
+            (ne, if ne2.is_finite() { ne2 } else { 0.0 })
         };
         let (f0_dm, f0_em) = eval(a);
         let (fn_dm, fn_em) = eval(b);
@@ -1219,7 +1257,8 @@ pub fn compute_analytical_halo_curve(
     let c200_over_r200 = c200 / r200c_kpc.max(1.0e-3);
     let inv_zp1 = 1.0 / zp1;
     let inv_zp1_sq = inv_zp1 * inv_zp1;
-    let tau_pref = 560.0 * freq_ghz.max(0.05).powf(-4.4) * (inv_zp1_sq * inv_zp1);
+    // Kolmogorov scattering redshift scaling: tau_obs = (1+z) * tau_rest((1+z)*nu) ~ nu^-4.4 * (1+z)^-3.4
+    let tau_pref = 560.0 * freq_ghz.max(0.05).powf(-4.4) * zp1.powf(-3.4);
 
     let ne_at_r = |r_kpc: f64| -> f64 {
         if r_kpc > r_max_kpc {
@@ -1318,13 +1357,24 @@ fn raytrace_single_chord_with_scratch(
     n_steps: usize,
     neighbors: &mut Vec<(usize, f32)>,
 ) -> ChordFrbIntegral {
-    if snapshot.is_empty() || length_kpc <= 0.0 || n_steps == 0 {
+    if snapshot.is_empty()
+        || !length_kpc.is_finite()
+        || length_kpc <= 0.0
+        || n_steps == 0
+        || !origin_kpc.iter().all(|v| v.is_finite())
+        || !dir_unit.iter().all(|v| v.is_finite())
+    {
         return ChordFrbIntegral::default();
     }
     let has_b = snapshot.has_bfield();
     let ds_kpc = length_kpc / (n_steps as f64);
     let ds_pc = ds_kpc * 1000.0;
-    let zp1 = 1.0 + snapshot.meta.redshift.max(0.0);
+    let z_eff = if snapshot.meta.redshift.is_finite() {
+        snapshot.meta.redshift.max(0.0)
+    } else {
+        0.0
+    };
+    let zp1 = 1.0 + z_eff;
     let rvir_quarter = (snapshot.meta.rvir_kpc as f32) * 0.25;
 
     let mut dm_sum = 0.0_f64;
@@ -1386,7 +1436,7 @@ fn raytrace_single_chord_with_scratch(
         }
         dm_sum += ne;
         em_sum += ne * ne;
-        if has_b {
+        if has_b && b_par.is_finite() {
             rm_sum += ne * b_par;
         }
     }
