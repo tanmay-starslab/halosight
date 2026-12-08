@@ -11,6 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type GalDynTabId = 'orbit' | 'gaia' | 'rotation' | 'catalog';
 export type GalDynPresetId =
   | 'gd1_stream'
@@ -377,7 +378,7 @@ export class GalacticDynamicsModal {
           <div class="gal-dyn-header-controls">
             <label class="gal-dyn-select-wrap" data-tip-title="Gaia DR3 Progenitor Preset" data-tip="Switch across 5 calibrated Milky Way streams, globular clusters, mergers, and the Solar orbit.">
               <span class="gal-dyn-ctrl-label">Preset</span>
-              <select class="gal-dyn-select" data-slot="preset-select" aria-label="Gaia DR3 Progenitor Preset">
+              <select class="gal-dyn-select" data-slot="preset-select" data-cursor="pointer" aria-label="Gaia DR3 Progenitor Preset">
                 <option value="gd1_stream">GD-1 Retrograde Cold Stream</option>
                 <option value="palomar5_stream">Palomar 5 Globular Cluster Stream</option>
                 <option value="sgr_dwarf">Sagittarius Dwarf Polar Stream</option>
@@ -385,26 +386,26 @@ export class GalacticDynamicsModal {
                 <option value="solar_orbit">Sun Thin-Disk Epicyclic Orbit</option>
               </select>
             </label>
-            <button type="button" class="gal-dyn-btn" data-action="export-csv" data-tip-title="Export Orbit CSV" data-tip="Download RFC-4180 CSV with 6D Galactocentric orbit trajectory and energy diagnostics.">CSV</button>
-            <button type="button" class="gal-dyn-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing orbital elements and 12 Gaia DR3 halo benchmarks.">ApJ TeX</button>
-            <button type="button" class="gal-dyn-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX entries for Bovy 2015, McMillan 2017, Miyamoto-Nagai 1975, Hernquist 1990, NFW 1996, Yoshida 1990, Fardal+15, Helmi+18, Price-Whelan &amp; Bonaca 2018, Eilers+19, and Gaia DR3.">BibTeX</button>
-            <button type="button" class="gal-dyn-close-btn" data-action="close" aria-label="Close Galactic Dynamics Studio">
+            <button type="button" class="gal-dyn-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Orbit CSV" data-tip="Download RFC-4180 CSV with 6D Galactocentric orbit trajectory and energy diagnostics.">CSV</button>
+            <button type="button" class="gal-dyn-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing orbital elements and 12 Gaia DR3 halo benchmarks.">ApJ TeX</button>
+            <button type="button" class="gal-dyn-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX entries for Bovy 2015, McMillan 2017, Miyamoto-Nagai 1975, Hernquist 1990, NFW 1996, Yoshida 1990, Fardal+15, Helmi+18, Price-Whelan &amp; Bonaca 2018, Eilers+19, and Gaia DR3.">BibTeX</button>
+            <button type="button" class="gal-dyn-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Galactic Dynamics Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="gal-dyn-tabs" role="tablist" aria-label="Galactic Dynamics Views">
-          <button type="button" class="gal-dyn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="orbit">
+          <button type="button" class="gal-dyn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="orbit" data-cursor="pointer">
             1. 3D Galactocentric Orbit &amp; Tidal Stream
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="gaia">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="gaia" data-cursor="pointer">
             2. Gaia DR3 (<i>E</i>, <i>L</i><sub>z</sub>) &amp; Toomre Plane
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rotation">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rotation" data-cursor="pointer">
             3. Rotation Curve <i>v</i><sub>c</sub>(<i>R</i>) &amp; Action-Angles
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog" data-cursor="pointer">
             4. Halo Catalog &amp; Symplectic Diagnostics
           </button>
         </nav>
@@ -473,15 +474,15 @@ export class GalacticDynamicsModal {
 
             <div class="gal-dyn-section-head">Chart Overlays</div>
             <div class="gal-dyn-toggles">
-              <label class="gal-dyn-check">
+              <label class="gal-dyn-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="stream" checked />
                 <span>Leading &amp; Trailing Tidal Stream Stars</span>
               </label>
-              <label class="gal-dyn-check">
+              <label class="gal-dyn-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="solar" checked />
                 <span>Solar Circle (<i>R</i><sub>0</sub> = 8.2 kpc) &amp; Disk</span>
               </label>
-              <label class="gal-dyn-check">
+              <label class="gal-dyn-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="benchmarks" checked />
                 <span>12 Gaia DR3 Benchmarks &amp; Eilers+19</span>
               </label>
@@ -497,7 +498,7 @@ export class GalacticDynamicsModal {
           </aside>
 
           <main class="gal-dyn-main">
-            <section class="gal-dyn-kpi-strip" data-slot="kpi-strip" aria-label="Orbital Integrals and Action-Angle Metrics"></section>
+            <section class="gal-dyn-kpi-strip" data-slot="kpi-strip" aria-label="Orbital Integrals and Action-Angle Metrics">${this.buildKpiSkeletonHtml()}</section>
 
             <!-- Tab 1: 3D Galactocentric Orbit & Tidal Stream -->
             <section class="gal-dyn-panel active" data-panel="orbit">
@@ -508,7 +509,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-xy">Fardal+15 Spray</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas role="img" class="gal-dyn-canvas" data-canvas="xy" aria-label="Galactic Dynamics xy plot"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="xy" data-cursor="crosshair" aria-label="Galactic Dynamics xy plot"></canvas>
                   </div>
                 </div>
 
@@ -518,7 +519,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-rz">Rosette Envelope</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas role="img" class="gal-dyn-canvas" data-canvas="rz" aria-label="Galactic Dynamics rz plot"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="rz" data-cursor="crosshair" aria-label="Galactic Dynamics rz plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -533,7 +534,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-lindblad">12 Benchmarks</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas role="img" class="gal-dyn-canvas" data-canvas="lindblad" aria-label="Galactic Dynamics lindblad plot"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="lindblad" data-cursor="crosshair" aria-label="Galactic Dynamics lindblad plot"></canvas>
                   </div>
                 </div>
 
@@ -543,7 +544,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-toomre">Disk vs. Halo</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas role="img" class="gal-dyn-canvas" data-canvas="toomre" aria-label="Galactic Dynamics toomre plot"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="toomre" data-cursor="crosshair" aria-label="Galactic Dynamics toomre plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -558,7 +559,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-rot">MWPotential</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas role="img" class="gal-dyn-canvas" data-canvas="rot" aria-label="Galactic Dynamics rot plot"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="rot" data-cursor="crosshair" aria-label="Galactic Dynamics rot plot"></canvas>
                   </div>
                 </div>
 
@@ -568,7 +569,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-actions">Loop Integrals</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas role="img" class="gal-dyn-canvas" data-canvas="actions" aria-label="Galactic Dynamics actions plot"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="actions" data-cursor="crosshair" aria-label="Galactic Dynamics actions plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -582,7 +583,7 @@ export class GalacticDynamicsModal {
                   <span class="gal-dyn-badge mono" data-slot="badge-energy">Symplectic Verified</span>
                 </div>
                 <div class="gal-dyn-canvas-wrap gal-dyn-energy-wrap">
-                  <canvas role="img" class="gal-dyn-canvas" data-canvas="energy" aria-label="Galactic Dynamics energy plot"></canvas>
+                  <canvas role="img" class="gal-dyn-canvas" data-canvas="energy" data-cursor="crosshair" aria-label="Galactic Dynamics energy plot"></canvas>
                 </div>
               </div>
 
@@ -607,7 +608,7 @@ export class GalacticDynamicsModal {
                         <th><i>v</i><sub>&#8869;</sub> (km/s)</th>
                       </tr>
                     </thead>
-                    <tbody data-slot="bench-table-body"></tbody>
+                    <tbody data-slot="bench-table-body">${this.buildBenchmarkSkeletonRowHtml()}</tbody>
                   </table>
                 </div>
               </div>
@@ -853,6 +854,24 @@ export class GalacticDynamicsModal {
     };
   }
 
+  private buildKpiSkeletonHtml(): string {
+    return renderSkeletonCardStack({
+      label: 'Loading orbital integrals and action-angle metrics',
+      cards: [
+        { titleWidth: 52, lineWidths: [74, 48], compact: true },
+        { titleWidth: 48, lineWidths: [68, 44], compact: true },
+        { titleWidth: 56, lineWidths: [72, 46], compact: true },
+      ],
+    });
+  }
+
+  private buildBenchmarkSkeletonRowHtml(): string {
+    return `<tr><td colspan="10">${renderSkeletonLines({
+      label: 'Loading Gaia DR3 halo benchmarks',
+      widths: [72, 88, 64],
+    })}</td></tr>`;
+  }
+
   private async refreshAll(): Promise<void> {
     if (this.destroyed) return;
     this.pendingRefresh = false;
@@ -861,6 +880,10 @@ export class GalacticDynamicsModal {
     this.integrateAbortController = controller;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating…';
+    if (!this.data) {
+      this.kpiStripEl.innerHTML = this.buildKpiSkeletonHtml();
+      this.benchTableBodyEl.innerHTML = this.buildBenchmarkSkeletonRowHtml();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/galactic-dynamics/integrate`, {
         method: 'POST',
@@ -883,6 +906,10 @@ export class GalacticDynamicsModal {
       this.redrawActiveTab();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.benchTableBodyEl.innerHTML = '';
+      }
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Galactic Dynamics API Error', String(err));
     } finally {
@@ -1017,7 +1044,7 @@ export class GalacticDynamicsModal {
           : 'gal-dyn-bench-click';
         const lzClass = b.lz_kpc_kms < 0 ? 'gal-dyn-sig-cool' : 'gal-dyn-sig-good';
         return `
-          <tr class="${rowClass}" data-bench-id="${escapeHtml(b.id)}">
+          <tr class="${rowClass}" data-bench-id="${escapeHtml(b.id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(b.name)}</strong></td>
             <td>${escapeHtml(b.category)}</td>
             <td class="mono">${b.r_peri_kpc.toFixed(2)}</td>
