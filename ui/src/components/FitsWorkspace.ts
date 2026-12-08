@@ -16,7 +16,17 @@ import {
 } from '../api/client';
 import type { HostedSightlineEntry } from '../api/client';
 import { customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
-import { lut } from '../engine/colormaps';
+import {
+  COLORMAP_2D_CATEGORIES,
+  clampVminVmax,
+  colormap2DCssGradient,
+  computeDataRange,
+  computePercentileRange,
+  computeSymmetricMaxRange,
+  getColormap2DLut,
+  isColormap2DId,
+  type Colormap2DId,
+} from '../lib/colormaps2d';
 import {
   decompressGzipBuffer,
   isGzipBuffer,
@@ -391,8 +401,9 @@ export function paintStretchColorbarRamp(
   vLo: number,
   vHi: number,
   stretchCtx: StretchContext | null,
+  inverted = false,
 ): void {
-  const table = lut(cmapName);
+  const table = getColormap2DLut(cmapName, inverted);
   const denom = Math.max(1, cbH - 1);
   for (let i = 0; i < cbH; i++) {
     const frac = 1 - i / denom;
@@ -765,6 +776,218 @@ function ensureFitsWorkspaceStyles(): void {
       opacity: 0.72;
       transition: opacity 140ms ease;
     }
+    .cgs-fits-cmap-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-surface, #212121);
+      flex-shrink: 0;
+      max-width: 100%;
+      box-sizing: border-box;
+      font-family: var(--font-sans);
+    }
+    [data-theme='light'] .cgs-fits-cmap-bar {
+      background: var(--bg-surface, #ffffff);
+      border-bottom-color: var(--border-subtle);
+    }
+    .cgs-fits-cmap-group {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      min-width: 0;
+    }
+    .cgs-fits-cmap-picker {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .cgs-fits-cmap-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 26px;
+      min-width: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail, #171717);
+      color: var(--text-primary);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 110ms ease, border-color 110ms ease;
+    }
+    [data-theme='light'] .cgs-fits-cmap-trigger {
+      background: var(--bg-card, #f4f4f4);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.14));
+      color: var(--text-primary);
+    }
+    .cgs-fits-cmap-trigger:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong, rgba(255, 255, 255, 0.28));
+    }
+    .cgs-fits-cmap-swatch {
+      display: inline-block;
+      width: 44px;
+      height: 11px;
+      border-radius: 3px;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      flex-shrink: 0;
+    }
+    .cgs-fits-cmap-name {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+    }
+    .cgs-fits-cmap-caret {
+      font-size: 9px;
+      color: var(--text-secondary);
+      margin-left: 1px;
+    }
+    .cgs-fits-cmap-popover {
+      position: absolute;
+      top: calc(100% + 4px);
+      left: 0;
+      z-index: 60;
+      min-width: 236px;
+      max-width: min(320px, calc(100vw - 24px));
+      max-height: 320px;
+      overflow-y: auto;
+      padding: 6px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface, #1d1d1f);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    }
+    [data-theme='light'] .cgs-fits-cmap-popover {
+      background: var(--bg-surface, #ffffff);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.14));
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+    }
+    .cgs-fits-cmap-popover[hidden] {
+      display: none;
+    }
+    .cgs-fits-cmap-cat {
+      margin-bottom: 6px;
+    }
+    .cgs-fits-cmap-cat:last-child {
+      margin-bottom: 0;
+    }
+    .cgs-fits-cmap-cat-label {
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      padding: 2px 6px 4px;
+    }
+    .cgs-fits-cmap-opt {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      min-height: 26px;
+      padding: 3px 6px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 11px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 100ms ease, border-color 100ms ease;
+    }
+    .cgs-fits-cmap-opt:hover {
+      background: var(--bg-hover);
+    }
+    .cgs-fits-cmap-opt[aria-selected='true'] {
+      background: var(--bg-active, rgba(56, 189, 248, 0.14));
+      border-color: var(--accent-blue, #38bdf8);
+    }
+    .cgs-fits-cmap-opt .cgs-fits-cmap-swatch {
+      width: 64px;
+      height: 12px;
+    }
+    .cgs-fits-cmap-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 26px;
+      min-width: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail, #171717);
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+    }
+    [data-theme='light'] .cgs-fits-cmap-btn {
+      background: var(--bg-card, #f4f4f4);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.14));
+      color: var(--text-secondary);
+    }
+    .cgs-fits-cmap-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+    .cgs-fits-cmap-btn[aria-pressed='true'] {
+      color: var(--text-primary);
+      background: var(--bg-active, rgba(56, 189, 248, 0.16));
+      border-color: var(--accent-blue, #38bdf8);
+    }
+    .cgs-fits-scale-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .cgs-fits-scale-lbl {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .cgs-fits-num {
+      width: 72px;
+      min-height: 24px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail, #171717);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      box-sizing: border-box;
+    }
+    [data-theme='light'] .cgs-fits-num {
+      background: var(--bg-card, #f4f4f4);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.16));
+      color: var(--text-primary);
+    }
+    .cgs-fits-range {
+      width: 68px;
+      min-height: 24px;
+      accent-color: var(--accent-blue, #38bdf8);
+      cursor: pointer;
+    }
+    .cgs-fits-cmap-trigger:focus-visible,
+    .cgs-fits-cmap-opt:focus-visible,
+    .cgs-fits-cmap-btn:focus-visible,
+    .cgs-fits-num:focus-visible,
+    .cgs-fits-range:focus-visible {
+      outline: 2px solid var(--accent-blue, #38bdf8);
+      outline-offset: 1px;
+    }
     @media (max-width: 1320px) {
       .cgs-fits-header {
         padding: 5px 10px;
@@ -802,12 +1025,31 @@ function ensureFitsWorkspaceStyles(): void {
       .cgs-fits-canvas-stage {
         padding: 4px 6px;
       }
+      .cgs-fits-cmap-bar {
+        padding: 4px 8px;
+        gap: 4px 6px;
+      }
+      .cgs-fits-cmap-trigger,
+      .cgs-fits-cmap-btn {
+        min-height: 24px;
+        padding: 0 6px;
+        font-size: 10px;
+      }
+      .cgs-fits-num {
+        width: 62px;
+      }
+      .cgs-fits-range {
+        width: 54px;
+      }
     }
   
     @media (prefers-reduced-motion: reduce) {
       .cgs-fits-select,
       .cgs-fits-btn,
       .cgs-fits-sync-pill,
+      .cgs-fits-cmap-trigger,
+      .cgs-fits-cmap-opt,
+      .cgs-fits-cmap-btn,
       .cgs-fits-workspace.is-loading .cgs-fits-canvas {
         animation: none !important;
         transition: none !important;
@@ -955,6 +1197,23 @@ export class FitsWorkspace {
   private sliceOffsetLabelEl!: HTMLElement;
   private sliceOffsetSliderEl!: HTMLInputElement;
   private fileInputEl!: HTMLInputElement;
+  private cmapBarEl!: HTMLElement;
+  private cmapTriggerEl!: HTMLButtonElement;
+  private cmapTriggerSwatchEl!: HTMLElement;
+  private cmapTriggerLabelEl!: HTMLElement;
+  private cmapPopoverEl!: HTMLElement;
+  private cmapInvertBtnEl!: HTMLButtonElement;
+  private vminInputEl!: HTMLInputElement;
+  private vminSliderEl!: HTMLInputElement;
+  private vmaxInputEl!: HTMLInputElement;
+  private vmaxSliderEl!: HTMLInputElement;
+  private customColormap: Colormap2DId | null = null;
+  private cmapInverted = false;
+  private customLimits: [number, number] | null = null;
+  private sliderBounds: [number, number] = [0, 1];
+  private cmapPopoverOpen = false;
+  private lastSyncedCmapKey = '';
+  private detachCmapDocListeners: (() => void) | null = null;
   private ytMode: Volume2DDisplayMode = 'column';
   private ytModePinnedByUser = false;
   private sliceOffsetFrac = 0.5;
@@ -1049,7 +1308,10 @@ export class FitsWorkspace {
         this.blinkFrameIdx = frameIdx;
         this.updateHeaderMeta();
       },
-      onRedraw: () => this.redrawCanvas(),
+      onRedraw: () => {
+        this.redrawCanvas();
+        this.syncColorbarStudioUi();
+      },
       onToolChange: () => this.emitStatusChange(),
       onNotify: this.opts.onNotify,
     });
@@ -1096,10 +1358,14 @@ export class FitsWorkspace {
         return;
       }
 
+      if (changed.has('colorblindSafe') && st.colorblindSafe) {
+        this.customColormap = null;
+      }
       if (
         this.active &&
         (changed.has('theme') || changed.has('colorblindSafe') || changed.has('transfer'))
       ) {
+        this.syncColorbarStudioUi();
         this.redrawCanvas();
         this.inspector.redrawInspectorCanvases();
       }
@@ -1242,6 +1508,9 @@ export class FitsWorkspace {
     const bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
 
     headerEl.insertAdjacentElement('afterend', this.inspector.toolbarEl);
+    this.cmapBarEl = this.buildColorbarStudioBar();
+    this.inspector.toolbarEl.insertAdjacentElement('afterend', this.cmapBarEl);
+    this.syncColorbarStudioUi();
     bodyEl.appendChild(this.inspector.pvPanelEl);
     bodyEl.appendChild(this.inspector.drawerEl);
     this.el.appendChild(this.inspector.ds9OverlayEl);
@@ -1798,11 +2067,9 @@ export class FitsWorkspace {
       ctx.restore();
 
       // Quantitative colorbar with active colormap + min/max ticks + physical units
-      const cmapName = st.colorblindSafe
-        ? 'cividis'
-        : desc.diverging
-          ? 'coolwarm'
-          : st.transfer.colormap || 'inferno';
+      const activeCmap = this.resolveActiveColormap(desc);
+      const cmapName = activeCmap.name;
+      const cmapInverted = activeCmap.inverted;
       const cbX = mapRect.x + mapRect.w + 18;
       const cbW = 14;
       const cbY = mapRect.y;
@@ -1848,7 +2115,7 @@ export class FitsWorkspace {
         vHi = Number.isFinite(sctx.hi) && sctx.hi > vLo ? sctx.hi : rawHi;
         cbStretch = sctx;
       }
-      paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, cbStretch);
+      paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, cbStretch, cmapInverted);
       ctx.strokeStyle = axisStroke;
       ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
       const fmtCb = (v: number) =>
@@ -3110,6 +3377,9 @@ export class FitsWorkspace {
     if (this.currentMap && this.currentMapReal && this.currentMap.label !== next.label) {
       this.referenceMap = this.currentMap;
     }
+    if (!this.currentMap || this.currentMap.label !== next.label) {
+      this.customLimits = null;
+    }
     this.currentMap = next;
     // Callers set the data source first, so a procedural placeholder never becomes a blink reference.
     this.currentMapReal = this.syncCtrl.getSnapshot().dataSource !== 'procedural-fallback';
@@ -3241,13 +3511,14 @@ export class FitsWorkspace {
     unit: string,
     isLight: boolean,
     stretchCtx: StretchContext | null,
+    cmapInverted = false,
   ): void {
     const { colorbarBarRect, colorbarGroupRect, compact } = layout;
     const { x: cbX, y: cbY, w: cbW, h: cbH } = colorbarBarRect;
     if (cbH < 24 || cbW < 6 || typeof ctx.fillText !== 'function') return;
 
     ctx.save();
-    paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, stretchCtx);
+    paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, stretchCtx, cmapInverted);
 
     ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.28)' : 'rgba(255, 255, 255, 0.24)';
     ctx.lineWidth = 1;
@@ -3593,6 +3864,409 @@ export class FitsWorkspace {
     ctx.restore();
   }
 
+  private formatScaleInputVal(v: number): string {
+    if (!Number.isFinite(v)) return '0';
+    if (v === 0) return '0';
+    const abs = Math.abs(v);
+    if (abs >= 1e4 || abs < 1e-2) return v.toExponential(3);
+    if (abs >= 100) return v.toFixed(1);
+    return v.toFixed(3);
+  }
+
+  private resolveActiveColormap(desc: Map2DDescriptor | null): {
+    name: string;
+    inverted: boolean;
+    displayName: string;
+  } {
+    const st = store.get();
+    const base = this.customColormap
+      ? this.customColormap
+      : st.colorblindSafe
+        ? 'cividis'
+        : desc?.diverging
+          ? 'coolwarm'
+          : st.transfer.colormap || 'inferno';
+    return {
+      name: base,
+      inverted: this.cmapInverted,
+      displayName: this.cmapInverted ? `${base}_r` : base,
+    };
+  }
+
+  /** Programmatic API: set active 2D colormap (zero network round-trip). */
+  setColormap2D(id: Colormap2DId, inverted?: boolean): void {
+    if (!isColormap2DId(id)) return;
+    this.customColormap = id;
+    if (typeof inverted === 'boolean') this.cmapInverted = inverted;
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  /** Programmatic API: toggle or set colormap inversion (`_r`) (zero network round-trip). */
+  setColormapInverted(inverted: boolean): void {
+    this.cmapInverted = Boolean(inverted);
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  /** Programmatic API: read active 2D colormap state. */
+  getColormap2D(): { name: string; inverted: boolean; displayName: string } {
+    return this.resolveActiveColormap(this.getDisplayMap());
+  }
+
+  /** Programmatic API: set explicit `[vmin, vmax]` bounds (zero network round-trip). */
+  setVminVmax(vmin: number, vmax: number): void {
+    const desc = this.getDisplayMap();
+    const raw = desc ? computeDataRange(desc.values) : { min: 0, max: 1, finiteCount: 0 };
+    const clamped = clampVminVmax(vmin, vmax, raw.min, raw.max);
+    this.customLimits = clamped;
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  /** Programmatic API: read currently active `[vmin, vmax]` limits. */
+  getVminVmax(): [number, number] | null {
+    if (this.customLimits) return [this.customLimits[0], this.customLimits[1]];
+    if (this.rasterCache && Number.isFinite(this.rasterCache.stretchLo) && Number.isFinite(this.rasterCache.stretchHi)) {
+      return [this.rasterCache.stretchLo, this.rasterCache.stretchHi];
+    }
+    const desc = this.getDisplayMap();
+    if (!desc) return null;
+    const sctx = this.buildStretchContext(desc, null);
+    return [sctx.lo, sctx.hi];
+  }
+
+  /** Programmatic API: 1-click quick-scale presets (100% client-side, zero fetch). */
+  applyQuickScale(preset: 'auto_1_99' | 'minmax' | 'sym_max' | 'reset'): void {
+    const desc = this.getDisplayMap();
+    if (preset === 'reset') {
+      this.customLimits = null;
+      this.customColormap = null;
+      this.cmapInverted = false;
+      this.inspector.resetStretchControls('zscale', true);
+      this.syncColorbarStudioUi();
+      this.redrawCanvas();
+      return;
+    }
+    if (!desc) return;
+    if (preset === 'auto_1_99') {
+      this.customLimits = computePercentileRange(desc.values, 1, 99);
+    } else if (preset === 'minmax') {
+      const { min, max } = computeDataRange(desc.values);
+      this.customLimits = clampVminVmax(min, max, 0, 1);
+    } else if (preset === 'sym_max') {
+      this.customLimits = computeSymmetricMaxRange(desc.values);
+    }
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  private setCmapPopoverOpen(open: boolean): void {
+    this.cmapPopoverOpen = open;
+    if (this.cmapPopoverEl) this.cmapPopoverEl.hidden = !open;
+    if (this.cmapTriggerEl) this.cmapTriggerEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  private buildColorbarStudioBar(): HTMLElement {
+    const bar = document.createElement('div');
+    bar.className = 'cgs-fits-cmap-bar';
+    bar.dataset.slot = 'colorbar-studio';
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', '2D colormap and intensity scale controls');
+
+    const categoriesHtml = COLORMAP_2D_CATEGORIES.map((cat) => {
+      const optsHtml = cat.maps
+        .map(
+          (m) => `
+          <button
+            type="button"
+            class="cgs-fits-cmap-opt"
+            role="option"
+            aria-selected="false"
+            data-cmap-id="${m.id}"
+            data-tip="Apply ${m.label} colormap (${cat.label})"
+          >
+            <span class="cgs-fits-cmap-swatch" data-cmap-swatch="${m.id}" style="background:${colormap2DCssGradient(m.id, false)}"></span>
+            <span class="cgs-fits-cmap-name">${m.label}</span>
+          </button>`,
+        )
+        .join('');
+      return `
+        <div class="cgs-fits-cmap-cat" role="group" aria-label="${escapeHtml(cat.label)}">
+          <div class="cgs-fits-cmap-cat-label">${escapeHtml(cat.label)}</div>
+          ${optsHtml}
+        </div>`;
+    }).join('');
+
+    bar.innerHTML = `
+      <div class="cgs-fits-cmap-group">
+        <div class="cgs-fits-cmap-picker">
+          <button
+            type="button"
+            class="cgs-fits-cmap-trigger"
+            data-action="cmap-trigger"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            aria-label="Choose 2D colormap"
+            data-tip="Select publication-grade 2D colormap"
+          >
+            <span class="cgs-fits-cmap-swatch" data-slot="cmap-trigger-swatch"></span>
+            <span class="cgs-fits-cmap-name" data-slot="cmap-trigger-label">inferno</span>
+            <span class="cgs-fits-cmap-caret" aria-hidden="true">&#9662;</span>
+          </button>
+          <div
+            class="cgs-fits-cmap-popover"
+            data-slot="cmap-popover"
+            role="listbox"
+            aria-label="2D Colormap Library"
+            hidden
+          >
+            ${categoriesHtml}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="cmap-invert"
+          aria-pressed="false"
+          data-tip="Invert active colormap (_r)"
+        >Invert (_r)</button>
+      </div>
+
+      <div class="cgs-fits-cmap-group">
+        <label class="cgs-fits-scale-field" data-tip="Minimum value mapped to bottom of colorbar">
+          <span class="cgs-fits-scale-lbl">vmin</span>
+          <input
+            type="number"
+            class="cgs-fits-num"
+            data-slot="vmin-input"
+            step="any"
+            aria-label="Colorbar minimum value (vmin)"
+          />
+          <input
+            type="range"
+            class="cgs-fits-range"
+            data-slot="vmin-slider"
+            min="0"
+            max="1000"
+            step="1"
+            value="0"
+            aria-label="Colorbar minimum slider (vmin)"
+          />
+        </label>
+
+        <label class="cgs-fits-scale-field" data-tip="Maximum value mapped to top of colorbar">
+          <span class="cgs-fits-scale-lbl">vmax</span>
+          <input
+            type="number"
+            class="cgs-fits-num"
+            data-slot="vmax-input"
+            step="any"
+            aria-label="Colorbar maximum value (vmax)"
+          />
+          <input
+            type="range"
+            class="cgs-fits-range"
+            data-slot="vmax-slider"
+            min="0"
+            max="1000"
+            step="1"
+            value="1000"
+            aria-label="Colorbar maximum slider (vmax)"
+          />
+        </label>
+      </div>
+
+      <div class="cgs-fits-cmap-group">
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-auto-p1-99"
+          data-tip="Auto-scale vmin and vmax to 1st and 99th percentiles"
+        >Auto (1–99%)</button>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-minmax"
+          data-tip="Scale colorbar to full finite data min and max"
+        >Min–Max</button>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-sym"
+          data-tip="Symmetric scale around zero (ideal for velocity and residual maps)"
+        >Sym ±max</button>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-reset"
+          data-tip="Reset colormap, invert, stretch, bias, contrast, and vmin/vmax to defaults"
+        >Reset</button>
+      </div>
+    `;
+
+    this.cmapTriggerEl = bar.querySelector('[data-action="cmap-trigger"]')!;
+    this.cmapTriggerSwatchEl = bar.querySelector('[data-slot="cmap-trigger-swatch"]')!;
+    this.cmapTriggerLabelEl = bar.querySelector('[data-slot="cmap-trigger-label"]')!;
+    this.cmapPopoverEl = bar.querySelector('[data-slot="cmap-popover"]')!;
+    this.cmapInvertBtnEl = bar.querySelector('[data-action="cmap-invert"]')!;
+    this.vminInputEl = bar.querySelector('[data-slot="vmin-input"]')!;
+    this.vminSliderEl = bar.querySelector('[data-slot="vmin-slider"]')!;
+    this.vmaxInputEl = bar.querySelector('[data-slot="vmax-input"]')!;
+    this.vmaxSliderEl = bar.querySelector('[data-slot="vmax-slider"]')!;
+
+    this.cmapTriggerEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      uisfx.play('select');
+      this.setCmapPopoverOpen(!this.cmapPopoverOpen);
+    });
+
+    this.cmapPopoverEl.addEventListener('click', (e) => {
+      const opt = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cmap-id]');
+      const id = opt?.dataset.cmapId;
+      if (!id || !isColormap2DId(id)) return;
+      uisfx.play('select');
+      this.setCmapPopoverOpen(false);
+      this.setColormap2D(id);
+    });
+
+    this.cmapInvertBtnEl.addEventListener('click', () => {
+      uisfx.play('select');
+      this.setColormapInverted(!this.cmapInverted);
+    });
+
+    const onSliderChange = (which: 'vmin' | 'vmax'): void => {
+      const [sLo, sHi] = this.sliderBounds;
+      const span = Math.max(sHi - sLo, 1e-38);
+      let loVal = sLo + (Number(this.vminSliderEl.value) / 1000) * span;
+      let hiVal = sLo + (Number(this.vmaxSliderEl.value) / 1000) * span;
+      if (which === 'vmin' && loVal >= hiVal) {
+        hiVal = Math.min(sHi, loVal + span * 0.002);
+        if (loVal >= hiVal) loVal = Math.max(sLo, hiVal - span * 0.002);
+      } else if (which === 'vmax' && hiVal <= loVal) {
+        loVal = Math.max(sLo, hiVal - span * 0.002);
+        if (hiVal <= loVal) hiVal = Math.min(sHi, loVal + span * 0.002);
+      }
+      this.customLimits = clampVminVmax(loVal, hiVal, sLo, sHi);
+      this.vminInputEl.value = this.formatScaleInputVal(this.customLimits[0]);
+      this.vmaxInputEl.value = this.formatScaleInputVal(this.customLimits[1]);
+      this.redrawCanvas();
+    };
+
+    this.vminSliderEl.addEventListener('input', () => onSliderChange('vmin'));
+    this.vmaxSliderEl.addEventListener('input', () => onSliderChange('vmax'));
+
+    const onNumericCommit = (): void => {
+      const loRaw = Number(this.vminInputEl.value);
+      const hiRaw = Number(this.vmaxInputEl.value);
+      if (!Number.isFinite(loRaw) || !Number.isFinite(hiRaw)) return;
+      if (loRaw >= hiRaw) return;
+      this.setVminVmax(loRaw, hiRaw);
+    };
+
+    this.vminInputEl.addEventListener('change', onNumericCommit);
+    this.vmaxInputEl.addEventListener('change', onNumericCommit);
+    this.vminInputEl.addEventListener('input', onNumericCommit);
+    this.vmaxInputEl.addEventListener('input', onNumericCommit);
+
+    bar.querySelector('[data-action="scale-auto-p1-99"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('auto_1_99');
+    });
+    bar.querySelector('[data-action="scale-minmax"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('minmax');
+    });
+    bar.querySelector('[data-action="scale-sym"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('sym_max');
+    });
+    bar.querySelector('[data-action="scale-reset"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('reset');
+    });
+
+    const onDocClick = (e: MouseEvent): void => {
+      if (!this.cmapPopoverOpen) return;
+      if (!this.cmapPopoverEl.contains(e.target as Node) && !this.cmapTriggerEl.contains(e.target as Node)) {
+        this.setCmapPopoverOpen(false);
+      }
+    };
+    const onDocKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && this.cmapPopoverOpen) {
+        this.setCmapPopoverOpen(false);
+        this.cmapTriggerEl.focus();
+      }
+    };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onDocKeyDown);
+    this.detachCmapDocListeners = () => {
+      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+
+    return bar;
+  }
+
+  private syncColorbarStudioUi(): void {
+    if (!this.cmapTriggerEl) return;
+    const desc = this.getDisplayMap();
+    const active = this.resolveActiveColormap(desc);
+
+    const cmapSyncKey = `${active.name}|${active.inverted ? 'r' : 'n'}`;
+    if (cmapSyncKey !== this.lastSyncedCmapKey) {
+      this.lastSyncedCmapKey = cmapSyncKey;
+      this.cmapTriggerSwatchEl.style.background = colormap2DCssGradient(active.name, active.inverted);
+      this.cmapTriggerLabelEl.textContent = active.displayName;
+      this.cmapInvertBtnEl.setAttribute('aria-pressed', active.inverted ? 'true' : 'false');
+
+      this.cmapPopoverEl.querySelectorAll<HTMLButtonElement>('[data-cmap-id]').forEach((opt) => {
+        const id = opt.dataset.cmapId || '';
+        opt.setAttribute('aria-selected', id === active.name ? 'true' : 'false');
+        const sw = opt.querySelector<HTMLElement>('[data-cmap-swatch]');
+        if (sw) sw.style.background = colormap2DCssGradient(id, active.inverted);
+      });
+    }
+
+    if (!desc) return;
+    const raw = computeDataRange(desc.values);
+    const activeLo = this.customLimits
+      ? this.customLimits[0]
+      : this.rasterCache?.map === desc
+        ? this.rasterCache.stretchLo
+        : raw.min;
+    const activeHi = this.customLimits
+      ? this.customLimits[1]
+      : this.rasterCache?.map === desc
+        ? this.rasterCache.stretchHi
+        : raw.max;
+
+    const [safeLo, safeHi] = clampVminVmax(activeLo, activeHi, raw.min, raw.max);
+    let sLo = Math.min(raw.min, safeLo);
+    let sHi = Math.max(raw.max, safeHi);
+    if (desc.diverging) {
+      const m = Math.max(Math.abs(sLo), Math.abs(sHi));
+      if (m > 0) {
+        sLo = Math.min(sLo, -m);
+        sHi = Math.max(sHi, m);
+      }
+    }
+    this.sliderBounds = clampVminVmax(sLo, sHi, safeLo, safeHi);
+    const span = Math.max(this.sliderBounds[1] - this.sliderBounds[0], 1e-38);
+
+    const loPos = Math.max(0, Math.min(1000, Math.round(((safeLo - this.sliderBounds[0]) / span) * 1000)));
+    const hiPos = Math.max(0, Math.min(1000, Math.round(((safeHi - this.sliderBounds[0]) / span) * 1000)));
+    this.vminSliderEl.value = String(loPos);
+    this.vmaxSliderEl.value = String(hiPos);
+
+    if (document.activeElement !== this.vminInputEl) {
+      this.vminInputEl.value = this.formatScaleInputVal(safeLo);
+    }
+    if (document.activeElement !== this.vmaxInputEl) {
+      this.vmaxInputEl.value = this.formatScaleInputVal(safeHi);
+    }
+  }
+
   private buildStretchContext(
     desc: Map2DDescriptor,
     lockedLimits: readonly [number, number] | null,
@@ -3610,6 +4284,7 @@ export class FitsWorkspace {
       lo = 0;
       hi = 1;
     }
+    const effectiveLocked = lockedLimits ?? this.customLimits;
     return prepareStretchContext(
       values,
       lo,
@@ -3619,7 +4294,7 @@ export class FitsWorkspace {
       false,
       this.inspector.getContrast(),
       this.inspector.getBias(),
-      lockedLimits,
+      effectiveLocked,
     );
   }
 
@@ -3668,13 +4343,12 @@ export class FitsWorkspace {
       const hudLayout = computeFitsCanvasHudLayout(cssW, cssH, width / Math.max(1, height));
       const mapRect = hudLayout.mapRect;
 
-      const cmapName = st.colorblindSafe
-        ? 'cividis'
-        : desc.diverging
-          ? 'coolwarm'
-          : st.transfer.colormap || 'inferno';
+      const activeCmap = this.resolveActiveColormap(desc);
+      const cmapName = activeCmap.name;
+      const cmapInverted = activeCmap.inverted;
       const locked = this.getBlinkMatchedLimits(desc);
-      const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}|${locked ? locked.join(',') : ''}`;
+      const effectiveLimits = locked ?? this.customLimits;
+      const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}|${cmapInverted ? 'r' : 'n'}|${effectiveLimits ? effectiveLimits.join(',') : ''}`;
 
       let offscreen: HTMLCanvasElement | null = null;
       if (
@@ -3686,7 +4360,7 @@ export class FitsWorkspace {
       } else {
         const sctx = this.buildStretchContext(desc, locked);
 
-        const table = lut(cmapName);
+        const table = getColormap2DLut(cmapName, cmapInverted);
 
         const nextCanvas = document.createElement('canvas');
         nextCanvas.width = width;
@@ -3762,7 +4436,7 @@ export class FitsWorkspace {
           ) {
             fineCanvas = this.fineRasterCache.canvas;
           } else {
-            const table = lut(cmapName);
+            const table = getColormap2DLut(cmapName, cmapInverted);
             const fc = document.createElement('canvas');
             fc.width = fine.width;
             fc.height = fine.height;
@@ -3813,7 +4487,8 @@ export class FitsWorkspace {
       const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;
       const cbHi = this.rasterCache?.map === desc ? this.rasterCache.stretchHi : 1;
       const cbStretch = this.rasterCache?.map === desc ? this.rasterCache.stretchCtx : null;
-      this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight, cbStretch);
+      this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight, cbStretch, cmapInverted);
+      this.syncColorbarStudioUi();
       this.drawCanvasScalebar(ctx, hudLayout, desc, isLight);
       this.drawCanvasProvenanceBadge(ctx, hudLayout, this.getProvenanceBadgeText(desc), isLight);
     } finally {
@@ -3843,6 +4518,8 @@ export class FitsWorkspace {
     this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
+    this.detachCmapDocListeners?.();
+    this.detachCmapDocListeners = null;
     this.detachViewport?.();
     this.detachViewport = null;
     this.detachCanvas?.();

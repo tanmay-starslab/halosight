@@ -76,6 +76,7 @@ export type InspectorStretchMode =
   | 'log'
   | 'sqrt'
   | 'asinh'
+  | 'symlog'
   | 'zscale'
   | 'hist_eq';
 
@@ -210,6 +211,8 @@ export interface StretchContext {
   contrast: number;
   bias: number;
   histCdf: Float64Array | null;
+  /** True when explicit `[lo, hi]` bounds were locked by user `vmin`/`vmax` or DS9 frame match. */
+  customLimits?: boolean;
 }
 
 export interface Observatory2DInspectorOptions {
@@ -382,6 +385,7 @@ export function prepareStretchContext(
     contrast,
     bias,
     histCdf,
+    customLimits: locked,
   };
 }
 
@@ -395,9 +399,25 @@ export function evalStretchValue(ctx: StretchContext, val: number): number {
     const u = Math.max(0, Math.min(1, (val - ctx.lo) / span));
     const b = Math.min(ctx.histCdf.length - 1, Math.floor(u * ctx.histCdf.length));
     base = ctx.histCdf[b];
+  } else if (ctx.mode === 'symlog') {
+    const lo = ctx.diverging && !ctx.customLimits ? -Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38) : ctx.lo;
+    const hi = ctx.diverging && !ctx.customLimits ? Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38) : ctx.hi;
+    const scale = Math.max(Math.abs(lo), Math.abs(hi), 1e-38);
+    const linthresh = scale * 0.03;
+    const symlogFn = (x: number): number => Math.sign(x) * Math.log10(1 + Math.abs(x) / linthresh);
+    const clamped = Math.max(lo, Math.min(hi, val));
+    const fLo = symlogFn(lo);
+    const fHi = symlogFn(hi);
+    base = (symlogFn(clamped) - fLo) / Math.max(1e-12, fHi - fLo);
   } else if (ctx.diverging) {
-    const vmax = Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38);
-    const u = Math.max(-1, Math.min(1, val / vmax));
+    let u: number;
+    if (ctx.customLimits) {
+      const span = Math.max(ctx.hi - ctx.lo, 1e-38);
+      u = Math.max(-1, Math.min(1, ((val - ctx.lo) / span) * 2 - 1));
+    } else {
+      const vmax = Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38);
+      u = Math.max(-1, Math.min(1, val / vmax));
+    }
     if (ctx.mode === 'asinh') {
       const s = 0.14;
       base = 0.5 + 0.5 * (Math.asinh(u / s) / Math.asinh(1 / s));
@@ -809,6 +829,19 @@ export class Observatory2DInspector {
   setStretch(mode: InspectorStretchMode, silent = false): void {
     this.stretch = mode;
     this.stretchSelectEl.value = mode;
+    if (!silent) this.opts.onRedraw();
+  }
+
+  /** Reset stretch mode, contrast (1.0), and bias (0.5) to defaults. */
+  resetStretchControls(mode: InspectorStretchMode = this.opts.initialStretch ?? 'asinh', silent = false): void {
+    this.stretch = mode;
+    this.contrast = 1.0;
+    this.bias = 0.5;
+    if (this.stretchSelectEl) this.stretchSelectEl.value = mode;
+    if (this.contrastInputEl) this.contrastInputEl.value = '1.0';
+    if (this.contrastValEl) this.contrastValEl.textContent = '1.00';
+    if (this.biasInputEl) this.biasInputEl.value = '0.50';
+    if (this.biasValEl) this.biasValEl.textContent = '0.50';
     if (!silent) this.opts.onRedraw();
   }
 
@@ -1914,6 +1947,7 @@ export class Observatory2DInspector {
           <option value="log">Log</option>
           <option value="sqrt">Sqrt</option>
           <option value="asinh">Asinh</option>
+          <option value="symlog">Symlog</option>
           <option value="zscale">ZScale</option>
           <option value="hist_eq">Hist-Eq</option>
         </select>
