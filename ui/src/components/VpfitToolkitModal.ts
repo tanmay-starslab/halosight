@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { fetchEnvs } from '../lib/managedEnvs';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -246,6 +247,7 @@ function ensureVpfitStyles(): void {
 }
 .vpfit-input,
 .vpfit-select {
+  min-height: 24px;
   background: var(--bg-surface-2);
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
@@ -258,6 +260,8 @@ function ensureVpfitStyles(): void {
   width: 72px;
 }
 .vpfit-btn {
+  min-height: 24px;
+  min-width: 24px;
   background: var(--bg-surface-2);
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
@@ -405,6 +409,8 @@ function ensureVpfitStyles(): void {
   gap: 3px;
 }
 .vpfit-fix-btn {
+  min-height: 24px;
+  min-width: 24px;
   padding: 2px 5px;
   border-radius: 4px;
   border: 1px solid var(--border-hairline);
@@ -421,6 +427,8 @@ function ensureVpfitStyles(): void {
   font-weight: 600;
 }
 .vpfit-del-btn {
+  min-height: 24px;
+  min-width: 24px;
   background: transparent;
   border: 1px solid var(--border-hairline);
   color: var(--text-muted);
@@ -433,6 +441,7 @@ function ensureVpfitStyles(): void {
   border-color: var(--border-strong);
 }
 .vpfit-canvas-wrap {
+  position: relative;
   width: 100%;
   background: var(--canvas-bg);
   border: 1px solid var(--border-hairline);
@@ -443,6 +452,19 @@ function ensureVpfitStyles(): void {
   display: block;
   width: 100%;
   height: 440px;
+}
+.vpfit-skeleton-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: var(--canvas-bg);
+}
+.vpfit-skeleton-layer[hidden] {
+  display: none;
 }
 .vpfit-tabs {
   display: flex;
@@ -456,6 +478,8 @@ function ensureVpfitStyles(): void {
   gap: 4px;
 }
 .vpfit-tab {
+  min-height: 24px;
+  min-width: 24px;
   padding: 4px 10px;
   border-radius: 6px;
   border: 1px solid var(--border-hairline);
@@ -490,6 +514,15 @@ function ensureVpfitStyles(): void {
 }
 [data-theme='light'] .vpfit-status-err {
   color: #b91c1c;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vpfit-btn,
+  .vpfit-tab,
+  .vpfit-fix-btn,
+  .vpfit-del-btn {
+    transition: none;
+    animation: none;
+  }
 }
 `;
   document.head.appendChild(style);
@@ -563,6 +596,7 @@ export class VpfitToolkitModal {
   private tieTbodyEl!: HTMLTableSectionElement;
   private compTbodyEl!: HTMLTableSectionElement;
   private canvasEl!: HTMLCanvasElement;
+  private canvasSkeletonEl!: HTMLElement;
   private exportPreEl!: HTMLPreElement;
   private tabButtons!: NodeListOf<HTMLButtonElement>;
 
@@ -584,7 +618,7 @@ export class VpfitToolkitModal {
           <div class="vpfit-controls">
             <label class="vpfit-field">
               <span>Preset</span>
-              <select class="vpfit-select" data-vpfit-preset aria-label="Absorber preset"></select>
+              <select class="vpfit-select" data-cursor="pointer" data-vpfit-preset aria-label="Absorber preset"></select>
             </label>
             <label class="vpfit-field">
               <span><i>z</i><sub>sys</sub></span>
@@ -598,11 +632,11 @@ export class VpfitToolkitModal {
               <span>S/N</span>
               <input class="vpfit-input vpfit-input-num" type="number" step="1" min="5" max="200" value="32" data-vpfit-snr aria-label="Signal to noise ratio">
             </label>
-            <button type="button" class="vpfit-btn vpfit-btn-primary" data-vpfit-run>Evaluate</button>
-            <button type="button" class="vpfit-btn" data-vpfit-install-env style="display:none;" data-tooltip="Install managed cgm environment with VoigtFit">Install Managed Env (cgm)</button>
-            <button type="button" class="vpfit-btn" data-vpfit-run-upstream style="display:none;" data-tooltip="Execute Voigt profile fit with real upstream VoigtFit">Run Upstream</button>
-            <button type="button" class="vpfit-btn" data-vpfit-popout data-tooltip="Open full-window toolkit">Pop-out</button>
-            <button type="button" class="vpfit-btn" data-vpfit-close aria-label="Close">Close</button>
+            <button type="button" class="vpfit-btn vpfit-btn-primary" data-cursor="pointer" data-vpfit-run>Evaluate</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-install-env style="display:none;" data-tooltip="Install managed cgm environment with VoigtFit">Install Managed Env (cgm)</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-run-upstream style="display:none;" data-tooltip="Execute Voigt profile fit with real upstream VoigtFit">Run Upstream</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-popout data-tooltip="Open full-window toolkit">Pop-out</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-close aria-label="Close">Close</button>
           </div>
         </header>
 
@@ -611,13 +645,13 @@ export class VpfitToolkitModal {
         <div class="vpfit-header" style="padding:6px 14px;gap:8px;">
           <div class="vpfit-controls">
             <input type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-vpfit-file style="display:none;" aria-label="Upload user absorber spectrum" />
-            <button type="button" class="vpfit-btn" data-vpfit-upload data-tooltip="Upload observed 1D spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Spectrum (CSV / FITS / JSON / HDF5)</button>
-            <button type="button" class="vpfit-btn" data-vpfit-clear-upload style="display:none;">Clear File</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-upload data-tooltip="Upload observed 1D spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Spectrum (CSV / FITS / JSON / HDF5)</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-clear-upload style="display:none;">Clear File</button>
             <span class="vpfit-cite-tag" data-vpfit-upload-status aria-live="polite">No user spectrum loaded</span>
           </div>
           <div class="vpfit-controls">
-            <button type="button" class="vpfit-btn" data-vpfit-export-csv data-tooltip="Download fitted components and spectrum as CSV">Export CSV</button>
-            <button type="button" class="vpfit-btn" data-vpfit-export-json data-tooltip="Download full VPFIT/VoigtFit payload with provenance as JSON">Export JSON</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-export-csv data-tooltip="Download fitted components and spectrum as CSV">Export CSV</button>
+            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-export-json data-tooltip="Download full VPFIT/VoigtFit payload with provenance as JSON">Export JSON</button>
           </div>
         </div>
 
@@ -627,7 +661,7 @@ export class VpfitToolkitModal {
               <div class="vpfit-section-head">
                 <h3 class="vpfit-section-title">Thermal + Turbulent Tie Groups</h3>
                 <span class="vpfit-formula"><i>b</i><sup>2</sup> = 2<i>k</i><sub>B</sub><i>T</i> / <i>m</i><sub>ion</sub> + <i>b</i><sub>turb</sub><sup>2</sup></span>
-                <button type="button" class="vpfit-btn" data-vpfit-add-group>+ Group</button>
+                <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-add-group>+ Group</button>
               </div>
               <div class="vpfit-table-wrap">
                 <table class="vpfit-table">
@@ -648,7 +682,7 @@ export class VpfitToolkitModal {
             <section class="vpfit-section">
               <div class="vpfit-section-head">
                 <h3 class="vpfit-section-title">Multi-Component Voigt Table</h3>
-                <button type="button" class="vpfit-btn" data-vpfit-add-comp>+ Component</button>
+                <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-add-comp>+ Component</button>
               </div>
               <div class="vpfit-table-wrap">
                 <table class="vpfit-table">
@@ -667,7 +701,7 @@ export class VpfitToolkitModal {
                   <tbody data-vpfit-comp-tbody></tbody>
                 </table>
               </div>
-              <div class="vpfit-status-err" data-vpfit-error hidden role="status" aria-live="polite"></div>
+              <div class="vpfit-status-err" data-vpfit-error hidden role="alert"></div>
             </section>
           </div>
 
@@ -678,20 +712,21 @@ export class VpfitToolkitModal {
                 <span class="vpfit-cite-tag">Velocity space (km s<sup>&minus;1</sup>)</span>
               </div>
               <div class="vpfit-canvas-wrap">
-                <canvas role="img" class="vpfit-canvas" data-vpfit-canvas aria-label="Multi-Ion Profiles & Normalized Residuals plot"></canvas>
+                <div class="vpfit-skeleton-layer" data-vpfit-canvas-skeleton hidden></div>
+                <canvas role="img" class="vpfit-canvas" data-cursor="crosshair" data-vpfit-canvas aria-label="Multi-Ion Profiles & Normalized Residuals plot"></canvas>
               </div>
             </section>
 
             <section class="vpfit-section">
               <div class="vpfit-tabs">
                 <div class="vpfit-tab-list" role="tablist" aria-label="VPFIT export formats">
-                  <button type="button" id="vpfit-tab-f26" class="vpfit-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="vpfit-export-panel" data-vpfit-tab="f26">vpfit.f26</button>
-                  <button type="button" id="vpfit-tab-voigtfit" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vpfit-export-panel" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
-                  <button type="button" id="vpfit-tab-bibtex" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vpfit-export-panel" data-vpfit-tab="bibtex">BibTeX</button>
+                  <button type="button" id="vpfit-tab-f26" class="vpfit-tab active" data-cursor="pointer" role="tab" tabindex="0" aria-selected="true" aria-controls="vpfit-export-panel" data-vpfit-tab="f26">vpfit.f26</button>
+                  <button type="button" id="vpfit-tab-voigtfit" class="vpfit-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="vpfit-export-panel" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
+                  <button type="button" id="vpfit-tab-bibtex" class="vpfit-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="vpfit-export-panel" data-vpfit-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="vpfit-controls">
-                  <button type="button" class="vpfit-btn" data-vpfit-copy>Copy</button>
-                  <button type="button" class="vpfit-btn" data-vpfit-download>Download</button>
+                  <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-copy>Copy</button>
+                  <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-download>Download</button>
                 </div>
               </div>
               <pre id="vpfit-export-panel" class="vpfit-export-pre" data-vpfit-export role="tabpanel" aria-labelledby="vpfit-tab-f26"></pre>
@@ -711,10 +746,55 @@ export class VpfitToolkitModal {
     this.tieTbodyEl = backdrop.querySelector<HTMLTableSectionElement>('[data-vpfit-tie-tbody]')!;
     this.compTbodyEl = backdrop.querySelector<HTMLTableSectionElement>('[data-vpfit-comp-tbody]')!;
     this.canvasEl = backdrop.querySelector<HTMLCanvasElement>('[data-vpfit-canvas]')!;
+    this.canvasSkeletonEl = backdrop.querySelector<HTMLElement>('[data-vpfit-canvas-skeleton]')!;
     this.exportPreEl = backdrop.querySelector<HTMLPreElement>('[data-vpfit-export]')!;
     this.tabButtons = backdrop.querySelectorAll<HTMLButtonElement>('[data-vpfit-tab]');
 
+    this.renderColdSkeletons();
     this.bindEvents();
+  }
+
+  private renderColdSkeletons(): void {
+    this.metricsEl.innerHTML = renderSkeletonLines({
+      label: 'Loading VPFIT reduced chi-squared and absorber metrics',
+      widths: [64, 48],
+      compact: true,
+    });
+    this.tieTbodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonLines({
+      label: 'Loading VPFIT thermal and turbulent tie groups',
+      widths: [72, 58],
+      compact: true,
+    })}</td></tr>`;
+    this.compTbodyEl.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
+      label: 'Loading VPFIT multi-component Voigt table',
+      widths: [80, 66, 74],
+      compact: true,
+    })}</td></tr>`;
+    this.canvasSkeletonEl.innerHTML = renderSkeletonCardStack({
+      label: 'Loading VPFIT multi-ion velocity profiles and residuals',
+      cards: [
+        { titleWidth: 44, lineWidths: [82, 66], compact: true },
+        { titleWidth: 38, lineWidths: [74, 58], compact: true },
+      ],
+    });
+    this.canvasSkeletonEl.hidden = false;
+    this.exportPreEl.innerHTML = renderSkeletonLines({
+      label: 'Loading VPFIT f26 and VoigtFit export deck',
+      widths: [56, 84, 70, 62],
+      includeTitle: true,
+      compact: true,
+    });
+  }
+
+  private clearColdSkeletons(): void {
+    this.canvasSkeletonEl.innerHTML = '';
+    this.canvasSkeletonEl.hidden = true;
+    if (!this.lastResult) {
+      this.metricsEl.innerHTML = '';
+      this.tieTbodyEl.innerHTML = '';
+      this.compTbodyEl.innerHTML = '';
+      this.exportPreEl.textContent = 'VPFIT / VoigtFit export unavailable.';
+    }
   }
 
   private bindEvents(): void {
@@ -1021,6 +1101,9 @@ export class VpfitToolkitModal {
     this.evalAbort = controller;
     const seq = ++this.fetchSeq;
     this.errorEl.hidden = true;
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    }
     try {
       const payload: Record<string, unknown> = {
         preset: this.presetId,
@@ -1046,12 +1129,14 @@ export class VpfitToolkitModal {
       const data = (await res.json()) as VpfitApiResult & { error?: string };
       if (seq !== this.fetchSeq || controller.signal.aborted) return;
       if (!res.ok) {
+        this.clearColdSkeletons();
         this.errorEl.textContent = data.error ?? `Evaluation failed (${res.status})`;
         this.errorEl.hidden = false;
         return;
       }
 
       this.lastResult = data;
+      this.clearColdSkeletons();
       this.presets = data.presets ?? this.presets;
       this.renderPresetOptions();
 
@@ -1091,6 +1176,7 @@ export class VpfitToolkitModal {
       ) {
         return;
       }
+      this.clearColdSkeletons();
       this.errorEl.textContent = err instanceof Error ? err.message : String(err);
       this.errorEl.hidden = false;
     } finally {
@@ -1398,7 +1484,7 @@ export class VpfitToolkitModal {
         <td><input class="vpfit-cell-input" type="number" step="1" value="${g.v_kms}" data-g-field="v_kms" aria-label="Tie group ${escapeHtml(g.group_id)} velocity"></td>
         <td><input class="vpfit-cell-input" style="width:82px" type="number" step="1000" min="0" value="${Math.round(g.temp_k)}" data-g-field="temp_k" aria-label="Tie group ${escapeHtml(g.group_id)} temperature"></td>
         <td><input class="vpfit-cell-input" type="number" step="0.5" min="0" value="${g.b_turb_kms}" data-g-field="b_turb_kms" aria-label="Tie group ${escapeHtml(g.group_id)} turbulent b"></td>
-        <td><button type="button" class="vpfit-del-btn" data-g-del aria-label="Remove tie group ${escapeHtml(g.group_id)}">&times;</button></td>
+        <td><button type="button" class="vpfit-del-btn" data-cursor="pointer" data-g-del aria-label="Remove tie group ${escapeHtml(g.group_id)}">&times;</button></td>
       `;
 
       tr.querySelectorAll<HTMLInputElement>('[data-g-field]').forEach((inp) => {
@@ -1474,20 +1560,20 @@ export class VpfitToolkitModal {
 
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td><select class="vpfit-cell-select" data-c-ion aria-label="Component ion">${ionOptions}</select></td>
+        <td><select class="vpfit-cell-select" data-cursor="pointer" data-c-ion aria-label="Component ion">${ionOptions}</select></td>
         <td><input class="vpfit-cell-input" type="number" step="0.05" min="8" max="22" value="${c.log10_n_cm2.toFixed(2)}" data-c-n aria-label="Column density"></td>
         <td><input class="vpfit-cell-input" type="number" step="1" value="${shownV.toFixed(1)}" ${c.tie_z_group ? 'disabled' : ''} data-c-v aria-label="Velocity"></td>
         <td><input class="vpfit-cell-input" type="number" step="0.5" min="0.5" value="${shownB.toFixed(2)}" ${c.tie_b_group ? 'disabled' : ''} data-tooltip="${escapeHtml(bTitle)}" data-c-b aria-label="Doppler b"></td>
-        <td><select class="vpfit-cell-select" data-c-tiez aria-label="Tie redshift group">${tieOptions(c.tie_z_group)}</select></td>
-        <td><select class="vpfit-cell-select" data-c-tieb aria-label="Tie Doppler b group">${tieOptions(c.tie_b_group)}</select></td>
+        <td><select class="vpfit-cell-select" data-cursor="pointer" data-c-tiez aria-label="Tie redshift group">${tieOptions(c.tie_z_group)}</select></td>
+        <td><select class="vpfit-cell-select" data-cursor="pointer" data-c-tieb aria-label="Tie Doppler b group">${tieOptions(c.tie_b_group)}</select></td>
         <td>
           <span class="vpfit-fix-group">
-            <button type="button" class="vpfit-fix-btn${c.fixed_z ? ' active' : ''}" data-c-fix="fixed_z" aria-pressed="${c.fixed_z}" data-tooltip="Fix z" aria-label="Fix redshift z">z</button>
-            <button type="button" class="vpfit-fix-btn${c.fixed_b ? ' active' : ''}" data-c-fix="fixed_b" aria-pressed="${c.fixed_b}" data-tooltip="Fix b" aria-label="Fix Doppler b">b</button>
-            <button type="button" class="vpfit-fix-btn${c.fixed_n ? ' active' : ''}" data-c-fix="fixed_n" aria-pressed="${c.fixed_n}" data-tooltip="Fix log N" aria-label="Fix column density log N">N</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_z ? ' active' : ''}" data-cursor="pointer" data-c-fix="fixed_z" aria-pressed="${c.fixed_z}" data-tooltip="Fix z" aria-label="Fix redshift z">z</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_b ? ' active' : ''}" data-cursor="pointer" data-c-fix="fixed_b" aria-pressed="${c.fixed_b}" data-tooltip="Fix b" aria-label="Fix Doppler b">b</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_n ? ' active' : ''}" data-cursor="pointer" data-c-fix="fixed_n" aria-pressed="${c.fixed_n}" data-tooltip="Fix log N" aria-label="Fix column density log N">N</button>
           </span>
         </td>
-        <td><button type="button" class="vpfit-del-btn" data-c-del aria-label="Delete component">&times;</button></td>
+        <td><button type="button" class="vpfit-del-btn" data-cursor="pointer" data-c-del aria-label="Delete component">&times;</button></td>
       `;
 
       tr.querySelector<HTMLSelectElement>('[data-c-ion]')?.addEventListener('change', (e) => {

@@ -15,6 +15,7 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   exportToolkitCsv,
   parseUploadedToolkitFile,
@@ -574,6 +575,8 @@ export class PpxfToolkitModal {
         display: inline-flex;
         align-items: center;
         gap: 6px;
+        min-height: 28px;
+        min-width: 24px;
         padding: 6px 11px;
         font-size: var(--fs-sm, 12px);
         font-weight: 500;
@@ -656,6 +659,9 @@ export class PpxfToolkitModal {
         border-bottom: 1px solid var(--border-hairline);
         background: var(--bg-surface-solid);
       }
+      .ppxf-kpis > .cgs-skeleton-stack {
+        grid-column: 1 / -1;
+      }
       @media (max-width: 900px) {
         .ppxf-kpis {
           grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -696,6 +702,8 @@ export class PpxfToolkitModal {
         gap: 4px;
       }
       .ppxf-tab {
+        min-height: 28px;
+        min-width: 24px;
         padding: 7px 12px;
         font-size: var(--fs-sm, 12px);
         font-weight: 500;
@@ -806,8 +814,29 @@ export class PpxfToolkitModal {
         margin-bottom: 10px;
         border-radius: 6px;
         border: 1px solid #ef4444;
-        color: #ef4444;
+        color: #fca5a5;
+        background: rgba(127, 29, 29, 0.28);
         font-size: var(--fs-sm, 12px);
+      }
+      [data-theme="light"] .ppxf-error {
+        color: #b91c1c;
+        border-color: #dc2626;
+        background: #fef2f2;
+      }
+      .ppxf-loading {
+        padding: 14px;
+        border-radius: 8px;
+        border: 1px solid var(--border-hairline);
+        background: var(--bg-surface);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .ppxf-toolkit-backdrop,
+        .ppxf-dialog,
+        .ppxf-btn,
+        .ppxf-tab {
+          transition: none !important;
+          animation: none !important;
+        }
       }
     `;
     document.head.appendChild(style);
@@ -829,16 +858,16 @@ export class PpxfToolkitModal {
             <span class="ppxf-status" data-ppxf-status></span>
           </div>
           <div class="ppxf-header-actions">
-            <button type="button" class="ppxf-btn" data-ppxf-install style="display:none;" data-tooltip="Install managed Python uv environment 'ppxf' for real upstream pPXF fitting">Install Managed Env (ppxf)</button>
-            <button type="button" class="ppxf-btn" data-ppxf-popout data-tooltip="Open full-window toolkit">
+            <button type="button" class="ppxf-btn" data-ppxf-install data-cursor="pointer" style="display:none;" data-tooltip="Install managed Python uv environment 'ppxf' for real upstream pPXF fitting">Install Managed Env (ppxf)</button>
+            <button type="button" class="ppxf-btn" data-ppxf-popout data-cursor="pointer" data-tooltip="Open full-window toolkit">
               ${iconSvg('fullscreen', 14)}
               <span>Pop out</span>
             </button>
-            <button type="button" class="ppxf-btn ppxf-btn-primary" data-ppxf-run>
+            <button type="button" class="ppxf-btn ppxf-btn-primary" data-ppxf-run data-cursor="pointer">
               ${iconSvg('refresh', 14)}
               <span>Fit Spectrum</span>
             </button>
-            <button type="button" class="ppxf-btn" data-ppxf-close aria-label="Close">
+            <button type="button" class="ppxf-btn" data-ppxf-close data-cursor="pointer" aria-label="Close">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -847,7 +876,7 @@ export class PpxfToolkitModal {
         <div class="ppxf-controls">
           <label class="ppxf-field">
             <span>Engine</span>
-            <select data-ppxf-engine-mode>
+            <select data-ppxf-engine-mode data-cursor="pointer">
               <option value="auto" selected>Auto (Upstream if installed)</option>
               <option value="upstream">Upstream pPXF (Python)</option>
               <option value="preview">Analytical Preview (Rust)</option>
@@ -855,13 +884,13 @@ export class PpxfToolkitModal {
           </label>
           <label class="ppxf-field">
             <span>Galaxy Preset</span>
-            <select data-ppxf-preset>${presetOpts}</select>
+            <select data-ppxf-preset data-cursor="pointer">${presetOpts}</select>
           </label>
           <label class="ppxf-field">
             <span>Custom Spectrum</span>
             <div style="display:flex;align-items:center;gap:6px;">
-              <input type="file" accept=".fits,.fit,.csv,.tsv,.txt,.dat,.ascii,.json" data-ppxf-upload style="max-width:155px;" />
-              <button type="button" class="ppxf-btn" data-ppxf-clear-custom hidden>Clear</button>
+              <input type="file" accept=".fits,.fit,.csv,.tsv,.txt,.dat,.ascii,.json" data-ppxf-upload data-cursor="pointer" style="max-width:155px;" />
+              <button type="button" class="ppxf-btn" data-ppxf-clear-custom data-cursor="pointer" hidden>Clear</button>
             </div>
             <span class="ppxf-status" data-ppxf-custom-label></span>
           </label>
@@ -909,12 +938,12 @@ export class PpxfToolkitModal {
             <span>Mult deg</span>
             <input type="number" step="1" min="0" max="6" value="${this.mdegree}" data-ppxf-mdeg />
           </label>
-          <label class="ppxf-check">
-            <input type="checkbox" ${this.fitGas ? 'checked' : ''} data-ppxf-fit-gas />
+          <label class="ppxf-check" data-cursor="pointer">
+            <input type="checkbox" ${this.fitGas ? 'checked' : ''} data-ppxf-fit-gas data-cursor="pointer" />
             <span>Fit Gas</span>
           </label>
-          <label class="ppxf-check">
-            <input type="checkbox" ${this.tieGas ? 'checked' : ''} data-ppxf-tie-gas />
+          <label class="ppxf-check" data-cursor="pointer">
+            <input type="checkbox" ${this.tieGas ? 'checked' : ''} data-ppxf-tie-gas data-cursor="pointer" />
             <span>Tie Gas</span>
           </label>
         </div>
@@ -923,14 +952,14 @@ export class PpxfToolkitModal {
 
         <div class="ppxf-tabs">
           <div class="ppxf-tablist" role="tablist" aria-label="pPXF analysis views">
-            <button type="button" id="ppxf-tab-spectrum" class="ppxf-tab" role="tab" tabindex="0" data-ppxf-tab="spectrum" aria-controls="ppxf-tabpanel" aria-selected="true">Spectrum &amp; Residuals</button>
-            <button type="button" id="ppxf-tab-losvd-gas" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="losvd-gas" aria-controls="ppxf-tabpanel" aria-selected="false">LOSVD &amp; Gas Lines</button>
-            <button type="button" id="ppxf-tab-export" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="export" aria-controls="ppxf-tabpanel" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
+            <button type="button" id="ppxf-tab-spectrum" class="ppxf-tab" role="tab" tabindex="0" data-ppxf-tab="spectrum" data-cursor="pointer" aria-controls="ppxf-tabpanel" aria-selected="true">Spectrum &amp; Residuals</button>
+            <button type="button" id="ppxf-tab-losvd-gas" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="losvd-gas" data-cursor="pointer" aria-controls="ppxf-tabpanel" aria-selected="false">LOSVD &amp; Gas Lines</button>
+            <button type="button" id="ppxf-tab-export" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="export" data-cursor="pointer" aria-controls="ppxf-tabpanel" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
           </div>
           <div class="ppxf-layer-toggles" data-ppxf-layers>
-            <label class="ppxf-check"><input type="checkbox" checked data-layer="data" /><span>Data</span></label>
-            <label class="ppxf-check"><input type="checkbox" checked data-layer="bestfit" /><span>Best-Fit</span></label>
-            <label class="ppxf-check"><input type="checkbox" checked data-layer="gas" /><span>Gas-Only</span></label>
+            <label class="ppxf-check" data-cursor="pointer"><input type="checkbox" checked data-layer="data" data-cursor="pointer" /><span>Data</span></label>
+            <label class="ppxf-check" data-cursor="pointer"><input type="checkbox" checked data-layer="bestfit" data-cursor="pointer" /><span>Best-Fit</span></label>
+            <label class="ppxf-check" data-cursor="pointer"><input type="checkbox" checked data-layer="gas" data-cursor="pointer" /><span>Gas-Only</span></label>
           </div>
         </div>
 
@@ -1237,6 +1266,10 @@ export class PpxfToolkitModal {
     this.loading = true;
     this.errorMsg = null;
     this.updateStatus('Fitting...');
+    if (!this.result) {
+      this.renderKpis();
+      this.renderTabBody();
+    }
 
     try {
       const bodyPayload: Record<string, unknown> = {
@@ -1280,6 +1313,7 @@ export class PpxfToolkitModal {
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
       this.result = payload as PpxfFitResult;
+      this.loading = false;
       this.updateEngineBadge();
       this.updateStatus(
         `${this.result.n_pixels} px, ${this.result.iterations} iter (${this.result.elapsed_ms.toFixed(1)} ms)`,
@@ -1294,8 +1328,10 @@ export class PpxfToolkitModal {
       ) {
         return;
       }
+      this.loading = false;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.updateStatus('Fit failed');
+      this.renderKpis();
       this.renderTabBody();
     } finally {
       if (reqGen === this.fitRequestGen) {
@@ -1317,6 +1353,13 @@ export class PpxfToolkitModal {
     if (!container) return;
     const r = this.result;
     if (!r) {
+      if (this.loading) {
+        container.innerHTML = renderSkeletonLines({
+          label: 'Loading pPXF stellar and gas kinematics metrics',
+          widths: [52, 84, 66],
+        });
+        return;
+      }
       container.innerHTML = `
         <div class="ppxf-kpi"><div class="ppxf-kpi-label"><i>V</i></div><div class="ppxf-kpi-val">&mdash;</div></div>
         <div class="ppxf-kpi"><div class="ppxf-kpi-label"><i>&sigma;</i></div><div class="ppxf-kpi-val">&mdash;</div></div>
@@ -1376,10 +1419,25 @@ export class PpxfToolkitModal {
       : '';
 
     if (this.activeTab === 'spectrum') {
+      if (!this.result && this.loading) {
+        body.innerHTML = `
+          ${errBanner}
+          <div class="ppxf-loading" data-ppxf-loading>
+            ${renderSkeletonCardStack({
+              label: 'Running pPXF full-spectrum stellar kinematics fit',
+              cards: [
+                { titleWidth: 46, lineWidths: [92, 84, 72] },
+                { titleWidth: 38, lineWidths: [80, 64], compact: true },
+              ],
+            })}
+          </div>
+        `;
+        return;
+      }
       body.innerHTML = `
         ${errBanner}
         <div class="ppxf-canvas-wrap">
-          <canvas role="img" class="ppxf-canvas" data-ppxf-spec-canvas aria-label="Ppxf diagnostic plot"></canvas>
+          <canvas role="img" class="ppxf-canvas" data-ppxf-spec-canvas data-cursor="crosshair" aria-label="Ppxf diagnostic plot"></canvas>
         </div>
       `;
       const canvas = body.querySelector<HTMLCanvasElement>('[data-ppxf-spec-canvas]');
@@ -1391,6 +1449,21 @@ export class PpxfToolkitModal {
     }
 
     if (this.activeTab === 'losvd-gas') {
+      if (!this.result && this.loading) {
+        body.innerHTML = `
+          ${errBanner}
+          <div class="ppxf-loading" data-ppxf-loading>
+            ${renderSkeletonCardStack({
+              label: 'Computing pPXF LOSVD and emission-line fluxes',
+              cards: [
+                { titleWidth: 44, lineWidths: [88, 76, 64] },
+                { titleWidth: 36, lineWidths: [74, 58], compact: true },
+              ],
+            })}
+          </div>
+        `;
+        return;
+      }
       const r = this.result;
       const gasRows = r
         ? r.emission_lines
@@ -1428,7 +1501,7 @@ export class PpxfToolkitModal {
         ${errBanner}
         <div class="ppxf-split">
           <div class="ppxf-canvas-wrap" style="height:340px;">
-            <canvas role="img" class="ppxf-canvas" data-ppxf-losvd-canvas aria-label="Ppxf diagnostic plot"></canvas>
+            <canvas role="img" class="ppxf-canvas" data-ppxf-losvd-canvas data-cursor="crosshair" aria-label="Ppxf diagnostic plot"></canvas>
           </div>
           <div>
             <table class="ppxf-table">
@@ -1486,10 +1559,10 @@ export class PpxfToolkitModal {
         <div class="ppxf-code-head">
           <span>run_ppxf.py</span>
           <div style="display:flex;gap:8px;">
-            <button type="button" class="ppxf-btn" data-dl-csv>Export CSV</button>
-            <button type="button" class="ppxf-btn" data-dl-json>Export JSON</button>
-            <button type="button" class="ppxf-btn" data-copy-py>Copy</button>
-            <button type="button" class="ppxf-btn ppxf-btn-primary" data-dl-py>
+            <button type="button" class="ppxf-btn" data-dl-csv data-cursor="pointer">Export CSV</button>
+            <button type="button" class="ppxf-btn" data-dl-json data-cursor="pointer">Export JSON</button>
+            <button type="button" class="ppxf-btn" data-copy-py data-cursor="pointer">Copy</button>
+            <button type="button" class="ppxf-btn ppxf-btn-primary" data-dl-py data-cursor="pointer">
               ${iconSvg('download', 13)}
               <span>Download .py</span>
             </button>
@@ -1500,7 +1573,7 @@ export class PpxfToolkitModal {
       <div class="ppxf-code-card">
         <div class="ppxf-code-head">
           <span>ADS BibTeX (Cappellari 2023, 2017)</span>
-          <button type="button" class="ppxf-btn" data-copy-bib>Copy BibTeX</button>
+          <button type="button" class="ppxf-btn" data-copy-bib data-cursor="pointer">Copy BibTeX</button>
         </div>
         <pre class="ppxf-code-pre">${escapeHtml(bibCode)}</pre>
       </div>
@@ -1597,7 +1670,7 @@ export class PpxfToolkitModal {
       ctx.fillStyle = t.textMuted;
       ctx.font = `13px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText(this.loading ? 'Running pPXF fit...' : 'No spectrum loaded', w / 2, h / 2);
+      ctx.fillText('No spectrum loaded', w / 2, h / 2);
       return;
     }
 

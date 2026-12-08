@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Query, State},
-    http::{HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -1036,9 +1036,45 @@ pub(crate) async fn run_probe_uncached(
     }
 }
 
+const BACKENDS_STATUS_CACHE_CONTROL: &str = "private, no-cache";
+
+fn compute_backends_status_etag(payload: &BackendsStatusResponse) -> String {
+    let mut canonical = payload.clone();
+    canonical.probe_cached = false;
+    canonical.probe_duration_ms = 0;
+    let raw = serde_json::to_vec(&canonical).unwrap_or_default();
+    crate::compute_weak_sha256_etag(&raw)
+}
+
+fn backends_status_response_with_etag(
+    req_headers: &HeaderMap,
+    payload: BackendsStatusResponse,
+    cache_status: &'static str,
+) -> Response {
+    let etag = compute_backends_status_etag(&payload);
+    if crate::if_none_match_matches(req_headers, &etag) {
+        return crate::not_modified_response(&etag, BACKENDS_STATUS_CACHE_CONTROL);
+    }
+    let mut http_resp = Json(payload).into_response();
+    let headers = http_resp.headers_mut();
+    headers.insert(
+        crate::status_cache::X_CGS_CACHE_HEADER,
+        HeaderValue::from_static(cache_status),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(BACKENDS_STATUS_CACHE_CONTROL),
+    );
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, val);
+    }
+    http_resp
+}
+
 /// `GET /api/backends/status`
 pub async fn backends_status_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(query): Query<BackendsStatusQuery>,
 ) -> Response {
     let force_refresh = crate::status_cache::is_truthy_query_option(query.refresh.as_deref())
@@ -1051,12 +1087,11 @@ pub async fn backends_status_handler(
     if !force_refresh {
         if let Some(mut resp) = state.backends.get_cached_probe(env_gen, &envs_now) {
             resp.probe_cached = true;
-            let mut http_resp = Json(apply_modes_overlay(resp, &modes)).into_response();
-            http_resp.headers_mut().insert(
-                crate::status_cache::X_CGS_CACHE_HEADER,
-                HeaderValue::from_static("HIT"),
+            return backends_status_response_with_etag(
+                &req_headers,
+                apply_modes_overlay(resp, &modes),
+                "HIT",
             );
-            return http_resp;
         }
     }
 
@@ -1074,12 +1109,11 @@ pub async fn backends_status_handler(
         }
     }
     let latest_modes = state.backends.snapshot_modes();
-    let mut http_resp = Json(apply_modes_overlay(fresh, &latest_modes)).into_response();
-    http_resp.headers_mut().insert(
-        crate::status_cache::X_CGS_CACHE_HEADER,
-        HeaderValue::from_static("MISS"),
-    );
-    http_resp
+    backends_status_response_with_etag(
+        &req_headers,
+        apply_modes_overlay(fresh, &latest_modes),
+        "MISS",
+    )
 }
 
 /// `POST /api/backends/mode`
@@ -1830,5 +1864,112 @@ mod tests {
         assert!(!thor.upgrade_cmd.contains("thor-orbit"));
         assert!(!thor.mamba_cmd.contains("thor-orbit"));
         assert!(thor.install_cmd.contains("cbyrohl/thor"));
+    }
+
+    #[tokio::test]
+    async fn test_backends_status_etag_304_and_mode_invalidation() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::TestTempDir::new("cgs-backends-etag-304");
+        let state = AppState::new("ui/dist", tmp.path());
+        let app = crate::build_router(state);
+
+        // 1. Cold GET /api/backends/status -> 200 OK with weak ETag
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let etag1 = r1
+            .headers()
+            .get(header::ETAG)
+            .expect("backends status must include ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag1.starts_with("W/\"") && etag1.ends_with('"'));
+        assert_eq!(
+            r1.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-cache"
+        );
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        assert!(!b1.is_empty());
+
+        // 2. Warm GET with matching If-None-Match -> 304 Not Modified, empty body, x-cgs-cache: HIT
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .header(header::IF_NONE_MATCH, &etag1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(r2.headers().get(header::ETAG).unwrap(), etag1.as_str());
+        assert_eq!(r2.headers().get("x-cgs-cache").unwrap(), "HIT");
+        assert!(r2.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 3. Mismatched If-None-Match -> 200 OK with full body
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .header(header::IF_NONE_MATCH, "W/\"different\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get(header::ETAG).unwrap(), etag1.as_str());
+        assert!(!r3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 4. Mutate a backend mode -> old ETag no longer matches -> 200 OK with new ETag
+        let mode_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"toolkit":"pyneb","mode":"preview"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .header(header::IF_NONE_MATCH, &etag1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        let etag2 = r4
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag1, etag2, "ETag must change after mode mutation");
     }
 }

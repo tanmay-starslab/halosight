@@ -10,6 +10,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitJson,
@@ -774,72 +775,72 @@ export class DspsToolkitModal {
           </div>
           <div class="dsps-header-actions">
             <span class="dsps-badge" data-dsps-bridge data-tooltip="HaloSight Analytical Preview solver; install or run managed jax env for real upstream dsps" role="status" aria-live="polite">Analytical Preview</span>
-            <button type="button" class="dsps-btn" data-dsps-install-env style="display:none;" data-tooltip="Install managed Python uv environment 'jax' with DSPS, Diffstar, and JAX">Install Managed Env (jax)</button>
-            <button type="button" class="dsps-btn" data-dsps-run-upstream style="display:none;" data-tooltip="Execute real upstream DSPS/JAX Python SED fitting in the managed jax env">Run Upstream</button>
-            ${this.options.onRunUpstream ? '<button type="button" class="dsps-btn" data-dsps-sed-lab data-tooltip="Open photometry and redshift in Upstream SED Workbench">SED Lab</button>' : ''}
-            <button type="button" class="dsps-btn" data-dsps-popout data-tooltip="Open DSPS Diffstar studio in a dedicated pop-out window">Pop Out</button>
-            <button type="button" class="dsps-btn" data-dsps-close data-tooltip="Close DSPS Diffstar studio">Close</button>
+            <button type="button" class="dsps-btn" data-dsps-install-env data-cursor="pointer" style="display:none;" data-tooltip="Install managed Python uv environment 'jax' with DSPS, Diffstar, and JAX">Install Managed Env (jax)</button>
+            <button type="button" class="dsps-btn" data-dsps-run-upstream data-cursor="pointer" style="display:none;" data-tooltip="Execute real upstream DSPS/JAX Python SED fitting in the managed jax env">Run Upstream</button>
+            ${this.options.onRunUpstream ? '<button type="button" class="dsps-btn" data-dsps-sed-lab data-cursor="pointer" data-tooltip="Open photometry and redshift in Upstream SED Workbench">SED Lab</button>' : ''}
+            <button type="button" class="dsps-btn" data-dsps-popout data-cursor="pointer" data-tooltip="Open DSPS Diffstar studio in a dedicated pop-out window">Pop Out</button>
+            <button type="button" class="dsps-btn" data-dsps-close data-cursor="pointer" data-tooltip="Close DSPS Diffstar studio">Close</button>
           </div>
         </div>
         <div class="dsps-body">
           <aside class="dsps-sidebar">
             <div class="dsps-section-label">Astrophysical Presets</div>
             <div class="dsps-preset-grid">
-              <button type="button" class="dsps-preset-btn active" data-dsps-preset="mw_starforming_z0" data-tooltip="Milky Way-like star-forming spiral at z = 0.05">MW Spiral z=0.05</button>
-              <button type="button" class="dsps-preset-btn" data-dsps-preset="quenched_elliptical_z05" data-tooltip="Early-forming massive elliptical quenched at t = 4.2 Gyr">Quenched z=0.50</button>
-              <button type="button" class="dsps-preset-btn" data-dsps-preset="dusty_starburst_z2" data-tooltip="Cosmic Noon dusty starburst with Charlot-Fall attenuation">Starburst z=2.0</button>
-              <button type="button" class="dsps-preset-btn" data-dsps-preset="highz_jwst_z6" data-tooltip="Low-metallicity high-z JWST reionization galaxy">JWST High-z z=6.0</button>
+              <button type="button" class="dsps-preset-btn active" data-dsps-preset="mw_starforming_z0" data-cursor="pointer" data-tooltip="Milky Way-like star-forming spiral at z = 0.05">MW Spiral z=0.05</button>
+              <button type="button" class="dsps-preset-btn" data-dsps-preset="quenched_elliptical_z05" data-cursor="pointer" data-tooltip="Early-forming massive elliptical quenched at t = 4.2 Gyr">Quenched z=0.50</button>
+              <button type="button" class="dsps-preset-btn" data-dsps-preset="dusty_starburst_z2" data-cursor="pointer" data-tooltip="Cosmic Noon dusty starburst with Charlot-Fall attenuation">Starburst z=2.0</button>
+              <button type="button" class="dsps-preset-btn" data-dsps-preset="highz_jwst_z6" data-cursor="pointer" data-tooltip="Low-metallicity high-z JWST reionization galaxy">JWST High-z z=6.0</button>
             </div>
 
             <div class="dsps-section-label">Diffstar SFH(t) Parameters</div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-redshift">Redshift z</label><span class="dsps-val" data-val="redshift">0.05</span></div>
-              <input id="dsps-redshift" class="dsps-range" type="range" data-param="redshift" min="0" max="10" step="0.05" value="0.05" />
+              <input id="dsps-redshift" class="dsps-range" type="range" data-param="redshift" data-cursor="pointer" min="0" max="10" step="0.05" value="0.05" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-lgm-halo">Halo Mass log₁₀(M_halo / M☉)</label><span class="dsps-val" data-val="lgm_halo">12.00</span></div>
-              <input id="dsps-lgm-halo" class="dsps-range" type="range" data-param="lgm_halo" min="9.5" max="14.5" step="0.05" value="12.0" />
+              <input id="dsps-lgm-halo" class="dsps-range" type="range" data-param="lgm_halo" data-cursor="pointer" min="9.5" max="14.5" step="0.05" value="12.0" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-lgm-crit">Critical Mass log₁₀(M_crit / M☉)</label><span class="dsps-val" data-val="lgm_crit">11.80</span></div>
-              <input id="dsps-lgm-crit" class="dsps-range" type="range" data-param="lgm_crit" min="10.5" max="13.2" step="0.05" value="11.8" />
+              <input id="dsps-lgm-crit" class="dsps-range" type="range" data-param="lgm_crit" data-cursor="pointer" min="10.5" max="13.2" step="0.05" value="11.8" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-lg-eps-ms">Peak Efficiency log₁₀(ε_ms)</label><span class="dsps-val" data-val="lg_eps_ms">-0.60</span></div>
-              <input id="dsps-lg-eps-ms" class="dsps-range" type="range" data-param="lg_eps_ms" min="-2.0" max="0.0" step="0.05" value="-0.60" />
+              <input id="dsps-lg-eps-ms" class="dsps-range" type="range" data-param="lg_eps_ms" data-cursor="pointer" min="-2.0" max="0.0" step="0.05" value="-0.60" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-t-quench">Quenching Time t_quench (Gyr)</label><span class="dsps-val" data-val="t_quench_gyr">15.00</span></div>
-              <input id="dsps-t-quench" class="dsps-range" type="range" data-param="t_quench_gyr" min="0.5" max="16.0" step="0.1" value="15.0" />
+              <input id="dsps-t-quench" class="dsps-range" type="range" data-param="t_quench_gyr" data-cursor="pointer" min="0.5" max="16.0" step="0.1" value="15.0" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-dt-quench">Quench Width Δt_q (Gyr)</label><span class="dsps-val" data-val="dt_quench_gyr">0.65</span></div>
-              <input id="dsps-dt-quench" class="dsps-range" type="range" data-param="dt_quench_gyr" min="0.1" max="3.0" step="0.05" value="0.65" />
+              <input id="dsps-dt-quench" class="dsps-range" type="range" data-param="dt_quench_gyr" data-cursor="pointer" min="0.1" max="3.0" step="0.05" value="0.65" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-lg-q-drop">Quench Floor log₁₀(q_drop)</label><span class="dsps-val" data-val="lg_q_drop">-2.00</span></div>
-              <input id="dsps-lg-q-drop" class="dsps-range" type="range" data-param="lg_q_drop" min="-3.5" max="0.0" step="0.1" value="-2.0" />
+              <input id="dsps-lg-q-drop" class="dsps-range" type="range" data-param="lg_q_drop" data-cursor="pointer" min="-3.5" max="0.0" step="0.1" value="-2.0" />
             </div>
 
             <div class="dsps-section-label">Metallicity, Dust & Filters</div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-lg-z-solar">Metallicity log₁₀(Z / Z☉)</label><span class="dsps-val" data-val="lg_z_solar">0.00</span></div>
-              <input id="dsps-lg-z-solar" class="dsps-range" type="range" data-param="lg_z_solar" min="-2.0" max="0.35" step="0.05" value="0.0" />
+              <input id="dsps-lg-z-solar" class="dsps-range" type="range" data-param="lg_z_solar" data-cursor="pointer" min="-2.0" max="0.35" step="0.05" value="0.0" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-a-v">Dust Attenuation A_V (mag)</label><span class="dsps-val" data-val="a_v">0.55</span></div>
-              <input id="dsps-a-v" class="dsps-range" type="range" data-param="a_v" min="0.0" max="3.5" step="0.05" value="0.55" />
+              <input id="dsps-a-v" class="dsps-range" type="range" data-param="a_v" data-cursor="pointer" min="0.0" max="3.5" step="0.05" value="0.55" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-dust-law">Dust Attenuation Law</label></div>
-              <select id="dsps-dust-law" class="dsps-select" data-select="dust_law">
+              <select id="dsps-dust-law" class="dsps-select" data-select="dust_law" data-cursor="pointer">
                 <option value="calzetti">Calzetti (2000) Uniform Screen</option>
                 <option value="charlot_fall">Charlot-Fall (2000) Two-Component</option>
               </select>
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-filter-suite">Photometry Filter Suite</label></div>
-              <select id="dsps-filter-suite" class="dsps-select" data-select="filter_suite">
+              <select id="dsps-filter-suite" class="dsps-select" data-select="filter_suite" data-cursor="pointer">
                 <option value="all">All (JWST + HST + SDSS + LSST)</option>
                 <option value="jwst">JWST NIRCam</option>
                 <option value="hst">HST ACS / WFC3</option>
@@ -849,11 +850,11 @@ export class DspsToolkitModal {
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-n-time">Time Grid Steps (n_time)</label><span class="dsps-val" data-val="n_time">80</span></div>
-              <input id="dsps-n-time" class="dsps-range" type="range" data-param="n_time" min="32" max="160" step="8" value="80" />
+              <input id="dsps-n-time" class="dsps-range" type="range" data-param="n_time" data-cursor="pointer" min="32" max="160" step="8" value="80" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-n-wave">Wavelength Bins (n_wave)</label><span class="dsps-val" data-val="n_wave">180</span></div>
-              <input id="dsps-n-wave" class="dsps-range" type="range" data-param="n_wave" min="96" max="320" step="16" value="180" />
+              <input id="dsps-n-wave" class="dsps-range" type="range" data-param="n_wave" data-cursor="pointer" min="96" max="320" step="16" value="180" />
             </div>
 
             <div class="dsps-section-label">User Data &amp; Upstream Options</div>
@@ -861,8 +862,8 @@ export class DspsToolkitModal {
               <div class="dsps-field-row"><label for="dsps-upload-input">User SED / Photometry</label></div>
               <input id="dsps-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-dsps-upload-input style="display:none;" aria-label="Upload user SED or photometry file" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="dsps-btn" data-dsps-upload-btn style="flex:1;">Upload CSV / FITS / HDF5</button>
-                <button type="button" class="dsps-btn" data-dsps-upload-clear style="display:none;">Clear</button>
+                <button type="button" class="dsps-btn" data-dsps-upload-btn data-cursor="pointer" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="dsps-btn" data-dsps-upload-clear data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <div class="dsps-val" data-dsps-upload-status style="margin-top:4px;font-size:11px;opacity:0.85;">No user dataset loaded</div>
             </div>
@@ -871,24 +872,24 @@ export class DspsToolkitModal {
               <input id="dsps-ssp-file" type="text" class="dsps-select" data-dsps-ssp-file placeholder="Confined ssp_data.h5 path (optional)" />
             </div>
 
-            <button type="button" class="dsps-btn dsps-btn-primary" data-dsps-run data-tooltip="Evaluate Diffstar SFH, SSP SED, photometry, and analytic gradients">Run DSPS Forward Model</button>
+            <button type="button" class="dsps-btn dsps-btn-primary" data-dsps-run data-cursor="pointer" data-tooltip="Evaluate Diffstar SFH, SSP SED, photometry, and analytic gradients">Run DSPS Forward Model</button>
             <div class="dsps-export-row">
-              <button type="button" class="dsps-btn" data-dsps-export="csv" data-tooltip="Download SED and analytic gradients as CSV">Export CSV</button>
-              <button type="button" class="dsps-btn" data-dsps-export="json" data-tooltip="Download complete DSPS result payload as JSON">Export JSON</button>
-              <button type="button" class="dsps-btn" data-dsps-export="python" data-tooltip="Download canonical Python JAX dsps and diffstar script">Export Python</button>
-              <button type="button" class="dsps-btn" data-dsps-export="bibtex" data-tooltip="Copy Hearin+23 DSPS and Alarcon+23 Diffstar BibTeX citations">Copy BibTeX</button>
+              <button type="button" class="dsps-btn" data-dsps-export="csv" data-cursor="pointer" data-tooltip="Download SED and analytic gradients as CSV">Export CSV</button>
+              <button type="button" class="dsps-btn" data-dsps-export="json" data-cursor="pointer" data-tooltip="Download complete DSPS result payload as JSON">Export JSON</button>
+              <button type="button" class="dsps-btn" data-dsps-export="python" data-cursor="pointer" data-tooltip="Download canonical Python JAX dsps and diffstar script">Export Python</button>
+              <button type="button" class="dsps-btn" data-dsps-export="bibtex" data-cursor="pointer" data-tooltip="Copy Hearin+23 DSPS and Alarcon+23 Diffstar BibTeX citations">Copy BibTeX</button>
             </div>
           </aside>
 
           <section class="dsps-main">
             <div class="dsps-kpi-grid" data-dsps-kpis></div>
             <div class="dsps-tabs" role="tablist" aria-label="DSPS diagnostic views">
-              <button type="button" id="dsps-tab-sfh" class="dsps-tab active" role="tab" aria-selected="true" aria-controls="dsps-tabpanel" tabindex="0" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
-              <button type="button" id="dsps-tab-sed" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
-              <button type="button" id="dsps-tab-gradients" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
+              <button type="button" id="dsps-tab-sfh" class="dsps-tab active" role="tab" aria-selected="true" aria-controls="dsps-tabpanel" tabindex="0" data-dsps-tab="sfh" data-cursor="pointer" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
+              <button type="button" id="dsps-tab-sed" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="sed" data-cursor="pointer" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
+              <button type="button" id="dsps-tab-gradients" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="gradients" data-cursor="pointer" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
             </div>
             <div id="dsps-tabpanel" class="dsps-canvas-wrap" role="tabpanel" aria-labelledby="dsps-tab-sfh">
-              <canvas role="img" class="dsps-canvas" data-dsps-canvas aria-label="Dsps diagnostic plot"></canvas>
+              <canvas role="img" class="dsps-canvas" data-dsps-canvas data-cursor="crosshair" aria-label="Dsps diagnostic plot"></canvas>
             </div>
             <div class="dsps-table-wrap">
               <table class="dsps-table" data-dsps-table>
@@ -1284,12 +1285,40 @@ export class DspsToolkitModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    const grid = this.overlay?.querySelector<HTMLElement>('[data-dsps-kpis]');
+    if (grid) {
+      grid.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Evaluating DSPS Diffstar SFH and SSP diagnostics',
+        cards: [{ titleWidth: 42, lineWidths: [76, 58], compact: true }],
+      })}</div>`;
+    }
+    const tbody = this.overlay?.querySelector<HTMLElement>('[data-dsps-tbody]');
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="9">${renderSkeletonLines({
+        label: 'Synthesizing DSPS photometry and analytic gradients table',
+        widths: [64, 88, 76, 82],
+        includeTitle: true,
+      })}</td></tr>`;
+    }
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    const grid = this.overlay?.querySelector<HTMLElement>('[data-dsps-kpis]');
+    if (grid) grid.innerHTML = '';
+    const tbody = this.overlay?.querySelector<HTMLElement>('[data-dsps-tbody]');
+    if (tbody) tbody.innerHTML = '';
+  }
+
   private async runModel(): Promise<void> {
     if (this.destroyed) return;
     this.runAbortController?.abort();
     const controller = new AbortController();
     this.runAbortController = controller;
     const seq = ++this.runSeq;
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    }
     this.setStatus('Evaluating Diffstar SFH(t), SSP convolution, and analytic gradients...');
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/dsps/run`, {
@@ -1302,6 +1331,9 @@ export class DspsToolkitModal {
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
         if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
+        if (!this.lastResult) {
+          this.clearColdSkeletonsOnError();
+        }
         this.setStatus(`DSPS solver error: ${err.error ?? resp.statusText}`, true);
         return;
       }
@@ -1318,6 +1350,9 @@ export class DspsToolkitModal {
       );
     } catch (e) {
       if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
+      if (!this.lastResult) {
+        this.clearColdSkeletonsOnError();
+      }
       this.setStatus(`Network error running DSPS toolkit: ${String(e)}`, true);
     } finally {
       if (this.runAbortController === controller) {

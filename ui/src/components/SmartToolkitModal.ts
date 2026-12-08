@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -482,7 +483,7 @@ export class SmartToolkitModal {
         border: 1px solid rgba(16, 185, 129, 0.35);
       }
       .sm-tk-btn {
-        cursor: pointer; border-radius: 8px; padding: 6px 12px;
+        cursor: pointer; min-height: 24px; min-width: 24px; border-radius: 8px; padding: 6px 12px;
         font-size: 12px; font-weight: 600;
         background: rgba(30, 41, 59, 0.85); color: #e2e8f0;
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -511,7 +512,7 @@ export class SmartToolkitModal {
         display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: #cbd5e1;
       }
       .sm-tk-select, .sm-tk-input {
-        width: 100%; box-sizing: border-box;
+        width: 100%; box-sizing: border-box; min-height: 24px;
         padding: 7px 9px; border-radius: 7px; font-size: 12.5px;
         background: #0f172a; color: #f1f5f9;
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -536,7 +537,7 @@ export class SmartToolkitModal {
         border-bottom: 1px solid rgba(148, 163, 184, 0.16);
       }
       .sm-tk-tab {
-        cursor: pointer; padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 600;
+        cursor: pointer; min-height: 24px; min-width: 24px; padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 600;
         background: transparent; color: #94a3b8; border: 1px solid transparent;
       }
       .sm-tk-tab[aria-selected="true"] {
@@ -551,6 +552,12 @@ export class SmartToolkitModal {
         background: #070d19; border: 1px solid rgba(148, 163, 184, 0.18);
       }
       .sm-tk-canvas { width: 100%; height: 100%; display: block; }
+      .sm-tk-skeleton-layer {
+        position: absolute; inset: 0; z-index: 2; padding: 16px;
+        display: flex; flex-direction: column; justify-content: center;
+        background: #070d19;
+      }
+      .sm-tk-skeleton-layer[hidden] { display: none; }
       .sm-tk-table {
         width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 14px;
         font-variant-numeric: tabular-nums;
@@ -613,6 +620,9 @@ export class SmartToolkitModal {
       [data-theme="light"] .sm-tk-canvas-wrap {
         background: #ffffff; border-color: #cbd5e1;
       }
+      [data-theme="light"] .sm-tk-skeleton-layer {
+        background: #ffffff;
+      }
       [data-theme="light"] .sm-tk-table th { background: #e2e8f0; color: #0f172a; }
       [data-theme="light"] .sm-tk-code { background: #f1f5f9; color: #0f172a; border-color: #cbd5e1; }
       [data-theme="light"] .sm-tk-error { background: #fee2e2; color: #991b1b; border-color: #f87171; }
@@ -622,7 +632,7 @@ export class SmartToolkitModal {
         .sm-tk-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       }
       @media (prefers-reduced-motion: reduce) {
-        .sm-tk-btn, .sm-tk-tab { transition: none; }
+        .sm-tk-btn, .sm-tk-tab { transition: none; animation: none; }
       }
     `;
     document.head.appendChild(style);
@@ -654,21 +664,21 @@ export class SmartToolkitModal {
         </div>
         <div class="sm-tk-header-actions">
           <span class="sm-tk-badge" data-slot="bridge-badge" data-tooltip="Engine provenance status">Analytical Preview</span>
-          <button type="button" class="sm-tk-btn" data-action="install-env" style="display:none;" data-tooltip="Install SMART backend package">Install smart</button>
-          <button type="button" class="sm-tk-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute with real upstream SMART radiative-transfer code">Run Upstream</button>
-          <button type="button" class="sm-tk-btn" data-action="popout" data-tooltip="Open SMART in a dedicated browser window">Pop Out</button>
-          <button type="button" class="sm-tk-btn" data-action="close" data-tooltip="Close SMART toolkit modal">Close</button>
+          <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="install-env" style="display:none;" data-tooltip="Install SMART backend package">Install smart</button>
+          <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="run-upstream" style="display:none;" data-tooltip="Execute with real upstream SMART radiative-transfer code">Run Upstream</button>
+          <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open SMART in a dedicated browser window">Pop Out</button>
+          <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="close" data-tooltip="Close SMART toolkit modal">Close</button>
         </div>
       </div>
       <div class="sm-tk-body">
         <aside class="sm-tk-sidebar">
           <div class="sm-tk-field">
             <label class="sm-tk-label" for="sm-tk-preset">JWST-Era Galaxy Preset</label>
-            <select id="sm-tk-preset" class="sm-tk-select" data-input="preset">${presetOptions}</select>
+            <select id="sm-tk-preset" class="sm-tk-select" data-cursor="pointer" data-input="preset">${presetOptions}</select>
           </div>
           <div class="sm-tk-field">
             <label class="sm-tk-label" for="sm-tk-z"><span>Redshift z</span><span data-slot="z-val">${this.req.redshift.toFixed(2)}</span></label>
-            <input id="sm-tk-z" class="sm-tk-input" type="range" min="0" max="15" step="0.05" value="${this.req.redshift}" data-input="redshift" />
+            <input id="sm-tk-z" class="sm-tk-input" type="range" data-cursor="pointer" min="0" max="15" step="0.05" value="${this.req.redshift}" data-input="redshift" />
           </div>
           <div class="sm-tk-grid2">
             <div class="sm-tk-field">
@@ -720,20 +730,20 @@ export class SmartToolkitModal {
               <input id="sm-tk-seed" class="sm-tk-input" type="number" min="1" max="999999" step="1" value="${this.req.seed}" data-input="seed" />
             </div>
           </div>
-          <button type="button" class="sm-tk-btn sm-tk-btn-primary" data-action="run" data-tooltip="Run seeded affine-invariant ensemble MCMC radiative-transfer SED fit">Run Bayesian MCMC Fit</button>
+          <button type="button" class="sm-tk-btn sm-tk-btn-primary" data-cursor="pointer" data-action="run" data-tooltip="Run seeded affine-invariant ensemble MCMC radiative-transfer SED fit">Run Bayesian MCMC Fit</button>
           <div class="sm-tk-field">
             <label class="sm-tk-label" for="sm-tk-upload-input">User Photometry (CSV / FITS / JSON / DAT)</label>
             <input id="sm-tk-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
             <div style="display:flex;gap:6px;">
-              <button type="button" class="sm-tk-btn" data-action="upload-file" style="flex:1;" data-tooltip="Upload observed photometry table">Upload Data</button>
-              <button type="button" class="sm-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="upload-file" style="flex:1;" data-tooltip="Upload observed photometry table">Upload Data</button>
+              <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="clear-upload" style="display:none;">Clear</button>
             </div>
             <div class="sm-tk-subtitle" data-slot="upload-status">No user photometry loaded</div>
           </div>
           <div class="sm-tk-export-row">
-            <button type="button" class="sm-tk-btn" data-action="export-csv" data-tooltip="Download photometry and posterior credible intervals as CSV">Export CSV</button>
-            <button type="button" class="sm-tk-btn" data-action="export-json" data-tooltip="Download full RT-SED and MCMC posterior payload as JSON">Export JSON</button>
-            <button type="button" class="sm-tk-btn" data-action="export-py" data-tooltip="Download canonical ch-var/SMART Python script">Export Python</button>
+            <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="export-csv" data-tooltip="Download photometry and posterior credible intervals as CSV">Export CSV</button>
+            <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="export-json" data-tooltip="Download full RT-SED and MCMC posterior payload as JSON">Export JSON</button>
+            <button type="button" class="sm-tk-btn" data-cursor="pointer" data-action="export-py" data-tooltip="Download canonical ch-var/SMART Python script">Export Python</button>
           </div>
         </aside>
         <section class="sm-tk-main">
@@ -745,16 +755,16 @@ export class SmartToolkitModal {
             <div class="sm-tk-kpi"><div class="sm-tk-kpi-label">log\u2081\u2080(L_IR / L\u2609)</div><div class="sm-tk-kpi-val" data-kpi="lir">--</div></div>
           </div>
           <div class="sm-tk-tabs" role="tablist" aria-label="SMART Analysis Views">
-            <button type="button" id="sm-tk-tab-sed" class="sm-tk-tab" role="tab" aria-selected="true" aria-controls="sm-tk-panel-sed" tabindex="0" data-tab="sed">RT-SED &amp; Components</button>
-            <button type="button" id="sm-tk-tab-corner" class="sm-tk-tab" role="tab" aria-selected="false" aria-controls="sm-tk-panel-corner" tabindex="-1" data-tab="corner">Posterior Corner &amp; Marginals</button>
-            <button type="button" id="sm-tk-tab-tables" class="sm-tk-tab" role="tab" aria-selected="false" aria-controls="sm-tk-panel-tables" tabindex="-1" data-tab="tables">Credible Intervals &amp; Bands</button>
-            <button type="button" id="sm-tk-tab-export" class="sm-tk-tab" role="tab" aria-selected="false" aria-controls="sm-tk-panel-export" tabindex="-1" data-tab="export">Python Bridge &amp; BibTeX</button>
+            <button type="button" id="sm-tk-tab-sed" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="true" aria-controls="sm-tk-panel-sed" tabindex="0" data-tab="sed">RT-SED &amp; Components</button>
+            <button type="button" id="sm-tk-tab-corner" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-corner" tabindex="-1" data-tab="corner">Posterior Corner &amp; Marginals</button>
+            <button type="button" id="sm-tk-tab-tables" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-tables" tabindex="-1" data-tab="tables">Credible Intervals &amp; Bands</button>
+            <button type="button" id="sm-tk-tab-export" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-export" tabindex="-1" data-tab="export">Python Bridge &amp; BibTeX</button>
           </div>
           <div class="sm-tk-panel" data-slot="panel">
             <div data-slot="error-box"></div>
             <div data-slot="upstream-banner"></div>
-            <div id="sm-tk-panel-sed" role="tabpanel" aria-labelledby="sm-tk-tab-sed" tabindex="0" class="sm-tk-canvas-wrap" data-view="sed"><canvas role="img" class="sm-tk-canvas" data-canvas="sed" aria-label="Smart SED plot"></canvas></div>
-            <div id="sm-tk-panel-corner" role="tabpanel" aria-labelledby="sm-tk-tab-corner" tabindex="0" class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><canvas role="img" class="sm-tk-canvas" data-canvas="corner" aria-label="Smart corner posterior plot"></canvas></div>
+            <div id="sm-tk-panel-sed" role="tabpanel" aria-labelledby="sm-tk-tab-sed" tabindex="0" class="sm-tk-canvas-wrap" data-view="sed"><div class="sm-tk-skeleton-layer" data-slot="sed-skeleton" hidden></div><canvas role="img" class="sm-tk-canvas" data-cursor="crosshair" data-canvas="sed" aria-label="Smart SED plot"></canvas></div>
+            <div id="sm-tk-panel-corner" role="tabpanel" aria-labelledby="sm-tk-tab-corner" tabindex="0" class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><div class="sm-tk-skeleton-layer" data-slot="corner-skeleton" hidden></div><canvas role="img" class="sm-tk-canvas" data-cursor="crosshair" data-canvas="corner" aria-label="Smart corner posterior plot"></canvas></div>
             <div id="sm-tk-panel-tables" role="tabpanel" aria-labelledby="sm-tk-tab-tables" tabindex="0" data-view="tables" style="display:none"></div>
             <div id="sm-tk-panel-export" role="tabpanel" aria-labelledby="sm-tk-tab-export" tabindex="0" data-view="export" style="display:none"></div>
           </div>
@@ -768,7 +778,84 @@ export class SmartToolkitModal {
     this.overlay = overlay;
     this.dialog = dialog;
 
+    this.renderColdSkeletons();
     this.bindEvents();
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.dialog) return;
+    for (const key of ['mstar', 'sfr', 'fagn', 'chi2', 'lir']) {
+      const el = this.dialog.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
+      if (el) {
+        el.innerHTML = renderSkeletonLines({
+          label: 'Loading SMART Bayesian MCMC posterior KPI',
+          widths: [70],
+          compact: true,
+        });
+      }
+    }
+    const sedSkel = this.dialog.querySelector<HTMLElement>('[data-slot="sed-skeleton"]');
+    if (sedSkel) {
+      sedSkel.innerHTML = renderSkeletonCardStack({
+        label: 'Loading SMART radiative-transfer SED decomposition',
+        cards: [
+          { titleWidth: 44, lineWidths: [82, 66], compact: true },
+          { titleWidth: 38, lineWidths: [74, 58], compact: true },
+        ],
+      });
+      sedSkel.hidden = false;
+    }
+    const cornerSkel = this.dialog.querySelector<HTMLElement>('[data-slot="corner-skeleton"]');
+    if (cornerSkel) {
+      cornerSkel.innerHTML = renderSkeletonCardStack({
+        label: 'Loading SMART MCMC posterior corner plot',
+        cards: [
+          { titleWidth: 42, lineWidths: [78, 60], compact: true },
+          { titleWidth: 36, lineWidths: [70, 52], compact: true },
+        ],
+      });
+      cornerSkel.hidden = false;
+    }
+    const tablesEl = this.dialog.querySelector<HTMLElement>('[data-view="tables"]');
+    if (tablesEl) {
+      tablesEl.innerHTML = renderSkeletonCardStack({
+        label: 'Loading SMART posterior credible intervals and photometric bands',
+        cards: [
+          { titleWidth: 48, lineWidths: [86, 72], compact: true },
+          { titleWidth: 40, lineWidths: [76, 62], compact: true },
+        ],
+      });
+    }
+    const exportEl = this.dialog.querySelector<HTMLElement>('[data-view="export"]');
+    if (exportEl) {
+      exportEl.innerHTML = renderSkeletonLines({
+        label: 'Loading SMART Python bridge script and BibTeX',
+        widths: [56, 84, 72, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (!this.dialog) return;
+    for (const slot of ['sed-skeleton', 'corner-skeleton']) {
+      const el = this.dialog.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      if (el) {
+        el.innerHTML = '';
+        el.hidden = true;
+      }
+    }
+    if (!this.result) {
+      for (const key of ['mstar', 'sfr', 'fagn', 'chi2', 'lir']) {
+        const el = this.dialog.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
+        if (el) el.textContent = '--';
+      }
+      const tablesEl = this.dialog.querySelector<HTMLElement>('[data-view="tables"]');
+      if (tablesEl) tablesEl.textContent = 'SMART posterior tables unavailable.';
+      const exportEl = this.dialog.querySelector<HTMLElement>('[data-view="export"]');
+      if (exportEl) exportEl.textContent = 'SMART Python bridge export unavailable.';
+    }
   }
 
   private bindEvents(): void {
@@ -1171,6 +1258,10 @@ export class SmartToolkitModal {
     this.isRunning = true;
     this.errorMessage = null;
     this.updateRunButtonState();
+    this.renderErrorBox();
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/smart/run`, {
@@ -1187,11 +1278,13 @@ export class SmartToolkitModal {
       const data = (await resp.json()) as SmartToolkitResult;
       if (gen !== this.runRequestGen) return;
       this.result = data;
+      this.clearColdSkeletons();
       this.updateKpis();
       this.renderActiveView();
     } catch (err: unknown) {
       if ((err as { name?: string })?.name === 'AbortError') return;
       this.errorMessage = err instanceof Error ? err.message : 'SMART MCMC fit failed';
+      this.clearColdSkeletons();
       this.renderErrorBox();
     } finally {
       if (gen === this.runRequestGen) {

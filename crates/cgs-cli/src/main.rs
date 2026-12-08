@@ -1483,45 +1483,52 @@ struct HostedRaycastArgs {
         value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(100..=300_000)
     )]
     timeout_ms: u64,
-    /// Impact parameter b in kpc (converted to an exact two-point ray p0->p1; conflicts with --p0/--p1/--impact-b).
+    /// Impact parameter b in kpc (converted to an exact two-point ray p0->p1; conflicts with --p0/--p1/--impact-b/--b-list).
     #[arg(
         short = 'b',
         long,
         alias = "impact-b-kpc",
         allow_negative_numbers = true,
-        conflicts_with_all = ["p0", "p1", "impact_b"]
+        conflicts_with_all = ["p0", "p1", "impact_b", "b_list"]
     )]
     b_kpc: Option<f64>,
-    /// Normalized angular impact parameter fraction b / (box/2) forwarded directly as `impact_b` (conflicts with --p0/--p1/--b-kpc).
+    /// Comma-separated physical impact parameters in kpc for a radial profile sweep (e.g., `15,30,60,100`; conflicts with --b-kpc/--impact-b/--p0/--p1).
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        conflicts_with_all = ["b_kpc", "impact_b", "p0", "p1"]
+    )]
+    b_list: Option<String>,
+    /// Normalized angular impact parameter fraction b / (box/2) forwarded directly as `impact_b` (conflicts with --p0/--p1/--b-kpc/--b-list).
     #[arg(
         long,
         allow_negative_numbers = true,
-        conflicts_with_all = ["p0", "p1", "b_kpc"]
+        conflicts_with_all = ["p0", "p1", "b_kpc", "b_list"]
     )]
     impact_b: Option<f64>,
-    /// Ray path length in kpc when using `--b-kpc` (default 400.0).
+    /// Ray path length in kpc when using `--b-kpc` or `--b-list` (default 400.0).
     #[arg(long, default_value_t = 400.0, allow_negative_numbers = true)]
     length_kpc: f64,
-    /// Sightline azimuth angle in degrees (used with `--b-kpc` or `--impact-b`).
+    /// Sightline azimuth angle in degrees (used with `--b-kpc`, `--b-list`, or `--impact-b`).
     #[arg(long, allow_negative_numbers = true)]
     azimuth_deg: Option<f64>,
-    /// Sightline inclination angle in degrees (used with `--b-kpc` or `--impact-b`).
+    /// Sightline inclination angle in degrees (used with `--b-kpc`, `--b-list`, or `--impact-b`).
     #[arg(long, allow_negative_numbers = true)]
     inclination_deg: Option<f64>,
-    /// Custom 2-point sightline start x,y,z in kpc (requires --p1; conflicts with --b-kpc/--impact-b).
+    /// Custom 2-point sightline start x,y,z in kpc (requires --p1; conflicts with --b-kpc/--impact-b/--b-list).
     #[arg(
         long,
         allow_hyphen_values = true,
         requires = "p1",
-        conflicts_with_all = ["b_kpc", "impact_b"]
+        conflicts_with_all = ["b_kpc", "impact_b", "b_list"]
     )]
     p0: Option<String>,
-    /// Custom 2-point sightline end x,y,z in kpc (requires --p0; conflicts with --b-kpc/--impact-b).
+    /// Custom 2-point sightline end x,y,z in kpc (requires --p0; conflicts with --b-kpc/--impact-b/--b-list).
     #[arg(
         long,
         allow_hyphen_values = true,
         requires = "p0",
-        conflicts_with_all = ["b_kpc", "impact_b"]
+        conflicts_with_all = ["b_kpc", "impact_b", "b_list"]
     )]
     p1: Option<String>,
     /// Number of sample points along the ray (32..=2048).
@@ -1554,6 +1561,9 @@ struct HostedRaycastArgs {
     /// Consult only the local confined SSD cache without making network requests.
     #[arg(long, default_value_t = false)]
     prefer_local: bool,
+    /// Optional path to write a CSV table of hosted raycast results (supports both single sightlines and `--b-list` sweeps).
+    #[arg(long)]
+    csv_out: Option<PathBuf>,
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -7669,7 +7679,44 @@ fn resolve_hosted_raycast_endpoint(raw_url: &str) -> Result<String, CliError> {
     }
 }
 
+fn parse_hosted_b_list(raw: &str) -> Result<Vec<f64>, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage(
+            "Invalid --b-list: provide at least one finite non-negative impact parameter in kpc (e.g., 15,30,60,100)".to_string(),
+        ));
+    }
+    let mut values = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(CliError::Usage(format!(
+                "Invalid --b-list '{raw}': empty impact parameter entry"
+            )));
+        }
+        let val: f64 = token.parse().map_err(|_| {
+            CliError::Usage(format!(
+                "Invalid --b-list entry '{token}': expected a finite non-negative number in kpc"
+            ))
+        })?;
+        if !val.is_finite() || val < 0.0 {
+            return Err(CliError::Usage(format!(
+                "Invalid --b-list entry '{token}': expected a finite non-negative number in kpc"
+            )));
+        }
+        values.push(val);
+    }
+    Ok(values)
+}
+
 fn build_hosted_raycast_request_body(args: &HostedRaycastArgs) -> Result<serde_json::Value, CliError> {
+    build_hosted_raycast_request_body_with_b_override(args, None)
+}
+
+fn build_hosted_raycast_request_body_with_b_override(
+    args: &HostedRaycastArgs,
+    b_kpc_override: Option<f64>,
+) -> Result<serde_json::Value, CliError> {
     let object_id = args.object_id.trim();
     if object_id.is_empty() {
         return Err(CliError::Usage(
@@ -7753,7 +7800,7 @@ fn build_hosted_raycast_request_body(args: &HostedRaycastArgs) -> Result<serde_j
             ));
         }
         (None, None) => {
-            if let Some(b_kpc) = args.b_kpc {
+            if let Some(b_kpc) = b_kpc_override.or(args.b_kpc) {
                 if !b_kpc.is_finite() || b_kpc < 0.0 {
                     return Err(CliError::Usage(format!(
                         "Invalid --b-kpc {b_kpc}: expected a finite non-negative number"
@@ -8019,49 +8066,533 @@ fn format_hosted_raycast_summary(body: &serde_json::Value) -> String {
     out.trim_end().to_string()
 }
 
-async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), CliError> {
-    let json = ray_args.json;
-    let req_body = build_hosted_raycast_request_body(&ray_args)?;
-    let (status_code, body, remote_info) = if let Some(ref raw_url) = ray_args.url {
-        let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
-        let client = build_remote_http_client(ray_args.timeout_ms)?;
-        let body_bytes = serde_json::to_vec(&req_body)?;
-        let mut req = client
-            .post(&endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_bytes);
-        if let Some(tok) = resolve_remote_auth_token(ray_args.token.as_deref()) {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
-        let t0 = Instant::now();
-        let resp = req.send().await.map_err(|e| {
-            CliError::Runtime(format!("Hosted raycast request to '{endpoint}' failed: {e}"))
-        })?;
-        let code = resp.status().as_u16();
-        let cache_status = parse_cache_status_header(resp.headers());
-        let bytes = resp.bytes().await.map_err(|e| {
-            CliError::Runtime(format!(
-                "Failed reading hosted raycast response from '{endpoint}': {e}"
-            ))
-        })?;
-        let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-            let preview = String::from_utf8_lossy(&bytes);
-            CliError::Runtime(format!(
-                "Invalid JSON response from '{endpoint}' (HTTP {code}): {e} ({})",
-                preview.trim()
-            ))
-        })?;
-        (code, parsed, Some((endpoint, latency_ms, cache_status)))
+#[derive(Debug, Clone)]
+struct HostedRaycastSweepIonMetric {
+    label: String,
+    log10_n_cm2: Option<f64>,
+    ew_ma: Option<f64>,
+    v_centroid_kms: Option<f64>,
+    dv90_kms: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct HostedRaycastSweepEntry {
+    b_kpc: Option<f64>,
+    object_id: String,
+    status: String,
+    http_status: u16,
+    provenance: String,
+    source: String,
+    cache_status: Option<String>,
+    oracle_proxied: bool,
+    model: Option<String>,
+    hi_source: Option<String>,
+    num_cells_intersected: Option<u64>,
+    total_nh_cm2: Option<f64>,
+    total_ms: Option<f64>,
+    latency_ms: Option<f64>,
+    http_cache_status: Option<String>,
+    error: Option<String>,
+    fallback_reason: Option<String>,
+    ions: Vec<HostedRaycastSweepIonMetric>,
+    response: serde_json::Value,
+}
+
+fn build_hosted_raycast_sweep_entry(
+    b_kpc: Option<f64>,
+    fallback_object_id: &str,
+    http_status: u16,
+    body: serde_json::Value,
+    latency_ms: Option<f64>,
+    http_cache_status: Option<String>,
+) -> HostedRaycastSweepEntry {
+    let unavailable = is_hosted_raycast_unavailable(&body);
+    let object_id = body
+        .get("object_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_object_id)
+        .to_string();
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if unavailable {
+            "hosted_option_b_unavailable"
+        } else {
+            "hosted_option_b"
+        })
+        .to_string();
+    let cache_status = body
+        .get("cache_status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let oracle_proxied = body
+        .get("oracle_proxied")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let provenance = if unavailable {
+        source.clone()
     } else {
-        let state = local_app_state();
-        let (code, body) = invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(req_body))
-            .await
-            .map_err(CliError::Runtime)?;
-        (code, body, None)
+        let mut p = source.clone();
+        if let Some(ref cs) = cache_status {
+            p.push('/');
+            p.push_str(cs);
+        }
+        if oracle_proxied {
+            p.push_str("+oracle");
+        }
+        p
     };
 
-    if status_code >= 400 && !is_hosted_raycast_unavailable(&body) {
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let hi_source = body
+        .get("hi_source")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let num_cells_intersected = body.get("num_cells_intersected").and_then(|v| v.as_u64());
+    let total_nh_cm2 = body
+        .get("total_nh_cm2")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let total_ms = body
+        .get("total_ms")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite());
+    let error = body
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let fallback_reason = body
+        .get("fallback_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut ions = Vec::new();
+    if !unavailable {
+        if let Some(spectra) = body.get("spectra").and_then(|v| v.as_array()) {
+            for spec in spectra {
+                let label = spec
+                    .get("label")
+                    .or_else(|| spec.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let log10_n_cm2 = spec
+                    .get("log10_n_cm2")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite());
+                let kin = spec.get("kinematics");
+                let ew_ma = kin
+                    .and_then(|k| k.get("ew_ma"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite());
+                let v_centroid_kms = kin
+                    .and_then(|k| k.get("v_centroid_kms"))
+                    .or_else(|| spec.get("v_centroid_kms"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite());
+                let dv90_kms = kin
+                    .and_then(|k| k.get("dv90_kms"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite());
+                ions.push(HostedRaycastSweepIonMetric {
+                    label,
+                    log10_n_cm2,
+                    ew_ma,
+                    v_centroid_kms,
+                    dv90_kms,
+                });
+            }
+        }
+    }
+
+    HostedRaycastSweepEntry {
+        b_kpc,
+        object_id,
+        status: if unavailable {
+            "unavailable".to_string()
+        } else {
+            "ok".to_string()
+        },
+        http_status,
+        provenance,
+        source,
+        cache_status,
+        oracle_proxied,
+        model,
+        hi_source,
+        num_cells_intersected,
+        total_nh_cm2,
+        total_ms,
+        latency_ms,
+        http_cache_status,
+        error,
+        fallback_reason,
+        ions,
+        response: body,
+    }
+}
+
+fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            let log10_total_nh_cm2 = entry
+                .total_nh_cm2
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.log10());
+            let ions_json: Vec<serde_json::Value> = entry
+                .ions
+                .iter()
+                .map(|ion| {
+                    serde_json::json!({
+                        "label": ion.label,
+                        "log10_n_cm2": ion.log10_n_cm2,
+                        "ew_ma": ion.ew_ma,
+                        "v_centroid_kms": ion.v_centroid_kms,
+                        "dv90_kms": ion.dv90_kms,
+                    })
+                })
+                .collect();
+            let mut obj = serde_json::Map::new();
+            obj.insert("b_kpc".to_string(), serde_json::json!(entry.b_kpc));
+            obj.insert("object_id".to_string(), serde_json::json!(entry.object_id));
+            obj.insert("status".to_string(), serde_json::json!(entry.status));
+            obj.insert(
+                "http_status".to_string(),
+                serde_json::json!(entry.http_status),
+            );
+            obj.insert(
+                "provenance".to_string(),
+                serde_json::json!(entry.provenance),
+            );
+            obj.insert("source".to_string(), serde_json::json!(entry.source));
+            if let Some(ref cs) = entry.cache_status {
+                obj.insert("cache_status".to_string(), serde_json::json!(cs));
+            }
+            obj.insert(
+                "oracle_proxied".to_string(),
+                serde_json::json!(entry.oracle_proxied),
+            );
+            if let Some(ref model) = entry.model {
+                obj.insert("model".to_string(), serde_json::json!(model));
+            }
+            if let Some(ref hi_source) = entry.hi_source {
+                obj.insert("hi_source".to_string(), serde_json::json!(hi_source));
+            }
+            if let Some(n_cells) = entry.num_cells_intersected {
+                obj.insert(
+                    "num_cells_intersected".to_string(),
+                    serde_json::json!(n_cells),
+                );
+            }
+            if let Some(nh) = entry.total_nh_cm2 {
+                obj.insert("total_nh_cm2".to_string(), serde_json::json!(nh));
+            }
+            if let Some(log_nh) = log10_total_nh_cm2 {
+                obj.insert(
+                    "log10_total_nh_cm2".to_string(),
+                    serde_json::json!(log_nh),
+                );
+            }
+            if let Some(ms) = entry.total_ms {
+                obj.insert("total_ms".to_string(), serde_json::json!(ms));
+            }
+            if let Some(ms) = entry.latency_ms {
+                obj.insert("latency_ms".to_string(), serde_json::json!(ms));
+            }
+            if let Some(ref hc) = entry.http_cache_status {
+                obj.insert("http_cache_status".to_string(), serde_json::json!(hc));
+            }
+            if let Some(ref err) = entry.error {
+                obj.insert("error".to_string(), serde_json::json!(err));
+            }
+            if let Some(ref reason) = entry.fallback_reason {
+                obj.insert("fallback_reason".to_string(), serde_json::json!(reason));
+            }
+            obj.insert("ions".to_string(), serde_json::Value::Array(ions_json));
+            obj.insert("response".to_string(), entry.response.clone());
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+    serde_json::Value::Array(items)
+}
+
+fn format_hosted_raycast_sweep_table(
+    entries: &[HostedRaycastSweepEntry],
+    endpoint: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let object_id = entries
+        .first()
+        .map(|e| e.object_id.as_str())
+        .unwrap_or("unknown");
+    let ok_count = entries.iter().filter(|e| e.status == "ok").count();
+    let unavail_count = entries.len().saturating_sub(ok_count);
+    let _ = writeln!(
+        out,
+        "Hosted Option B Radial Sweep: {object_id} ({} impact parameters: {ok_count} ok, {unavail_count} unavailable)",
+        entries.len()
+    );
+    if let Some(ep) = endpoint {
+        let _ = writeln!(out, "Endpoint:  {ep}");
+    }
+    let _ = writeln!(
+        out,
+        "{:>8}  {:<11}  {:<28}  {:>10}  Ions (log N / EW [mA])",
+        "b [kpc]", "Status", "Provenance", "log10(N_H)"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(100));
+    for entry in entries {
+        let b_str = entry
+            .b_kpc
+            .map(|b| format!("{b:.1}"))
+            .unwrap_or_else(|| "---".to_string());
+        let log_nh_str = entry
+            .total_nh_cm2
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| format!("{:.2}", v.log10()))
+            .unwrap_or_else(|| "---".to_string());
+        let detail = if entry.status != "ok" {
+            entry
+                .fallback_reason
+                .as_deref()
+                .or(entry.error.as_deref())
+                .unwrap_or("unavailable")
+                .to_string()
+        } else if entry.ions.is_empty() {
+            "---".to_string()
+        } else {
+            entry
+                .ions
+                .iter()
+                .map(|ion| {
+                    let log_n = ion
+                        .log10_n_cm2
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "---".to_string());
+                    let ew = ion
+                        .ew_ma
+                        .map(|v| format!("{v:.1} mA"))
+                        .unwrap_or_else(|| "---".to_string());
+                    format!("{}: {log_n} / {ew}", ion.label)
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let _ = writeln!(
+            out,
+            "{b_str:>8}  {:<11}  {:<28}  {log_nh_str:>10}  {detail}",
+            entry.status, entry.provenance
+        );
+    }
+    out.trim_end().to_string()
+}
+
+fn csv_escape_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn csv_ion_column_stem(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut prev_underscore = false;
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "ion".to_string()
+    } else {
+        out
+    }
+}
+
+fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> String {
+    use std::fmt::Write as _;
+    let mut ion_labels: Vec<String> = Vec::new();
+    for entry in entries {
+        for ion in &entry.ions {
+            if !ion_labels.iter().any(|existing| existing == &ion.label) {
+                ion_labels.push(ion.label.clone());
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let mut header = vec![
+        "b_kpc".to_string(),
+        "object_id".to_string(),
+        "status".to_string(),
+        "provenance".to_string(),
+        "log10_total_nh_cm2".to_string(),
+        "num_cells".to_string(),
+        "total_ms".to_string(),
+    ];
+    for label in &ion_labels {
+        let stem = csv_ion_column_stem(label);
+        header.push(format!("{stem}_log10_n_cm2"));
+        header.push(format!("{stem}_ew_ma"));
+    }
+    header.push("error".to_string());
+    let _ = writeln!(
+        out,
+        "{}",
+        header
+            .iter()
+            .map(|h| csv_escape_field(h))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    for entry in entries {
+        let mut cols: Vec<String> = Vec::with_capacity(header.len());
+        cols.push(
+            entry
+                .b_kpc
+                .filter(|v| v.is_finite())
+                .map(|b| format!("{b:.3}"))
+                .unwrap_or_default(),
+        );
+        cols.push(csv_escape_field(&entry.object_id));
+        cols.push(csv_escape_field(&entry.status));
+        cols.push(csv_escape_field(&entry.provenance));
+        cols.push(
+            entry
+                .total_nh_cm2
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| format!("{:.4}", v.log10()))
+                .unwrap_or_default(),
+        );
+        cols.push(
+            entry
+                .num_cells_intersected
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+        );
+        cols.push(
+            entry
+                .total_ms
+                .filter(|v| v.is_finite())
+                .map(|ms| format!("{ms:.3}"))
+                .unwrap_or_default(),
+        );
+        for label in &ion_labels {
+            if let Some(ion) = entry.ions.iter().find(|i| &i.label == label) {
+                cols.push(
+                    ion.log10_n_cm2
+                        .map(|v| format!("{v:.4}"))
+                        .unwrap_or_default(),
+                );
+                cols.push(ion.ew_ma.map(|v| format!("{v:.3}")).unwrap_or_default());
+            } else {
+                cols.push(String::new());
+                cols.push(String::new());
+            }
+        }
+        let err_text = if entry.status == "ok" {
+            ""
+        } else {
+            entry
+                .error
+                .as_deref()
+                .or(entry.fallback_reason.as_deref())
+                .unwrap_or("unavailable")
+        };
+        cols.push(csv_escape_field(err_text));
+        let _ = writeln!(out, "{}", cols.join(","));
+    }
+
+    out
+}
+
+fn write_hosted_raycast_csv(
+    path: &Path,
+    entries: &[HostedRaycastSweepEntry],
+) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CliError::Runtime(format!(
+                    "Failed creating parent directory '{}' for --csv-out: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    let csv_body = format_hosted_raycast_sweep_csv(entries);
+    std::fs::write(path, csv_body).map_err(|e| {
+        CliError::Runtime(format!(
+            "Failed writing hosted raycast CSV to '{}': {e}",
+            path.display()
+        ))
+    })
+}
+
+async fn send_hosted_raycast_http(
+    client: &reqwest::Client,
+    endpoint: &str,
+    auth_token: Option<&str>,
+    req_body: &serde_json::Value,
+) -> Result<(u16, serde_json::Value, f64, Option<String>), CliError> {
+    let body_bytes = serde_json::to_vec(req_body)?;
+    let mut req = client
+        .post(endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes);
+    if let Some(tok) = auth_token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let t0 = Instant::now();
+    let resp = req.send().await.map_err(|e| {
+        CliError::Runtime(format!("Hosted raycast request to '{endpoint}' failed: {e}"))
+    })?;
+    let code = resp.status().as_u16();
+    let cache_status = parse_cache_status_header(resp.headers());
+    let bytes = resp.bytes().await.map_err(|e| {
+        CliError::Runtime(format!(
+            "Failed reading hosted raycast response from '{endpoint}': {e}"
+        ))
+    })?;
+    let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        let preview = String::from_utf8_lossy(&bytes);
+        CliError::Runtime(format!(
+            "Invalid JSON response from '{endpoint}' (HTTP {code}): {e} ({})",
+            preview.trim()
+        ))
+    })?;
+    Ok((code, parsed, latency_ms, cache_status))
+}
+
+fn check_hosted_raycast_error_status(
+    status_code: u16,
+    body: &serde_json::Value,
+) -> Result<(), CliError> {
+    if status_code >= 400 && !is_hosted_raycast_unavailable(body) {
         let msg = body
             .get("error")
             .and_then(|v| v.as_str())
@@ -8075,6 +8606,124 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
             CliError::Runtime(msg)
         });
     }
+    Ok(())
+}
+
+async fn execute_hosted_raycast_sweep(
+    ray_args: &HostedRaycastArgs,
+    b_values: &[f64],
+    local_state: Option<AppState>,
+) -> Result<(Vec<HostedRaycastSweepEntry>, Option<String>), CliError> {
+    let mut payloads = Vec::with_capacity(b_values.len());
+    for &b_kpc in b_values {
+        let req_body = build_hosted_raycast_request_body_with_b_override(ray_args, Some(b_kpc))?;
+        payloads.push((b_kpc, req_body));
+    }
+
+    let fallback_object_id = ray_args.object_id.trim();
+    let mut entries = Vec::with_capacity(payloads.len());
+
+    if let Some(ref raw_url) = ray_args.url {
+        let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
+        let client = build_remote_http_client(ray_args.timeout_ms)?;
+        let auth_token = resolve_remote_auth_token(ray_args.token.as_deref());
+        for (b_kpc, req_body) in payloads {
+            let (code, body, latency_ms, cache_status) =
+                send_hosted_raycast_http(&client, &endpoint, auth_token.as_deref(), &req_body)
+                    .await?;
+            check_hosted_raycast_error_status(code, &body)?;
+            entries.push(build_hosted_raycast_sweep_entry(
+                Some(b_kpc),
+                fallback_object_id,
+                code,
+                body,
+                Some(latency_ms),
+                cache_status,
+            ));
+        }
+        Ok((entries, Some(endpoint)))
+    } else {
+        let state = local_state.unwrap_or_else(local_app_state);
+        for (b_kpc, req_body) in payloads {
+            let (code, body) =
+                invoke_local_api_json(state.clone(), "POST", "/api/hosted/raycast", Some(req_body))
+                    .await
+                    .map_err(CliError::Runtime)?;
+            check_hosted_raycast_error_status(code, &body)?;
+            entries.push(build_hosted_raycast_sweep_entry(
+                Some(b_kpc),
+                fallback_object_id,
+                code,
+                body,
+                None,
+                None,
+            ));
+        }
+        Ok((entries, None))
+    }
+}
+
+async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), CliError> {
+    let json = ray_args.json;
+
+    if let Some(ref raw_b_list) = ray_args.b_list {
+        let b_values = parse_hosted_b_list(raw_b_list)?;
+        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray_args, &b_values, None).await?;
+        if let Some(ref csv_path) = ray_args.csv_out {
+            write_hosted_raycast_csv(csv_path, &entries)?;
+        }
+        if json {
+            let out_json = hosted_raycast_sweep_to_json(&entries);
+            println!("{}", serde_json::to_string_pretty(&out_json)?);
+        } else {
+            println!(
+                "{}",
+                format_hosted_raycast_sweep_table(&entries, endpoint.as_deref())
+            );
+            if let Some(ref csv_path) = ray_args.csv_out {
+                println!(
+                    "CSV written: {} ({} rows)",
+                    csv_path.display(),
+                    entries.len()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let req_body = build_hosted_raycast_request_body(&ray_args)?;
+    let (status_code, body, remote_info) = if let Some(ref raw_url) = ray_args.url {
+        let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
+        let client = build_remote_http_client(ray_args.timeout_ms)?;
+        let auth_token = resolve_remote_auth_token(ray_args.token.as_deref());
+        let (code, parsed, latency_ms, cache_status) =
+            send_hosted_raycast_http(&client, &endpoint, auth_token.as_deref(), &req_body).await?;
+        (code, parsed, Some((endpoint, latency_ms, cache_status)))
+    } else {
+        let state = local_app_state();
+        let (code, body) = invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(req_body))
+            .await
+            .map_err(CliError::Runtime)?;
+        (code, body, None)
+    };
+
+    check_hosted_raycast_error_status(status_code, &body)?;
+
+    if let Some(ref csv_path) = ray_args.csv_out {
+        let (latency_ms, http_cache_status) = remote_info
+            .as_ref()
+            .map(|(_, lat, cs)| (Some(*lat), cs.clone()))
+            .unwrap_or((None, None));
+        let entry = build_hosted_raycast_sweep_entry(
+            ray_args.b_kpc,
+            ray_args.object_id.trim(),
+            status_code,
+            body.clone(),
+            latency_ms,
+            http_cache_status,
+        );
+        write_hosted_raycast_csv(csv_path, &[entry])?;
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&body)?);
@@ -8084,6 +8733,9 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
             println!("Endpoint:  {endpoint} ({meta})");
         }
         println!("{}", format_hosted_raycast_summary(&body));
+        if let Some(ref csv_path) = ray_args.csv_out {
+            println!("CSV written: {} (1 row)", csv_path.display());
+        }
     }
     Ok(())
 }
@@ -11794,5 +12446,464 @@ mod tests {
             .starts_with("GET /api/toolkits/pyigm/status?refresh=true HTTP/"));
         assert!(recorded[1].1, "MISS request must send Accept-Encoding: gzip");
         assert!(recorded[1].2, "MISS request must forward Bearer token");
+    }
+
+    #[test]
+    fn test_hosted_raycast_b_list_cli_parsing_and_validation() {
+        // Valid --b-list + --csv-out parsing
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--b-list",
+            "15,30,60,100",
+            "--csv-out",
+            "/tmp/radial_sweep.csv",
+            "--ions",
+            "HI,OVI",
+            "--json",
+        ])
+        .expect("parse raycast hosted with --b-list and --csv-out");
+        assert!(cli.wants_json());
+        match cli.command {
+            Commands::Raycast {
+                subcommand: Some(RaycastSubcommand::Hosted(ray)),
+                ..
+            } => {
+                assert_eq!(ray.b_list.as_deref(), Some("15,30,60,100"));
+                assert_eq!(
+                    ray.csv_out.as_deref(),
+                    Some(Path::new("/tmp/radial_sweep.csv"))
+                );
+                assert!(ray.b_kpc.is_none());
+                assert!(ray.json);
+            }
+            _ => panic!("expected Commands::Raycast hosted"),
+        }
+
+        // Mutual exclusion with --b-kpc / -b / --impact-b / --p0 / --p1
+        for bad_args in [
+            vec![
+                "cgs", "raycast", "hosted", "--b-list", "15,30", "--b-kpc", "20",
+            ],
+            vec!["cgs", "raycast", "hosted", "--b-list", "15,30", "-b", "20"],
+            vec![
+                "cgs",
+                "raycast",
+                "hosted",
+                "--b-list",
+                "15,30",
+                "--impact-b",
+                "0.25",
+            ],
+            vec![
+                "cgs",
+                "raycast",
+                "hosted",
+                "--b-list",
+                "15,30",
+                "--p0",
+                "0,0,-100",
+                "--p1",
+                "0,0,100",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad_args).is_err(),
+                "expected conflict for {bad_args:?}"
+            );
+        }
+
+        // Valid b-list parsing
+        assert_eq!(
+            parse_hosted_b_list("0, 15.5, 30, 60, 100").unwrap(),
+            vec![0.0, 15.5, 30.0, 60.0, 100.0]
+        );
+        assert_eq!(parse_hosted_b_list("42.25").unwrap(), vec![42.25]);
+
+        // Reject empty, negative, non-finite, malformed values
+        for bad in [
+            "",
+            "   ",
+            ",",
+            "15,",
+            ",15",
+            "15,,30",
+            "-5",
+            "15,-30,60",
+            "NaN",
+            "15,NaN",
+            "inf",
+            "-inf",
+            "15,abc",
+        ] {
+            assert!(
+                matches!(parse_hosted_b_list(bad), Err(CliError::Usage(_))),
+                "expected Usage error for --b-list '{bad}'"
+            );
+        }
+
+        // Top-level subcommand count remains strictly 34
+        assert_eq!(Cli::command().get_subcommands().count(), 34);
+    }
+
+    #[test]
+    fn test_hosted_raycast_sweep_json_table_and_csv_formatting() {
+        let ok_15 = build_hosted_raycast_sweep_entry(
+            Some(15.0),
+            "cgm-488530",
+            200,
+            serde_json::json!({
+                "available": true,
+                "source": "hosted_option_b",
+                "object_id": "cgm-488530",
+                "cache_status": "disk_hit",
+                "oracle_proxied": false,
+                "model": "c23-fg20",
+                "hi_source": "snapshot_xHI",
+                "num_cells_intersected": 48,
+                "total_nh_cm2": 1.0e20,
+                "total_ms": 4.25,
+                "spectra": [
+                    {
+                        "label": "HI 1216",
+                        "log10_n_cm2": 18.40,
+                        "kinematics": { "ew_ma": 412.0, "v_centroid_kms": -5.0, "dv90_kms": 80.0 }
+                    },
+                    {
+                        "label": "O VI 1032",
+                        "log10_n_cm2": 14.32,
+                        "kinematics": { "ew_ma": 185.6, "v_centroid_kms": -12.4, "dv90_kms": 94.2 }
+                    }
+                ]
+            }),
+            Some(5.12),
+            Some("HIT".to_string()),
+        );
+        let unavail_30 = build_hosted_raycast_sweep_entry(
+            Some(30.0),
+            "cgm-488530",
+            404,
+            serde_json::json!({
+                "available": false,
+                "source": "hosted_option_b_unavailable",
+                "object_id": "cgm-488530",
+                "fallback_reason": "No Option B CGS1 gas bundle, cache miss",
+                "error": "bundle missing, prefer_local=true"
+            }),
+            Some(1.05),
+            Some("MISS".to_string()),
+        );
+
+        let entries = vec![ok_15, unavail_30];
+
+        // 1. JSON array output
+        let json_val = hosted_raycast_sweep_to_json(&entries);
+        let arr = json_val.as_array().expect("JSON array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["b_kpc"], 15.0);
+        assert_eq!(arr[0]["status"], "ok");
+        assert_eq!(arr[0]["provenance"], "hosted_option_b/disk_hit");
+        assert_eq!(arr[0]["ions"][0]["label"], "HI 1216");
+        assert_eq!(arr[0]["ions"][1]["ew_ma"], 185.6);
+        assert_eq!(arr[1]["b_kpc"], 30.0);
+        assert_eq!(arr[1]["status"], "unavailable");
+        assert_eq!(arr[1]["http_status"], 404);
+        assert_eq!(arr[1]["provenance"], "hosted_option_b_unavailable");
+        assert_eq!(arr[1]["ions"].as_array().unwrap().len(), 0);
+
+        // 2. Summary table output
+        let table =
+            format_hosted_raycast_sweep_table(&entries, Some("http://127.0.0.1:8790/api/hosted/raycast"));
+        assert!(table.contains("Hosted Option B Radial Sweep: cgm-488530 (2 impact parameters: 1 ok, 1 unavailable)"));
+        assert!(table.contains("Endpoint:  http://127.0.0.1:8790/api/hosted/raycast"));
+        assert!(table.contains("hosted_option_b/disk_hit"));
+        assert!(table.contains("HI 1216: 18.40 / 412.0 mA"));
+        assert!(table.contains("O VI 1032: 14.32 / 185.6 mA"));
+        assert!(table.contains("unavailable"));
+
+        // 3. CSV output with RFC-4180 quoting for commas in error message
+        let csv = format_hosted_raycast_sweep_csv(&entries);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
+        assert_eq!(
+            lines[0],
+            "b_kpc,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
+        );
+        assert!(lines[1].starts_with("15.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,18.4000,412.000,14.3200,185.600,"));
+        assert!(lines[2].starts_with("30.000,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,"));
+        assert!(lines[2].ends_with("\"bundle missing, prefer_local=true\""));
+
+        // 4. Preserve finite negative log10_n_cm2 for weak columns (< 1 cm^-2)
+        let weak_entry = build_hosted_raycast_sweep_entry(
+            Some(200.0),
+            "cgm-488530",
+            200,
+            serde_json::json!({
+                "available": true,
+                "source": "hosted_option_b",
+                "object_id": "cgm-488530",
+                "spectra": [
+                    {
+                        "label": "Mg II 2796",
+                        "log10_n_cm2": -1.25,
+                        "kinematics": { "ew_ma": 0.0 }
+                    }
+                ]
+            }),
+            None,
+            None,
+        );
+        let weak_json = hosted_raycast_sweep_to_json(std::slice::from_ref(&weak_entry));
+        assert_eq!(weak_json[0]["ions"][0]["log10_n_cm2"], -1.25);
+        let weak_csv = format_hosted_raycast_sweep_csv(&[weak_entry]);
+        assert!(weak_csv.contains("-1.2500,0.000"), "weak_csv={weak_csv}");
+    }
+
+    #[tokio::test]
+    async fn test_hosted_raycast_b_list_loopback_mock_sweep_ok_and_unavailable() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+
+        let server = tokio::spawn(async move {
+            let mut seen_b_kpc = Vec::new();
+            let mut seen_gzip = Vec::new();
+            let mut seen_auth = Vec::new();
+
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read HTTP headers + Content-Length body
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.expect("read");
+                    assert!(n > 0, "unexpected EOF reading request {idx}");
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_len: usize = headers_str
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).await.expect("read body");
+                    assert!(n > 0, "unexpected EOF reading body {idx}");
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+
+                let has_gzip = headers_str.lines().any(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.starts_with("accept-encoding:") && lower.contains("gzip")
+                });
+                let has_auth = headers_str.lines().any(|line| {
+                    line.eq_ignore_ascii_case("authorization: bearer sweep-token-177b")
+                });
+                seen_gzip.push(has_gzip);
+                seen_auth.push(has_auth);
+
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(&raw[header_end..header_end + content_len])
+                        .expect("parse POST body");
+                let p0: [f64; 3] = serde_json::from_value(req_json["p0"].clone()).unwrap();
+                let p1: [f64; 3] = serde_json::from_value(req_json["p1"].clone()).unwrap();
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let dz = p1[2] - p0[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                let b_actual =
+                    ray_impact_parameter_kpc(p0, [dx / len, dy / len, dz / len], [0.0, 0.0, 0.0]);
+                seen_b_kpc.push(b_actual);
+
+                // Middle sightline (b=30) returns 404 HostedRayCastUnavailable; others return gzipped 200 OK
+                let (status_line, cache_hdr, payload) = if idx == 1 {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        "MISS",
+                        serde_json::json!({
+                            "available": false,
+                            "source": "hosted_option_b_unavailable",
+                            "object_id": "cgm-488530",
+                            "fallback_reason": "Simulated unavailable bundle at b=30 kpc",
+                            "error": "HostedRayCastUnavailable"
+                        }),
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        "HIT",
+                        serde_json::json!({
+                            "available": true,
+                            "source": "hosted_option_b",
+                            "object_id": "cgm-488530",
+                            "cache_status": "disk_hit",
+                            "oracle_proxied": false,
+                            "model": "c23-fg20",
+                            "hi_source": "snapshot_xHI",
+                            "num_cells_intersected": 36,
+                            "total_nh_cm2": 1.0e19,
+                            "total_ms": 3.5,
+                            "spectra": [
+                                {
+                                    "label": "O VI 1032",
+                                    "log10_n_cm2": if idx == 0 { 14.40 } else { 13.75 },
+                                    "kinematics": {
+                                        "ew_ma": if idx == 0 { 210.0 } else { 64.5 },
+                                        "v_centroid_kms": -8.0,
+                                        "dv90_kms": 72.0
+                                    }
+                                }
+                            ]
+                        }),
+                    )
+                };
+
+                let raw_json = serde_json::to_vec(&payload).expect("serialize");
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(&raw_json).expect("gzip write");
+                let gz_bytes = enc.finish().expect("gzip finish");
+
+                let header = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nx-cgs-cache: {cache_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    gz_bytes.len()
+                );
+                stream.write_all(header.as_bytes()).await.expect("write hdr");
+                stream.write_all(&gz_bytes).await.expect("write body");
+            }
+
+            (seen_b_kpc, seen_gzip, seen_auth)
+        });
+
+        let base_url = format!("http://{addr}");
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--token",
+            "sweep-token-177b",
+            "--b-list",
+            "15,30,60",
+            "--ions",
+            "OVI",
+            "--json",
+        ])
+        .expect("parse sweep cli");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli.command
+        else {
+            panic!("expected Raycast hosted");
+        };
+
+        let b_vals = parse_hosted_b_list(ray.b_list.as_deref().unwrap()).expect("parse b_list");
+        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, None)
+            .await
+            .expect("sweep must succeed even with 404 HostedRayCastUnavailable");
+
+        assert_eq!(
+            endpoint.as_deref(),
+            Some(format!("{base_url}/api/hosted/raycast").as_str())
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].b_kpc, Some(15.0));
+        assert_eq!(entries[0].status, "ok");
+        assert_eq!(entries[0].http_status, 200);
+        assert_eq!(entries[0].http_cache_status.as_deref(), Some("HIT"));
+        assert_eq!(entries[0].ions[0].log10_n_cm2, Some(14.40));
+
+        assert_eq!(entries[1].b_kpc, Some(30.0));
+        assert_eq!(entries[1].status, "unavailable");
+        assert_eq!(entries[1].http_status, 404);
+        assert_eq!(entries[1].provenance, "hosted_option_b_unavailable");
+
+        assert_eq!(entries[2].b_kpc, Some(60.0));
+        assert_eq!(entries[2].status, "ok");
+        assert_eq!(entries[2].ions[0].ew_ma, Some(64.5));
+
+        // Verify CSV round-trip to temp file
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let csv_path = std::env::temp_dir().join(format!(
+            "cgs-cli-b-sweep-{}-{nanos}/profile.csv",
+            std::process::id()
+        ));
+        write_hosted_raycast_csv(&csv_path, &entries).expect("write sweep csv");
+        let csv_text = std::fs::read_to_string(&csv_path).expect("read sweep csv");
+        assert_eq!(csv_text.lines().count(), 4);
+        assert!(csv_text.contains("O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma"));
+        assert!(csv_text.contains("30.000,cgm-488530,unavailable"));
+        let _ = std::fs::remove_dir_all(csv_path.parent().unwrap());
+
+        let (seen_b_kpc, seen_gzip, seen_auth) = server.await.expect("join mock server");
+        assert_eq!(seen_b_kpc.len(), 3);
+        assert!((seen_b_kpc[0] - 15.0).abs() < 1e-6);
+        assert!((seen_b_kpc[1] - 30.0).abs() < 1e-6);
+        assert!((seen_b_kpc[2] - 60.0).abs() < 1e-6);
+        assert!(seen_gzip.iter().all(|&g| g), "all sweep requests must send Accept-Encoding: gzip");
+        assert!(seen_auth.iter().all(|&a| a), "all sweep requests must forward Bearer token");
+    }
+
+    #[tokio::test]
+    async fn test_hosted_raycast_b_list_in_process_graceful_unavailable() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-cli-hosted-sweep-local-{}-{nanos}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist".to_string(), tmp.join("cache"));
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-uncached-999999",
+            "--b-list",
+            "15,45",
+            "--prefer-local",
+            "--json",
+        ])
+        .expect("parse");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli.command
+        else {
+            panic!()
+        };
+        let b_vals = parse_hosted_b_list(ray.b_list.as_deref().unwrap()).unwrap();
+        let (entries, endpoint) = execute_hosted_raycast_sweep(&ray, &b_vals, Some(state))
+            .await
+            .expect("in-process sweep should handle unavailable gracefully");
+        assert!(endpoint.is_none());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].b_kpc, Some(15.0));
+        assert_eq!(entries[0].status, "unavailable");
+        assert_eq!(entries[1].b_kpc, Some(45.0));
+        assert_eq!(entries[1].status, "unavailable");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
