@@ -413,6 +413,8 @@
 
 [data-theme='light'] .nb-btn-danger:hover:not(:disabled) {
   background: rgba(220, 38, 38, 0.18);
+  border-color: rgba(185, 28, 28, 0.52);
+  color: #991b1b;
 }
 
 .nb-btn-subtle {

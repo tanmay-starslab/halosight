@@ -87,6 +87,10 @@
   border-color: rgba(248, 113, 113, 0.55);
   color: #f87171;
 }
+[data-theme='light'] .ba-status-pill.is-err {
+  border-color: rgba(185, 28, 28, 0.45);
+  color: #b91c1c;
+}
 .ba-header-actions {
   display: flex;
   align-items: center;
@@ -328,6 +332,10 @@
 .ba-del-btn:hover {
   background: rgba(248, 113, 113, 0.15);
   color: #f87171;
+}
+[data-theme='light'] .ba-del-btn:hover {
+  background: rgba(185, 28, 28, 0.12);
+  color: #b91c1c;
 }
 .ba-grid2 {
   display: grid;

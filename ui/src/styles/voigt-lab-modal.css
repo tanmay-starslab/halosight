@@ -361,6 +361,11 @@
   color: #f87171;
   border-color: rgba(239, 68, 68, 0.45);
 }
+[data-theme='light'] .vl-del-btn:hover {
+  background: rgba(185, 28, 28, 0.12);
+  color: #b91c1c;
+  border-color: rgba(185, 28, 28, 0.45);
+}
 .vl-summary-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

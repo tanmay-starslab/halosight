@@ -7,16 +7,20 @@ A lightweight, stdlib-first Python SDK for driving a local or HPC **HaloSight (`
 - **Optional NumPy integration:** Push arbitrary 3D NumPy arrays directly into HaloSight (`push_numpy_volume`) and retrieve live 2D projection frames as `numpy.ndarray` (`get_frame`).
 - **`yt` / `Trident` LightRay import:** Send any `.h5` LightRay straight into HaloSight's 16-ion exact Voigt synthesizer (`load_trident_lightray`).
 - **3D FITS IFU Moment Maps & Spaxels:** Load MUSE / KCWI / iMaNGA / ALMA / VLA FITS datacubes and query Moment-0/1/2 maps and 1D spaxel spectra (`load_ifu`, `ifu_moments`, `ifu_spaxel`).
-- **46 Dual-Engine Astronomy Toolkits:** Uniform `toolkit_status(slug)` and `toolkit_run(slug, payload)` access across all 46 canonical slugs in `CANONICAL_TOOLKIT_SLUGS`, plus dedicated convenience wrappers for 16 toolkits (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`).
+- **46 Dual-Engine Astronomy Toolkits:** Uniform `toolkit_status(slug)`, `toolkit_run(slug, payload, prefer_upstream=True, engine_mode="upstream")`, and `toolkit_upstream(slug, payload)` access across all 46 canonical slugs in `CANONICAL_TOOLKIT_SLUGS` (35/46 real-upstream slugs listed in `REAL_UPSTREAM_TOOLKIT_SLUGS`), plus dedicated convenience wrappers for 16 toolkits (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`).
+- **Wave 151–157 Science & Volume Parity:** Explicit H I neutral-fraction model selection (`hi_model="snapshot"` or `"cloudy"`), opt-in literal `biboyd/SALSA` SPICE absorber extraction (`salsa_compat=True`), and `tng50-viz/2` dynamic local-HDF5 volume inspection (`local_viz_manifest`, `local_viz_luts`, `local_viz_emissivity_meta`).
 - **First-class JupyterLab / IPython Ergonomics:** Embed the interactive HaloSight Workbench directly in notebook cells with `embed_workbench(...)` / `HaloSightWidget` / `client.embed(...)`, and inspect structured API responses as clean, strictly HTML-escaped `_repr_html_()` summary cards (`CgsResponse`) with zero extra dependencies.
 
 ## Quickstart
 
 ```python
-from cgs_client import CANONICAL_TOOLKIT_SLUGS, CgsClient
+from cgs_client import CANONICAL_TOOLKIT_SLUGS, REAL_UPSTREAM_TOOLKIT_SLUGS, CgsClient
 
 with CgsClient("http://127.0.0.1:8790") as cgs:
     print(cgs.health())
+    manifest = cgs.local_viz_manifest(n=64, model="c23-fg20")
+    assert manifest["schema"] == "tng50-viz/2"
+
     ray = cgs.cast_ray(
         object_id="cgm-488530",
         scale="CGM",
@@ -25,16 +29,27 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
         length_kpc=400.0,
         resolving_power=20_000.0,
         snr=30.0,
+        hi_model="cloudy",
+        include_absorbers=True,
+        salsa_compat=True,
     )
     ovi = next(s for s in ray["spectra"] if s["name"] == "OVI")
     print(f"O VI log10(N) = {ovi['log10_n_cm2']:.2f}, EW = {ovi['ew_angstrom']:.3f} A")
 
-    # Query or run any of the 46 Dual-Engine Toolkits
+    # Query or run any of the 46 Dual-Engine Toolkits (35/46 real-upstream)
     assert len(CANONICAL_TOOLKIT_SLUGS) == 46
+    assert len(REAL_UPSTREAM_TOOLKIT_SLUGS) == 35
     status = cgs.toolkit_status("galapy")
-    sed = cgs.run_galapy(preset_id="highz_dsfg", redshift=2.5)
+    sed = cgs.toolkit_run("colossus", {}, prefer_upstream=True)
     rb = cgs.rbcodes_run(preset_id="cos_ovi_cgm")
     dsps = cgs.dsps_run(preset_id="mw_starforming_z0")
+```
+
+Run the end-to-end Wave 151–157 SDK tour offline (`--dry-run`) or against a live server:
+
+```bash
+python3 python/cgs_client/examples/wave157_sdk_tour.py --dry-run
+python3 python/cgs_client/examples/wave157_sdk_tour.py --url http://127.0.0.1:8790 --hi-model cloudy
 ```
 
 ## Dual-Engine Toolkit Helpers

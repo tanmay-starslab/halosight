@@ -1346,17 +1346,17 @@ export class VoigtfitToolkitModal {
             <section class="vf-tk-section">
               <div class="vf-tk-tabs">
                 <div class="vf-tk-tablist" role="tablist" aria-label="VoigtFit export formats">
-                  <button type="button" class="vf-tk-tab" role="tab" tabindex="0" aria-selected="true" data-vf-tab="latex">LaTeX Table</button>
-                  <button type="button" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-vf-tab="csv">CSV Table</button>
-                  <button type="button" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-vf-tab="python">run_voigtfit.py</button>
-                  <button type="button" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-vf-tab="bibtex">BibTeX</button>
+                  <button type="button" id="vf-tab-latex" class="vf-tk-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="vf-export-code" data-vf-tab="latex">LaTeX Table</button>
+                  <button type="button" id="vf-tab-csv" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-vf-tab="csv">CSV Table</button>
+                  <button type="button" id="vf-tab-python" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-vf-tab="python">run_voigtfit.py</button>
+                  <button type="button" id="vf-tab-bibtex" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-export-code" data-vf-tab="bibtex">BibTeX</button>
                 </div>
                 <div style="display:flex;gap:6px;">
                   <button type="button" id="vf-copy-export" class="vf-tk-btn" data-tooltip="Copy current export to clipboard">Copy</button>
                   <button type="button" id="vf-download-export" class="vf-tk-btn" data-tooltip="Download current export file">Download</button>
                 </div>
               </div>
-              <pre id="vf-export-code" class="vf-tk-code"></pre>
+              <pre id="vf-export-code" class="vf-tk-code" role="tabpanel" aria-labelledby="vf-tab-latex"></pre>
             </section>
           </main>
         </div>
@@ -1449,6 +1449,7 @@ export class VoigtfitToolkitModal {
         if (!tab) return;
         this.exportTab = tab;
         syncRovingTablistState(Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-vf-tab]')), (b) => b.dataset.vfTab === tab);
+        backdrop.querySelector<HTMLElement>('#vf-export-code')?.setAttribute('aria-labelledby', `vf-tab-${tab}`);
         this.renderExportPane();
       });
     });

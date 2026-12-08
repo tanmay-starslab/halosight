@@ -22,6 +22,7 @@ import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -254,6 +255,82 @@ TOOLKIT_STATUS_SUBPATH: dict[str, str] = {
     "eazy-sextractor": "engines",
 }
 
+# The 35/46 canonical toolkits that support direct real-upstream execution via
+# `prefer_upstream=True`, `engine_mode="upstream"`, or `/api/toolkits/{slug}/upstream`
+# (see `docs/TOOLKIT_UPSTREAM_MATRIX.md`).
+REAL_UPSTREAM_TOOLKIT_SLUGS: tuple[str, ...] = (
+    "agama",
+    "arepo-sublink",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "colossus",
+    "dsps",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "galapy",
+    "galax",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "grizli",
+    "halotools",
+    "halox",
+    "lenstronomy",
+    "linetools",
+    "msaexp",
+    "phoebe",
+    "pianistpy",
+    "ppxf",
+    "prospector",
+    "pyigm",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rbcodes",
+    "rebound",
+    "rockstar",
+    "swift",
+    "trident-yt",
+    "voigtfit",
+)
+
+VALID_HI_MODELS: tuple[str, ...] = ("snapshot", "cloudy")
+VALID_ENGINE_MODES: tuple[str, ...] = ("auto", "preview", "upstream")
+
+
+def _validate_hi_model(hi_model: Any) -> str:
+    if not isinstance(hi_model, str) or hi_model not in VALID_HI_MODELS:
+        raise ValueError(
+            f"Invalid hi_model {hi_model!r}: expected one of {', '.join(VALID_HI_MODELS)}"
+        )
+    return hi_model
+
+
+def _validate_engine_mode(engine_mode: Any) -> str:
+    if not isinstance(engine_mode, str) or engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(
+            f"Invalid engine_mode {engine_mode!r}: expected one of {', '.join(VALID_ENGINE_MODES)}"
+        )
+    return engine_mode
+
+
+def _merge_spice_config(
+    spice: dict[str, Any] | None,
+    salsa_compat: bool | None,
+) -> dict[str, Any] | None:
+    if spice is not None and not isinstance(spice, dict):
+        raise ValueError(f"spice must be a dict, got {type(spice).__name__}")
+    if salsa_compat is not None and not isinstance(salsa_compat, bool):
+        raise ValueError(f"salsa_compat must be a bool, got {salsa_compat!r}")
+    if spice is None and salsa_compat is None:
+        return None
+    merged: dict[str, Any] = dict(spice) if spice is not None else {}
+    if salsa_compat is not None:
+        merged["salsa_compat"] = salsa_compat
+    return merged
+
 
 def _validate_finite_float(
     value: Any,
@@ -470,6 +547,7 @@ class _StdlibWebSocket:
         self._buf = bytearray()
 
     def _close_sock_raw(self) -> None:
+        self._buf.clear()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -485,7 +563,8 @@ class _StdlibWebSocket:
         if any(ch in self.host for ch in ("\r", "\n")):
             raise ValueError("WebSocket host must not contain CR or LF characters")
 
-        self._buf.clear()
+        self._close_sock_raw()
+        deadline = time.monotonic() + self.timeout
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         self._sock = sock
         try:
@@ -493,7 +572,10 @@ class _StdlibWebSocket:
                 ctx = self.ssl_context if self.ssl_context is not None else ssl.create_default_context()
                 sock = ctx.wrap_socket(sock, server_hostname=self.host)
                 self._sock = sock
-            sock.settimeout(self.timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("WebSocket handshake timed out")
+            sock.settimeout(remaining)
 
             sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
             expected_accept = base64.b64encode(
@@ -518,6 +600,10 @@ class _StdlibWebSocket:
                     raise ConnectionError(
                         f"WebSocket handshake headers exceeded {MAX_WS_HANDSHAKE_BYTES} byte limit"
                     )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("WebSocket handshake timed out")
+                self._sock.settimeout(remaining)
                 chunk = self._sock.recv(4096)
                 if not chunk:
                     raise ConnectionError("WebSocket handshake closed before response headers")
@@ -547,12 +633,14 @@ class _StdlibWebSocket:
                     resp_headers[k.strip().lower()] = v.strip()
             if resp_headers.get("sec-websocket-accept", "") != expected_accept:
                 raise ConnectionError("Invalid Sec-WebSocket-Accept during WebSocket handshake")
+            self._sock.settimeout(self.timeout)
         except Exception:
             self._close_sock_raw()
             raise
 
     def _read_exact(self, n: int, *, deadline: float | None = None) -> bytes:
-        assert self._sock is not None
+        if self._sock is None:
+            raise ConnectionError("WebSocket is not connected")
         while len(self._buf) < n:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -568,7 +656,9 @@ class _StdlibWebSocket:
         return out
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
-        assert self._sock is not None
+        if self._sock is None:
+            raise ConnectionError("WebSocket is not connected")
+        self._sock.settimeout(self.timeout)
         hdr = bytearray([0x80 | (opcode & 0x0F)])
         length = len(payload)
         if length < 126:
@@ -594,55 +684,86 @@ class _StdlibWebSocket:
         fragments: list[bytes] = []
         total_bytes = 0
         control_frames = 0
-        while True:
-            remaining = effective_deadline - time.monotonic()
-            if remaining <= 0.0:
-                raise TimeoutError("WebSocket receive timed out")
-            b1, b2 = self._read_exact(2, deadline=effective_deadline)
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._read_exact(2, deadline=effective_deadline))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8, deadline=effective_deadline))[0]
-            if length > MAX_WS_FRAME_BYTES:
-                self._close_sock_raw()
-                raise ConnectionError(
-                    f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_BYTES} byte limit"
-                )
-            mask = self._read_exact(4, deadline=effective_deadline) if masked else b""
-            payload = self._read_exact(length, deadline=effective_deadline) if length > 0 else b""
-            if masked:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        try:
+            while True:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("WebSocket receive timed out")
+                b1, b2 = self._read_exact(2, deadline=effective_deadline)
+                if b1 & 0x70:
+                    self._close_sock_raw()
+                    raise ConnectionError("Unsupported non-zero WebSocket RSV bits")
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", self._read_exact(2, deadline=effective_deadline))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", self._read_exact(8, deadline=effective_deadline))[0]
+                if opcode in (0x8, 0x9, 0xA):
+                    if not fin:
+                        self._close_sock_raw()
+                        raise ConnectionError("Fragmented WebSocket control frame is not allowed")
+                    if length > 125:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            f"WebSocket control frame payload length {length} exceeds 125 byte limit"
+                        )
+                if length > MAX_WS_FRAME_BYTES:
+                    self._close_sock_raw()
+                    raise ConnectionError(
+                        f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_BYTES} byte limit"
+                    )
+                mask = self._read_exact(4, deadline=effective_deadline) if masked else b""
+                payload = self._read_exact(length, deadline=effective_deadline) if length > 0 else b""
+                if masked:
+                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
 
-            if opcode == 0x8:
-                self.close()
-                raise ConnectionError("WebSocket closed by server")
-            if opcode in (0x9, 0xA):
-                control_frames += 1
-                if control_frames > MAX_WS_CONTROL_FRAMES:
+                if opcode == 0x8:
+                    self.close()
+                    raise ConnectionError("WebSocket closed by server")
+                if opcode in (0x9, 0xA):
+                    control_frames += 1
+                    if control_frames > MAX_WS_CONTROL_FRAMES:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            f"WebSocket exceeded {MAX_WS_CONTROL_FRAMES} consecutive control frames"
+                        )
+                    if opcode == 0x9:
+                        self._send_frame(0xA, payload)
+                    continue
+                if opcode in (0x0, 0x1, 0x2):
+                    if opcode == 0x0 and not fragments:
+                        self._close_sock_raw()
+                        raise ConnectionError("Unexpected WebSocket continuation frame")
+                    if opcode in (0x1, 0x2) and fragments:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            "Received new WebSocket data frame before previous fragmented message completed"
+                        )
+                    total_bytes += len(payload)
+                    if total_bytes > MAX_WS_FRAME_BYTES:
+                        self._close_sock_raw()
+                        raise ConnectionError(
+                            f"WebSocket message payload exceeded {MAX_WS_FRAME_BYTES} byte limit"
+                        )
+                    fragments.append(payload)
+                    if fin:
+                        try:
+                            return b"".join(fragments).decode("utf-8")
+                        except UnicodeDecodeError:
+                            self._close_sock_raw()
+                            raise
+                else:
                     self._close_sock_raw()
-                    raise ConnectionError(
-                        f"WebSocket exceeded {MAX_WS_CONTROL_FRAMES} consecutive control frames"
-                    )
-                if opcode == 0x9:
-                    self._send_frame(0xA, payload)
-                continue
-            if opcode in (0x0, 0x1, 0x2):
-                total_bytes += len(payload)
-                if total_bytes > MAX_WS_FRAME_BYTES:
-                    self._close_sock_raw()
-                    raise ConnectionError(
-                        f"WebSocket message payload exceeded {MAX_WS_FRAME_BYTES} byte limit"
-                    )
-                fragments.append(payload)
-                if fin:
-                    return b"".join(fragments).decode("utf-8")
-            else:
-                self._close_sock_raw()
-                raise ConnectionError(f"Unsupported WebSocket opcode 0x{opcode:x}")
+                    raise ConnectionError(f"Unsupported WebSocket opcode 0x{opcode:x}")
+        finally:
+            if self._sock is not None:
+                try:
+                    self._sock.settimeout(self.timeout)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def close(self) -> None:
         if self._sock is not None:
@@ -655,6 +776,7 @@ class _StdlibWebSocket:
             except Exception:  # noqa: BLE001
                 pass
             self._sock = None
+        self._buf.clear()
 
 
 def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, int, int]]:
@@ -785,6 +907,7 @@ class CgsClient:
         self.retry_backoff_s = float(retry_backoff_s)
         self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
         self._ws: _StdlibWebSocket | None = None
+        self._ws_lock = threading.RLock()
         self._rpc_id = 1
         self.notifications: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=MAX_NOTIFICATIONS
@@ -795,9 +918,11 @@ class CgsClient:
         self._opener = urllib.request.build_opener(*handlers)
 
     def close(self) -> None:
-        if self._ws is not None:
-            self._ws.close()
+        with self._ws_lock:
+            ws = self._ws
             self._ws = None
+            if ws is not None:
+                ws.close()
 
     def __enter__(self) -> CgsClient:
         return self
@@ -926,6 +1051,8 @@ class CgsClient:
             except urllib.error.HTTPError as exc:
                 try:
                     raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
+                except (http.client.HTTPException, OSError, TimeoutError):
+                    raw_bytes = b""
                 finally:
                     try:
                         exc.close()
@@ -1019,72 +1146,81 @@ class CgsClient:
             ValueError / json.JSONDecodeError: On malformed, non-object, or non-finite JSON frames.
         """
         ws_token = self.live_token if self.live_token is not None else self.token
-        for attempt in range(2):
-            reused_socket = self._ws is not None
-            if self._ws is None:
-                ws = _StdlibWebSocket(
-                    self._ws_url(),
-                    token=ws_token,
-                    timeout=self.timeout,
-                    ssl_context=self._ssl_context,
-                )
-                ws.connect()
-                self._ws = ws
+        with self._ws_lock:
+            for attempt in range(2):
+                reused_socket = self._ws is not None
+                if self._ws is None:
+                    ws = _StdlibWebSocket(
+                        self._ws_url(),
+                        token=ws_token,
+                        timeout=self.timeout,
+                        ssl_context=self._ssl_context,
+                    )
+                    ws.connect()
+                    self._ws = ws
 
-            req_id = self._rpc_id
-            self._rpc_id += 1
-            deadline = time.monotonic() + self.timeout
-            skipped_notifications = 0
-            received_any_frame = False
-            try:
-                self._ws.send_text(
-                    _json_dumps_strict(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "method": method,
-                            "params": params or {},
-                        }
-                    )
-                )
-                while True:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"JSON-RPC call '{method}' timed out")
-                    raw_text = (
-                        self._ws.recv_text(deadline=deadline)
-                        if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
-                        else self._ws.recv_text()
-                    )
-                    received_any_frame = True
-                    msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
-                    if not isinstance(msg, dict):
-                        raise ValueError("Expected JSON-RPC object frame")
-                    if msg.get("id") == req_id:
-                        if "error" in msg and msg["error"] is not None:
-                            err = msg["error"]
-                            raise LiveRpcError(
-                                int(err.get("code", -32000)),
-                                str(err.get("message", "Unknown JSON-RPC error")),
-                                err.get("data"),
-                            )
-                        return cast(dict[str, Any], wrap_response(msg.get("result"), endpoint=f"rpc:{method}"))
-                    skipped_notifications += 1
-                    if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
-                        raise ConnectionError(
-                            f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+                req_id = self._rpc_id
+                self._rpc_id += 1
+                deadline = time.monotonic() + self.timeout
+                skipped_notifications = 0
+                received_any_frame = False
+                try:
+                    self._ws.send_text(
+                        _json_dumps_strict(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": method,
+                                "params": params or {},
+                            }
                         )
-                    self.notifications.append(msg)
-            except LiveRpcError:
-                raise
-            except (ConnectionError, OSError):
-                self.close()
-                if reused_socket and attempt == 0 and not received_any_frame:
-                    continue
-                raise
-            except Exception:
-                self.close()
-                raise
-        raise ConnectionError(f"JSON-RPC call '{method}' failed after reconnect")
+                    )
+                    while True:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"JSON-RPC call '{method}' timed out")
+                        raw_text = (
+                            self._ws.recv_text(deadline=deadline)
+                            if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
+                            else self._ws.recv_text()
+                        )
+                        received_any_frame = True
+                        msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+                        if not isinstance(msg, dict):
+                            raise ValueError("Expected JSON-RPC object frame")
+                        msg_id = msg.get("id")
+                        if not isinstance(msg_id, bool) and msg_id == req_id:
+                            if "error" in msg and msg["error"] is not None:
+                                err = msg["error"]
+                                if not isinstance(err, dict):
+                                    raise ValueError("Expected JSON-RPC error object")
+                                raw_code = err.get("code", -32000)
+                                code = int(raw_code) if isinstance(raw_code, int) and not isinstance(raw_code, bool) else -32000
+                                raise LiveRpcError(
+                                    code,
+                                    str(err.get("message", "Unknown JSON-RPC error")),
+                                    err.get("data"),
+                                )
+                            return cast(dict[str, Any], wrap_response(msg.get("result"), endpoint=f"rpc:{method}"))
+                        skipped_notifications += 1
+                        if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
+                            raise ConnectionError(
+                                f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+                            )
+                        self.notifications.append(msg)
+                except LiveRpcError:
+                    raise
+                except (TimeoutError, socket.timeout):
+                    self.close()
+                    raise
+                except (ConnectionError, OSError):
+                    self.close()
+                    if reused_socket and attempt == 0 and not received_any_frame:
+                        continue
+                    raise
+                except Exception:
+                    self.close()
+                    raise
+            raise ConnectionError(f"JSON-RPC call '{method}' failed after reconnect")
 
     # ── Core REST Methods ──────────────────────────────────────────────────
 
@@ -1113,11 +1249,21 @@ class CgsClient:
     def survey_absorber_catalog(
         self,
         payload: dict[str, Any] | None = None,
+        *,
+        salsa_compat: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Run a multi-sightline absorber catalog survey (`POST /api/survey/absorber-catalog`)."""
+        """Run a multi-sightline absorber catalog survey (`POST /api/survey/absorber-catalog`).
+
+        Pass ``salsa_compat=True`` to opt into literal ``biboyd/SALSA`` (``5fa2162``)
+        SPICE extraction semantics via ``spice.salsa_compat``.
+        """
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if salsa_compat is not None:
+            merged_spice = _merge_spice_config(body.get("spice"), salsa_compat)
+            if merged_spice is not None:
+                body["spice"] = merged_spice
         return self._request_json("POST", "/api/survey/absorber-catalog", body)
 
     def list_objects(self, scale: str | None = None) -> dict[str, Any]:
@@ -1227,11 +1373,18 @@ class CgsClient:
         noise_seed: int = 2026,
         run_voigt_fit: bool = False,
         model: str | None = None,
+        hi_model: str | None = None,
         include_samples: bool = False,
+        include_absorbers: bool = False,
+        spice: dict[str, Any] | None = None,
+        salsa_compat: bool | None = None,
         binary: bool = False,
     ) -> dict[str, Any]:
         """Trace a 3D sightline and synthesize all 16 ions via `POST /api/ray/cast`.
 
+        ``hi_model`` selects the H I neutral-fraction source (``"snapshot"`` default or
+        ``"cloudy"``). ``salsa_compat=True`` opts into literal ``biboyd/SALSA`` SPICE
+        extraction via ``spice.salsa_compat`` (which also enables SPICE absorber extraction).
         ``binary=True`` fetches the arrays as lossless raw floats (about half the bytes of JSON);
         f64 values are bit-identical to the JSON response.
         """
@@ -1275,6 +1428,13 @@ class CgsClient:
             body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
         if model is not None:
             body["model"] = model
+        if hi_model is not None:
+            body["hi_model"] = _validate_hi_model(hi_model)
+        if include_absorbers:
+            body["include_absorbers"] = True
+        merged_spice = _merge_spice_config(spice, salsa_compat)
+        if merged_spice is not None:
+            body["spice"] = merged_spice
         # Default calls keep the plain signature that callers and test doubles rely on.
         if binary:
             return self._request_json("POST", "/api/ray/cast", body, binary=True)
@@ -1300,7 +1460,11 @@ class CgsClient:
         noise_seed: int = 2026,
         run_voigt_fit: bool = False,
         model: str | None = None,
+        hi_model: str | None = None,
         include_samples: bool = False,
+        include_absorbers: bool = False,
+        spice: dict[str, Any] | None = None,
+        salsa_compat: bool | None = None,
         binary: bool = False,
     ) -> dict[str, Any]:
         """Trace a 2-point 3D sightline from `p0_kpc` to `p1_kpc` via `POST /api/raycast`."""
@@ -1344,6 +1508,13 @@ class CgsClient:
             body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
         if model is not None:
             body["model"] = model
+        if hi_model is not None:
+            body["hi_model"] = _validate_hi_model(hi_model)
+        if include_absorbers:
+            body["include_absorbers"] = True
+        merged_spice = _merge_spice_config(spice, salsa_compat)
+        if merged_spice is not None:
+            body["spice"] = merged_spice
         if binary:
             return self._request_json("POST", "/api/raycast", body, binary=True)
         return self._request_json("POST", "/api/raycast", body)
@@ -1992,10 +2163,38 @@ class CgsClient:
         self,
         toolkit_id: str,
         payload: dict[str, Any] | None = None,
+        *,
+        prefer_upstream: bool | None = None,
+        engine_mode: str | None = None,
     ) -> dict[str, Any]:
-        """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
+        """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`).
+
+        For any of the 35/46 real-upstream toolkits in :data:`REAL_UPSTREAM_TOOLKIT_SLUGS`,
+        pass ``prefer_upstream=True`` or ``engine_mode="upstream"`` to dispatch to the
+        uv-managed upstream Python package when installed.
+        """
         slug = validate_toolkit_id(toolkit_id)
-        return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        if prefer_upstream is not None:
+            if not isinstance(prefer_upstream, bool):
+                raise ValueError(f"prefer_upstream must be a bool, got {prefer_upstream!r}")
+            body["prefer_upstream"] = prefer_upstream
+        if engine_mode is not None:
+            body["engine_mode"] = _validate_engine_mode(engine_mode)
+        return self._request_json("POST", f"/api/toolkits/{slug}/run", body)
+
+    def toolkit_upstream(
+        self,
+        toolkit_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a toolkit's dedicated upstream route (`POST /api/toolkits/{toolkit_id}/upstream`)."""
+        slug = validate_toolkit_id(toolkit_id)
+        return self._request_json(
+            "POST",
+            f"/api/toolkits/{slug}/upstream",
+            dict(payload) if payload is not None else {},
+        )
 
     def galapy_status(self) -> dict[str, Any]:
         """Check Dual-Engine GalaPy availability (`GET /api/toolkits/galapy/status`)."""
@@ -2122,7 +2321,7 @@ class CgsClient:
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Run the synthetic multi-PA grism forward model (not upstream grizli): p(z) fit and measured line fluxes."""
+        """Run Dual-Engine grizli grism forward model, or real upstream grizli when `beams_fits_path` is supplied."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("grizli", body)
@@ -2506,3 +2705,42 @@ class CgsClient:
     def splats_benchmark_summary(self) -> dict[str, Any]:
         """Query training-free Astro-3DGS (`CGSSPLT1`) benchmark metadata and indexed packfile summary (`GET /api/splats/benchmark-summary`)."""
         return self._request_json("GET", "/api/splats/benchmark-summary")
+
+    # ── Dynamic `tng50-viz/2` Local-HDF5 Volume Server ────────────────────────
+
+    def local_viz_manifest(
+        self,
+        *,
+        n: int | None = None,
+        object_id: str | None = None,
+        scale: str | None = None,
+        suite: str | None = None,
+        box_size: float | None = None,
+        stretch: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the live `tng50-viz/2` volume manifest (`GET /api/local-viz/manifest_v2.json`)."""
+        query: dict[str, Any] = {}
+        if n is not None:
+            query["n"] = _validate_int(n, "n", min_val=16, max_val=256)
+        if object_id is not None:
+            query["object_id"] = object_id
+        if scale is not None:
+            query["scale"] = scale
+        if suite is not None:
+            query["suite"] = suite
+        if box_size is not None:
+            query["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
+        if stretch is not None:
+            query["stretch"] = stretch
+        if model is not None:
+            query["model"] = model
+        return self._request_json("GET", "/api/local-viz/manifest_v2.json", query=query or None)
+
+    def local_viz_luts(self) -> dict[str, Any]:
+        """Fetch the `tng50-viz/2` transfer-function LUTs (`GET /api/local-viz/luts/luts.json`)."""
+        return self._request_json("GET", "/api/local-viz/luts/luts.json")
+
+    def local_viz_emissivity_meta(self) -> dict[str, Any]:
+        """Fetch CLOUDY emissivity cube metadata (`GET /api/local-viz/cloudy_emissivity_meta.json`)."""
+        return self._request_json("GET", "/api/local-viz/cloudy_emissivity_meta.json")

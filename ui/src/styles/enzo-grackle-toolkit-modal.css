@@ -60,6 +60,11 @@
   color: #38bdf8;
 }
 
+[data-theme='light'] .enzo-icon {
+  background: rgba(3, 105, 161, 0.12);
+  color: #0369a1;
+}
+
 .enzo-header-actions {
   display: flex;
   align-items: center;
