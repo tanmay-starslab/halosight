@@ -667,11 +667,29 @@ fn build_default_bibtex(obj: &ProvenanceObject, toolkits: &[String]) -> String {
 }\n",
     ));
     if !toolkits.is_empty() {
+        let safe_label: String = obj
+            .galaxy_label
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        let safe_suite: String = obj
+            .suite
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        let safe_toolkits: Vec<String> = toolkits
+            .iter()
+            .map(|t| {
+                t.chars()
+                    .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                    .collect()
+            })
+            .collect();
         out.push_str(&format!(
             "\n% Active toolkits/models recorded for {} ({}): {}\n",
-            obj.galaxy_label,
-            obj.suite,
-            toolkits.join(", ")
+            safe_label,
+            safe_suite,
+            safe_toolkits.join(", ")
         ));
     }
     out

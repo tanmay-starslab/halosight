@@ -766,9 +766,11 @@ fn build_hdu_bytes(
     // Pad header block remainder with ASCII spaces (0x20)
     out.resize(header_padded_bytes, b' ');
 
-    // Write big-endian IEEE-754 float32 pixels verbatim (preserves NaN as FITS undefined pixel)
+    // Write big-endian IEEE-754 float32 pixels, mapping any non-finite value (NaN or ±Inf)
+    // to canonical IEEE NaN per FITS 4.0 §4.4.1 / §5.3 so ±Inf never leaks into FITS files.
     for &val in data {
-        out.extend_from_slice(&val.to_be_bytes());
+        let safe = if val.is_finite() { val } else { f32::NAN };
+        out.extend_from_slice(&safe.to_be_bytes());
     }
     // Pad data block remainder with null bytes (0x00)
     out.resize(total_bytes, 0u8);

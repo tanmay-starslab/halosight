@@ -1108,10 +1108,10 @@ export class GalapyToolkitModal {
 
             <div class="gp-tk-tabs">
               <div class="gp-tk-tablist" role="tablist" aria-label="GalaPy output views">
-                <button type="button" class="gp-tk-tab" role="tab" tabindex="0" data-tab="sed" aria-selected="true">Panchromatic SED</button>
-                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="sfh" aria-selected="false">SFH &amp; Energy Balance</button>
-                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="photometry" aria-selected="false">Photometry (25 Bands)</button>
-                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
+                <button type="button" id="gp-tk-tab-sed" class="gp-tk-tab" role="tab" tabindex="0" data-tab="sed" aria-controls="gp-tk-tabpanel" aria-selected="true">Panchromatic SED</button>
+                <button type="button" id="gp-tk-tab-sfh" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="sfh" aria-controls="gp-tk-tabpanel" aria-selected="false">SFH &amp; Energy Balance</button>
+                <button type="button" id="gp-tk-tab-photometry" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="photometry" aria-controls="gp-tk-tabpanel" aria-selected="false">Photometry (25 Bands)</button>
+                <button type="button" id="gp-tk-tab-export" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="export" aria-controls="gp-tk-tabpanel" aria-selected="false">Python &amp; BibTeX</button>
               </div>
               <div class="gp-tk-header-actions">
                 <button type="button" class="gp-tk-btn" data-action="toggle-sed-mode" data-tooltip="Switch between observed flux density (mJy) and rest-frame luminosity">Observed F&nu; (mJy)</button>
@@ -1123,7 +1123,7 @@ export class GalapyToolkitModal {
 
             <div class="gp-tk-error-banner" data-slot="error-banner" role="alert" aria-live="assertive" hidden></div>
 
-            <div class="gp-tk-panel-wrap" data-slot="panel"></div>
+            <div id="gp-tk-tabpanel" class="gp-tk-panel-wrap" data-slot="panel" role="tabpanel" aria-labelledby="gp-tk-tab-sed"></div>
 
             <footer class="gp-tk-status-bar">
               <span data-slot="status-text" role="status" aria-live="polite">Ready</span>
@@ -1219,6 +1219,7 @@ export class GalapyToolkitModal {
         if (!nextTab || nextTab === this.activeTab) return;
         this.activeTab = nextTab;
         syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === nextTab);
+        this.backdrop.querySelector<HTMLElement>('#gp-tk-tabpanel')?.setAttribute('aria-labelledby', `gp-tk-tab-${nextTab}`);
         this.renderActivePanel();
       });
     });

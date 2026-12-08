@@ -1247,13 +1247,13 @@ export class LinetoolsToolkitModal {
             </div>
 
             <div class="lt-tk-tabs" role="tablist" aria-label="linetools analysis views">
-              <button type="button" id="lt-tab-stack" class="lt-tk-tab" role="tab" data-tab="stack" aria-controls="lt-panel-stack" tabindex="${this.activeTab === 'stack' ? '0' : '-1'}" aria-selected="${this.activeTab === 'stack'}">Velocity Stack</button>
-              <button type="button" id="lt-tab-aodm" class="lt-tk-tab" role="tab" data-tab="aodm" aria-controls="lt-panel-aodm" tabindex="${this.activeTab === 'aodm' ? '0' : '-1'}" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
-              <button type="button" id="lt-tab-catalog" class="lt-tk-tab" role="tab" data-tab="catalog" aria-controls="lt-panel-catalog" tabindex="${this.activeTab === 'catalog' ? '0' : '-1'}" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
-              <button type="button" id="lt-tab-export" class="lt-tk-tab" role="tab" data-tab="export" aria-controls="lt-panel-export" tabindex="${this.activeTab === 'export' ? '0' : '-1'}" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
+              <button type="button" id="lt-tab-stack" class="lt-tk-tab" role="tab" data-tab="stack" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'stack' ? '0' : '-1'}" aria-selected="${this.activeTab === 'stack'}">Velocity Stack</button>
+              <button type="button" id="lt-tab-aodm" class="lt-tk-tab" role="tab" data-tab="aodm" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'aodm' ? '0' : '-1'}" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
+              <button type="button" id="lt-tab-catalog" class="lt-tk-tab" role="tab" data-tab="catalog" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'catalog' ? '0' : '-1'}" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
+              <button type="button" id="lt-tab-export" class="lt-tk-tab" role="tab" data-tab="export" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'export' ? '0' : '-1'}" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
             </div>
 
-            <div class="lt-tk-panel" role="tabpanel" id="lt-panel-${this.activeTab}" aria-labelledby="lt-tab-${this.activeTab}">
+            <div class="lt-tk-panel" role="tabpanel" id="lt-tk-panel" aria-labelledby="lt-tab-${this.activeTab}">
               ${this.renderTabContent()}
             </div>
           </section>
@@ -1689,7 +1689,6 @@ export class LinetoolsToolkitModal {
         this.resizeObserver.disconnect();
         this.resizeObserver = null;
       }
-      panel.id = `lt-panel-${next}`;
       panel.setAttribute('aria-labelledby', `lt-tab-${next}`);
       panel.innerHTML = this.renderTabContent();
       this.bindPanelEvents();

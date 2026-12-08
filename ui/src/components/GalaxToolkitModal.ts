@@ -1443,13 +1443,13 @@ export class GalaxToolkitModal {
             </div>
 
             <div class="galax-tk-tabs" role="tablist" aria-label="galax views">
-              <button type="button" class="galax-tk-tab" role="tab" tabindex="0" aria-selected="true" data-galax-tab="orbits">XY / RZ Orbit &amp; Stream</button>
-              <button type="button" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-galax-tab="conservation">Energy Drift &amp; Rotation Curve</button>
-              <button type="button" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-galax-tab="gradients">Autodiff Gradients</button>
-              <button type="button" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-galax-tab="export">Python / JAX &amp; Export</button>
+              <button type="button" id="galax-tk-tab-orbits" class="galax-tk-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="galax-tk-panel-orbits" data-galax-tab="orbits">XY / RZ Orbit &amp; Stream</button>
+              <button type="button" id="galax-tk-tab-conservation" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-conservation" data-galax-tab="conservation">Energy Drift &amp; Rotation Curve</button>
+              <button type="button" id="galax-tk-tab-gradients" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-gradients" data-galax-tab="gradients">Autodiff Gradients</button>
+              <button type="button" id="galax-tk-tab-export" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-export" data-galax-tab="export">Python / JAX &amp; Export</button>
             </div>
 
-            <div class="galax-tk-panel active" data-galax-panel="orbits">
+            <div id="galax-tk-panel-orbits" class="galax-tk-panel active" data-galax-panel="orbits" role="tabpanel" aria-labelledby="galax-tk-tab-orbits">
               <div class="galax-tk-canvas-row">
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Galactocentric XY Projection (Orbit + Leading/Trailing Stream)</div>
@@ -1462,7 +1462,7 @@ export class GalaxToolkitModal {
               </div>
             </div>
 
-            <div class="galax-tk-panel" data-galax-panel="conservation">
+            <div id="galax-tk-panel-conservation" class="galax-tk-panel" data-galax-panel="conservation" role="tabpanel" aria-labelledby="galax-tk-tab-conservation">
               <div class="galax-tk-canvas-row">
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Symplectic Conservation: log<sub>10</sub>|&Delta;E/E<sub>0</sub>| and log<sub>10</sub>|&Delta;L<sub>z</sub>/L<sub>z,0</sub>|</div>
@@ -1475,7 +1475,7 @@ export class GalaxToolkitModal {
               </div>
             </div>
 
-            <div class="galax-tk-panel" data-galax-panel="gradients">
+            <div id="galax-tk-panel-gradients" class="galax-tk-panel" data-galax-panel="gradients" role="tabpanel" aria-labelledby="galax-tk-tab-gradients">
               <div class="galax-tk-canvas-card">
                 <div class="galax-tk-canvas-title">Forward-Mode Analytic Parameter Sensitivities |&part;r/&part;M<sub>vir</sub>| and |&part;r/&part;R<sub>s</sub>|</div>
                 <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="grad" aria-label="Galax diagnostic plot"></canvas></div>
@@ -1495,7 +1495,7 @@ export class GalaxToolkitModal {
               </table>
             </div>
 
-            <div class="galax-tk-panel" data-galax-panel="export">
+            <div id="galax-tk-panel-export" class="galax-tk-panel" data-galax-panel="export" role="tabpanel" aria-labelledby="galax-tk-tab-export">
               <div class="galax-tk-export-bar">
                 <button type="button" class="galax-tk-btn" data-galax-export="csv" data-tooltip="Download orbit and forward-mode gradient table as CSV">Orbit CSV</button>
                 <button type="button" class="galax-tk-btn" data-galax-export="stream_csv" data-tooltip="Download mock tidal stream particles as CSV">Stream CSV</button>

@@ -3070,6 +3070,59 @@ pub struct FinderExportPayload {
     pub deblend: Option<AutoDeblendResult>,
 }
 
+/// Escape a CSV cell per RFC-4180 (quoting values containing `,`, `"`, `\r`, or `\n`).
+fn escape_csv_cell(raw: &str) -> String {
+    if raw.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Strip CR/LF from text interpolated into single-line `#` CSV comment headers.
+fn sanitize_csv_comment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect()
+}
+
+/// Format a finite float with fixed precision for CSV, returning empty string for NaN/Inf.
+fn fmt_csv_f64(val: f64, decimals: usize) -> String {
+    if val.is_finite() {
+        format!("{val:.decimals$}")
+    } else {
+        String::new()
+    }
+}
+
+/// Format a finite float for LaTeX, returning `\nodata` if non-finite.
+fn fmt_latex_f64(val: f64, decimals: usize) -> String {
+    if val.is_finite() {
+        format!("{val:.decimals$}")
+    } else {
+        "\\nodata".to_string()
+    }
+}
+
+/// Format a signed `val ± err` pair in LaTeX math mode, returning `\nodata` if non-finite.
+fn fmt_latex_pm(val: f64, err: f64, decimals: usize, signed: bool) -> String {
+    if val.is_finite() && err.is_finite() {
+        if signed {
+            format!("${val:+.decimals$} \\pm {err:.decimals$}$")
+        } else {
+            format!("${val:.decimals$} \\pm {err:.decimals$}$")
+        }
+    } else if val.is_finite() {
+        if signed {
+            format!("${val:+.decimals$}$")
+        } else {
+            format!("${val:.decimals$}$")
+        }
+    } else {
+        "\\nodata".to_string()
+    }
+}
+
 /// Format fitted Voigt components (and/or blind-identified systems) as a publication CSV line list.
 pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
     let mut out = String::with_capacity(2048);
@@ -3080,11 +3133,11 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
     let _ = writeln!(
         out,
         "# Target: {} | Instrument: {}",
-        payload.object_name,
+        sanitize_csv_comment(&payload.object_name),
         if payload.instrument.is_empty() {
-            "QSO Spectrum"
+            "QSO Spectrum".to_string()
         } else {
-            payload.instrument.as_str()
+            sanitize_csv_comment(&payload.instrument)
         }
     );
     let _ = writeln!(
@@ -3093,24 +3146,25 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
     );
 
     if let Some(ref deb) = payload.deblend {
+        let ion_csv = escape_csv_cell(&deb.ion);
         for c in &deb.components {
             let _ = writeln!(
                 out,
-                "{:.6},{},{},{:.6},{:.2},{:.2},{:.3},{:.3},{:.2},{:.2},{:.1},{:.1},{:.3},{:.2}",
-                deb.redshift,
-                deb.ion,
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                fmt_csv_f64(deb.redshift, 6),
+                ion_csv,
                 c.index,
-                c.z_comp,
-                c.v_center_kms,
-                c.v_err_kms,
-                c.log10_n_cm2,
-                c.log_n_err_dex,
-                c.b_kms,
-                c.b_err_kms,
-                c.ew_rest_ma,
-                c.ew_rest_err_ma,
-                deb.chi2_red,
-                deb.bic
+                fmt_csv_f64(c.z_comp, 6),
+                fmt_csv_f64(c.v_center_kms, 2),
+                fmt_csv_f64(c.v_err_kms, 2),
+                fmt_csv_f64(c.log10_n_cm2, 3),
+                fmt_csv_f64(c.log_n_err_dex, 3),
+                fmt_csv_f64(c.b_kms, 2),
+                fmt_csv_f64(c.b_err_kms, 2),
+                fmt_csv_f64(c.ew_rest_ma, 1),
+                fmt_csv_f64(c.ew_rest_err_ma, 1),
+                fmt_csv_f64(deb.chi2_red, 3),
+                fmt_csv_f64(deb.bic, 2)
             );
         }
     } else {
@@ -3118,14 +3172,14 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
             for (idx, ml) in sys.matched_lines.iter().enumerate() {
                 let _ = writeln!(
                     out,
-                    "{:.6},{},{},{:.6},{:.2},0.00,0.000,0.000,0.00,0.00,{:.1},{:.1},0.000,0.00",
-                    sys.z_abs,
-                    ml.ion,
+                    "{},{},{},{},{},0.00,0.000,0.000,0.00,0.00,{},{},0.000,0.00",
+                    fmt_csv_f64(sys.z_abs, 6),
+                    escape_csv_cell(&ml.ion),
                     idx + 1,
-                    sys.z_abs,
-                    ml.delta_v_kms,
-                    ml.ew_rest_ma,
-                    ml.ew_rest_err_ma
+                    fmt_csv_f64(sys.z_abs, 6),
+                    fmt_csv_f64(ml.delta_v_kms, 2),
+                    fmt_csv_f64(ml.ew_rest_ma, 1),
+                    fmt_csv_f64(ml.ew_rest_err_ma, 1)
                 );
             }
         }
@@ -3136,7 +3190,7 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
 /// Format fitted Voigt components as an AAS/ApJ `deluxetable*` LaTeX table ready for manuscript inclusion.
 pub fn format_blind_finder_apj_latex(payload: &FinderExportPayload) -> String {
     let mut out = String::with_capacity(2048);
-    let safe_obj = payload.object_name.replace('_', "\\_").replace('&', "\\&");
+    let safe_obj = crate::text_util::escape_latex(&payload.object_name);
     let _ = writeln!(out, "\\begin{{deluxetable*}}{{llcccccc}}");
     let _ = writeln!(out, "\\tabletypesize{{\\footnotesize}}");
     let _ = writeln!(
@@ -3156,48 +3210,50 @@ pub fn format_blind_finder_apj_latex(payload: &FinderExportPayload) -> String {
     let _ = writeln!(out, "\\startdata");
 
     if let Some(ref deb) = payload.deblend {
+        let safe_ion = crate::text_util::escape_latex(&deb.ion);
+        let chi2_s = fmt_latex_f64(deb.chi2_red, 2);
+        let bic_s = fmt_latex_f64(deb.bic, 1);
         for c in &deb.components {
             let _ = writeln!(
                 out,
-                "  {:.5} & {} (c{}) & ${:+.1} \\pm {:.1}$ & ${:.2} \\pm {:.2}$ & ${:.1} \\pm {:.1}$ & ${:.1} \\pm {:.1}$ & {:.2} & {:.1} \\\\",
-                c.z_comp,
-                deb.ion,
+                "  {} & {} (c{}) & {} & {} & {} & {} & {} & {} \\\\",
+                fmt_latex_f64(c.z_comp, 5),
+                safe_ion,
                 c.index,
-                c.v_center_kms,
-                c.v_err_kms,
-                c.log10_n_cm2,
-                c.log_n_err_dex,
-                c.b_kms,
-                c.b_err_kms,
-                c.ew_rest_ma,
-                c.ew_rest_err_ma,
-                deb.chi2_red,
-                deb.bic
+                fmt_latex_pm(c.v_center_kms, c.v_err_kms, 1, true),
+                fmt_latex_pm(c.log10_n_cm2, c.log_n_err_dex, 2, false),
+                fmt_latex_pm(c.b_kms, c.b_err_kms, 1, false),
+                fmt_latex_pm(c.ew_rest_ma, c.ew_rest_err_ma, 1, false),
+                chi2_s,
+                bic_s
             );
         }
         let _ = writeln!(out, "\\hline");
         let _ = writeln!(
             out,
-            "  {:.5} & {} Total ($N_{{\\rm comp}}={}$) & \\nodata & ${:.2} \\pm {:.2}$ & \\nodata & \\nodata & {:.2} & {:.1} \\\\",
-            deb.redshift,
-            deb.ion,
+            "  {} & {} Total ($N_{{\\rm comp}}={}$) & \\nodata & {} & \\nodata & \\nodata & {} & {} \\\\",
+            fmt_latex_f64(deb.redshift, 5),
+            safe_ion,
             deb.optimal_n_comp,
-            deb.log10_n_total,
-            deb.log10_n_total_err,
-            deb.chi2_red,
-            deb.bic
+            fmt_latex_pm(deb.log10_n_total, deb.log10_n_total_err, 2, false),
+            chi2_s,
+            bic_s
         );
     } else {
         for sys in &payload.systems {
             for ml in &sys.matched_lines {
+                let dv_s = if ml.delta_v_kms.is_finite() {
+                    format!("${:+.1}$", ml.delta_v_kms)
+                } else {
+                    "\\nodata".to_string()
+                };
                 let _ = writeln!(
                     out,
-                    "  {:.5} & {} & ${:+.1}$ & \\nodata & \\nodata & ${:.1} \\pm {:.1}$ & \\nodata & \\nodata \\\\",
-                    sys.z_abs,
-                    ml.label,
-                    ml.delta_v_kms,
-                    ml.ew_rest_ma,
-                    ml.ew_rest_err_ma
+                    "  {} & {} & {} & \\nodata & \\nodata & {} & \\nodata & \\nodata \\\\",
+                    fmt_latex_f64(sys.z_abs, 5),
+                    crate::text_util::escape_latex(&ml.label),
+                    dv_s,
+                    fmt_latex_pm(ml.ew_rest_ma, ml.ew_rest_err_ma, 1, false)
                 );
             }
         }

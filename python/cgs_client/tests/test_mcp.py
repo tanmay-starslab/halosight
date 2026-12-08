@@ -527,3 +527,59 @@ def test_grizli_mcp_tool_exposes_upstream_beams_fits_path() -> None:
     props = tool["input_schema"]["properties"]
     assert "beams_fits_path" in props
     assert "upstream grizli" in tool["description"].lower()
+
+
+def test_wave151_157_mcp_raycast_hi_model_and_salsa_compat() -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_http(
+        method: str,
+        url: str,
+        payload: Any,
+        headers: dict[str, str],
+        timeout_s: float,
+    ) -> tuple[int, dict[str, Any]]:
+        calls.append((method, url, payload))
+        return 200, {"hi_source": "cloudy_table", "absorbers": []}
+
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=fake_http)
+
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_raycast_two_point",
+                "arguments": {
+                    "p0_kpc": [-100.0, 0.0, 0.0],
+                    "p1_kpc": [100.0, 0.0, 0.0],
+                    "hi_model": "cloudy",
+                    "include_absorbers": True,
+                    "salsa_compat": True,
+                },
+            },
+        }
+    )
+    assert resp is not None and not resp["result"].get("isError")
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "http://127.0.0.1:8790/api/raycast"
+    assert calls[-1][2]["hi_model"] == "cloudy"
+    assert calls[-1][2]["include_absorbers"] is True
+    assert calls[-1][2]["spice"] == {"salsa_compat": True}
+
+    # Invalid hi_model / salsa_compat / spice rejected
+    for bad_args in (
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "hi_model": "invalid"},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "salsa_compat": "true"},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "spice": "bad"},
+    ):
+        err = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "halosight_raycast_two_point", "arguments": bad_args},
+            }
+        )
+        assert err is not None and err["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS

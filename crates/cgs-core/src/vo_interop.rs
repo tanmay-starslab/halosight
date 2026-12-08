@@ -2625,7 +2625,7 @@ const CITATION_DB: &[StaticCitation] = &[
         category: "Simulation",
         short_label: "Pillepich et al. (2018)",
         bibcode: "2018MNRAS.473.4077P",
-        bibtex: "@ARTICLE{Pillepich2018,\n  author = {{Pillepich}, Annalisa and {Springel}, Volker and {Nelson}, Dylan and {Genel}, Shy and {Naiman}, Jill and {Pakmor}, R{\"u}diger and {Hernquist}, Lars and {Torrey}, Paul and {Vogelsberger}, Mark and {Weinberger}, Rainer and {Marinacci}, Federico},\n  title = \"{Simulating galaxy formation with the IllustrisTNG model}\",\n  journal = {\\mnras},\n  year = 2018,\n  month = jan,\n  volume = {473},\n  number = {3},\n  pages = {4077-4106},\n  doi = {10.1093/mnras/stx2656},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2018MNRAS.473.4077P}\n}",
+        bibtex: "@ARTICLE{Pillepich2018,\n  author = {{Pillepich}, Annalisa and {Springel}, Volker and {Nelson}, Dylan and {Genel}, Shy and {Naiman}, Jill and {Pakmor}, R{\\\"u}diger and {Hernquist}, Lars and {Torrey}, Paul and {Vogelsberger}, Mark and {Weinberger}, Rainer and {Marinacci}, Federico},\n  title = \"{Simulating galaxy formation with the IllustrisTNG model}\",\n  journal = {\\mnras},\n  year = 2018,\n  month = jan,\n  volume = {473},\n  number = {3},\n  pages = {4077-4106},\n  doi = {10.1093/mnras/stx2656},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2018MNRAS.473.4077P}\n}",
     },
     StaticCitation {
         key: "Nelson2019",

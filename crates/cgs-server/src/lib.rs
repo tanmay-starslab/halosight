@@ -51,6 +51,7 @@ pub mod habitability_api;
 pub mod halox_toolkit_api;
 pub mod powderday_toolkit_api;
 pub mod history_api;
+pub mod hosted_raycast;
 pub mod igm_eor_api;
 pub mod interop_api;
 pub mod jupyter_bridge;
@@ -498,7 +499,7 @@ impl Clone for PerfCounters {
     }
 }
 
-fn estimate_loaded_snapshot_bytes(loaded: &LoadedSnapshot) -> usize {
+pub(crate) fn estimate_loaded_snapshot_bytes(loaded: &LoadedSnapshot) -> usize {
     let gas_cells = loaded.snapshot.len();
     // 12 f32 SoA columns (48 B) + kiddo KD-tree node overhead (~64 B) per gas cell
     let gas_bytes = gas_cells.saturating_mul(112);
@@ -610,6 +611,13 @@ pub struct AppState {
     /// Optional Hugging Face Hub Bearer token (`HF_TOKEN` or `HUGGINGFACE_HUB_TOKEN`) sent only
     /// on initial requests to `https://huggingface.co/...` (never forwarded on CDN redirects).
     pub hf_token: Option<String>,
+    /// Optional Oracle upstream raycast server base URL (`CGS_ORACLE_RAYCAST_URL`) consulted
+    /// by `POST /api/hosted/raycast` before local HF Option B CGS1 resolution.
+    pub oracle_raycast_url: Option<String>,
+    /// Optional Bearer token (`CGS_ORACLE_RAYCAST_TOKEN`) forwarded to `oracle_raycast_url`.
+    pub oracle_raycast_token: Option<String>,
+    #[cfg(test)]
+    pub(crate) hosted_raycast_prefix_override: Option<String>,
     /// Short-lived, single-use browser authentication handoff tickets minted via
     /// `POST /api/auth/embed-ticket` and redeemed via `GET /auth/embed`.
     pub embed_auth_tickets: Arc<Mutex<HashMap<String, Instant>>>,
@@ -726,6 +734,14 @@ impl AppState {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .map(PathBuf::from);
+        let oracle_raycast_url = std::env::var("CGS_ORACLE_RAYCAST_URL")
+            .ok()
+            .map(|u| u.trim().to_string())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        let oracle_raycast_token = std::env::var("CGS_ORACLE_RAYCAST_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
 
         Self {
             loaded: Arc::new(RwLock::new(None)),
@@ -795,6 +811,10 @@ impl AppState {
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
             hf_token,
+            oracle_raycast_url,
+            oracle_raycast_token,
+            #[cfg(test)]
+            hosted_raycast_prefix_override: None,
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
             embed_sessions: Arc::new(Mutex::new(HashMap::new())),
             trusted_proxies: Arc::new(trusted_proxies),
@@ -933,6 +953,20 @@ impl AppState {
     pub(crate) fn with_hf_token(mut self, token: impl Into<String>) -> Self {
         let trimmed = token.into().trim().to_string();
         self.hf_token = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_oracle_raycast_url(mut self, url: impl Into<String>) -> Self {
+        let trimmed = url.into().trim().to_string();
+        self.oracle_raycast_url =
+            (trimmed.starts_with("http://") || trimmed.starts_with("https://")).then_some(trimmed);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hosted_raycast_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let trimmed = prefix.into().trim().to_string();
+        self.hosted_raycast_prefix_override = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
 
@@ -2956,6 +2990,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
         .route("/api/hosted/catalog", get(routes_hosted::hosted_catalog_handler))
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
+        .route(
+            "/api/hosted/raycast",
+            post(hosted_raycast::hosted_raycast_handler),
+        )
         // Observational Spectrum Archive Fetcher (SSRF-safe allowlisted MAST/ESO/KOA/SDSS)
         .route(
             "/api/obs-archive/catalog",
@@ -4115,7 +4153,7 @@ pub(crate) fn is_protected_api_or_ws_path(path: &str) -> bool {
 /// Privileged host/filesystem/cluster/exec/admin routes that scoped `/auth/embed` session
 /// cookies are forbidden from invoking (they require the full root `CGS_AUTH_TOKEN`).
 pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
-    [
+    let blocked_prefix = [
         "/api/auth",
         "/api/fs",
         "/api/cluster",
@@ -4138,9 +4176,19 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
         "/api/samp",
         "/api/vo/samp",
         "/api/vo/temp",
+        "/api/mcmc-sim",
+        "/api/wave3d",
     ]
     .iter()
-    .any(|prefix| path_matches_segment(path, prefix))
+    .any(|prefix| path_matches_segment(path, prefix));
+    if blocked_prefix {
+        return true;
+    }
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    matches!(segs.next(), Some("api"))
+        && matches!(segs.next(), Some("toolkits"))
+        && segs.next().is_some()
+        && matches!(segs.next(), Some("upstream" | "upload"))
 }
 
 /// Downgrade `public` Cache-Control directives to `private` so token-protected responses

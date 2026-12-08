@@ -78,7 +78,7 @@ fn bail_if_cancelled(cancelled: &AtomicBool) -> Result<(), UniversalImportError>
 const ALLOWED_IMPORT_EXTS: &[&str] = &[
     "hdf5", "h5", "athdf", "json", "snap", "txt", "ramses", "hydro", "enzo", "hierarchy", "tipsy",
     "std", "bin", "arrow", "ipc", "cgsarrow", "ecsv", "csv", "tsv", "tab", "ipac", "tbl", "dat",
-    "cgs-snap", "npz",
+    "cgs-snap", "cgs1", "npz",
 ];
 
 fn is_extensionless_enzo_param_name(path: &Path) -> bool {

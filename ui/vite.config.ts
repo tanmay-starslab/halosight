@@ -22,11 +22,21 @@ export default defineConfig({
           if (id.includes('src/data/catalog_901.json')) {
             return 'catalog-901';
           }
+          if (
+            id.includes('src/lib/toolkitIds.ts') ||
+            id.includes('src/data/defaultShortcuts.ts') ||
+            id.includes('src/state/shortcutsStore.ts')
+          ) {
+            return 'shell-meta';
+          }
           if (id.includes('src/lib/toolkitRegistry.ts')) {
             return 'toolkit-registry';
           }
           if (id.includes('src/data/labsHubCatalog.ts')) {
             return 'labs-catalog';
+          }
+          if (id.includes('src/components/SpectraPane.ts')) {
+            return 'spectra-pane';
           }
           if (id.includes('src/icons/coreControlIcons.ts')) {
             return 'core-control-icons';
@@ -46,6 +56,9 @@ export default defineConfig({
             id.includes('src/icons/renderGlassIcons.ts')
           ) {
             return 'glass-icons-lazy';
+          }
+          if (id.includes('src/api/coreClient.ts')) {
+            return 'api-core';
           }
           if (id.includes('src/api/client.ts')) {
             return 'api-extended';

@@ -1175,7 +1175,7 @@ fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
         Some("npz")
     } else if ext.eq_ignore_ascii_case("npy") {
         Some("npy")
-    } else if ext.eq_ignore_ascii_case("cgs-snap") {
+    } else if ext.eq_ignore_ascii_case("cgs-snap") || ext.eq_ignore_ascii_case("cgs1") {
         Some("cgs1")
     } else {
         None

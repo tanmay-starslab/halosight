@@ -33,6 +33,7 @@ import {
   formatPhysicalLength,
   getPhysicalRayBounds,
   isProceduralServerSnapshot,
+  HOSTED_OPTION_B_PROVENANCE,
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
   resolveHostedBaseUrl,
@@ -70,6 +71,7 @@ import {
   type OffscreenStaticLayer,
   type RafScheduler,
 } from '../utils/canvasPerf';
+import { getCappedDpr } from '../utils/canvasHiDpi';
 import { safeExp, safeFixed, safePrecision } from '../utils/safeFormat';
 import { resolveEffectiveSplitLayout, workspaceRouter } from '../state/workspaceRouter';
 import {
@@ -1086,6 +1088,7 @@ export interface SpectraProvenanceInput {
   provenanceCapsule: SightlineProvenanceCapsule | null;
   serverSource: string | null;
   serverSynthetic: boolean;
+  hostedFallbackReason?: string | null;
   isLocal: boolean;
   isCustomRay: boolean;
   hasLocalSurvey: boolean;
@@ -1126,6 +1129,7 @@ export function resolveSpectraProvenanceDisplay(
     provenanceCapsule,
     serverSource,
     serverSynthetic,
+    hostedFallbackReason,
     isLocal,
     isCustomRay,
     hasLocalSurvey,
@@ -1152,6 +1156,14 @@ export function resolveSpectraProvenanceDisplay(
       synthetic: serverSynthetic,
       provenanceCapsule,
     });
+  const isHostedOptionB =
+    !salsaProv &&
+    !isSynthetic &&
+    !isHostedActive &&
+    !awaitingData &&
+    lastSource === 'rust-local' &&
+    !isServerProcedural &&
+    serverSource === 'hosted_option_b';
 
   const badgeText = salsaProv
     ? salsaProv.badgeText
@@ -1163,7 +1175,9 @@ export function resolveSpectraProvenanceDisplay(
           ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
           : isServerProcedural
             ? 'Procedural object model'
-            : LIVE_RUST_PROVENANCE;
+            : isHostedOptionB
+              ? HOSTED_OPTION_B_PROVENANCE
+              : LIVE_RUST_PROVENANCE;
 
   const badgeColor = salsaProv
     ? 'var(--accent-text)'
@@ -1173,7 +1187,7 @@ export function resolveSpectraProvenanceDisplay(
         ? 'var(--text-secondary)'
         : 'var(--emerald)';
 
-  const badgeTipTitle = salsaProv || isSynthetic || isServerProcedural || (isHostedActive && !awaitingData)
+  const badgeTipTitle = salsaProv || isSynthetic || isServerProcedural || isHostedOptionB || (isHostedActive && !awaitingData)
     ? badgeText
     : '';
   const badgeTip = salsaProv
@@ -1181,8 +1195,10 @@ export function resolveSpectraProvenanceDisplay(
     : isSynthetic || (isHostedActive && !awaitingData)
       ? cleanProvenance
       : isServerProcedural
-        ? (cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE)
-        : '';
+        ? (hostedFallbackReason ? `${cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE} — ${hostedFallbackReason}` : (cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE))
+        : isHostedOptionB
+          ? 'Live Rust cgs-core cast_ray + CLOUDY + SPICE on real Hugging Face Option B gas cells.'
+          : '';
 
   const rayId = (isHostedActive || hasLocalSurvey) && activeHosted && !awaitingData ? activeHosted.sid : '';
   const bTxt = formatPhysicalLength(physB, unit, false);
@@ -1245,6 +1261,20 @@ export function resolveSpectraProvenanceDisplay(
       rayId,
     };
   }
+  if (isHostedOptionB) {
+    const label = isCustomRay ? 'Hosted Option B (HF) custom ray' : HOSTED_OPTION_B_PROVENANCE;
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: `<span>${escapeHtml(HOSTED_OPTION_B_PROVENANCE)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+      detailText: null,
+      detailTipTitle: label,
+      detailTip: 'Live Rust SALSA + CLOUDY + SPICE cast on real Hugging Face Option B gas cells.',
+      rayId,
+    };
+  }
   if (hasLocalSurvey && activeHosted) {
     const rayTxt = `${localSurveyCount} ray${localSurveyCount === 1 ? '' : 's'}`;
     return {
@@ -1291,6 +1321,7 @@ export function resolveSpectraProvenanceDisplay(
   }
   if (isServerProcedural) {
     const chipLabel = isCustomRay ? 'Custom ray (procedural)' : 'Procedural fallback';
+    const fallbackNote = hostedFallbackReason ? ` ${hostedFallbackReason}` : '';
     return {
       badgeText,
       badgeColor,
@@ -1300,7 +1331,7 @@ export function resolveSpectraProvenanceDisplay(
       detailText: null,
       detailTipTitle: isCustomRay ? 'Custom Ray (Procedural Gas)' : 'Procedural Object Fallback',
       detailTip:
-        'Procedural object model (not simulation data): Rust server synthesized cells from object_id, scale, and suite.',
+        `Procedural object model (not simulation data): Rust server synthesized cells from object_id, scale, and suite.${fallbackNote}`,
       rayId,
     };
   }
@@ -1510,6 +1541,7 @@ export class SpectraPane {
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastServerSource: string | null = null;
   private lastServerSynthetic = false;
+  private lastHostedFallbackReason: string | null = null;
   private lastAnomalies: SightlineAnomalyFlag[] = [];
   private lastMultiMessenger: MultiMessengerIntegrals | null = null;
   private lastAbsorbers: SpiceAbsorber[] = [];
@@ -6958,6 +6990,7 @@ export class SpectraPane {
       provenanceCapsule: this.lastProvenanceCapsule,
       serverSource: this.lastServerSource,
       serverSynthetic: this.lastServerSynthetic,
+      hostedFallbackReason: this.lastHostedFallbackReason,
       isLocal,
       isCustomRay: store.isCustomRayActive(),
       hasLocalSurvey,
@@ -7699,7 +7732,7 @@ export class SpectraPane {
         ray: st.ray,
         controls: { ...st.spectraControls, uvLsf: this.castUvLsf(st) },
         sightlineId: selectedSid,
-        customRay: store.isCustomRayActive(),
+        customRay: store.isCustomRayActive() || Boolean(rayEndpoints),
         matchRayGeometry: store.shouldMatchNearestSightline(),
         rayEndpoints,
         model: this.getSelectedCloudyModel(),
@@ -7712,6 +7745,7 @@ export class SpectraPane {
       this.lastSource = res.source;
       this.lastServerSource = res.serverSource ?? null;
       this.lastServerSynthetic = Boolean(res.serverSynthetic);
+      this.lastHostedFallbackReason = res.fallbackReason ?? null;
       this.lastNoiseSeed = BigInt(res.noiseSeed ?? 42);
       this.lastProvenance = sanitizeDots(res.provenance);
       if (res.error && this.retryBarEl && this.retryMsgEl) {
@@ -7949,9 +7983,13 @@ export class SpectraPane {
     if (w <= 0 || h <= 0) return;
     this.canvasWrapCssW = w;
     this.canvasWrapCssH = h;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.round(w * dpr);
-    this.canvas.height = Math.round(h * dpr);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.draw();
   }
@@ -8089,7 +8127,13 @@ export class SpectraPane {
     const st = store.get();
     if (!hoverOnly) this.ensureFits(st);
     const pal = readThemePalette(st.theme === 'light');
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
 
     const visible = this.getVisibleSpectra();
     if (visible.length === 0) {

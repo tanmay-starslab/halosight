@@ -25,6 +25,7 @@ import { IONS_16 } from '../data/catalog';
 import { coveringCurveKpc } from '../lib/columnStats';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { getCappedDpr } from '../utils/canvasHiDpi';
 import {
   createCachedThemePalette,
   createRafScheduler,
@@ -1468,6 +1469,22 @@ export class AnalysisView {
     });
   }
 
+  private syncCanvasBackingStore(
+    canvas: HTMLCanvasElement,
+    ctx: CanvasRenderingContext2D,
+    cssW: number,
+    cssH: number,
+    dpr: number,
+  ): void {
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
   resize(): void {
     if (!this.isVisible) return;
     if (this.analysisMode === 'map') {
@@ -1478,24 +1495,20 @@ export class AnalysisView {
       this.profilesPanel.resize();
       return;
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = getCappedDpr();
     const rw = this.radialCanvas.clientWidth;
     const rh = this.radialCanvas.clientHeight;
     if (rw > 0 && rh > 0) {
       this.radialCssW = rw;
       this.radialCssH = rh;
-      this.radialCanvas.width = Math.round(rw * dpr);
-      this.radialCanvas.height = Math.round(rh * dpr);
-      this.radialCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.syncCanvasBackingStore(this.radialCanvas, this.radialCtx, rw, rh, dpr);
     }
     const pw = this.phaseCanvas.clientWidth;
     const ph = this.phaseCanvas.clientHeight;
     if (pw > 0 && ph > 0) {
       this.phaseCssW = pw;
       this.phaseCssH = ph;
-      this.phaseCanvas.width = Math.round(pw * dpr);
-      this.phaseCanvas.height = Math.round(ph * dpr);
-      this.phaseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.syncCanvasBackingStore(this.phaseCanvas, this.phaseCtx, pw, ph, dpr);
     }
     this.gridCssW = this.gridEl.clientWidth;
     this.gridCssH = this.gridEl.clientHeight;
@@ -3075,6 +3088,8 @@ export class AnalysisView {
     const isLos = this.analysisMode === 'los';
     const isAz = this.analysisMode === 'azimuthal';
 
+    const dpr = getCappedDpr();
+
     if (target === 'both' || target === 'radial') {
       if (this.radialCssW <= 0 || this.radialCssH <= 0) {
         this.radialCssW = this.radialCanvas.clientWidth;
@@ -3083,6 +3098,7 @@ export class AnalysisView {
       const rw = this.radialCssW;
       const rh = this.radialCssH;
       if (rw > 0 && rh > 0) {
+        this.syncCanvasBackingStore(this.radialCanvas, this.radialCtx, rw, rh, dpr);
         this.radialCtx.save();
         this.radialCtx.clearRect(0, 0, rw, rh);
         this.radialCtx.fillStyle = pal.cardBg;
@@ -3139,6 +3155,7 @@ export class AnalysisView {
       const pw = this.phaseCssW;
       const ph = this.phaseCssH;
       if (pw > 0 && ph > 0) {
+        this.syncCanvasBackingStore(this.phaseCanvas, this.phaseCtx, pw, ph, dpr);
         this.phaseCtx.save();
         this.phaseCtx.clearRect(0, 0, pw, ph);
         this.phaseCtx.fillStyle = pal.cardBg;

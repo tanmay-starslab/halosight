@@ -286,6 +286,13 @@ test('fileDropRouter classifies FITS, HDF5, CSV/TSV, DS9 regions, and unknown fi
   assert.equal(hdf5.targetWorkspace, 'cgm');
   assert.equal(hdf5.supported, true);
 
+  const cgs1 = classifyDroppedFile('/data/halos/halo_488530.cgs1');
+  assert.equal(cgs1.category, 'hdf5');
+  assert.equal(cgs1.targetWorkspace, 'cgm');
+  assert.equal(cgs1.loader, 'hdf5-sim');
+  assert.equal(cgs1.extension, '.cgs1');
+  assert.equal(cgs1.supported, true);
+
   const csv = classifyDroppedFile('cos_g130m_spectrum.csv');
   assert.equal(csv.category, 'spectrum-table');
   assert.equal(csv.targetWorkspace, 'spectra');
