@@ -105,7 +105,11 @@ const GL32_HALF_W: [f64; 16] = [
 /// Critical density $\rho_{\rm crit}(z)$ in $M_\odot\,\mathrm{kpc}^{-3}$ (Planck 2018).
 #[inline]
 pub fn rho_crit_dm_msun_kpc3(redshift: f64) -> f64 {
-    let z = redshift.max(0.0);
+    let z = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
     let h0_kms_kpc = PLANCK18_H0 * 1.0e-3;
     let ez2 = PLANCK18_OMEGA_M * (1.0 + z).powi(3) + PLANCK18_OMEGA_L;
     let hz = h0_kms_kpc * ez2.sqrt();
@@ -135,7 +139,7 @@ pub fn m200c_from_r200c_msun(r200c_kpc: f64, redshift: f64) -> f64 {
 /// NFW enclosed-mass dimensionless function $g(x) = \ln(1+x) - x/(1+x)$.
 #[inline]
 pub fn nfw_g(x: f64) -> f64 {
-    if x <= 0.0 {
+    if !x.is_finite() || x <= 0.0 {
         return 0.0;
     }
     if x < 1.0e-5 {
@@ -149,6 +153,9 @@ pub fn nfw_g(x: f64) -> f64 {
 /// NFW scale parameters `(r200c_kpc, rs_kpc, rho_s_msun_kpc3)`.
 #[inline]
 pub fn nfw_params(m200c_msun: f64, c200c: f64, redshift: f64) -> (f64, f64, f64) {
+    if !m200c_msun.is_finite() || m200c_msun <= 0.0 || !c200c.is_finite() || c200c <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
     let r200 = r200c_from_m200c_kpc(m200c_msun, redshift).max(1e-6);
     let c = c200c.max(1e-4);
     let rs = r200 / c;
@@ -170,7 +177,13 @@ struct PreparedNfw {
 impl PreparedNfw {
     #[inline]
     fn new(m200c_msun: f64, c200c: f64, rho_crit: f64) -> Self {
-        if m200c_msun <= 0.0 || c200c <= 0.0 || !m200c_msun.is_finite() || !c200c.is_finite() {
+        if m200c_msun <= 0.0
+            || c200c <= 0.0
+            || rho_crit <= 0.0
+            || !m200c_msun.is_finite()
+            || !c200c.is_finite()
+            || !rho_crit.is_finite()
+        {
             return Self {
                 inv_rs: 0.0,
                 rho_s: 0.0,
@@ -195,7 +208,7 @@ impl PreparedNfw {
 
     #[inline]
     fn enclosed_mass_msun(&self, r_kpc: f64) -> f64 {
-        if r_kpc <= 0.0 || self.m_over_gc <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc <= 0.0 || self.m_over_gc <= 0.0 {
             return 0.0;
         }
         self.m_over_gc * nfw_g(r_kpc * self.inv_rs)
@@ -203,7 +216,7 @@ impl PreparedNfw {
 
     #[inline]
     fn density_msun_kpc3(&self, r_kpc: f64) -> f64 {
-        if r_kpc <= 0.0 || self.rho_s <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc <= 0.0 || self.rho_s <= 0.0 {
             return 0.0;
         }
         let x = r_kpc * self.inv_rs;
@@ -213,7 +226,7 @@ impl PreparedNfw {
 
     #[inline]
     fn v_circ_kms(&self, r_kpc: f64) -> f64 {
-        if r_kpc <= 0.0 || self.gm_over_gc <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc <= 0.0 || self.gm_over_gc <= 0.0 {
             return 0.0;
         }
         (self.gm_over_gc * nfw_g(r_kpc * self.inv_rs) / r_kpc)
@@ -223,12 +236,16 @@ impl PreparedNfw {
 
     #[inline]
     fn core_v_circ_kms(&self, r_kpc: f64, n_core: f64, inv_rc: f64) -> f64 {
-        if r_kpc <= 0.0 || self.gm_over_gc <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc <= 0.0 || self.gm_over_gc <= 0.0 {
             return 0.0;
         }
         let gm = self.gm_over_gc * nfw_g(r_kpc * self.inv_rs);
-        let n = n_core.clamp(0.0, 1.0);
-        let gm_eff = if n == 0.0 || inv_rc <= 0.0 {
+        let n = if n_core.is_finite() {
+            n_core.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let gm_eff = if n == 0.0 || !inv_rc.is_finite() || inv_rc <= 0.0 {
             gm
         } else {
             gm * (r_kpc * inv_rc).tanh().powf(n)
@@ -238,12 +255,17 @@ impl PreparedNfw {
 
     #[inline]
     fn core_density_msun_kpc3(&self, r_kpc: f64, n_core: f64, r_c_kpc: f64, inv_rc: f64) -> f64 {
-        if r_kpc <= 0.0 || self.rho_s <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc <= 0.0 || self.rho_s <= 0.0 {
             return 0.0;
         }
         let rho_nfw = self.density_msun_kpc3(r_kpc);
-        let n = n_core.clamp(0.0, 1.0);
-        if n == 0.0 || r_c_kpc <= 0.0 {
+        let n = if n_core.is_finite() {
+            n_core.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if n == 0.0 || !r_c_kpc.is_finite() || r_c_kpc <= 0.0 || !inv_rc.is_finite() || inv_rc <= 0.0
+        {
             return rho_nfw;
         }
         let y = r_kpc * inv_rc;
@@ -316,7 +338,7 @@ impl PreparedBurkert {
 
     #[inline]
     fn enclosed_mass_msun(&self, r_kpc: f64) -> f64 {
-        if r_kpc <= 0.0 || self.pi_rho0_r03 <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc <= 0.0 || self.pi_rho0_r03 <= 0.0 {
             return 0.0;
         }
         self.pi_rho0_r03 * self.bracket(r_kpc).max(0.0)
@@ -324,7 +346,7 @@ impl PreparedBurkert {
 
     #[inline]
     fn density_msun_kpc3(&self, r_kpc: f64) -> f64 {
-        if r_kpc < 0.0 || self.rho0_r03 <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc < 0.0 || self.rho0_r03 <= 0.0 {
             return 0.0;
         }
         self.rho0_r03 / ((r_kpc + self.r0) * (r_kpc * r_kpc + self.r02))
@@ -332,7 +354,7 @@ impl PreparedBurkert {
 
     #[inline]
     fn v_circ_kms(&self, r_kpc: f64) -> f64 {
-        if r_kpc <= 0.0 || self.g_pi_rho0_r03 <= 0.0 {
+        if !r_kpc.is_finite() || r_kpc <= 0.0 || self.g_pi_rho0_r03 <= 0.0 {
             return 0.0;
         }
         (self.g_pi_rho0_r03 * self.bracket(r_kpc).max(0.0) / r_kpc)
@@ -344,31 +366,57 @@ impl PreparedBurkert {
 /// NFW density $\rho_{\rm NFW}(r)$ [$M_\odot\,\mathrm{kpc}^{-3}$].
 #[inline]
 pub fn nfw_density_msun_kpc3(r_kpc: f64, m200c_msun: f64, c200c: f64, redshift: f64) -> f64 {
-    if r_kpc <= 0.0 || m200c_msun <= 0.0 || c200c <= 0.0 {
+    if !r_kpc.is_finite()
+        || !m200c_msun.is_finite()
+        || !c200c.is_finite()
+        || r_kpc <= 0.0
+        || m200c_msun <= 0.0
+        || c200c <= 0.0
+    {
         return 0.0;
     }
     let (_, rs, rho_s) = nfw_params(m200c_msun, c200c, redshift);
+    if !rs.is_finite() || rs <= 0.0 || !rho_s.is_finite() {
+        return 0.0;
+    }
     let x = r_kpc / rs;
-    rho_s / (x * (1.0 + x) * (1.0 + x))
+    let val = rho_s / (x * (1.0 + x) * (1.0 + x));
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// NFW enclosed mass $M_{\rm NFW}(<r)$ [$M_\odot$].
 #[inline]
 pub fn nfw_enclosed_mass_msun(r_kpc: f64, m200c_msun: f64, c200c: f64, redshift: f64) -> f64 {
-    if r_kpc <= 0.0 || m200c_msun <= 0.0 || c200c <= 0.0 {
+    if !r_kpc.is_finite()
+        || !m200c_msun.is_finite()
+        || !c200c.is_finite()
+        || r_kpc <= 0.0
+        || m200c_msun <= 0.0
+        || c200c <= 0.0
+    {
         return 0.0;
     }
     let (_, rs, _) = nfw_params(m200c_msun, c200c, redshift);
+    if !rs.is_finite() || rs <= 0.0 {
+        return 0.0;
+    }
     let c = c200c.max(1e-4);
     let x = r_kpc / rs;
     let gc = nfw_g(c).max(1e-30);
-    m200c_msun * (nfw_g(x) / gc)
+    let val = m200c_msun * (nfw_g(x) / gc);
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// NFW circular velocity $V_{\rm NFW}(r) = \sqrt{G M_{\rm NFW}(<r)/r}$ [$\mathrm{km\,s^{-1}}$].
 #[inline]
 pub fn nfw_v_circ_kms(r_kpc: f64, m200c_msun: f64, c200c: f64, redshift: f64) -> f64 {
-    if r_kpc <= 0.0 || m200c_msun <= 0.0 || c200c <= 0.0 {
+    if !r_kpc.is_finite()
+        || !m200c_msun.is_finite()
+        || !c200c.is_finite()
+        || r_kpc <= 0.0
+        || m200c_msun <= 0.0
+        || c200c <= 0.0
+    {
         return 0.0;
     }
     let m = nfw_enclosed_mass_msun(r_kpc, m200c_msun, c200c, redshift);
@@ -378,15 +426,24 @@ pub fn nfw_v_circ_kms(r_kpc: f64, m200c_msun: f64, c200c: f64, redshift: f64) ->
 /// Einasto (1965) density $\rho_{\rm Ein}(r)$ [$M_\odot\,\mathrm{kpc}^{-3}$].
 #[inline]
 pub fn einasto_density_msun_kpc3(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e: f64) -> f64 {
-    if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || alpha_e <= 0.0 {
+    if !r_kpc.is_finite()
+        || !rho_m2.is_finite()
+        || !r_m2_kpc.is_finite()
+        || !alpha_e.is_finite()
+        || r_kpc <= 0.0
+        || rho_m2 <= 0.0
+        || r_m2_kpc <= 0.0
+        || alpha_e <= 0.0
+    {
         return 0.0;
     }
     let x = r_kpc / r_m2_kpc;
     let exponent = -(2.0 / alpha_e) * (x.powf(alpha_e) - 1.0);
-    if exponent < -700.0 {
+    if !exponent.is_finite() || exponent < -700.0 {
         return 0.0;
     }
-    rho_m2 * exponent.min(700.0).exp()
+    let val = rho_m2 * exponent.min(700.0).exp();
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Lanczos approximation to $\ln\Gamma(z)$ for $z > 0$ (relative accuracy $< 10^{-14}$).
@@ -512,12 +569,21 @@ impl EinastoQuadTable {
 
     #[inline]
     fn enclosed_mass_msun(&self, r_kpc: f64, rho_m2: f64, r_m2_kpc: f64) -> f64 {
-        if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || self.alpha_e <= 0.0 {
+        if !r_kpc.is_finite()
+            || !rho_m2.is_finite()
+            || !r_m2_kpc.is_finite()
+            || !self.mass_prefactor.is_finite()
+            || r_kpc <= 0.0
+            || rho_m2 <= 0.0
+            || r_m2_kpc <= 0.0
+            || self.alpha_e <= 0.0
+        {
             return 0.0;
         }
         let x_inc = self.two_over_alpha * (r_kpc / r_m2_kpc).powf(self.alpha_e);
         let p_inc = regularized_lower_gamma(self.a, x_inc, self.ln_ga);
-        r_m2_kpc.powi(3) * rho_m2 * self.mass_prefactor * p_inc
+        let val = r_m2_kpc.powi(3) * rho_m2 * self.mass_prefactor * p_inc;
+        if val.is_finite() { val } else { 0.0 }
     }
 
     #[inline]
@@ -543,10 +609,15 @@ struct PreparedEinasto {
 impl PreparedEinasto {
     #[inline]
     fn new(rho_m2: f64, r_m2_kpc: f64, alpha_e: f64) -> Self {
-        let valid = rho_m2 > 0.0 && r_m2_kpc > 0.0 && alpha_e > 0.0;
+        let valid = rho_m2.is_finite()
+            && r_m2_kpc.is_finite()
+            && alpha_e.is_finite()
+            && rho_m2 > 0.0
+            && r_m2_kpc > 0.0
+            && alpha_e > 0.0;
         let quad = EinastoQuadTable::new(if valid { alpha_e } else { 0.2 });
         let inv_r_m2 = if valid { 1.0 / r_m2_kpc } else { 0.0 };
-        let mass_scale = if valid {
+        let mass_scale = if valid && quad.mass_prefactor.is_finite() {
             r_m2_kpc * r_m2_kpc * r_m2_kpc * rho_m2 * quad.mass_prefactor
         } else {
             0.0
@@ -555,23 +626,24 @@ impl PreparedEinasto {
             quad,
             inv_r_m2,
             mass_scale,
-            valid,
+            valid: valid && mass_scale.is_finite() && mass_scale > 0.0,
         }
     }
 
     #[inline]
     fn enclosed_mass_msun(&self, r_kpc: f64) -> f64 {
-        if !self.valid || r_kpc <= 0.0 {
+        if !self.valid || !r_kpc.is_finite() || r_kpc <= 0.0 {
             return 0.0;
         }
         let x_inc = self.quad.two_over_alpha * (r_kpc * self.inv_r_m2).powf(self.quad.alpha_e);
         let p_inc = regularized_lower_gamma(self.quad.a, x_inc, self.quad.ln_ga);
-        self.mass_scale * p_inc
+        let val = self.mass_scale * p_inc;
+        if val.is_finite() { val } else { 0.0 }
     }
 
     #[inline]
     fn v_circ_kms(&self, r_kpc: f64) -> f64 {
-        if !self.valid || r_kpc <= 0.0 {
+        if !self.valid || !r_kpc.is_finite() || r_kpc <= 0.0 {
             return 0.0;
         }
         let m = self.enclosed_mass_msun(r_kpc);
@@ -583,7 +655,15 @@ impl PreparedEinasto {
 /// evaluated via the exact regularized lower incomplete gamma function $P(3/\alpha_E, (2/\alpha_E)(r/r_{-2})^{\alpha_E})$.
 #[inline]
 pub fn einasto_enclosed_mass_msun(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e: f64) -> f64 {
-    if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || alpha_e <= 0.0 {
+    if !r_kpc.is_finite()
+        || !rho_m2.is_finite()
+        || !r_m2_kpc.is_finite()
+        || !alpha_e.is_finite()
+        || r_kpc <= 0.0
+        || rho_m2 <= 0.0
+        || r_m2_kpc <= 0.0
+        || alpha_e <= 0.0
+    {
         return 0.0;
     }
     EinastoQuadTable::new(alpha_e).enclosed_mass_msun(r_kpc, rho_m2, r_m2_kpc)
@@ -592,7 +672,15 @@ pub fn einasto_enclosed_mass_msun(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_
 /// Einasto circular velocity $V_{\rm Ein}(r) = \sqrt{G M_{\rm Ein}(<r)/r}$ [$\mathrm{km\,s^{-1}}$].
 #[inline]
 pub fn einasto_v_circ_kms(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e: f64) -> f64 {
-    if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || alpha_e <= 0.0 {
+    if !r_kpc.is_finite()
+        || !rho_m2.is_finite()
+        || !r_m2_kpc.is_finite()
+        || !alpha_e.is_finite()
+        || r_kpc <= 0.0
+        || rho_m2 <= 0.0
+        || r_m2_kpc <= 0.0
+        || alpha_e <= 0.0
+    {
         return 0.0;
     }
     let m = einasto_enclosed_mass_msun(r_kpc, rho_m2, r_m2_kpc, alpha_e);
@@ -610,12 +698,22 @@ pub fn core_nfw_enclosed_mass_msun(
     r_c_kpc: f64,
     redshift: f64,
 ) -> f64 {
-    if r_kpc <= 0.0 || m200c_msun <= 0.0 || c200c <= 0.0 {
+    if !r_kpc.is_finite()
+        || !m200c_msun.is_finite()
+        || !c200c.is_finite()
+        || r_kpc <= 0.0
+        || m200c_msun <= 0.0
+        || c200c <= 0.0
+    {
         return 0.0;
     }
     let m_nfw = nfw_enclosed_mass_msun(r_kpc, m200c_msun, c200c, redshift);
-    let n = n_core.clamp(0.0, 1.0);
-    if n == 0.0 || r_c_kpc <= 0.0 {
+    let n = if n_core.is_finite() {
+        n_core.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if n == 0.0 || !r_c_kpc.is_finite() || r_c_kpc <= 0.0 {
         return m_nfw;
     }
     let f = (r_kpc / r_c_kpc).tanh();
@@ -633,12 +731,22 @@ pub fn core_nfw_density_msun_kpc3(
     r_c_kpc: f64,
     redshift: f64,
 ) -> f64 {
-    if r_kpc <= 0.0 || m200c_msun <= 0.0 || c200c <= 0.0 {
+    if !r_kpc.is_finite()
+        || !m200c_msun.is_finite()
+        || !c200c.is_finite()
+        || r_kpc <= 0.0
+        || m200c_msun <= 0.0
+        || c200c <= 0.0
+    {
         return 0.0;
     }
     let rho_nfw = nfw_density_msun_kpc3(r_kpc, m200c_msun, c200c, redshift);
-    let n = n_core.clamp(0.0, 1.0);
-    if n == 0.0 || r_c_kpc <= 0.0 {
+    let n = if n_core.is_finite() {
+        n_core.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if n == 0.0 || !r_c_kpc.is_finite() || r_c_kpc <= 0.0 {
         return rho_nfw;
     }
     let y = r_kpc / r_c_kpc;
@@ -654,7 +762,8 @@ pub fn core_nfw_density_msun_kpc3(
     };
     let term1 = fn_pow * rho_nfw;
     let term2 = (n * f.powf(n - 1.0) * sech2 * m_nfw) / (4.0 * PI * r_kpc * r_kpc * r_c_kpc);
-    (term1 + term2).max(0.0)
+    let val = (term1 + term2).max(0.0);
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Read et al. (2016) coreNFW circular velocity $V_{\rm cNFW}(r) = \sqrt{G M_{\rm cNFW}(<r)/r}$ [$\mathrm{km\,s^{-1}}$].
@@ -667,7 +776,13 @@ pub fn core_nfw_v_circ_kms(
     r_c_kpc: f64,
     redshift: f64,
 ) -> f64 {
-    if r_kpc <= 0.0 || m200c_msun <= 0.0 || c200c <= 0.0 {
+    if !r_kpc.is_finite()
+        || !m200c_msun.is_finite()
+        || !c200c.is_finite()
+        || r_kpc <= 0.0
+        || m200c_msun <= 0.0
+        || c200c <= 0.0
+    {
         return 0.0;
     }
     let m = core_nfw_enclosed_mass_msun(r_kpc, m200c_msun, c200c, n_core, r_c_kpc, redshift);
@@ -682,29 +797,56 @@ pub fn core_nfw_n_from_tsf(
     redshift: f64,
     t_sf_gyr: f64,
 ) -> (f64, f64) {
+    if !m200c_msun.is_finite() || m200c_msun <= 0.0 || !c200c.is_finite() || c200c <= 0.0 {
+        return (0.0, 0.0);
+    }
     let (_, rs, _) = nfw_params(m200c_msun, c200c, redshift);
+    if !rs.is_finite() || rs <= 0.0 {
+        return (0.0, 0.0);
+    }
     let m_rs = nfw_enclosed_mass_msun(rs, m200c_msun, c200c, redshift).max(1.0);
     // t_dyn = 2 pi sqrt(rs^3 / (G M(rs))) in kpc / (km/s), convert to Gyr
     let t_dyn_kpc_per_kms = 2.0 * PI * (rs.powi(3) / (G_KPC_KMS2_PER_MSUN * m_rs)).sqrt();
     let t_dyn_gyr = t_dyn_kpc_per_kms * (KM_PER_KPC / SEC_PER_GYR);
-    let n = (READ16_KAPPA * t_sf_gyr.max(0.0) / t_dyn_gyr.max(1e-9)).tanh();
+    if !t_dyn_gyr.is_finite() || t_dyn_gyr <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let t_sf = if t_sf_gyr.is_finite() {
+        t_sf_gyr.max(0.0)
+    } else {
+        0.0
+    };
+    let n = (READ16_KAPPA * t_sf / t_dyn_gyr.max(1e-9)).tanh();
     (n.clamp(0.0, 1.0), t_dyn_gyr)
 }
 
 /// Burkert (1995) density $\rho_{\rm Bur}(r) = \frac{\rho_0 r_0^3}{(r + r_0)(r^2 + r_0^2)}$ [$M_\odot\,\mathrm{kpc}^{-3}$].
 #[inline]
 pub fn burkert_density_msun_kpc3(r_kpc: f64, rho0: f64, r0_kpc: f64) -> f64 {
-    if r_kpc < 0.0 || rho0 <= 0.0 || r0_kpc <= 0.0 {
+    if !r_kpc.is_finite()
+        || !rho0.is_finite()
+        || !r0_kpc.is_finite()
+        || r_kpc < 0.0
+        || rho0 <= 0.0
+        || r0_kpc <= 0.0
+    {
         return 0.0;
     }
     let r03 = r0_kpc * r0_kpc * r0_kpc;
-    (rho0 * r03) / ((r_kpc + r0_kpc) * (r_kpc * r_kpc + r0_kpc * r0_kpc))
+    let val = (rho0 * r03) / ((r_kpc + r0_kpc) * (r_kpc * r_kpc + r0_kpc * r0_kpc));
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Burkert (1995) exact enclosed mass $M_{\rm Bur}(<r)$ [$M_\odot$].
 #[inline]
 pub fn burkert_enclosed_mass_msun(r_kpc: f64, rho0: f64, r0_kpc: f64) -> f64 {
-    if r_kpc <= 0.0 || rho0 <= 0.0 || r0_kpc <= 0.0 {
+    if !r_kpc.is_finite()
+        || !rho0.is_finite()
+        || !r0_kpc.is_finite()
+        || r_kpc <= 0.0
+        || rho0 <= 0.0
+        || r0_kpc <= 0.0
+    {
         return 0.0;
     }
     let x = r_kpc / r0_kpc;
@@ -718,13 +860,20 @@ pub fn burkert_enclosed_mass_msun(r_kpc: f64, rho0: f64, r0_kpc: f64) -> f64 {
     } else {
         2.0 * x.ln_1p() + (x * x).ln_1p() - 2.0 * x.atan()
     };
-    PI * rho0 * r0_kpc.powi(3) * bracket.max(0.0)
+    let val = PI * rho0 * r0_kpc.powi(3) * bracket.max(0.0);
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Burkert (1995) circular velocity $V_{\rm Bur}(r) = \sqrt{G M_{\rm Bur}(<r)/r}$ [$\mathrm{km\,s^{-1}}$].
 #[inline]
 pub fn burkert_v_circ_kms(r_kpc: f64, rho0: f64, r0_kpc: f64) -> f64 {
-    if r_kpc <= 0.0 || rho0 <= 0.0 || r0_kpc <= 0.0 {
+    if !r_kpc.is_finite()
+        || !rho0.is_finite()
+        || !r0_kpc.is_finite()
+        || r_kpc <= 0.0
+        || rho0 <= 0.0
+        || r0_kpc <= 0.0
+    {
         return 0.0;
     }
     let m = burkert_enclosed_mass_msun(r_kpc, rho0, r0_kpc);
@@ -806,7 +955,11 @@ pub fn dutton_maccio14_c200c(m200c_msun: f64, redshift: f64) -> f64 {
 /// Returns negative slope ($\approx -1.0$ cuspy at low/high ratios; $\approx -0.1$ cored near $M_\star/M_{200c} \sim 3\times 10^{-3}$).
 #[inline]
 pub fn di_cintio14_inner_slope(mstar_over_m200: f64) -> f64 {
-    let x = mstar_over_m200.clamp(1.0e-6, 0.25);
+    let x = if mstar_over_m200.is_finite() {
+        mstar_over_m200.clamp(1.0e-6, 0.25)
+    } else {
+        1.0e-6
+    };
     // Di Cintio et al. (2014) / Tollet et al. (2016) feedback-driven inner slope across log10(M*/M200):
     // Peaks near log10(M*/M200) = -2.45 (alpha ~ -0.12), returning to cuspy -1.08..-1.25 at low/high ratios.
     let log_x = x.log10();
@@ -832,11 +985,24 @@ pub fn compute_inner_log_slope<F>(density_fn: F, r200c_kpc: f64) -> f64
 where
     F: Fn(f64) -> f64,
 {
+    if !r200c_kpc.is_finite() || r200c_kpc <= 0.0 {
+        return 0.0;
+    }
     let r1 = (0.01 * r200c_kpc).max(1e-3);
     let r2 = (0.02 * r200c_kpc).max(2e-3);
-    let rho1 = density_fn(r1).max(1e-30);
-    let rho2 = density_fn(r2).max(1e-30);
-    (rho2.ln() - rho1.ln()) / (r2.ln() - r1.ln())
+    let rho1_raw = density_fn(r1);
+    let rho2_raw = density_fn(r2);
+    if !rho1_raw.is_finite() || !rho2_raw.is_finite() {
+        return 0.0;
+    }
+    let rho1 = rho1_raw.max(1e-30);
+    let rho2 = rho2_raw.max(1e-30);
+    let denom = r2.ln() - r1.ln();
+    if !denom.is_finite() || denom.abs() < 1e-12 {
+        return 0.0;
+    }
+    let slope = (rho2.ln() - rho1.ln()) / denom;
+    if slope.is_finite() { slope } else { 0.0 }
 }
 
 /// Classify inner slope $\alpha_{\rm in} = d\ln\rho/d\ln r|_{1\text{--}2\% R_{200c}}$.
