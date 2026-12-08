@@ -360,7 +360,7 @@ def amati02_ep_rest_kev(
     slope = _validate_positive(slope_m, "slope_m")
     pivot = _validate_positive(e_pivot_erg, "e_pivot_erg")
 
-    return norm * ((e_iso / pivot) ** slope)
+    return norm * math.pow(e_iso / pivot, slope)
 
 
 def frail01_jet_opening_angle_deg(
@@ -428,8 +428,11 @@ def frail01_jet_opening_angle_deg(
 
     theta_rad = (
         FRAIL01_THETA_REF_RAD
-        * ((t_j / ((1.0 + z) / 2.0)) ** 0.375)
-        * (((eta / FRAIL01_ETA_GAMMA_REF) * (n_ism / FRAIL01_N_ISM_REF_CM3) / (e_iso / FRAIL01_E_ISO_REF_ERG)) ** 0.125)
+        * math.pow(t_j / ((1.0 + z) / 2.0), 0.375)
+        * math.pow(
+            (eta / FRAIL01_ETA_GAMMA_REF) * (n_ism / FRAIL01_N_ISM_REF_CM3) / (e_iso / FRAIL01_E_ISO_REF_ERG),
+            0.125,
+        )
     )
     return math.degrees(theta_rad)
 
