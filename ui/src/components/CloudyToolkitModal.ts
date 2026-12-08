@@ -485,6 +485,7 @@ export class CloudyToolkitModal {
   private unsubSettings: (() => void) | null = null;
   private useCustomU = false;
   private data: CloudyToolkitResponse | null = null;
+  private hasRenderedResults = false;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
@@ -1142,7 +1143,7 @@ export class CloudyToolkitModal {
   }
 
   private renderColdSkeletons(): void {
-    if (this.data) return;
+    if (this.hasRenderedResults) return;
     this.kpiEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
       label: 'Loading CLOUDY photoionization and cooling telemetry',
       cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
@@ -1162,7 +1163,7 @@ export class CloudyToolkitModal {
   }
 
   private clearColdSkeletons(): void {
-    if (this.data) return;
+    if (this.hasRenderedResults) return;
     this.kpiEl.innerHTML = '';
     this.ionTableBody.innerHTML = '';
     this.deckPre.textContent = '';
@@ -1171,6 +1172,7 @@ export class CloudyToolkitModal {
   private renderResults(): void {
     const d = this.data;
     if (!d) return;
+    this.hasRenderedResults = true;
 
     if (d.external_bridge) {
       const executed = Boolean(d.external_bridge.upstream_executed);

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { CloudyToolkitModal } from '../components/CloudyToolkitModal';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { withDom } from '../test/domHarness';
 
 interface ModalSpec {
   name: string;
@@ -226,5 +228,97 @@ describe('Wave 175G CGM/RT Flagship Toolkit Modals Pro-Studio UX', () => {
     const cursorCss = readComponent('src/styles/contextual-cursors.css');
     assert.match(cursorCss, /\[data-cursor="crosshair"\]/);
     assert.match(cursorCss, /\[data-cursor="pointer"\]/);
+  });
+
+  it('clears cold skeletons in CloudyToolkitModal when the second initial-preset rerun fails', async () => {
+    const prevFetch = globalThis.fetch;
+    await withDom(async ({ document }) => {
+      let modal: {
+        open: (opts?: { presetId?: string }) => void;
+        close: () => void;
+        destroy?: () => void;
+      } | null = null;
+      try {
+        let runCallCount = 0;
+        globalThis.fetch = (async (input: string | URL | Request) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (!url.includes('/api/toolkits/cloudy/run')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ available: false, installed: false }),
+            } as unknown as Response;
+          }
+          runCallCount += 1;
+          if (runCallCount === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                presets: [
+                  {
+                    id: 'cgm_cool_cloud',
+                    name: 'CGM Cool Cloud',
+                    regime: 'CGM',
+                    params: {
+                      title: 'CGM Cool Cloud',
+                      sed: 'hm12',
+                      redshift: 0.2,
+                      log_nh: -3.0,
+                      log_z_sun: -0.5,
+                      log_t_eval: 4.3,
+                      log_u: null,
+                      stop_column_density: 18.5,
+                      stop_temperature_k: 4000,
+                      include_cmb: true,
+                      cosmic_rays: false,
+                      grains: false,
+                      blackbody_temp_k: 45000,
+                      agn_alpha_ox: -1.4,
+                      constant_temperature_log: null,
+                      t_grid_points: 60,
+                    },
+                  },
+                ],
+                elapsed_ms: 1.2,
+              }),
+            } as unknown as Response;
+          }
+          return {
+            ok: false,
+            status: 500,
+            json: async () => ({ error: 'preset rerun failed' }),
+          } as unknown as Response;
+        }) as typeof fetch;
+
+        modal = new CloudyToolkitModal();
+        modal.open({ presetId: 'cgm_cool_cloud' });
+
+        for (let i = 0; i < 15; i += 1) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+
+        assert.equal(runCallCount, 2, 'expected initial preset discovery followed by preset rerun');
+        const root =
+          document.querySelector('.cloudy-tk-backdrop') ??
+          (modal as unknown as { el?: Element }).el ??
+          null;
+        assert.ok(root, 'expected CloudyToolkitModal DOM root');
+        const statusText = root.querySelector('[data-slot="status"]')?.textContent ?? '';
+        assert.equal(statusText, 'Error');
+        assert.equal(
+          root.querySelectorAll('[aria-busy="true"]').length,
+          0,
+          'cold skeletons must be cleared when preset rerun fails',
+        );
+        assert.equal(root.querySelector('[data-slot="kpis"]')?.innerHTML ?? '', '');
+        assert.equal(root.querySelector('[data-slot="ion-table"]')?.innerHTML ?? '', '');
+        assert.equal(root.querySelector('[data-slot="deck"]')?.textContent ?? '', '');
+      } finally {
+        modal?.close();
+        modal?.destroy?.();
+        globalThis.fetch = prevFetch;
+      }
+    });
   });
 });
