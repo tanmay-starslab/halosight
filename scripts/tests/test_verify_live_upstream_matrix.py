@@ -27,6 +27,8 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
     fail_health: bool = False
     allow_ssrf_bug: bool = False
     hosted_raycast_available: bool = False
+    fail_hosted_catalog: bool = False
+    fail_upstream_exec: bool = False
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -107,6 +109,9 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/hosted/catalog":
+            if self.fail_hosted_catalog:
+                self._send_json(503, {"error": "Upstream HF outage"})
+                return
             # Make payload large enough so gzip compression ratio is clearly positive.
             self._send_json(
                 200,
@@ -206,6 +211,9 @@ class _MockCgsHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/toolkits/trident-yt/upstream":
+            if self.fail_upstream_exec:
+                self._send_json(503, {"error": "Upstream worker failed"})
+                return
             self._send_json(
                 200,
                 {
@@ -247,6 +255,8 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
         fail_health: bool = False,
         allow_ssrf_bug: bool = False,
         hosted_raycast_available: bool = False,
+        fail_hosted_catalog: bool = False,
+        fail_upstream_exec: bool = False,
     ) -> tuple[_ReusableTCPServer, str]:
         handler_cls = type(
             "BoundMockHandler",
@@ -255,6 +265,8 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
                 "fail_health": fail_health,
                 "allow_ssrf_bug": allow_ssrf_bug,
                 "hosted_raycast_available": hosted_raycast_available,
+                "fail_hosted_catalog": fail_hosted_catalog,
+                "fail_upstream_exec": fail_upstream_exec,
             },
         )
         server = _ReusableTCPServer(("127.0.0.1", 0), handler_cls)
@@ -291,6 +303,18 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
         self.assertEqual(
             mod.classify_status_provenance(
                 {"native_available": True, "python_galapy_available": False, "python_astropy_available": True}
+            ),
+            "analytical_preview",
+        )
+        self.assertEqual(
+            mod.classify_status_provenance(
+                {
+                    "native_available": True,
+                    "powderday_available": False,
+                    "firefly_available": False,
+                    "fsps_available": True,
+                    "bridge_mode": "native_rust_fallback",
+                }
             ),
             "analytical_preview",
         )
@@ -389,6 +413,20 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
             ["--base-url", bad_ssrf_url, "--toolkits", "cloudy", "--skip-upstream-exec"]
         )
         self.assertEqual(rc_ssrf, 1)
+
+        _, bad_hosted_url = self._start_server(fail_hosted_catalog=True)
+        rc_hosted = mod.main(
+            ["--base-url", bad_hosted_url, "--toolkits", "cloudy", "--skip-upstream-exec"]
+        )
+        self.assertEqual(rc_hosted, 1)
+
+        _, bad_upstream_url = self._start_server(fail_upstream_exec=True)
+        rc_up_fail = mod.main(["--base-url", bad_upstream_url, "--toolkits", "trident-yt"])
+        self.assertEqual(rc_up_fail, 1)
+        rc_up_skip = mod.main(
+            ["--base-url", bad_upstream_url, "--toolkits", "trident-yt", "--skip-upstream-exec"]
+        )
+        self.assertEqual(rc_up_skip, 0)
 
 
 if __name__ == "__main__":

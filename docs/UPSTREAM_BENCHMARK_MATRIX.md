@@ -72,7 +72,7 @@ Target public Hugging Face dataset: `https://huggingface.co/datasets/tanmay-star
 - **HTTP 200 OK:** `46/46` (`100%`), **Gzip:** `46/46` (`100%`).
 - **`uv`-Managed Upstream Toolkits:** `35/35` HTTP 200 OK.
 - **Compiled Binary Probes (`cloudy`, `galfit`, `rascas`, `rockstar`, `skirt`, `thor`, `vpfit`, `xspec`):** `8/8` HTTP 200 OK (all 8 binaries absent on `sc021`, falling back cleanly to native Rust `analytical_preview`).
-- **Provenance Split:** `4/46` `real_upstream` ready (`arepo-sublink`, `powderday`, `ramses`, `trident-yt`), `42/46` `analytical_preview`.
+- **Provenance Split:** `3/46` `real_upstream` ready (`arepo-sublink`, `ramses`, `trident-yt`), `43/46` `analytical_preview`.
 - **Status Latency:** min `0.55 ms`, median `97.90 ms`, p95 `578.48 ms`, max `1152.44 ms`.
 
 | Toolkit | `uv`-Managed | Compiled Binary | `env_group` | HTTP | Latency (ms) | Wire / Decoded (B) | Gzip Savings | Provenance |
@@ -103,7 +103,7 @@ Target public Hugging Face dataset: `https://huggingface.co/datasets/tanmay-star
 | `msaexp` | yes | no | — | 200 | 196.68 | 228 / 331 | 31.12% | `analytical_preview` |
 | `phoebe` | yes | no | — | 200 | 91.59 | 274 / 473 | 42.07% | `analytical_preview` |
 | `pianistpy` | yes | no | — | 200 | 552.50 | 267 / 405 | 34.07% | `analytical_preview` |
-| `powderday` | no | no | — | 200 | 107.69 | 267 / 463 | 42.33% | `real_upstream` |
+| `powderday` | no | no | — | 200 | 107.69 | 267 / 463 | 42.33% | `analytical_preview` |
 | `ppxf` | yes | no | — | 200 | 123.45 | 218 / 279 | 21.86% | `analytical_preview` |
 | `prospector` | yes | no | — | 200 | 184.27 | 194 / 318 | 38.99% | `analytical_preview` |
 | `pyigm` | yes | no | `cgm` | 200 | 99.52 | 274 / 443 | 38.15% | `analytical_preview` |

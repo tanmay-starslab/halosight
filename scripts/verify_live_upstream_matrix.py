@@ -265,6 +265,17 @@ _GENERIC_AVAILABLE_KEYS: frozenset[str] = frozenset(
 )
 
 
+_PREVIEW_MODE_VALUES: frozenset[str] = frozenset(
+    {
+        "analytical_preview",
+        "analytical preview",
+        "native_rust",
+        "native_rust_only",
+        "native_rust_fallback",
+    }
+)
+
+
 def classify_status_provenance(payload: Any) -> str:
     """Classify a toolkit ``/status`` response as ``real_upstream`` or ``analytical_preview``."""
     if not isinstance(payload, dict):
@@ -279,6 +290,13 @@ def classify_status_provenance(payload: Any) -> str:
     present_auth = [payload[k] for k in authoritative_keys if k in payload and isinstance(payload[k], bool)]
     if present_auth:
         return "real_upstream" if any(present_auth) else "analytical_preview"
+
+    # Explicit fallback/preview mode strings override auxiliary dependency flags
+    # (e.g., powderday with fsps_available=True but bridge_mode="native_rust_fallback").
+    for mode_key in ("bridge_mode", "engine_mode", "active_mode", "mode"):
+        mode_val = payload.get(mode_key)
+        if isinstance(mode_val, str) and mode_val.strip().lower() in _PREVIEW_MODE_VALUES:
+            return "analytical_preview"
 
     # Explicit binary/CLI availability flags.
     for key in (
@@ -550,13 +568,35 @@ def run_verification(
     bin_status_rows = [r for r in toolkit_status_rows if r["compiled_binary"]]
     run_ok = sum(1 for r in toolkit_run_rows if r["status_code"] == 200)
 
+    hosted_live_ok = (
+        hosted_raycast_live_res["status_code"] == 200 and live_rc_json.get("available") is True
+    ) or (
+        hosted_raycast_live_res["status_code"] == 404
+        and live_rc_json.get("source") == "hosted_option_b_unavailable"
+    )
+    local_rc_json = (
+        hosted_raycast_local_res["json"]
+        if isinstance(hosted_raycast_local_res["json"], dict)
+        else {}
+    )
+    hosted_local_ok = hosted_raycast_local_res["status_code"] == 200 or (
+        hosted_raycast_local_res["status_code"] == 404
+        and local_rc_json.get("source") == "hosted_option_b_unavailable"
+    )
+    upstream_exec_ok = all(r["status_code"] == 200 for r in upstream_exec_rows)
+
     overall_ok = (
         health_res["status_code"] == 200
         and backends_res["status_code"] == 200
         and envs_res["status_code"] == 200
+        and hosted_catalog_res["status_code"] == 200
+        and hosted_spectrum_res["status_code"] == 200
+        and hosted_live_ok
+        and hosted_local_ok
+        and hosted_section["raycast_ssrf_reject"]["rejected_400"]
         and status_ok == len(toolkit_status_rows)
         and run_ok == len(toolkit_run_rows)
-        and hosted_section["raycast_ssrf_reject"]["rejected_400"]
+        and upstream_exec_ok
     )
 
     return {
