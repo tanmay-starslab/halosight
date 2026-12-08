@@ -445,9 +445,11 @@ export function parseJsonDataset(filename: string, text: string): UploadedToolki
       };
     }
 
-    // Check for HaloSight provenance export wrapper { provenance, params, result }
+    // Check for HaloSight provenance export wrapper { provenance, params, result: { ... } }
+    // Require a non-array nested object so column-oriented arrays like { input: [1, 2], output: [3, 4] }
+    // are not misclassified as wrappers.
     const nestedObjKey = ['result', 'results', 'output', 'payload'].find(
-      (k) => obj[k] && typeof obj[k] === 'object',
+      (k) => obj[k] !== null && typeof obj[k] === 'object' && !Array.isArray(obj[k]),
     );
     if (nestedObjKey) {
       for (const metaContainerKey of ['provenance', 'params', 'parameters', 'meta']) {

@@ -81,6 +81,15 @@ describe('Wave 159: Real binary FITS, HDF5, CSV, and JSON upload + export round-
     const reparsedJson = parseJsonDataset('colossus_export.json', exportedJson);
     assert.equal(reparsedJson.format, 'json');
     assert.ok(reparsedJson.rowCount >= 1);
+
+    // Column-oriented JSON with a numeric array named "output" must NOT be misclassified as a wrapper
+    const colWithOutput = parseJsonDataset(
+      'io_columns.json',
+      JSON.stringify({ input: [1, 2], output: [3, 4] }),
+    );
+    assert.equal(colWithOutput.rowCount, 2);
+    assert.deepEqual(colWithOutput.columns, ['input', 'output']);
+    assert.equal(colWithOutput.rows[1].output, 4);
   });
 
   it('parses 1D FITS primary arrays with BSCALE/BZERO, WCS CRVAL1/CDELT1/CRPIX1, and escaped quotes', () => {
