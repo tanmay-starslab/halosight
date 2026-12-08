@@ -2718,6 +2718,388 @@ pub fn run_galfit_toolkit(req: &GalfitToolkitRequest) -> Result<GalfitToolkitRes
     })
 }
 
+/// Default bounded wall-clock timeout for local compiled `galfit` C binary execution.
+pub const LOCAL_GALFIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCAL_GALFIT_MAX_STDOUT_BYTES: usize = 512 * 1024;
+const LOCAL_GALFIT_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Resolve a locally installed compiled `galfit` C binary via `GALFIT_EXE` or `PATH`
+/// (rejecting directories and non-executable files).
+pub fn resolve_galfit_binary() -> Option<std::path::PathBuf> {
+    crate::subprocess_probe::probe_external_binary(Some("GALFIT_EXE"), &["galfit"])
+}
+
+/// Path-free metadata returned after executing a real compiled `galfit` binary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalfitBinaryExecutionReport {
+    pub binary_label: String,
+    pub version: Option<String>,
+    pub parsed_chi2_red: Option<f64>,
+    pub parsed_components: usize,
+}
+
+fn write_fits_card(buf: &mut Vec<u8>, card: &str) {
+    let mut fixed = [b' '; 80];
+    let bytes = card.as_bytes();
+    let n = bytes.len().min(80);
+    fixed[..n].copy_from_slice(&bytes[..n]);
+    buf.extend_from_slice(&fixed);
+}
+
+/// Write a standards-compliant 2D primary-HDU IEEE-754 float32 (`BITPIX = -32`) FITS image.
+fn write_minimal_2d_fits(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    pixels: &[f64],
+) -> Result<(), String> {
+    if width == 0 || height == 0 || pixels.len() != width * height {
+        return Err("Invalid 2D image dimensions for FITS export".to_string());
+    }
+    let mut out = Vec::with_capacity(2880 + pixels.len() * 4 + 2880);
+    write_fits_card(&mut out, "SIMPLE  =                    T / Standard FITS format");
+    write_fits_card(&mut out, "BITPIX  =                  -32 / IEEE single-precision float");
+    write_fits_card(&mut out, "NAXIS   =                    2 / Number of data axes");
+    write_fits_card(&mut out, &format!("NAXIS1  = {width:>20} / Width in pixels"));
+    write_fits_card(&mut out, &format!("NAXIS2  = {height:>20} / Height in pixels"));
+    write_fits_card(&mut out, "END");
+    let hdr_rem = out.len() % 2880;
+    if hdr_rem != 0 {
+        out.resize(out.len() + (2880 - hdr_rem), b' ');
+    }
+    for &v in pixels {
+        let f = if v.is_finite() { v as f32 } else { 0.0_f32 };
+        out.extend_from_slice(&f.to_be_bytes());
+    }
+    let data_rem = out.len() % 2880;
+    if data_rem != 0 {
+        out.resize(out.len() + (2880 - data_rem), 0u8);
+    }
+    std::fs::write(path, out).map_err(|e| format!("Failed to write FITS file: {e}"))
+}
+
+#[derive(Debug, Default)]
+struct ParsedGalfitOutput {
+    version: Option<String>,
+    chi2_red: Option<f64>,
+    sersic: Option<SersicComponent>,
+    exp_disk: Option<ExpDiskComponent>,
+    sky_level: Option<f64>,
+    parsed_components: usize,
+}
+
+fn parse_galfit_field_f64s(after_paren: &str) -> Vec<f64> {
+    let code = after_paren.split('#').next().unwrap_or("");
+    code.split_whitespace()
+        .filter_map(|tok| {
+            let cleaned = tok.trim_matches(|c: char| matches!(c, '*' | '[' | ']' | ',' | ';'));
+            cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+        })
+        .collect()
+}
+
+fn parse_galfit_output_text(text: &str, base: &GalfitModelSpec) -> ParsedGalfitOutput {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CompKind {
+        None,
+        Sersic,
+        ExpDisk,
+        Sky,
+    }
+
+    let mut out = ParsedGalfitOutput::default();
+    let mut cur = CompKind::None;
+    let mut cur_sersic = base.sersic;
+    let mut sersic_touched = false;
+    let mut cur_disk = base.exp_disk.unwrap_or(ExpDiskComponent {
+        x0: base.sersic.x0,
+        y0: base.sersic.y0,
+        m_tot: base.sersic.m_tot + 0.5,
+        r_s: base.sersic.r_e,
+        q: base.sersic.q,
+        pa_deg: base.sersic.pa_deg,
+    });
+    let mut disk_touched = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if out.version.is_none() && lower.contains("galfit") && lower.contains("version") {
+            if let Some(idx) = lower.find("version") {
+                if let Some(tok) = trimmed[idx + 7..].split_whitespace().next() {
+                    let clean: String = tok
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                        .take(24)
+                        .collect();
+                    if !clean.is_empty() {
+                        out.version = Some(clean);
+                    }
+                }
+            }
+        }
+        if lower.contains("chi^2/nu") || lower.contains("chi2/nu") {
+            if let Some(eq_idx) = trimmed.find('=') {
+                if let Some(tok) = trimmed[eq_idx + 1..].split_whitespace().next() {
+                    if let Ok(v) = tok.trim_end_matches(',').parse::<f64>() {
+                        if v.is_finite() && v >= 0.0 {
+                            out.chi2_red = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((key_raw, rest)) = trimmed.split_once(')') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let nums = parse_galfit_field_f64s(rest);
+
+        match key {
+            "0" => {
+                let kind_tok = rest
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                cur = match kind_tok.as_str() {
+                    "sersic" => CompKind::Sersic,
+                    "expdisk" => CompKind::ExpDisk,
+                    "sky" => CompKind::Sky,
+                    _ => CompKind::None,
+                };
+            }
+            "1" => match cur {
+                CompKind::Sersic if nums.len() >= 2 => {
+                    cur_sersic.x0 = (nums[0] - 1.0).max(0.0);
+                    cur_sersic.y0 = (nums[1] - 1.0).max(0.0);
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk if nums.len() >= 2 => {
+                    cur_disk.x0 = (nums[0] - 1.0).max(0.0);
+                    cur_disk.y0 = (nums[1] - 1.0).max(0.0);
+                    disk_touched = true;
+                }
+                CompKind::Sky if !nums.is_empty() => {
+                    out.sky_level = Some(nums[0]);
+                }
+                _ => {}
+            },
+            "3" if !nums.is_empty() => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.m_tot = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.m_tot = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            "4" if !nums.is_empty() && nums[0] > 0.0 => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.r_e = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.r_s = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            "5" if !nums.is_empty() && nums[0] > 0.0 && nums[0] <= 20.0 => {
+                if cur == CompKind::Sersic {
+                    cur_sersic.n = nums[0];
+                    sersic_touched = true;
+                }
+            }
+            "9" if !nums.is_empty() && nums[0] > 0.0 && nums[0] <= 1.0 => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.q = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.q = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            "10" if !nums.is_empty() => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.pa_deg = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.pa_deg = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if sersic_touched {
+        out.sersic = Some(cur_sersic);
+        out.parsed_components += 1;
+    }
+    if disk_touched {
+        out.exp_disk = Some(cur_disk);
+        out.parsed_components += 1;
+    }
+    if out.sky_level.is_some() {
+        out.parsed_components += 1;
+    }
+    out
+}
+
+/// Execute a locally installed compiled `galfit` C binary in an isolated temp workspace
+/// on a sanitized `galfit.feedme` + 2D FITS cutout + Gaussian PSF FITS, with bounded
+/// timeout and real `galfit.01` / `fit.log` output parsing.
+pub fn execute_local_galfit_binary(
+    bin_path: &std::path::Path,
+    resp: &mut GalfitToolkitResponse,
+    confined_fits_image: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<GalfitBinaryExecutionReport, String> {
+    let bin_label = crate::subprocess_probe::path_free_binary_label(bin_path, "galfit");
+    let tmp_dir = crate::subprocess_probe::IsolatedTempDir::create("halosight_galfit_run")
+        .map_err(|e| format!("Could not create isolated temp workspace for local GALFIT ({e})"))?;
+
+    let cutout_path = tmp_dir.path().join("halosight_cutout.fits");
+    let copied_fits = confined_fits_image
+        .filter(|p| {
+            let lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            lower.ends_with(".fits") || lower.ends_with(".fit")
+        })
+        .map(|p| std::fs::copy(p, &cutout_path).is_ok())
+        .unwrap_or(false);
+    if !copied_fits {
+        write_minimal_2d_fits(&cutout_path, resp.width, resp.height, &resp.data_image)?;
+    }
+
+    // Build 2D Gaussian PSF FITS kernel
+    let psf_1d = build_gaussian_psf_1d(resp.psf_fwhm_px.max(0.5));
+    let psf_n = psf_1d.len();
+    let mut psf_2d = Vec::with_capacity(psf_n * psf_n);
+    for &ky in &psf_1d {
+        for &kx in &psf_1d {
+            psf_2d.push(kx * ky);
+        }
+    }
+    write_minimal_2d_fits(&tmp_dir.path().join("halosight_psf.fits"), psf_n, psf_n, &psf_2d)?;
+
+    // Generate sanitized feedme referencing fixed local filenames inside the isolated temp dir
+    let feedme = generate_galfit_feedme(
+        "halosight",
+        &resp.fitted_model,
+        resp.width,
+        resp.height,
+        resp.plate_scale_arcsec,
+    )
+    .replace('\0', "");
+    std::fs::write(tmp_dir.path().join("galfit.feedme"), &feedme)
+        .map_err(|e| format!("Could not write galfit.feedme in temp workspace ({e})"))?;
+
+    let mut cmd = std::process::Command::new(bin_path);
+    cmd.arg("galfit.feedme").current_dir(tmp_dir.path());
+
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        LOCAL_GALFIT_MAX_STDOUT_BYTES,
+        LOCAL_GALFIT_MAX_STDERR_BYTES,
+    )
+    .map_err(|err| match err {
+        crate::subprocess_probe::BoundedProbeError::Timeout => {
+            format!(
+                "Local compiled GALFIT binary ('{bin_label}') timed out after {} s.",
+                timeout.as_secs()
+            )
+        }
+        crate::subprocess_probe::BoundedProbeError::Spawn(e) => {
+            format!("Failed to spawn local compiled GALFIT binary ('{bin_label}'): {e}.")
+        }
+        crate::subprocess_probe::BoundedProbeError::Io(e) => {
+            format!("I/O error reading local compiled GALFIT binary ('{bin_label}') output: {e}.")
+        }
+    })?;
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        return Err(format!(
+            "Local compiled GALFIT binary ('{bin_label}') exited with status {code}."
+        ));
+    }
+
+    let mut combined = String::new();
+    for fname in ["galfit.01", "fit.log"] {
+        if let Ok(text) = std::fs::read_to_string(tmp_dir.path().join(fname)) {
+            combined.push_str(&text);
+            combined.push('\n');
+        }
+    }
+    combined.push_str(&String::from_utf8_lossy(&output.stdout));
+
+    let parsed = parse_galfit_output_text(&combined, &resp.fitted_model);
+    if parsed.parsed_components == 0 && parsed.chi2_red.is_none() {
+        return Err(format!(
+            "Local compiled GALFIT binary ('{bin_label}') exited 0 without parseable galfit.01 or fit.log outputs."
+        ));
+    }
+
+    if let Some(s) = parsed.sersic {
+        resp.fitted_model.sersic = s;
+    }
+    if let Some(d) = parsed.exp_disk {
+        resp.fitted_model.exp_disk = Some(d);
+    }
+    if let Some(sky) = parsed.sky_level {
+        resp.fitted_model.sky_level = sky;
+    }
+    if let Some(c2) = parsed.chi2_red {
+        resp.fit_stats.reduced_chi2 = c2;
+    }
+
+    // Re-render model & residual images from the fitted compiled-GALFIT parameters
+    resp.model_image = render_galfit_model(&resp.fitted_model, resp.width, resp.height);
+    resp.residual_image = resp
+        .data_image
+        .iter()
+        .zip(resp.model_image.iter())
+        .map(|(&d, &m)| d - m)
+        .collect();
+    resp.galfit_feedme = generate_galfit_feedme(
+        &resp.object_name,
+        &resp.fitted_model,
+        resp.width,
+        resp.height,
+        resp.plate_scale_arcsec,
+    );
+
+    Ok(GalfitBinaryExecutionReport {
+        binary_label: bin_label,
+        version: parsed.version,
+        parsed_chi2_red: parsed.chi2_red,
+        parsed_components: parsed.parsed_components,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3842,5 +4224,93 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_local_galfit_binary_writes_valid_fits_parses_galfit01_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock_dir =
+            crate::subprocess_probe::IsolatedTempDir::create("cgs_galfit_mock_bin").unwrap();
+        let ok_bin = mock_dir.path().join("galfit");
+        std::fs::write(
+            &ok_bin,
+            r#"#!/bin/sh
+set -e
+test "$1" = "galfit.feedme"
+test -f galfit.feedme
+test -f halosight_cutout.fits
+test -f halosight_psf.fits
+head -c 9 halosight_cutout.fits | grep -q "SIMPLE  ="
+echo "GALFIT Version 3.0.5"
+cat > galfit.01 <<'EOF'
+#  Input menu file: galfit.feedme
+#  Chi^2/nu = 1.073,  Chi^2 = 4390.1,  Ndof = 4091
+0) sersic
+1) 33.2500 32.7500 1 1
+3) 14.8500 1
+4) 9.4200 1
+5) 1.3800 1
+9) 0.6200 1
+10) 41.5000 1
+0) sky
+1) 2.1500 1
+EOF
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = GalfitToolkitRequest {
+            preset: Some("exp_disk_n1".to_string()),
+            image: None,
+            width: None,
+            height: None,
+            psf_fwhm_px: None,
+            mag_zeropoint: None,
+            plate_scale_arcsec: None,
+            snr: None,
+            seed: None,
+            include_exp_disk: None,
+            initial_sersic: None,
+            initial_exp_disk: None,
+            max_iter: None,
+            object_name: None,
+        };
+        let mut resp = run_galfit_toolkit(&req).unwrap();
+        let report = execute_local_galfit_binary(
+            &ok_bin,
+            &mut resp,
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("mock compiled galfit should succeed");
+        assert_eq!(report.binary_label, "galfit");
+        assert_eq!(report.version.as_deref(), Some("3.0.5"));
+        assert_eq!(report.parsed_components, 2);
+        assert!((resp.fit_stats.reduced_chi2 - 1.073).abs() < 1e-6);
+        // 1-indexed FITS (33.25, 32.75) -> 0-indexed (32.25, 31.75)
+        assert!((resp.fitted_model.sersic.x0 - 32.25).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.y0 - 31.75).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.m_tot - 14.85).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.r_e - 9.42).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.n - 1.38).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.q - 0.62).abs() < 1e-6);
+        assert!((resp.fitted_model.sky_level - 2.15).abs() < 1e-6);
+
+        // Verify timeout enforcement
+        let hang_bin = mock_dir.path().join("galfit_hang");
+        std::fs::write(&hang_bin, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resp_hang = run_galfit_toolkit(&req).unwrap();
+        let err = execute_local_galfit_binary(
+            &hang_bin,
+            &mut resp_hang,
+            None,
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("hung galfit must time out");
+        assert!(err.contains("timed out"));
     }
 }

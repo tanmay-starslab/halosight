@@ -162,6 +162,41 @@ fn attach_galfit_preview_provenance(
     }
 }
 
+fn attach_galfit_compiled_binary_provenance(
+    payload: &GalfitToolkitResponse,
+    report: &cgs_core::galfit_toolkit::GalfitBinaryExecutionReport,
+) -> Option<Response> {
+    let mut out_val = serde_json::to_value(payload).ok()?;
+    let obj = out_val.as_object_mut()?;
+    let ver = report
+        .version
+        .clone()
+        .unwrap_or_else(|| "local".to_string());
+    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+    obj.insert(
+        "engine_used".to_string(),
+        serde_json::json!(format!("upstream_galfit_binary ({ver})")),
+    );
+    obj.insert("upstream_package".to_string(), serde_json::json!("galfit"));
+    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+    obj.insert(
+        "compiled_galfit_binary_used".to_string(),
+        serde_json::json!(true),
+    );
+    obj.insert(
+        "galfit_binary_label".to_string(),
+        serde_json::json!(report.binary_label),
+    );
+    obj.insert(
+        "provenance_note".to_string(),
+        serde_json::json!(format!(
+            "Executed real local compiled GALFIT binary ('{}') on galfit.feedme in an isolated temp workspace and parsed {} component(s) (distinct from statmorph Python companion).",
+            report.binary_label, report.parsed_components
+        )),
+    );
+    Some((StatusCode::OK, Json(out_val)).into_response())
+}
+
 fn attach_galfit_upstream_provenance(
     payload: &GalfitToolkitResponse,
     worker_out: &serde_json::Value,
@@ -262,6 +297,81 @@ pub async fn galfit_toolkit_run_handler(
     };
 
     if want_upstream {
+        let prefer_compiled_galfit = raw
+            .get("prefer_compiled_galfit")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || raw
+                .get("engine_mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("upstream_galfit"))
+                .unwrap_or(false);
+        let prefer_statmorph = raw
+            .get("prefer_statmorph")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // 1. Prefer real local compiled `galfit` C binary (`GALFIT_EXE` or `PATH`) when present
+        //    (unless caller explicitly asked for the `statmorph` Python companion).
+        if !prefer_statmorph {
+            if let Some(galfit_bin) = cgs_core::galfit_toolkit::resolve_galfit_binary() {
+                let mut payload_for_bin = payload.clone();
+                let confined_for_bin = confined_image.clone();
+                let bin_res = tokio::task::spawn_blocking(move || {
+                    let r = cgs_core::galfit_toolkit::execute_local_galfit_binary(
+                        &galfit_bin,
+                        &mut payload_for_bin,
+                        confined_for_bin.as_deref(),
+                        cgs_core::galfit_toolkit::LOCAL_GALFIT_TIMEOUT,
+                    );
+                    (payload_for_bin, r)
+                })
+                .await;
+                match bin_res {
+                    Ok((updated_payload, Ok(report))) => {
+                        if let Some(resp) =
+                            attach_galfit_compiled_binary_provenance(&updated_payload, &report)
+                        {
+                            return resp;
+                        }
+                    }
+                    Ok((_, Err(reason))) if prefer_compiled_galfit => {
+                        if mode == BackendExecutionMode::Upstream {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({
+                                    "error": format!("Compiled GALFIT binary execution failed in 'upstream' mode: {reason}"),
+                                    "engine_mode": "analytical_preview",
+                                    "compiled_galfit_binary_used": false,
+                                })),
+                            )
+                                .into_response();
+                        }
+                        return attach_galfit_preview_provenance(&payload, Some(&reason));
+                    }
+                    _ => {
+                        // Fall through to statmorph Python companion when compiled binary was not forced
+                    }
+                }
+            } else if prefer_compiled_galfit {
+                let reason =
+                    "No local compiled GALFIT binary detected on GALFIT_EXE or PATH; showing Analytical Preview.";
+                if mode == BackendExecutionMode::Upstream {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "error": format!("Compiled GALFIT binary unavailable in 'upstream' mode: {reason}"),
+                            "engine_mode": "analytical_preview",
+                            "compiled_galfit_binary_used": false,
+                        })),
+                    )
+                        .into_response();
+                }
+                return attach_galfit_preview_provenance(&payload, Some(reason));
+            }
+        }
+
+        // 2. Dispatch to the `uv`-managed `statmorph` Python companion (`compiled_galfit_binary_used: false`).
         let worker_payload =
             build_galfit_worker_payload(&req_for_worker, &raw, confined_image.as_ref());
         let (status, worker_out) = run_managed_python_worker_value(
@@ -373,6 +483,72 @@ pub async fn galfit_upstream_handler(
                 .into_response();
         }
     };
+
+    let prefer_compiled_galfit = raw
+        .get("prefer_compiled_galfit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || raw
+            .get("engine_mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("upstream_galfit"))
+            .unwrap_or(false);
+    let prefer_statmorph = raw
+        .get("prefer_statmorph")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if !prefer_statmorph {
+        if let Some(galfit_bin) = cgs_core::galfit_toolkit::resolve_galfit_binary() {
+            let mut payload_for_bin = payload.clone();
+            let confined_for_bin = confined_image.clone();
+            let bin_res = tokio::task::spawn_blocking(move || {
+                let r = cgs_core::galfit_toolkit::execute_local_galfit_binary(
+                    &galfit_bin,
+                    &mut payload_for_bin,
+                    confined_for_bin.as_deref(),
+                    cgs_core::galfit_toolkit::LOCAL_GALFIT_TIMEOUT,
+                );
+                (payload_for_bin, r)
+            })
+            .await;
+            match bin_res {
+                Ok((updated_payload, Ok(report))) => {
+                    if let Some(resp) =
+                        attach_galfit_compiled_binary_provenance(&updated_payload, &report)
+                    {
+                        return resp;
+                    }
+                }
+                Ok((_, Err(reason))) if prefer_compiled_galfit => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": format!("Compiled GALFIT binary execution failed: {reason}"),
+                            "engine_mode": "analytical_preview",
+                            "upstream_available": false,
+                            "compiled_galfit_binary_used": false,
+                        })),
+                    )
+                        .into_response();
+                }
+                _ => {}
+            }
+        } else if prefer_compiled_galfit {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "No local compiled GALFIT binary detected on GALFIT_EXE or PATH.",
+                    "engine_mode": "analytical_preview",
+                    "upstream_available": false,
+                    "compiled_galfit_binary_used": false,
+                })),
+            )
+                .into_response();
+        }
+    }
 
     let worker_payload =
         build_galfit_worker_payload(&req_for_worker, &raw, confined_image.as_ref());
@@ -492,10 +668,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn galfit_env_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn galfit_run_and_upstream_dispatch_statmorph_companion_honestly() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
+
+        let _env_guard = galfit_env_lock().lock().await;
 
         if std::env::var_os("CGS_PYTHON")
             .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
@@ -583,6 +767,101 @@ EOF
                 "uri={uri}"
             );
             assert_eq!(val["upstream_result"]["sersic_n"], 1.02, "uri={uri}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn galfit_compiled_binary_bridge_sets_distinct_provenance_from_statmorph() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = galfit_env_lock().lock().await;
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("GALFIT_EXE", v),
+                    None => std::env::remove_var("GALFIT_EXE"),
+                }
+            }
+        }
+        let _restore = EnvRestore(std::env::var_os("GALFIT_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galfit-compiled-bin-api-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock_bin = tmp.join("galfit");
+        std::fs::write(
+            &mock_bin,
+            r#"#!/bin/sh
+set -e
+test "$1" = "galfit.feedme"
+echo "GALFIT Version 3.0.5"
+cat > galfit.01 <<'EOF'
+# Chi^2/nu = 1.055
+0) sersic
+1) 33.0 33.0 1 1
+3) 14.90 1
+4) 8.80 1
+5) 1.42 1
+9) 0.68 1
+10) 25.0 1
+0) sky
+1) 1.25 1
+EOF
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("GALFIT_EXE", &mock_bin);
+
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        for (uri, body) in [
+            (
+                "/api/toolkits/galfit/run",
+                serde_json::json!({ "preset": "exp_disk_n1", "prefer_upstream": true }),
+            ),
+            (
+                "/api/toolkits/galfit/upstream",
+                serde_json::json!({ "preset": "exp_disk_n1", "prefer_compiled_galfit": true }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(
+                !raw_text.contains(tmp.to_str().unwrap()),
+                "response must never expose raw GALFIT_EXE path"
+            );
+            let val: serde_json::Value = serde_json::from_str(&raw_text).unwrap();
+            assert_eq!(val["engine_mode"], "upstream", "uri={uri}");
+            assert_eq!(val["engine_used"], "upstream_galfit_binary (3.0.5)", "uri={uri}");
+            assert_eq!(val["upstream_package"], "galfit", "uri={uri}");
+            assert_eq!(val["compiled_galfit_binary_used"], true, "uri={uri}");
+            assert_eq!(val["galfit_binary_label"], "galfit", "uri={uri}");
+            assert!((val["fitted_model"]["sersic"]["n"].as_f64().unwrap() - 1.42).abs() < 1e-6);
+            assert!((val["fit_stats"]["reduced_chi2"].as_f64().unwrap() - 1.055).abs() < 1e-6);
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
