@@ -3005,8 +3005,28 @@ pub(crate) struct HostedCatalogQuery {
     base_url: String,
 }
 
+fn compute_hosted_spectrum_etag(
+    base_url: &str,
+    sid: &str,
+    cat_bytes: &[u8],
+    bin_bytes: &[u8],
+    comp_source: Option<(&str, &[u8])>,
+) -> String {
+    let cat_hash = cgs_core::derived_cache::sha256_hex(cat_bytes);
+    let bin_hash = cgs_core::derived_cache::sha256_hex(bin_bytes);
+    let (comp_tag, comp_hash) = match comp_source {
+        Some((tag, bytes)) => (tag, cgs_core::derived_cache::sha256_hex(bytes)),
+        None => ("none", String::new()),
+    };
+    let composite = format!(
+        "v1:{base_url}:{sid}:{cat_hash}:{bin_hash}:{comp_tag}:{comp_hash}"
+    );
+    crate::compute_sha256_etag(composite.as_bytes())
+}
+
 pub(crate) async fn hosted_catalog_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(q): Query<HostedCatalogQuery>,
 ) -> Response {
     let Some(base_url) = normalize_hosted_base_url(&q.base_url) else {
@@ -3021,8 +3041,21 @@ pub(crate) async fn hosted_catalog_handler(
     {
         Ok((bytes, cache_status)) => match serde_json::from_slice::<HostedCatalog>(&bytes) {
             Ok(catalog) => {
+                let etag = crate::compute_sha256_etag(&bytes);
+                let cache_control = match cache_status {
+                    "STALE" => "public, max-age=300",
+                    "BUNDLED" => "public, max-age=3600",
+                    _ => "no-cache",
+                };
+                if crate::if_none_match_matches(&req_headers, &etag) {
+                    return crate::not_modified_response(&etag, cache_control);
+                }
                 let mut headers = HeaderMap::new();
                 headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+                if let Ok(val) = HeaderValue::from_str(&etag) {
+                    headers.insert(header::ETAG, val);
+                }
                 (StatusCode::OK, headers, Json(catalog)).into_response()
             }
             Err(e) => (
@@ -3210,6 +3243,7 @@ fn select_hosted_entry<'a>(
 
 pub(crate) async fn hosted_spectrum_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(q): Query<HostedSpectrumQuery>,
 ) -> Response {
     let Some(base_url) = normalize_hosted_base_url(&q.base_url) else {
@@ -3308,6 +3342,53 @@ pub(crate) async fn hosted_spectrum_handler(
         Err((st, msg)) => return (st, Json(serde_json::json!({ "error": msg }))).into_response(),
     };
 
+    // Try lightweight per-sightline slice `c/<sid>.json` first, then fall back to `components.json`
+    let slice_rel = format!("c/{}.json", entry.id);
+    let comp_raw: Option<(&'static str, Vec<u8>)> = match fetch_hosted_asset_bytes(
+        &state,
+        &base_url,
+        &slice_rel,
+        MAX_HOSTED_JSON_ASSET_BYTES,
+    )
+    .await
+    {
+        Ok((bytes, _)) => Some(("slice", bytes)),
+        Err(_) => match fetch_hosted_asset_bytes(
+            &state,
+            &base_url,
+            "components.json",
+            MAX_HOSTED_JSON_ASSET_BYTES,
+        )
+        .await
+        {
+            Ok((bytes, _)) => Some(("full", bytes)),
+            Err(_) => None,
+        },
+    };
+
+    let cache_status = if bin_cache == "STALE" || cat_cache == "STALE" {
+        "STALE"
+    } else if bin_cache == "HIT" || cat_cache == "HIT" {
+        "HIT"
+    } else {
+        bin_cache
+    };
+    let cache_control = if cache_status == "STALE" {
+        "public, max-age=300"
+    } else {
+        "public, max-age=86400"
+    };
+    let etag = compute_hosted_spectrum_etag(
+        &base_url,
+        &entry.id,
+        &cat_bytes,
+        &bin_bytes,
+        comp_raw.as_ref().map(|(tag, bytes)| (*tag, bytes.as_slice())),
+    );
+    if crate::if_none_match_matches(&req_headers, &etag) {
+        return crate::not_modified_response(&etag, cache_control);
+    }
+
     let keys_owned: Vec<String> = if catalog.ions.is_empty() {
         TNGS_REGISTRY_KEYS.iter().map(|s| (*s).to_string()).collect()
     } else {
@@ -3336,45 +3417,20 @@ pub(crate) async fn hosted_spectrum_handler(
         }
     };
 
-    // Try lightweight per-sightline slice `c/<sid>.json` first, then fall back to `components.json`
-    let slice_rel = format!("c/{}.json", entry.id);
-    let components = match fetch_hosted_asset_bytes(
-        &state,
-        &base_url,
-        &slice_rel,
-        MAX_HOSTED_JSON_ASSET_BYTES,
-    )
-    .await
-    {
-        Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+    let components = comp_raw.and_then(|(_, bytes)| {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
-            .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
-        Err(_) => match fetch_hosted_asset_bytes(
-            &state,
-            &base_url,
-            "components.json",
-            MAX_HOSTED_JSON_ASSET_BYTES,
-        )
-        .await
-        {
-            Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
-            Err(_) => None,
-        },
-    };
+            .and_then(|v| parse_components_for_sightline(&v, &entry.id))
+    });
 
     let v_sys = decoded.v_sys.unwrap_or(entry.v_sys);
-    let cache_status = if bin_cache == "STALE" || cat_cache == "STALE" {
-        "STALE"
-    } else if bin_cache == "HIT" || cat_cache == "HIT" {
-        "HIT"
-    } else {
-        bin_cache
-    };
 
     let mut headers = HeaderMap::new();
     headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, val);
+    }
     let payload = HostedSpectrumResponse {
         provenance: derive_hosted_provenance(&catalog, &base_url),
         cache_status,
@@ -5911,5 +5967,327 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_if_none_match_rfc9110_unit() {
+        let make_headers = |vals: &[&str]| -> HeaderMap {
+            let mut h = HeaderMap::new();
+            for v in vals {
+                h.append(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+
+        // Exact strong quoted match
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"abc123\""]),
+            "\"abc123\""
+        ));
+        // Mismatched tag
+        assert!(!crate::if_none_match_matches(
+            &make_headers(&["\"other\""]),
+            "\"abc123\""
+        ));
+        // Weak comparison: W/"..." matches strong "..." and vice versa (RFC 9110 §8.8.3.2)
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["W/\"abc123\""]),
+            "\"abc123\""
+        ));
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"abc123\""]),
+            "W/\"abc123\""
+        ));
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["W/\"abc123\""]),
+            "W/\"abc123\""
+        ));
+        // Case-sensitive weak prefix: lowercase w/ does not match strong tag per RFC 9110 §8.8.3
+        assert!(!crate::if_none_match_matches(
+            &make_headers(&["w/\"abc123\""]),
+            "\"abc123\""
+        ));
+        // Comma-separated list with weak tag
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"first\", W/\"abc123\", \"last\""]),
+            "\"abc123\""
+        ));
+        // Embedded comma inside double-quoted entity-tag
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"x,y\", \"a,b\""]),
+            "\"a,b\""
+        ));
+        assert!(!crate::if_none_match_matches(
+            &make_headers(&["\"a,b\""]),
+            "\"a\""
+        ));
+        // Wildcard *
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["*"]),
+            "\"anything\""
+        ));
+        // Multiple If-None-Match header lines
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"first\"", "W/\"abc123\""]),
+            "\"abc123\""
+        ));
+        // Empty header / empty target never match
+        assert!(!crate::if_none_match_matches(&HeaderMap::new(), "\"abc123\""));
+        assert!(!crate::if_none_match_matches(&make_headers(&["\"\""]), ""));
+    }
+
+    #[tokio::test]
+    async fn test_hosted_catalog_and_spectrum_etag_304_conditional_caching() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use flate2::{write::GzEncoder, Compression};
+        use http_body_util::BodyExt;
+        use std::io::Write;
+        use tower::ServiceExt;
+
+        let tmp_cache_guard =
+            crate::test_temp::TestTempDir::new("cgs-server-test-hosted-etag-304");
+        let tmp_cache = tmp_cache_guard.path().to_path_buf();
+        let hf_obj_dir = tmp_cache.join("hf/tng50-mwm31-web-3/resolve/main/900001");
+        std::fs::create_dir_all(hf_obj_dir.join("s")).unwrap();
+
+        let catalog_json = serde_json::json!({
+            "version": 2,
+            "ions": ["HI", "OVI"],
+            "galaxy": { "sim": "TNG50-1", "subhalo_id": 900001, "R200c_kpc": 350.0 },
+            "entries": [{
+                "id": "rand_b045_a120_s99",
+                "orientation": "random",
+                "b_kpc": 45.2,
+                "azimuth_deg": 120.0,
+                "v_sys": 12.5,
+                "source": "library",
+                "lines": ["HI", "OVI"],
+                "logN": { "HI": 17.4, "OVI": 14.55 },
+                "has_components": true,
+                "rank": 1,
+                "n_showcase_ions": 2,
+                "star": true
+            }]
+        });
+        std::fs::write(
+            hf_obj_dir.join("catalog.json"),
+            serde_json::to_vec(&catalog_json).unwrap(),
+        )
+        .unwrap();
+
+        // Minimal valid TNGS v2 binary payload (2 lines: HI, OVI)
+        let mut raw_bin = Vec::new();
+        raw_bin.extend_from_slice(b"TNGS");
+        raw_bin.push(2u8); // version
+        raw_bin.push(2u8); // n_lines
+        raw_bin.extend_from_slice(&[0u8, 0u8]);
+        raw_bin.extend_from_slice(&12.5f64.to_le_bytes()); // v_sys
+        for (key, lam, flux) in [
+            (b"HI\0\0\0\0\0\0", 1215.67f64, [65535u16, 16384, 65535]),
+            (b"OVI\0\0\0\0\0", 1031.926f64, [65535u16, 32768, 65535]),
+        ] {
+            raw_bin.extend_from_slice(key);
+            raw_bin.extend_from_slice(&(flux.len() as u32).to_le_bytes());
+            raw_bin.extend_from_slice(&[0u8; 4]);
+            raw_bin.extend_from_slice(&(-500.0f64).to_le_bytes()); // u0
+            raw_bin.extend_from_slice(&1.0f64.to_le_bytes()); // du
+            raw_bin.extend_from_slice(&lam.to_le_bytes()); // rest
+            for sample in flux {
+                raw_bin.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw_bin).unwrap();
+        std::fs::write(
+            hf_obj_dir.join("s/rand_b045_a120_s99.bin"),
+            gz.finish().unwrap(),
+        )
+        .unwrap();
+
+        let comps_json = serde_json::json!({
+            "comp_keys": ["v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW"],
+            "entries": {
+                "rand_b045_a120_s99": {
+                    "OVI": [[10.0, 0.8, 14.55, 0.04, 24.0, 1.2, 0, 0, 195.0]]
+                }
+            }
+        });
+        std::fs::write(
+            hf_obj_dir.join("components.json"),
+            serde_json::to_vec(&comps_json).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = crate::build_router(state);
+        let base_url =
+            "https://huggingface.co/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/900001/";
+
+        // --- 1. GET /api/hosted/catalog ---
+        let cat_uri = format!("/api/hosted/catalog?base_url={base_url}");
+        let r1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&cat_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let cat_etag = r1
+            .headers()
+            .get(header::ETAG)
+            .expect("catalog response must include ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cat_etag.starts_with('"') && cat_etag.ends_with('"'));
+        assert!(r1.headers().get(header::CACHE_CONTROL).is_some());
+        let r1_body = r1.into_body().collect().await.unwrap().to_bytes();
+        assert!(!r1_body.is_empty());
+
+        // Exact If-None-Match -> 304 Not Modified with empty body + matching ETag + x-cgs-cache: HIT
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, &cat_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(r2.headers().get(header::ETAG).unwrap(), cat_etag.as_str());
+        assert!(r2.headers().get(header::CACHE_CONTROL).is_some());
+        assert_eq!(r2.headers().get("x-cgs-cache").unwrap(), "HIT");
+        let r2_body = r2.into_body().collect().await.unwrap().to_bytes();
+        assert!(r2_body.is_empty(), "304 body must be empty");
+
+        // Weak W/"<etag>" and comma-separated If-None-Match list -> 304 Not Modified
+        let weak_list = format!("\"other\", W/{cat_etag}, \"another\"");
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, &weak_list)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+        assert!(r3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // Wildcard If-None-Match: * -> 304 Not Modified
+        let r_star = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, "*")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_star.status(), StatusCode::NOT_MODIFIED);
+
+        // Mismatched If-None-Match -> 200 OK with full body
+        let r4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(r4.headers().get(header::ETAG).unwrap(), cat_etag.as_str());
+        let r4_body = r4.into_body().collect().await.unwrap().to_bytes();
+        assert!(!r4_body.is_empty());
+
+        // --- 2. GET /api/hosted/spectrum ---
+        let spec_uri = format!(
+            "/api/hosted/spectrum?base_url={base_url}&sid=rand_b045_a120_s99"
+        );
+        let s1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&spec_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(s1.status(), StatusCode::OK);
+        let spec_etag = s1
+            .headers()
+            .get(header::ETAG)
+            .expect("spectrum response must include ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(spec_etag.starts_with('"') && spec_etag.ends_with('"'));
+        assert_eq!(
+            s1.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=86400"
+        );
+        let s1_body = s1.into_body().collect().await.unwrap().to_bytes();
+        assert!(!s1_body.is_empty());
+
+        // Exact If-None-Match -> 304 Not Modified with empty body + matching ETag + x-cgs-cache: HIT
+        let s2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(header::IF_NONE_MATCH, &spec_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(s2.headers().get(header::ETAG).unwrap(), spec_etag.as_str());
+        assert_eq!(
+            s2.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=86400"
+        );
+        assert_eq!(s2.headers().get("x-cgs-cache").unwrap(), "HIT");
+        assert!(s2.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // Weak + comma-separated list on spectrum -> 304 Not Modified
+        let s3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(
+                        header::IF_NONE_MATCH,
+                        format!("\"nope\", W/{spec_etag}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s3.status(), StatusCode::NOT_MODIFIED);
+        assert!(s3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // Mismatched If-None-Match -> 200 OK with full body and deterministic identical ETag
+        let s4 = app
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(header::IF_NONE_MATCH, "\"wrong-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s4.status(), StatusCode::OK);
+        assert_eq!(s4.headers().get(header::ETAG).unwrap(), spec_etag.as_str());
+        let s4_body = s4.into_body().collect().await.unwrap().to_bytes();
+        assert!(!s4_body.is_empty());
     }
 }

@@ -6017,6 +6017,7 @@ pub async fn execute_scientific_tool(
                 Ok(refresh) => {
                     let resp = crate::backends_api::backends_status_handler(
                         State(state.clone()),
+                        axum::http::HeaderMap::new(),
                         Query(crate::backends_api::BackendsStatusQuery {
                             refresh: refresh.then(|| "true".to_string()),
                             nocache: None,

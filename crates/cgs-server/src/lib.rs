@@ -3905,26 +3905,92 @@ pub(crate) fn compute_etag(bytes: &[u8]) -> String {
     format!("\"{h:016x}-{}\"", bytes.len())
 }
 
-/// Return `true` when the request `If-None-Match` header matches `etag` (supporting comma-separated
-/// lists, weak `W/` tags, and `*`).
+/// Deterministic strong ETag using a 128-bit SHA-256 hex prefix (`"<32-hex>"`).
+pub(crate) fn compute_sha256_etag(bytes: &[u8]) -> String {
+    let digest = cgs_core::derived_cache::sha256_hex(bytes);
+    format!("\"{}\"", &digest[..32])
+}
+
+/// Deterministic weak ETag using a 128-bit SHA-256 hex prefix (`W/"<32-hex>"`).
+pub(crate) fn compute_weak_sha256_etag(bytes: &[u8]) -> String {
+    let digest = cgs_core::derived_cache::sha256_hex(bytes);
+    format!("W/\"{}\"", &digest[..32])
+}
+
+/// Split an `If-None-Match` header value on commas outside double-quoted entity-tags
+/// (RFC 9110 §8.8.3 & §13.1.2).
+fn split_if_none_match_items(raw: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                let piece = raw[start..idx].trim();
+                if !piece.is_empty() {
+                    items.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+/// Normalize an entity-tag to its opaque-tag for RFC 9110 §8.8.3.2 weak comparison.
+/// The weak prefix `W/` is case-sensitive per RFC 9110 §8.8.3.
+fn normalize_weak_etag(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed)
+}
+
+/// Return `true` when the request `If-None-Match` header matches `etag` per RFC 9110 §13.1.2
+/// (weak comparison, comma-separated entity-tag lists including quoted commas, weak `W/"..."`
+/// tags, multiple header lines, and wildcard `*`).
 pub(crate) fn if_none_match_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {
-    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    let target = normalize_weak_etag(etag);
+    if target.is_empty() {
+        return false;
+    }
     for hdr in headers.get_all(axum::http::header::IF_NONE_MATCH) {
         let Ok(raw) = hdr.to_str() else {
             continue;
         };
-        for item in raw.split(',') {
-            let clean = item.trim();
+        for clean in split_if_none_match_items(raw) {
             if clean == "*" {
                 return true;
             }
-            let normalized = clean.strip_prefix("W/").unwrap_or(clean);
-            if normalized == target {
+            let normalized = normalize_weak_etag(clean);
+            if !normalized.is_empty() && normalized == target {
                 return true;
             }
         }
     }
     false
+}
+
+/// Build an RFC 9110 `304 Not Modified` response with empty body, `ETag`, `Cache-Control`,
+/// and `x-cgs-cache: HIT`.
+pub(crate) fn not_modified_response(
+    etag: &str,
+    cache_control: &'static str,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+
+    let mut headers = HeaderMap::with_capacity(3);
+    headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Ok(etag_val) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, etag_val);
+    }
+    (StatusCode::NOT_MODIFIED, headers).into_response()
 }
 
 /// Build an HTTP response for static/immutable bytes with `Cache-Control`, `ETag`, and
