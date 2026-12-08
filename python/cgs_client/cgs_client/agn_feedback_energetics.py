@@ -542,7 +542,7 @@ def cavagnolo10_p_cav_from_radio_erg_s(p_1p4ghz_erg_s: float) -> float:
         CAVAGNOLO10_SLOPE * math.log10(p_radio / CAVAGNOLO10_P_RADIO_PIVOT_ERG_S)
         + CAVAGNOLO10_INTERCEPT
     )
-    return CAVAGNOLO10_P_CAV_PIVOT_ERG_S * (10.0**log10_ratio)
+    return CAVAGNOLO10_P_CAV_PIVOT_ERG_S * math.pow(10.0, log10_ratio)
 
 
 def summarize_cavity_energetics(
