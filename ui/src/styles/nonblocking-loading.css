@@ -182,11 +182,102 @@
   }
 }
 
+/* Wave 169A: Modern shimmer skeletons for cold-loading panels and tables
+ * - Dark & light theme aware
+ * - Subtle GPU-composited sweep (disabled under prefers-reduced-motion: reduce)
+ */
+
+.cgs-skeleton-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 0;
+}
+
+.cgs-skeleton-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.cgs-skeleton-line {
+  position: relative;
+  height: 11px;
+  width: 100%;
+  border-radius: 5px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cgs-skeleton-line--title {
+  height: 13px;
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.cgs-skeleton-line--sm {
+  height: 9px;
+}
+
+.cgs-skeleton-line::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 18%,
+    rgba(255, 255, 255, 0.14) 50%,
+    transparent 82%
+  );
+  transform: translateX(-120%);
+  animation: cgsSkeletonShimmer 1.55s ease-in-out infinite;
+  will-change: transform;
+  pointer-events: none;
+}
+
+[data-theme='light'] .cgs-skeleton-card {
+  background: rgba(24, 24, 27, 0.025);
+  border-color: rgba(24, 24, 27, 0.09);
+}
+
+[data-theme='light'] .cgs-skeleton-line {
+  background: rgba(24, 24, 27, 0.08);
+}
+
+[data-theme='light'] .cgs-skeleton-line--title {
+  background: rgba(24, 24, 27, 0.12);
+}
+
+[data-theme='light'] .cgs-skeleton-line::after {
+  background: linear-gradient(
+    105deg,
+    transparent 18%,
+    rgba(255, 255, 255, 0.65) 50%,
+    transparent 82%
+  );
+}
+
+@keyframes cgsSkeletonShimmer {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(120%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cgs-loading-hairline::after,
   .cgs-computing-pill::before,
   .cgs-computing-dot,
-  .cgs-stale-surface.is-stale-loading > canvas {
+  .cgs-stale-surface.is-stale-loading > canvas,
+  .cgs-skeleton-line::after {
     animation: none !important;
     transition: none !important;
   }
@@ -194,6 +285,9 @@
     width: 100%;
     transform: none;
     opacity: 0.65;
+  }
+  .cgs-skeleton-line::after {
+    display: none;
   }
 }
 

@@ -310,7 +310,20 @@ export class ManagedEnvsSection {
     if (this.destroyed) return;
     const s = this.status;
     if (!s) {
-      this.host.innerHTML = `<div class="settings-backends-empty">${escapeHtml(this.loadError ? `Environments unavailable (${this.loadError})` : 'Loading environments...')}</div>`;
+      if (this.loadError) {
+        this.host.innerHTML = `<div class="settings-backends-empty">${escapeHtml(`Environments unavailable (${this.loadError})`)}</div>`;
+      } else {
+        this.host.innerHTML = `<div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Loading managed environments">
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:42%"></div>
+            <div class="cgs-skeleton-line" style="width:76%"></div>
+          </div>
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:36%"></div>
+            <div class="cgs-skeleton-line" style="width:68%"></div>
+          </div>
+        </div>`;
+      }
       return;
     }
     const uvMissing = !envsUvAvailable(s);
