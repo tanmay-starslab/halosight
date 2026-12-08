@@ -10,6 +10,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitCsv,
@@ -467,34 +468,34 @@ export class BagpipesToolkitModal {
           <div class="sps-header-controls">
             <label class="sps-select-wrap">
               <span class="sps-ctrl-label">Preset</span>
-              <select class="sps-select" data-slot="preset-select" aria-label="Galaxy Preset">
+              <select class="sps-select" data-slot="preset-select" data-cursor="pointer" aria-label="Galaxy Preset">
                 <option value="quiescent_z1">Quiescent VANDELS (z = 1.15)</option>
                 <option value="star_forming_z2">Cosmic Noon SFG (z = 2.10)</option>
                 <option value="post_starburst_z07">Post-Starburst E+A (z = 0.72)</option>
                 <option value="jwst_highz_z6">JWST High-z LBG (z = 6.20)</option>
               </select>
             </label>
-            <button type="button" class="sps-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed Python uv environment 'sed' with Bagpipes and FSPS">Install Managed Env (sed)</button>
-            <button type="button" class="sps-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream BAGPIPES Python fitting in the managed sed env">Run Upstream</button>
-            ${this.opts.onRunUpstream ? '<button type="button" class="sps-btn" data-action="handoff-workbench" data-tooltip="Open photometry and redshift in Upstream SED Workbench">SED Lab</button>' : ''}
-            <button type="button" class="sps-btn" data-action="export-python">run_bagpipes.py</button>
-            <button type="button" class="sps-btn" data-action="export-csv">CSV</button>
-            <button type="button" class="sps-btn" data-action="export-json">JSON</button>
-            <button type="button" class="sps-btn" data-action="export-bibtex">BibTeX</button>
-            <button type="button" class="sps-close-btn" data-action="close" aria-label="Close Bagpipes Studio">
+            <button type="button" class="sps-btn" data-action="install-env" data-cursor="pointer" style="display:none;" data-tooltip="Install managed Python uv environment 'sed' with Bagpipes and FSPS">Install Managed Env (sed)</button>
+            <button type="button" class="sps-btn" data-action="run-upstream" data-cursor="pointer" style="display:none;" data-tooltip="Execute real upstream BAGPIPES Python fitting in the managed sed env">Run Upstream</button>
+            ${this.opts.onRunUpstream ? '<button type="button" class="sps-btn" data-action="handoff-workbench" data-cursor="pointer" data-tooltip="Open photometry and redshift in Upstream SED Workbench">SED Lab</button>' : ''}
+            <button type="button" class="sps-btn" data-action="export-python" data-cursor="pointer">run_bagpipes.py</button>
+            <button type="button" class="sps-btn" data-action="export-csv" data-cursor="pointer">CSV</button>
+            <button type="button" class="sps-btn" data-action="export-json" data-cursor="pointer">JSON</button>
+            <button type="button" class="sps-btn" data-action="export-bibtex" data-cursor="pointer">BibTeX</button>
+            <button type="button" class="sps-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Bagpipes Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="sps-tabs" role="tablist" aria-label="Bagpipes Studio Views">
-          <button type="button" id="bagpipes-tab-joint" class="sps-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="bagpipes-panel-joint" data-tab="joint">
+          <button type="button" id="bagpipes-tab-joint" class="sps-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="bagpipes-panel-joint" data-tab="joint" data-cursor="pointer">
             ${formatMathHtml('1. Joint Spectrum & Photometry')}
           </button>
-          <button type="button" id="bagpipes-tab-sfh" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-sfh" data-tab="sfh">
+          <button type="button" id="bagpipes-tab-sfh" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-sfh" data-tab="sfh" data-cursor="pointer">
             ${formatMathHtml('2. SFH & Posterior')}
           </button>
-          <button type="button" id="bagpipes-tab-script" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-script" data-tab="script">
+          <button type="button" id="bagpipes-tab-script" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-script" data-tab="script" data-cursor="pointer">
             ${formatMathHtml('3. Canonical run_bagpipes.py')}
           </button>
         </nav>
@@ -505,7 +506,7 @@ export class BagpipesToolkitModal {
 
             <label class="sps-select-wrap" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
               <span class="sps-ctrl-label">SFH Law</span>
-              <select class="sps-select" data-slot="sfh-select" aria-label="Star Formation History Law">
+              <select class="sps-select" data-slot="sfh-select" data-cursor="pointer" aria-label="Star Formation History Law">
                 <option value="double_power_law">Double Power-Law</option>
                 <option value="delayed_tau">Delayed-τ</option>
               </select>
@@ -516,7 +517,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Redshift $z$')}</span>
                 <span class="mono" data-val="redshift">1.15</span>
               </div>
-              <input type="range" data-slider="redshift" min="0.05" max="9.0" step="0.05" value="1.15" aria-label="Redshift" />
+              <input type="range" data-slider="redshift" data-cursor="pointer" min="0.05" max="9.0" step="0.05" value="1.15" aria-label="Redshift" />
             </div>
 
             <div class="sps-slider-row">
@@ -524,7 +525,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('$\\log_{10}(M_{\\mathrm{formed}} / M_\\odot)$')}</span>
                 <span class="mono" data-val="log10MassFormed">11.10</span>
               </div>
-              <input type="range" data-slider="log10MassFormed" min="8.0" max="12.0" step="0.05" value="11.10" aria-label="Log formed stellar mass" />
+              <input type="range" data-slider="log10MassFormed" data-cursor="pointer" min="8.0" max="12.0" step="0.05" value="11.10" aria-label="Log formed stellar mass" />
             </div>
 
             <div class="sps-slider-row">
@@ -532,7 +533,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Metallicity $Z / Z_\\odot$')}</span>
                 <span class="mono" data-val="metallicityZsun">1.15</span>
               </div>
-              <input type="range" data-slider="metallicityZsun" min="0.05" max="2.5" step="0.05" value="1.15" aria-label="Metallicity" />
+              <input type="range" data-slider="metallicityZsun" data-cursor="pointer" min="0.05" max="2.5" step="0.05" value="1.15" aria-label="Metallicity" />
             </div>
 
             <div class="sps-slider-row">
@@ -540,7 +541,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Timescale $\\tau$ (Gyr)')}</span>
                 <span class="mono" data-val="tauGyr">2.10</span>
               </div>
-              <input type="range" data-slider="tauGyr" min="0.1" max="8.0" step="0.05" value="2.10" aria-label="SFH timescale tau" />
+              <input type="range" data-slider="tauGyr" data-cursor="pointer" min="0.1" max="8.0" step="0.05" value="2.10" aria-label="SFH timescale tau" />
             </div>
 
             <div class="sps-slider-row" data-sfh-group="double_power_law">
@@ -548,7 +549,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Falling Slope $\\alpha$')}</span>
                 <span class="mono" data-val="alpha">18.0</span>
               </div>
-              <input type="range" data-slider="alpha" min="0.5" max="60.0" step="0.5" value="18.0" aria-label="Falling slope alpha" />
+              <input type="range" data-slider="alpha" data-cursor="pointer" min="0.5" max="60.0" step="0.5" value="18.0" aria-label="Falling slope alpha" />
             </div>
 
             <div class="sps-slider-row" data-sfh-group="double_power_law">
@@ -556,7 +557,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Rising Slope $\\beta$')}</span>
                 <span class="mono" data-val="beta">6.0</span>
               </div>
-              <input type="range" data-slider="beta" min="0.5" max="30.0" step="0.5" value="6.0" aria-label="Rising slope beta" />
+              <input type="range" data-slider="beta" data-cursor="pointer" min="0.5" max="30.0" step="0.5" value="6.0" aria-label="Rising slope beta" />
             </div>
 
             <div class="sps-slider-row" data-sfh-group="delayed_tau" style="display:none;">
@@ -564,14 +565,14 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Age $t_{\\mathrm{age}}$ (Gyr)')}</span>
                 <span class="mono" data-val="ageGyr">3.40</span>
               </div>
-              <input type="range" data-slider="ageGyr" min="0.1" max="10.0" step="0.05" value="3.40" aria-label="SFH age" />
+              <input type="range" data-slider="ageGyr" data-cursor="pointer" min="0.1" max="10.0" step="0.05" value="3.40" aria-label="SFH age" />
             </div>
 
             <div class="sps-section-head">Dust, Nebular &amp; Kinematics</div>
 
             <label class="sps-select-wrap" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
               <span class="sps-ctrl-label">Dust Law</span>
-              <select class="sps-select" data-slot="dust-select" aria-label="Dust Attenuation Law">
+              <select class="sps-select" data-slot="dust-select" data-cursor="pointer" aria-label="Dust Attenuation Law">
                 <option value="calzetti">Calzetti (2000)</option>
                 <option value="salim">Salim et al. (2018)</option>
               </select>
@@ -582,7 +583,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Attenuation $A_V$ (mag)')}</span>
                 <span class="mono" data-val="avMag">0.30</span>
               </div>
-              <input type="range" data-slider="avMag" min="0.0" max="3.0" step="0.05" value="0.30" aria-label="Dust attenuation Av" />
+              <input type="range" data-slider="avMag" data-cursor="pointer" min="0.0" max="3.0" step="0.05" value="0.30" aria-label="Dust attenuation Av" />
             </div>
 
             <div class="sps-slider-row" data-dust-group="salim" style="display:none;">
@@ -590,7 +591,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Salim Slope $\\delta$')}</span>
                 <span class="mono" data-val="salimDelta">0.00</span>
               </div>
-              <input type="range" data-slider="salimDelta" min="-0.6" max="0.4" step="0.05" value="0.00" aria-label="Salim slope delta" />
+              <input type="range" data-slider="salimDelta" data-cursor="pointer" min="-0.6" max="0.4" step="0.05" value="0.00" aria-label="Salim slope delta" />
             </div>
 
             <div class="sps-slider-row" data-dust-group="salim" style="display:none;">
@@ -598,7 +599,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('UV Bump $B$')}</span>
                 <span class="mono" data-val="salimBump">0.00</span>
               </div>
-              <input type="range" data-slider="salimBump" min="0.0" max="4.0" step="0.1" value="0.0" aria-label="Salim 2175 A bump" />
+              <input type="range" data-slider="salimBump" data-cursor="pointer" min="0.0" max="4.0" step="0.1" value="0.0" aria-label="Salim 2175 A bump" />
             </div>
 
             <div class="sps-slider-row">
@@ -606,7 +607,7 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Ionization $\\log_{10} U$')}</span>
                 <span class="mono" data-val="logU">-3.30</span>
               </div>
-              <input type="range" data-slider="logU" min="-4.0" max="-1.0" step="0.1" value="-3.3" aria-label="Nebular ionization parameter" />
+              <input type="range" data-slider="logU" data-cursor="pointer" min="-4.0" max="-1.0" step="0.1" value="-3.3" aria-label="Nebular ionization parameter" />
             </div>
 
             <div class="sps-slider-row">
@@ -614,12 +615,12 @@ export class BagpipesToolkitModal {
                 <span>${formatMathHtml('Dispersion $\\sigma_v$ (km s$^{-1}$)')}</span>
                 <span class="mono" data-val="veldispKms">245</span>
               </div>
-              <input type="range" data-slider="veldispKms" min="30" max="450" step="5" value="245" aria-label="Velocity dispersion" />
+              <input type="range" data-slider="veldispKms" data-cursor="pointer" min="30" max="450" step="5" value="245" aria-label="Velocity dispersion" />
             </div>
 
             <div class="sps-toggles">
               <label class="sps-check">
-                <input type="checkbox" data-check="includeNebular" checked />
+                <input type="checkbox" data-check="includeNebular" data-cursor="pointer" checked />
                 <span>Nebular Emission</span>
               </label>
             </div>
@@ -630,8 +631,8 @@ export class BagpipesToolkitModal {
               </div>
               <input id="bagpipes-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" style="display:none;" aria-label="Upload user photometry or spectrum file" />
               <div style="display:flex;gap:6px;margin-top:4px;">
-                <button type="button" class="sps-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
-                <button type="button" class="sps-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="sps-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="sps-btn" data-action="clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <div class="sps-card-meta mono" data-role="upload-status" style="margin-top:4px;white-space:normal;">No user dataset loaded</div>
             </div>
@@ -648,7 +649,7 @@ export class BagpipesToolkitModal {
                     <span class="sps-card-meta mono" data-slot="spec-meta">3400 to 7200 Å</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas role="img" data-canvas="spectrum" aria-label="Bagpipes spectrum plot"></canvas>
+                    <canvas role="img" data-canvas="spectrum" data-cursor="crosshair" aria-label="Bagpipes spectrum plot"></canvas>
                   </div>
                 </div>
                 <div class="sps-canvas-card">
@@ -657,7 +658,7 @@ export class BagpipesToolkitModal {
                     <span class="sps-card-meta mono" data-slot="phot-meta">12 Bands (u to F444W)</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas role="img" data-canvas="photometry" aria-label="Bagpipes photometry plot"></canvas>
+                    <canvas role="img" data-canvas="photometry" data-cursor="crosshair" aria-label="Bagpipes photometry plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -692,7 +693,7 @@ export class BagpipesToolkitModal {
                   <span class="sps-card-meta mono" data-slot="sfh-meta">--</span>
                 </div>
                 <div class="sps-canvas-wrap">
-                  <canvas role="img" data-canvas="sfh" aria-label="Bagpipes star formation history plot"></canvas>
+                  <canvas role="img" data-canvas="sfh" data-cursor="crosshair" aria-label="Bagpipes star formation history plot"></canvas>
                 </div>
               </div>
 
@@ -724,10 +725,10 @@ export class BagpipesToolkitModal {
                   <span class="sps-card-title">Canonical run_bagpipes.py</span>
                   <span class="sps-card-meta mono" data-slot="engine-meta" data-tooltip="${PREVIEW_MODEL_TOOLTIP}">Preview model</span>
                   <div style="display:flex;gap:6px;">
-                    <button type="button" class="sps-btn" data-action="copy-python">Copy Script</button>
-                    <button type="button" class="sps-btn" data-action="export-python">Download .py</button>
-                    <button type="button" class="sps-btn" data-action="export-mock-spectrum" data-tooltip="Mock spectrum read by load_data (observed A, f_lambda, error)">Spectrum .txt</button>
-                    <button type="button" class="sps-btn" data-action="export-mock-photometry" data-tooltip="Mock photometry read by load_data (uJy, error)">Photometry .txt</button>
+                    <button type="button" class="sps-btn" data-action="copy-python" data-cursor="pointer">Copy Script</button>
+                    <button type="button" class="sps-btn" data-action="export-python" data-cursor="pointer">Download .py</button>
+                    <button type="button" class="sps-btn" data-action="export-mock-spectrum" data-cursor="pointer" data-tooltip="Mock spectrum read by load_data (observed A, f_lambda, error)">Spectrum .txt</button>
+                    <button type="button" class="sps-btn" data-action="export-mock-photometry" data-cursor="pointer" data-tooltip="Mock photometry read by load_data (uJy, error)">Photometry .txt</button>
                   </div>
                 </div>
                 <pre class="mono" data-slot="script-code" style="margin:0;padding:12px;overflow:auto;font-size:11.5px;line-height:1.45;color:var(--text-primary);max-height:460px;"></pre>
@@ -1195,11 +1196,37 @@ export class BagpipesToolkitModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+      label: 'Computing Bagpipes spectro-photometric diagnostics',
+      cards: [{ titleWidth: 42, lineWidths: [74, 56], compact: true }],
+    })}</div>`;
+    this.photTableBodyEl.innerHTML = `<tr><td colspan="6">${renderSkeletonLines({
+      label: 'Synthesizing Bagpipes broadband photometry table',
+      widths: [64, 88, 76, 82],
+      includeTitle: true,
+    })}</td></tr>`;
+    this.posteriorTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonLines({
+      label: 'Computing Bagpipes Laplace posterior summary',
+      widths: [56, 84, 70, 78],
+      includeTitle: true,
+    })}</td></tr>`;
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    this.kpiStripEl.innerHTML = '';
+    this.photTableBodyEl.innerHTML = '';
+    this.posteriorTableBodyEl.innerHTML = '';
+  }
+
   private async runModel(): Promise<void> {
     const seq = ++this.reqSeq;
     this.runAbortController?.abort();
     const controller = new AbortController();
     this.runAbortController = controller;
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     this.statusEl.textContent = 'Running...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/bagpipes/run`, {
@@ -1248,6 +1275,9 @@ export class BagpipesToolkitModal {
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted || seq !== this.reqSeq || !this.openFlag) {
         return;
+      }
+      if (!this.data) {
+        this.clearColdSkeletonsOnError();
       }
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Bagpipes model error', String(err));
