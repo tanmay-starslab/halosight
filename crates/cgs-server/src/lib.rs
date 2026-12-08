@@ -4115,7 +4115,7 @@ pub(crate) fn is_protected_api_or_ws_path(path: &str) -> bool {
 /// Privileged host/filesystem/cluster/exec/admin routes that scoped `/auth/embed` session
 /// cookies are forbidden from invoking (they require the full root `CGS_AUTH_TOKEN`).
 pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
-    [
+    let blocked_prefix = [
         "/api/auth",
         "/api/fs",
         "/api/cluster",
@@ -4138,9 +4138,23 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
         "/api/samp",
         "/api/vo/samp",
         "/api/vo/temp",
+        "/api/mcmc-sim",
+        "/api/wave3d",
     ]
     .iter()
-    .any(|prefix| path_matches_segment(path, prefix))
+    .any(|prefix| path_matches_segment(path, prefix));
+    if blocked_prefix {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/api/toolkits/") {
+        let mut segs = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(_toolkit), Some(action)) = (segs.next(), segs.next()) {
+            if matches!(action, "upstream" | "upload") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Downgrade `public` Cache-Control directives to `private` so token-protected responses

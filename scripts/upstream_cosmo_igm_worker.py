@@ -2228,17 +2228,20 @@ def _patch_cigale_ini(
     has_analysis_params = False
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("data_file") and "=" in stripped:
+        key = stripped.split("=", 1)[0].strip().lower() if "=" in stripped else ""
+        if key == "data_file":
             out_lines.append(
                 "data_file = observations.txt" if has_observations else "data_file ="
             )
-        elif stripped.startswith("analysis_method") and "=" in stripped:
+        elif key == "parameters_file":
+            out_lines.append("parameters_file =")
+        elif key == "analysis_method":
             out_lines.append(f"analysis_method = {analysis_method}")
-        elif stripped.startswith("cores") and "=" in stripped:
+        elif key == "cores":
             out_lines.append("cores = 1")
-        elif stripped.startswith("bands") and "=" in stripped and has_observations and obs_bands:
+        elif key == "bands" and has_observations and obs_bands:
             out_lines.append("bands = " + ", ".join(obs_bands))
-        elif stripped.startswith("redshift") and "=" in stripped and not stripped.startswith("redshifting"):
+        elif key == "redshift":
             out_lines.append(f"    redshift = {redshift:.6f}")
         else:
             if stripped == "[analysis_params]":
