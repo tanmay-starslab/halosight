@@ -272,7 +272,7 @@ def gas_phase_fraction_from_depletion(depletion_dex: float) -> float:
     dep = _require_finite_float(depletion_dex, "depletion_dex")
     if dep > 0.0:
         raise ValueError(f"depletion_dex must be <= 0.0, got {depletion_dex!r}")
-    return float(10.0**dep)
+    return math.pow(10.0, dep)
 
 
 def dust_phase_fraction_from_depletion(depletion_dex: float) -> float:
@@ -504,7 +504,7 @@ def ccsn_fraction_from_alpha_fe(
     # Shift exponents by -afe_cc <= 0 to prevent overflow at large dex values.
     delta_obs = afe - afe_cc
     delta_ia = afe_ia - afe_cc
-    num = 10.0**delta_obs - 10.0**delta_ia
+    num = math.pow(10.0, delta_obs) - math.pow(10.0, delta_ia)
     den = -math.expm1(delta_ia * _LN10)
     f_cc = num / den
     return min(1.0, max(0.0, f_cc))
