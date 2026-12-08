@@ -523,6 +523,22 @@
       padding: 0 8px;
       font-size: 11.5px;
     }
+    .spectra-history-group {
+      flex-shrink: 0;
+    }
+    .spectra-history-group .spectra-history-btn {
+      min-width: 24px;
+      padding: 0 6px;
+      font-size: 11.5px;
+    }
+    .spectra-history-group .spectra-history-btn:disabled {
+      opacity: 0.42;
+      cursor: default;
+    }
+    .spectra-history-group .spectra-reset-zoom-btn.is-zoomed {
+      color: var(--accent-text);
+      font-weight: 600;
+    }
     .spectra-hover-readout {
       display: inline-flex;
       align-items: center;
