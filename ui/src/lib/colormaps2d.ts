@@ -3,7 +3,7 @@
  * Pure module (zero DOM, zero network) for <16 ms (60 fps) 2D FITS/map re-rendering.
  */
 
-import { lut as engineLut } from '../engine/colormaps';
+import { ALIASES, STOPS, VEL_STOPS, lut as engineLut } from '../engine/colormaps';
 
 export type Colormap2DCategory = 'perceptual' | 'astronomy' | 'diverging';
 
@@ -80,20 +80,13 @@ export const COLORMAP_2D_LIST: readonly Colormap2DEntry[] = COLORMAP_2D_CATEGORI
 
 const COLORMAP_2D_ID_SET = new Set<string>(COLORMAP_2D_LIST.map((m) => m.id));
 
-const ENGINE_BACKED_MAPS = new Set<string>([
-  'viridis',
-  'inferno',
-  'magma',
-  'plasma',
-  'cividis',
-  'turbo',
-  'coolwarm',
-  'gray',
-  'grey',
-  'tng_dusk',
-  'tng_ice',
-  'ice-fire',
-]);
+function isEngineBackedMap(name: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(ALIASES, name) ||
+    Object.prototype.hasOwnProperty.call(STOPS, name) ||
+    Object.prototype.hasOwnProperty.call(VEL_STOPS, name)
+  );
+}
 
 export function isColormap2DId(name: string): name is Colormap2DId {
   return COLORMAP_2D_ID_SET.has(name);
@@ -278,7 +271,7 @@ function buildBaseLut(base: string, n: number): Uint8Array<ArrayBuffer> {
     case 'bwr':
       return interpolateRgbStops(BWR_STOPS, n);
     default:
-      if (ENGINE_BACKED_MAPS.has(base)) {
+      if (isEngineBackedMap(base)) {
         return engineLut(base, n);
       }
       return engineLut('inferno', n);

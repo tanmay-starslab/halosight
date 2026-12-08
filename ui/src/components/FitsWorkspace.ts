@@ -4429,10 +4429,16 @@ export class FitsWorkspace {
     const frameA = this.currentMap;
     if (!frameA || desc === frameA) return null;
     if (!this.inspector.isBlinking() || !this.inspector.isFrameScaleMatched()) return null;
-    const key = this.inspector.getStretchCacheKey();
+    const customKey = this.customLimits ? this.customLimits.join(',') : '';
+    const key = `${this.inspector.getStretchCacheKey()}|${customKey}`;
     if (this.frameALimits?.map !== frameA || this.frameALimits.key !== key) {
       const sctx = this.buildStretchContext(frameA, null);
-      this.frameALimits = { map: frameA, key, limits: [sctx.lo, sctx.hi] };
+      let limits: [number, number] = [sctx.lo, sctx.hi];
+      if (sctx.diverging && !sctx.customLimits) {
+        const vmax = Math.max(Math.abs(sctx.lo), Math.abs(sctx.hi), 1e-38);
+        limits = [-vmax, vmax];
+      }
+      this.frameALimits = { map: frameA, key, limits };
     }
     return this.frameALimits.limits;
   }

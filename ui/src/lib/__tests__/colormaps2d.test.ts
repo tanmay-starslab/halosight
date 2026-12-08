@@ -121,6 +121,11 @@ describe('2D Astronomical Colormap Library (colormaps2d.ts)', () => {
 
     const grad = colormap2DCssGradient('viridis', false, 5);
     assert.ok(grad.startsWith('linear-gradient(90deg, rgb('));
+
+    // Preserve engine colormap aliases (e.g. ice -> tng_ice, grayscale -> grey)
+    assert.deepEqual(getColormap2DLut('ice', false, 256), getColormap2DLut('tng_ice', false, 256));
+    assert.deepEqual(getColormap2DLut('grayscale', false, 256), getColormap2DLut('gray', false, 256));
+    assert.deepEqual(getColormap2DLut('dusk', false, 256), getColormap2DLut('tng_dusk', false, 256));
   });
 });
 
