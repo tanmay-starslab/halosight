@@ -313,3 +313,80 @@ def test_missing_repo_returns_exit_code_2(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert "error" in payload
+
+
+def test_unmounted_dead_helper_router_is_not_counted(tmp_path: Path) -> None:
+    """Dead helper functions and unmounted modules must not satisfy client calls."""
+    repo = _make_synthetic_repo(
+        tmp_path,
+        rust_files={
+            "lib.rs": """
+                fn unused_helper() -> Router {
+                    Router::new().route("/api/dead", get(dead_handler))
+                }
+
+                pub fn build_router() -> Router {
+                    Router::new().route("/api/health", get(health_handler))
+                }
+            """,
+            "routes_labs.rs": """
+                pub fn mount_science_lab_routes(router: Router) -> Router {
+                    router.route("/api/maps/render", post(render_handler))
+                }
+            """,
+        },
+        ui_ts="""
+            export const callDead = () => fetch('/api/dead');
+        """,
+        py_client="""
+            class Client:
+                def maps(self):
+                    return self._request_json("POST", "/api/maps/render")
+        """,
+    )
+
+    report = parity.audit_api_route_parity(repo)
+    assert not report.ok
+    violated = {(v.client, v.normalized_path) for v in report.violations}
+    assert violated == {("ui", "/api/dead"), ("python_sdk", "/api/maps/render")}
+
+
+def test_nested_helper_with_trailing_comma_and_inner_nest(tmp_path: Path) -> None:
+    """Trailing commas in `.nest(...)` and nested `.nest(...)` inside helpers preserve prefixes."""
+    repo = _make_synthetic_repo(
+        tmp_path,
+        rust_files={
+            "lib.rs": """
+                fn sub() -> Router {
+                    Router::new().nest(
+                        "/v2",
+                        Router::new().route("/ping", get(ping_handler)),
+                    )
+                }
+
+                pub fn build_router() -> Router {
+                    Router::new().nest(
+                        "/api",
+                        sub(),
+                    )
+                }
+            """
+        },
+        ui_ts="""
+            export const okCall = () => fetch(`${API_BASE}/api/v2/ping`);
+            export const badCall = () => fetch(`${API_BASE}/api/ping`);
+        """,
+        py_client="""
+            class Client:
+                def ping(self):
+                    return self._request_json("GET", "/api/v2/ping")
+        """,
+    )
+
+    report = parity.audit_api_route_parity(repo)
+    assert not report.ok
+    assert len(report.violations) == 1
+    assert report.violations[0].client == "ui"
+    assert report.violations[0].normalized_path == "/api/ping"
+    assert {r.normalized_path for r in report.server_routes} == {"/api/v2/ping"}
+

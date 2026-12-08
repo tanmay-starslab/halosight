@@ -347,20 +347,43 @@ def strip_rust_comments(code: str) -> str:
     return "".join(out)
 
 
-def _find_matching_paren(code: str, open_paren_idx: int) -> int:
-    """Find the index of the closing `)` matching `code[open_paren_idx] == '('`."""
+@dataclasses.dataclass(frozen=True)
+class _RustRouterFn:
+    """A parsed `fn ... -> ...Router... { ... }` definition in `crates/cgs-server/src/`."""
+
+    key: str
+    module: str
+    name: str
+    rel_file: str
+    body: str
+    body_base_line: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _LocalLetBinding:
+    """A `let <name> = <expr>;` binding inside a Rust function body."""
+
+    name: str
+    expr: str
+    expr_base_line: int
+    start: int
+    end: int
+
+
+def _find_matching_delimiter(code: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Find the index of the closing delimiter matching `code[open_idx] == open_ch`."""
     n = len(code)
     depth = 0
-    j = open_paren_idx
+    j = open_idx
     while j < n:
         skipped = _skip_rust_string_or_comment(code, j)
         if skipped is not None:
             j = skipped
             continue
         ch = code[j]
-        if ch == "(":
+        if ch == open_ch:
             depth += 1
-        elif ch == ")":
+        elif ch == close_ch:
             depth -= 1
             if depth == 0:
                 return j
@@ -368,16 +391,136 @@ def _find_matching_paren(code: str, open_paren_idx: int) -> int:
     return n - 1
 
 
+def _find_matching_paren(code: str, open_paren_idx: int) -> int:
+    """Find the index of the closing `)` matching `code[open_paren_idx] == '('`."""
+    return _find_matching_delimiter(code, open_paren_idx, "(", ")")
+
+
+def _find_statement_end(code: str, start_idx: int) -> int:
+    """Find the terminating `;` of a Rust statement at delimiter depth 0."""
+    n = len(code)
+    depth_paren = 0
+    depth_brace = 0
+    depth_bracket = 0
+    j = start_idx
+    while j < n:
+        skipped = _skip_rust_string_or_comment(code, j)
+        if skipped is not None:
+            j = skipped
+            continue
+        ch = code[j]
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == ";" and depth_paren == 0 and depth_brace == 0 and depth_bracket == 0:
+            return j
+        j += 1
+    return -1
+
+
+def _collect_local_let_bindings(body: str, body_base_line: int) -> Dict[str, _LocalLetBinding]:
+    """Collect `let <name> = <expr>;` bindings that construct or transform a Router."""
+    bindings: Dict[str, _LocalLetBinding] = {}
+    let_re = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*")
+    for m in let_re.finditer(body):
+        name = m.group(1)
+        semi = _find_statement_end(body, m.end())
+        if semi == -1:
+            continue
+        expr = body[m.end() : semi]
+        if ".route" not in expr and ".nest" not in expr and ".merge" not in expr:
+            continue
+        expr_base_line = body_base_line + body[: m.end()].count("\n")
+        bindings[name] = _LocalLetBinding(
+            name=name,
+            expr=expr,
+            expr_base_line=expr_base_line,
+            start=m.start(),
+            end=semi + 1,
+        )
+    return bindings
+
+
+def _parse_router_functions(
+    clean_code: str,
+    module_name: str,
+    rel_file: str,
+) -> List[_RustRouterFn]:
+    """Extract all `fn name(...) -> ...Router... { ... }` definitions from cleaned Rust source."""
+    fns: List[_RustRouterFn] = []
+    fn_re = re.compile(
+        r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->[^{]*Router[^{]*\{"
+    )
+    for m in fn_re.finditer(clean_code):
+        name = m.group(1)
+        brace_start = m.end() - 1
+        brace_end = _find_matching_delimiter(clean_code, brace_start, "{", "}")
+        body = clean_code[brace_start + 1 : brace_end]
+        body_base_line = 1 + clean_code[: brace_start + 1].count("\n")
+        fns.append(
+            _RustRouterFn(
+                key=f"{module_name}::{name}",
+                module=module_name,
+                name=name,
+                rel_file=rel_file,
+                body=body,
+                body_base_line=body_base_line,
+            )
+        )
+    return fns
+
+
+def _resolve_router_fn(
+    call_target: str,
+    current_module: str,
+    fn_index: Dict[str, _RustRouterFn],
+    fn_by_name: Dict[str, List[_RustRouterFn]],
+) -> Optional[_RustRouterFn]:
+    """Resolve a Rust function call expression (`foo` or `mod::foo`) to a `_RustRouterFn`."""
+    cleaned = call_target.strip()
+    for prefix in ("crate::", "self::", "super::"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+    if "::" in cleaned:
+        parts = cleaned.split("::")
+        key = f"{parts[-2]}::{parts[-1]}"
+        return fn_index.get(key)
+    same_mod = fn_index.get(f"{current_module}::{cleaned}")
+    if same_mod is not None:
+        return same_mod
+    candidates = fn_by_name.get(cleaned, [])
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 def _extract_routes_from_rust_expr(
     code: str,
     prefix: str,
     base_line: int,
     rel_file: str,
-    helper_routes: Dict[str, List[Tuple[str, int]]],
-) -> List[Tuple[str, int]]:
-    """Extract `(full_path, line)` pairs from a Rust expression, resolving `.nest(...)`."""
-    results: List[Tuple[str, int]] = []
-    call_re = re.compile(r"\.(route|nest|nest_service)\s*\(")
+    current_module: str,
+    local_lets: Dict[str, _LocalLetBinding],
+    fn_index: Dict[str, _RustRouterFn],
+    fn_by_name: Dict[str, List[_RustRouterFn]],
+    visiting: Set[str],
+    consumed_lets: Set[str],
+) -> List[Tuple[str, str, int]]:
+    """Extract `(full_path, rel_file, line)` tuples from a Rust expression, preserving `.nest(...)`."""
+    results: List[Tuple[str, str, int]] = []
+    call_re = re.compile(r"\.(route|nest|nest_service|merge)\s*\(")
+    helper_arg_re = re.compile(
+        r"^([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*(?:\([\s\S]*\))?$"
+    )
 
     pos = 0
     n = len(code)
@@ -391,6 +534,58 @@ def _extract_routes_from_rust_expr(
         args_text = code[open_idx + 1 : close_idx]
         call_line = base_line + code[: m.start()].count("\n")
 
+        if kind == "merge":
+            merge_arg = args_text.strip().rstrip(",").strip()
+            inline_merged = _extract_routes_from_rust_expr(
+                merge_arg,
+                prefix=prefix,
+                base_line=call_line,
+                rel_file=rel_file,
+                current_module=current_module,
+                local_lets=local_lets,
+                fn_index=fn_index,
+                fn_by_name=fn_by_name,
+                visiting=visiting,
+                consumed_lets=consumed_lets,
+            )
+            if inline_merged:
+                results.extend(inline_merged)
+            else:
+                hm = helper_arg_re.match(merge_arg)
+                if hm:
+                    target = hm.group(1)
+                    if target in local_lets and target not in consumed_lets:
+                        consumed_lets.add(target)
+                        binding = local_lets[target]
+                        results.extend(
+                            _extract_routes_from_rust_expr(
+                                binding.expr,
+                                prefix=prefix,
+                                base_line=binding.expr_base_line,
+                                rel_file=rel_file,
+                                current_module=current_module,
+                                local_lets=local_lets,
+                                fn_index=fn_index,
+                                fn_by_name=fn_by_name,
+                                visiting=visiting,
+                                consumed_lets=consumed_lets,
+                            )
+                        )
+                    else:
+                        fn_def = _resolve_router_fn(target, current_module, fn_index, fn_by_name)
+                        if fn_def is not None:
+                            results.extend(
+                                _extract_routes_from_router_fn(
+                                    fn_def,
+                                    prefix=prefix,
+                                    fn_index=fn_index,
+                                    fn_by_name=fn_by_name,
+                                    visiting=visiting,
+                                )
+                            )
+            pos = close_idx + 1
+            continue
+
         path_match = re.match(r'\s*"([^"]+)"\s*,', args_text)
         if not path_match:
             pos = close_idx + 1
@@ -402,7 +597,7 @@ def _extract_routes_from_rust_expr(
 
         if kind == "route":
             full_path = _join_route_paths(prefix, arg_path) if prefix else arg_path
-            results.append((full_path, call_line))
+            results.append((full_path, rel_file, call_line))
         else:
             # `.nest("/api/v2", ...)` or `.nest_service("/api/v2", ...)`
             nested_prefix = _join_route_paths(prefix, arg_path) if prefix else arg_path
@@ -411,114 +606,212 @@ def _extract_routes_from_rust_expr(
                 prefix=nested_prefix,
                 base_line=rest_base_line,
                 rel_file=rel_file,
-                helper_routes=helper_routes,
+                current_module=current_module,
+                local_lets=local_lets,
+                fn_index=fn_index,
+                fn_by_name=fn_by_name,
+                visiting=visiting,
+                consumed_lets=consumed_lets,
             )
             if nested_inline:
                 results.extend(nested_inline)
             else:
-                # Check if `rest_args` references a local helper function or variable
-                ident_match = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*$", rest_args.strip())
-                if ident_match and ident_match.group(1) in helper_routes:
-                    for sub_path, sub_line in helper_routes[ident_match.group(1)]:
-                        results.append((_join_route_paths(nested_prefix, sub_path), sub_line))
+                # Strip optional trailing comma (e.g. `.nest("/api/v2", sub(),)`)
+                cleaned_arg = rest_args.strip().rstrip(",").strip()
+                hm = helper_arg_re.match(cleaned_arg)
+                if hm:
+                    target = hm.group(1)
+                    if target in local_lets:
+                        consumed_lets.add(target)
+                        binding = local_lets[target]
+                        results.extend(
+                            _extract_routes_from_rust_expr(
+                                binding.expr,
+                                prefix=nested_prefix,
+                                base_line=binding.expr_base_line,
+                                rel_file=rel_file,
+                                current_module=current_module,
+                                local_lets=local_lets,
+                                fn_index=fn_index,
+                                fn_by_name=fn_by_name,
+                                visiting=visiting,
+                                consumed_lets=consumed_lets,
+                            )
+                        )
+                    else:
+                        fn_def = _resolve_router_fn(target, current_module, fn_index, fn_by_name)
+                        if fn_def is not None:
+                            results.extend(
+                                _extract_routes_from_router_fn(
+                                    fn_def,
+                                    prefix=nested_prefix,
+                                    fn_index=fn_index,
+                                    fn_by_name=fn_by_name,
+                                    visiting=visiting,
+                                )
+                            )
 
         pos = close_idx + 1
 
     return results
 
 
-def _collect_local_router_helpers(code: str) -> Dict[str, List[Tuple[str, int]]]:
-    """Collect simple `fn name(...) -> Router { ... }` and `let name = Router::new()...;` helpers."""
-    helpers: Dict[str, List[Tuple[str, int]]] = {}
-    route_re = re.compile(r'\.route\s*\(\s*"([^"]+)"')
+def _extract_routes_from_router_fn(
+    fn_def: _RustRouterFn,
+    prefix: str,
+    fn_index: Dict[str, _RustRouterFn],
+    fn_by_name: Dict[str, List[_RustRouterFn]],
+    visiting: Set[str],
+) -> List[Tuple[str, str, int]]:
+    """Extract all routes reachable from `fn_def`, preserving mount prefixes."""
+    visit_key = f"{fn_def.key}@{prefix}"
+    if visit_key in visiting:
+        return []
+    visiting.add(visit_key)
 
-    # Local `let <name> = Router::new()...;`
-    let_re = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*")
-    for m in let_re.finditer(code):
-        name = m.group(1)
-        semi = code.find(";", m.end())
-        if semi == -1:
-            continue
-        expr = code[m.end() : semi]
-        if ".route(" not in expr:
-            continue
-        expr_base_line = 1 + code[: m.end()].count("\n")
-        found = [
-            (rm.group(1), expr_base_line + expr[: rm.start()].count("\n"))
-            for rm in route_re.finditer(expr)
-        ]
-        if found:
-            helpers[name] = found
+    local_lets = _collect_local_let_bindings(fn_def.body, fn_def.body_base_line)
+    consumed_lets: Set[str] = set()
 
-    # Helper functions `fn <name>(...) -> ...Router... { ... }`
-    fn_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*->[^{]*Router[^{]*\{")
-    for m in fn_re.finditer(code):
-        name = m.group(1)
-        brace_start = m.end() - 1
-        depth = 0
-        j = brace_start
-        n = len(code)
-        while j < n:
-            skipped = _skip_rust_string_or_comment(code, j)
-            if skipped is not None:
-                j = skipped
-                continue
-            if code[j] == "{":
-                depth += 1
-            elif code[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        body = code[brace_start + 1 : j]
-        if ".route(" not in body:
-            continue
-        body_base_line = 1 + code[: brace_start + 1].count("\n")
-        found = [
-            (rm.group(1), body_base_line + body[: rm.start()].count("\n"))
-            for rm in route_re.finditer(body)
-        ]
-        if found:
-            helpers[name] = found
+    # First pass: collect `.nest(...)` / `.merge(...)` / direct `.route(...)` outside
+    # local `let` bindings that are exclusively mounted via `.nest(...)`.
+    # Identify which `let` bindings are passed to `.nest(...)` / `.nest_service(...)` / `.merge(...)`
+    # so their inner relative routes are only emitted with the mount prefix.
+    nest_or_merge_re = re.compile(r"\.(?:nest|nest_service|merge)\s*\(")
+    for m in nest_or_merge_re.finditer(fn_def.body):
+        open_idx = m.end() - 1
+        close_idx = _find_matching_paren(fn_def.body, open_idx)
+        args = fn_def.body[open_idx + 1 : close_idx]
+        for ident in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", args):
+            if ident in local_lets:
+                consumed_lets.add(ident)
 
-    return helpers
+    # Blank out consumed `let` definitions from the top-level scan (preserving newlines)
+    # so they are ONLY evaluated when referenced by `.nest(...)` / `.merge(...)`.
+    body_for_scan = fn_def.body
+    if consumed_lets:
+        chars = list(body_for_scan)
+        for name in consumed_lets:
+            b = local_lets[name]
+            for idx in range(b.start, b.end):
+                if chars[idx] != "\n":
+                    chars[idx] = " "
+        body_for_scan = "".join(chars)
+
+    results = _extract_routes_from_rust_expr(
+        body_for_scan,
+        prefix=prefix,
+        base_line=fn_def.body_base_line,
+        rel_file=fn_def.rel_file,
+        current_module=fn_def.module,
+        local_lets=local_lets,
+        fn_index=fn_index,
+        fn_by_name=fn_by_name,
+        visiting=visiting,
+        consumed_lets=set(),
+    )
+
+    # Also follow direct function calls to other Router-returning functions
+    # (e.g. `build_router_with_cors_origins(...)`, `routes_labs::mount_science_lab_routes(...)`)
+    # that are NOT inside `.nest(...)` / `.merge(...)` (which already resolved them with prefix).
+    body_without_nest_args = list(body_for_scan)
+    for m in nest_or_merge_re.finditer(body_for_scan):
+        open_idx = m.end() - 1
+        close_idx = _find_matching_paren(body_for_scan, open_idx)
+        for idx in range(open_idx + 1, close_idx):
+            if body_without_nest_args[idx] != "\n":
+                body_without_nest_args[idx] = " "
+    call_scan_text = "".join(body_without_nest_args)
+
+    fn_call_re = re.compile(
+        r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*\("
+    )
+    for cm in fn_call_re.finditer(call_scan_text):
+        target = cm.group(1)
+        called_fn = _resolve_router_fn(target, fn_def.module, fn_index, fn_by_name)
+        if called_fn is not None and called_fn.key != fn_def.key:
+            results.extend(
+                _extract_routes_from_router_fn(
+                    called_fn,
+                    prefix=prefix,
+                    fn_index=fn_index,
+                    fn_by_name=fn_by_name,
+                    visiting=visiting,
+                )
+            )
+
+    return results
 
 
 def extract_server_routes(server_src_dir: Path, repo_root: Path) -> List[ServerRoute]:
-    """Extract all production `/api/...` routes mounted in `crates/cgs-server/src/`."""
+    """Extract production `/api/...` routes reachable from the server's main router."""
     if not server_src_dir.is_dir():
         raise FileNotFoundError(f"Server source directory not found: {server_src_dir}")
 
-    routes: List[ServerRoute] = []
+    fn_index: Dict[str, _RustRouterFn] = {}
+    fn_by_name: Dict[str, List[_RustRouterFn]] = {}
+    cleaned_files: List[Tuple[str, str, str]] = []
+
     for rs_path in sorted(server_src_dir.rglob("*.rs")):
         if rs_path.name == "tests.rs" or rs_path.name.endswith("_tests.rs"):
             continue
         raw = rs_path.read_text(encoding="utf-8")
-        if ".route" not in raw and ".nest" not in raw:
+        if ".route" not in raw and ".nest" not in raw and "Router" not in raw:
             continue
         no_tests = strip_rust_cfg_test_items(raw) if "cfg" in raw else raw
-        if ".route" not in no_tests and ".nest" not in no_tests:
+        if ".route" not in no_tests and ".nest" not in no_tests and "Router" not in no_tests:
             continue
         clean = strip_rust_comments(no_tests)
         rel_file = rs_path.relative_to(repo_root).as_posix()
-        helpers = _collect_local_router_helpers(clean)
-        extracted = _extract_routes_from_rust_expr(
-            clean,
+        module_name = rs_path.stem
+        cleaned_files.append((module_name, rel_file, clean))
+        for fn_def in _parse_router_functions(clean, module_name, rel_file):
+            fn_index[fn_def.key] = fn_def
+            fn_by_name.setdefault(fn_def.name, []).append(fn_def)
+
+    # Start from the production router entrypoint in `lib.rs` when present so
+    # unmounted/dead helper routers cannot falsely satisfy client calls.
+    entrypoint = fn_index.get("lib::build_router") or fn_index.get(
+        "lib::build_router_with_cors_origins"
+    )
+
+    extracted: List[Tuple[str, str, int]] = []
+    if entrypoint is not None:
+        extracted = _extract_routes_from_router_fn(
+            entrypoint,
             prefix="",
-            base_line=1,
-            rel_file=rel_file,
-            helper_routes=helpers,
+            fn_index=fn_index,
+            fn_by_name=fn_by_name,
+            visiting=set(),
         )
-        for path, line in extracted:
-            if path == "/api" or path.startswith("/api/"):
-                routes.append(
-                    ServerRoute(
-                        path=path,
-                        normalized_path=normalize_route_path(path),
-                        file=rel_file,
-                        line=line,
-                    )
+    else:
+        for module_name, rel_file, clean in cleaned_files:
+            local_lets = _collect_local_let_bindings(clean, 1)
+            extracted.extend(
+                _extract_routes_from_rust_expr(
+                    clean,
+                    prefix="",
+                    base_line=1,
+                    rel_file=rel_file,
+                    current_module=module_name,
+                    local_lets=local_lets,
+                    fn_index=fn_index,
+                    fn_by_name=fn_by_name,
+                    visiting=set(),
+                    consumed_lets=set(),
                 )
+            )
+
+    routes: List[ServerRoute] = []
+    for path, rel_file, line in extracted:
+        if path == "/api" or path.startswith("/api/"):
+            routes.append(
+                ServerRoute(
+                    path=path,
+                    normalized_path=normalize_route_path(path),
+                    file=rel_file,
+                    line=line,
+                )
+            )
     return routes
 
 
