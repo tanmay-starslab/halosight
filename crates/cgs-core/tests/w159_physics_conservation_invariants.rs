@@ -779,14 +779,15 @@ fn invariant_04_curve_of_growth_linear_flat_damped_and_tau_area_conservation() {
     // --- Regime 2: Flat / Saturated (N = 1e15 .. 1e16 cm^-2, 10 << tau_0 << 1/a) ---
     // Exact 2-term Spitzer (1978) / Draine (2011, Eq. 9.27) flat-regime asymptote:
     //   W_flat [A] = (2 * b * lambda_0 / c) * sqrt(ln(tau_0) + gamma_E)
-    // where gamma_E = 0.5772156649015329 is the Euler-Mascheroni constant.
-    const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+    // where gamma_E is the Euler-Mascheroni constant (`std::f64::consts::EULER_GAMMA`).
     let (ew_flat_1, tau_flat_1) = synth_ew_and_tau_int(1.0e15, 600.0, 3001, temp_k);
     let (ew_flat_2, _) = synth_ew_and_tau_int(1.0e16, 600.0, 3001, temp_k);
     let tau0_15 = SQRT_PI_E2_OVER_MEC * f_osc * lam_cm * 1.0e15 / b_cms;
     let tau0_16 = SQRT_PI_E2_OVER_MEC * f_osc * lam_cm * 1.0e16 / b_cms;
-    let ew_flat_asymp_15 = (2.0 * b_kms * lam_a / C_KMS) * (tau0_15.ln() + EULER_GAMMA).sqrt();
-    let ew_flat_asymp_16 = (2.0 * b_kms * lam_a / C_KMS) * (tau0_16.ln() + EULER_GAMMA).sqrt();
+    let ew_flat_asymp_15 =
+        (2.0 * b_kms * lam_a / C_KMS) * (tau0_15.ln() + std::f64::consts::EULER_GAMMA).sqrt();
+    let ew_flat_asymp_16 =
+        (2.0 * b_kms * lam_a / C_KMS) * (tau0_16.ln() + std::f64::consts::EULER_GAMMA).sqrt();
     assert_rel_close("Flat CoG W(1e15)", ew_flat_1, ew_flat_asymp_15, 2e-2);
     assert_rel_close("Flat CoG W(1e16)", ew_flat_2, ew_flat_asymp_16, 2e-2);
     let slope_flat = (ew_flat_2 / ew_flat_1).ln() / (10.0_f64).ln();
@@ -1054,10 +1055,12 @@ fn invariant_06_simba_vs_sh03_eeos_separation_and_diagnostics_parity() {
     assert_eq!(SfGasModel::SpringelHernquist03.cold_phase_temp_k(), Some(EEOS_TCOLD_K));
     assert_eq!(SfGasModel::SimbaPressurizedIsm.cold_phase_temp_k(), Some(SIMBA_ISM_TCOLD_K));
     assert_eq!(SfGasModel::None.cold_phase_temp_k(), None);
-    assert!(
-        SIMBA_ISM_NH_THRESHOLD_CM3 > EEOS_NH_THRESHOLD_CM3
-            && EEOS_NH_THRESHOLD_CM3 > EEOS_SF_NH_FLOOR_CM3
-    );
+    const {
+        assert!(
+            SIMBA_ISM_NH_THRESHOLD_CM3 > EEOS_NH_THRESHOLD_CM3
+                && EEOS_NH_THRESHOLD_CM3 > EEOS_SF_NH_FLOOR_CM3
+        );
+    }
     assert_rel_close(
         "SIMBA T_cold / SH03 T_cold == 10",
         SIMBA_ISM_TCOLD_K as f64 / EEOS_TCOLD_K as f64,
@@ -1132,7 +1135,7 @@ fn invariant_06_simba_vs_sh03_eeos_separation_and_diagnostics_parity() {
     let t_max_05 = SfGasModel::simba_pressurized_floor_temp_k(0.50)
         * 10.0_f64.powf(SIMBA_ISM_FLOOR_MAX_DEX);
     assert!(
-        3.0e4 <= t_max_05 && 1.0e6 > t_max_05,
+        (3.0e4..1.0e6).contains(&t_max_05),
         "SIMBA 0.5-dex floor ceiling at n_H=0.50 should separate 3e4 K from 1e6 K: t_max={t_max_05}"
     );
     assert_eq!(simba_nosfr_cnt, 2, "SIMBA no-SFR flags only cells 2 and 4");
