@@ -234,7 +234,9 @@ def test_lilly13_equilibrium_metallicity_limits_and_scaling() -> None:
         0.03, 0.001, mass_loading_eta=1.0, return_fraction_r=0.4, gas_growth_term=-0.5
     )
     assert z_grow < z_steady < z_drain
-    assert z_grow == pytest.approx(0.001 + 0.03 / (1.0 + 1.0 / 0.6 + 0.5), rel=1e-15)
+    # Regression: gas_growth_term is normalized by (1 - R), i.e. 1 + (eta + growth) / (1 - R)
+    assert z_grow == pytest.approx(0.001 + 0.03 / (1.0 + (1.0 + 0.5) / 0.6), rel=1e-15)
+    assert z_grow == pytest.approx(0.009571428571428572, rel=1e-12)
 
     # Higher mass loading eta or higher return fraction R lowers Z_eq (for eta > 0)
     z_eta2 = lilly13_equilibrium_metallicity(0.03, 0.001, mass_loading_eta=2.0)
@@ -272,10 +274,11 @@ def test_evaluate_disk_star_formation_state_consistency_and_immutability() -> No
 def test_evaluate_gas_regulator_state_consistency_and_immutability() -> None:
     reg = evaluate_gas_regulator(0.03, 0.002, mass_loading_eta=1.2, return_fraction_r=0.4, gas_growth_term=0.25)
     assert isinstance(reg, GasRegulatorState)
+    expected_denom = 1.0 + (1.2 + 0.25) / 0.6
     assert reg.effective_mass_loading == pytest.approx(1.2 / 0.6, rel=1e-15)
-    assert reg.regulator_denominator == pytest.approx(1.0 + 2.0 + 0.25, rel=1e-15)
-    assert reg.metallicity_excess == pytest.approx(0.03 / 3.25, rel=1e-15)
-    assert reg.equilibrium_metallicity == pytest.approx(0.002 + 0.03 / 3.25, rel=1e-15)
+    assert reg.regulator_denominator == pytest.approx(expected_denom, rel=1e-15)
+    assert reg.metallicity_excess == pytest.approx(0.03 / expected_denom, rel=1e-15)
+    assert reg.equilibrium_metallicity == pytest.approx(0.002 + 0.03 / expected_denom, rel=1e-15)
     assert reg.equilibrium_metallicity == pytest.approx(
         lilly13_equilibrium_metallicity(0.03, 0.002, mass_loading_eta=1.2, return_fraction_r=0.4, gas_growth_term=0.25),
         rel=1e-15,
@@ -369,8 +372,11 @@ def test_domain_validation_errors() -> None:
     with pytest.raises(ValueError):
         lilly13_equilibrium_metallicity(0.03, 0.0, return_fraction_r=1.2)
 
-    # Non-positive gas-regulator denominator
+    # Non-positive gas-regulator denominator (including negative growth normalized by 1 - R:
+    # with eta=0, R=0.4, growth=-0.6 gives 1 + (-0.6)/0.6 = 0)
+    with pytest.raises(ValueError):
+        lilly13_equilibrium_metallicity(0.03, 0.0, mass_loading_eta=0.0, return_fraction_r=0.4, gas_growth_term=-0.6)
     with pytest.raises(ValueError):
         lilly13_equilibrium_metallicity(0.03, 0.0, mass_loading_eta=0.0, return_fraction_r=0.4, gas_growth_term=-1.0)
     with pytest.raises(ValueError):
-        lilly13_equilibrium_metallicity(0.03, 0.0, mass_loading_eta=1.0, return_fraction_r=0.4, gas_growth_term=-3.0)
+        lilly13_equilibrium_metallicity(0.03, 0.0, mass_loading_eta=1.0, return_fraction_r=0.4, gas_growth_term=-1.6)

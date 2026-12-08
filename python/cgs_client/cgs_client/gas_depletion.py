@@ -243,7 +243,7 @@ class GasRegulatorState:
         Effective mass loading :math:`\\eta / (1 - R)`.
     regulator_denominator:
         Full gas-regulator denominator
-        :math:`1 + \\eta / (1 - R) + \\epsilon^{-1} \\mathrm{d}\\ln M_{\\mathrm{gas}} / \\mathrm{d}t`.
+        :math:`1 + (\\eta + \\epsilon^{-1} \\mathrm{d}\\ln M_{\\mathrm{gas}} / \\mathrm{d}t) / (1 - R)`.
     metallicity_excess:
         Equilibrium enrichment above inflow, :math:`Z_{\\mathrm{eq}} - Z_0`.
     equilibrium_metallicity:
@@ -611,7 +611,7 @@ def lilly13_equilibrium_metallicity(
     .. math::
 
         Z_{\\mathrm{eq}} = Z_0 +
-        \\frac{y}{1 + \\frac{\\eta}{1 - R} + \\epsilon^{-1} \\frac{\\mathrm{d}\\ln M_{\\mathrm{gas}}}{\\mathrm{d}t}},
+        \\frac{y}{1 + \\frac{\\eta + \\epsilon^{-1} \\frac{\\mathrm{d}\\ln M_{\\mathrm{gas}}}{\\mathrm{d}t}}{1 - R}},
 
     where ``gas_growth_term`` represents the dimensionless gas-reservoir growth
     rate :math:`\\epsilon^{-1}\\,\\mathrm{d}\\ln M_{\\mathrm{gas}}/\\mathrm{d}t`.
@@ -653,10 +653,10 @@ def lilly13_equilibrium_metallicity(
     r_frac = _validate_return_fraction(return_fraction_r, "return_fraction_r")
     growth = _require_finite_float(gas_growth_term, "gas_growth_term")
 
-    denom = 1.0 + eta / (1.0 - r_frac) + growth
+    denom = 1.0 + (eta + growth) / (1.0 - r_frac)
     if denom <= 0.0:
         raise ValueError(
-            f"gas-regulator denominator 1 + eta / (1 - R) + gas_growth_term must be strictly positive, got {denom!r}"
+            f"gas-regulator denominator 1 + (eta + gas_growth_term) / (1 - R) must be strictly positive, got {denom!r}"
         )
     return z0 + y / denom
 
@@ -787,7 +787,7 @@ def evaluate_gas_regulator(
     r_frac = float(return_fraction_r)
     growth = float(gas_growth_term)
     eff_eta = eta / (1.0 - r_frac)
-    denom = 1.0 + eff_eta + growth
+    denom = 1.0 + (eta + growth) / (1.0 - r_frac)
     excess = y / denom
     return GasRegulatorState(
         y_yield=y,
