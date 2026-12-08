@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import math
 
 import pytest
@@ -120,7 +119,7 @@ class TestComptonScatteredEnergy:
     def test_strictly_decreasing_with_angle(self) -> None:
         angles = [0.0, 15.0, 45.0, 90.0, 135.0, 180.0]
         energies = [compton_scattered_energy_kev(6.4, a) for a in angles]
-        for prev, curr in itertools.pairwise(energies):
+        for prev, curr in zip(energies[:-1], energies[1:]):
             assert curr < prev
 
     @pytest.mark.parametrize("bad_e", [0.0, -6.4, math.nan, math.inf, True, False])
@@ -149,7 +148,7 @@ class TestComptonWavelengthShift:
     def test_strictly_increasing_with_angle(self) -> None:
         angles = [0.0, 30.0, 60.0, 90.0, 120.0, 180.0]
         shifts = [compton_wavelength_shift_angstrom(a) for a in angles]
-        for prev, curr in itertools.pairwise(shifts):
+        for prev, curr in zip(shifts[:-1], shifts[1:]):
             assert curr > prev
 
     @pytest.mark.parametrize("bad_angle", [-1.0, 181.0, math.nan, math.inf, True, False])
@@ -201,7 +200,7 @@ class TestKleinNishinaCrossSection:
             1.0e11,
         ]
         sigmas = [klein_nishina_total_cross_section_cm2(e) for e in energies_kev]
-        for prev, curr in itertools.pairwise(sigmas):
+        for prev, curr in zip(sigmas[:-1], sigmas[1:]):
             assert curr < prev
             assert curr > 0.0
 
