@@ -30,7 +30,12 @@ from typing import Dict, List, Sequence, Tuple
 
 PLACEHOLDER_RUST_RE = re.compile(r"\b(?:TODO|FIXME)\b|\bunimplemented!\s*\(")
 PLACEHOLDER_TS_RE = re.compile(r"\b(?:TODO|FIXME)\b")
-RAW_TITLE_ATTR_RE = re.compile(r"""(?<![A-Za-z0-9_-])title\s*=\s*["']""")
+RAW_TITLE_ATTR_RE = re.compile(r"""(?<=[\s'"`])title=(?:["'`]|\$\{|\{)""")
+HTML_TAG_SPACED_TITLE_RE = re.compile(
+    r"""(?<![A-Za-z0-9_$])<([A-Za-z][A-Za-z0-9:-]*)\s+(?:[^>{};]|\$\{[^}]*\})*?(?<=\s)title\s*=\s*(?:["'`]|\$\{|\{)"""
+)
+JS_VAR_DECL_BEFORE_RE = re.compile(r"\b(?:let|const|var)\s+$")
+IFRAME_TAG_OPEN_RE = re.compile(r"^<iframe(?:\s|$)", re.IGNORECASE)
 CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 REQUIRED_PACKAGING_FILES: Tuple[str, ...] = (
@@ -491,6 +496,56 @@ def _git_new_ui_component_paths(root: Path, base_ref: str) -> Tuple[List[Path], 
     return discovered, errors
 
 
+def _find_raw_title_attr_lines(text: str) -> List[Tuple[int, str]]:
+    """Return sorted (lineno, stripped_line) pairs for raw HTML title= attributes in TS/TSX source.
+
+    Avoids false positives on JavaScript/TypeScript local `title` variable declarations and
+    assignments (e.g., `let title = '...'`, `title = '...'`), BibTeX strings, and accessible
+    `<iframe title="...">` elements, while still catching raw HTML/JSX `title=` attributes
+    (including spaced `title = "..."` inside HTML opening tags and multiline tags).
+    """
+    lines = text.splitlines()
+    hits: Dict[int, str] = {}
+
+    def _is_iframe_open_tag(pos: int) -> bool:
+        lt = text.rfind("<", 0, pos)
+        if lt == -1:
+            return False
+        seg = text[lt:pos]
+        return ">" not in seg and IFRAME_TAG_OPEN_RE.match(seg) is not None
+
+    for m in RAW_TITLE_ATTR_RE.finditer(text):
+        pos = m.start()
+        lineno = text.count("\n", 0, pos) + 1
+        stripped = lines[lineno - 1].strip()
+        if stripped.startswith(("//", "*", "/*")):
+            continue
+        line_start = text.rfind("\n", 0, pos) + 1
+        prefix = text[line_start:pos]
+        if JS_VAR_DECL_BEFORE_RE.search(prefix):
+            continue
+        if not prefix.strip() and stripped.endswith(";"):
+            lt = text.rfind("<", 0, pos)
+            if lt == -1 or ">" in text[lt:pos]:
+                continue
+        if _is_iframe_open_tag(pos):
+            continue
+        hits.setdefault(lineno, stripped)
+
+    for m in HTML_TAG_SPACED_TITLE_RE.finditer(text):
+        if m.group(1).lower() == "iframe":
+            continue
+        title_idx = m.group(0).rfind("title")
+        pos = m.start() + title_idx
+        lineno = text.count("\n", 0, pos) + 1
+        stripped = lines[lineno - 1].strip()
+        if stripped.startswith(("//", "*", "/*")):
+            continue
+        hits.setdefault(lineno, stripped)
+
+    return sorted(hits.items())
+
+
 def check_no_raw_title_in_new_ui_components(
     root: Path,
     base_ref: str = "origin/main",
@@ -529,14 +584,11 @@ def check_no_raw_title_in_new_ui_components(
             rel = path.relative_to(root.resolve()).as_posix()
         except ValueError:
             rel = path.as_posix()
-        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith(("//", "*", "/*")):
-                continue
-            if RAW_TITLE_ATTR_RE.search(line):
-                violations.append(
-                    f"{rel}:{lineno}: raw HTML title= attribute in new UI component (use data-tip / data-tip-title): {stripped[:100]}"
-                )
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, stripped in _find_raw_title_attr_lines(text):
+            violations.append(
+                f"{rel}:{lineno}: raw HTML title= attribute in new UI component (use data-tip / data-tip-title): {stripped[:100]}"
+            )
 
     return len(unique_targets), violations
 
