@@ -330,9 +330,20 @@ pub const EMISSIVITY_F32_REF_DEX: f32 = -25.0;
 impl VolumeCube {
     /// Zero-copy-friendly little-endian `f32` byte stream for HTTP binary responses.
     pub fn to_f32_le_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.data.len() * 4);
-        for &v in &self.data {
-            out.extend_from_slice(&v.to_le_bytes());
+        let mut out = vec![0u8; self.data.len() * 4];
+        if self.data.len() >= 65_536 {
+            const CHUNK_F32: usize = 65_536;
+            out.par_chunks_mut(CHUNK_F32 * 4)
+                .zip(self.data.par_chunks(CHUNK_F32))
+                .for_each(|(dst, src)| {
+                    for (d, &v) in dst.chunks_exact_mut(4).zip(src.iter()) {
+                        d.copy_from_slice(&v.to_le_bytes());
+                    }
+                });
+        } else {
+            for (d, &v) in out.chunks_exact_mut(4).zip(self.data.iter()) {
+                d.copy_from_slice(&v.to_le_bytes());
+            }
         }
         out
     }
@@ -348,16 +359,18 @@ impl VolumeCube {
         let max_f64 = if bounds_ok { self.max_val as f64 } else { 1.0 };
         let span = (max_f64 - min_f64).max(1e-300);
         let inv = 254.0 / span;
-        self.data
-            .iter()
-            .map(|&v| {
-                if !v.is_finite() {
-                    0u8
-                } else {
-                    (1.0 + (((v as f64) - min_f64) * inv).clamp(0.0, 254.0)).round() as u8
-                }
-            })
-            .collect()
+        let quant = |&v: &f32| -> u8 {
+            if !v.is_finite() {
+                0u8
+            } else {
+                (1.0 + (((v as f64) - min_f64) * inv).clamp(0.0, 254.0)).round() as u8
+            }
+        };
+        if self.data.len() >= 65_536 {
+            self.data.par_iter().map(quant).collect()
+        } else {
+            self.data.iter().map(quant).collect()
+        }
     }
 
     /// Quantize to `u8` using an explicit [`StretchMode`], returning `(bytes, z1, z2)`.
@@ -1358,10 +1371,15 @@ struct ActiveGasCell {
 
 /// Build a contiguous flat CSR z-slice index `(offsets, indices)` for `cells` over `0..n_slices`,
 /// avoiding `n_slices` separate `Vec` reallocations and improving L1/L2 locality during deposition.
-fn build_z_csr(cells: &[ActiveGasCell], n_slices: usize) -> (Vec<usize>, Vec<usize>) {
+fn build_slice_csr<T>(
+    items: &[T],
+    n_slices: usize,
+    z_range: impl Fn(&T) -> (usize, usize),
+) -> (Vec<usize>, Vec<usize>) {
     let mut offsets = vec![0usize; n_slices + 1];
-    for c in cells {
-        for iz in c.iz0..=c.iz1 {
+    for item in items {
+        let (iz0, iz1) = z_range(item);
+        for iz in iz0..=iz1 {
             offsets[iz + 1] += 1;
         }
     }
@@ -1371,14 +1389,19 @@ fn build_z_csr(cells: &[ActiveGasCell], n_slices: usize) -> (Vec<usize>, Vec<usi
     let total = offsets[n_slices];
     let mut indices = vec![0usize; total];
     let mut cursor = offsets[..n_slices].to_vec();
-    for (idx, c) in cells.iter().enumerate() {
-        for slot in &mut cursor[c.iz0..=c.iz1] {
+    for (idx, item) in items.iter().enumerate() {
+        let (iz0, iz1) = z_range(item);
+        for slot in &mut cursor[iz0..=iz1] {
             let pos = *slot;
             indices[pos] = idx;
             *slot = pos + 1;
         }
     }
     (offsets, indices)
+}
+
+fn build_z_csr(cells: &[ActiveGasCell], n_slices: usize) -> (Vec<usize>, Vec<usize>) {
+    build_slice_csr(cells, n_slices, |c| (c.iz0, c.iz1))
 }
 
 struct ActiveGridCell {
@@ -2550,6 +2573,7 @@ struct ActiveStarParticle {
     gy: f32,
     gz: f32,
     rad_vox: f32,
+    inv_rad_vox: f32,
     l_i: f64,
     l_r: f64,
     l_g: f64,
@@ -2567,6 +2591,7 @@ struct ActiveDustCell {
     gy: f32,
     gz: f32,
     rad_vox: f32,
+    inv_rad_vox: f32,
     /// `kappa_V [kpc^-1] * V_cell [kpc^3]`
     kappa_vol: f64,
     weight_scale: f64,
@@ -2647,6 +2672,7 @@ fn build_stars_and_dust_emitters(
     let n_max = (n - 1) as isize;
 
     // 1. Build stellar emitters: prefer real PartType4 stars; fallback to calibrated gas proxy
+    let mut cached_gas_candidates: Option<Vec<usize>> = None;
     let star_emitters: Vec<ActiveStarParticle> = if let Some(stars) = &snapshot.stars {
         let fallback_hsml = if star_hsml_needs_adaptive_fallback(&stars.hsml_kpc) {
             Some(estimate_adaptive_star_hsml_kpc(
@@ -2687,6 +2713,7 @@ fn build_stars_and_dust_emitters(
                     gy,
                     gz,
                     rad_vox,
+                    inv_rad_vox: 1.0 / rad_vox,
                     l_i,
                     l_r,
                     l_g,
@@ -2707,7 +2734,7 @@ fn build_stars_and_dust_emitters(
             [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
             cull_radius,
         );
-        candidate_ids
+        let emitters = candidate_ids
             .par_iter()
             .filter_map(|&cid| {
                 let x = snapshot.x_kpc[cid] as f64;
@@ -2764,6 +2791,7 @@ fn build_stars_and_dust_emitters(
                     gy,
                     gz,
                     rad_vox,
+                    inv_rad_vox: 1.0 / rad_vox,
                     l_i,
                     l_r,
                     l_g,
@@ -2776,16 +2804,21 @@ fn build_stars_and_dust_emitters(
                     iz1: ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
                 })
             })
-            .collect()
+            .collect();
+        cached_gas_candidates = Some(candidate_ids);
+        emitters
     };
 
     // 2. Build SKIRT physical 3D dust cells: kappa_V = 2.41 * n_H * (Z_mass / 0.02) [kpc^-1]
     //    for cold/star-forming ISM (T < 8000 K or n_H > 0.13 cm^-3).
-    let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + index.max_hsml_kpc * 2.5;
-    let gas_candidates = index.within_radius(
-        [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
-        cull_radius,
-    );
+    //    Reuse the KD-tree radius query when already executed for the gas-proxy stars above.
+    let gas_candidates = cached_gas_candidates.unwrap_or_else(|| {
+        let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + index.max_hsml_kpc * 2.5;
+        index.within_radius(
+            [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
+            cull_radius,
+        )
+    });
     let dust_cells: Vec<ActiveDustCell> = gas_candidates
         .par_iter()
         .filter_map(|&cid| {
@@ -2829,6 +2862,7 @@ fn build_stars_and_dust_emitters(
                 gy,
                 gz,
                 rad_vox,
+                inv_rad_vox: 1.0 / rad_vox,
                 kappa_vol: kappa_v * vol,
                 weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
                 ix0: (gx - rad_vox).floor().max(0.0) as usize,
@@ -2849,9 +2883,9 @@ fn deposit_stars_gri_slab_into(
     iz: usize,
     n: usize,
     star_emitters: &[ActiveStarParticle],
-    star_z_buckets: &[Vec<usize>],
+    star_bucket: &[usize],
     dust_cells: &[ActiveDustCell],
-    dust_z_buckets: &[Vec<usize>],
+    dust_bucket: &[usize],
     i_slab: &mut [f64],
     r_slab: &mut [f64],
     g_slab: &mut [f64],
@@ -2864,9 +2898,9 @@ fn deposit_stars_gri_slab_into(
     let fz = iz as f32 + 0.5;
     let mut qx2_buf = [0.0_f32; 36];
 
-    for &a_idx in &star_z_buckets[iz] {
+    for &a_idx in star_bucket {
         let c = &star_emitters[a_idx];
-        let inv_r = 1.0 / c.rad_vox;
+        let inv_r = c.inv_rad_vox;
         let qz = (fz - c.gz) * inv_r;
         let qz2 = qz * qz;
         if qz2 >= 1.0 {
@@ -2905,9 +2939,9 @@ fn deposit_stars_gri_slab_into(
         }
     }
 
-    for &a_idx in &dust_z_buckets[iz] {
+    for &a_idx in dust_bucket {
         let c = &dust_cells[a_idx];
-        let inv_r = 1.0 / c.rad_vox;
+        let inv_r = c.inv_rad_vox;
         let qz = (fz - c.gz) * inv_r;
         let qz2 = qz * qz;
         if qz2 >= 1.0 {
@@ -2969,18 +3003,8 @@ fn deposit_stars_gri_level_quantized_with_minmax(
         build_stars_and_dust_emitters(snapshot, index, center_kpc, hw, full_half_width_kpc, n);
     let active_cells_used = star_emitters.len() + dust_cells.len();
 
-    let mut star_z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in star_emitters.iter().enumerate() {
-        for bucket in &mut star_z_buckets[c.iz0..=c.iz1] {
-            bucket.push(idx);
-        }
-    }
-    let mut dust_z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in dust_cells.iter().enumerate() {
-        for bucket in &mut dust_z_buckets[c.iz0..=c.iz1] {
-            bucket.push(idx);
-        }
-    }
+    let (star_offsets, star_indices) = build_slice_csr(&star_emitters, n, |c| (c.iz0, c.iz1));
+    let (dust_offsets, dust_indices) = build_slice_csr(&dust_cells, n, |c| (c.iz0, c.iz1));
 
     let half_n = 0.5 * n as f64;
     let taper_cfg = RadialTaper::new(half_n);
@@ -3006,9 +3030,9 @@ fn deposit_stars_gri_level_quantized_with_minmax(
                     iz,
                     n,
                     &star_emitters,
-                    &star_z_buckets,
+                    &star_indices[star_offsets[iz]..star_offsets[iz + 1]],
                     &dust_cells,
-                    &dust_z_buckets,
+                    &dust_indices[dust_offsets[iz]..dust_offsets[iz + 1]],
                     i_slab,
                     r_slab,
                     g_slab,
@@ -3173,18 +3197,8 @@ fn deposit_stars_gri_level(
         build_stars_and_dust_emitters(snapshot, index, center_kpc, hw, full_half_width_kpc, n);
     let active_cells_used = star_emitters.len() + dust_cells.len();
 
-    let mut star_z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in star_emitters.iter().enumerate() {
-        for bucket in &mut star_z_buckets[c.iz0..=c.iz1] {
-            bucket.push(idx);
-        }
-    }
-    let mut dust_z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in dust_cells.iter().enumerate() {
-        for bucket in &mut dust_z_buckets[c.iz0..=c.iz1] {
-            bucket.push(idx);
-        }
-    }
+    let (star_offsets, star_indices) = build_slice_csr(&star_emitters, n, |c| (c.iz0, c.iz1));
+    let (dust_offsets, dust_indices) = build_slice_csr(&dust_cells, n, |c| (c.iz0, c.iz1));
 
     let half_n = 0.5 * n as f64;
     let taper_cfg = RadialTaper::new(half_n);
@@ -3210,9 +3224,9 @@ fn deposit_stars_gri_level(
                     iz,
                     n,
                     &star_emitters,
-                    &star_z_buckets,
+                    &star_indices[star_offsets[iz]..star_offsets[iz + 1]],
                     &dust_cells,
-                    &dust_z_buckets,
+                    &dust_indices[dust_offsets[iz]..dust_offsets[iz + 1]],
                     i_slab,
                     r_slab,
                     g_slab,
@@ -5585,6 +5599,70 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn volume_cube_parallel_quantize_and_le_bytes_exact_parity() {
+        let n = 48usize; // 110,592 voxels >= 65,536 parallel threshold
+        let data: Vec<f32> = (0..(n * n * n))
+            .map(|i| {
+                if i % 13 == 0 {
+                    f32::NAN
+                } else {
+                    -5.0 + 7.5 * ((i % 2048) as f32 / 2047.0)
+                }
+            })
+            .collect();
+        let cube = VolumeCube {
+            field: VolumeField::NH,
+            units: "log10(cm^-3)".to_string(),
+            resolution: n,
+            half_width_kpc: 150.0,
+            center_kpc: [0.0, 0.0, 0.0],
+            min_val: -5.0,
+            max_val: 2.5,
+            data: data.clone(),
+            active_cells_used: 0,
+            uvb_warning: None,
+            elapsed_ms: 0.0,
+        };
+
+        // Serial reference for to_u8_quantized
+        let inv = 254.0 / (2.5_f64 - (-5.0_f64));
+        let expected_u8: Vec<u8> = data
+            .iter()
+            .map(|&v| {
+                if !v.is_finite() {
+                    0u8
+                } else {
+                    (1.0 + (((v as f64) - (-5.0_f64)) * inv).clamp(0.0, 254.0)).round() as u8
+                }
+            })
+            .collect();
+        assert_eq!(cube.to_u8_quantized(), expected_u8);
+
+        // Serial reference for to_f32_le_bytes
+        let mut expected_le = Vec::with_capacity(data.len() * 4);
+        for &v in &data {
+            expected_le.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(cube.to_f32_le_bytes(), expected_le);
+    }
+
+    #[test]
+    fn stars_gri_flat_csr_matches_vec_buckets_exact() {
+        let ranges = [(0usize, 3usize), (2, 7), (0, 0), (5, 7), (1, 4)];
+        let n_slices = 8usize;
+        let (offsets, indices) = build_slice_csr(&ranges, n_slices, |&(a, b)| (a, b));
+        let mut expected: Vec<Vec<usize>> = vec![Vec::new(); n_slices];
+        for (idx, &(a, b)) in ranges.iter().enumerate() {
+            for bucket in &mut expected[a..=b] {
+                bucket.push(idx);
+            }
+        }
+        for iz in 0..n_slices {
+            assert_eq!(&indices[offsets[iz]..offsets[iz + 1]], &expected[iz][..]);
         }
     }
 }
