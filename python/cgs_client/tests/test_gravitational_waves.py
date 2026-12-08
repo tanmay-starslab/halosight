@@ -173,7 +173,7 @@ class TestPetersCoalescenceTime:
 
 
 # ---------------------------------------------------------------------------
-# Sky-averaged quadrupole strain amplitude h0
+# Face-on quadrupole strain amplitude h0
 # ---------------------------------------------------------------------------
 
 

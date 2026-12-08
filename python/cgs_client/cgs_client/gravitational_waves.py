@@ -10,7 +10,7 @@ without requiring ``astropy`` or ``scipy``:
   :math:`f_{\\mathrm{ISCO,obs}} = c^3 / [6^{3/2} \\pi G M_{\\mathrm{tot}} (1 + z)]`.
 - **Circular binary coalescence timescale** (Peters 1964, Eq. 5.10):
   :math:`\\tau_{\\mathrm{gw}} = \\frac{5}{256} \\frac{c^5 a_0^4}{G^3 m_1 m_2 (m_1 + m_2)}`.
-- **Sky-averaged quadrupole strain amplitude** (Maggiore 2008, Eq. 4.3;
+- **Face-on quadrupole strain amplitude** (Maggiore 2008, Eq. 4.3;
   Cutler & Flanagan 1994):
   :math:`h_0 = \\frac{4}{d_L} (G \\mathcal{M}_{c,z} / c^2)^{5/3} (\\pi f_{\\mathrm{gw}} / c)^{2/3}`.
 - **Circular binary quadrupole GW luminosity** (Peters 1964, Eq. 5.4):
@@ -244,11 +244,12 @@ def gw_characteristic_strain_h0(
     *,
     redshift: float = 0.0,
 ) -> float:
-    """Sky-averaged quadrupole gravitational-wave strain amplitude :math:`h_0`.
+    """Face-on quadrupole gravitational-wave strain amplitude :math:`h_0`.
 
     Computes the leading-order inspiral quadrupole strain amplitude for a
-    compact binary with source-frame chirp mass :math:`\\mathcal{M}_c` at
-    luminosity distance :math:`d_L` and redshift :math:`z`:
+    face-on (:math:`\\iota = 0`) compact binary with source-frame chirp mass
+    :math:`\\mathcal{M}_c` at luminosity distance :math:`d_L` and redshift
+    :math:`z` (Maggiore 2008, Eq. 4.3):
 
     .. math::
         h_0 = \\frac{4}{d_L}
@@ -257,7 +258,9 @@ def gw_characteristic_strain_h0(
 
     where :math:`\\mathcal{M}_{c,z} = (1 + z) \\mathcal{M}_c` is the
     detector-frame (redshifted) chirp mass and :math:`f_{\\mathrm{gw}}` is the
-    observed gravitational-wave frequency.
+    observed gravitational-wave frequency. For orientation- and cycle-averaged
+    RMS strain of randomly inclined binaries, scale :math:`h_0` by
+    :math:`\\sqrt{2/5}` (yielding prefactor :math:`\\sqrt{32/5}` instead of 4).
 
     Parameters
     ----------
@@ -274,7 +277,7 @@ def gw_characteristic_strain_h0(
     Returns
     -------
     float
-        Dimensionless quadrupole strain amplitude :math:`h_0`.
+        Dimensionless face-on quadrupole strain amplitude :math:`h_0`.
     """
     mc = _validate_positive(chirp_mass_msun_val, "chirp_mass_msun_val")
     f_gw = _validate_positive(freq_gw_hz, "freq_gw_hz")
