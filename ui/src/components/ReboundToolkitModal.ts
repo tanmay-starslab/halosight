@@ -21,6 +21,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type ReboundIntegrator = 'whfast' | 'velocity_verlet';
 export type ReboundEngineMode = 'auto' | 'upstream' | 'preview';
 export type ReboundPresetId =
@@ -495,6 +496,8 @@ function ensureStyles(): void {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 24px;
+  min-width: 24px;
   height: 30px;
   padding: 0 11px;
   border-radius: 7px;
@@ -555,6 +558,7 @@ function ensureStyles(): void {
   color: var(--text-primary, #f4f5f7);
 }
 .rebound-tk-select {
+  min-height: 24px;
   height: 32px;
   padding: 0 8px;
   border-radius: 7px;
@@ -612,6 +616,8 @@ function ensureStyles(): void {
   padding-bottom: 6px;
 }
 .rebound-tk-tab {
+  min-height: 24px;
+  min-width: 24px;
   padding: 5px 12px;
   border-radius: 7px;
   border: 1px solid transparent;
@@ -738,6 +744,49 @@ function ensureStyles(): void {
 .rebound-tk-btn.install {
   border-color: rgba(56, 189, 248, 0.45);
   color: #7dd3fc;
+}
+[data-theme="light"] .rebound-tk-card {
+  background: #f8fafc;
+  color: #0f172a;
+  border-color: #cbd5e1;
+}
+[data-theme="light"] .rebound-tk-btn,
+[data-theme="light"] .rebound-tk-select {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: #94a3b8;
+}
+[data-theme="light"] .rebound-tk-kpi,
+[data-theme="light"] .rebound-tk-plot-box,
+[data-theme="light"] .rebound-tk-pre {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: #cbd5e1;
+}
+[data-theme="light"] .rebound-tk-tab {
+  color: #334155;
+}
+[data-theme="light"] .rebound-tk-tab[aria-selected="true"] {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
+}
+[data-theme="light"] .rebound-tk-banner.error {
+  background: #fee2e2;
+  border-color: #f87171;
+  color: #991b1b;
+}
+[data-theme="light"] .rebound-tk-banner.warn {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #78350f;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rebound-tk-btn,
+  .rebound-tk-tab {
+    transition: none;
+    animation: none;
+  }
 }
 `;
   document.head.appendChild(style);
@@ -884,16 +933,16 @@ export class ReboundToolkitModal {
           <div class="rebound-tk-header-left">
             <h2 id="rebound-tk-heading" class="rebound-tk-title">REBOUND Symplectic N-Body Studio</h2>
             <span class="rebound-tk-badge" data-slot="engine">Analytical Preview</span>
-            <button type="button" class="rebound-tk-btn install" data-action="install-env" hidden>Install Managed Env (dyn)</button>
+            <button type="button" class="rebound-tk-btn install" data-cursor="pointer" data-action="install-env" hidden>Install Managed Env (dyn)</button>
             <span class="rebound-tk-status" data-slot="status" aria-live="polite">Ready</span>
           </div>
           <div class="rebound-tk-actions">
-            <button type="button" class="rebound-tk-btn" data-action="export-csv">Export CSV</button>
-            <button type="button" class="rebound-tk-btn" data-action="export-json">Export JSON</button>
-            <button type="button" class="rebound-tk-btn" data-action="export-py">Export run_rebound.py</button>
-            <button type="button" class="rebound-tk-btn" data-action="copy-bibtex">Copy BibTeX</button>
-            <button type="button" class="rebound-tk-btn" data-action="popout">Pop Out</button>
-            <button type="button" class="rebound-tk-btn" data-action="close" aria-label="Close REBOUND Studio">${iconSvg('close', 14)} Close</button>
+            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="export-csv">Export CSV</button>
+            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="export-json">Export JSON</button>
+            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="export-py">Export run_rebound.py</button>
+            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="copy-bibtex">Copy BibTeX</button>
+            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="popout">Pop Out</button>
+            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="close" aria-label="Close REBOUND Studio">${iconSvg('close', 14)} Close</button>
           </div>
         </header>
 
@@ -901,7 +950,7 @@ export class ReboundToolkitModal {
           <aside class="rebound-tk-sidebar" aria-label="N-Body Simulation Parameters">
             <div class="rebound-tk-field">
               <label for="rebound-engine-select" class="rebound-tk-label-row">Execution Engine</label>
-              <select id="rebound-engine-select" class="rebound-tk-select" data-ctrl="engine_mode">
+              <select id="rebound-engine-select" class="rebound-tk-select" data-cursor="pointer" data-ctrl="engine_mode">
                 <option value="auto">Auto (Upstream REBOUND if installed)</option>
                 <option value="upstream">Upstream REBOUND (managed dyn env)</option>
                 <option value="preview">Analytical Preview (Native Rust)</option>
@@ -910,7 +959,7 @@ export class ReboundToolkitModal {
 
             <div class="rebound-tk-field">
               <label for="rebound-preset-select" class="rebound-tk-label-row">Astrophysical System</label>
-              <select id="rebound-preset-select" class="rebound-tk-select" data-ctrl="preset">
+              <select id="rebound-preset-select" class="rebound-tk-select" data-cursor="pointer" data-ctrl="preset">
                 <option value="exoplanet_resonant">Resonant Exoplanets (1:2:4)</option>
                 <option value="kozai_lidov_triple">Hierarchical Triple (Kozai-Lidov)</option>
                 <option value="binary_smbh_disk">Binary SMBH &amp; Circumbinary Disk</option>
@@ -922,15 +971,15 @@ export class ReboundToolkitModal {
               <label class="rebound-tk-label-row" for="rebound-ic-upload">Custom N-Body Initial Conditions</label>
               <div class="rebound-tk-upload-row">
                 <input id="rebound-ic-upload" type="file" accept=".csv,.tsv,.txt,.json" hidden data-ctrl="ic_file" />
-                <button type="button" class="rebound-tk-btn" data-action="upload-ic">Upload CSV/JSON</button>
-                <button type="button" class="rebound-tk-btn" data-action="clear-ic" hidden>Use Preset</button>
+                <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="upload-ic">Upload CSV/JSON</button>
+                <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="clear-ic" hidden>Use Preset</button>
               </div>
               <div class="rebound-tk-upload-meta" data-slot="upload-meta">Columns: name, mass, x, y, z, vx, vy, vz (or a, e, inc_deg)</div>
             </div>
 
             <div class="rebound-tk-field">
               <label for="rebound-integrator-select" class="rebound-tk-label-row">Symplectic Integrator</label>
-              <select id="rebound-integrator-select" class="rebound-tk-select" data-ctrl="integrator">
+              <select id="rebound-integrator-select" class="rebound-tk-select" data-cursor="pointer" data-ctrl="integrator">
                 <option value="whfast">WHFast (Wisdom-Holman Jacobi DKD)</option>
                 <option value="velocity_verlet">Velocity-Verlet (Cartesian Leapfrog)</option>
               </select>
@@ -938,7 +987,7 @@ export class ReboundToolkitModal {
 
             <div class="rebound-tk-field">
               <label for="rebound-tracked-select" class="rebound-tk-label-row">Tracked Secular Body</label>
-              <select id="rebound-tracked-select" class="rebound-tk-select" data-ctrl="tracked_body_index">
+              <select id="rebound-tracked-select" class="rebound-tk-select" data-cursor="pointer" data-ctrl="tracked_body_index">
                 <option value="">Preset Default</option>
               </select>
             </div>
@@ -948,7 +997,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-tend">Integration Span</label>
                 <span class="rebound-tk-val" data-val="t_end">40.0</span>
               </div>
-              <input id="rebound-tend" class="rebound-tk-range" type="range" min="1" max="5000" step="1" value="40" data-ctrl="t_end" />
+              <input id="rebound-tend" class="rebound-tk-range" type="range" data-cursor="pointer" min="1" max="5000" step="1" value="40" data-ctrl="t_end" />
             </div>
 
             <div class="rebound-tk-field">
@@ -956,7 +1005,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-dt">Symplectic Timestep (dt)</label>
                 <span class="rebound-tk-val" data-val="dt">0.010</span>
               </div>
-              <input id="rebound-dt" class="rebound-tk-range" type="range" min="0.001" max="2.0" step="0.001" value="0.01" data-ctrl="dt" />
+              <input id="rebound-dt" class="rebound-tk-range" type="range" data-cursor="pointer" min="0.001" max="2.0" step="0.001" value="0.01" data-ctrl="dt" />
             </div>
 
             <div class="rebound-tk-field">
@@ -964,7 +1013,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-inc">Perturber Inclination (deg)</label>
                 <span class="rebound-tk-val" data-val="perturber_inclination_deg">2.5</span>
               </div>
-              <input id="rebound-inc" class="rebound-tk-range" type="range" min="0" max="180" step="0.01" value="2.5" data-ctrl="perturber_inclination_deg" />
+              <input id="rebound-inc" class="rebound-tk-range" type="range" data-cursor="pointer" min="0" max="180" step="0.01" value="2.5" data-ctrl="perturber_inclination_deg" />
             </div>
 
             <div class="rebound-tk-field">
@@ -972,7 +1021,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-ecc">Perturber Eccentricity</label>
                 <span class="rebound-tk-val" data-val="perturber_eccentricity">0.05</span>
               </div>
-              <input id="rebound-ecc" class="rebound-tk-range" type="range" min="0" max="0.95" step="0.001" value="0.05" data-ctrl="perturber_eccentricity" />
+              <input id="rebound-ecc" class="rebound-tk-range" type="range" data-cursor="pointer" min="0" max="0.95" step="0.001" value="0.05" data-ctrl="perturber_eccentricity" />
             </div>
 
             <div class="rebound-tk-field">
@@ -980,7 +1029,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-mass-scale">Companion Mass Scale</label>
                 <span class="rebound-tk-val" data-val="mass_ratio_scale">1.00</span>
               </div>
-              <input id="rebound-mass-scale" class="rebound-tk-range" type="range" min="0.2" max="5.0" step="0.1" value="1.0" data-ctrl="mass_ratio_scale" />
+              <input id="rebound-mass-scale" class="rebound-tk-range" type="range" data-cursor="pointer" min="0.2" max="5.0" step="0.1" value="1.0" data-ctrl="mass_ratio_scale" />
             </div>
 
             <div class="rebound-tk-field">
@@ -988,11 +1037,11 @@ export class ReboundToolkitModal {
                 <label for="rebound-softening">Plummer Softening</label>
                 <span class="rebound-tk-val" data-val="softening">0.000</span>
               </div>
-              <input id="rebound-softening" class="rebound-tk-range" type="range" min="0" max="0.1" step="0.002" value="0" data-ctrl="softening" />
+              <input id="rebound-softening" class="rebound-tk-range" type="range" data-cursor="pointer" min="0" max="0.1" step="0.002" value="0" data-ctrl="softening" />
             </div>
 
-            <label class="rebound-tk-check-row" for="rebound-megno-toggle">
-              <input id="rebound-megno-toggle" class="rebound-tk-check" type="checkbox" checked data-ctrl="enable_megno" />
+            <label class="rebound-tk-check-row" data-cursor="pointer" for="rebound-megno-toggle">
+              <input id="rebound-megno-toggle" class="rebound-tk-check" type="checkbox" data-cursor="pointer" checked data-ctrl="enable_megno" />
               <span>Integrate Variational MEGNO Chaos Indicator</span>
             </label>
           </aside>
@@ -1003,18 +1052,18 @@ export class ReboundToolkitModal {
             <div class="rebound-tk-kpi-grid" data-slot="kpis"></div>
 
             <div class="rebound-tk-tablist" role="tablist" aria-label="REBOUND Studio Views">
-              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-orbits" aria-selected="true" tabindex="0" aria-controls="rebound-panel-orbits" data-tab="orbits">Orbits &amp; Elements</button>
-              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-conservation" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-conservation" data-tab="conservation">Conservation &amp; MEGNO</button>
-              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-export" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-export" data-tab="export">Python &amp; BibTeX</button>
+              <button type="button" class="rebound-tk-tab" data-cursor="pointer" role="tab" id="rebound-tab-orbits" aria-selected="true" tabindex="0" aria-controls="rebound-panel-orbits" data-tab="orbits">Orbits &amp; Elements</button>
+              <button type="button" class="rebound-tk-tab" data-cursor="pointer" role="tab" id="rebound-tab-conservation" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-conservation" data-tab="conservation">Conservation &amp; MEGNO</button>
+              <button type="button" class="rebound-tk-tab" data-cursor="pointer" role="tab" id="rebound-tab-export" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-export" data-tab="export">Python &amp; BibTeX</button>
             </div>
 
             <div id="rebound-panel-orbits" class="rebound-tk-panel active" role="tabpanel" aria-labelledby="rebound-tab-orbits">
               <div class="rebound-tk-plots">
                 <div class="rebound-tk-plot-box">
-                  <canvas role="img" class="rebound-tk-canvas" data-canvas="orbit" aria-label="Orbital Plane Trajectory Plot"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-cursor="crosshair" data-canvas="orbit" aria-label="Orbital Plane Trajectory Plot"></canvas>
                 </div>
                 <div class="rebound-tk-plot-box">
-                  <canvas role="img" class="rebound-tk-canvas" data-canvas="elements" aria-label="Eccentricity and Inclination Time Series"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-cursor="crosshair" data-canvas="elements" aria-label="Eccentricity and Inclination Time Series"></canvas>
                 </div>
               </div>
               <div class="rebound-tk-table-wrap">
@@ -1039,10 +1088,10 @@ export class ReboundToolkitModal {
             <div id="rebound-panel-conservation" class="rebound-tk-panel" role="tabpanel" aria-labelledby="rebound-tab-conservation">
               <div class="rebound-tk-plots">
                 <div class="rebound-tk-plot-box">
-                  <canvas role="img" class="rebound-tk-canvas" data-canvas="energy" aria-label="Relative Energy and Angular Momentum Conservation"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-cursor="crosshair" data-canvas="energy" aria-label="Relative Energy and Angular Momentum Conservation"></canvas>
                 </div>
                 <div class="rebound-tk-plot-box">
-                  <canvas role="img" class="rebound-tk-canvas" data-canvas="megno" aria-label="MEGNO Chaos Indicator Time Series"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-cursor="crosshair" data-canvas="megno" aria-label="MEGNO Chaos Indicator Time Series"></canvas>
                 </div>
               </div>
             </div>
@@ -1072,6 +1121,40 @@ export class ReboundToolkitModal {
     this.elemTableBody = this.el.querySelector('[data-slot="elem-table"]')!;
     this.pyPre = this.el.querySelector('[data-slot="py-preview"]')!;
     this.bibPre = this.el.querySelector('[data-slot="bib-preview"]')!;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading REBOUND symplectic integration KPIs',
+      cards: [
+        { titleWidth: 42, lineWidths: [76, 58], compact: true },
+        { titleWidth: 38, lineWidths: [70, 52], compact: true },
+      ],
+    })}</div>`;
+    this.elemTableBody.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
+      label: 'Loading REBOUND osculating orbital elements table',
+      widths: [78, 64, 72],
+      compact: true,
+    })}</td></tr>`;
+    this.pyPre.innerHTML = renderSkeletonLines({
+      label: 'Loading REBOUND Python integration script',
+      widths: [56, 84, 72, 64],
+      includeTitle: true,
+      compact: true,
+    });
+    this.bibPre.innerHTML = renderSkeletonLines({
+      label: 'Loading REBOUND BibTeX citations',
+      widths: [48, 78, 66],
+      compact: true,
+    });
+  }
+
+  private clearColdSkeletons(): void {
+    this.kpiEl.innerHTML = '';
+    this.elemTableBody.innerHTML = '';
+    this.pyPre.textContent = 'REBOUND Python export unavailable.';
+    this.bibPre.textContent = 'REBOUND BibTeX unavailable.';
   }
 
   private bindEvents(): void {
@@ -1442,9 +1525,7 @@ export class ReboundToolkitModal {
     this.showErrorBanner(message);
     this.warningsEl.textContent = '';
     this.warningsEl.classList.remove('visible');
-    this.kpiEl.innerHTML = '';
-    this.elemTableBody.innerHTML = '';
-    this.pyPre.textContent = '';
+    this.clearColdSkeletons();
     const theme = getPlotTheme();
     for (const canvas of [this.orbitCanvas, this.elemCanvas, this.energyCanvas, this.megnoCanvas]) {
       const prep = prepCanvas(canvas);
@@ -1464,6 +1545,9 @@ export class ReboundToolkitModal {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.statusEl.textContent = 'Integrating...';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/rebound/run`, {
