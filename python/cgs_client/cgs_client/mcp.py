@@ -1630,6 +1630,7 @@ def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
 EXECUTABLE_TOOL_NAMES = frozenset(
     {
         "raycast",
+        "hosted_raycast",
         "voigt_fit",
         "tng_spectra",
         "field_map",
@@ -1647,6 +1648,7 @@ EXECUTABLE_TOOL_NAMES = frozenset(
         "export_fits_cube",
         "spectrum_export",
         "envs_status",
+        "backends_status",
         "envs_action",
         "labs_list",
         "labs_run",

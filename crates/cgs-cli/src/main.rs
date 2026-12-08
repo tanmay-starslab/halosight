@@ -10290,7 +10290,7 @@ mod tests {
             "Expected halosight/ branding, got {}",
             manifest.server
         );
-        assert_eq!(manifest.tools.len(), 25);
+        assert_eq!(manifest.tools.len(), 27);
         for tool in &manifest.tools {
             let props = tool
                 .input_schema
