@@ -78,8 +78,10 @@ fn assert_bibtex_balanced_and_clean(bib: &str, label: &str) {
 fn fits_2d_3d_and_spectrum_writers_never_leak_infinities_or_dimensionless_bunit() {
     // 1. write_fits_2d maps ±Inf to canonical FITS IEEE NaN (never ±Inf)
     let data_2d = vec![1.0_f32, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    let mut meta = FitsWcsMetadata::default();
-    meta.bunit = "Dimensionless".to_string();
+    let meta = FitsWcsMetadata {
+        bunit: "Dimensionless".to_string(),
+        ..FitsWcsMetadata::default()
+    };
     let bytes_2d = write_fits_2d(&data_2d, 2, 2, &meta).expect("write_fits_2d");
     assert_eq!(bytes_2d.len() % FITS_BLOCK_BYTES, 0);
     let (summary_2d, pixels_2d) = read_fits_f32_pixels(&bytes_2d).expect("read_fits_f32_pixels 2D");
