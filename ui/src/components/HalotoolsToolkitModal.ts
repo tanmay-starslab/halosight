@@ -9,6 +9,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -337,6 +338,8 @@ function injectStyles(): void {
   gap: 8px;
 }
 .ht-btn {
+  min-height: 24px;
+  min-width: 24px;
   padding: 6px 12px;
   font-size: 12px;
   font-weight: 500;
@@ -416,6 +419,8 @@ function injectStyles(): void {
 .ht-input,
 .ht-select {
   width: 100%;
+  min-height: 24px;
+  min-width: 24px;
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-strong);
@@ -425,7 +430,9 @@ function injectStyles(): void {
 }
 .ht-range {
   width: 100%;
+  min-height: 24px;
   accent-color: var(--accent-primary, #0ea5e9);
+  cursor: pointer;
 }
 .ht-main {
   display: flex;
@@ -473,6 +480,8 @@ function injectStyles(): void {
   background: var(--bg-surface);
 }
 .ht-tab {
+  min-height: 24px;
+  min-width: 24px;
   padding: 6px 12px;
   font-size: 12px;
   font-weight: 500;
@@ -574,8 +583,24 @@ function injectStyles(): void {
   color: #b91c1c;
   background: rgba(239, 68, 68, 0.08);
 }
+[data-theme="light"] .ht-pre {
+  background: var(--bg-surface-2, #f4f4f0);
+  color: var(--text-primary, #111318);
+}
+[data-theme="light"] .ht-canvas {
+  background: var(--bg-canvas, #f8fafc);
+}
 .ht-error.visible {
   display: block;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ht-btn,
+  .ht-tab,
+  .ht-select,
+  .ht-range {
+    transition: none;
+    animation: none;
+  }
 }
 `;
   document.head.appendChild(style);
@@ -722,15 +747,15 @@ export class HalotoolsToolkitModal {
             <h2 class="ht-title" id="ht-modal-title">halotools / halomod HOD Studio</h2>
             <span class="ht-subtitle">Zheng+07 5-Parameter HOD, 1h+2h P<sub>gg</sub>(k), and w<sub>p</sub>(r<sub>p</sub>)</span>
             <span class="ht-badge" id="ht-engine-badge" aria-live="polite">Analytical Preview</span>
-            <button type="button" class="ht-btn" id="ht-install-env-btn" style="display:none;">Install Managed Env (dyn)</button>
-            <button type="button" class="ht-btn" id="ht-run-upstream-btn" style="display:none;">Run Upstream</button>
+            <button type="button" class="ht-btn" data-cursor="pointer" id="ht-install-env-btn" style="display:none;">Install Managed Env (dyn)</button>
+            <button type="button" class="ht-btn" data-cursor="pointer" id="ht-run-upstream-btn" style="display:none;">Run Upstream</button>
           </div>
           <div class="ht-header-actions">
-            <button type="button" class="ht-btn" id="ht-export-csv-btn">Export CSV</button>
-            <button type="button" class="ht-btn" id="ht-export-json-btn">Export JSON</button>
-            <button type="button" class="ht-btn" id="ht-popout-btn" aria-label="Pop out halotools studio in new window">Pop Out</button>
-            <button type="button" class="ht-btn primary" id="ht-run-btn">Run Model</button>
-            <button type="button" class="ht-btn" id="ht-close-btn" aria-label="Close halotools studio">Close</button>
+            <button type="button" class="ht-btn" data-cursor="pointer" id="ht-export-csv-btn">Export CSV</button>
+            <button type="button" class="ht-btn" data-cursor="pointer" id="ht-export-json-btn">Export JSON</button>
+            <button type="button" class="ht-btn" data-cursor="pointer" id="ht-popout-btn" aria-label="Pop out halotools studio in new window">Pop Out</button>
+            <button type="button" class="ht-btn primary" data-cursor="pointer" id="ht-run-btn">Run Model</button>
+            <button type="button" class="ht-btn" data-cursor="pointer" id="ht-close-btn" aria-label="Close halotools studio">Close</button>
           </div>
         </div>
         <div class="ht-body">
@@ -739,13 +764,13 @@ export class HalotoolsToolkitModal {
               <h3 class="ht-section-title">Survey Preset</h3>
               <div class="ht-field">
                 <label class="ht-label" for="ht-preset-select">Literature HOD Fit</label>
-                <select class="ht-select" id="ht-preset-select">
+                <select class="ht-select" data-cursor="pointer" id="ht-preset-select">
                   ${HOD_PRESETS.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join('')}
                 </select>
               </div>
               <div class="ht-field">
                 <label class="ht-label" for="ht-hmf-select">Halo Mass Function &amp; Bias</label>
-                <select class="ht-select" id="ht-hmf-select">
+                <select class="ht-select" data-cursor="pointer" id="ht-hmf-select">
                   <option value="tinker10">Tinker et al. (2008 / 2010)</option>
                   <option value="sheth_tormen">Sheth &amp; Tormen (1999 / 2001)</option>
                 </select>
@@ -759,7 +784,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-log-m-min">log<sub>10</sub>(M<sub>min</sub> / h<sup>-1</sup> M<sub>&#9737;</sub>)</label>
                   <span class="ht-val" id="ht-log-m-min-val">12.78</span>
                 </div>
-                <input class="ht-range" id="ht-log-m-min" type="range" min="10.5" max="14.5" step="0.02" value="12.78" />
+                <input class="ht-range" data-cursor="pointer" id="ht-log-m-min" type="range" min="10.5" max="14.5" step="0.02" value="12.78" />
               </div>
 
               <div class="ht-field">
@@ -767,7 +792,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-sigma-log-m">&sigma;<sub>log M</sub></label>
                   <span class="ht-val" id="ht-sigma-log-m-val">0.68</span>
                 </div>
-                <input class="ht-range" id="ht-sigma-log-m" type="range" min="0.05" max="1.50" step="0.01" value="0.68" />
+                <input class="ht-range" data-cursor="pointer" id="ht-sigma-log-m" type="range" min="0.05" max="1.50" step="0.01" value="0.68" />
               </div>
 
               <div class="ht-field">
@@ -775,7 +800,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-log-m0">log<sub>10</sub>(M<sub>0</sub> / h<sup>-1</sup> M<sub>&#9737;</sub>)</label>
                   <span class="ht-val" id="ht-log-m0-val">12.71</span>
                 </div>
-                <input class="ht-range" id="ht-log-m0" type="range" min="10.0" max="14.8" step="0.02" value="12.71" />
+                <input class="ht-range" data-cursor="pointer" id="ht-log-m0" type="range" min="10.0" max="14.8" step="0.02" value="12.71" />
               </div>
 
               <div class="ht-field">
@@ -783,7 +808,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-log-m1">log<sub>10</sub>(M<sub>1</sub> / h<sup>-1</sup> M<sub>&#9737;</sub>)</label>
                   <span class="ht-val" id="ht-log-m1-val">13.76</span>
                 </div>
-                <input class="ht-range" id="ht-log-m1" type="range" min="11.5" max="15.5" step="0.02" value="13.76" />
+                <input class="ht-range" data-cursor="pointer" id="ht-log-m1" type="range" min="11.5" max="15.5" step="0.02" value="13.76" />
               </div>
 
               <div class="ht-field">
@@ -791,12 +816,12 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-alpha">Satellite Slope &alpha;</label>
                   <span class="ht-val" id="ht-alpha-val">1.15</span>
                 </div>
-                <input class="ht-range" id="ht-alpha" type="range" min="0.40" max="1.80" step="0.01" value="1.15" />
+                <input class="ht-range" data-cursor="pointer" id="ht-alpha" type="range" min="0.40" max="1.80" step="0.01" value="1.15" />
               </div>
 
               <div class="ht-field">
-                <label class="ht-label" for="ht-modulate-cen">
-                  <input type="checkbox" id="ht-modulate-cen" checked />
+                <label class="ht-label" data-cursor="pointer" for="ht-modulate-cen">
+                  <input type="checkbox" data-cursor="pointer" id="ht-modulate-cen" checked />
                   Modulate &lt;N<sub>sat</sub>&gt; by &lt;N<sub>cen</sub>&gt;
                 </label>
               </div>
@@ -809,7 +834,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-redshift">Redshift z</label>
                   <span class="ht-val" id="ht-redshift-val">0.10</span>
                 </div>
-                <input class="ht-range" id="ht-redshift" type="range" min="0.00" max="3.00" step="0.05" value="0.10" />
+                <input class="ht-range" data-cursor="pointer" id="ht-redshift" type="range" min="0.00" max="3.00" step="0.05" value="0.10" />
               </div>
 
               <div class="ht-field">
@@ -817,7 +842,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-pi-max">&pi;<sub>max</sub> (h<sup>-1</sup> Mpc)</label>
                   <span class="ht-val" id="ht-pi-max-val">60</span>
                 </div>
-                <input class="ht-range" id="ht-pi-max" type="range" min="10" max="150" step="5" value="60" />
+                <input class="ht-range" data-cursor="pointer" id="ht-pi-max" type="range" min="10" max="150" step="5" value="60" />
               </div>
 
               <div class="ht-field">
@@ -825,7 +850,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-sat-conc">c<sub>sat</sub> / c<sub>DM</sub></label>
                   <span class="ht-val" id="ht-sat-conc-val">1.00</span>
                 </div>
-                <input class="ht-range" id="ht-sat-conc" type="range" min="0.30" max="2.50" step="0.05" value="1.00" />
+                <input class="ht-range" data-cursor="pointer" id="ht-sat-conc" type="range" min="0.30" max="2.50" step="0.05" value="1.00" />
               </div>
             </div>
 
@@ -836,7 +861,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-omega-m">&Omega;<sub>m</sub></label>
                   <span class="ht-val" id="ht-omega-m-val">0.3111</span>
                 </div>
-                <input class="ht-range" id="ht-omega-m" type="range" min="0.15" max="0.50" step="0.005" value="0.3111" />
+                <input class="ht-range" data-cursor="pointer" id="ht-omega-m" type="range" min="0.15" max="0.50" step="0.005" value="0.3111" />
               </div>
 
               <div class="ht-field">
@@ -844,7 +869,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-omega-b">&Omega;<sub>b</sub></label>
                   <span class="ht-val" id="ht-omega-b-val">0.0493</span>
                 </div>
-                <input class="ht-range" id="ht-omega-b" type="range" min="0.020" max="0.090" step="0.001" value="0.0493" />
+                <input class="ht-range" data-cursor="pointer" id="ht-omega-b" type="range" min="0.020" max="0.090" step="0.001" value="0.0493" />
               </div>
 
               <div class="ht-field">
@@ -852,7 +877,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-h">h = H<sub>0</sub> / 100</label>
                   <span class="ht-val" id="ht-h-val">0.6766</span>
                 </div>
-                <input class="ht-range" id="ht-h" type="range" min="0.55" max="0.85" step="0.005" value="0.6766" />
+                <input class="ht-range" data-cursor="pointer" id="ht-h" type="range" min="0.55" max="0.85" step="0.005" value="0.6766" />
               </div>
 
               <div class="ht-field">
@@ -860,7 +885,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-sigma-8">&sigma;<sub>8</sub></label>
                   <span class="ht-val" id="ht-sigma-8-val">0.8102</span>
                 </div>
-                <input class="ht-range" id="ht-sigma-8" type="range" min="0.60" max="1.05" step="0.005" value="0.8102" />
+                <input class="ht-range" data-cursor="pointer" id="ht-sigma-8" type="range" min="0.60" max="1.05" step="0.005" value="0.8102" />
               </div>
 
               <div class="ht-field">
@@ -868,7 +893,7 @@ export class HalotoolsToolkitModal {
                   <label class="ht-label" for="ht-n-s">n<sub>s</sub></label>
                   <span class="ht-val" id="ht-n-s-val">0.9665</span>
                 </div>
-                <input class="ht-range" id="ht-n-s" type="range" min="0.85" max="1.05" step="0.005" value="0.9665" />
+                <input class="ht-range" data-cursor="pointer" id="ht-n-s" type="range" min="0.85" max="1.05" step="0.005" value="0.9665" />
               </div>
             </div>
 
@@ -877,8 +902,8 @@ export class HalotoolsToolkitModal {
               <div class="ht-field">
                 <input id="ht-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" style="display:none;" />
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="ht-btn" id="ht-upload-btn" style="flex:1;">Upload CSV / FITS / JSON</button>
-                  <button type="button" class="ht-btn" id="ht-upload-clear" style="display:none;">Clear</button>
+                  <button type="button" class="ht-btn" data-cursor="pointer" id="ht-upload-btn" style="flex:1;">Upload CSV / FITS / JSON</button>
+                  <button type="button" class="ht-btn" data-cursor="pointer" id="ht-upload-clear" style="display:none;">Clear</button>
                 </div>
                 <span class="ht-label" id="ht-upload-status">No user dataset loaded</span>
               </div>
@@ -915,9 +940,9 @@ export class HalotoolsToolkitModal {
             </div>
 
             <div class="ht-tabs" role="tablist" aria-label="halotools studio views">
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts" tabindex="0">HOD &amp; Clustering</button>
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script" tabindex="-1">run_halotools.py</button>
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex" tabindex="-1">BibTeX</button>
+              <button type="button" class="ht-tab" data-cursor="pointer" role="tab" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts" tabindex="0">HOD &amp; Clustering</button>
+              <button type="button" class="ht-tab" data-cursor="pointer" role="tab" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script" tabindex="-1">run_halotools.py</button>
+              <button type="button" class="ht-tab" data-cursor="pointer" role="tab" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex" tabindex="-1">BibTeX</button>
               <span class="ht-status-line" id="ht-status-line" aria-live="polite">Ready</span>
             </div>
 
@@ -925,15 +950,15 @@ export class HalotoolsToolkitModal {
               <div class="ht-charts-grid">
                 <div class="ht-chart-card">
                   <h4 class="ht-chart-title">Zheng+07 Halo Occupation &lt;N(M)&gt;</h4>
-                  <canvas role="img" class="ht-canvas" id="ht-canvas-hod" width="520" height="245" aria-label="Halotools ht diagnostic hod plot"></canvas>
+                  <canvas role="img" class="ht-canvas" data-cursor="crosshair" id="ht-canvas-hod" width="520" height="245" aria-label="Halotools ht diagnostic hod plot"></canvas>
                 </div>
                 <div class="ht-chart-card">
                   <h4 class="ht-chart-title">Projected Correlation w<sub>p</sub>(r<sub>p</sub>)</h4>
-                  <canvas role="img" class="ht-canvas" id="ht-canvas-wp" width="520" height="245" aria-label="Halotools ht diagnostic wp plot"></canvas>
+                  <canvas role="img" class="ht-canvas" data-cursor="crosshair" id="ht-canvas-wp" width="520" height="245" aria-label="Halotools ht diagnostic wp plot"></canvas>
                 </div>
                 <div class="ht-chart-card wide">
                   <h4 class="ht-chart-title">1-Halo + 2-Halo Galaxy Power Spectrum P<sub>gg</sub>(k)</h4>
-                  <canvas role="img" class="ht-canvas" id="ht-canvas-pk" width="1060" height="245" aria-label="Halotools ht diagnostic pk plot"></canvas>
+                  <canvas role="img" class="ht-canvas" data-cursor="crosshair" id="ht-canvas-pk" width="1060" height="245" aria-label="Halotools ht diagnostic pk plot"></canvas>
                 </div>
               </div>
             </div>
@@ -941,8 +966,8 @@ export class HalotoolsToolkitModal {
             <div class="ht-tabpanel" id="ht-panel-script" role="tabpanel" aria-labelledby="ht-tab-script" hidden>
               <div class="ht-code-wrap">
                 <div class="ht-code-actions">
-                  <button type="button" class="ht-btn" id="ht-copy-script">Copy Python Script</button>
-                  <button type="button" class="ht-btn primary" id="ht-download-script">Download run_halotools.py</button>
+                  <button type="button" class="ht-btn" data-cursor="pointer" id="ht-copy-script">Copy Python Script</button>
+                  <button type="button" class="ht-btn primary" data-cursor="pointer" id="ht-download-script">Download run_halotools.py</button>
                 </div>
                 <pre class="ht-pre" id="ht-script-pre"></pre>
               </div>
@@ -951,8 +976,8 @@ export class HalotoolsToolkitModal {
             <div class="ht-tabpanel" id="ht-panel-bibtex" role="tabpanel" aria-labelledby="ht-tab-bibtex" hidden>
               <div class="ht-code-wrap">
                 <div class="ht-code-actions">
-                  <button type="button" class="ht-btn" id="ht-copy-bibtex">Copy BibTeX</button>
-                  <button type="button" class="ht-btn primary" id="ht-download-bibtex">Download halotools_halomod.bib</button>
+                  <button type="button" class="ht-btn" data-cursor="pointer" id="ht-copy-bibtex">Copy BibTeX</button>
+                  <button type="button" class="ht-btn primary" data-cursor="pointer" id="ht-download-bibtex">Download halotools_halomod.bib</button>
                 </div>
                 <pre class="ht-pre" id="ht-bibtex-pre"></pre>
               </div>
@@ -969,6 +994,7 @@ export class HalotoolsToolkitModal {
     });
 
     document.body.appendChild(backdrop);
+    this.renderColdSkeletons();
     this.bindEvents();
   }
 
@@ -1488,6 +1514,78 @@ export class HalotoolsToolkitModal {
     this.opts.onNotify?.('Exported halotools JSON', prov.badgeText);
   }
 
+  private restoreKpiBar(): void {
+    const kpiBar = this.el?.querySelector<HTMLElement>('.ht-kpi-bar');
+    if (!kpiBar) return;
+    kpiBar.innerHTML = `
+      <div class="ht-kpi">
+        <div class="ht-kpi-label">n<sub>g</sub> (h<sup>3</sup> Mpc<sup>-3</sup>)</div>
+        <div class="ht-kpi-value" id="ht-kpi-ng">--</div>
+      </div>
+      <div class="ht-kpi">
+        <div class="ht-kpi-label">Galaxy Bias b<sub>g</sub>(z)</div>
+        <div class="ht-kpi-value" id="ht-kpi-bg">--</div>
+      </div>
+      <div class="ht-kpi">
+        <div class="ht-kpi-label">Satellite Fraction f<sub>sat</sub></div>
+        <div class="ht-kpi-value" id="ht-kpi-fsat">--</div>
+      </div>
+      <div class="ht-kpi">
+        <div class="ht-kpi-label">Mean log<sub>10</sub>(M<sub>h</sub>)</div>
+        <div class="ht-kpi-value" id="ht-kpi-mh">--</div>
+      </div>
+      <div class="ht-kpi">
+        <div class="ht-kpi-label">r<sub>0</sub> (h<sup>-1</sup> Mpc)</div>
+        <div class="ht-kpi-value" id="ht-kpi-r0">--</div>
+      </div>
+      <div class="ht-kpi">
+        <div class="ht-kpi-label">k<sub>1h/2h</sub> (h Mpc<sup>-1</sup>)</div>
+        <div class="ht-kpi-value" id="ht-kpi-kcross">--</div>
+      </div>
+    `;
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.el) return;
+    const kpiBar = this.el.querySelector<HTMLElement>('.ht-kpi-bar');
+    if (kpiBar) {
+      kpiBar.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading halotools HOD and clustering KPIs',
+        cards: [
+          { titleWidth: 42, lineWidths: [78, 60], compact: true },
+          { titleWidth: 38, lineWidths: [72, 56], compact: true },
+        ],
+      })}</div>`;
+    }
+    const scriptPre = this.el.querySelector<HTMLElement>('#ht-script-pre');
+    if (scriptPre) {
+      scriptPre.innerHTML = renderSkeletonLines({
+        label: 'Loading halotools Python script',
+        widths: [58, 86, 74, 62],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    const bibPre = this.el.querySelector<HTMLElement>('#ht-bibtex-pre');
+    if (bibPre) {
+      bibPre.innerHTML = renderSkeletonLines({
+        label: 'Loading halotools BibTeX citations',
+        widths: [52, 80, 68],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (!this.el) return;
+    this.restoreKpiBar();
+    const scriptPre = this.el.querySelector<HTMLElement>('#ht-script-pre');
+    if (scriptPre) scriptPre.textContent = 'halotools Python script unavailable.';
+    const bibPre = this.el.querySelector<HTMLElement>('#ht-bibtex-pre');
+    if (bibPre) bibPre.textContent = 'halotools BibTeX citations unavailable.';
+  }
+
   private async runModel(): Promise<void> {
     if (this.runAbort) this.runAbort.abort();
     this.upstreamAbort?.abort();
@@ -1503,6 +1601,9 @@ export class HalotoolsToolkitModal {
     this.activeEngineMode = 'analytical_preview';
     this.renderEngineBadge();
     this.updateStatusLine('Evaluating halo model...');
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/halotools/run`, {
@@ -1554,17 +1655,7 @@ export class HalotoolsToolkitModal {
 
   private clearResultsUi(): void {
     if (!this.el) return;
-    for (const sel of [
-      '#ht-kpi-ng',
-      '#ht-kpi-bg',
-      '#ht-kpi-fsat',
-      '#ht-kpi-mh',
-      '#ht-kpi-r0',
-      '#ht-kpi-kcross',
-    ]) {
-      const el = this.el.querySelector<HTMLElement>(sel);
-      if (el) el.textContent = '--';
-    }
+    this.clearColdSkeletons();
     for (const canvasSel of ['#ht-canvas-hod', '#ht-canvas-wp', '#ht-canvas-pk']) {
       const canvas = this.el.querySelector<HTMLCanvasElement>(canvasSel);
       const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
@@ -1584,6 +1675,9 @@ export class HalotoolsToolkitModal {
   private renderResults(): void {
     const active = this.activeResult();
     if (!this.el || !active) return;
+    if (!this.el.querySelector('#ht-kpi-ng')) {
+      this.restoreKpiBar();
+    }
     const s = active.summary;
     const setKpi = (sel: string, text: string) => {
       const el = this.el?.querySelector<HTMLElement>(sel);
@@ -1597,10 +1691,14 @@ export class HalotoolsToolkitModal {
     setKpi('#ht-kpi-kcross', fmtNum(s.k_cross_h_mpc, 2));
 
     const scriptPre = this.el.querySelector<HTMLElement>('#ht-script-pre');
-    if (scriptPre && active.run_halotools_py) scriptPre.textContent = active.run_halotools_py;
+    if (scriptPre) {
+      scriptPre.textContent = active.run_halotools_py || 'halotools Python script unavailable.';
+    }
 
     const bibPre = this.el.querySelector<HTMLElement>('#ht-bibtex-pre');
-    if (bibPre && active.bibtex) bibPre.textContent = active.bibtex;
+    if (bibPre) {
+      bibPre.textContent = active.bibtex || 'halotools BibTeX citations unavailable.';
+    }
 
     if (this.activeTab === 'charts') {
       this.renderCharts();

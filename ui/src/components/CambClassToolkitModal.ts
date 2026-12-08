@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -386,6 +387,8 @@ function ensureStyles(): void {
 .camb-field-val { font-family: var(--font-mono); color: var(--text-primary, #e7edf7); font-size: 12px; }
 .camb-select {
   width: 100%;
+  min-height: 24px;
+  min-width: 24px;
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--bg-input, #131b2c);
@@ -393,7 +396,7 @@ function ensureStyles(): void {
   border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
   font-size: 12px;
 }
-.camb-range { width: 100%; accent-color: var(--accent, #38bdf8); cursor: pointer; }
+.camb-range { width: 100%; min-height: 24px; accent-color: var(--accent, #38bdf8); cursor: pointer; }
 .camb-main {
   display: flex;
   flex-direction: column;
@@ -423,6 +426,8 @@ function ensureStyles(): void {
   padding-bottom: 8px;
 }
 .camb-tab-btn {
+  min-height: 24px;
+  min-width: 24px;
   padding: 6px 12px;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -439,6 +444,8 @@ function ensureStyles(): void {
 }
 .camb-channel-bar { display: flex; gap: 6px; flex-wrap: wrap; }
 .camb-chip-btn {
+  min-height: 24px;
+  min-width: 24px;
   padding: 4px 10px;
   border-radius: 6px;
   border: 1px solid var(--border, rgba(148, 163, 184, 0.26));
@@ -525,6 +532,16 @@ function ensureStyles(): void {
 }
 [data-theme='light'] .camb-modal-panel :focus-visible {
   outline-color: var(--focus-ring);
+}
+@media (prefers-reduced-motion: reduce) {
+  .camb-close-btn,
+  .camb-tab-btn,
+  .camb-chip-btn,
+  .camb-select,
+  .camb-range {
+    transition: none;
+    animation: none;
+  }
 }
 `;
   document.head.appendChild(style);
@@ -694,10 +711,10 @@ export class CambClassToolkitModal {
           </div>
           <div class="camb-modal-actions">
             <span id="camb-status-pill" class="camb-status-pill">Analytical Preview</span>
-            <button type="button" id="camb-install-env-btn" class="camb-chip-btn" style="display:none;">Install Managed Env (dyn)</button>
-            <button type="button" id="camb-run-upstream-btn" class="camb-chip-btn" style="display:none;">Run Upstream</button>
-            <button type="button" id="camb-popout-btn" class="camb-chip-btn" aria-label="Open CAMB / CLASS Studio in pop-out window">Pop Out</button>
-            <button type="button" class="camb-close-btn" aria-label="Close CAMB / CLASS Studio">
+            <button type="button" id="camb-install-env-btn" class="camb-chip-btn" data-cursor="pointer" style="display:none;">Install Managed Env (dyn)</button>
+            <button type="button" id="camb-run-upstream-btn" class="camb-chip-btn" data-cursor="pointer" style="display:none;">Run Upstream</button>
+            <button type="button" id="camb-popout-btn" class="camb-chip-btn" data-cursor="pointer" aria-label="Open CAMB / CLASS Studio in pop-out window">Pop Out</button>
+            <button type="button" class="camb-close-btn" data-cursor="pointer" aria-label="Close CAMB / CLASS Studio">
               ${iconSvg('close', 16)}
             </button>
           </div>
@@ -706,7 +723,7 @@ export class CambClassToolkitModal {
           <aside class="camb-sidebar" aria-label="Cosmological parameters">
             <div class="camb-field">
               <label class="camb-field-row" for="camb-preset-select"><span>Benchmark Preset</span></label>
-              <select id="camb-preset-select" class="camb-select">
+              <select id="camb-preset-select" class="camb-select" data-cursor="pointer">
                 <option value="planck18_lcdm">Planck 2018 LambdaCDM</option>
                 <option value="desi_dr1_w0wa">DESI DR1 w0-wa Dark Energy</option>
                 <option value="massive_neutrinos_03ev">Massive Neutrinos (0.30 eV)</option>
@@ -717,14 +734,14 @@ export class CambClassToolkitModal {
             </div>
             <div class="camb-field">
               <label class="camb-field-row" for="camb-engine-select"><span>Primary Export Engine</span></label>
-              <select id="camb-engine-select" class="camb-select">
+              <select id="camb-engine-select" class="camb-select" data-cursor="pointer">
                 <option value="camb">CAMB (Lewis+00)</option>
                 <option value="class">CLASS (Blas+11)</option>
               </select>
             </div>
             <div class="camb-field">
               <label class="camb-field-row" for="camb-nl-select"><span>Nonlinear P(k) Model</span></label>
-              <select id="camb-nl-select" class="camb-select">
+              <select id="camb-nl-select" class="camb-select" data-cursor="pointer">
                 <option value="halofit_takahashi">Halofit (Takahashi+12)</option>
                 <option value="hmcode2020">HMcode-2020 (Mead+21)</option>
                 <option value="linear">Linear Theory Only</option>
@@ -746,8 +763,8 @@ export class CambClassToolkitModal {
               <div class="camb-field-row"><span>User CMB / P(k) Data</span></div>
               <input id="camb-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" id="camb-upload-btn" class="camb-chip-btn" style="flex:1;">Upload CSV / FITS / JSON</button>
-                <button type="button" id="camb-upload-clear" class="camb-chip-btn" style="display:none;">Clear</button>
+                <button type="button" id="camb-upload-btn" class="camb-chip-btn" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" id="camb-upload-clear" class="camb-chip-btn" data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <div id="camb-upload-status" class="camb-modal-sub">No user dataset loaded</div>
             </div>
@@ -774,28 +791,28 @@ export class CambClassToolkitModal {
             </div>
 
             <div id="camb-tablist" class="camb-tabs" role="tablist" aria-label="Cosmology analysis views">
-              <button type="button" id="camb-tab-cmb" class="camb-tab-btn active" role="tab" aria-selected="true" aria-controls="camb-pane-cmb" tabindex="0" data-tab="cmb">CMB Spectra</button>
-              <button type="button" id="camb-tab-pk" class="camb-tab-btn" role="tab" aria-selected="false" aria-controls="camb-pane-pk" tabindex="-1" data-tab="pk">Matter P(k, z)</button>
-              <button type="button" id="camb-tab-derived" class="camb-tab-btn" role="tab" aria-selected="false" aria-controls="camb-pane-derived" tabindex="-1" data-tab="derived">Derived Parameters</button>
-              <button type="button" id="camb-tab-export" class="camb-tab-btn" role="tab" aria-selected="false" aria-controls="camb-pane-export" tabindex="-1" data-tab="export">Export Scripts</button>
+              <button type="button" id="camb-tab-cmb" class="camb-tab-btn active" data-cursor="pointer" role="tab" aria-selected="true" aria-controls="camb-pane-cmb" tabindex="0" data-tab="cmb">CMB Spectra</button>
+              <button type="button" id="camb-tab-pk" class="camb-tab-btn" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="camb-pane-pk" tabindex="-1" data-tab="pk">Matter P(k, z)</button>
+              <button type="button" id="camb-tab-derived" class="camb-tab-btn" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="camb-pane-derived" tabindex="-1" data-tab="derived">Derived Parameters</button>
+              <button type="button" id="camb-tab-export" class="camb-tab-btn" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="camb-pane-export" tabindex="-1" data-tab="export">Export Scripts</button>
             </div>
 
             <div id="camb-pane-cmb" role="tabpanel" aria-labelledby="camb-tab-cmb">
               <div class="camb-channel-bar" style="margin-bottom:8px;">
-                <button type="button" class="camb-chip-btn active" aria-pressed="true" data-cmb-ch="tt">TT</button>
-                <button type="button" class="camb-chip-btn" aria-pressed="false" data-cmb-ch="te">TE</button>
-                <button type="button" class="camb-chip-btn" aria-pressed="false" data-cmb-ch="ee">EE</button>
-                <button type="button" class="camb-chip-btn" aria-pressed="false" data-cmb-ch="bb">BB (Tensor + Lensing)</button>
-                <button type="button" class="camb-chip-btn" aria-pressed="false" data-cmb-ch="phiphi">Lensing &phi;&ndash;&phi;</button>
+                <button type="button" class="camb-chip-btn active" data-cursor="pointer" aria-pressed="true" data-cmb-ch="tt">TT</button>
+                <button type="button" class="camb-chip-btn" data-cursor="pointer" aria-pressed="false" data-cmb-ch="te">TE</button>
+                <button type="button" class="camb-chip-btn" data-cursor="pointer" aria-pressed="false" data-cmb-ch="ee">EE</button>
+                <button type="button" class="camb-chip-btn" data-cursor="pointer" aria-pressed="false" data-cmb-ch="bb">BB (Tensor + Lensing)</button>
+                <button type="button" class="camb-chip-btn" data-cursor="pointer" aria-pressed="false" data-cmb-ch="phiphi">Lensing &phi;&ndash;&phi;</button>
               </div>
               <div class="camb-canvas-wrap">
-                <canvas role="img" id="camb-cmb-canvas" class="camb-canvas" aria-label="Camb Class camb cmb plot"></canvas>
+                <canvas role="img" id="camb-cmb-canvas" class="camb-canvas" data-cursor="crosshair" aria-label="Camb Class camb cmb plot"></canvas>
               </div>
             </div>
 
             <div id="camb-pane-pk" role="tabpanel" aria-labelledby="camb-tab-pk" style="display:none;">
               <div class="camb-canvas-wrap">
-                <canvas role="img" id="camb-pk-canvas" class="camb-canvas" aria-label="Camb Class camb pk plot"></canvas>
+                <canvas role="img" id="camb-pk-canvas" class="camb-canvas" data-cursor="crosshair" aria-label="Camb Class camb pk plot"></canvas>
               </div>
             </div>
 
@@ -812,13 +829,13 @@ export class CambClassToolkitModal {
 
             <div id="camb-pane-export" role="tabpanel" aria-labelledby="camb-tab-export" style="display:none;">
               <div class="camb-export-toolbar" style="margin-bottom:8px;">
-                <button type="button" class="camb-chip-btn active" aria-pressed="true" data-export-kind="python">run_camb_class.py</button>
-                <button type="button" class="camb-chip-btn" aria-pressed="false" data-export-kind="ini">params.ini</button>
-                <button type="button" class="camb-chip-btn" aria-pressed="false" data-export-kind="bibtex">BibTeX</button>
-                <button type="button" id="camb-copy-btn" class="camb-chip-btn">Copy</button>
-                <button type="button" id="camb-download-btn" class="camb-chip-btn">Download</button>
-                <button type="button" id="camb-export-json-btn" class="camb-chip-btn">Export JSON</button>
-                <button type="button" id="camb-export-csv-btn" class="camb-chip-btn">Export CSV</button>
+                <button type="button" class="camb-chip-btn active" data-cursor="pointer" aria-pressed="true" data-export-kind="python">run_camb_class.py</button>
+                <button type="button" class="camb-chip-btn" data-cursor="pointer" aria-pressed="false" data-export-kind="ini">params.ini</button>
+                <button type="button" class="camb-chip-btn" data-cursor="pointer" aria-pressed="false" data-export-kind="bibtex">BibTeX</button>
+                <button type="button" id="camb-copy-btn" class="camb-chip-btn" data-cursor="pointer">Copy</button>
+                <button type="button" id="camb-download-btn" class="camb-chip-btn" data-cursor="pointer">Download</button>
+                <button type="button" id="camb-export-json-btn" class="camb-chip-btn" data-cursor="pointer">Export JSON</button>
+                <button type="button" id="camb-export-csv-btn" class="camb-chip-btn" data-cursor="pointer">Export CSV</button>
               </div>
               <pre id="camb-export-pre" class="camb-code-pre"></pre>
             </div>
@@ -829,6 +846,7 @@ export class CambClassToolkitModal {
 
     document.body.appendChild(backdrop);
     this.root = backdrop;
+    this.renderColdSkeletons();
     this.bindEvents();
   }
 
@@ -846,7 +864,7 @@ export class CambClassToolkitModal {
           <span>${labelHtml}</span>
           <span id="camb-val-${key}" class="camb-field-val">${safeFixed(val, 4)}</span>
         </label>
-        <input id="camb-slider-${key}" class="camb-range" type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-param="${key}" />
+        <input id="camb-slider-${key}" class="camb-range" data-cursor="pointer" type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-param="${key}" />
       </div>
     `;
   }
@@ -1376,6 +1394,74 @@ export class CambClassToolkitModal {
     this.opts.onNotify?.('Exported CAMB/CLASS CSV', `${this.lastResponse.cmb.length} multipoles`);
   }
 
+  private restoreKpiCards(): void {
+    const kpiRow = this.root?.querySelector<HTMLElement>('.camb-kpi-row');
+    if (!kpiRow) return;
+    kpiRow.innerHTML = `
+      <div class="camb-kpi-card">
+        <div class="camb-kpi-label">Sound Horizon r<sub>d</sub></div>
+        <div id="camb-kpi-rd" class="camb-kpi-value">&mdash;</div>
+      </div>
+      <div class="camb-kpi-card">
+        <div class="camb-kpi-label">100 &theta;<sub>*</sub></div>
+        <div id="camb-kpi-theta" class="camb-kpi-value">&mdash;</div>
+      </div>
+      <div class="camb-kpi-card">
+        <div class="camb-kpi-label">&sigma;<sub>8</sub> (z = 0)</div>
+        <div id="camb-kpi-sigma8" class="camb-kpi-value">&mdash;</div>
+      </div>
+      <div class="camb-kpi-card">
+        <div class="camb-kpi-label">S<sub>8</sub></div>
+        <div id="camb-kpi-s8" class="camb-kpi-value">&mdash;</div>
+      </div>
+    `;
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.root) return;
+    const kpiRow = this.root.querySelector<HTMLElement>('.camb-kpi-row');
+    if (kpiRow) {
+      kpiRow.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading CAMB and CLASS cosmological KPIs',
+        cards: [
+          { titleWidth: 44, lineWidths: [78, 60], compact: true },
+          { titleWidth: 38, lineWidths: [72, 56], compact: true },
+        ],
+      })}</div>`;
+    }
+    const tbody = this.root.querySelector<HTMLElement>('#camb-derived-tbody');
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="3">${renderSkeletonLines({
+        label: 'Loading CAMB and CLASS derived cosmological parameters',
+        widths: [64, 88, 74, 60],
+        includeTitle: true,
+        compact: true,
+      })}</td></tr>`;
+    }
+    const pre = this.root.querySelector<HTMLElement>('#camb-export-pre');
+    if (pre) {
+      pre.innerHTML = renderSkeletonLines({
+        label: 'Loading CAMB and CLASS export scripts',
+        widths: [56, 84, 72, 62],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (!this.root) return;
+    this.restoreKpiCards();
+    const tbody = this.root.querySelector<HTMLElement>('#camb-derived-tbody');
+    if (tbody) {
+      tbody.innerHTML = '<tr><td colspan="3">CAMB / CLASS derived parameters unavailable.</td></tr>';
+    }
+    const pre = this.root.querySelector<HTMLElement>('#camb-export-pre');
+    if (pre) {
+      pre.textContent = 'CAMB / CLASS export script unavailable.';
+    }
+  }
+
   private async runModel(): Promise<void> {
     if (this.runAbortController) {
       this.runAbortController.abort();
@@ -1383,6 +1469,10 @@ export class CambClassToolkitModal {
     const ctrl = new AbortController();
     this.runAbortController = ctrl;
     const gen = ++this.runRequestGen;
+
+    if (!this.lastResponse) {
+      this.renderColdSkeletons();
+    }
 
     const payload = {
       preset: this.params.preset,
@@ -1416,6 +1506,9 @@ export class CambClassToolkitModal {
         const errObj = (await res.json().catch(() => ({}))) as { error?: string };
         if (!this.isOpenState || gen !== this.runRequestGen) return;
         this.showError(errObj.error ?? `Solver request failed (HTTP ${res.status})`);
+        if (!this.lastResponse) {
+          this.clearColdSkeletons();
+        }
         return;
       }
       const data = (await res.json()) as CambClassResponse;
@@ -1448,6 +1541,9 @@ export class CambClassToolkitModal {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
       if (!this.isOpenState || gen !== this.runRequestGen) return;
       this.showError('Unable to reach CAMB / CLASS Boltzmann API endpoint.');
+      if (!this.lastResponse) {
+        this.clearColdSkeletons();
+      }
     }
   }
 
@@ -1465,6 +1561,9 @@ export class CambClassToolkitModal {
 
   private updateKpis(): void {
     if (!this.root || !this.lastResponse) return;
+    if (!this.root.querySelector('#camb-kpi-rd')) {
+      this.restoreKpiCards();
+    }
     const d = this.lastResponse.derived;
     const set = (id: string, text: string) => {
       const el = this.root?.querySelector<HTMLElement>(id);
@@ -2095,6 +2194,7 @@ export class CambClassToolkitModal {
   }
 
   private renderExportPane(): void {
+    if (!this.lastResponse) return;
     const pre = this.root?.querySelector<HTMLElement>('#camb-export-pre');
     if (pre) {
       pre.textContent = this.currentExportText();

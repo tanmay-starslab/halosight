@@ -10,6 +10,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -488,6 +489,8 @@ function ensureStyles(): void {
   color: var(--text-primary, #e2e8f0);
 }
 .hs-agama-btn {
+  min-height: 24px;
+  min-width: 24px;
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
@@ -539,6 +542,7 @@ function ensureStyles(): void {
 }
 .hs-agama-field select,
 .hs-agama-field input {
+  min-height: 24px;
   font-family: var(--font-mono);
   font-size: 12px;
   padding: 6px 8px;
@@ -573,6 +577,8 @@ function ensureStyles(): void {
   flex-wrap: wrap;
 }
 .hs-agama-tab {
+  min-height: 24px;
+  min-width: 24px;
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
@@ -645,6 +651,24 @@ function ensureStyles(): void {
   background: rgba(239, 68, 68, 0.14);
   color: var(--text-primary, #fecaca);
   font-size: 12px;
+}
+[data-theme="light"] .hs-agama-modal {
+  background: var(--bg-elevated, #ffffff);
+  color: var(--text-primary, #0f172a);
+  border-color: var(--border-subtle, rgba(15, 23, 42, 0.16));
+}
+[data-theme="light"] .hs-agama-kpi {
+  background: var(--bg-surface, #f4f4f0);
+  border-color: var(--border-subtle, rgba(15, 23, 42, 0.12));
+}
+[data-theme="light"] .hs-agama-canvas-wrap {
+  background: var(--bg-canvas, #f8fafc);
+  border-color: var(--border-subtle, rgba(15, 23, 42, 0.14));
+}
+[data-theme="light"] .hs-agama-error {
+  border-color: rgba(185, 28, 28, 0.4);
+  background: rgba(220, 38, 38, 0.08);
+  color: #991b1b;
 }
 @media (prefers-reduced-motion: reduce) {
   .hs-agama-backdrop, .hs-agama-btn, .hs-agama-tab {
@@ -837,17 +861,17 @@ export class AgamaToolkitModal {
           </div>
           <div class="hs-agama-header-actions">
             <span class="hs-agama-badge" data-slot="bridge-badge" data-tooltip="Analytical Preview active; probes optional local Python agama bridge">Analytical Preview</span>
-            <button type="button" class="hs-agama-btn" data-action="install-env" style="display:none;">Install agama</button>
-            <button type="button" class="hs-agama-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
-            <button type="button" class="hs-agama-btn" data-action="popout" data-tooltip="Open Agama Studio in a dedicated browser window">Pop Out</button>
-            <button type="button" class="hs-agama-btn" data-action="close" aria-label="Close Agama Studio">Close</button>
+            <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="install-env" style="display:none;">Install agama</button>
+            <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="run-upstream" style="display:none;">Run Upstream</button>
+            <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open Agama Studio in a dedicated browser window">Pop Out</button>
+            <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="close" aria-label="Close Agama Studio">Close</button>
           </div>
         </header>
         <div class="hs-agama-body">
           <aside class="hs-agama-sidebar" aria-label="Agama model parameters">
             <div class="hs-agama-field">
               <label for="hs-agama-preset">Galaxy Preset</label>
-              <select id="hs-agama-preset" data-field="preset_id">
+              <select id="hs-agama-preset" data-cursor="pointer" data-field="preset_id">
                 <option value="mw_mcmillan_qiso">Milky Way Disk (QuasiIsothermal)</option>
                 <option value="mw_stellar_halo_dpl">Milky Way Halo (DoublePowerLaw)</option>
                 <option value="thick_disk_warm">Warm Thick-Disk Galaxy (QuasiIsothermal)</option>
@@ -856,7 +880,7 @@ export class AgamaToolkitModal {
             </div>
             <div class="hs-agama-field">
               <label for="hs-agama-df">Distribution Function f(J)</label>
-              <select id="hs-agama-df" data-field="df_kind">
+              <select id="hs-agama-df" data-cursor="pointer" data-field="df_kind">
                 <option value="quasi_isothermal">QuasiIsothermal (Disk)</option>
                 <option value="double_power_law">DoublePowerLaw (Spheroid / Halo)</option>
               </select>
@@ -959,21 +983,21 @@ export class AgamaToolkitModal {
               <label for="hs-agama-upload-input">User Phase-Space / Rotation Data</label>
               <input id="hs-agama-upload-input" type="file" accept="${AGAMA_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;"/>
               <div style="display:flex;gap:6px;">
-                <button type="button" class="hs-agama-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
-                <button type="button" class="hs-agama-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="clear-upload" style="display:none;">Clear</button>
               </div>
               <div data-slot="upload-status" style="font-size:11px;color:var(--text-secondary, #cbd5e1);white-space:normal;">No user dataset loaded</div>
             </div>
-            <button type="button" class="hs-agama-btn hs-agama-btn-primary" data-action="run">Solve Self-Consistent Model</button>
+            <button type="button" class="hs-agama-btn hs-agama-btn-primary" data-cursor="pointer" data-action="run">Solve Self-Consistent Model</button>
             <div class="hs-agama-error" data-slot="error" hidden role="alert" aria-live="assertive"></div>
           </aside>
           <section class="hs-agama-main">
             <div class="hs-agama-tabs">
               <div class="hs-agama-tab-list" role="tablist" aria-label="Agama visualization panels">
-                <button type="button" id="hs-agama-tab-actions" class="hs-agama-tab" role="tab" data-tab="actions" aria-selected="true" aria-controls="hs-agama-tabpanel" tabindex="0">Action Space (Jᵣ, Jφ, Jz)</button>
-                <button type="button" id="hs-agama-tab-rotation" class="hs-agama-tab" role="tab" data-tab="rotation" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Rotation Curve v_c(R)</button>
-                <button type="button" id="hs-agama-tab-ellipsoid" class="hs-agama-tab" role="tab" data-tab="ellipsoid" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Velocity Ellipsoid (σ_R, σ_φ, σ_z)</button>
-                <button type="button" id="hs-agama-tab-convergence" class="hs-agama-tab" role="tab" data-tab="convergence" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Convergence &amp; Meridional (R, z)</button>
+                <button type="button" id="hs-agama-tab-actions" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="actions" aria-selected="true" aria-controls="hs-agama-tabpanel" tabindex="0">Action Space (Jᵣ, Jφ, Jz)</button>
+                <button type="button" id="hs-agama-tab-rotation" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="rotation" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Rotation Curve v_c(R)</button>
+                <button type="button" id="hs-agama-tab-ellipsoid" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="ellipsoid" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Velocity Ellipsoid (σ_R, σ_φ, σ_z)</button>
+                <button type="button" id="hs-agama-tab-convergence" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="convergence" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Convergence &amp; Meridional (R, z)</button>
               </div>
             </div>
             <div id="hs-agama-tabpanel" role="tabpanel" aria-labelledby="hs-agama-tab-actions" tabindex="0" style="display:flex;flex-direction:column;flex:1;min-height:0;">
@@ -996,17 +1020,17 @@ export class AgamaToolkitModal {
                 </div>
               </div>
               <div class="hs-agama-canvas-wrap" data-slot="canvas-wrap">
-                <canvas role="img" class="hs-agama-canvas" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
+                <canvas role="img" class="hs-agama-canvas" data-cursor="crosshair" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
               </div>
             </div>
             <footer class="hs-agama-footer">
               <span data-slot="footer-info">Ready | Vasiliev (2019), MNRAS, 482, 1525</span>
               <div class="hs-agama-export-row">
-                <button type="button" class="hs-agama-btn" data-action="export-stars-csv">Export Stars CSV</button>
-                <button type="button" class="hs-agama-btn" data-action="export-profile-csv">Export Profile CSV</button>
-                <button type="button" class="hs-agama-btn" data-action="export-json">Export JSON</button>
-                <button type="button" class="hs-agama-btn" data-action="export-python">Export run_agama.py</button>
-                <button type="button" class="hs-agama-btn" data-action="copy-bibtex">Copy BibTeX</button>
+                <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="export-stars-csv">Export Stars CSV</button>
+                <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="export-profile-csv">Export Profile CSV</button>
+                <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="export-json">Export JSON</button>
+                <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="export-python">Export run_agama.py</button>
+                <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="copy-bibtex">Copy BibTeX</button>
               </div>
             </footer>
           </section>
@@ -1023,6 +1047,7 @@ export class AgamaToolkitModal {
       const node = this.el.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
       if (node) this.kpiEls[key] = node;
     }
+    this.renderColdSkeletons();
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el && !this.isPopout) {
@@ -1436,6 +1461,52 @@ export class AgamaToolkitModal {
     }
   }
 
+  private restoreKpiCards(): void {
+    const kpis = this.el.querySelector<HTMLElement>('.hs-agama-kpis');
+    if (!kpis) return;
+    kpis.innerHTML = `
+      <div class="hs-agama-kpi">
+        <div class="hs-agama-kpi-label">Solar v_c (8.2 kpc)</div>
+        <div class="hs-agama-kpi-val" data-kpi="vc_solar">&mdash;</div>
+      </div>
+      <div class="hs-agama-kpi">
+        <div class="hs-agama-kpi-label">Ellipsoid σ(R, φ, z)</div>
+        <div class="hs-agama-kpi-val" data-kpi="ellipsoid">&mdash;</div>
+      </div>
+      <div class="hs-agama-kpi">
+        <div class="hs-agama-kpi-label">Median (Jᵣ, Jz)</div>
+        <div class="hs-agama-kpi-val" data-kpi="actions">&mdash;</div>
+      </div>
+      <div class="hs-agama-kpi">
+        <div class="hs-agama-kpi-label">Virial 2T/|W| | Δ(R₀)</div>
+        <div class="hs-agama-kpi-val" data-kpi="virial">&mdash;</div>
+      </div>
+    `;
+    this.kpiEls = {};
+    for (const key of ['vc_solar', 'ellipsoid', 'actions', 'virial']) {
+      const node = this.el.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
+      if (node) this.kpiEls[key] = node;
+    }
+  }
+
+  private renderColdSkeletons(): void {
+    const kpis = this.el.querySelector<HTMLElement>('.hs-agama-kpis');
+    if (kpis) {
+      kpis.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading Agama action-angle galactic dynamics KPIs',
+        cards: [
+          { titleWidth: 44, lineWidths: [78, 62], compact: true },
+          { titleWidth: 38, lineWidths: [72, 58], compact: true },
+        ],
+      })}</div>`;
+    }
+    this.kpiEls = {};
+  }
+
+  private clearColdSkeletons(): void {
+    this.restoreKpiCards();
+  }
+
   private async runModel(): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -1444,6 +1515,9 @@ export class AgamaToolkitModal {
     if (this.errorEl) {
       this.errorEl.hidden = true;
       this.errorEl.textContent = '';
+    }
+    if (!this.result) {
+      this.renderColdSkeletons();
     }
 
     try {
@@ -1459,6 +1533,9 @@ export class AgamaToolkitModal {
         if (this.errorEl) {
           this.errorEl.textContent = msg;
           this.errorEl.hidden = false;
+        }
+        if (!this.result) {
+          this.clearColdSkeletons();
         }
         return;
       }
@@ -1492,10 +1569,16 @@ export class AgamaToolkitModal {
         this.errorEl.textContent = err instanceof Error ? err.message : 'Agama solver request failed';
         this.errorEl.hidden = false;
       }
+      if (!this.result) {
+        this.clearColdSkeletons();
+      }
     }
   }
 
   private updateSummaryUi(): void {
+    if (!this.el.querySelector('[data-kpi="vc_solar"]')) {
+      this.restoreKpiCards();
+    }
     const prov = this.currentProvenance();
     if (this.activeEngineMode === 'upstream' && this.upstreamResult) {
       const up = this.upstreamResult;
