@@ -1895,3 +1895,193 @@ fn find_uv_and_managed_python_refuse_unsafe_roots() {
 
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+fn envs_status_etag_ignores_free_bytes_and_tracks_generation_and_sizes() {
+    let base = json!({
+        "root": "/tmp/envs",
+        "shared": false,
+        "python": PYTHON_VERSION,
+        "free_bytes": 100_000_000u64,
+        "groups": [{ "id": "mini", "state": "absent" }],
+    });
+    let fluctuated_disk = json!({
+        "root": "/tmp/envs",
+        "shared": false,
+        "python": PYTHON_VERSION,
+        "free_bytes": 99_991_808u64,
+        "groups": [{ "id": "mini", "state": "absent" }],
+    });
+    let state_changed = json!({
+        "root": "/tmp/envs",
+        "shared": false,
+        "python": PYTHON_VERSION,
+        "free_bytes": 100_000_000u64,
+        "groups": [{ "id": "mini", "state": "ready" }],
+    });
+
+    let etag_base = compute_envs_status_etag(0, false, &base);
+    assert!(etag_base.starts_with("W/\""), "expected weak ETag: {etag_base}");
+    assert_eq!(
+        etag_base,
+        compute_envs_status_etag(0, false, &fluctuated_disk),
+        "live free_bytes drift must not bust weak ETag"
+    );
+    assert_ne!(
+        etag_base,
+        compute_envs_status_etag(1, false, &base),
+        "generation bump must invalidate ETag"
+    );
+    assert_ne!(
+        etag_base,
+        compute_envs_status_etag(0, true, &base),
+        "sizes=1 query must produce distinct ETag"
+    );
+    assert_ne!(
+        etag_base,
+        compute_envs_status_etag(0, false, &state_changed),
+        "group state change must invalidate ETag"
+    );
+}
+
+#[tokio::test]
+async fn envs_status_route_etag_304_and_generation_invalidation() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let app_dir = crate::test_temp::unique_test_dir("envs-etag-304");
+    let root = app_dir.join("envs-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let mgr = EnvsManager::new(Some(root), vec![mini()]);
+    let state = AppState::new(app_dir.join("ui-nonexistent"), app_dir.join("cache"))
+        .with_envs_manager(mgr);
+    let app = crate::build_router(state.clone());
+
+    let send = |uri: &str, inm: Option<&str>| {
+        let mut b = axum::http::Request::builder().method("GET").uri(uri);
+        if let Some(tag) = inm {
+            b = b.header(axum::http::header::IF_NONE_MATCH, tag);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    };
+
+    // 1. Initial GET /api/envs -> 200 OK + weak ETag + Cache-Control + x-cgs-cache: MISS
+    let resp1 = app.clone().oneshot(send("/api/envs", None)).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let etag1 = resp1
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("GET /api/envs must return ETag")
+        .to_string();
+    assert!(etag1.starts_with("W/\""), "expected weak ETag: {etag1}");
+    assert_eq!(
+        resp1
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-cache")
+    );
+    assert_eq!(
+        resp1
+            .headers()
+            .get("x-cgs-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    let json1: Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(json1["groups"].as_array().unwrap().len(), 1);
+
+    // 2. Repeat GET /api/envs with matching If-None-Match -> 304 Not Modified + empty body
+    let resp2 = app
+        .clone()
+        .oneshot(send("/api/envs", Some(&etag1)))
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        resp2
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(etag1.as_str())
+    );
+    assert_eq!(
+        resp2
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-cache")
+    );
+    assert_eq!(
+        resp2
+            .headers()
+            .get("x-cgs-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+    assert!(body2.is_empty(), "304 Not Modified must have an empty body");
+
+    // 3. RFC 9110 weak comparison: strong-form quoted tag also matches weak ETag
+    let strong_form = etag1.strip_prefix("W/").unwrap();
+    let resp3 = app
+        .clone()
+        .oneshot(send("/api/envs", Some(strong_form)))
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::NOT_MODIFIED);
+
+    // 4. Stale ETag -> 200 OK
+    let resp4 = app
+        .clone()
+        .oneshot(send("/api/envs", Some("W/\"stale00000000000000000000000000\"")))
+        .await
+        .unwrap();
+    assert_eq!(resp4.status(), StatusCode::OK);
+
+    // 5. GET /api/envs?sizes=1 with sizes=0 ETag -> 200 OK with distinct ETag, then 304
+    let resp_sizes = app
+        .clone()
+        .oneshot(send("/api/envs?sizes=1", Some(&etag1)))
+        .await
+        .unwrap();
+    assert_eq!(resp_sizes.status(), StatusCode::OK);
+    let etag_sizes = resp_sizes
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert_ne!(etag_sizes, etag1);
+    let resp_sizes_304 = app
+        .clone()
+        .oneshot(send("/api/envs?sizes=1", Some(&etag_sizes)))
+        .await
+        .unwrap();
+    assert_eq!(resp_sizes_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 6. EnvsManager::bump_generation() immediately invalidates previous ETag
+    state.envs.bump_generation();
+    let resp_after_bump = app
+        .clone()
+        .oneshot(send("/api/envs", Some(&etag1)))
+        .await
+        .unwrap();
+    assert_eq!(resp_after_bump.status(), StatusCode::OK);
+    let etag2 = resp_after_bump
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert_ne!(etag2, etag1, "generation bump must produce a new ETag");
+
+    // 7. New ETag hits 304 Not Modified
+    let resp_after_bump_304 = app
+        .oneshot(send("/api/envs", Some(&etag2)))
+        .await
+        .unwrap();
+    assert_eq!(resp_after_bump_304.status(), StatusCode::NOT_MODIFIED);
+}

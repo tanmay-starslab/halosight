@@ -25,7 +25,7 @@ use crate::AppState;
 use axum::{
     body::Body,
     extract::{Path as AxPath, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -1904,14 +1904,61 @@ pub struct StatusQuery {
     pub sizes: Option<u8>,
 }
 
+const ENVS_STATUS_CACHE_CONTROL: &str = "private, no-cache";
+
+pub(crate) fn compute_envs_status_etag(generation: u64, sizes: bool, payload: &Value) -> String {
+    let mut canonical = payload.clone();
+    if let Some(obj) = canonical.as_object_mut() {
+        // `free_bytes` reflects live filesystem free space and can fluctuate between
+        // consecutive polls without any environment state change; omit it from the
+        // weak ETag input (RFC 9110 §8.8.3.2) so idle polls reliably receive 304.
+        obj.remove("free_bytes");
+    }
+    let payload_bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut material = Vec::with_capacity(24 + payload_bytes.len());
+    material.extend_from_slice(b"envs-v1:");
+    material.extend_from_slice(&generation.to_le_bytes());
+    material.push(u8::from(sizes));
+    material.extend_from_slice(&payload_bytes);
+    crate::compute_weak_sha256_etag(&material)
+}
+
 /// `GET /api/envs[?sizes=1]`
 pub async fn envs_status_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(q): Query<StatusQuery>,
 ) -> Response {
     let mgr = state.envs.clone();
-    match tokio::task::spawn_blocking(move || mgr.status(q.sizes == Some(1))).await {
-        Ok(v) => Json(v).into_response(),
+    let include_sizes = q.sizes == Some(1);
+    match tokio::task::spawn_blocking(move || {
+        let gen_before = mgr.generation();
+        let status = mgr.status(include_sizes);
+        let gen_after = mgr.generation();
+        (gen_before.max(gen_after), status)
+    })
+    .await
+    {
+        Ok((generation, v)) => {
+            let etag = compute_envs_status_etag(generation, include_sizes, &v);
+            if crate::if_none_match_matches(&req_headers, &etag) {
+                return crate::not_modified_response(&etag, ENVS_STATUS_CACHE_CONTROL);
+            }
+            let mut resp = Json(v).into_response();
+            let headers = resp.headers_mut();
+            headers.insert(
+                crate::status_cache::X_CGS_CACHE_HEADER,
+                HeaderValue::from_static("MISS"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(ENVS_STATUS_CACHE_CONTROL),
+            );
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                headers.insert(header::ETAG, val);
+            }
+            resp
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

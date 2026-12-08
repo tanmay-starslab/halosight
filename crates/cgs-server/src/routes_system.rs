@@ -38,6 +38,7 @@ pub(crate) struct HealthResponse {
     engine: &'static str,
     version: &'static str,
     chat: chat::ChatHealthFragment,
+    uptime_secs: u64,
 }
 
 pub(crate) async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -46,6 +47,7 @@ pub(crate) async fn health_handler(State(state): State<AppState>) -> Json<Health
         engine: "cgs-core-rust",
         version: ENGINE_VERSION,
         chat: state.chat.health_fragment(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
     })
 }
 
@@ -2252,6 +2254,45 @@ mod bounded_http_tests {
         assert_eq!(state.cache.max_bytes(), 512 * 1024 * 1024);
 
         drop(pin);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn health_handler_preserves_fields_and_exposes_uptime_secs() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("routes-system-health");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = crate::build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(val["status"], "ok");
+        assert_eq!(val["engine"], "cgs-core-rust");
+        assert_eq!(val["version"], ENGINE_VERSION);
+        assert!(val["chat"].is_object(), "chat fragment must remain present");
+        let uptime_secs = val["uptime_secs"]
+            .as_u64()
+            .expect("GET /api/health must expose integer uptime_secs");
+        assert!(
+            uptime_secs <= 60,
+            "fresh server uptime_secs should be small, got {uptime_secs}"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

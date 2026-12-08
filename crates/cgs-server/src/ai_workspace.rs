@@ -5999,6 +5999,7 @@ pub async fn execute_scientific_tool(
                     let sizes = args.get("sizes").and_then(Value::as_bool).map(u8::from);
                     let resp = crate::envs::envs_status_handler(
                         State(state.clone()),
+                        axum::http::HeaderMap::new(),
                         Query(crate::envs::StatusQuery { sizes }),
                     )
                     .await;
