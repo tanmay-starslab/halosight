@@ -862,7 +862,8 @@
     }
 
     .spectra-canvas-wrap.is-stale-loading > canvas {
-      opacity: 0.55;
+      opacity: 0.86;
+      pointer-events: auto;
       transition: opacity 150ms ease;
     }
     .spectra-canvas:focus-visible {

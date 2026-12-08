@@ -4,6 +4,10 @@ import {
   activityStore,
   type ActivitySnapshot,
 } from '../state/activityStore';
+import {
+  inFlightTracker,
+  type InFlightSnapshot,
+} from '../api/requestScheduler';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { settingsStore } from '../state/settingsStore';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
@@ -291,7 +295,11 @@ export class StatusBar {
   private activityBtnEl!: HTMLButtonElement;
   private activityLedEl!: HTMLElement;
   private activityCountEl!: HTMLElement;
+  private computingPillEl!: HTMLElement;
+  private computingTextEl!: HTMLElement;
   private perfBtnEl!: HTMLButtonElement;
+  private inFlightSnap: InFlightSnapshot = inFlightTracker.getSnapshot();
+  private unsubInFlight: (() => void) | null = null;
   private renderedLeftWs: WorkspaceId | null = null;
   private renderedCenterWs: WorkspaceId | null = null;
   private lastStudioEngineRemote = false;
@@ -330,6 +338,7 @@ export class StatusBar {
     this.renderShell();
     this.sync(store.get());
     this.syncActivity(activityStore.get());
+    this.syncInFlight(inFlightTracker.getSnapshot());
 
     this.unsubStore = store.subscribe((state) => {
       const nextWs = resolveEffectiveWorkspace(workspaceRouter.getActive(), state.layoutMode);
@@ -337,6 +346,7 @@ export class StatusBar {
       this.sync(state);
     });
     this.unsubActivity = activityStore.subscribe((snap) => this.syncActivity(snap));
+    this.unsubInFlight = inFlightTracker.subscribe((snap) => this.syncInFlight(snap));
     this.unsubWorkspace = workspaceRouter.subscribe((ws) => {
       this.activeWorkspace = resolveEffectiveWorkspace(ws, store.get().layoutMode);
       this.sync(store.get());
@@ -433,6 +443,16 @@ export class StatusBar {
       <div class="status-group status-group-center" data-slot="center-ctx"></div>
 
       <div class="status-group status-group-right">
+        <div
+          class="cgs-computing-pill cgs-computing-pill--inline"
+          data-slot="sb-computing-pill"
+          role="status"
+          aria-live="polite"
+          hidden
+        >
+          <span class="cgs-computing-dot" aria-hidden="true"></span>
+          <span data-slot="sb-computing-text">Computing…</span>
+        </div>
         <button
           type="button"
           class="sb-activity-btn"
@@ -495,6 +515,8 @@ export class StatusBar {
     this.activityBtnEl = this.el.querySelector('[data-action="toggle-bg-activity"]')!;
     this.activityLedEl = this.el.querySelector('[data-slot="activity-led"]')!;
     this.activityCountEl = this.el.querySelector('[data-slot="activity-count"]')!;
+    this.computingPillEl = this.el.querySelector('[data-slot="sb-computing-pill"]')!;
+    this.computingTextEl = this.el.querySelector('[data-slot="sb-computing-text"]')!;
     this.perfBtnEl = this.el.querySelector('[data-toggle-perf-hud]')!;
 
     this.perfBtnEl?.addEventListener('click', (e) => {
@@ -615,12 +637,25 @@ export class StatusBar {
     }
   }
 
+  private syncInFlight(snap: InFlightSnapshot): void {
+    this.inFlightSnap = snap;
+    const isBusy = snap.activeCount > 0;
+    if (this.computingPillEl) {
+      this.computingPillEl.hidden = !isBusy;
+    }
+    if (this.computingTextEl) {
+      this.computingTextEl.textContent = snap.primaryLabel ?? 'Computing…';
+    }
+    this.syncActivity(activityStore.get());
+  }
+
   private syncActivity(snap: ActivitySnapshot): void {
     this.activityBtnEl.setAttribute('aria-expanded', String(snap.isOpen));
     const connected = store.get().telemetry.connected || snap.online;
     const activeCount = snap.online ? snap.totalActiveCount : 0;
-    this.activityLedEl.classList.toggle('busy', activeCount > 0);
-    this.activityLedEl.classList.toggle('live', connected && activeCount === 0);
+    const anyBusy = activeCount > 0 || this.inFlightSnap.activeCount > 0;
+    this.activityLedEl.classList.toggle('busy', anyBusy);
+    this.activityLedEl.classList.toggle('live', connected && !anyBusy);
     if (activeCount > 0) {
       this.activityCountEl.textContent = String(activeCount);
       this.activityCountEl.hidden = false;
@@ -1027,6 +1062,8 @@ export class StatusBar {
     this.unsubStore = null;
     this.unsubActivity?.();
     this.unsubActivity = null;
+    this.unsubInFlight?.();
+    this.unsubInFlight = null;
     this.unsubWorkspace?.();
     this.unsubWorkspace = null;
     this.unsubMacro?.();

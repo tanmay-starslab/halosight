@@ -5,6 +5,27 @@ import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 }
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
 import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
+import {
+  coreAbortRegistry,
+  createLinkedAbort,
+  inFlightTracker,
+} from './requestScheduler';
+export {
+  KeyedAbortController,
+  coreAbortRegistry,
+  createDebouncedAbortableTask,
+  createInFlightTracker,
+  createLinkedAbort,
+  inFlightTracker,
+  isAbortError,
+  type DebouncedAbortOptions,
+  type DebouncedAbortableTask,
+  type InFlightJob,
+  type InFlightListener,
+  type InFlightSnapshot,
+  type InFlightTracker,
+  type InFlightWorkspace,
+} from './requestScheduler';
 
 import type {
   CloudyModelId,
@@ -1386,6 +1407,38 @@ export async function fetchVolumeCube(params: {
   halfExtent: number;
   lodLevel: number;
   /** Selected CLOUDY ionization grid (`c17-fg11` default or `c23-fg20`) for ion fields. */
+  model?: CloudyModelId;
+  signal?: AbortSignal;
+  /** Optional keyed abort slot so newer requests for the same key abort superseded ones. */
+  cancelKey?: string;
+}): Promise<VolumeCube> {
+  const { signal: linkedSignal, cleanup } = createLinkedAbort(
+    coreAbortRegistry,
+    params.cancelKey,
+    params.signal,
+  );
+  const doneTracking = inFlightTracker.begin({
+    key: params.cancelKey ?? 'volume-cube',
+    label: 'Updating 3D volume…',
+    workspace: 'cgm',
+  });
+  try {
+    return await fetchVolumeCubeInternal({ ...params, signal: linkedSignal });
+  } finally {
+    cleanup();
+    doneTracking();
+  }
+}
+
+async function fetchVolumeCubeInternal(params: {
+  engineMode: EngineMode;
+  object: CosmicObject;
+  field: FieldId;
+  renderMode?: RenderMode;
+  emissionLine?: EmissionLineId;
+  center: [number, number, number];
+  halfExtent: number;
+  lodLevel: number;
   model?: CloudyModelId;
   signal?: AbortSignal;
 }): Promise<VolumeCube> {
@@ -3265,23 +3318,32 @@ export async function castLocalSimulationSurvey(
   params: CastLocalSurveyParams = {},
 ): Promise<CastLocalSurveyResponse> {
   const { signal, ...bodyFields } = params;
-  const res = await fetch(`${API_BASE}/api/simulation/cast-survey`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(bodyFields),
-    signal,
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) detail = errJson.error;
-    } catch {
-      // ignore parse failure
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as CastLocalSurveyResponse;
+  return inFlightTracker.track(
+    {
+      key: 'local-survey',
+      label: 'Running sightline survey…',
+      workspace: 'spectra',
+    },
+    async () => {
+      const res = await fetch(`${API_BASE}/api/simulation/cast-survey`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyFields),
+        signal,
+      });
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson.error) detail = errJson.error;
+        } catch {
+          // ignore parse failure
+        }
+        throw new Error(detail);
+      }
+      return (await res.json()) as CastLocalSurveyResponse;
+    },
+  );
 }
 
 /**
@@ -3291,6 +3353,40 @@ export async function castLocalSimulationSurvey(
  * custom rays / offline hosted fallback), with graceful client synthesis if server is offline.
  */
 export async function castSightlineRay(params: {
+  engineMode: EngineMode;
+  object: CosmicObject;
+  ray: RayGeometry;
+  controls: SpectraControls;
+  sightlineId?: string | null;
+  customRay?: boolean;
+  matchRayGeometry?: boolean;
+  rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
+  model?: 'c17-fg11' | 'c23-fg20';
+  bypassLsf?: boolean;
+  zObs?: number;
+  signal?: AbortSignal;
+  /** Optional keyed abort slot so rapid scrubs immediately cancel superseded casts. */
+  cancelKey?: string;
+}): Promise<CastSightlineResult> {
+  const { signal: linkedSignal, cleanup } = createLinkedAbort(
+    coreAbortRegistry,
+    params.cancelKey,
+    params.signal,
+  );
+  const doneTracking = inFlightTracker.begin({
+    key: params.cancelKey ?? 'sightline-ray',
+    label: 'Updating spectrum…',
+    workspace: 'spectra',
+  });
+  try {
+    return await castSightlineRayInternal({ ...params, signal: linkedSignal });
+  } finally {
+    cleanup();
+    doneTracking();
+  }
+}
+
+async function castSightlineRayInternal(params: {
   engineMode: EngineMode;
   object: CosmicObject;
   ray: RayGeometry;
@@ -4023,8 +4119,19 @@ export async function computeVelocityXcorr(params: {
   flux_b: ArrayLike<number>;
   max_lag_kms?: number;
   signal?: AbortSignal;
+  cancelKey?: string;
 }): Promise<VelocityXcorrResult> {
   const maxLag = params.max_lag_kms ?? 220;
+  const { signal: linkedSignal, cleanup } = createLinkedAbort(
+    coreAbortRegistry,
+    params.cancelKey,
+    params.signal,
+  );
+  const doneTracking = inFlightTracker.begin({
+    key: params.cancelKey ?? 'velocity-xcorr',
+    label: 'Computing cross-correlation…',
+    workspace: 'spectra',
+  });
   try {
     const res = await fetch(`${API_BASE}/api/kinematics/xcorr`, {
       method: 'POST',
@@ -4035,7 +4142,7 @@ export async function computeVelocityXcorr(params: {
         flux_b: Array.from(params.flux_b),
         max_lag_kms: maxLag,
       }),
-      signal: params.signal,
+      signal: linkedSignal,
     });
     if (res.ok) {
       const json = (await res.json()) as VelocityXcorrResult;
@@ -4049,7 +4156,10 @@ export async function computeVelocityXcorr(params: {
       }
     }
   } catch (err) {
-    if (params.signal?.aborted) throw err;
+    if (linkedSignal?.aborted) throw err;
+  } finally {
+    cleanup();
+    doneTracking();
   }
   return computeVelocityXcorrLocal(params.vel_kms, params.flux_a, params.flux_b, maxLag);
 }
@@ -4088,56 +4198,65 @@ export async function castCompoundRay(params: {
   model?: string;
   signal?: AbortSignal;
 }): Promise<CompoundRayApiResponse> {
-  const qs = params.model ? `?model=${encodeURIComponent(params.model)}` : '';
-  const res = await fetch(`${API_BASE}/api/raycast/compound${qs}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      z_start: params.z_start,
-      ...(params.z_end !== undefined ? { z_end: params.z_end } : {}),
-      ...(params.n_segments !== undefined ? { n_segments: params.n_segments } : {}),
-      ...(params.seed !== undefined ? { seed: params.seed } : {}),
-    }),
-    signal: params.signal,
-  });
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error || `Compound raycast failed (${res.status})`);
-  }
-  const json = (await res.json()) as Record<string, unknown>;
-  const provenanceCapsule =
-    json.provenance && typeof json.provenance === 'object'
-      ? (json.provenance as SightlineProvenanceCapsule)
-      : null;
-  const anomalies = Array.isArray(json.anomalies)
-    ? (json.anomalies as SightlineAnomalyFlag[])
-    : [];
-  const rawCosmo =
-    json.cosmology && typeof json.cosmology === 'object'
-      ? (json.cosmology as Record<string, unknown>)
-      : null;
-  const cosmology: CompoundRayCosmology | null =
-    rawCosmo &&
-    Number.isFinite(Number(rawCosmo.h0_kms_mpc)) &&
-    Number.isFinite(Number(rawCosmo.omega_m)) &&
-    Number.isFinite(Number(rawCosmo.omega_l))
-      ? {
-          h0_kms_mpc: Number(rawCosmo.h0_kms_mpc),
-          omega_m: Number(rawCosmo.omega_m),
-          omega_l: Number(rawCosmo.omega_l),
-        }
-      : null;
-  return {
-    z_start: Number(json.z_start ?? params.z_start),
-    z_end: Number(json.z_end ?? params.z_end ?? 0),
-    total_length_kpc: Number(json.total_length_kpc ?? 0),
-    delta_x: Number(json.delta_x ?? 0),
-    num_segments: Number(json.num_segments ?? 0),
-    provenanceCapsule,
-    anomalies,
-    cosmology,
-    raw: json,
-  };
+  return inFlightTracker.track(
+    {
+      key: 'compound-ray',
+      label: 'Computing compound ray…',
+      workspace: 'spectra',
+    },
+    async () => {
+      const qs = params.model ? `?model=${encodeURIComponent(params.model)}` : '';
+      const res = await fetch(`${API_BASE}/api/raycast/compound${qs}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          z_start: params.z_start,
+          ...(params.z_end !== undefined ? { z_end: params.z_end } : {}),
+          ...(params.n_segments !== undefined ? { n_segments: params.n_segments } : {}),
+          ...(params.seed !== undefined ? { seed: params.seed } : {}),
+        }),
+        signal: params.signal,
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || `Compound raycast failed (${res.status})`);
+      }
+      const json = (await res.json()) as Record<string, unknown>;
+      const provenanceCapsule =
+        json.provenance && typeof json.provenance === 'object'
+          ? (json.provenance as SightlineProvenanceCapsule)
+          : null;
+      const anomalies = Array.isArray(json.anomalies)
+        ? (json.anomalies as SightlineAnomalyFlag[])
+        : [];
+      const rawCosmo =
+        json.cosmology && typeof json.cosmology === 'object'
+          ? (json.cosmology as Record<string, unknown>)
+          : null;
+      const cosmology: CompoundRayCosmology | null =
+        rawCosmo &&
+        Number.isFinite(Number(rawCosmo.h0_kms_mpc)) &&
+        Number.isFinite(Number(rawCosmo.omega_m)) &&
+        Number.isFinite(Number(rawCosmo.omega_l))
+          ? {
+              h0_kms_mpc: Number(rawCosmo.h0_kms_mpc),
+              omega_m: Number(rawCosmo.omega_m),
+              omega_l: Number(rawCosmo.omega_l),
+            }
+          : null;
+      return {
+        z_start: Number(json.z_start ?? params.z_start),
+        z_end: Number(json.z_end ?? params.z_end ?? 0),
+        total_length_kpc: Number(json.total_length_kpc ?? 0),
+        delta_x: Number(json.delta_x ?? 0),
+        num_segments: Number(json.num_segments ?? 0),
+        provenanceCapsule,
+        anomalies,
+        cosmology,
+        raw: json,
+      };
+    },
+  );
 }
 
 /**
