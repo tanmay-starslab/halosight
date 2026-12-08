@@ -59,10 +59,11 @@ pub async fn rascas_run_handler(
     State(state): State<AppState>,
     Json(req): Json<RascasToolkitRequest>,
 ) -> Response {
-    let allow_upstream = !matches!(
-        state.backends.mode_for("rascas"),
-        BackendExecutionMode::Preview
-    );
+    let allow_upstream = req.prefer_upstream
+        || !matches!(
+            state.backends.mode_for("rascas"),
+            BackendExecutionMode::Preview
+        );
     let res = tokio::task::spawn_blocking(move || -> Result<RascasToolkitResult, String> {
         run_rascas_toolkit_with_mode(&req, allow_upstream)
     })

@@ -18,13 +18,22 @@ use crate::ionization::{
     ion_fraction_cloudy_with_model, IonId, IonizationModel, NH_MAX, NH_MIN, T_MAX, T_MIN, Z_MAX,
     Z_MIN,
 };
+use crate::subprocess_probe::{
+    path_free_binary_label, probe_external_binary, read_confined_text_file,
+    run_bounded_command_timeout, sanitized_stderr_snippet, BoundedProbeError, IsolatedTempDir,
+    DEFAULT_CONFINED_OUTPUT_MAX_BYTES, DEFAULT_PROBE_MAX_STDERR_BYTES,
+    DEFAULT_PROBE_MAX_STDOUT_BYTES,
+};
 use crate::volume::cooling_lambda_cgs;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Default wall-clock timeout for local CLOUDY binary execution.
+pub const CLOUDY_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 const LN_10: f64 = std::f64::consts::LN_10;
 const INV_0P7: f64 = 1.0 / 0.7;
@@ -278,28 +287,7 @@ pub fn detect_local_cloudy_bridge() -> CloudyExternalBridgeStatus {
 }
 
 fn detect_local_cloudy_bridge_uncached() -> CloudyExternalBridgeStatus {
-    let mut found: Option<PathBuf> = None;
-
-    if let Some(env_exe) = std::env::var_os("CLOUDY_EXE") {
-        let p = PathBuf::from(env_exe);
-        if p.is_file() {
-            found = Some(p);
-        }
-    }
-
-    if found.is_none() {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            'outer: for dir in std::env::split_paths(&path_var) {
-                for name in ["cloudy", "cloudy.exe"] {
-                    let cand = dir.join(name);
-                    if cand.is_file() {
-                        found = Some(cand);
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
+    let found = probe_external_binary(Some("CLOUDY_EXE"), &["cloudy", "cloudy.exe"]);
 
     match found {
         Some(path) => CloudyExternalBridgeStatus {
@@ -1170,6 +1158,216 @@ pub fn run_cloudy_toolkit(req: &CloudyToolkitRequest) -> CloudyToolkitResponse {
         external_bridge: detect_local_cloudy_bridge(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
+}
+
+/// Parse CLOUDY `.ovr` (overview) text into `(mean_te_k, mean_electron_fraction)` if at least
+/// one valid finite row is present. Accepts both tab-delimited and whitespace-delimited columns.
+fn parse_cloudy_ovr(ovr_text: &str) -> Option<(f64, Option<f64>)> {
+    let mut te_sum = 0.0_f64;
+    let mut ne_sum = 0.0_f64;
+    let mut nh_sum = 0.0_f64;
+    let mut n_rows = 0_usize;
+    for line in ovr_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 5 {
+            if let (Ok(te), Ok(nh), Ok(ne)) = (
+                cols[1].parse::<f64>(),
+                cols[3].parse::<f64>(),
+                cols[4].parse::<f64>(),
+            ) {
+                if te.is_finite() && te > 0.0 && ne.is_finite() && ne >= 0.0 {
+                    te_sum += te;
+                    ne_sum += ne;
+                    if nh.is_finite() && nh > 0.0 {
+                        nh_sum += nh;
+                    }
+                    n_rows += 1;
+                }
+            }
+        }
+    }
+    if n_rows == 0 {
+        return None;
+    }
+    let te_mean = te_sum / (n_rows as f64);
+    let xe = if nh_sum > 0.0 {
+        Some((ne_sum / nh_sum).clamp(1.0e-4, 1.5))
+    } else {
+        None
+    };
+    Some((te_mean, xe))
+}
+
+/// Parse CLOUDY `.cool` (cooling) text into mean net cooling rate `Lambda_net [erg cm^3 s^-1]`.
+fn parse_cloudy_cool(cool_text: &str, log_nh: f64) -> Option<f64> {
+    let mut net_sum = 0.0_f64;
+    let mut n_rows = 0_usize;
+    let n_h_sq = 10_f64.powf(2.0 * log_nh).max(1.0e-30);
+    for line in cool_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 4 {
+            if let (Ok(htot), Ok(ctot)) = (cols[2].parse::<f64>(), cols[3].parse::<f64>()) {
+                if htot.is_finite() && ctot.is_finite() {
+                    net_sum += (ctot - htot) / n_h_sq;
+                    n_rows += 1;
+                }
+            }
+        }
+    }
+    if n_rows > 0 {
+        Some(net_sum / (n_rows as f64))
+    } else {
+        None
+    }
+}
+
+/// Run the CLOUDY toolkit, optionally executing a local `cloudy` binary in an isolated temporary
+/// directory with bounded wall-clock timeout and memory-capped stdout/stderr capture.
+///
+/// Falls back cleanly to `"Analytical Preview"` whenever no local binary is installed or
+/// execution fails, times out, or produces no parseable `.ovr`/`.cool` outputs.
+pub fn run_cloudy_toolkit_with_mode(
+    req: &CloudyToolkitRequest,
+    allow_upstream: bool,
+) -> CloudyToolkitResponse {
+    run_cloudy_toolkit_with_timeout(req, allow_upstream, CLOUDY_UPSTREAM_TIMEOUT)
+}
+
+/// Timeout-parameterized variant of [`run_cloudy_toolkit_with_mode`] for deterministic testing.
+pub fn run_cloudy_toolkit_with_timeout(
+    req: &CloudyToolkitRequest,
+    allow_upstream: bool,
+    timeout: Duration,
+) -> CloudyToolkitResponse {
+    let mut resp = run_cloudy_toolkit(req);
+    if !allow_upstream && !req.prefer_upstream {
+        return resp;
+    }
+
+    let Some(bin_path) = probe_external_binary(Some("CLOUDY_EXE"), &["cloudy", "cloudy.exe"])
+    else {
+        resp.external_bridge.available = false;
+        resp.external_bridge.binary_path = None;
+        resp.external_bridge.engine_mode = "Analytical Preview".to_string();
+        resp.external_bridge.upstream_executed = false;
+        resp.external_bridge.upstream_note = Some(
+            "No local CLOUDY binary detected on CLOUDY_EXE or PATH; showing Analytical Preview."
+                .to_string(),
+        );
+        return resp;
+    };
+
+    let bin_label = path_free_binary_label(&bin_path, "cloudy");
+    resp.external_bridge.available = true;
+    resp.external_bridge.binary_path = Some(bin_path.to_string_lossy().into_owned());
+
+    let tmp_dir = match IsolatedTempDir::new("cloudy-upstream") {
+        Ok(dir) => dir,
+        Err(e) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Could not create temp workspace for local {bin_label} ({e}); showing Analytical Preview."
+            ));
+            return resp;
+        }
+    };
+
+    let deck_path = tmp_dir.path().join("halosight_cloudy.in");
+    if let Err(e) = std::fs::write(&deck_path, &resp.cloudy_in_deck) {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not write halosight_cloudy.in ({e}); showing Analytical Preview."
+        ));
+        return resp;
+    }
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.args(["-r", "halosight_cloudy"])
+        .current_dir(tmp_dir.path());
+
+    let output = match run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        Ok(out) => out,
+        Err(BoundedProbeError::Timeout) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Local {bin_label} run timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs().max(1)
+            ));
+            return resp;
+        }
+        Err(BoundedProbeError::Spawn(e)) | Err(BoundedProbeError::Io(e)) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Failed to execute local {bin_label} binary ({e}); showing Analytical Preview."
+            ));
+            return resp;
+        }
+    };
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let detail = sanitized_stderr_snippet(&output.stderr, 160)
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        resp.external_bridge.upstream_note = Some(format!(
+            "Local {bin_label} exited with status {code}{detail}; showing Analytical Preview."
+        ));
+        return resp;
+    }
+
+    let mut parsed_any = false;
+    if let Some(ovr_text) = read_confined_text_file(
+        tmp_dir.path(),
+        "halosight_cloudy.ovr",
+        DEFAULT_CONFINED_OUTPUT_MAX_BYTES,
+    ) {
+        if let Some((te_mean, xe_opt)) = parse_cloudy_ovr(&ovr_text) {
+            resp.log_t_eq = Some(te_mean.log10());
+            if let Some(xe) = xe_opt {
+                resp.electron_fraction_eval = xe;
+            }
+            parsed_any = true;
+        }
+    }
+
+    if let Some(cool_text) = read_confined_text_file(
+        tmp_dir.path(),
+        "halosight_cloudy.cool",
+        DEFAULT_CONFINED_OUTPUT_MAX_BYTES,
+    ) {
+        if let Some(lambda_net) = parse_cloudy_cool(&cool_text, resp.log_nh) {
+            resp.lambda_net_eval = lambda_net;
+            parsed_any = true;
+        }
+    }
+
+    if parsed_any {
+        resp.external_bridge.upstream_executed = true;
+        resp.external_bridge.engine_mode = format!("Real Upstream ({bin_label})");
+        resp.external_bridge.upstream_version = Some("local".to_string());
+        resp.external_bridge.upstream_note = Some(format!(
+            "Executed local {bin_label} binary on halosight_cloudy.in and parsed equilibrium outputs."
+        ));
+    } else {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Local {bin_label} exited 0 without parseable confined .ovr/.cool outputs; showing Analytical Preview."
+        ));
+    }
+
+    resp
 }
 
 #[cfg(test)]

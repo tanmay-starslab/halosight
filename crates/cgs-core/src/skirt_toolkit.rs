@@ -14,11 +14,24 @@
 //!   re-emission ($L_{\mathrm{IR}} = L_{\mathrm{abs}}$).
 //! - 2D mock optical continuum, ALMA sub-mm dust continuum, and line-of-sight $\tau_V$ maps.
 
+use crate::subprocess_probe::{
+    path_free_binary_label, probe_external_binary, read_confined_text_file,
+    run_bounded_command_timeout, sanitized_stderr_snippet, BoundedProbeError, IsolatedTempDir,
+    DEFAULT_CONFINED_OUTPUT_MAX_BYTES, DEFAULT_PROBE_MAX_STDERR_BYTES,
+    DEFAULT_PROBE_MAX_STDOUT_BYTES,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
+
+/// Default wall-clock timeout for local SKIRT 9 binary execution.
+pub const SKIRT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn default_skirt_engine_mode() -> String {
+    "Analytical Preview".to_string()
+}
 
 /// Canonical BibTeX citations for SKIRT 9 and RADMC-3D.
 pub const SKIRT_RADMC3D_BIBTEX: &str = r#"@ARTICLE{Camps2020A&C....3100381C,
@@ -82,6 +95,10 @@ pub struct SkirtToolkitRequest {
     pub map_size: usize,
     /// Number of Monte Carlo photon packets for exported `.ski` / `radmc3d.inp`.
     pub num_photons: u64,
+    /// When true, attempt bounded local execution of an installed `skirt` binary
+    /// on the generated `halosight.ski` XML deck instead of returning only the Analytical Preview.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 impl Default for SkirtToolkitRequest {
@@ -103,6 +120,7 @@ impl Default for SkirtToolkitRequest {
             alma_band_um: 870.0,
             map_size: 48,
             num_photons: 1_000_000,
+            prefer_upstream: false,
         }
     }
 }
@@ -167,18 +185,27 @@ pub struct SkirtInclinationPoint {
 /// directory layouts over HTTP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkirtExternalEngineStatus {
-    /// Active fast preview engine (`"native_rust"`).
+    /// Active engine (`"native_rust"` or `"upstream_<binary>"`).
     pub active_engine: String,
-    /// Dual-engine capability mode (`"native_plus_local_cli"` or `"native_plus_export"`).
+    /// Dual-engine capability mode (`"native_plus_local_cli"`, `"native_plus_export"`, or `"real_upstream"`).
     pub dual_engine_mode: String,
-    /// Whether the `skirt` (SKIRT 9) binary was detected on `PATH`.
+    /// Whether the `skirt` (SKIRT 9) binary was detected via `SKIRT_EXE` or `PATH`.
     pub skirt_cli_detected: bool,
-    /// Whether the `radmc3d` (RADMC-3D) binary was detected on `PATH`.
+    /// Whether the `radmc3d` (RADMC-3D) binary was detected via `RADMC3D_EXE` or `PATH`.
     pub radmc3d_cli_detected: bool,
     /// Recommended CLI invocation for the exported SKIRT 9 XML file.
     pub recommended_skirt_command: String,
     /// Recommended CLI invocation for the exported RADMC-3D Python driver.
     pub recommended_radmc3d_command: String,
+    /// True ONLY when this response incorporated results computed by a local SKIRT binary.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Honest human-readable provenance label (`"Analytical Preview"` or `"Real Upstream (<binary>)"`).
+    #[serde(default = "default_skirt_engine_mode")]
+    pub engine_mode: String,
+    /// Optional path-free provenance detail explaining upstream execution or fallback.
+    #[serde(default)]
+    pub upstream_note: Option<String>,
 }
 
 impl Default for SkirtExternalEngineStatus {
@@ -190,65 +217,23 @@ impl Default for SkirtExternalEngineStatus {
             radmc3d_cli_detected: false,
             recommended_skirt_command: "skirt halosight.ski".to_string(),
             recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
+            upstream_executed: false,
+            engine_mode: default_skirt_engine_mode(),
+            upstream_note: None,
         }
     }
 }
 
-/// Bounded wall-clock budget for local `PATH` binary probing (must stay <= 3 s).
-const RT_ENGINE_PROBE_BUDGET: Duration = Duration::from_secs(2);
-
-fn has_binary_on_path_bounded(binary_name: &str, deadline: Instant) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        let candidate = dir.join(binary_name);
-        if candidate.is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            let exe_candidate = dir.join(format!("{binary_name}.exe"));
-            if exe_candidate.is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn has_binary_override_or_path(env_var: &str, binary_name: &str, deadline: Instant) -> bool {
-    if let Some(raw) = std::env::var_os(env_var) {
-        let trimmed = raw.to_string_lossy().trim().to_string();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(&trimmed);
-            if path.is_file() {
-                return true;
-            }
-            if !trimmed.contains(std::path::MAIN_SEPARATOR)
-                && !trimmed.contains('/')
-                && has_binary_on_path_bounded(&trimmed, deadline)
-            {
-                return true;
-            }
-        }
-    }
-    has_binary_on_path_bounded(binary_name, deadline)
-}
-
-/// Inspect `SKIRT_EXE`, `RADMC3D_EXE`, and `PATH` (with a bounded <= 2 s budget) for
-/// local `skirt` (SKIRT 9) and `radmc3d` (RADMC-3D) binaries without spawning
-/// subprocesses or disclosing raw host filesystem paths.
+/// Inspect `SKIRT_EXE`, `RADMC3D_EXE`, and `PATH` for executable local `skirt` (SKIRT 9)
+/// and `radmc3d` (RADMC-3D) binaries without spawning subprocesses or disclosing host paths.
 ///
 /// Intentionally uncached at the core level so the HTTP layer's TTL cache (`SKIRT_STATUS_CACHE`)
 /// can detect binaries installed after server startup.
 pub fn detect_local_rt_engines() -> SkirtExternalEngineStatus {
-    let deadline = Instant::now() + RT_ENGINE_PROBE_BUDGET;
-    let skirt_cli_detected = has_binary_override_or_path("SKIRT_EXE", "skirt", deadline);
-    let radmc3d_cli_detected = has_binary_override_or_path("RADMC3D_EXE", "radmc3d", deadline);
+    let skirt_cli_detected =
+        probe_external_binary(Some("SKIRT_EXE"), &["skirt", "skirt.exe"]).is_some();
+    let radmc3d_cli_detected =
+        probe_external_binary(Some("RADMC3D_EXE"), &["radmc3d", "radmc3d.exe"]).is_some();
     let dual_engine_mode = if skirt_cli_detected || radmc3d_cli_detected {
         "native_plus_local_cli"
     } else {
@@ -262,6 +247,9 @@ pub fn detect_local_rt_engines() -> SkirtExternalEngineStatus {
         radmc3d_cli_detected,
         recommended_skirt_command: "skirt halosight.ski".to_string(),
         recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
+        upstream_executed: false,
+        engine_mode: default_skirt_engine_mode(),
+        upstream_note: None,
     }
 }
 
@@ -1691,6 +1679,196 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         presets,
         engine_status: detect_local_rt_engines(),
     }
+}
+
+/// Parsed SKIRT 9 `*_sed.dat` row: `(wavelength_um, total_flux_jy)`.
+fn parse_upstream_skirt_sed(text: &str) -> Vec<(f64, f64)> {
+    let mut pts = Vec::new();
+    for raw in text.lines() {
+        let ln = raw.trim();
+        if ln.is_empty() || ln.starts_with('#') || ln.starts_with('!') {
+            continue;
+        }
+        let cleaned = ln.replace(',', " ");
+        let mut parts = cleaned.split_whitespace();
+        if let (Some(ws), Some(fs)) = (parts.next(), parts.next()) {
+            if let (Ok(w), Ok(f)) = (ws.parse::<f64>(), fs.parse::<f64>()) {
+                if w.is_finite() && w > 0.0 && f.is_finite() && f >= 0.0 {
+                    pts.push((w, f));
+                }
+            }
+        }
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pts
+}
+
+fn interp_skirt_sed_flux_jy(pts: &[(f64, f64)], lam_um: f64) -> f64 {
+    if pts.is_empty() {
+        return 0.0;
+    }
+    if lam_um <= pts[0].0 {
+        return pts[0].1;
+    }
+    if lam_um >= pts[pts.len() - 1].0 {
+        return pts[pts.len() - 1].1;
+    }
+    let pos = pts.partition_point(|(w, _)| *w < lam_um);
+    let (w0, f0) = pts[pos - 1];
+    let (w1, f1) = pts[pos];
+    let frac = if (w1 - w0).abs() > 1.0e-12 {
+        (lam_um - w0) / (w1 - w0)
+    } else {
+        0.0
+    };
+    (f0 + frac * (f1 - f0)).max(0.0)
+}
+
+/// Run the SKIRT / RADMC-3D toolkit, optionally invoking a local `skirt` binary in an isolated
+/// temporary directory with bounded timeout and memory-capped stdout/stderr capture.
+///
+/// Falls back cleanly to `"Analytical Preview"` whenever no local binary is installed or
+/// execution fails, times out, or produces no parseable SED output.
+pub fn run_skirt_toolkit_with_mode(
+    req: &SkirtToolkitRequest,
+    allow_upstream: bool,
+) -> SkirtToolkitResponse {
+    run_skirt_toolkit_with_timeout(req, allow_upstream, SKIRT_UPSTREAM_TIMEOUT)
+}
+
+/// Timeout-parameterized variant of [`run_skirt_toolkit_with_mode`] for deterministic testing.
+pub fn run_skirt_toolkit_with_timeout(
+    req: &SkirtToolkitRequest,
+    allow_upstream: bool,
+    timeout: Duration,
+) -> SkirtToolkitResponse {
+    let mut resp = run_skirt_toolkit(req);
+    if !allow_upstream && !req.prefer_upstream {
+        return resp;
+    }
+
+    let Some(bin_path) = probe_external_binary(Some("SKIRT_EXE"), &["skirt", "skirt.exe"]) else {
+        resp.engine_status.upstream_executed = false;
+        resp.engine_status.engine_mode = default_skirt_engine_mode();
+        resp.engine_status.upstream_note = Some(
+            "No local SKIRT binary detected on SKIRT_EXE or PATH; showing Analytical Preview."
+                .to_string(),
+        );
+        return resp;
+    };
+
+    let bin_label = path_free_binary_label(&bin_path, "skirt");
+    resp.engine_status.skirt_cli_detected = true;
+
+    let tmp_dir = match IsolatedTempDir::new("skirt-upstream") {
+        Ok(dir) => dir,
+        Err(e) => {
+            resp.engine_status.upstream_note = Some(format!(
+                "Could not create temp workspace for local {bin_label} ({e}); showing Analytical Preview."
+            ));
+            return resp;
+        }
+    };
+
+    let ski_path = tmp_dir.path().join("halosight.ski");
+    if let Err(e) = std::fs::write(&ski_path, &resp.skirt_ski_xml) {
+        resp.engine_status.upstream_note = Some(format!(
+            "Could not write halosight.ski ({e}); showing Analytical Preview."
+        ));
+        return resp;
+    }
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg("halosight.ski").current_dir(tmp_dir.path());
+
+    let output = match run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        Ok(out) => out,
+        Err(BoundedProbeError::Timeout) => {
+            resp.engine_status.upstream_note = Some(format!(
+                "Local {bin_label} run timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs().max(1)
+            ));
+            return resp;
+        }
+        Err(BoundedProbeError::Spawn(e)) | Err(BoundedProbeError::Io(e)) => {
+            resp.engine_status.upstream_note = Some(format!(
+                "Failed to execute local {bin_label} binary ({e}); showing Analytical Preview."
+            ));
+            return resp;
+        }
+    };
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let detail = sanitized_stderr_snippet(&output.stderr, 160)
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        resp.engine_status.upstream_note = Some(format!(
+            "Local {bin_label} exited with status {code}{detail}; showing Analytical Preview."
+        ));
+        return resp;
+    }
+
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for fname in [
+        "halosight_halosight_inclined_sed.dat",
+        "halosight_sed.dat",
+        "skirt_sed.dat",
+    ] {
+        if let Some(txt) =
+            read_confined_text_file(tmp_dir.path(), fname, DEFAULT_CONFINED_OUTPUT_MAX_BYTES)
+        {
+            let parsed = parse_upstream_skirt_sed(&txt);
+            if parsed.len() >= 3 {
+                pts = parsed;
+                break;
+            }
+        }
+    }
+    if pts.len() < 3 {
+        if let Ok(stdout_str) = std::str::from_utf8(&output.stdout) {
+            pts = parse_upstream_skirt_sed(stdout_str);
+        }
+    }
+
+    let peak_jy = pts.iter().map(|(_, f)| *f).fold(0.0_f64, f64::max);
+    if pts.len() >= 3 && peak_jy > 0.0 {
+        for pt in &mut resp.sed {
+            let flux_jy = interp_skirt_sed_flux_jy(&pts, pt.wavelength_um);
+            let flux_mjy = flux_jy * 1_000.0;
+            if pt.total_flux_mjy > 1.0e-30 && flux_mjy.is_finite() {
+                let ratio = (flux_mjy / pt.total_flux_mjy).clamp(0.0, 1.0e6);
+                pt.total_lsun *= ratio;
+                pt.attenuated_stellar_lsun *= ratio;
+                pt.dust_emission_lsun *= ratio;
+            }
+            pt.total_flux_mjy = flux_mjy;
+        }
+        resp.alma_flux_mjy = interp_skirt_sed_flux_jy(&pts, resp.alma_band_um) * 1_000.0;
+        resp.engine_status.active_engine = format!("upstream_{bin_label}");
+        resp.engine_status.dual_engine_mode = "real_upstream".to_string();
+        resp.engine_status.upstream_executed = true;
+        resp.engine_status.engine_mode = format!("Real Upstream ({bin_label})");
+        resp.engine_status.upstream_note = Some(format!(
+            "Executed local {bin_label} binary on halosight.ski and parsed {} SED wavelength bins.",
+            pts.len()
+        ));
+    } else {
+        resp.engine_status.upstream_note = Some(format!(
+            "Local {bin_label} exited 0 without parseable confined SED output; showing Analytical Preview."
+        ));
+    }
+
+    resp
 }
 
 #[cfg(test)]

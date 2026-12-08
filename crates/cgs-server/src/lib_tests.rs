@@ -8608,6 +8608,12 @@ with h5py.File(path, "w") as f:
         let fake_radmc = dir.path().join("radmc3d");
         std::fs::write(&fake_skirt, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::write(&fake_radmc, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_skirt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fake_radmc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let prev_skirt = std::env::var_os("SKIRT_EXE");
         let prev_radmc = std::env::var_os("RADMC3D_EXE");

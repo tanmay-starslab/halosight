@@ -23,15 +23,22 @@
 //!   and integrated 1D spectral diagnostics.
 
 use crate::subprocess_probe::{
-    run_bounded_command_timeout, DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
+    path_free_binary_label, probe_external_binary, read_confined_text_file,
+    run_bounded_command_timeout, sanitized_stderr_snippet, BoundedProbeError, IsolatedTempDir,
+    DEFAULT_CONFINED_OUTPUT_MAX_BYTES, DEFAULT_PROBE_MAX_STDERR_BYTES,
+    DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn default_rascas_engine_mode() -> String {
+    "Analytical Preview".to_string()
+}
 
 /// Speed of light in vacuum (`km/s`).
 pub const C_KMS: f64 = 299_792.458;
@@ -273,6 +280,9 @@ pub struct RascasToolkitRequest {
     pub n_photons: usize,
     /// Deterministic PRNG seed.
     pub seed: u64,
+    /// When true, prefer executing a local `rascas`/`colt` binary in an isolated temp dir.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 impl Default for RascasToolkitRequest {
@@ -297,6 +307,7 @@ impl Default for RascasToolkitRequest {
             v_half_window_kms: 900.0,
             n_photons: 4000,
             seed: 42,
+            prefer_upstream: false,
         }
     }
 }
@@ -416,6 +427,15 @@ pub struct ResonantDiagnostics {
 pub struct RascasToolkitResult {
     pub toolkit_id: String,
     pub engine_used: String,
+    /// Honest human-readable provenance (`"Analytical Preview"` or `"Real Upstream (<binary>)"`).
+    #[serde(default = "default_rascas_engine_mode")]
+    pub engine_mode: String,
+    /// True ONLY when this response incorporated results computed by a local RASCAS/COLT binary.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Optional path-free provenance detail explaining upstream execution or fallback.
+    #[serde(default)]
+    pub upstream_note: Option<String>,
     pub preset_id: String,
     pub line: ResonantLine,
     pub line_label: String,
@@ -519,6 +539,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 800.0,
                 n_photons: 4000,
                 seed: 235,
+                prefer_upstream: false,
             },
         },
         RascasPreset {
@@ -545,6 +566,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 1200.0,
                 n_photons: 4000,
                 seed: 95,
+                prefer_upstream: false,
             },
         },
         RascasPreset {
@@ -571,6 +593,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 1100.0,
                 n_photons: 4000,
                 seed: 260,
+                prefer_upstream: false,
             },
         },
         RascasPreset {
@@ -597,6 +620,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 900.0,
                 n_photons: 4000,
                 seed: 420,
+                prefer_upstream: false,
             },
         },
     ]
@@ -1546,6 +1570,9 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     Ok(RascasToolkitResult {
         toolkit_id: "rascas".to_string(),
         engine_used: "rust_native_rascas_colt_mcrt".to_string(),
+        engine_mode: default_rascas_engine_mode(),
+        upstream_executed: false,
+        upstream_note: None,
         preset_id: req.preset_id.clone(),
         line: req.line,
         line_label: req.line.display_name().to_string(),
@@ -1896,57 +1923,11 @@ pub fn rascas_colt_bibtex() -> &'static str {
 }"#
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
-}
-
 /// Locates a Fortran/C++ binary (e.g. RASCAS or COLT) via an optional environment variable
 /// override or `PATH` lookup WITHOUT invoking `--version` (Fortran RASCAS treats `argv[1]`
 /// as a parameter filename and exits non-zero on `--version`).
 pub fn probe_binary_executable(candidates: &[&str], env_var: Option<&str>) -> Option<PathBuf> {
-    if let Some(var) = env_var {
-        if let Ok(raw) = std::env::var(var) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if is_executable_file(&p) {
-                    return Some(p);
-                }
-                if p.components().count() == 1 {
-                    if let Some(path_os) = std::env::var_os("PATH") {
-                        for dir in std::env::split_paths(&path_os) {
-                            let cand = dir.join(trimmed);
-                            if is_executable_file(&cand) {
-                                return Some(cand);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            for bin in candidates {
-                let cand = dir.join(bin);
-                if is_executable_file(&cand) {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
+    probe_external_binary(env_var, candidates)
 }
 
 fn probe_python_rascas_packages(
@@ -2033,8 +2014,16 @@ pub fn detect_local_rascas_bridge_with_options(
         }
     }
 
-    let rascas_bin = probe_binary_executable(&["RASCAS", "rascas"], Some("RASCAS_EXE")).is_some();
-    let colt_bin = probe_binary_executable(&["COLT", "colt"], Some("COLT_EXE")).is_some();
+    let rascas_bin = probe_binary_executable(
+        &["RASCAS", "rascas", "RASCAS.exe", "rascas.exe"],
+        Some("RASCAS_EXE"),
+    )
+    .is_some();
+    let colt_bin = probe_binary_executable(
+        &["COLT", "colt", "COLT.exe", "colt.exe"],
+        Some("COLT_EXE"),
+    )
+    .is_some();
     let (astropy_version, mpdaf_version) =
         probe_python_rascas_packages(python_exe, isolate_managed);
     let mpdaf_ok = mpdaf_version.is_some();
@@ -2102,99 +2091,161 @@ fn parse_upstream_rascas_spectrum(text: &str) -> Vec<(f64, f64)> {
 }
 
 /// Runs the RASCAS/COLT toolkit, optionally invoking a local `rascas`/`colt` binary in an
-/// isolated temporary directory when `allow_upstream` is true. Falls back cleanly to the
-/// built-in Rust Analytical Preview whenever no local binary produces an emergent spectrum.
+/// isolated temporary directory when `allow_upstream` or `req.prefer_upstream` is true.
+/// Falls back cleanly to `"Analytical Preview"` whenever no local binary produces an emergent
+/// spectrum or execution fails/times out.
 pub fn run_rascas_toolkit_with_mode(
     req: &RascasToolkitRequest,
     allow_upstream: bool,
 ) -> Result<RascasToolkitResult, String> {
+    run_rascas_toolkit_with_timeout(req, allow_upstream, UPSTREAM_EXEC_TIMEOUT)
+}
+
+/// Timeout-parameterized variant of [`run_rascas_toolkit_with_mode`] for deterministic testing.
+pub fn run_rascas_toolkit_with_timeout(
+    req: &RascasToolkitRequest,
+    allow_upstream: bool,
+    timeout: Duration,
+) -> Result<RascasToolkitResult, String> {
     let mut res = run_rascas_toolkit(req)?;
-    if !allow_upstream {
+    if !allow_upstream && !req.prefer_upstream {
         return Ok(res);
     }
 
-    let binary = probe_binary_executable(&["RASCAS", "rascas"], Some("RASCAS_EXE"))
-        .map(|p| ("rascas", p))
-        .or_else(|| {
-            probe_binary_executable(&["COLT", "colt"], Some("COLT_EXE")).map(|p| ("colt", p))
-        });
+    let binary = probe_binary_executable(
+        &["RASCAS", "rascas", "RASCAS.exe", "rascas.exe"],
+        Some("RASCAS_EXE"),
+    )
+    .map(|p| ("rascas", p))
+    .or_else(|| {
+        probe_binary_executable(&["COLT", "colt", "COLT.exe", "colt.exe"], Some("COLT_EXE"))
+            .map(|p| ("colt", p))
+    });
 
     let Some((label, bin_path)) = binary else {
+        res.upstream_note = Some(
+            "No local RASCAS/COLT binary detected on RASCAS_EXE, COLT_EXE, or PATH; showing Analytical Preview."
+                .to_string(),
+        );
         return Ok(res);
     };
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "cgs-rascas-upstream-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    if std::fs::create_dir_all(&tmp_dir).is_err() {
+    let bin_label = path_free_binary_label(&bin_path, label);
+    let tmp_dir = match IsolatedTempDir::new("rascas-upstream") {
+        Ok(dir) => dir,
+        Err(e) => {
+            res.upstream_note = Some(format!(
+                "Could not create temp workspace for local {bin_label} ({e}); showing Analytical Preview."
+            ));
+            return Ok(res);
+        }
+    };
+
+    let cfg_path = tmp_dir.path().join("params_RASCAS.cfg");
+    if let Err(e) = std::fs::write(&cfg_path, &res.rascas_params_cfg) {
+        res.upstream_note = Some(format!(
+            "Could not write params_RASCAS.cfg ({e}); showing Analytical Preview."
+        ));
         return Ok(res);
     }
-    let cfg_path = tmp_dir.join("params_RASCAS.cfg");
-    let write_ok = std::fs::write(&cfg_path, &res.rascas_params_cfg).is_ok();
-    if write_ok {
-        let mut cmd = Command::new(&bin_path);
-        cmd.arg(&cfg_path).current_dir(&tmp_dir);
-        if let Ok(output) = run_bounded_command_timeout(
-            &mut cmd,
-            UPSTREAM_EXEC_TIMEOUT,
-            DEFAULT_PROBE_MAX_STDOUT_BYTES,
-            DEFAULT_PROBE_MAX_STDERR_BYTES,
-        ) {
-            if output.status.success() {
-                let mut pts: Vec<(f64, f64)> = Vec::new();
-                for fname in ["rascas_spectrum.dat", "rascas_result.dat"] {
-                    let p = tmp_dir.join(fname);
-                    if let Ok(txt) = std::fs::read_to_string(&p) {
-                        pts = parse_upstream_rascas_spectrum(&txt);
-                        if pts.len() >= 5 {
-                            break;
-                        }
-                    }
-                }
-                if pts.len() < 5 {
-                    if let Ok(stdout_str) = std::str::from_utf8(&output.stdout) {
-                        pts = parse_upstream_rascas_spectrum(stdout_str);
-                    }
-                }
-                if pts.len() >= 5 {
-                    let peak_up = pts.iter().map(|(_, f)| *f).fold(0.0_f64, f64::max);
-                    let peak_ref = res
-                        .integrated_spectrum
-                        .iter()
-                        .map(|sp| sp.flux_1e18)
-                        .fold(0.0_f64, f64::max)
-                        .max(1.0e-6);
-                    if peak_up > 0.0 {
-                        let scale = peak_ref / peak_up;
-                        for sp in &mut res.integrated_spectrum {
-                            let v = sp.velocity_kms;
-                            let val = if v <= pts[0].0 || v >= pts[pts.len() - 1].0 {
-                                0.0
-                            } else {
-                                let pos = pts.partition_point(|(pv, _)| *pv < v);
-                                let (v0, f0) = pts[pos - 1];
-                                let (v1, f1) = pts[pos];
-                                let frac = if (v1 - v0).abs() > 1.0e-12 {
-                                    (v - v0) / (v1 - v0)
-                                } else {
-                                    0.0
-                                };
-                                (f0 + frac * (f1 - f0)) * scale
-                            };
-                            sp.flux_1e18 = val;
-                        }
-                        res.engine_used = format!("upstream_{label}");
-                    }
-                }
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg("params_RASCAS.cfg").current_dir(tmp_dir.path());
+    let output = match run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        Ok(out) => out,
+        Err(BoundedProbeError::Timeout) => {
+            res.upstream_note = Some(format!(
+                "Local {bin_label} run timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs().max(1)
+            ));
+            return Ok(res);
+        }
+        Err(BoundedProbeError::Spawn(e)) | Err(BoundedProbeError::Io(e)) => {
+            res.upstream_note = Some(format!(
+                "Failed to execute local {bin_label} binary ({e}); showing Analytical Preview."
+            ));
+            return Ok(res);
+        }
+    };
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let detail = sanitized_stderr_snippet(&output.stderr, 160)
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        res.upstream_note = Some(format!(
+            "Local {bin_label} exited with status {code}{detail}; showing Analytical Preview."
+        ));
+        return Ok(res);
+    }
+
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for fname in ["rascas_spectrum.dat", "rascas_result.dat"] {
+        if let Some(txt) =
+            read_confined_text_file(tmp_dir.path(), fname, DEFAULT_CONFINED_OUTPUT_MAX_BYTES)
+        {
+            pts = parse_upstream_rascas_spectrum(&txt);
+            if pts.len() >= 5 {
+                break;
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if pts.len() < 5 {
+        if let Ok(stdout_str) = std::str::from_utf8(&output.stdout) {
+            pts = parse_upstream_rascas_spectrum(stdout_str);
+        }
+    }
+
+    if pts.len() >= 5 {
+        let peak_up = pts.iter().map(|(_, f)| *f).fold(0.0_f64, f64::max);
+        let peak_ref = res
+            .integrated_spectrum
+            .iter()
+            .map(|sp| sp.flux_1e18)
+            .fold(0.0_f64, f64::max)
+            .max(1.0e-6);
+        if peak_up > 0.0 {
+            let scale = peak_ref / peak_up;
+            for sp in &mut res.integrated_spectrum {
+                let v = sp.velocity_kms;
+                let val = if v <= pts[0].0 || v >= pts[pts.len() - 1].0 {
+                    0.0
+                } else {
+                    let pos = pts.partition_point(|(pv, _)| *pv < v);
+                    let (v0, f0) = pts[pos - 1];
+                    let (v1, f1) = pts[pos];
+                    let frac = if (v1 - v0).abs() > 1.0e-12 {
+                        (v - v0) / (v1 - v0)
+                    } else {
+                        0.0
+                    };
+                    (f0 + frac * (f1 - f0)) * scale
+                };
+                sp.flux_1e18 = val;
+            }
+            res.engine_used = format!("upstream_{label}");
+            res.engine_mode = format!("Real Upstream ({bin_label})");
+            res.upstream_executed = true;
+            res.upstream_note = Some(format!(
+                "Executed local {bin_label} binary on params_RASCAS.cfg and parsed {} spectrum bins.",
+                pts.len()
+            ));
+            return Ok(res);
+        }
+    }
+
+    res.upstream_note = Some(format!(
+        "Local {bin_label} exited 0 without parseable confined spectrum output; showing Analytical Preview."
+    ));
     Ok(res)
 }
 

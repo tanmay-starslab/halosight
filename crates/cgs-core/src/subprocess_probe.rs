@@ -465,6 +465,158 @@ pub fn path_free_binary_label(path: &std::path::Path, fallback: &str) -> String 
         .to_string()
 }
 
+/// Default maximum size (2 MiB) when reading text outputs emitted by local external binaries.
+pub const DEFAULT_CONFINED_OUTPUT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// RAII-guarded isolated temporary directory for external binary execution.
+///
+/// Uses an atomic process-local sequence counter combined with PID so concurrent runs
+/// never collide, and removes the directory tree automatically on drop (including on panic).
+#[derive(Debug)]
+pub struct IsolatedTempDir {
+    path: std::path::PathBuf,
+}
+
+impl IsolatedTempDir {
+    /// Create a fresh isolated temporary directory under `std::env::temp_dir()`.
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let safe_prefix: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let prefix_part = if safe_prefix.is_empty() {
+            "cgs-run"
+        } else {
+            &safe_prefix
+        };
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = base.join(format!("cgs-{prefix_part}-{pid}-{seq}-{nanos}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique isolated temp directory attempts",
+        ))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Safely read a regular, non-symlink text file strictly confined inside `root`.
+///
+/// Rejects path traversal (`..`), path separators, symlinks, non-regular files, and files
+/// whose canonical path escapes `root`, while capping read memory at `max_bytes`.
+pub fn read_confined_text_file(
+    root: &std::path::Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::path::Component;
+
+    let rel = std::path::Path::new(filename);
+    let mut comps = rel.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+    if filename.contains('/') || filename.contains('\\') {
+        return None;
+    }
+
+    let candidate = root.join(rel);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+
+    let file = std::fs::File::open(&canon_file).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(8192));
+    let mut limited = file.take(max_bytes as u64);
+    limited.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Return a sanitized single-line stderr diagnostic snippet (free of control characters and
+/// stripped of obvious absolute host paths) suitable for `upstream_note` fields.
+pub fn sanitized_stderr_snippet(stderr: &[u8], max_chars: usize) -> Option<String> {
+    if stderr.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return None;
+    }
+    // Redact tokens that look like host filesystem paths (/foo/bar or C:\foo\bar).
+    let mut cleaned_tokens = Vec::new();
+    for tok in line.split_whitespace() {
+        let looks_unix_path = tok.starts_with('/') && tok.len() > 1;
+        let looks_win_path = tok.len() >= 3
+            && tok.as_bytes()[0].is_ascii_alphabetic()
+            && tok.as_bytes()[1] == b':'
+            && (tok.as_bytes()[2] == b'\\' || tok.as_bytes()[2] == b'/');
+        if looks_unix_path || looks_win_path {
+            let base = tok
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
+                .unwrap_or("<path>");
+            cleaned_tokens.push(base);
+        } else {
+            cleaned_tokens.push(tok);
+        }
+    }
+    let joined = cleaned_tokens.join(" ");
+    let sanitized: String = joined
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

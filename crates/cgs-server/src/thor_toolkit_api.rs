@@ -14,12 +14,12 @@ use axum::{
     Json,
 };
 use cgs_core::thor_toolkit::{
-    detect_local_thor_bridge_with_options, resolve_thor_request_json, run_thor_toolkit,
+    detect_local_thor_bridge_with_options, resolve_thor_request_json, run_thor_toolkit_with_mode,
     ThorToolkitResult,
 };
 use serde::Deserialize;
 
-use crate::AppState;
+use crate::{backends_api::BackendExecutionMode, AppState};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ThorStatusQuery {
@@ -50,7 +50,10 @@ pub async fn thor_status_handler(
 }
 
 /// `POST /api/toolkits/thor/run`
-pub async fn thor_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+pub async fn thor_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
     let req = match resolve_thor_request_json(&raw) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -61,8 +64,10 @@ pub async fn thor_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
                 .into_response();
         }
     };
+    let allow_upstream = req.prefer_upstream
+        || matches!(state.backends.mode_for("thor"), BackendExecutionMode::Upstream);
     let res = tokio::task::spawn_blocking(move || -> Result<ThorToolkitResult, String> {
-        run_thor_toolkit(&req)
+        run_thor_toolkit_with_mode(&req, allow_upstream)
     })
     .await;
 
