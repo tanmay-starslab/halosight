@@ -701,6 +701,49 @@ class TestCgsClientV2(unittest.TestCase):
         m_conn.assert_called_once()
         self.assertEqual(res["status"], "ok")
 
+    def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz(self) -> None:
+        c = CgsClient("http://127.0.0.1:8790")
+        calls: list[tuple[str, str, Any]] = []
+
+        def fake_http_json(
+            method: str,
+            path: str,
+            body: Any = None,
+            *,
+            title: str = "",
+            binary: bool = False,
+        ) -> Any:
+            calls.append((method, path, body))
+            return {"ok": True}
+
+        with mock.patch.object(c, "_http_json", side_effect=fake_http_json):
+            c.cast_ray(hi_model="cloudy", include_absorbers=True, salsa_compat=True)
+            self.assertEqual(calls[-1][1], "/api/ray/cast")
+            self.assertEqual(calls[-1][2]["hi_model"], "cloudy")
+            self.assertTrue(calls[-1][2]["include_absorbers"])
+            self.assertEqual(calls[-1][2]["spice"], {"salsa_compat": True})
+
+            c.toolkit_run("colossus", {}, prefer_upstream=True, engine_mode="upstream")
+            self.assertEqual(calls[-1][1], "/api/toolkits/colossus/run")
+            self.assertEqual(calls[-1][2], {"prefer_upstream": True, "engine_mode": "upstream"})
+
+            c.toolkit_upstream("bagpipes", {"preset_id": "highz"})
+            self.assertEqual(calls[-1][1], "/api/toolkits/bagpipes/upstream")
+            self.assertEqual(calls[-1][2], {"preset_id": "highz"})
+
+            c.local_viz_manifest(n=64, model="c23-fg20", object_id="cgm-488530")
+            self.assertEqual(calls[-1][0], "GET")
+            self.assertTrue(calls[-1][1].startswith("/api/local-viz/manifest_v2.json?"))
+            self.assertIn("n=64", calls[-1][1])
+            self.assertIn("model=c23-fg20", calls[-1][1])
+
+            with self.assertRaises(ValueError):
+                c.cast_ray(hi_model="bogus")
+            with self.assertRaises(ValueError):
+                c.toolkit_run("colossus", {}, engine_mode="bad")
+            with self.assertRaises(ValueError):
+                c.local_viz_manifest(n=8)
+
 
 if __name__ == "__main__":
     unittest.main()

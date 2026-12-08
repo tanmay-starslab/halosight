@@ -213,6 +213,82 @@ TOOLKIT_STATUS_SUBPATH: dict[str, str] = {
     "eazy-sextractor": "engines",
 }
 
+# The 35/46 canonical toolkits that support direct real-upstream execution via
+# `prefer_upstream=True`, `engine_mode="upstream"`, or `/api/toolkits/{slug}/upstream`
+# (see `docs/TOOLKIT_UPSTREAM_MATRIX.md`).
+REAL_UPSTREAM_TOOLKIT_SLUGS: tuple[str, ...] = (
+    "agama",
+    "arepo-sublink",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "colossus",
+    "dsps",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "galapy",
+    "galax",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "grizli",
+    "halotools",
+    "halox",
+    "lenstronomy",
+    "linetools",
+    "msaexp",
+    "phoebe",
+    "pianistpy",
+    "ppxf",
+    "prospector",
+    "pyigm",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rbcodes",
+    "rebound",
+    "rockstar",
+    "swift",
+    "trident-yt",
+    "voigtfit",
+)
+
+VALID_HI_MODELS: tuple[str, ...] = ("snapshot", "cloudy")
+VALID_ENGINE_MODES: tuple[str, ...] = ("auto", "preview", "upstream")
+
+
+def _validate_hi_model(hi_model: Any) -> str:
+    if not isinstance(hi_model, str) or hi_model not in VALID_HI_MODELS:
+        raise ValueError(
+            f"Invalid hi_model {hi_model!r}: expected one of {', '.join(VALID_HI_MODELS)}"
+        )
+    return hi_model
+
+
+def _validate_engine_mode(engine_mode: Any) -> str:
+    if not isinstance(engine_mode, str) or engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(
+            f"Invalid engine_mode {engine_mode!r}: expected one of {', '.join(VALID_ENGINE_MODES)}"
+        )
+    return engine_mode
+
+
+def _merge_spice_config(
+    spice: dict[str, Any] | None,
+    salsa_compat: bool | None,
+) -> dict[str, Any] | None:
+    if spice is not None and not isinstance(spice, dict):
+        raise ValueError(f"spice must be a dict, got {type(spice).__name__}")
+    if salsa_compat is not None and not isinstance(salsa_compat, bool):
+        raise ValueError(f"salsa_compat must be a bool, got {salsa_compat!r}")
+    if spice is None and salsa_compat is None:
+        return None
+    merged: dict[str, Any] = dict(spice) if spice is not None else {}
+    if salsa_compat is not None:
+        merged["salsa_compat"] = salsa_compat
+    return merged
+
 
 def _validate_finite_float(
     value: Any,
@@ -1072,11 +1148,21 @@ class CgsClient:
     def survey_absorber_catalog(
         self,
         payload: dict[str, Any] | None = None,
+        *,
+        salsa_compat: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Run a multi-sightline absorber catalog survey (`POST /api/survey/absorber-catalog`)."""
+        """Run a multi-sightline absorber catalog survey (`POST /api/survey/absorber-catalog`).
+
+        Pass ``salsa_compat=True`` to opt into literal ``biboyd/SALSA`` (``5fa2162``)
+        SPICE extraction semantics via ``spice.salsa_compat``.
+        """
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if salsa_compat is not None:
+            merged_spice = _merge_spice_config(body.get("spice"), salsa_compat)
+            if merged_spice is not None:
+                body["spice"] = merged_spice
         return self._request_json("POST", "/api/survey/absorber-catalog", body)
 
     def list_objects(self, scale: str | None = None) -> dict[str, Any]:
@@ -1186,11 +1272,18 @@ class CgsClient:
         noise_seed: int = 2026,
         run_voigt_fit: bool = False,
         model: str | None = None,
+        hi_model: str | None = None,
         include_samples: bool = False,
+        include_absorbers: bool = False,
+        spice: dict[str, Any] | None = None,
+        salsa_compat: bool | None = None,
         binary: bool = False,
     ) -> dict[str, Any]:
         """Trace a 3D sightline and synthesize all 16 ions via `POST /api/ray/cast`.
 
+        ``hi_model`` selects the H I neutral-fraction source (``"snapshot"`` default or
+        ``"cloudy"``). ``salsa_compat=True`` opts into literal ``biboyd/SALSA`` SPICE
+        extraction via ``spice.salsa_compat`` (which also enables SPICE absorber extraction).
         ``binary=True`` fetches the arrays as lossless raw floats (about half the bytes of JSON);
         f64 values are bit-identical to the JSON response.
         """
@@ -1234,6 +1327,13 @@ class CgsClient:
             body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
         if model is not None:
             body["model"] = model
+        if hi_model is not None:
+            body["hi_model"] = _validate_hi_model(hi_model)
+        if include_absorbers:
+            body["include_absorbers"] = True
+        merged_spice = _merge_spice_config(spice, salsa_compat)
+        if merged_spice is not None:
+            body["spice"] = merged_spice
         # Default calls keep the plain signature that callers and test doubles rely on.
         if binary:
             return self._request_json("POST", "/api/ray/cast", body, binary=True)
@@ -1259,7 +1359,11 @@ class CgsClient:
         noise_seed: int = 2026,
         run_voigt_fit: bool = False,
         model: str | None = None,
+        hi_model: str | None = None,
         include_samples: bool = False,
+        include_absorbers: bool = False,
+        spice: dict[str, Any] | None = None,
+        salsa_compat: bool | None = None,
         binary: bool = False,
     ) -> dict[str, Any]:
         """Trace a 2-point 3D sightline from `p0_kpc` to `p1_kpc` via `POST /api/raycast`."""
@@ -1303,6 +1407,13 @@ class CgsClient:
             body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
         if model is not None:
             body["model"] = model
+        if hi_model is not None:
+            body["hi_model"] = _validate_hi_model(hi_model)
+        if include_absorbers:
+            body["include_absorbers"] = True
+        merged_spice = _merge_spice_config(spice, salsa_compat)
+        if merged_spice is not None:
+            body["spice"] = merged_spice
         if binary:
             return self._request_json("POST", "/api/raycast", body, binary=True)
         return self._request_json("POST", "/api/raycast", body)
@@ -1951,10 +2062,38 @@ class CgsClient:
         self,
         toolkit_id: str,
         payload: dict[str, Any] | None = None,
+        *,
+        prefer_upstream: bool | None = None,
+        engine_mode: str | None = None,
     ) -> dict[str, Any]:
-        """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
+        """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`).
+
+        For any of the 35/46 real-upstream toolkits in :data:`REAL_UPSTREAM_TOOLKIT_SLUGS`,
+        pass ``prefer_upstream=True`` or ``engine_mode="upstream"`` to dispatch to the
+        uv-managed upstream Python package when installed.
+        """
         slug = validate_toolkit_id(toolkit_id)
-        return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        if prefer_upstream is not None:
+            if not isinstance(prefer_upstream, bool):
+                raise ValueError(f"prefer_upstream must be a bool, got {prefer_upstream!r}")
+            body["prefer_upstream"] = prefer_upstream
+        if engine_mode is not None:
+            body["engine_mode"] = _validate_engine_mode(engine_mode)
+        return self._request_json("POST", f"/api/toolkits/{slug}/run", body)
+
+    def toolkit_upstream(
+        self,
+        toolkit_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a toolkit's dedicated upstream route (`POST /api/toolkits/{toolkit_id}/upstream`)."""
+        slug = validate_toolkit_id(toolkit_id)
+        return self._request_json(
+            "POST",
+            f"/api/toolkits/{slug}/upstream",
+            dict(payload) if payload is not None else {},
+        )
 
     def galapy_status(self) -> dict[str, Any]:
         """Check Dual-Engine GalaPy availability (`GET /api/toolkits/galapy/status`)."""
@@ -2081,7 +2220,7 @@ class CgsClient:
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Run the synthetic multi-PA grism forward model (not upstream grizli): p(z) fit and measured line fluxes."""
+        """Run Dual-Engine grizli grism forward model, or real upstream grizli when `beams_fits_path` is supplied."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("grizli", body)
@@ -2465,3 +2604,42 @@ class CgsClient:
     def splats_benchmark_summary(self) -> dict[str, Any]:
         """Query training-free Astro-3DGS (`CGSSPLT1`) benchmark metadata and indexed packfile summary (`GET /api/splats/benchmark-summary`)."""
         return self._request_json("GET", "/api/splats/benchmark-summary")
+
+    # ── Dynamic `tng50-viz/2` Local-HDF5 Volume Server ────────────────────────
+
+    def local_viz_manifest(
+        self,
+        *,
+        n: int | None = None,
+        object_id: str | None = None,
+        scale: str | None = None,
+        suite: str | None = None,
+        box_size: float | None = None,
+        stretch: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the live `tng50-viz/2` volume manifest (`GET /api/local-viz/manifest_v2.json`)."""
+        query: dict[str, Any] = {}
+        if n is not None:
+            query["n"] = _validate_int(n, "n", min_val=16, max_val=256)
+        if object_id is not None:
+            query["object_id"] = object_id
+        if scale is not None:
+            query["scale"] = scale
+        if suite is not None:
+            query["suite"] = suite
+        if box_size is not None:
+            query["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
+        if stretch is not None:
+            query["stretch"] = stretch
+        if model is not None:
+            query["model"] = model
+        return self._request_json("GET", "/api/local-viz/manifest_v2.json", query=query or None)
+
+    def local_viz_luts(self) -> dict[str, Any]:
+        """Fetch the `tng50-viz/2` transfer-function LUTs (`GET /api/local-viz/luts/luts.json`)."""
+        return self._request_json("GET", "/api/local-viz/luts/luts.json")
+
+    def local_viz_emissivity_meta(self) -> dict[str, Any]:
+        """Fetch CLOUDY emissivity cube metadata (`GET /api/local-viz/cloudy_emissivity_meta.json`)."""
+        return self._request_json("GET", "/api/local-viz/cloudy_emissivity_meta.json")
