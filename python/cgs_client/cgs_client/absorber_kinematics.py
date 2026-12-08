@@ -434,6 +434,7 @@ def doublet_ratio_diagnostic(
     ew_weak_angstrom: float,
     *,
     f_ratio: float = 2.0,
+    tol: float = 0.01,
 ) -> tuple[float, DoubletRegime]:
     """Compute the resonant doublet ratio :math:`DR` and saturation regime.
 
@@ -442,13 +443,20 @@ def doublet_ratio_diagnostic(
     :math:`\\lambda\\lambda 1548, 1550`, O VI :math:`\\lambda\\lambda 1031, 1037`;
     Charlton & Churchill 2000, ApJ, 534, 594):
 
-    * ``"unphysical_blend"`` if :math:`DR < 1.0` or :math:`DR > f_{\\rm ratio}`
-      (indicates line blending, continuum placement error, or noise).
+    * ``"unphysical_blend"`` if :math:`DR < 1 - \\mathrm{tol}` or
+      :math:`DR > f_{\\rm ratio}(1 + \\mathrm{tol})` (indicates line blending,
+      continuum placement error, or noise beyond ``tol``).
     * ``"optically_thin"`` if :math:`DR \\ge 0.9 \\, f_{\\rm ratio}` (linear
       curve-of-growth regime).
     * ``"saturated"`` if :math:`DR \\le 1.15` (flat/saturated curve-of-growth
       regime where hidden saturation makes AOD column densities lower limits).
     * ``"intermediate"`` otherwise.
+
+    The default relative tolerance ``tol=0.01`` (1%) accommodates small
+    real-world departures of resonance doublets from the nominal rounded
+    ``f_ratio=2.0`` (for example, optically thin Mg II
+    :math:`\\lambda\\lambda 2796, 2803` has :math:`W_{2796}/W_{2803} \\approx 2.002`).
+    Pass ``tol=0.0`` for strict ``[1.0, f_ratio]`` bounds.
 
     Args:
         ew_strong_angstrom: Equivalent width of the stronger transition [Angstrom]
@@ -457,26 +465,34 @@ def doublet_ratio_diagnostic(
             (strictly positive).
         f_ratio: Theoretical optically-thin oscillator-strength ratio
             :math:`f_{\\rm strong} / f_{\\rm weak}` (strictly ``> 1.0``, default ``2.0``).
+        tol: Non-negative fractional tolerance in ``[0, 1)`` applied to the
+            ``[1.0, f_ratio]`` physical bounds (default ``0.01``).
 
     Returns:
         Tuple ``(doublet_ratio, regime)``.
 
     Raises:
         ValueError: If equivalent widths are not strictly positive, ``f_ratio <= 1.0``,
-            or any input is non-finite or boolean.
+            ``tol`` is outside ``[0, 1)``, or any input is non-finite or boolean.
     """
     ew_s = _validate_positive(ew_strong_angstrom, "ew_strong_angstrom")
     ew_w = _validate_positive(ew_weak_angstrom, "ew_weak_angstrom")
     fr = _require_finite_float(f_ratio, "f_ratio")
     if fr <= 1.0:
         raise ValueError(f"f_ratio must be strictly greater than 1.0, got {f_ratio!r}")
+    rel_tol = _validate_non_negative(tol, "tol")
+    if rel_tol >= 1.0:
+        raise ValueError(f"tol must be in [0, 1), got {tol!r}")
 
     dr = ew_s / ew_w
     if not math.isfinite(dr):
         raise ValueError("doublet ratio overflowed to non-finite value")
 
+    lower_bound = 1.0 - rel_tol
+    upper_bound = fr * (1.0 + rel_tol)
+
     regime: DoubletRegime
-    if dr < 1.0 or dr > fr:
+    if dr < lower_bound or dr > upper_bound:
         regime = "unphysical_blend"
     elif dr >= 0.9 * fr:
         regime = "optically_thin"
@@ -492,6 +508,7 @@ def doublet_ratio_result(
     ew_weak_angstrom: float,
     *,
     f_ratio: float = 2.0,
+    tol: float = 0.01,
 ) -> DoubletRatioResult:
     """Return a frozen :class:`DoubletRatioResult` for a resonant doublet.
 
@@ -499,6 +516,7 @@ def doublet_ratio_result(
         ew_strong_angstrom: Equivalent width of the stronger transition [Angstrom].
         ew_weak_angstrom: Equivalent width of the weaker transition [Angstrom].
         f_ratio: Theoretical oscillator-strength ratio (default ``2.0``).
+        tol: Non-negative fractional tolerance in ``[0, 1)`` (default ``0.01``).
 
     Returns:
         Frozen :class:`DoubletRatioResult` instance.
@@ -507,6 +525,7 @@ def doublet_ratio_result(
         ew_strong_angstrom,
         ew_weak_angstrom,
         f_ratio=f_ratio,
+        tol=tol,
     )
     return DoubletRatioResult(
         ratio=dr,

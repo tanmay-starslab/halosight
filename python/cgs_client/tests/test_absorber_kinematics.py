@@ -296,6 +296,23 @@ class TestDoubletRatioDiagnostic:
         with pytest.raises(FrozenInstanceError):
             res.regime = "saturated"  # type: ignore[misc]
 
+    def test_optically_thin_mgii_physical_ratio_and_strict_tol(self) -> None:
+        """Optically thin Mg II 2796/2803 (DR ~ 2.002) classifies as optically_thin by default."""
+        dr, regime = doublet_ratio_diagnostic(2.002_003_6, 1.0)
+        assert math.isclose(dr, 2.002_003_6, rel_tol=1e-12)
+        assert regime == "optically_thin"
+
+        # Strict tol=0.0 enforces exact [1.0, f_ratio] bounds
+        _, strict_hi = doublet_ratio_diagnostic(2.002_003_6, 1.0, tol=0.0)
+        _, strict_lo = doublet_ratio_diagnostic(0.995, 1.0, tol=0.0)
+        assert strict_hi == "unphysical_blend"
+        assert strict_lo == "unphysical_blend"
+
+    @pytest.mark.parametrize("bad_tol", [-0.01, 1.0, 1.5, math.nan, math.inf, True, False])
+    def test_doublet_ratio_invalid_tol(self, bad_tol: object) -> None:
+        with pytest.raises(ValueError):
+            doublet_ratio_diagnostic(0.15, 0.10, tol=bad_tol)  # type: ignore[arg-type]
+
     @pytest.mark.parametrize(
         ("ew_s", "ew_w", "f_ratio"),
         [
