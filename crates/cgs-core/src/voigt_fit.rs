@@ -335,7 +335,7 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         band: "UV",
         lambda_rest_a: 1036.3367,
         f_osc: 0.1180,
-        gamma_s: 7.71e8,
+        gamma_s: 2.20e9, // Morton (2003, ApJS 149, 205) Table 2 (total Gamma = A_1036 + A_1037)
         mass_amu: 12.011,
         doublet_partner: Some("CII_1335"),
         is_emission: false,
@@ -370,8 +370,8 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         label: "Si II 1193.29",
         band: "UV",
         lambda_rest_a: 1193.2897,
-        f_osc: 0.575,
-        gamma_s: 2.69e9,
+        f_osc: 0.582,
+        gamma_s: 4.08e9, // Morton (2003, ApJS 149, 205) Table 2 (total Gamma = A_1193 + A_1197)
         mass_amu: 28.085,
         doublet_partner: Some("SiII_1260"),
         is_emission: false,
@@ -382,8 +382,8 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         label: "Si II 1190.42",
         band: "UV",
         lambda_rest_a: 1190.4158,
-        f_osc: 0.277,
-        gamma_s: 6.53e8,
+        f_osc: 0.292,
+        gamma_s: 4.10e9, // Morton (2003, ApJS 149, 205) Table 2 (total Gamma = A_1190 + A_1194)
         mass_amu: 28.085,
         doublet_partner: Some("SiII_1260"),
         is_emission: false,
