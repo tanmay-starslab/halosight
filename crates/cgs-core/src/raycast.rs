@@ -2651,25 +2651,53 @@ pub fn cast_compound_periodic_ray_cancellable(
     let mut cum_mm: Vec<(f64, f64, f64)> = Vec::with_capacity(samples.len());
 
     for (sample, &z_cell) in samples.iter().zip(sample_redshifts.iter()) {
-        let dl_kpc = sample.dl_kpc;
+        let dl_kpc = if sample.dl_kpc.is_finite() && sample.dl_kpc > 0.0 {
+            sample.dl_kpc
+        } else {
+            0.0
+        };
         let dl_cm = dl_kpc * KPC_TO_CM;
-        let inv_1pz = 1.0 / (1.0 + z_cell.max(0.0));
+        let z_eff = if z_cell.is_finite() {
+            z_cell.max(0.0)
+        } else {
+            0.0
+        };
+        let inv_1pz = 1.0 / (1.0 + z_eff);
 
         covered_path_kpc += dl_kpc;
-        total_nh_cm2 += sample.nh_cm3 * dl_cm;
+        if sample.nh_cm3.is_finite() && sample.nh_cm3 > 0.0 {
+            total_nh_cm2 += sample.nh_cm3 * dl_cm;
+        }
         for (i, col) in column_densities_cm2.iter_mut().enumerate() {
-            *col += sample.ion_densities[i] * dl_cm;
+            let n_ion = sample.ion_densities[i];
+            if n_ion.is_finite() && n_ion > 0.0 {
+                *col += n_ion * dl_cm;
+            }
         }
 
-        let ne_dl = snapshot.electron_density(sample.cell_index) * dl_kpc;
+        let ne = snapshot.electron_density(sample.cell_index);
+        let ne_dl = if ne.is_finite() && ne > 0.0 {
+            ne * dl_kpc
+        } else {
+            0.0
+        };
         dm_acc += ne_dl * inv_1pz * KPC_TO_PC;
         if has_bfield {
             let b = snapshot.b_field_ug(sample.cell_index);
             let b_par = b[0] * dir[0] + b[1] * dir[1] + b[2] * dir[2];
-            rm_acc += ne_dl * b_par * (inv_1pz * inv_1pz) * rm_kpc_base;
+            if b_par.is_finite() {
+                rm_acc += ne_dl * b_par * (inv_1pz * inv_1pz) * rm_kpc_base;
+            }
         }
-        y_acc += ne_dl * sample.temp_k.max(0.0) * y_kpc_pref;
-        ksz_b_acc += ne_dl * sample.v_los_kms * ksz_kpc_pref;
+        let temp_pos = if sample.temp_k.is_finite() && sample.temp_k > 0.0 {
+            sample.temp_k
+        } else {
+            0.0
+        };
+        y_acc += ne_dl * temp_pos * y_kpc_pref;
+        if sample.v_los_kms.is_finite() {
+            ksz_b_acc += ne_dl * sample.v_los_kms * ksz_kpc_pref;
+        }
         cum_mm.push((dm_acc, rm_acc, y_acc));
     }
 

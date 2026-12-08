@@ -582,11 +582,15 @@ fn m4_kernel_weight(q: f64) -> f64 {
 /// $$j_\nu = \frac{P_{\rm tot}(\nu)}{4\pi} = K_{\rm sync}(p) \, C_e \, B_{\perp,\mathrm{G}}^{(p+1)/2} \, \nu_{\mathrm{Hz}}^{-(p-1)/2}$$
 /// in units of $\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$.
 pub fn synchrotron_prefactor_cgs(p: f64) -> f64 {
+    if !p.is_finite() || p <= (1.0 / 3.0) + 1.0e-9 {
+        return 0.0;
+    }
     let g1 = gamma_fn(0.25 * p + 19.0 / 12.0);
     let g2 = gamma_fn(0.25 * p - 1.0 / 12.0);
     let freq_scale = (2.0 * PI * M_E_G * C_CMS / (3.0 * E_ESU)).powf(-0.5 * (p - 1.0));
     let base = (3.0_f64.sqrt() * E_ESU.powi(3)) / (4.0 * PI * ME_C2_ERG * (p + 1.0));
-    base * g1 * g2 * freq_scale
+    let res = base * g1 * g2 * freq_scale;
+    if res.is_finite() && res >= 0.0 { res } else { 0.0 }
 }
 
 /// Normalization integral $I_p = \int_{\gamma_{\min}}^{\gamma_{\max}} \gamma^{1-p}\,d\gamma$
