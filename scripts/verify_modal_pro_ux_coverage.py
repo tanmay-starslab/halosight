@@ -250,13 +250,32 @@ def _has_nonempty_attr(pattern: re.Pattern[str], attrs: str) -> bool:
 
 
 def _has_visible_inner_text(source: str, tag_name: str, after_open_idx: int) -> bool:
-    """Check whether an element has visible text before its matching closing tag."""
-    close_re = re.compile(rf"</{re.escape(tag_name)}\s*>", re.IGNORECASE)
-    close_match = close_re.search(source, after_open_idx)
-    if not close_match:
+    """Check whether an element has visible text before its matching closing tag.
+
+    Tracks nested tags of the same ``tag_name`` so inner child elements (e.g.
+    ``<div aria-hidden="true"></div><span>Loading</span></div>``) do not
+    prematurely terminate the enclosing container.
+    """
+    tag_token_re = re.compile(
+        rf"<(?P<close>/)?{re.escape(tag_name)}(?P<rest>(?:\s(?:\"[^\"]*\"|'[^']*'|[^<>\"'])*)?)\s*(?P<self>/)?>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    depth = 1
+    close_start: Optional[int] = None
+    for tok in tag_token_re.finditer(source, after_open_idx):
+        if tok.group("close"):
+            depth -= 1
+            if depth == 0:
+                close_start = tok.start()
+                break
+        elif not tok.group("self"):
+            depth += 1
+
+    if close_start is None:
         return False
-    inner = source[after_open_idx : close_match.start()]
-    # Remove any aria-hidden="true" child elements crudely, then strip HTML tags.
+
+    inner = source[after_open_idx:close_start]
+    # Remove any aria-hidden="true" child elements, then strip remaining HTML tags.
     inner_no_hidden = re.sub(
         r"""<[a-z][a-z0-9-]*\b[^>]*\baria-hidden\s*=\s*(?:"true"|'true')[^>]*>.*?</[a-z][a-z0-9-]*>""",
         "",
@@ -377,8 +396,12 @@ def audit_modal_source(rel_path: str, raw_source: str) -> Tuple[ModalAuditSummar
         for call_match in _SKELETON_CALL_RE.finditer(source):
             line_start = source.rfind("\n", 0, call_match.start()) + 1
             line_prefix = source[line_start : call_match.start()]
-            # Skip import specifiers and local function definitions.
-            if re.search(r"\b(?:import|function|export)\b", line_prefix):
+            # Skip import specifiers and local function definitions of the helper itself,
+            # while still auditing calls inside `export const ... = renderSkeleton*()`
+            # or single-line `export function foo() { return renderSkeleton*(); }`.
+            if re.match(r"^\s*import\b", line_prefix) or re.search(
+                r"\bfunction\s+$", line_prefix
+            ):
                 continue
 
             skeleton_helper_calls += 1

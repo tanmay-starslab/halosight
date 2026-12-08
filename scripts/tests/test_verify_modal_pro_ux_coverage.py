@@ -223,6 +223,9 @@ def test_detects_missing_empty_and_nullish_skeleton_labels(tmp_path: Path) -> No
           createSkeletonCardStackElement,
         } from '../lib/skeletonMarkup';
 
+        export const exportedBroken = renderSkeletonLines({ label: '' });
+        export function oneLineBroken() { return renderSkeletonLines({}); }
+
         export function renderAll() {
           const a = renderSkeletonCardStack({ cards: [{ titleWidth: 50, lineWidths: [70] }] });
           const b = renderSkeletonLines({ label: '' });
@@ -236,8 +239,8 @@ def test_detects_missing_empty_and_nullish_skeleton_labels(tmp_path: Path) -> No
 
     report = mod.audit_repository(tmp_path)
     assert report.passed is False
-    assert report.skeleton_helper_call_count == 5
-    assert report.violation_count == 5
+    assert report.skeleton_helper_call_count == 7
+    assert report.violation_count == 7
     assert all(v.rule == "skeleton-missing-label" for v in report.violations)
 
 
@@ -287,7 +290,8 @@ def test_detects_unguarded_inline_role_status_skeleton_container(
           const bad = '<div class="cgs-skeleton-stack" role="status" aria-busy="true"><div class="cgs-skeleton-line" aria-hidden="true"></div></div>';
           const goodAttr = '<div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Loading rows"><div class="cgs-skeleton-line" aria-hidden="true"></div></div>';
           const goodText = '<div class="cgs-skeleton-stack" role="status" aria-busy="true">Loading rows...</div>';
-          return bad + goodAttr + goodText + renderSkeletonLines({ label: 'Loading panel' });
+          const goodNestedText = '<div class="cgs-skeleton-stack" role="status" aria-busy="true"><div class="cgs-skeleton-line" aria-hidden="true"></div><span>Loading rows</span></div>';
+          return bad + goodAttr + goodText + goodNestedText + renderSkeletonLines({ label: 'Loading panel' });
         }
         """,
     )
