@@ -871,4 +871,59 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn confined_reader_rejects_traversal_separators_symlinks_and_caps_size() {
+        let dir = IsolatedTempDir::new("w159-confinement").unwrap();
+        let ok_file = dir.path().join("output.dat");
+        std::fs::write(&ok_file, "ABCDEFGH").unwrap();
+
+        // Valid confined file succeeds and respects byte cap
+        assert_eq!(
+            read_confined_text_file(dir.path(), "output.dat", 4).as_deref(),
+            Some("ABCD")
+        );
+        // Traversal and path separators are strictly rejected
+        assert!(read_confined_text_file(dir.path(), "../output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "sub/output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "sub\\output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "", 64).is_none());
+
+        // Symlink escaping the isolated temp directory is rejected (Unix)
+        #[cfg(unix)]
+        {
+            let outside = IsolatedTempDir::new("w159-confinement-outside").unwrap();
+            let secret = outside.path().join("secret.dat");
+            std::fs::write(&secret, "TOP_SECRET").unwrap();
+            let link = dir.path().join("escape.dat");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(
+                read_confined_text_file(dir.path(), "escape.dat", 64).is_none(),
+                "symlink escaping isolated workspace must be rejected"
+            );
+        }
+
+        // Stderr sanitizer redacts Unix & Windows absolute paths (including quoted and key=path forms) and control chars
+        let snippet = sanitized_stderr_snippet(
+            b"err: '/home/alice/private/model.in' file=/var/tmp/secret/run.cfg path=\"C:\\Users\\alice\\data.dat\" failed\x07\n",
+            180,
+        )
+        .unwrap();
+        assert!(
+            !snippet.contains("/home/alice"),
+            "leaked quoted unix path: {snippet}"
+        );
+        assert!(
+            !snippet.contains("/var/tmp/secret"),
+            "leaked key=unix path: {snippet}"
+        );
+        assert!(
+            !snippet.contains("C:\\Users\\alice"),
+            "leaked quoted win path: {snippet}"
+        );
+        assert!(snippet.contains("model.in"));
+        assert!(snippet.contains("file=run.cfg"));
+        assert!(snippet.contains("path=data.dat"));
+        assert!(!snippet.contains('\x07'));
+    }
 }

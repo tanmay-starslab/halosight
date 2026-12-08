@@ -137,7 +137,7 @@ pub mod selection;
 pub mod shocks;
 pub mod skirt_toolkit;
 pub mod smart_toolkit;
-pub mod subprocess_probe;
+pub(crate) mod subprocess_probe;
 pub use subprocess_probe::{
     path_free_binary_label, probe_external_binary, run_bounded_command_timeout,
     run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,

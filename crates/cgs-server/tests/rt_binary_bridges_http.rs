@@ -5,13 +5,43 @@ use axum::{
     body::Body,
     http::{header, Request, StatusCode},
 };
-use cgs_core::subprocess_probe::IsolatedTempDir;
 use cgs_server::{build_router, AppState};
 use http_body_util::BodyExt;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use tokio::sync::Mutex;
 use tower::ServiceExt;
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cgs-{prefix}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create test temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn env_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -74,8 +104,8 @@ async fn post_json(app: &axum::Router, uri: &str, body: serde_json::Value) -> se
 
 #[tokio::test]
 async fn http_rt_bridges_execute_mock_binaries_with_honest_provenance() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let work = IsolatedTempDir::new("w159-http-rt").unwrap();
+    let _lock = env_lock().lock().await;
+    let work = TestTempDir::new("w159-http-rt");
     let app = build_router(AppState::new(
         work.path().join("ui"),
         work.path().join("cache"),

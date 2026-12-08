@@ -16,16 +16,43 @@ use cgs_core::rascas_toolkit::{
 use cgs_core::skirt_toolkit::{
     run_skirt_toolkit_with_mode, run_skirt_toolkit_with_timeout, SkirtToolkitRequest,
 };
-use cgs_core::subprocess_probe::{
-    read_confined_text_file, sanitized_stderr_snippet, IsolatedTempDir,
-};
 use cgs_core::thor_toolkit::{
     run_thor_toolkit_with_mode, run_thor_toolkit_with_timeout, ThorToolkitRequest,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cgs-{prefix}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create test temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn env_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -89,7 +116,7 @@ fn write_mock_binary(dir: &Path, stem: &str, unix_body: &str, windows_body: &str
 #[test]
 fn cloudy_mock_binary_executes_parses_handles_errors_timeout_and_fallback() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let bin_dir = IsolatedTempDir::new("w159-cloudy-mocks").unwrap();
+    let bin_dir = TestTempDir::new("w159-cloudy-mocks");
 
     // 1a. Missing binary -> clean Analytical Preview fallback
     {
@@ -202,7 +229,7 @@ exit 3"#,
     // 1e. Symlink escape confinement (Unix): rogue binary symlinks .ovr to outside file -> rejected
     #[cfg(unix)]
     {
-        let outside = IsolatedTempDir::new("w159-cloudy-outside").unwrap();
+        let outside = TestTempDir::new("w159-cloudy-outside");
         let outside_ovr = outside.path().join("outside.ovr");
         std::fs::write(
             &outside_ovr,
@@ -235,7 +262,7 @@ exit 3"#,
 #[test]
 fn skirt_mock_binary_executes_parses_handles_errors_timeout_and_fallback() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let bin_dir = IsolatedTempDir::new("w159-skirt-mocks").unwrap();
+    let bin_dir = TestTempDir::new("w159-skirt-mocks");
 
     // 2a. Missing binary -> Analytical Preview fallback
     {
@@ -371,7 +398,7 @@ exit 0"#,
 #[test]
 fn rascas_mock_binary_executes_parses_handles_errors_timeout_and_fallback() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let bin_dir = IsolatedTempDir::new("w159-rascas-mocks").unwrap();
+    let bin_dir = TestTempDir::new("w159-rascas-mocks");
     let base_req = RascasToolkitRequest {
         n_spatial: 12,
         n_vel: 24,
@@ -474,7 +501,7 @@ exit 0"#,
 #[test]
 fn thor_mock_binary_executes_parses_handles_errors_timeout_and_fallback() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let bin_dir = IsolatedTempDir::new("w159-thor-mocks").unwrap();
+    let bin_dir = TestTempDir::new("w159-thor-mocks");
     let base_req = ThorToolkitRequest {
         n_voronoi_cells: 64,
         n_photons: 200,
@@ -577,54 +604,4 @@ exit 0"#,
             .unwrap_or("")
             .contains("timed out"));
     }
-}
-
-// ============================================================================
-// 5. Cross-platform path confinement & stderr sanitization unit tests
-// ============================================================================
-
-#[test]
-fn confined_reader_rejects_traversal_separators_symlinks_and_caps_size() {
-    let dir = IsolatedTempDir::new("w159-confinement").unwrap();
-    let ok_file = dir.path().join("output.dat");
-    std::fs::write(&ok_file, "ABCDEFGH").unwrap();
-
-    // Valid confined file succeeds and respects byte cap
-    assert_eq!(
-        read_confined_text_file(dir.path(), "output.dat", 4).as_deref(),
-        Some("ABCD")
-    );
-    // Traversal and path separators are strictly rejected
-    assert!(read_confined_text_file(dir.path(), "../output.dat", 64).is_none());
-    assert!(read_confined_text_file(dir.path(), "sub/output.dat", 64).is_none());
-    assert!(read_confined_text_file(dir.path(), "sub\\output.dat", 64).is_none());
-    assert!(read_confined_text_file(dir.path(), "", 64).is_none());
-
-    // Symlink escaping the isolated temp directory is rejected (Unix)
-    #[cfg(unix)]
-    {
-        let outside = IsolatedTempDir::new("w159-confinement-outside").unwrap();
-        let secret = outside.path().join("secret.dat");
-        std::fs::write(&secret, "TOP_SECRET").unwrap();
-        let link = dir.path().join("escape.dat");
-        std::os::unix::fs::symlink(&secret, &link).unwrap();
-        assert!(
-            read_confined_text_file(dir.path(), "escape.dat", 64).is_none(),
-            "symlink escaping isolated workspace must be rejected"
-        );
-    }
-
-    // Stderr sanitizer redacts Unix & Windows absolute paths (including quoted and key=path forms) and control chars
-    let snippet = sanitized_stderr_snippet(
-        b"err: '/home/alice/private/model.in' file=/var/tmp/secret/run.cfg path=\"C:\\Users\\alice\\data.dat\" failed\x07\n",
-        180,
-    )
-    .unwrap();
-    assert!(!snippet.contains("/home/alice"), "leaked quoted unix path: {snippet}");
-    assert!(!snippet.contains("/var/tmp/secret"), "leaked key=unix path: {snippet}");
-    assert!(!snippet.contains("C:\\Users\\alice"), "leaked quoted win path: {snippet}");
-    assert!(snippet.contains("model.in"));
-    assert!(snippet.contains("file=run.cfg"));
-    assert!(snippet.contains("path=data.dat"));
-    assert!(!snippet.contains('\x07'));
 }
