@@ -15,6 +15,12 @@ import {
   unitToKpcFactor,
 } from '../api/client';
 import type { HostedSightlineEntry } from '../api/client';
+import {
+  lockGlobalCursor,
+  resolve2DMapCursor,
+  setElementCursor,
+  type CursorToken,
+} from '../lib/cursorState';
 import { customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
 import { lut } from '../engine/colormaps';
 import {
@@ -1050,7 +1056,10 @@ export class FitsWorkspace {
         this.updateHeaderMeta();
       },
       onRedraw: () => this.redrawCanvas(),
-      onToolChange: () => this.emitStatusChange(),
+      onToolChange: () => {
+        this.syncCanvasCursor();
+        this.emitStatusChange();
+      },
       onNotify: this.opts.onNotify,
     });
 
@@ -2066,12 +2075,94 @@ export class FitsWorkspace {
   resetViewport(redraw = true): void {
     this.viewport = { ...DEFAULT_MAP_2D_VIEWPORT };
     this.clearFineOverlay(false);
-    if (this.canvasEl) {
-      this.canvasEl.style.cursor = '';
-    }
+    lockGlobalCursor(null);
+    this.syncCanvasCursor();
     if (redraw && this.active) {
       this.redrawCanvas();
     }
+  }
+
+  private hitTestApertureHandle(
+    mx: number,
+    my: number,
+    viewRect: FitsCanvasRect,
+  ): 'move' | 'resize' | null {
+    const map = this.getDisplayMap();
+    if (!map || map.width <= 0 || map.height <= 0) return null;
+    const regions = this.inspector.getRegions();
+    if (!regions.length) return null;
+    const toCssX = (px: number) => viewRect.x + (px / map.width) * viewRect.w;
+    const toCssY = (py: number) =>
+      viewRect.y + (map.yUp ? 1 - py / map.height : py / map.height) * viewRect.h;
+    const scaleX = viewRect.w / map.width;
+    const scaleY = viewRect.h / map.height;
+
+    for (let i = regions.length - 1; i >= 0; i -= 1) {
+      const reg = regions[i];
+      if (reg.kind === 'circle' || reg.kind === 'annulus') {
+        const cx = toCssX(reg.cx);
+        const cy = toCssY(reg.cy);
+        const r = (reg.kind === 'circle' ? reg.r : reg.r_outer) * Math.min(scaleX, scaleY);
+        const dist = Math.hypot(mx - cx, my - cy);
+        if (Math.abs(dist - r) <= 7) return 'resize';
+        if (dist <= 9) return 'move';
+      } else if (reg.kind === 'box' || reg.kind === 'ellipse') {
+        const cx = toCssX(reg.cx);
+        const cy = toCssY(reg.cy);
+        const hw = (reg.kind === 'box' ? reg.width * 0.5 : reg.rx) * scaleX;
+        const hh = (reg.kind === 'box' ? reg.height * 0.5 : reg.ry) * scaleY;
+        const corners: Array<[number, number]> = [
+          [cx - hw, cy - hh],
+          [cx + hw, cy - hh],
+          [cx + hw, cy + hh],
+          [cx - hw, cy + hh],
+        ];
+        if (corners.some(([kx, ky]) => Math.hypot(mx - kx, my - ky) <= 8)) return 'resize';
+        if (Math.hypot(mx - cx, my - cy) <= 9) return 'move';
+      }
+    }
+    return null;
+  }
+
+  private syncCanvasCursor(opts?: {
+    panning?: boolean;
+    mx?: number;
+    my?: number;
+    mapRect?: FitsCanvasRect;
+    viewRect?: FitsCanvasRect;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+  }): CursorToken {
+    if (!this.canvasEl) return 'default';
+    const tool = this.inspector.getTool();
+    const inMapRect =
+      opts?.mx !== undefined && opts?.my !== undefined && opts?.mapRect
+        ? opts.mx >= opts.mapRect.x &&
+          opts.mx <= opts.mapRect.x + opts.mapRect.w &&
+          opts.my >= opts.mapRect.y &&
+          opts.my <= opts.mapRect.y + opts.mapRect.h
+        : true;
+    const apertureHandle =
+      !opts?.panning &&
+      tool === 'cursor' &&
+      inMapRect &&
+      opts?.mx !== undefined &&
+      opts?.my !== undefined &&
+      opts?.viewRect
+        ? this.hitTestApertureHandle(opts.mx, opts.my, opts.viewRect)
+        : null;
+    const zoomTool: 'in' | 'out' | null =
+      inMapRect && opts?.altKey ? 'out' : inMapRect && opts?.ctrlKey ? 'in' : null;
+    const token = resolve2DMapCursor({
+      tool,
+      panning: Boolean(opts?.panning),
+      canPan: this.viewport.zoom > 1.001,
+      inMapRect,
+      zoomTool,
+      apertureHandle,
+    });
+    setElementCursor(this.canvasEl, token);
+    return token;
   }
 
   private computeViewMapRectForCanvas(w: number, h: number): FitsCanvasRect {
@@ -2098,23 +2189,25 @@ export class FitsWorkspace {
     const inRect = (x: number, y: number, r: FitsCanvasRect) =>
       x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
 
-    const updateCursor = (mx?: number, my?: number, mapRect?: FitsCanvasRect) => {
-      if (mousePanId !== null) {
-        canvas.style.cursor = 'grabbing';
-        return;
-      }
-      if (
-        this.viewport.zoom > 1.001 &&
-        this.inspector.getTool() === 'cursor' &&
-        mx !== undefined &&
-        my !== undefined &&
-        mapRect &&
-        inRect(mx, my, mapRect)
-      ) {
-        canvas.style.cursor = 'grab';
-      } else if (canvas.style.cursor === 'grab' || canvas.style.cursor === 'grabbing') {
-        canvas.style.cursor = '';
-      }
+    const updateCursor = (
+      mx?: number,
+      my?: number,
+      mapRect?: FitsCanvasRect,
+      ev?: MouseEvent | PointerEvent | WheelEvent,
+    ) => {
+      const viewRect =
+        mapRect && canvas.getBoundingClientRect().width > 0
+          ? computeViewMapRect(mapRect, this.viewport)
+          : undefined;
+      this.syncCanvasCursor({
+        panning: mousePanId !== null,
+        mx,
+        my,
+        mapRect,
+        viewRect,
+        ctrlKey: Boolean(ev?.ctrlKey || ev?.metaKey),
+        altKey: Boolean(ev?.altKey),
+      });
     };
 
     const applyViewport = (next: Map2DViewport, debounceMs = 120) => {
@@ -2147,7 +2240,7 @@ export class FitsWorkspace {
       const factor = Math.max(0.5, Math.min(2.0, Math.exp(-rawDy * coeff)));
       const next = zoomMap2DViewportAt(this.viewport, mapRect, x, y, factor, this.getMaxZoom());
       applyViewport(next, 120);
-      updateCursor(x, y, mapRect);
+      updateCursor(x, y, mapRect, ev);
     };
 
     const onPointerDown = (ev: PointerEvent) => {
@@ -2176,7 +2269,8 @@ export class FitsWorkspace {
         mousePanId = ev.pointerId;
         mousePanPrev = { x, y };
         canvas.setPointerCapture?.(ev.pointerId);
-        updateCursor(x, y, mapRect);
+        lockGlobalCursor('grabbing');
+        updateCursor(x, y, mapRect, ev);
         if (ev.button === 1) ev.preventDefault();
       }
     };
@@ -2212,7 +2306,7 @@ export class FitsWorkspace {
         applyViewport(next, 120);
         return;
       }
-      updateCursor(x, y, mapRect);
+      updateCursor(x, y, mapRect, ev);
     };
 
     const endPointer = (ev: PointerEvent) => {
@@ -2226,11 +2320,12 @@ export class FitsWorkspace {
       if (mousePanId === ev.pointerId) {
         mousePanId = null;
         mousePanPrev = null;
+        lockGlobalCursor(null);
         const { rect, x, y } = getLocalPos(ev);
         if (rect.width > 0 && rect.height > 0) {
-          updateCursor(x, y, this.computeMapRect(rect.width, rect.height));
+          updateCursor(x, y, this.computeMapRect(rect.width, rect.height), ev);
         } else {
-          canvas.style.cursor = '';
+          this.syncCanvasCursor();
         }
       }
     };
@@ -2246,6 +2341,7 @@ export class FitsWorkspace {
       this.resetViewport(true);
     };
 
+    this.syncCanvasCursor();
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
@@ -2254,6 +2350,7 @@ export class FitsWorkspace {
     canvas.addEventListener('dblclick', onDblClick);
 
     return () => {
+      lockGlobalCursor(null);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);

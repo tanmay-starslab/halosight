@@ -172,10 +172,13 @@ export function attachPicker(viewer, root, app) {
   function enter() { if (!T || mode) return; mode = true; viewer.picking = true;
     const n = new T.Vector3(); viewer.camera.getWorldDirection(n); plane = n.toArray();
     G.disc.quaternion.setFromUnitVectors(new T.Vector3(0, 0, 1), n); G.disc.visible = true;
-    bMode.setAttribute("aria-pressed", "true"); bMode.textContent = "Picking… (Esc to stop)"; viewer.canvas.style.cursor = "crosshair";
+    bMode.setAttribute("aria-pressed", "true"); bMode.textContent = "Picking… (Esc to stop)";
+    viewer.canvas.style.cursor = ""; viewer.canvas.dataset.cursor = "crosshair"; viewer.hooks.onCursorChange?.("crosshair");
     live.textContent = P.p0 && P.p1 ? "Pick mode: drag a handle to move an endpoint." : "Pick mode: click the start point."; draw(); }
   function exit() { if (!mode) return; mode = false; viewer.picking = false; drag = null; if (G.disc) G.disc.visible = false; viewer.controls.enabled = true;
-    bMode.setAttribute("aria-pressed", "false"); bMode.textContent = "Pick ray"; viewer.canvas.style.cursor = ""; live.textContent = "Pick mode off."; draw(); }
+    bMode.setAttribute("aria-pressed", "false"); bMode.textContent = "Pick ray";
+    viewer.canvas.style.cursor = ""; delete viewer.canvas.dataset.cursor; viewer.hooks.onCursorChange?.(null);
+    live.textContent = "Pick mode off."; draw(); }
   let down = null;
   const onDown = ev => { if (!mode || ev.button > 0) return; const w = hitHandle(ev);
     if (w && P.p0 && P.p1) { drag = {w, id: ev.pointerId}; viewer.controls.enabled = false; ev.stopPropagation(); ev.preventDefault();

@@ -3,6 +3,11 @@ import { resolveEffectiveSplitLayout, workspaceRouter } from '../state/workspace
 import type { StudioState } from '../types';
 import { createRafScheduler } from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
+import {
+  lockGlobalCursor,
+  resolveSplitterCursor,
+  setElementCursor,
+} from '../lib/cursorState';
 
 export const SPLIT_RATIO_STORAGE_KEY = 'cgs_split_ratio_v1';
 export const MIN_SPLIT_RATIO = 0.22;
@@ -91,6 +96,7 @@ export class SplitPane {
     this.divider.className = 'split-divider';
     this.divider.setAttribute('role', 'separator');
     this.divider.setAttribute('aria-orientation', 'vertical');
+    setElementCursor(this.divider, resolveSplitterCursor('vertical'));
     this.divider.setAttribute('aria-label', 'Resize 3D viewport and spectra panes');
     this.divider.setAttribute('aria-valuemin', String(Math.round(MIN_SPLIT_RATIO * 100)));
     this.divider.setAttribute('aria-valuemax', String(Math.round(MAX_SPLIT_RATIO * 100)));
@@ -133,6 +139,10 @@ export class SplitPane {
 
   private syncDividerOrientation(): void {
     this.divider.setAttribute('aria-orientation', this.isVerticalStack() ? 'horizontal' : 'vertical');
+    setElementCursor(
+      this.divider,
+      resolveSplitterCursor(this.isVerticalStack() ? 'horizontal' : 'vertical'),
+    );
   }
 
   private clearResizeTimer(): void {
@@ -218,6 +228,7 @@ export class SplitPane {
       dragRect = null;
       this.el.classList.remove('is-dragging');
       this.divider.classList.remove('dragging');
+      lockGlobalCursor(null);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -248,6 +259,9 @@ export class SplitPane {
       dragging = true;
       this.el.classList.add('is-dragging');
       this.divider.classList.add('dragging');
+      const dragCursor = resolveSplitterCursor(dragVertical ? 'horizontal' : 'vertical');
+      setElementCursor(this.divider, dragCursor);
+      lockGlobalCursor(dragCursor);
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
