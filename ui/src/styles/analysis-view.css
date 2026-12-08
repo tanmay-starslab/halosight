@@ -811,3 +811,107 @@
     display: none;
   }
 }
+
+/* Wave 166A: Analysis Pro-Studio History, Phase Colormap/Range & Non-Blocking Loading */
+.analysis-root:focus {
+  outline: none;
+}
+
+.analysis-root .analysis-history-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.analysis-root .analysis-history-btn {
+  min-width: 24px;
+  padding: 0 5px;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.analysis-root .analysis-phase-style-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-left: 4px;
+  border-left: 1px solid var(--border-hairline);
+}
+
+.analysis-root .analysis-cmap-swatch {
+  display: inline-block;
+  width: 26px;
+  height: 12px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.analysis-root .analysis-cmap-select {
+  max-width: 92px;
+}
+
+.analysis-root .analysis-cmap-invert-btn,
+.analysis-root .analysis-range-auto-btn {
+  padding: 0 5.5px;
+  font-size: 11px;
+}
+
+.analysis-root .analysis-range-field {
+  gap: 3px;
+}
+
+.analysis-root .analysis-range-input {
+  width: 48px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  transition: border-color 150ms var(--ease-flow);
+}
+
+.analysis-root .analysis-range-input:hover,
+.analysis-root .analysis-range-input:focus {
+  border-color: var(--border-strong);
+}
+
+.analysis-root .analysis-panel.is-stale-loading > .analysis-canvas {
+  opacity: 0.88;
+  pointer-events: auto;
+  transition: opacity 150ms ease;
+}
+
+[data-theme='light'] .analysis-root .analysis-range-input {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+@container (max-width: 660px) {
+  .analysis-root .analysis-cmap-swatch {
+    width: 18px;
+  }
+
+  .analysis-root .analysis-cmap-select {
+    max-width: 70px;
+  }
+
+  .analysis-root .analysis-range-input {
+    width: 40px;
+    font-size: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .analysis-root .analysis-panel.is-stale-loading > .analysis-canvas {
+    transition: none !important;
+  }
+}
