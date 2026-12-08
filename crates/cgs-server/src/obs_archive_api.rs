@@ -13,7 +13,7 @@
 use crate::AppState;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -1741,19 +1741,34 @@ fn synthesize_curated_benchmark_spectrum(
     }
 }
 
+const OBS_ARCHIVE_CATALOG_CACHE_CONTROL: &str = "private, no-cache";
+
 /// `GET /api/obs-archive/catalog`
 pub async fn obs_archive_catalog_handler(
     State(_state): State<AppState>,
-) -> Json<ObsArchiveCatalogResponse> {
-    Json(ObsArchiveCatalogResponse {
-        targets: curated_obs_archive_targets(),
-        allowlisted_hosts: ALLOWED_OBS_ARCHIVE_HOSTS
-            .iter()
-            .map(|h| (*h).to_string())
-            .collect(),
-        max_fetch_bytes: MAX_OBS_FETCH_BYTES,
-        cache_dir: "cache://obs-archive".to_string(),
-    })
+    req_headers: HeaderMap,
+) -> Response {
+    static CACHED: OnceLock<(axum::body::Bytes, String)> = OnceLock::new();
+    let (bytes, etag) = CACHED.get_or_init(|| {
+        let payload = ObsArchiveCatalogResponse {
+            targets: curated_obs_archive_targets(),
+            allowlisted_hosts: ALLOWED_OBS_ARCHIVE_HOSTS
+                .iter()
+                .map(|h| (*h).to_string())
+                .collect(),
+            max_fetch_bytes: MAX_OBS_FETCH_BYTES,
+            cache_dir: "cache://obs-archive".to_string(),
+        };
+        let raw = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        let etag = crate::compute_sha256_etag(&raw);
+        (axum::body::Bytes::from(raw), etag)
+    });
+    crate::bytes_sha256_etag_response(
+        &req_headers,
+        bytes.clone(),
+        etag,
+        OBS_ARCHIVE_CATALOG_CACHE_CONTROL,
+    )
 }
 
 /// `POST /api/obs-archive/fetch`
@@ -2847,5 +2862,115 @@ wavelength,flux,ivar
             err.contains("NAXIS") && err.contains("999"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn obs_archive_catalog_supports_rfc9110_etag_and_304() {
+        use axum::http::header;
+
+        let (state, dir) = test_state();
+        let app = test_router(state);
+
+        // 1. Initial GET -> 200 OK with deterministic quoted strong ETag and non-empty JSON body
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/obs-archive/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/obs-archive/catalog must emit ETag")
+            .to_string();
+        assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() == 34);
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert!(v1["targets"].as_array().is_some_and(|a| a.len() >= 8));
+
+        // 2. Conditional GET with matching If-None-Match (exact, weak list, *) -> 304 Not Modified
+        for inm in [etag.clone(), format!("\"other\", W/{etag}"), "*".to_string()] {
+            let r_304 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/obs-archive/catalog")
+                        .header(header::IF_NONE_MATCH, inm)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(
+                r_304
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
+                Some(etag.as_str())
+            );
+            assert_eq!(
+                r_304
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-cache")
+            );
+            assert_eq!(
+                r_304
+                    .headers()
+                    .get("x-cgs-cache")
+                    .and_then(|v| v.to_str().ok()),
+                Some("HIT")
+            );
+            assert!(r_304
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+
+        // 3. Conditional GET with non-matching If-None-Match -> 200 OK with full JSON body
+        let r_miss = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/obs-archive/catalog")
+                    .header(header::IF_NONE_MATCH, "\"stale\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_miss.status(), StatusCode::OK);
+        assert_eq!(
+            r_miss.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            r_miss.into_body().collect().await.unwrap().to_bytes(),
+            b1
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
