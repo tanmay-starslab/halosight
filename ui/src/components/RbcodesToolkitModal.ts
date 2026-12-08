@@ -10,6 +10,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { fetchEnvs } from '../lib/managedEnvs';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -447,6 +448,8 @@ function ensureStyles(): void {
   color: #6ee7b7;
 }
 .rbc-tk-icon-btn {
+  min-height: 28px;
+  min-width: 24px;
   background: transparent;
   color: var(--text-primary, #e2e8f0);
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -528,6 +531,8 @@ function ensureStyles(): void {
   gap: 8px;
 }
 .rbc-tk-btn {
+  min-height: 28px;
+  min-width: 24px;
   padding: 8px 10px;
   border-radius: 8px;
   font-size: 12px;
@@ -588,6 +593,8 @@ function ensureStyles(): void {
   padding-bottom: 8px;
 }
 .rbc-tk-tab {
+  min-height: 28px;
+  min-width: 24px;
   background: transparent;
   color: var(--text-secondary, #94a3b8);
   border: 1px solid transparent;
@@ -604,6 +611,13 @@ function ensureStyles(): void {
 }
 .rbc-tk-panel { display: none; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
 .rbc-tk-panel.active { display: flex; }
+.rbc-tk-loading {
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  border-radius: 10px;
+  padding: 14px;
+  background: var(--bg-elevated, rgba(9, 14, 26, 0.85));
+}
+.rbc-tk-loading[hidden] { display: none; }
 .rbc-tk-canvas-card {
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
   border-radius: 10px;
@@ -703,6 +717,10 @@ function ensureStyles(): void {
   color: #0c4a6e;
 }
 [data-theme="light"] .rbc-tk-canvas-card {
+  background: #ffffff;
+  border-color: #cbd5e1;
+}
+[data-theme="light"] .rbc-tk-loading {
   background: #ffffff;
   border-color: #cbd5e1;
 }
@@ -869,10 +887,41 @@ export class RbcodesToolkitModal {
   }
 
   private abortPendingRequests(): void {
+    this.setColdLoadingVisible(false);
     this.runAbortController?.abort();
     this.runAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+  }
+
+  private setColdLoadingVisible(visible: boolean): void {
+    const loadingEl = this.q<HTMLElement>('[data-rbc-loading]');
+    const tbody = this.q<HTMLElement>('#rbc-kin-tbody');
+    if (loadingEl) {
+      if (visible) {
+        loadingEl.innerHTML = renderSkeletonCardStack({
+          label: 'Running rbcodes continuum fit and AODM analysis',
+          cards: [
+            { titleWidth: 48, lineWidths: [92, 84, 74] },
+            { titleWidth: 40, lineWidths: [82, 66], compact: true },
+          ],
+        });
+        loadingEl.hidden = false;
+      } else {
+        loadingEl.hidden = true;
+        loadingEl.innerHTML = '';
+      }
+    }
+    if (tbody && !this.lastResult) {
+      if (visible) {
+        tbody.innerHTML = `<tr><td colspan="4">${renderSkeletonLines({
+          label: 'Loading rbcodes kinematics diagnostics',
+          widths: [54, 84, 68],
+        })}</td></tr>`;
+      } else {
+        tbody.innerHTML = '';
+      }
+    }
   }
 
   private q<T extends Element>(selector: string): T | null {
@@ -903,10 +952,10 @@ export class RbcodesToolkitModal {
           </div>
           <div class="rbc-tk-header-actions">
             <span class="rbc-tk-badge" id="rbc-bridge-badge">Analytical Preview</span>
-            <button type="button" class="rbc-tk-btn" id="rbc-install-env-btn" data-action="install-env" data-tooltip="Install managed cgm Python environment with rbcodes" style="display:none;">Install Managed Env (cgm)</button>
-            <button type="button" class="rbc-tk-btn" id="rbc-run-upstream-btn" data-action="run-upstream" data-tooltip="Execute with real upstream Python rbcodes package" style="display:none;">Run Upstream</button>
-            <button type="button" class="rbc-tk-icon-btn" id="rbc-popout-btn" data-tooltip="Open rbcodes in dedicated window">Pop Out</button>
-            <button type="button" class="rbc-tk-icon-btn" id="rbc-close-btn" data-tooltip="Close rbcodes toolkit (Esc)" aria-label="Close">Close</button>
+            <button type="button" class="rbc-tk-btn" id="rbc-install-env-btn" data-action="install-env" data-cursor="pointer" data-tooltip="Install managed cgm Python environment with rbcodes" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="rbc-tk-btn" id="rbc-run-upstream-btn" data-action="run-upstream" data-cursor="pointer" data-tooltip="Execute with real upstream Python rbcodes package" style="display:none;">Run Upstream</button>
+            <button type="button" class="rbc-tk-icon-btn" id="rbc-popout-btn" data-cursor="pointer" data-tooltip="Open rbcodes in dedicated window">Pop Out</button>
+            <button type="button" class="rbc-tk-icon-btn" id="rbc-close-btn" data-cursor="pointer" data-tooltip="Close rbcodes toolkit (Esc)" aria-label="Close">Close</button>
           </div>
         </div>
         <div class="rbc-tk-body">
@@ -915,11 +964,11 @@ export class RbcodesToolkitModal {
               <div class="rbc-tk-section-title">Sightline &amp; Instrument</div>
               <label class="rbc-tk-field">
                 <span class="rbc-tk-label">Curated CGM/IGM Preset</span>
-                <select class="rbc-tk-select" id="rbc-preset">${presetOptions}</select>
+                <select class="rbc-tk-select" id="rbc-preset" data-cursor="pointer">${presetOptions}</select>
               </label>
               <label class="rbc-tk-field">
                 <span class="rbc-tk-label">Spectrograph Preset</span>
-                <select class="rbc-tk-select" id="rbc-instrument">
+                <select class="rbc-tk-select" id="rbc-instrument" data-cursor="pointer">
                   <option value="cos">HST/COS (R = 18000)</option>
                   <option value="hires">Keck/HIRES (R = 48000)</option>
                   <option value="uves">VLT/UVES (R = 45000)</option>
@@ -944,7 +993,7 @@ export class RbcodesToolkitModal {
               <div class="rbc-tk-row">
                 <label class="rbc-tk-field">
                   <span class="rbc-tk-label">Basis</span>
-                  <select class="rbc-tk-select" id="rbc-basis">
+                  <select class="rbc-tk-select" id="rbc-basis" data-cursor="pointer">
                     <option value="legendre">Legendre</option>
                     <option value="chebyshev">Chebyshev</option>
                   </select>
@@ -982,29 +1031,29 @@ export class RbcodesToolkitModal {
 
             <div class="rbc-tk-section">
               <div class="rbc-tk-section-title">Execution Engine</div>
-              <label class="rbc-tk-field" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
-                <input type="checkbox" id="rbc-prefer-python" />
+              <label class="rbc-tk-field" data-cursor="pointer" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="rbc-prefer-python" data-cursor="pointer" />
                 <span class="rbc-tk-label">Use Python rbcodes bridge (Legendre)</span>
               </label>
               <div id="rbc-install-row" style="margin-top:6px;">
-                <button type="button" class="rbc-tk-btn" id="rbc-install-cgm-btn" data-tooltip="Install managed cgm environment containing rongmon/rbcodes">Install rbcodes Env</button>
+                <button type="button" class="rbc-tk-btn" id="rbc-install-cgm-btn" data-cursor="pointer" data-tooltip="Install managed cgm environment containing rongmon/rbcodes">Install rbcodes Env</button>
               </div>
             </div>
 
             <div class="rbc-tk-btn-row">
-              <button type="button" class="rbc-tk-btn primary" id="rbc-run-btn">Run Spectroscopy Fit</button>
-              <button type="button" class="rbc-tk-btn" id="rbc-csv-btn" data-tooltip="Download velocity profile CSV">Export CSV</button>
-              <button type="button" class="rbc-tk-btn" id="rbc-json-btn" data-tooltip="Download full analysis JSON">Export JSON</button>
-              <button type="button" class="rbc-tk-btn" id="rbc-py-btn" data-tooltip="Download reproducible run_rbcodes.py">Export Python</button>
-              <button type="button" class="rbc-tk-btn" id="rbc-bib-btn" data-tooltip="Copy BibTeX citations">Copy BibTeX</button>
+              <button type="button" class="rbc-tk-btn primary" id="rbc-run-btn" data-cursor="pointer">Run Spectroscopy Fit</button>
+              <button type="button" class="rbc-tk-btn" id="rbc-csv-btn" data-cursor="pointer" data-tooltip="Download velocity profile CSV">Export CSV</button>
+              <button type="button" class="rbc-tk-btn" id="rbc-json-btn" data-cursor="pointer" data-tooltip="Download full analysis JSON">Export JSON</button>
+              <button type="button" class="rbc-tk-btn" id="rbc-py-btn" data-cursor="pointer" data-tooltip="Download reproducible run_rbcodes.py">Export Python</button>
+              <button type="button" class="rbc-tk-btn" id="rbc-bib-btn" data-cursor="pointer" data-tooltip="Copy BibTeX citations">Copy BibTeX</button>
             </div>
 
             <div class="rbc-tk-section">
               <div class="rbc-tk-section-title">User Spectrum Data</div>
               <input id="rbc-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="rbc-tk-btn" id="rbc-upload-btn" data-action="upload-file" style="flex:1;" data-tooltip="Upload 1D spectrum CSV, TSV, JSON, FITS, or HDF5">Upload CSV / FITS / JSON / HDF5</button>
-                <button type="button" class="rbc-tk-btn" id="rbc-clear-upload-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="rbc-tk-btn" id="rbc-upload-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;" data-tooltip="Upload 1D spectrum CSV, TSV, JSON, FITS, or HDF5">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="rbc-tk-btn" id="rbc-clear-upload-btn" data-action="clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <div class="rbc-tk-label" id="rbc-upload-status" data-role="upload-status">No user spectrum loaded</div>
             </div>
@@ -1041,22 +1090,24 @@ export class RbcodesToolkitModal {
             </div>
 
             <div class="rbc-tk-tabs" role="tablist" aria-label="rbcodes analysis views">
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-controls="rbc-panel-spectrum" aria-selected="true" tabindex="0" data-tab="spectrum">Spectrum &amp; Continuum</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-controls="rbc-panel-aodm" aria-selected="false" tabindex="-1" data-tab="aodm">AODM &amp; Kinematics</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-controls="rbc-panel-code" aria-selected="false" tabindex="-1" data-tab="code">Python &amp; BibTeX</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-controls="rbc-panel-spectrum" aria-selected="true" tabindex="0" data-tab="spectrum" data-cursor="pointer">Spectrum &amp; Continuum</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-controls="rbc-panel-aodm" aria-selected="false" tabindex="-1" data-tab="aodm" data-cursor="pointer">AODM &amp; Kinematics</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-controls="rbc-panel-code" aria-selected="false" tabindex="-1" data-tab="code" data-cursor="pointer">Python &amp; BibTeX</button>
             </div>
+
+            <div class="rbc-tk-loading" data-rbc-loading hidden></div>
 
             <section class="rbc-tk-panel active" id="rbc-panel-spectrum" role="tabpanel" aria-labelledby="rbc-tab-spectrum">
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title" id="rbc-raw-title">Raw Flux &amp; Sigma-Clipped Polynomial Continuum</div>
                 <div class="rbc-tk-canvas-wrap">
-                  <canvas role="img" class="rbc-tk-canvas" id="rbc-raw-canvas" aria-label="Raw Flux & Sigma-Clipped Polynomial Continuum plot"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-raw-canvas" data-cursor="crosshair" aria-label="Raw Flux & Sigma-Clipped Polynomial Continuum plot"></canvas>
                 </div>
               </div>
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title" id="rbc-norm-title">Continuum-Normalized Flux, Equivalent Width Window &amp; v<sub>90</sub> Calipers</div>
                 <div class="rbc-tk-canvas-wrap">
-                  <canvas role="img" class="rbc-tk-canvas" id="rbc-norm-canvas" aria-label="Continuum-Normalized Flux, Equivalent Width Window & v 90 Calipers plot"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-norm-canvas" data-cursor="crosshair" aria-label="Continuum-Normalized Flux, Equivalent Width Window & v 90 Calipers plot"></canvas>
                 </div>
               </div>
             </section>
@@ -1065,7 +1116,7 @@ export class RbcodesToolkitModal {
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title">Apparent Optical Depth &tau;<sub>a</sub>(v) &amp; Cumulative Profile</div>
                 <div class="rbc-tk-canvas-wrap tall">
-                  <canvas role="img" class="rbc-tk-canvas" id="rbc-aodm-canvas" aria-label="Rbcodes rbc aodm plot"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-aodm-canvas" data-cursor="crosshair" aria-label="Rbcodes rbc aodm plot"></canvas>
                 </div>
               </div>
               <div class="rbc-tk-canvas-card">
@@ -1503,6 +1554,9 @@ export class RbcodesToolkitModal {
     this.runAbortController = ctrl;
     const gen = ++this.runRequestGen;
     this.setError(null);
+    if (!this.lastResult) {
+      this.setColdLoadingVisible(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/rbcodes/run`, {
@@ -1513,6 +1567,7 @@ export class RbcodesToolkitModal {
       });
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
+        this.setColdLoadingVisible(false);
         const errPayload = (await resp.json().catch(() => ({}))) as { error?: string };
         this.setError(errPayload.error ?? `rbcodes run failed (HTTP ${resp.status})`);
         return;
@@ -1520,10 +1575,13 @@ export class RbcodesToolkitModal {
       const data = (await resp.json()) as RbcodesToolkitResponse;
       if (gen !== this.runRequestGen) return;
       this.lastResult = data;
+      this.setColdLoadingVisible(false);
       this.activeEngineMode = data.engine_used === 'python_rbcodes_bridge' ? 'upstream' : 'analytical_preview';
       this.renderEngineBadge();
       this.renderResult(data);
     } catch (err) {
+      if (gen !== this.runRequestGen) return;
+      this.setColdLoadingVisible(false);
       if ((err as Error)?.name === 'AbortError') return;
       this.setError(`Network error running rbcodes: ${(err as Error)?.message ?? String(err)}`);
     }
