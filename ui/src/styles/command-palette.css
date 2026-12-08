@@ -142,3 +142,12 @@
 .palette-search-icon {
   color: var(--text-muted);
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .palette-row,
+  .palette-backdrop.open,
+  .modal-backdrop.palette-backdrop.open {
+    transition: none;
+    animation: none;
+  }
+}

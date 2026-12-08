@@ -2,7 +2,7 @@ import {
   getPhysicalRayBounds,
   type HostedCatalog,
   type HostedSightlineMeta,
-} from '../../api/client';
+} from '../../api/coreClient';
 import type {
   AnalysisIonKey,
   CosmicObject,

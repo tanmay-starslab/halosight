@@ -2,6 +2,7 @@ import type { AnalysisIonKey } from '../../types';
 import { formatCloudyRatioMetallicityTag, formatRatioGuideLabel } from './analysisExport';
 import {
   normalizeCloudyIonKey,
+  normalizeCloudyModelId,
   type CloudyIonRatioBand,
   type CloudyModelId,
   type CloudyModelSpec,
@@ -9,6 +10,8 @@ import {
   type IonIonPoint,
   type PlotRect,
 } from './analysisTypes';
+
+export { normalizeCloudyModelId };
 
 export const CLOUDY_MODEL_SPECS: Record<CloudyModelId, CloudyModelSpec> = {
   'c17-fg11': {
@@ -77,14 +80,6 @@ export interface CloudyRatioBadgeLayoutInput {
 /**
  * Normalize a raw CLOUDY model identifier string into a canonical CloudyModelId.
  */
-export function normalizeCloudyModelId(raw: string | null | undefined): CloudyModelId {
-  const v = String(raw ?? '').trim().toLowerCase();
-  if (v === 'c23-fg20' || v === 'c23' || v === 'c23.01' || v === 'fg20' || v.includes('c23')) {
-    return 'c23-fg20';
-  }
-  return 'c17-fg11';
-}
-
 /**
  * Compute padded half-dex-aligned X/Y and impact-parameter bounds for the Ion-Ion scatter plot.
  */

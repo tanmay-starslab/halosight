@@ -1,4 +1,4 @@
-import { normalizeCloudyModelId } from '../components/analysis/analysisIonRatioDiagnostic';
+import { normalizeCloudyModelId } from '../components/analysis/analysisTypes';
 import type { CloudyModelId } from '../components/analysis/analysisTypes';
 import type { CameraPreset, CameraStepCommand, ProjectionMode } from '../components/Viewport3D';
 import type { MacroStepKind } from '../state/macroStore';
