@@ -257,7 +257,12 @@ describe('Wave 166A Analysis Workspace Pro-Studio UX', () => {
         'AnalysisView must use non-blocking hairline/shimmer loading instead of dimming the grid to 0.55',
       );
 
-      // 4. CSS keeps stale loading canvas interactive and respects reduced-motion
+      // 4. Codex review invariants: model propagation on undo/redo, external setter sync, and small-range precision
+      assert.match(src, /if \(modelChanged\)\s*\{\s*this\.syncMapPanel\(\);\s*this\.callbacks\.onCloudyModelChange\?\.\(this\.selectedCloudyModel\);\s*\}/);
+      assert.match(src, /private syncHistoryAfterExternalChange\(\): void/);
+      assert.match(src, /const decimals = Math\.max\(2,\s*Math\.min\(6,\s*Math\.ceil\(-Math\.log10\(span\)\) \+ 1\)\)/);
+
+      // 5. CSS keeps stale loading canvas interactive and respects reduced-motion
       const css = readUiFile('styles/analysis-view.css');
       assert.match(css, /\.analysis-panel\.is-stale-loading\s*>\s*\.analysis-canvas\s*\{[\s\S]*?pointer-events:\s*auto;/);
       assert.match(css, /\.analysis-phase-style-group\s*\{/);

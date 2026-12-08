@@ -1162,6 +1162,7 @@ export class AnalysisView {
     this.rebuildRadialPoints();
     this.ensureCloudyLocusLoaded();
     this.ensureCloudyRatioLoaded();
+    this.syncHistoryAfterExternalChange();
     if (this.isVisible) {
       this.draw();
     }
@@ -1215,8 +1216,20 @@ export class AnalysisView {
     this.ensureCloudyLocusLoaded();
     this.ensureCloudyRatioLoaded();
     this.ensureMapFcLoaded();
+    this.syncHistoryAfterExternalChange();
     this.draw();
     return true;
+  }
+
+  private syncHistoryAfterExternalChange(): void {
+    if (this.isApplyingHistory || !this.history) return;
+    const snap = this.captureHistorySnapshot();
+    if (!this.history.canUndo && !this.history.canRedo) {
+      this.history.reset(snap);
+    } else {
+      this.history.commit(snap);
+    }
+    this.syncHistoryUi();
   }
 
   private hasAnalysisFocus(): boolean {
@@ -1331,6 +1344,7 @@ export class AnalysisView {
       }
       if (modelChanged) {
         this.syncMapPanel();
+        this.callbacks.onCloudyModelChange?.(this.selectedCloudyModel);
       }
       if (ionChanged || modelChanged || this.phaseColorMode === 'fion' || this.showCloudyContours) {
         this.ensureCloudyLocusLoaded();
@@ -1422,14 +1436,22 @@ export class AnalysisView {
       }
     }
     const dataRange = computeDataRange(values);
-    if (dataRange.finiteCount > 0 && dataRange.max > dataRange.min + 1e-4) {
-      const nextLo = Number(dataRange.min.toFixed(2));
-      const nextHi = Number(dataRange.max.toFixed(2));
+    const span = dataRange.max - dataRange.min;
+    if (dataRange.finiteCount > 0 && span > 1e-12) {
+      const decimals = Math.max(2, Math.min(6, Math.ceil(-Math.log10(span)) + 1));
+      const factor = Math.pow(10, decimals);
+      let nextLo = Math.floor(dataRange.min * factor) / factor;
+      let nextHi = Math.ceil(dataRange.max * factor) / factor;
+      if (!(nextHi > nextLo)) {
+        nextLo = dataRange.min;
+        nextHi = dataRange.max;
+      }
+      const tol = Math.max(span * 1e-3, 1e-9);
       const alreadyAutoData =
         this.phaseVmin !== null &&
         this.phaseVmax !== null &&
-        Math.abs(this.phaseVmin - nextLo) <= 1e-3 &&
-        Math.abs(this.phaseVmax - nextHi) <= 1e-3;
+        Math.abs(this.phaseVmin - nextLo) <= tol &&
+        Math.abs(this.phaseVmax - nextHi) <= tol;
       if (alreadyAutoData) {
         this.phaseVmin = null;
         this.phaseVmax = null;
@@ -4157,9 +4179,15 @@ export class AnalysisView {
           ctx.fillRect(clearX, plot.y - 2, clearW, plot.h + 4);
           ctx.restore();
         }
+        const rangeSpan = Math.abs(vmax - vmin);
         const fmtBound = (v: number): string => {
-          if (this.phaseColorMode === 'fion') return v.toFixed(2);
-          return `${v > 0 ? '+' : ''}${v.toFixed(1)}`;
+          if (this.phaseColorMode === 'fion') {
+            if (rangeSpan < 0.005) return v.toExponential(1);
+            if (rangeSpan < 0.05) return v.toFixed(3);
+            return v.toFixed(2);
+          }
+          const digits = rangeSpan < 0.2 ? 2 : 1;
+          return `${v > 0 ? '+' : ''}${v.toFixed(digits)}`;
         };
         const vmid = 0.5 * (vmin + vmax);
         if (this.phaseColorMode === 'fion') {
