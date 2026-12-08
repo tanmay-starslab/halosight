@@ -286,7 +286,7 @@ def gas_entropy_kev_cm2(temp_k: float, n_e_cm3: float) -> float:
     """
     t_kev = kelvin_to_kev(temp_k)
     ne_val = _validate_positive(n_e_cm3, "n_e_cm3")
-    return t_kev / (ne_val ** (2.0 / 3.0))
+    return t_kev / math.pow(ne_val, 2.0 / 3.0)
 
 
 def sound_speed_kms(
