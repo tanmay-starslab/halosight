@@ -1070,6 +1070,20 @@ struct ToolkitArgs {
     /// Optional JSON request payload (inline JSON object or '@path/to/payload.json').
     #[arg(long)]
     payload: Option<String>,
+    /// Optional base URL of a running `cgs serve` instance (e.g. http://127.0.0.1:8790).
+    /// When omitted, executes in-process against the local HaloSight router.
+    #[arg(long)]
+    url: Option<String>,
+    /// Optional bearer token for authenticating `--url` requests (defaults to CGS_AUTH_TOKEN env var).
+    #[arg(long)]
+    token: Option<String>,
+    /// HTTP timeout in milliseconds for `--url` requests (100..=300000).
+    #[arg(
+        long,
+        default_value_t = 30_000,
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(100..=300_000)
+    )]
+    timeout_ms: u64,
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -1315,6 +1329,20 @@ struct BackendsArgs {
     /// Reset all persisted backend execution mode overrides back to defaults.
     #[arg(long, default_value_t = false, conflicts_with = "set_modes")]
     reset: bool,
+    /// Optional base URL of a running `cgs serve` instance (e.g. http://127.0.0.1:8790).
+    /// When omitted, probes local scientific backends in-process.
+    #[arg(long)]
+    url: Option<String>,
+    /// Optional bearer token for authenticating `--url` requests (defaults to CGS_AUTH_TOKEN env var).
+    #[arg(long)]
+    token: Option<String>,
+    /// HTTP timeout in milliseconds for `--url` requests (100..=300000).
+    #[arg(
+        long,
+        default_value_t = 30_000,
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(100..=300_000)
+    )]
+    timeout_ms: u64,
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -6178,6 +6206,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 refresh,
                 upstream,
                 payload,
+                url,
+                token,
+                timeout_ms,
                 json,
             } = *args;
             let norm = slug.trim().to_ascii_lowercase();
@@ -6223,31 +6254,46 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
                 Some(parsed)
             };
-            let state = local_app_state();
-            let (code, body) = if status {
-                let uri = build_toolkit_status_uri(&norm, refresh);
-                invoke_local_api_json(state, "GET", &uri, None)
-                    .await
-                    .map_err(CliError::Runtime)?
+            let (method, uri) = if status {
+                (reqwest::Method::GET, build_toolkit_status_uri(&norm, refresh))
             } else if upstream {
-                invoke_local_api_json(
-                    state,
-                    "POST",
-                    &format!("/api/toolkits/{norm}/upstream"),
-                    req_body,
+                (
+                    reqwest::Method::POST,
+                    format!("/api/toolkits/{norm}/upstream"),
                 )
-                .await
-                .map_err(CliError::Runtime)?
             } else {
-                invoke_local_api_json(
-                    state,
-                    "POST",
-                    &format!("/api/toolkits/{norm}/run"),
-                    req_body,
-                )
-                .await
-                .map_err(CliError::Runtime)?
+                (reqwest::Method::POST, format!("/api/toolkits/{norm}/run"))
             };
+            let (code, mut body, latency_ms, cache_status, remote_meta) =
+                if let Some(ref raw_url) = url {
+                    let remote = invoke_remote_api_json(
+                        raw_url,
+                        method,
+                        &uri,
+                        token.as_deref(),
+                        timeout_ms,
+                        req_body.as_ref(),
+                        &format!("Toolkit '{norm}'"),
+                    )
+                    .await?;
+                    (
+                        remote.status_code,
+                        remote.body.clone(),
+                        remote.latency_ms,
+                        remote.cache_status.clone(),
+                        Some(remote),
+                    )
+                } else {
+                    let state = local_app_state();
+                    let t0 = Instant::now();
+                    let (code, body) =
+                        invoke_local_api_json(state, method.as_str(), &uri, req_body)
+                            .await
+                            .map_err(CliError::Runtime)?;
+                    let latency_ms =
+                        (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    (code, body, latency_ms, None, None)
+                };
             if code >= 400 {
                 let msg = body
                     .get("error")
@@ -6261,9 +6307,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 });
             }
             if json {
+                if let Some(ref remote) = remote_meta {
+                    attach_remote_metadata(&mut body, remote);
+                }
                 println!("{}", serde_json::to_string_pretty(&body)?);
             } else {
-                println!("=== Dual-Engine Toolkit: {norm} (HTTP {code}) ===");
+                let meta = format_cache_latency_suffix(latency_ms, cache_status.as_deref());
+                println!("=== Dual-Engine Toolkit: {norm} (HTTP {code}, {meta}) ===");
                 println!("{}", serde_json::to_string_pretty(&body)?);
             }
         }
@@ -6606,9 +6656,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 refresh,
                 set_modes,
                 reset,
+                url,
+                token,
+                timeout_ms,
                 json,
             } = *args;
-            let state = local_app_state();
             if reset || !set_modes.is_empty() {
                 let req_body = if reset {
                     serde_json::json!({ "reset": true })
@@ -6634,12 +6686,31 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     }
                     serde_json::json!({ "modes": modes_map })
                 };
-                let (mcode, mbody) =
-                    invoke_local_api_json(state, "POST", "/api/backends/mode", Some(req_body))
-                        .await
-                        .map_err(CliError::Runtime)?;
+                let (mcode, mut mbody, remote_meta) = if let Some(ref raw_url) = url {
+                    let remote = invoke_remote_api_json(
+                        raw_url,
+                        reqwest::Method::POST,
+                        "/api/backends/mode",
+                        token.as_deref(),
+                        timeout_ms,
+                        Some(&req_body),
+                        "Backends mode",
+                    )
+                    .await?;
+                    (remote.status_code, remote.body.clone(), Some(remote))
+                } else {
+                    let state = local_app_state();
+                    let (mcode, mbody) =
+                        invoke_local_api_json(state, "POST", "/api/backends/mode", Some(req_body))
+                            .await
+                            .map_err(CliError::Runtime)?;
+                    (mcode, mbody, None)
+                };
                 check_local_api_status(mcode, &mbody, "backends mode")?;
                 if json {
+                    if let Some(ref remote) = remote_meta {
+                        attach_remote_metadata(&mut mbody, remote);
+                    }
                     println!("{}", serde_json::to_string_pretty(&mbody)?);
                 } else if reset {
                     println!("Reset all persisted backend execution modes to defaults.");
@@ -6653,14 +6724,36 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
                 return Ok(());
             }
-            let uri = if refresh {
-                "/api/backends/status?refresh=true"
-            } else {
-                "/api/backends/status"
-            };
-            let (code, body) = invoke_local_api_json(state, "GET", uri, None)
-                .await
-                .map_err(CliError::Runtime)?;
+            let uri = build_backends_status_uri(refresh);
+            let (code, mut body, latency_ms, cache_status, remote_meta) =
+                if let Some(ref raw_url) = url {
+                    let remote = invoke_remote_api_json(
+                        raw_url,
+                        reqwest::Method::GET,
+                        uri,
+                        token.as_deref(),
+                        timeout_ms,
+                        None,
+                        "Backends status",
+                    )
+                    .await?;
+                    (
+                        remote.status_code,
+                        remote.body.clone(),
+                        remote.latency_ms,
+                        remote.cache_status.clone(),
+                        Some(remote),
+                    )
+                } else {
+                    let state = local_app_state();
+                    let t0 = Instant::now();
+                    let (code, body) = invoke_local_api_json(state, "GET", uri, None)
+                        .await
+                        .map_err(CliError::Runtime)?;
+                    let latency_ms =
+                        (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    (code, body, latency_ms, None, None)
+                };
             if code >= 400 {
                 let msg = body
                     .get("error")
@@ -6670,6 +6763,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 return Err(CliError::Runtime(msg));
             }
             if json {
+                if let Some(ref remote) = remote_meta {
+                    attach_remote_metadata(&mut body, remote);
+                }
                 println!("{}", serde_json::to_string_pretty(&body)?);
             } else {
                 let py_ver = body
@@ -6701,6 +6797,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 println!("=== HaloSight Scientific Backends ===");
+                if let Some(ref remote) = remote_meta {
+                    let meta = format_cache_latency_suffix(latency_ms, cache_status.as_deref());
+                    println!("Endpoint: {} ({meta})", remote.url);
+                } else {
+                    println!("Latency:  {latency_ms:.2} ms (local)");
+                }
                 println!("Python: {py_ver} ({env_type}) -> {py_exec}");
                 println!(
                     "Packages: {installed}/{total} installed across {toolkits} toolkits (probe {duration_ms} ms)"
@@ -7240,6 +7342,160 @@ async fn run_inspect_command(args: InspectArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct RemoteJsonResponse {
+    status_code: u16,
+    body: serde_json::Value,
+    cache_status: Option<String>,
+    latency_ms: f64,
+    url: String,
+}
+
+fn build_remote_http_client(timeout_ms: u64) -> Result<reqwest::Client, CliError> {
+    reqwest::Client::builder()
+        .gzip(true)
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .build()
+        .map_err(|e| CliError::Runtime(format!("Failed to initialize HTTP client: {e}")))
+}
+
+fn resolve_remote_auth_token(token: Option<&str>) -> Option<String> {
+    token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("CGS_AUTH_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        })
+}
+
+fn resolve_remote_api_url(raw_url: &str, api_path: &str) -> Result<String, CliError> {
+    let trimmed = raw_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(CliError::Usage(format!(
+            "Invalid --url '{raw_url}': expected http:// or https:// URL"
+        )));
+    }
+    let (path_only, query_opt) = match api_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (api_path, None),
+    };
+    let trimmed_no_slash = trimmed.trim_end_matches('/');
+    if trimmed_no_slash.ends_with(path_only) {
+        if let Some(q) = query_opt {
+            if trimmed_no_slash.contains('?') {
+                Ok(trimmed_no_slash.to_string())
+            } else {
+                Ok(format!("{trimmed_no_slash}?{q}"))
+            }
+        } else {
+            Ok(trimmed_no_slash.to_string())
+        }
+    } else {
+        Ok(format!("{trimmed_no_slash}{api_path}"))
+    }
+}
+
+fn parse_cache_status_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get("x-cgs-cache")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+}
+
+fn format_cache_latency_suffix(latency_ms: f64, cache_status: Option<&str>) -> String {
+    match cache_status {
+        Some(cs) => format!("{latency_ms:.2} ms, cache: {cs}"),
+        None => format!("{latency_ms:.2} ms"),
+    }
+}
+
+fn attach_remote_metadata(body: &mut serde_json::Value, remote: &RemoteJsonResponse) {
+    if let Some(obj) = body.as_object_mut() {
+        let mut meta = serde_json::Map::new();
+        meta.insert("url".to_string(), serde_json::json!(remote.url));
+        meta.insert("latency_ms".to_string(), serde_json::json!(remote.latency_ms));
+        if let Some(ref cache) = remote.cache_status {
+            meta.insert("cache".to_string(), serde_json::json!(cache));
+        }
+        obj.insert("remote".to_string(), serde_json::Value::Object(meta));
+    }
+}
+
+fn build_backends_status_uri(refresh: bool) -> &'static str {
+    if refresh {
+        "/api/backends/status?refresh=true"
+    } else {
+        "/api/backends/status"
+    }
+}
+
+async fn invoke_remote_api_json(
+    base_url: &str,
+    method: reqwest::Method,
+    api_path: &str,
+    token: Option<&str>,
+    timeout_ms: u64,
+    req_body: Option<&serde_json::Value>,
+    label: &str,
+) -> Result<RemoteJsonResponse, CliError> {
+    let endpoint = resolve_remote_api_url(base_url, api_path)?;
+    let client = build_remote_http_client(timeout_ms)?;
+    let mut req = client.request(method, &endpoint);
+    if let Some(payload) = req_body {
+        let body_bytes = serde_json::to_vec(payload)?;
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+    }
+    if let Some(tok) = resolve_remote_auth_token(token) {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let t0 = Instant::now();
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| CliError::Runtime(format!("{label} request to '{endpoint}' failed: {e}")))?;
+    let status_code = resp.status().as_u16();
+    let cache_status = parse_cache_status_header(resp.headers());
+    let bytes = resp.bytes().await.map_err(|e| {
+        CliError::Runtime(format!(
+            "Failed reading {label} response from '{endpoint}': {e}"
+        ))
+    })?;
+    let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(val) => val,
+        Err(e) => {
+            if !(200..300).contains(&status_code) {
+                let preview = String::from_utf8_lossy(&bytes);
+                serde_json::json!({
+                    "error": format!(
+                        "{label} request to '{endpoint}' returned HTTP {status_code}: {}",
+                        preview.trim()
+                    )
+                })
+            } else {
+                return Err(CliError::Runtime(format!(
+                    "Invalid JSON {label} response from '{endpoint}': {e}"
+                )));
+            }
+        }
+    };
+    Ok(RemoteJsonResponse {
+        status_code,
+        body,
+        cache_status,
+        latency_ms,
+        url: endpoint,
+    })
+}
+
 async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
     let HealthArgs {
         url,
@@ -7249,37 +7505,18 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
     } = args;
 
     if let Some(raw_url) = url {
-        let trimmed = raw_url.trim();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-            return Err(CliError::Usage(format!(
-                "Invalid --url '{raw_url}': expected http:// or https:// URL"
-            )));
-        }
-        let probe_url = if trimmed.ends_with("/api/health") {
-            trimmed.to_string()
-        } else {
-            format!("{}/api/health", trimmed.trim_end_matches('/'))
-        };
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| CliError::Runtime(format!("Failed to initialize HTTP client: {e}")))?;
+        let probe_url = resolve_remote_api_url(&raw_url, "/api/health")?;
+        let client = build_remote_http_client(timeout_ms)?;
         let mut req = client.get(&probe_url);
-        let auth_token = token
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                std::env::var("CGS_AUTH_TOKEN")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            });
-        if let Some(tok) = auth_token {
-            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+        if let Some(tok) = resolve_remote_auth_token(token.as_deref()) {
+            req = req.header("Authorization", format!("Bearer {tok}"));
         }
         let t0 = Instant::now();
         let resp = req.send().await.map_err(|e| {
             CliError::Runtime(format!("Health probe to '{probe_url}' failed: {e}"))
         })?;
         let status_code = resp.status().as_u16();
+        let cache_status = parse_cache_status_header(resp.headers());
         let bytes = resp.bytes().await.map_err(|e| {
             CliError::Runtime(format!(
                 "Failed reading health response from '{probe_url}': {e}"
@@ -7302,6 +7539,9 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
             obj.insert("mode".to_string(), serde_json::json!("remote"));
             obj.insert("url".to_string(), serde_json::json!(probe_url));
             obj.insert("latency_ms".to_string(), serde_json::json!(latency_ms));
+            if let Some(ref cs) = cache_status {
+                obj.insert("cache".to_string(), serde_json::json!(cs));
+            }
         }
         if json {
             println!("{}", serde_json::to_string_pretty(&body)?);
@@ -7318,8 +7558,9 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
                 .get("version")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
+            let meta = format_cache_latency_suffix(latency_ms, cache_status.as_deref());
             println!("HaloSight Health: {status} (remote)");
-            println!("Endpoint:  {probe_url} ({latency_ms:.2} ms)");
+            println!("Endpoint:  {probe_url} ({meta})");
             println!("Engine:    {engine} v{version}");
         }
         return Ok(());
@@ -7781,40 +8022,29 @@ fn format_hosted_raycast_summary(body: &serde_json::Value) -> String {
 async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), CliError> {
     let json = ray_args.json;
     let req_body = build_hosted_raycast_request_body(&ray_args)?;
-    let (status_code, body) = if let Some(ref raw_url) = ray_args.url {
+    let (status_code, body, remote_info) = if let Some(ref raw_url) = ray_args.url {
         let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(ray_args.timeout_ms))
-            .build()
-            .map_err(|e| {
-                CliError::Runtime(format!("Failed to initialize HTTP client: {e}"))
-            })?;
+        let client = build_remote_http_client(ray_args.timeout_ms)?;
         let body_bytes = serde_json::to_vec(&req_body)?;
         let mut req = client
             .post(&endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body_bytes);
-        let auth_token = ray_args
-            .token
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                std::env::var("CGS_AUTH_TOKEN")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            });
-        if let Some(tok) = auth_token {
-            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+        if let Some(tok) = resolve_remote_auth_token(ray_args.token.as_deref()) {
+            req = req.header("Authorization", format!("Bearer {tok}"));
         }
+        let t0 = Instant::now();
         let resp = req.send().await.map_err(|e| {
             CliError::Runtime(format!("Hosted raycast request to '{endpoint}' failed: {e}"))
         })?;
         let code = resp.status().as_u16();
+        let cache_status = parse_cache_status_header(resp.headers());
         let bytes = resp.bytes().await.map_err(|e| {
             CliError::Runtime(format!(
                 "Failed reading hosted raycast response from '{endpoint}': {e}"
             ))
         })?;
+        let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
             let preview = String::from_utf8_lossy(&bytes);
             CliError::Runtime(format!(
@@ -7822,12 +8052,13 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
                 preview.trim()
             ))
         })?;
-        (code, parsed)
+        (code, parsed, Some((endpoint, latency_ms, cache_status)))
     } else {
         let state = local_app_state();
-        invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(req_body))
+        let (code, body) = invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(req_body))
             .await
-            .map_err(CliError::Runtime)?
+            .map_err(CliError::Runtime)?;
+        (code, body, None)
     };
 
     if status_code >= 400 && !is_hosted_raycast_unavailable(&body) {
@@ -7848,6 +8079,10 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
     if json {
         println!("{}", serde_json::to_string_pretty(&body)?);
     } else {
+        if let Some((endpoint, latency_ms, cache_status)) = remote_info {
+            let meta = format_cache_latency_suffix(latency_ms, cache_status.as_deref());
+            println!("Endpoint:  {endpoint} ({meta})");
+        }
         println!("{}", format_hosted_raycast_summary(&body));
     }
     Ok(())
@@ -11373,5 +11608,191 @@ mod tests {
         assert_eq!(body["source"], "hosted_option_b_unavailable");
         assert_eq!(body["object_id"], "cgm-uncached-999999");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_remote_gzip_and_cache_header_telemetry_helpers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_cache_status_header(&headers), None);
+        headers.insert("x-cgs-cache", reqwest::header::HeaderValue::from_static("hit"));
+        assert_eq!(parse_cache_status_header(&headers).as_deref(), Some("HIT"));
+        headers.insert(
+            "x-cgs-cache",
+            reqwest::header::HeaderValue::from_static("  miss "),
+        );
+        assert_eq!(parse_cache_status_header(&headers).as_deref(), Some("MISS"));
+        headers.insert("x-cgs-cache", reqwest::header::HeaderValue::from_static("   "));
+        assert_eq!(parse_cache_status_header(&headers), None);
+
+        assert_eq!(format_cache_latency_suffix(12.34, Some("HIT")), "12.34 ms, cache: HIT");
+        assert_eq!(format_cache_latency_suffix(12.34, None), "12.34 ms");
+
+        assert_eq!(build_backends_status_uri(false), "/api/backends/status");
+        assert_eq!(
+            build_backends_status_uri(true),
+            "/api/backends/status?refresh=true"
+        );
+
+        assert_eq!(
+            resolve_remote_api_url("http://127.0.0.1:8790/", "/api/backends/status?refresh=true")
+                .expect("resolve backends url"),
+            "http://127.0.0.1:8790/api/backends/status?refresh=true"
+        );
+        assert_eq!(
+            resolve_remote_api_url("http://127.0.0.1:8790/api/health", "/api/health")
+                .expect("resolve health url"),
+            "http://127.0.0.1:8790/api/health"
+        );
+        assert!(resolve_remote_api_url("ftp://127.0.0.1:8790", "/api/health").is_err());
+
+        let cli_backends = Cli::try_parse_from([
+            "cgs",
+            "backends",
+            "--url",
+            "http://127.0.0.1:8790",
+            "--refresh",
+            "--token",
+            "tok123",
+            "--timeout-ms",
+            "5000",
+        ])
+        .expect("parse remote backends");
+        match cli_backends.command {
+            Commands::Backends(args) => {
+                assert!(args.refresh);
+                assert_eq!(args.url.as_deref(), Some("http://127.0.0.1:8790"));
+                assert_eq!(args.token.as_deref(), Some("tok123"));
+                assert_eq!(args.timeout_ms, 5000);
+            }
+            _ => panic!("expected Commands::Backends"),
+        }
+
+        let cli_toolkit = Cli::try_parse_from([
+            "cgs",
+            "toolkit",
+            "pyigm",
+            "--status",
+            "--refresh",
+            "--url",
+            "http://127.0.0.1:8790",
+            "--token",
+            "tok123",
+            "--timeout-ms",
+            "7500",
+        ])
+        .expect("parse remote toolkit status");
+        match cli_toolkit.command {
+            Commands::Toolkit(args) => {
+                assert_eq!(args.slug, "pyigm");
+                assert!(args.status);
+                assert!(args.refresh);
+                assert_eq!(args.url.as_deref(), Some("http://127.0.0.1:8790"));
+                assert_eq!(args.token.as_deref(), Some("tok123"));
+                assert_eq!(args.timeout_ms, 7500);
+            }
+            _ => panic!("expected Commands::Toolkit"),
+        }
+
+        // Guard against accidental drift in the 34 top-level CLI subcommands documented in
+        // CITATION.cff / .zenodo.json / paper/paper.md.
+        assert_eq!(Cli::command().get_subcommands().count(), 34);
+    }
+
+    #[tokio::test]
+    async fn test_invoke_remote_api_json_sends_gzip_and_parses_cache_headers() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+
+        let server = tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read req");
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_text.lines().next().unwrap_or("").to_string();
+                let is_refresh = first_line.contains("?refresh=true");
+                let has_gzip = req_text.lines().any(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.starts_with("accept-encoding:") && lower.contains("gzip")
+                });
+                let has_auth = req_text.lines().any(|line| {
+                    line.eq_ignore_ascii_case("authorization: bearer secret-w170c")
+                });
+                recorded.push((first_line, has_gzip, has_auth));
+
+                let cache_val = if is_refresh { "MISS" } else { "HIT" };
+                let payload = serde_json::json!({
+                    "toolkit_id": "pyigm",
+                    "available": true,
+                    "refresh_seen": is_refresh,
+                    "padding": "HaloSight-CGM-gzip-compression-payload-".repeat(32)
+                });
+                let raw_json = serde_json::to_vec(&payload).expect("serialize");
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(&raw_json).expect("gzip write");
+                let gz_bytes = enc.finish().expect("gzip finish");
+                assert!(
+                    gz_bytes.len() < raw_json.len(),
+                    "expected gzip to compress payload"
+                );
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nx-cgs-cache: {cache_val}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    gz_bytes.len()
+                );
+                stream.write_all(header.as_bytes()).await.expect("write hdr");
+                stream.write_all(&gz_bytes).await.expect("write body");
+            }
+            recorded
+        });
+
+        let base = format!("http://{addr}");
+        let hit = invoke_remote_api_json(
+            &base,
+            reqwest::Method::GET,
+            &build_toolkit_status_uri("pyigm", false),
+            Some("secret-w170c"),
+            5_000,
+            None,
+            "Toolkit 'pyigm'",
+        )
+        .await
+        .expect("remote HIT");
+        assert_eq!(hit.status_code, 200);
+        assert_eq!(hit.cache_status.as_deref(), Some("HIT"));
+        assert_eq!(hit.body["toolkit_id"], "pyigm");
+        assert_eq!(hit.body["refresh_seen"], false);
+
+        let miss = invoke_remote_api_json(
+            &base,
+            reqwest::Method::GET,
+            &build_toolkit_status_uri("pyigm", true),
+            Some("secret-w170c"),
+            5_000,
+            None,
+            "Toolkit 'pyigm'",
+        )
+        .await
+        .expect("remote MISS");
+        assert_eq!(miss.status_code, 200);
+        assert_eq!(miss.cache_status.as_deref(), Some("MISS"));
+        assert_eq!(miss.body["refresh_seen"], true);
+
+        let recorded = server.await.expect("join server");
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].0.starts_with("GET /api/toolkits/pyigm/status HTTP/"));
+        assert!(recorded[0].1, "HIT request must send Accept-Encoding: gzip");
+        assert!(recorded[0].2, "HIT request must forward Bearer token");
+        assert!(recorded[1]
+            .0
+            .starts_with("GET /api/toolkits/pyigm/status?refresh=true HTTP/"));
+        assert!(recorded[1].1, "MISS request must send Accept-Encoding: gzip");
+        assert!(recorded[1].2, "MISS request must forward Bearer token");
     }
 }
