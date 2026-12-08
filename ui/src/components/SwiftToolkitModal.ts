@@ -10,6 +10,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   McmcSimRealToolsBar,
   buildProvenanceJsonPayload,
@@ -385,6 +386,8 @@ function injectStyles(): void {
   color: var(--text-primary);
   border-radius: 6px;
   padding: 6px 12px;
+  min-height: 24px;
+  min-width: 24px;
   font-size: var(--fs-sm);
   font-weight: 500;
   cursor: pointer;
@@ -670,6 +673,33 @@ function injectStyles(): void {
   justify-content: space-between;
   gap: 8px;
 }
+.swt-tab,
+.swt-preset-btn,
+.swt-select {
+  min-height: 24px;
+  min-width: 24px;
+}
+[data-theme="light"] .swt-code-pre {
+  background: #f7f7f2;
+  color: #1e293b;
+  border-color: rgba(17, 19, 24, 0.14);
+}
+[data-theme="light"] .swt-canvas {
+  background: #ffffff;
+}
+[data-theme="light"] .swt-pill.ok {
+  border-color: rgba(4, 120, 87, 0.45);
+  color: #047857;
+}
+@media (prefers-reduced-motion: reduce) {
+  .swt-dialog *,
+  .swt-dialog *::before,
+  .swt-dialog *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
 `;
   document.head.appendChild(style);
 }
@@ -836,9 +866,9 @@ export class SwiftToolkitModal {
           </div>
           <div class="swt-header-actions">
             <span class="swt-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical SPH preview; switches to Real Upstream when swiftsimio executes">Analytical Preview</span>
-            <button type="button" class="swt-btn" data-swt-action="popout" aria-label="Open SWIFT studio in pop-out window">Pop Out</button>
-            <button type="button" class="swt-btn swt-btn-primary" data-swt-action="run" aria-label="Recompute SWIFT model">Run Model</button>
-            <button type="button" class="swt-btn" data-swt-action="close" aria-label="Close SWIFT studio">Close</button>
+            <button type="button" class="swt-btn" data-cursor="pointer" data-swt-action="popout" aria-label="Open SWIFT studio in pop-out window">Pop Out</button>
+            <button type="button" class="swt-btn swt-btn-primary" data-cursor="pointer" data-swt-action="run" aria-label="Recompute SWIFT model">Run Model</button>
+            <button type="button" class="swt-btn" data-cursor="pointer" data-swt-action="close" aria-label="Close SWIFT studio">Close</button>
           </div>
         </header>
         <div data-swt-realtools-slot></div>
@@ -849,7 +879,7 @@ export class SwiftToolkitModal {
               <div class="swt-preset-list" data-swt-presets>
                 ${SWIFT_PRESETS.map(
                   (p) => `
-                  <button type="button" class="swt-preset-btn" data-swt-preset="${p.id}" aria-pressed="${
+                  <button type="button" class="swt-preset-btn" data-cursor="pointer" data-swt-preset="${p.id}" aria-pressed="${
                     p.id === this.req.preset ? 'true' : 'false'
                   }">
                     ${escapeHtml(p.label)}
@@ -865,7 +895,7 @@ export class SwiftToolkitModal {
                   <label for="swt-z">Redshift z</label>
                   <span class="swt-val" data-swt-val="redshift">${fmtFinite(this.req.redshift, 2)}</span>
                 </div>
-                <input id="swt-z" class="swt-input" type="range" min="0" max="6" step="0.05" value="${this.req.redshift}" data-swt-slider="redshift" />
+                <input id="swt-z" class="swt-input" type="range" data-cursor="pointer" min="0" max="6" step="0.05" value="${this.req.redshift}" data-swt-slider="redshift" />
               </div>
 
               <div class="swt-field">
@@ -873,7 +903,7 @@ export class SwiftToolkitModal {
                   <label for="swt-m500">Target Halo log₁₀(M₅₀₀c / M☉)</label>
                   <span class="swt-val" data-swt-val="log_m500c_msun">${fmtFinite(this.req.log_m500c_msun, 2)}</span>
                 </div>
-                <input id="swt-m500" class="swt-input" type="range" min="11.5" max="15.3" step="0.05" value="${this.req.log_m500c_msun}" data-swt-slider="log_m500c_msun" />
+                <input id="swt-m500" class="swt-input" type="range" data-cursor="pointer" min="11.5" max="15.3" step="0.05" value="${this.req.log_m500c_msun}" data-swt-slider="log_m500c_msun" />
               </div>
 
               <div class="swt-field">
@@ -881,7 +911,7 @@ export class SwiftToolkitModal {
                   <label for="swt-box">Box Size (cMpc)</label>
                   <span class="swt-val" data-swt-val="box_size_cmpc">${fmtFinite(this.req.box_size_cmpc, 0)}</span>
                 </div>
-                <input id="swt-box" class="swt-input" type="range" min="25" max="2800" step="25" value="${this.req.box_size_cmpc}" data-swt-slider="box_size_cmpc" />
+                <input id="swt-box" class="swt-input" type="range" data-cursor="pointer" min="25" max="2800" step="25" value="${this.req.box_size_cmpc}" data-swt-slider="box_size_cmpc" />
               </div>
 
               <div class="swt-field">
@@ -889,7 +919,7 @@ export class SwiftToolkitModal {
                   <label for="swt-mgas">Gas Particle Mass log₁₀(m_gas / M☉)</label>
                   <span class="swt-val" data-swt-val="log_mgas_msun">${fmtFinite(this.req.log_mgas_msun, 2)}</span>
                 </div>
-                <input id="swt-mgas" class="swt-input" type="range" min="4.5" max="10.0" step="0.05" value="${this.req.log_mgas_msun}" data-swt-slider="log_mgas_msun" />
+                <input id="swt-mgas" class="swt-input" type="range" data-cursor="pointer" min="4.5" max="10.0" step="0.05" value="${this.req.log_mgas_msun}" data-swt-slider="log_mgas_msun" />
               </div>
             </section>
 
@@ -897,7 +927,7 @@ export class SwiftToolkitModal {
               <div class="swt-section-title">Subgrid Feedback (SPHENIX)</div>
               <div class="swt-field">
                 <label for="swt-agn-mode" class="swt-field-row">AGN Coupling Mode</label>
-                <select id="swt-agn-mode" class="swt-select" data-swt-select="agn_mode">
+                <select id="swt-agn-mode" class="swt-select" data-cursor="pointer" data-swt-select="agn_mode">
                   <option value="thermal">Thermal Stochastic</option>
                   <option value="kinetic_jet">Kinetic Collimated Jet</option>
                 </select>
@@ -908,7 +938,7 @@ export class SwiftToolkitModal {
                   <label for="swt-dt-agn">AGN Heating log₁₀(ΔT / K)</label>
                   <span class="swt-val" data-swt-val="agn_delta_t_log10">${fmtFinite(this.req.agn_delta_t_log10, 2)}</span>
                 </div>
-                <input id="swt-dt-agn" class="swt-input" type="range" min="7.0" max="9.5" step="0.05" value="${this.req.agn_delta_t_log10}" data-swt-slider="agn_delta_t_log10" />
+                <input id="swt-dt-agn" class="swt-input" type="range" data-cursor="pointer" min="7.0" max="9.5" step="0.05" value="${this.req.agn_delta_t_log10}" data-swt-slider="agn_delta_t_log10" />
               </div>
 
               <div class="swt-field">
@@ -916,7 +946,7 @@ export class SwiftToolkitModal {
                   <label for="swt-agn-scale">AGN Feedback Multiplier</label>
                   <span class="swt-val" data-swt-val="agn_feedback_scale" role="status" aria-live="polite">${fmtFinite(this.req.agn_feedback_scale, 2)}</span>
                 </div>
-                <input id="swt-agn-scale" class="swt-input" type="range" min="0.3" max="2.2" step="0.05" value="${this.req.agn_feedback_scale}" data-swt-slider="agn_feedback_scale" />
+                <input id="swt-agn-scale" class="swt-input" type="range" data-cursor="pointer" min="0.3" max="2.2" step="0.05" value="${this.req.agn_feedback_scale}" data-swt-slider="agn_feedback_scale" />
               </div>
 
               <div class="swt-field">
@@ -924,7 +954,7 @@ export class SwiftToolkitModal {
                   <label for="swt-sn-scale">SN Feedback Multiplier</label>
                   <span class="swt-val" data-swt-val="sn_feedback_scale" role="status" aria-live="polite">${fmtFinite(this.req.sn_feedback_scale, 2)}</span>
                 </div>
-                <input id="swt-sn-scale" class="swt-input" type="range" min="0.3" max="2.2" step="0.05" value="${this.req.sn_feedback_scale}" data-swt-slider="sn_feedback_scale" />
+                <input id="swt-sn-scale" class="swt-input" type="range" data-cursor="pointer" min="0.3" max="2.2" step="0.05" value="${this.req.sn_feedback_scale}" data-swt-slider="sn_feedback_scale" />
               </div>
             </section>
 
@@ -966,10 +996,10 @@ export class SwiftToolkitModal {
             </div>
 
             <div class="swt-tablist" role="tablist" aria-label="SWIFT analysis views">
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-baryon" aria-controls="swt-stage-panel" aria-selected="true" tabindex="0" data-swt-tab="baryon">Baryon Fraction</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-gsmf" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="gsmf-sfrd">GSMF &amp; SFRD(z)</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-phase" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="phase">Gas Phase Diagram</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-exports" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="exports">Scripts, YAML &amp; Bridge</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-baryon" aria-controls="swt-stage-panel" aria-selected="true" tabindex="0" data-swt-tab="baryon">Baryon Fraction</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-gsmf" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="gsmf-sfrd">GSMF &amp; SFRD(z)</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-phase" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="phase">Gas Phase Diagram</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-exports" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="exports">Scripts, YAML &amp; Bridge</button>
             </div>
 
             <div class="swt-stage" id="swt-stage-panel" role="tabpanel" aria-labelledby="swt-tab-baryon" tabindex="0" data-swt-stage></div>
@@ -1370,7 +1400,11 @@ export class SwiftToolkitModal {
     this.runAbortController = ctrl;
     const gen = ++this.runRequestGen;
 
+    this.lastError = null;
     this.setStatusMessage('Computing SWIFT cosmological SPH diagnostics...');
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/swift/run`, {
         method: 'POST',
@@ -1382,6 +1416,9 @@ export class SwiftToolkitModal {
       if (!resp.ok) {
         const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
         this.lastError = errBody.error || `HTTP ${resp.status}`;
+        if (!this.lastResult) {
+          this.clearColdSkeletons();
+        }
         this.setStatusMessage(`Error: ${this.lastError}`);
         return;
       }
@@ -1409,8 +1446,32 @@ export class SwiftToolkitModal {
       if ((err as { name?: string })?.name === 'AbortError') return;
       if (gen !== this.runRequestGen || !this.isOpen) return;
       this.lastError = err instanceof Error ? err.message : 'Network error';
+      if (!this.lastResult) {
+        this.clearColdSkeletons();
+      }
       this.setStatusMessage(`Error: ${this.lastError}`);
     }
+  }
+
+  private renderColdSkeletons(): void {
+    const stage = this.backdrop?.querySelector<HTMLElement>('[data-swt-stage]');
+    if (!stage) return;
+    stage.innerHTML = `<div class="swt-panel">${renderSkeletonCardStack({
+      label: 'Loading SWIFT cosmological SPH diagnostics',
+      cards: [
+        { titleWidth: 46, lineWidths: [82, 64], compact: true },
+        { titleWidth: 38, lineWidths: [74, 58], compact: true },
+        { titleWidth: 42, lineWidths: [78, 52], compact: true },
+      ],
+    })}</div>`;
+  }
+
+  private clearColdSkeletons(): void {
+    const stage = this.backdrop?.querySelector<HTMLElement>('[data-swt-stage]');
+    if (!stage) return;
+    stage.innerHTML = `<div class="swt-panel"><span class="swt-subtitle">${
+      this.lastError ? escapeHtml(this.lastError) : 'SWIFT cosmological diagnostics unavailable.'
+    }</span></div>`;
   }
 
   private setStatusMessage(msg: string): void {
@@ -1483,9 +1544,11 @@ export class SwiftToolkitModal {
     if (!stage) return;
 
     if (!this.lastResult) {
-      stage.innerHTML = `<div class="swt-panel"><span class="swt-subtitle">${
-        this.lastError ? escapeHtml(this.lastError) : 'Loading SWIFT cosmological diagnostics...'
-      }</span></div>`;
+      if (this.lastError) {
+        this.clearColdSkeletons();
+      } else {
+        this.renderColdSkeletons();
+      }
       return;
     }
 
@@ -1497,14 +1560,14 @@ export class SwiftToolkitModal {
               <span>Halo Baryon Fraction f_b(&lt;R₅₀₀c) vs M₅₀₀c</span>
               <span>Cosmic Ωb/Ωm = ${fmtFinite(this.lastResult.kpi.cosmic_f_baryon, 4)}</span>
             </div>
-            <canvas role="img" class="swt-canvas" data-swt-canvas="fb-mass" aria-label="Halo baryon fraction versus M500c plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-cursor="crosshair" data-swt-canvas="fb-mass" aria-label="Halo baryon fraction versus M500c plot"></canvas>
           </div>
           <div class="swt-panel">
             <div class="swt-panel-header">
               <span>Cumulative Radial Profile f_b(&lt;r/R₅₀₀c)</span>
               <span>log₁₀(M₅₀₀c/M☉) = ${fmtFinite(this.lastResult.log_m500c_msun, 2)}</span>
             </div>
-            <canvas role="img" class="swt-canvas" data-swt-canvas="fb-rad" aria-label="Cumulative radial baryon fraction profile plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-cursor="crosshair" data-swt-canvas="fb-rad" aria-label="Cumulative radial baryon fraction profile plot"></canvas>
           </div>
         </div>
       `;
@@ -1518,14 +1581,14 @@ export class SwiftToolkitModal {
               <span>Galaxy Stellar Mass Function Φ(M★)</span>
               <span>Driver+22 GAMA z=0 reference</span>
             </div>
-            <canvas role="img" class="swt-canvas" data-swt-canvas="gsmf" aria-label="Galaxy stellar mass function plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-cursor="crosshair" data-swt-canvas="gsmf" aria-label="Galaxy stellar mass function plot"></canvas>
           </div>
           <div class="swt-panel">
             <div class="swt-panel-header">
               <span>Cosmic SFRD(z) History</span>
               <span>Peak z = ${fmtFinite(this.lastResult.kpi.sfrd_peak_z, 2)}</span>
             </div>
-            <canvas role="img" class="swt-canvas" data-swt-canvas="sfrd" aria-label="Cosmic star formation rate density history plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-cursor="crosshair" data-swt-canvas="sfrd" aria-label="Cosmic star formation rate density history plot"></canvas>
           </div>
         </div>
       `;
@@ -1546,7 +1609,7 @@ export class SwiftToolkitModal {
             <span>SPHENIX SPH Gas-Phase Diagram (log₁₀ nH vs log₁₀ T)</span>
             <span>${phaseSubtitle}</span>
           </div>
-          <canvas role="img" class="swt-canvas" data-swt-canvas="phase" style="min-height:340px" aria-label="Gas phase diagram density versus temperature heatmap"></canvas>
+          <canvas role="img" class="swt-canvas" data-cursor="crosshair" data-swt-canvas="phase" style="min-height:340px" aria-label="Gas phase diagram density versus temperature heatmap"></canvas>
         </div>
         <div class="swt-phase-bars">
           <div class="swt-phase-chip"><span>Diffuse IGM</span><strong>${fmtFinite(b.igm_frac * 100, 1)}%</strong></div>
@@ -1591,13 +1654,13 @@ export class SwiftToolkitModal {
         <div class="swt-panel" style="flex:1">
           <div class="swt-panel-header">
             <div role="tablist" aria-label="Export file tabs" style="display:flex;gap:6px">
-              <button type="button" class="swt-tab" role="tab" id="swt-export-tab-python" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'python' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'python' ? '0' : '-1'}" data-swt-export-tab="python">run_swiftsimio.py</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-export-tab-yaml" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'yaml' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'yaml' ? '0' : '-1'}" data-swt-export-tab="yaml">swift_params.yml</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-export-tab-bibtex" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'bibtex' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'bibtex' ? '0' : '-1'}" data-swt-export-tab="bibtex">BibTeX</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-export-tab-python" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'python' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'python' ? '0' : '-1'}" data-swt-export-tab="python">run_swiftsimio.py</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-export-tab-yaml" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'yaml' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'yaml' ? '0' : '-1'}" data-swt-export-tab="yaml">swift_params.yml</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-export-tab-bibtex" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'bibtex' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'bibtex' ? '0' : '-1'}" data-swt-export-tab="bibtex">BibTeX</button>
             </div>
             <div style="display:flex;gap:6px">
-              <button type="button" class="swt-btn" data-swt-copy="${filename}">Copy</button>
-              <button type="button" class="swt-btn swt-btn-primary" data-swt-download="${filename}">Download</button>
+              <button type="button" class="swt-btn" data-cursor="pointer" data-swt-copy="${filename}">Copy</button>
+              <button type="button" class="swt-btn swt-btn-primary" data-cursor="pointer" data-swt-download="${filename}">Download</button>
             </div>
           </div>
           <pre class="swt-code-pre" id="swt-export-panel" role="tabpanel" aria-labelledby="${activeExportBtnId}" tabindex="0">${escapeHtml(activeText)}</pre>

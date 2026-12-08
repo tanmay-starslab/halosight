@@ -8,6 +8,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -506,6 +507,9 @@ export class AthenaToolkitModal {
     this.loading = true;
     this.errorMsg = null;
     this.renderStatus();
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/athena/run`, {
@@ -541,6 +545,9 @@ export class AthenaToolkitModal {
       if (reqGen !== this.runRequestGen) return;
       this.loading = false;
       this.errorMsg = err instanceof Error ? err.message : 'Simulation failed';
+      if (!this.result) {
+        this.clearColdSkeletons();
+      }
       this.renderStatus();
     }
   }
@@ -552,7 +559,7 @@ export class AthenaToolkitModal {
     const presetButtons = (Object.entries(ATHENA_PRESETS) as [AthenaPresetId, AthenaPresetSpec][])
       .map(
         ([id, spec]) =>
-          `<button type="button" class="athena-preset-btn" data-preset="${escapeHtml(id)}">${escapeHtml(spec.label)}</button>`,
+          `<button type="button" class="athena-preset-btn" data-cursor="pointer" data-preset="${escapeHtml(id)}">${escapeHtml(spec.label)}</button>`,
       )
       .join('');
 
@@ -560,6 +567,26 @@ export class AthenaToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-athena-responsive-styles';
       style.textContent = `
+        .athena-modal-card button,
+        .athena-modal-card select {
+          min-height: 24px;
+          min-width: 24px;
+        }
+        [data-theme="light"] .athena-kpi-card,
+        [data-theme="light"] .athena-code-block {
+          background: var(--bg-surface, #f7f7f2);
+          color: var(--text-primary, #111318);
+          border-color: var(--border-hairline, rgba(17, 19, 24, 0.14));
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .athena-modal-card *,
+          .athena-modal-card *::before,
+          .athena-modal-card *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.01ms !important;
+          }
+        }
         @media (max-width: 1024px) {
           .athena-layout { grid-template-columns: 1fr !important; overflow-y: auto; }
           .athena-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -577,12 +604,12 @@ export class AthenaToolkitModal {
           </div>
           <div class="athena-header-actions">
             <span class="athena-bridge-badge" data-role="bridge-badge">Analytical Preview</span>
-            <button type="button" class="btn-secondary" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment with yt for .athdf post-processing (Athena++ C++ and athena_read require separate local install)">Install Managed Env (cgm)</button>
-            <button type="button" class="btn-secondary" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream Athena++/PLUTO binary or .athdf reader (athena_read / yt)">Run Upstream</button>
-            <button type="button" class="btn-secondary" data-action="export-csv" data-tooltip="Export MHD profile or 2D grid as CSV">Export CSV</button>
-            <button type="button" class="btn-secondary" data-action="export-json" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
-            <button type="button" class="btn-secondary athena-popout-btn" data-action="popout" aria-label="Open in pop-out window">Pop Out</button>
-            <button type="button" class="modal-close-btn" data-action="close" aria-label="Close Athena++ / PLUTO Studio">&times;</button>
+            <button type="button" class="btn-secondary" data-cursor="pointer" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment with yt for .athdf post-processing (Athena++ C++ and athena_read require separate local install)">Install Managed Env (cgm)</button>
+            <button type="button" class="btn-secondary" data-cursor="pointer" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream Athena++/PLUTO binary or .athdf reader (athena_read / yt)">Run Upstream</button>
+            <button type="button" class="btn-secondary" data-cursor="pointer" data-action="export-csv" data-tooltip="Export MHD profile or 2D grid as CSV">Export CSV</button>
+            <button type="button" class="btn-secondary" data-cursor="pointer" data-action="export-json" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
+            <button type="button" class="btn-secondary athena-popout-btn" data-cursor="pointer" data-action="popout" aria-label="Open in pop-out window">Pop Out</button>
+            <button type="button" class="modal-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Athena++ / PLUTO Studio">&times;</button>
           </div>
         </header>
 
@@ -605,7 +632,7 @@ export class AthenaToolkitModal {
 
               <div class="athena-field-row">
                 <label for="athena-solver-select">Riemann Solver</label>
-                <select id="athena-solver-select" data-ctrl="riemann_solver">
+                <select id="athena-solver-select" data-cursor="pointer" data-ctrl="riemann_solver">
                   <option value="hlld">HLLD (Miyoshi &amp; Kusano 2005)</option>
                   <option value="hll">HLL (Harten-Lax-van Leer)</option>
                 </select>
@@ -613,7 +640,7 @@ export class AthenaToolkitModal {
 
               <div class="athena-field-row">
                 <label for="athena-limiter-select">Slope Limiter</label>
-                <select id="athena-limiter-select" data-ctrl="slope_limiter">
+                <select id="athena-limiter-select" data-cursor="pointer" data-ctrl="slope_limiter">
                   <option value="mc">MC (2nd-order MUSCL)</option>
                   <option value="minmod">Minmod (TVD)</option>
                   <option value="none">None (1st-order Godunov)</option>
@@ -625,7 +652,7 @@ export class AthenaToolkitModal {
                   <label for="athena-nx-range">Grid Cells (Nx)</label>
                   <span class="athena-slider-val" data-val="nx">200</span>
                 </div>
-                <input id="athena-nx-range" type="range" min="32" max="512" step="8" value="200" data-ctrl="nx" />
+                <input id="athena-nx-range" type="range" data-cursor="pointer" min="32" max="512" step="8" value="200" data-ctrl="nx" />
               </div>
 
               <div class="athena-slider-row" data-role="ny-row" hidden>
@@ -633,7 +660,7 @@ export class AthenaToolkitModal {
                   <label for="athena-ny-range">Grid Cells (Ny)</label>
                   <span class="athena-slider-val" data-val="ny">48</span>
                 </div>
-                <input id="athena-ny-range" type="range" min="16" max="96" step="8" value="48" data-ctrl="ny" />
+                <input id="athena-ny-range" type="range" data-cursor="pointer" min="16" max="96" step="8" value="48" data-ctrl="ny" />
               </div>
 
               <div class="athena-slider-row">
@@ -641,7 +668,7 @@ export class AthenaToolkitModal {
                   <label for="athena-gamma-range">Adiabatic Index (&gamma;)</label>
                   <span class="athena-slider-val" data-val="gamma">2.000</span>
                 </div>
-                <input id="athena-gamma-range" type="range" min="1.05" max="2.50" step="0.0001" value="2.0" data-ctrl="gamma" />
+                <input id="athena-gamma-range" type="range" data-cursor="pointer" min="1.05" max="2.50" step="0.0001" value="2.0" data-ctrl="gamma" />
               </div>
 
               <div class="athena-slider-row">
@@ -649,7 +676,7 @@ export class AthenaToolkitModal {
                   <label for="athena-cfl-range">CFL Number</label>
                   <span class="athena-slider-val" data-val="cfl">0.40</span>
                 </div>
-                <input id="athena-cfl-range" type="range" min="0.05" max="0.80" step="0.05" value="0.40" data-ctrl="cfl" />
+                <input id="athena-cfl-range" type="range" data-cursor="pointer" min="0.05" max="0.80" step="0.05" value="0.40" data-ctrl="cfl" />
               </div>
 
               <div class="athena-slider-row">
@@ -657,7 +684,7 @@ export class AthenaToolkitModal {
                   <label for="athena-tend-range">Stop Time (t<sub>end</sub>)</label>
                   <span class="athena-slider-val" data-val="t_end">0.100</span>
                 </div>
-                <input id="athena-tend-range" type="range" min="0.005" max="2.50" step="0.005" value="0.10" data-ctrl="t_end" />
+                <input id="athena-tend-range" type="range" data-cursor="pointer" min="0.005" max="2.50" step="0.005" value="0.10" data-ctrl="t_end" />
               </div>
 
               <div class="athena-slider-row">
@@ -665,7 +692,7 @@ export class AthenaToolkitModal {
                   <label for="athena-b0-range">Guide Field (B<sub>0</sub>)</label>
                   <span class="athena-slider-val" data-val="b0">0.75</span>
                 </div>
-                <input id="athena-b0-range" type="range" min="-5.00" max="5.00" step="0.05" value="0.75" data-ctrl="b0" />
+                <input id="athena-b0-range" type="range" data-cursor="pointer" min="-5.00" max="5.00" step="0.05" value="0.75" data-ctrl="b0" />
               </div>
 
               <div class="athena-slider-row">
@@ -673,7 +700,7 @@ export class AthenaToolkitModal {
                   <label for="athena-pert-range">Blast Energy / Perturbation</label>
                   <span class="athena-slider-val" data-val="perturbation">0.000</span>
                 </div>
-                <input id="athena-pert-range" type="range" min="0.00" max="5.00" step="0.005" value="0.00" data-ctrl="perturbation" />
+                <input id="athena-pert-range" type="range" data-cursor="pointer" min="0.00" max="5.00" step="0.005" value="0.00" data-ctrl="perturbation" />
               </div>
 
               <div class="athena-slider-row">
@@ -681,15 +708,15 @@ export class AthenaToolkitModal {
                   <label for="athena-max-steps-range">Max Steps</label>
                   <span class="athena-slider-val" data-val="max_steps">600</span>
                 </div>
-                <input id="athena-max-steps-range" type="range" min="50" max="2000" step="50" value="600" data-ctrl="max_steps" />
+                <input id="athena-max-steps-range" type="range" data-cursor="pointer" min="50" max="2000" step="50" value="600" data-ctrl="max_steps" />
               </div>
 
               <div class="athena-field-row">
                 <label for="athena-upload-input">User MHD / .athdf / Deck Data</label>
                 <input id="athena-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT},.ini,.mhd" data-ctrl="upload-file" style="display:none;" />
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="btn-secondary" data-action="upload-file" style="flex:1;">Upload .athdf / CSV / FITS / Deck</button>
-                  <button type="button" class="btn-secondary" data-action="clear-upload" style="display:none;">Clear</button>
+                  <button type="button" class="btn-secondary" data-cursor="pointer" data-action="upload-file" style="flex:1;">Upload .athdf / CSV / FITS / Deck</button>
+                  <button type="button" class="btn-secondary" data-cursor="pointer" data-action="clear-upload" style="display:none;">Clear</button>
                 </div>
                 <span class="athena-slider-val" data-role="upload-status" style="font-size:11px;white-space:normal;">No user dataset loaded</span>
               </div>
@@ -700,7 +727,7 @@ export class AthenaToolkitModal {
               </div>
 
               <div class="athena-run-actions">
-                <button type="button" class="btn-primary athena-run-btn" data-action="run">Run Solver</button>
+                <button type="button" class="btn-primary athena-run-btn" data-cursor="pointer" data-action="run">Run Solver</button>
               </div>
             </section>
           </aside>
@@ -711,27 +738,27 @@ export class AthenaToolkitModal {
             <div class="athena-kpi-strip" data-role="kpi-strip" aria-label="Simulation summary metrics"></div>
 
             <div class="athena-tabs" role="tablist" aria-label="Athena++ / PLUTO views">
-              <button type="button" role="tab" tabindex="0" id="athena-tab-field" aria-controls="athena-panel-field" aria-selected="true" class="athena-tab-btn is-active" data-tab="field">Profile / 2D Field</button>
-              <button type="button" role="tab" tabindex="-1" id="athena-tab-diagnostics" aria-controls="athena-panel-diagnostics" aria-selected="false" class="athena-tab-btn" data-tab="diagnostics">Conservation &amp; Energy</button>
-              <button type="button" role="tab" tabindex="-1" id="athena-tab-decks" aria-controls="athena-panel-decks" aria-selected="false" class="athena-tab-btn" data-tab="decks">athinput / pluto.ini / BibTeX</button>
+              <button type="button" role="tab" tabindex="0" id="athena-tab-field" aria-controls="athena-panel-field" aria-selected="true" class="athena-tab-btn is-active" data-cursor="pointer" data-tab="field">Profile / 2D Field</button>
+              <button type="button" role="tab" tabindex="-1" id="athena-tab-diagnostics" aria-controls="athena-panel-diagnostics" aria-selected="false" class="athena-tab-btn" data-cursor="pointer" data-tab="diagnostics">Conservation &amp; Energy</button>
+              <button type="button" role="tab" tabindex="-1" id="athena-tab-decks" aria-controls="athena-panel-decks" aria-selected="false" class="athena-tab-btn" data-cursor="pointer" data-tab="decks">athinput / pluto.ini / BibTeX</button>
             </div>
 
             <section id="athena-panel-field" role="tabpanel" aria-labelledby="athena-tab-field" class="athena-panel" data-panel="field">
               <div class="athena-field2d-bar" data-role="field2d-bar" hidden>
                 <span class="athena-field2d-label">2D Field:</span>
-                <button type="button" class="athena-chip is-active" aria-pressed="true" data-field2d="rho">Density (&rho;)</button>
-                <button type="button" class="athena-chip" aria-pressed="false" data-field2d="pressure">Pressure (P)</button>
-                <button type="button" class="athena-chip" aria-pressed="false" data-field2d="speed">Speed (|v|)</button>
-                <button type="button" class="athena-chip" aria-pressed="false" data-field2d="b_mag">Magnetic (|B|)</button>
+                <button type="button" class="athena-chip is-active" data-cursor="pointer" aria-pressed="true" data-field2d="rho">Density (&rho;)</button>
+                <button type="button" class="athena-chip" data-cursor="pointer" aria-pressed="false" data-field2d="pressure">Pressure (P)</button>
+                <button type="button" class="athena-chip" data-cursor="pointer" aria-pressed="false" data-field2d="speed">Speed (|v|)</button>
+                <button type="button" class="athena-chip" data-cursor="pointer" aria-pressed="false" data-field2d="b_mag">Magnetic (|B|)</button>
               </div>
               <div class="athena-canvas-wrap">
-                <canvas class="athena-canvas" data-role="field-canvas" aria-label="MHD simulation field plot"></canvas>
+                <canvas role="img" class="athena-canvas" data-cursor="crosshair" data-role="field-canvas" aria-label="MHD simulation field plot"></canvas>
               </div>
             </section>
 
             <section id="athena-panel-diagnostics" role="tabpanel" aria-labelledby="athena-tab-diagnostics" class="athena-panel" data-panel="diagnostics" hidden>
               <div class="athena-canvas-wrap athena-energy-wrap">
-                <canvas class="athena-canvas" data-role="energy-canvas" aria-label="Energy partition bar chart"></canvas>
+                <canvas role="img" class="athena-canvas" data-cursor="crosshair" data-role="energy-canvas" aria-label="Energy partition bar chart"></canvas>
               </div>
               <div class="athena-diag-table-wrap" data-role="diag-table"></div>
             </section>
@@ -741,8 +768,8 @@ export class AthenaToolkitModal {
                 <div class="athena-deck-toolbar">
                   <span>Athena++ Input Deck (athinput)</span>
                   <div class="athena-deck-btns">
-                    <button type="button" class="btn-secondary" data-copy="athinput">Copy</button>
-                    <button type="button" class="btn-secondary" data-download="athinput">Download</button>
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-copy="athinput">Copy</button>
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-download="athinput">Download</button>
                   </div>
                 </div>
                 <pre class="athena-code-block" data-role="athinput-pre"></pre>
@@ -752,8 +779,8 @@ export class AthenaToolkitModal {
                 <div class="athena-deck-toolbar">
                   <span>PLUTO 4.4 Input Deck (pluto.ini)</span>
                   <div class="athena-deck-btns">
-                    <button type="button" class="btn-secondary" data-copy="pluto">Copy</button>
-                    <button type="button" class="btn-secondary" data-download="pluto">Download</button>
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-copy="pluto">Copy</button>
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-download="pluto">Download</button>
                   </div>
                 </div>
                 <pre class="athena-code-block" data-role="pluto-pre"></pre>
@@ -763,7 +790,7 @@ export class AthenaToolkitModal {
                 <div class="athena-deck-toolbar">
                   <span>BibTeX Citations</span>
                   <div class="athena-deck-btns">
-                    <button type="button" class="btn-secondary" data-copy="bibtex">Copy</button>
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-copy="bibtex">Copy</button>
                   </div>
                 </div>
                 <pre class="athena-code-block athena-bib-block" data-role="bibtex-pre"></pre>
@@ -785,6 +812,7 @@ export class AthenaToolkitModal {
     this.bridgeBadgeEl = this.el.querySelector('[data-role="bridge-badge"]');
     this.field2dBarEl = this.el.querySelector('[data-role="field2d-bar"]');
 
+    this.renderColdSkeletons();
     this.bindEvents();
 
     this.unsubTheme = store.subscribe(() => {
@@ -804,6 +832,58 @@ export class AthenaToolkitModal {
       const mainEl = this.el.querySelector('.athena-main');
       if (mainEl) this.resizeObserver.observe(mainEl);
     }
+  }
+
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading Athena++ and PLUTO MHD summary metrics',
+        cards: [
+          { titleWidth: 44, lineWidths: [76, 58], compact: true },
+          { titleWidth: 38, lineWidths: [70, 52], compact: true },
+        ],
+      })}</div>`;
+    }
+    if (this.diagTableEl) {
+      this.diagTableEl.innerHTML = renderSkeletonLines({
+        label: 'Loading Athena++ and PLUTO conservation diagnostics',
+        widths: [50, 86, 74, 62],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    if (this.athinputPreEl) {
+      this.athinputPreEl.innerHTML = renderSkeletonLines({
+        label: 'Loading Athena++ athinput deck preview',
+        widths: [56, 84, 72, 60],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    if (this.plutoPreEl) {
+      this.plutoPreEl.innerHTML = renderSkeletonLines({
+        label: 'Loading PLUTO 4.4 pluto.ini deck preview',
+        widths: [52, 80, 68, 58],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    if (this.bibtexPreEl) {
+      this.bibtexPreEl.innerHTML = renderSkeletonLines({
+        label: 'Loading Athena++ and PLUTO BibTeX citations',
+        widths: [44, 76, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.diagTableEl) this.diagTableEl.innerHTML = '';
+    if (this.athinputPreEl) this.athinputPreEl.textContent = 'Athena++ athinput preview unavailable.';
+    if (this.plutoPreEl) this.plutoPreEl.textContent = 'PLUTO 4.4 pluto.ini preview unavailable.';
+    if (this.bibtexPreEl) this.bibtexPreEl.textContent = 'Athena++ / PLUTO BibTeX unavailable.';
   }
 
   private bindEvents(): void {

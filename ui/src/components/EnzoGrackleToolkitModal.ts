@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   McmcSimRealToolsBar,
   type UploadedDatasetInspection,
@@ -538,6 +539,26 @@ export class EnzoGrackleToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-enzo-grackle-responsive-styles';
       style.textContent = `
+        .enzo-card button,
+        .enzo-card select {
+          min-height: 24px;
+          min-width: 24px;
+        }
+        [data-theme="light"] .enzo-kpi,
+        [data-theme="light"] .enzo-code-pre {
+          background: var(--bg-surface, #f7f7f2);
+          color: var(--text-primary, #111318);
+          border-color: var(--border-hairline, rgba(17, 19, 24, 0.14));
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .enzo-card *,
+          .enzo-card *::before,
+          .enzo-card *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.01ms !important;
+          }
+        }
         @media (max-width: 1024px) {
           .enzo-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .enzo-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -559,10 +580,10 @@ export class EnzoGrackleToolkitModal {
           </div>
           <div class="enzo-header-actions">
             <span class="enzo-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical cooling and AMR preview; switches to Real Upstream when PyGrackle or yt executes">Analytical Preview</span>
-            <button type="button" class="enzo-btn enzo-btn-primary" data-action="download-enzo">Export enzo.param</button>
-            <button type="button" class="enzo-btn" data-action="download-grackle">Export run_grackle.py</button>
-            <button type="button" class="enzo-btn" data-action="copy-bibtex">Copy BibTeX</button>
-            <button type="button" class="enzo-close" data-action="close" aria-label="Close Enzo and Grackle Studio">&times;</button>
+            <button type="button" class="enzo-btn enzo-btn-primary" data-cursor="pointer" data-action="download-enzo">Export enzo.param</button>
+            <button type="button" class="enzo-btn" data-cursor="pointer" data-action="download-grackle">Export run_grackle.py</button>
+            <button type="button" class="enzo-btn" data-cursor="pointer" data-action="copy-bibtex">Copy BibTeX</button>
+            <button type="button" class="enzo-close" data-cursor="pointer" data-action="close" aria-label="Close Enzo and Grackle Studio">&times;</button>
           </div>
         </header>
         <div data-enzo-realtools-slot></div>
@@ -571,7 +592,7 @@ export class EnzoGrackleToolkitModal {
           <aside class="enzo-controls" aria-label="Enzo and Grackle Simulation Parameters">
             <div class="enzo-field">
               <label for="enzo-preset">Cosmological Preset</label>
-              <select id="enzo-preset" data-param="preset">
+              <select id="enzo-preset" data-cursor="pointer" data-param="preset">
                 <option value="pop3_minihalo">Pop III Minihalo Collapse (z = 20)</option>
                 <option value="dcbh_lw_halo">DCBH Atomic-Cooling Halo (z = 15)</option>
                 <option value="first_galaxy_enriched">Enriched First Galaxy (z = 10)</option>
@@ -588,19 +609,19 @@ export class EnzoGrackleToolkitModal {
 
             <div class="enzo-field">
               <label for="enzo-chem">Grackle Chemistry Network</label>
-              <select id="enzo-chem" data-param="primordialChemistry">
+              <select id="enzo-chem" data-cursor="pointer" data-param="primordialChemistry">
                 <option value="2">9-Species Primordial (H, He, H₂)</option>
                 <option value="1">6-Species Atomic (H, He)</option>
               </select>
             </div>
 
             <div class="enzo-toggle-row">
-              <label class="enzo-check">
-                <input type="checkbox" id="enzo-metals" data-param="metalCooling" />
+              <label class="enzo-check" data-cursor="pointer">
+                <input type="checkbox" id="enzo-metals" data-cursor="pointer" data-param="metalCooling" />
                 <span>Metal Cooling</span>
               </label>
-              <label class="enzo-check">
-                <input type="checkbox" id="enzo-uvb" data-param="uvBackground" />
+              <label class="enzo-check" data-cursor="pointer">
+                <input type="checkbox" id="enzo-uvb" data-cursor="pointer" data-param="uvBackground" />
                 <span>HM12 UV Background</span>
               </label>
             </div>
@@ -611,7 +632,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-z">Redshift <em>z</em></label>
                   <span data-val="redshift">20.0</span>
                 </div>
-                <input id="enzo-z" type="range" min="0" max="30" step="0.1" value="20" data-param="redshift" />
+                <input id="enzo-z" type="range" data-cursor="pointer" min="0" max="30" step="0.1" value="20" data-param="redshift" />
               </div>
 
               <div class="enzo-slider">
@@ -619,7 +640,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-logz">Metallicity log<sub>10</sub>(<em>Z</em> / <em>Z</em><sub>☉</sub>)</label>
                   <span data-val="log10ZSolar">-6.00</span>
                 </div>
-                <input id="enzo-logz" type="range" min="-6" max="0.5" step="0.1" value="-6" data-param="log10ZSolar" />
+                <input id="enzo-logz" type="range" data-cursor="pointer" min="-6" max="0.5" step="0.1" value="-6" data-param="log10ZSolar" />
               </div>
 
               <div class="enzo-slider">
@@ -627,7 +648,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-lognh">Density log<sub>10</sub>(<em>n</em><sub>H</sub> / cm<sup>-3</sup>)</label>
                   <span data-val="log10NhCm3">3.00</span>
                 </div>
-                <input id="enzo-lognh" type="range" min="-6" max="8" step="0.1" value="3" data-param="log10NhCm3" />
+                <input id="enzo-lognh" type="range" data-cursor="pointer" min="-6" max="8" step="0.1" value="3" data-param="log10NhCm3" />
               </div>
 
               <div class="enzo-slider">
@@ -635,7 +656,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-logt">Reference log<sub>10</sub>(<em>T</em> / K)</label>
                   <span data-val="temperatureK">3.00</span>
                 </div>
-                <input id="enzo-logt" type="range" min="1" max="8" step="0.05" value="3" data-param="log10Temp" />
+                <input id="enzo-logt" type="range" data-cursor="pointer" min="1" max="8" step="0.05" value="3" data-param="log10Temp" />
               </div>
 
               <div class="enzo-slider">
@@ -643,7 +664,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-j21">Lyman-Werner <em>J</em><sub>21</sub></label>
                   <span data-val="j21Lw">0.0</span>
                 </div>
-                <input id="enzo-j21" type="range" min="-3" max="5" step="0.1" value="-3" data-param="log10J21" />
+                <input id="enzo-j21" type="range" data-cursor="pointer" min="-3" max="5" step="0.1" value="-3" data-param="log10J21" />
               </div>
 
               <div class="enzo-slider">
@@ -651,7 +672,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-box">Box Size (Mpc/<em>h</em>)</label>
                   <span data-val="boxSizeMpcH">0.30</span>
                 </div>
-                <input id="enzo-box" type="range" min="0.05" max="500" step="0.05" value="0.3" data-param="boxSizeMpcH" />
+                <input id="enzo-box" type="range" data-cursor="pointer" min="0.05" max="500" step="0.05" value="0.3" data-param="boxSizeMpcH" />
               </div>
 
               <div class="enzo-slider">
@@ -659,7 +680,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-maxlvl">Max AMR Level</label>
                   <span data-val="maxAmrLevel">18</span>
                 </div>
-                <input id="enzo-maxlvl" type="range" min="0" max="24" step="1" value="18" data-param="maxAmrLevel" />
+                <input id="enzo-maxlvl" type="range" data-cursor="pointer" min="0" max="24" step="1" value="18" data-param="maxAmrLevel" />
               </div>
 
               <div class="enzo-slider">
@@ -667,7 +688,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-jeans">Jeans Cells <em>N</em><sub>J</sub></label>
                   <span data-val="jeansRefinementCells">16</span>
                 </div>
-                <input id="enzo-jeans" type="range" min="4" max="64" step="1" value="16" data-param="jeansRefinementCells" />
+                <input id="enzo-jeans" type="range" data-cursor="pointer" min="4" max="64" step="1" value="16" data-param="jeansRefinementCells" />
               </div>
 
               <div class="enzo-slider">
@@ -675,7 +696,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-overdens">Overdensity Refine Factor</label>
                   <span data-val="overdensityRefineFactor">4.0</span>
                 </div>
-                <input id="enzo-overdens" type="range" min="2" max="16" step="0.5" value="4" data-param="overdensityRefineFactor" />
+                <input id="enzo-overdens" type="range" data-cursor="pointer" min="2" max="16" step="0.5" value="4" data-param="overdensityRefineFactor" />
               </div>
             </div>
 
@@ -704,23 +725,23 @@ export class EnzoGrackleToolkitModal {
           </aside>
 
           <section class="enzo-main">
-            <div class="enzo-kpi-strip" data-role="kpi-strip" aria-live="polite"></div>
+            <div class="enzo-kpi-strip" data-role="kpi-strip"></div>
 
             <div class="enzo-tabs" role="tablist" aria-label="Enzo and Grackle Diagnostic Views">
-              <button type="button" role="tab" id="enzo-tab-cooling" aria-controls="enzo-panel-cooling" aria-selected="true" tabindex="0" class="enzo-tab active" data-tab="cooling">
+              <button type="button" role="tab" id="enzo-tab-cooling" aria-controls="enzo-panel-cooling" aria-selected="true" tabindex="0" class="enzo-tab active" data-cursor="pointer" data-tab="cooling">
                 Cooling &amp; 9-Species
               </button>
-              <button type="button" role="tab" id="enzo-tab-collapse" aria-controls="enzo-panel-collapse" aria-selected="false" tabindex="-1" class="enzo-tab" data-tab="collapse">
+              <button type="button" role="tab" id="enzo-tab-collapse" aria-controls="enzo-panel-collapse" aria-selected="false" tabindex="-1" class="enzo-tab" data-cursor="pointer" data-tab="collapse">
                 Pop III Collapse Track
               </button>
-              <button type="button" role="tab" id="enzo-tab-amr" aria-controls="enzo-panel-amr" aria-selected="false" tabindex="-1" class="enzo-tab" data-tab="amr">
+              <button type="button" role="tab" id="enzo-tab-amr" aria-controls="enzo-panel-amr" aria-selected="false" tabindex="-1" class="enzo-tab" data-cursor="pointer" data-tab="amr">
                 Block-AMR &amp; Export
               </button>
             </div>
 
             <div class="enzo-panel-wrap">
               <div class="enzo-canvas-wrap" data-role="canvas-wrap">
-                <canvas role="img" class="enzo-canvas" aria-label="Enzo and Grackle Cooling and Collapse Diagnostic Plot"></canvas>
+                <canvas role="img" class="enzo-canvas" data-cursor="crosshair" aria-label="Enzo and Grackle Cooling and Collapse Diagnostic Plot"></canvas>
               </div>
 
               <div id="enzo-panel-cooling" role="tabpanel" aria-labelledby="enzo-tab-cooling" class="enzo-subpanel" data-panel="cooling">
@@ -769,8 +790,8 @@ export class EnzoGrackleToolkitModal {
                   </div>
                   <div class="enzo-export-wrap">
                     <div class="enzo-export-bar" role="group" aria-label="Export file preview selector">
-                      <button type="button" class="enzo-mini-btn active" data-export-view="enzo" aria-pressed="true">enzo.param</button>
-                      <button type="button" class="enzo-mini-btn" data-export-view="grackle" aria-pressed="false">run_grackle.py</button>
+                      <button type="button" class="enzo-mini-btn active" data-cursor="pointer" data-export-view="enzo" aria-pressed="true">enzo.param</button>
+                      <button type="button" class="enzo-mini-btn" data-cursor="pointer" data-export-view="grackle" aria-pressed="false">run_grackle.py</button>
                     </div>
                     <pre class="enzo-code-pre" data-role="export-pre"></pre>
                   </div>
@@ -796,6 +817,7 @@ export class EnzoGrackleToolkitModal {
     this.amrBodyEl = this.el.querySelector('[data-role="amr-body"]') as HTMLElement;
     this.exportPreEl = this.el.querySelector('[data-role="export-pre"]') as HTMLPreElement;
     this.tabButtons = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    this.renderColdSkeletons();
 
     const rtSlot = this.el.querySelector<HTMLElement>('[data-enzo-realtools-slot]');
     if (rtSlot) {
@@ -1382,6 +1404,9 @@ export class EnzoGrackleToolkitModal {
     const ctrl = new AbortController();
     this.runAbort = ctrl;
     this.statusEl.textContent = 'Solving 9-species chemistry, cooling curves, and block-AMR diagnostics...';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
 
     const payload = this.buildRequestPayload();
 
@@ -1404,8 +1429,32 @@ export class EnzoGrackleToolkitModal {
       this.statusEl.textContent = `${result.preset_label} | Regime: ${result.summary.collapse_regime}`;
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || seq !== this.reqSeq) return;
+      if (!this.data) {
+        this.clearColdSkeletons();
+      }
       this.statusEl.textContent = `Solver error: ${(err as Error)?.message ?? 'Unknown error'}`;
     }
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading Enzo and Grackle primordial cooling and AMR KPIs',
+      cards: [
+        { titleWidth: 42, lineWidths: [76, 58], compact: true },
+        { titleWidth: 36, lineWidths: [72, 54], compact: true },
+      ],
+    })}</div>`;
+    this.exportPreEl.innerHTML = renderSkeletonLines({
+      label: 'Loading Enzo parameter file and Grackle script preview',
+      widths: [54, 84, 72, 60],
+      includeTitle: true,
+      compact: true,
+    });
+  }
+
+  private clearColdSkeletons(): void {
+    this.kpiEl.innerHTML = '';
+    this.exportPreEl.textContent = 'Enzo / Grackle export preview unavailable.';
   }
 
   private renderData(): void {
