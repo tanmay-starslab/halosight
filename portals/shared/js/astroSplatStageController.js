@@ -80,7 +80,7 @@ export function normalizeRadiativeTransfer(value, fallback = "optically-thin") {
  *   focal: [number, number],
  * } | null}
  */
-export function extractCameraFrame(camera, width, height) {
+export function extractCameraFrame(camera, width, height, out = null) {
   if (!camera) return null;
   if (typeof camera.updateMatrixWorld === "function") {
     camera.updateMatrixWorld();
@@ -101,8 +101,25 @@ export function extractCameraFrame(camera, width, height) {
   const w = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(width) || 0));
   const h = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(height) || 0));
 
-  const viewMatrix = viewRaw instanceof Float32Array ? viewRaw : new Float32Array(viewRaw);
-  const projMatrix = projRaw instanceof Float32Array ? projRaw : new Float32Array(projRaw);
+  let viewMatrix;
+  let projMatrix;
+  if (out && out.viewMatrix instanceof Float32Array && out.viewMatrix.length >= 16) {
+    for (let i = 0; i < 16; i += 1) {
+      out.viewMatrix[i] = viewRaw[i];
+    }
+    viewMatrix = out.viewMatrix;
+  } else {
+    viewMatrix = viewRaw instanceof Float32Array ? viewRaw : new Float32Array(viewRaw);
+  }
+
+  if (out && out.projMatrix instanceof Float32Array && out.projMatrix.length >= 16) {
+    for (let i = 0; i < 16; i += 1) {
+      out.projMatrix[i] = projRaw[i];
+    }
+    projMatrix = out.projMatrix;
+  } else {
+    projMatrix = projRaw instanceof Float32Array ? projRaw : new Float32Array(projRaw);
+  }
 
   // Derive pixel focal lengths directly from the projection matrix diagonal so
   // both PerspectiveCamera (zoom/fov/aspect) and OrthographicCamera stay exact.
@@ -110,6 +127,24 @@ export function extractCameraFrame(camera, width, height) {
   const m11 = Math.abs(Number(projMatrix[5]) || 0);
   const fx = Math.max(1.0, m00 * 0.5 * w);
   const fy = Math.max(1.0, m11 * 0.5 * h);
+
+  if (out) {
+    out.viewMatrix = viewMatrix;
+    out.projMatrix = projMatrix;
+    if (Array.isArray(out.viewport) && out.viewport.length >= 2) {
+      out.viewport[0] = w;
+      out.viewport[1] = h;
+    } else {
+      out.viewport = [w, h];
+    }
+    if (Array.isArray(out.focal) && out.focal.length >= 2) {
+      out.focal[0] = fx;
+      out.focal[1] = fy;
+    } else {
+      out.focal = [fx, fy];
+    }
+    return out;
+  }
 
   return {
     viewMatrix,
@@ -501,6 +536,13 @@ export function createAstroSplatStageController(options = {}) {
     return { width: targetW, height: targetH };
   }
 
+  const cameraFrameScratch = {
+    viewMatrix: new Float32Array(16),
+    projMatrix: new Float32Array(16),
+    viewport: [MIN_VIEWPORT_DIM, MIN_VIEWPORT_DIM],
+    focal: [1.0, 1.0],
+  };
+
   function renderNow() {
     if (disposed || !isSplatMode() || !backend || backend.isDisposed?.()) {
       return null;
@@ -511,7 +553,7 @@ export function createAstroSplatStageController(options = {}) {
     const viewer = getViewer?.();
     const camera = viewer?.camera || null;
     const { width, height } = syncCanvasDimensions();
-    const frame = extractCameraFrame(camera, width, height);
+    const frame = extractCameraFrame(camera, width, height, cameraFrameScratch);
     if (!frame) return null;
 
     const t0 = typeof performance !== "undefined" && typeof performance.now === "function"
