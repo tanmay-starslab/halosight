@@ -320,6 +320,42 @@ describe('FitsWorkspace / Observatory2DInspector aperture undo/redo/clear & rAF 
         if (afterResizeUndo.kind === 'circle') {
           assert.equal(afterResizeUndo.r, 8);
         }
+
+        // Fast drag that releases BEFORE any rAF fires still applies final drop position
+        canvas.dispatchEvent(makePointerEvent('pointerdown', 20, 20));
+        canvas.dispatchEvent(makePointerEvent('pointermove', 34, 28));
+        // Deliberately do NOT flush rafQueue before pointerup
+        canvas.dispatchEvent(makePointerEvent('pointerup', 34, 28));
+        const afterFastDrop = inspector.getRegions()[0];
+        assert.equal(afterFastDrop.kind, 'circle');
+        if (afterFastDrop.kind === 'circle') {
+          assert.equal(afterFastDrop.cx, 34);
+          assert.equal(afterFastDrop.cy, 28);
+        }
+
+        // Pressing Undo mid-drag cancels the active pointer edit so subsequent rAF/pointerup cannot corrupt state
+        canvas.dispatchEvent(makePointerEvent('pointerdown', 34, 28));
+        canvas.dispatchEvent(makePointerEvent('pointermove', 50, 50));
+        assert.equal(inspector.isInteractingWithRegion(), true);
+        assert.equal(inspector.undoRegion(), true);
+        assert.equal(inspector.isInteractingWithRegion(), false);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!(48);
+        }
+        canvas.dispatchEvent(makePointerEvent('pointerup', 50, 50));
+        const afterMidDragUndo = inspector.getRegions()[0];
+        assert.equal(afterMidDragUndo.kind, 'circle');
+        if (afterMidDragUndo.kind === 'circle') {
+          assert.equal(afterMidDragUndo.cx, 20);
+          assert.equal(afterMidDragUndo.cy, 20);
+        }
+
+        // Selecting an imported ellipse clears previous region stats
+        inspector.addRegion({ kind: 'ellipse', cx: 48, cy: 48, rx: 6, ry: 4, angle_deg: 0 });
+        canvas.dispatchEvent(makePointerEvent('pointerdown', 48, 48));
+        canvas.dispatchEvent(makePointerEvent('pointerup', 48, 48));
+        const statsMeta = inspector.drawerEl.querySelector('[data-obs2d-stats-meta]');
+        assert.equal(statsMeta?.textContent, 'ELLIPSE | Region stats unavailable');
       } finally {
         globalThis.requestAnimationFrame = origRaf;
         globalThis.cancelAnimationFrame = origCancelRaf;

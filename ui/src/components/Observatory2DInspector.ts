@@ -478,6 +478,7 @@ export class Observatory2DInspector {
   private apertureHistory = new ApertureHistory();
   private interactingWithRegion = false;
   private attachedCanvasEl: HTMLCanvasElement | null = null;
+  private cancelActivePointerEdit: (() => void) | null = null;
 
   private hoverPix: { ix: number; iy: number; nx: number; ny: number } | null = null;
   private frozen = false;
@@ -1034,6 +1035,7 @@ export class Observatory2DInspector {
   }
 
   private applyHistorySnapshot(snap: ApertureSnapshot): void {
+    this.cancelActivePointerEdit?.();
     this.regions = cloneRegions(snap.regions);
     this.activeRegionIdx = snap.activeIndex;
     this.draftRegion = null;
@@ -1190,6 +1192,7 @@ export class Observatory2DInspector {
   }
 
   clearRegions(): void {
+    this.cancelActivePointerEdit?.();
     const hadRegions = this.regions.length > 0;
     this.regions = [];
     this.activeRegionIdx = -1;
@@ -1420,6 +1423,17 @@ export class Observatory2DInspector {
       moveScheduler.schedule();
     };
 
+    const cancelEditSession = () => {
+      moveScheduler.cancel();
+      pendingMoveEv = null;
+      editDrag = null;
+      dragging = false;
+      startPix = null;
+      this.interactingWithRegion = false;
+      canvas.style.cursor = '';
+    };
+    this.cancelActivePointerEdit = cancelEditSession;
+
     const finishDrag = (ev: PointerEvent) => {
       moveScheduler.cancel();
       pendingMoveEv = null;
@@ -1430,8 +1444,11 @@ export class Observatory2DInspector {
         canvas.style.cursor = '';
         const map = this.opts.getActiveMap();
         const pt = toNormAndPix(ev, true);
-        if (ev.type === 'pointerup' && pt && map && drag.moved) {
-          applyEditDragPosition(drag, pt.px, pt.py, map);
+        if (ev.type === 'pointerup' && pt && map) {
+          const pointerDelta = Math.hypot(pt.px - drag.startPix[0], pt.py - drag.startPix[1]);
+          if (drag.moved || pointerDelta >= 0.5) {
+            applyEditDragPosition(drag, pt.px, pt.py, map);
+          }
         } else if (ev.type === 'pointercancel') {
           this.regions[drag.index] = drag.originRegion;
         }
@@ -1443,6 +1460,11 @@ export class Observatory2DInspector {
           }
         }
         this.lastPhotometry = this.computeActivePhotometry(map, active);
+        if (active && active.kind === 'ellipse') {
+          this.clearRegionStats('ELLIPSE | Region stats unavailable');
+        } else {
+          this.clearRegionStats();
+        }
         this.syncRegionHistoryUi();
         this.renderStatsPanel();
         this.opts.onRedraw();
@@ -1451,6 +1473,8 @@ export class Observatory2DInspector {
         }
         if (active && active.kind === 'slit' && this.opts.enablePvSlit) {
           void this.fetchPvSlice(active);
+        } else if (this.hasActiveOrPendingPv()) {
+          this.clearPvState({ hidePanel: true });
         }
         return;
       }
@@ -1496,9 +1520,10 @@ export class Observatory2DInspector {
     canvas.addEventListener('dblclick', onDblClick);
 
     return () => {
-      moveScheduler.cancel();
-      pendingMoveEv = null;
-      this.interactingWithRegion = false;
+      cancelEditSession();
+      if (this.cancelActivePointerEdit === cancelEditSession) {
+        this.cancelActivePointerEdit = null;
+      }
       if (this.attachedCanvasEl === canvas) {
         this.attachedCanvasEl = null;
       }
