@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -308,6 +309,8 @@ function ensureStyles(): void {
   border-radius: 999px;
 }
 .colossus-tk-btn, .colossus-tk-select, .colossus-tk-tab {
+  min-height: 24px;
+  min-width: 24px;
   font-family: var(--font-sans, ${UI_SANS});
   font-size: 12px;
   color: var(--text-primary, #f4f5f7);
@@ -373,10 +376,11 @@ function ensureStyles(): void {
   font-size: 11.5px;
   color: var(--text-primary, #f4f5f7);
 }
-.colossus-tk-range { width: 100%; accent-color: var(--gold, #dca843); }
+.colossus-tk-range { width: 100%; min-height: 24px; accent-color: var(--gold, #dca843); cursor: pointer; }
 .colossus-tk-check {
   display: flex;
   align-items: center;
+  min-height: 24px;
   gap: 7px;
   font-size: 12px;
   color: var(--text-secondary, #c0c6d2);
@@ -473,6 +477,29 @@ function ensureStyles(): void {
   max-height: 185px;
   overflow: auto;
   white-space: pre;
+}
+[data-theme="light"] .colossus-tk-card {
+  background: var(--bg-surface-solid, #ffffff);
+  color: var(--text-primary, #111318);
+  border-color: var(--border-strong, rgba(17, 19, 24, 0.18));
+}
+[data-theme="light"] .colossus-tk-kpi,
+[data-theme="light"] .colossus-tk-plot-box,
+[data-theme="light"] .colossus-tk-code-box {
+  background: var(--bg-surface-2, #f4f4f0);
+  border-color: var(--border-hairline, rgba(17, 19, 24, 0.12));
+}
+[data-theme="light"] .colossus-tk-pre {
+  color: var(--text-primary, #1f2937);
+}
+@media (prefers-reduced-motion: reduce) {
+  .colossus-tk-btn,
+  .colossus-tk-select,
+  .colossus-tk-tab,
+  .colossus-tk-range {
+    transition: none;
+    animation: none;
+  }
 }
 `;
   document.head.appendChild(style);
@@ -637,12 +664,12 @@ export class ColossusToolkitModal {
             <h2 class="colossus-tk-title" id="colossus-tk-heading">COLOSSUS Cosmology, Concentration &amp; Splashback Studio</h2>
             <span class="colossus-tk-badge" data-slot="engine" role="status" aria-live="polite">Analytical Preview</span>
             <span class="colossus-tk-val" data-slot="run-status" role="status" aria-live="polite" style="display:none;color:#f87171;"></span>
-            <button type="button" class="colossus-tk-btn" data-action="install-env" style="display:none;">Install Managed Env (cgm)</button>
-            <button type="button" class="colossus-tk-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="install-env" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="run-upstream" style="display:none;">Run Upstream</button>
           </div>
           <div class="colossus-tk-header-right">
             <label for="colossus-preset-select" class="sr-only">Preset</label>
-            <select id="colossus-preset-select" class="colossus-tk-select" aria-label="Cosmology and halo preset" data-ctrl="preset">
+            <select id="colossus-preset-select" class="colossus-tk-select" data-cursor="pointer" aria-label="Cosmology and halo preset" data-ctrl="preset">
               <option value="planck18_cluster">Planck18 Cluster (z=0)</option>
               <option value="mw_halo">Milky Way Halo (z=0)</option>
               <option value="high_z_cluster">Fast-Accreting Cluster (z=0.5)</option>
@@ -650,12 +677,12 @@ export class ColossusToolkitModal {
               <option value="bolshoi_highz">Bolshoi Protocluster (z=2.0)</option>
               <option value="custom" disabled hidden>Custom (Manual)</option>
             </select>
-            <button type="button" class="colossus-tk-btn" data-action="export-py">Export Python</button>
-            <button type="button" class="colossus-tk-btn" data-action="export-json">Export JSON</button>
-            <button type="button" class="colossus-tk-btn" data-action="export-csv">Export CSV</button>
-            <button type="button" class="colossus-tk-btn" data-action="copy-bib">Copy BibTeX</button>
-            <button type="button" class="colossus-tk-btn" data-action="popout" aria-label="Pop out COLOSSUS Studio">Pop Out</button>
-            <button type="button" class="colossus-tk-btn" data-action="close" aria-label="Close COLOSSUS Studio">Close</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="export-py">Export Python</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="export-json">Export JSON</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="export-csv">Export CSV</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="copy-bib">Copy BibTeX</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="popout" aria-label="Pop out COLOSSUS Studio">Pop Out</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="close" aria-label="Close COLOSSUS Studio">Close</button>
           </div>
         </header>
         <div class="colossus-tk-body">
@@ -666,8 +693,8 @@ export class ColossusToolkitModal {
             ${this.sliderField('h', 'h (H0 / 100)', 0.45, 0.95, 0.0001, this.params.h, 4)}
             ${this.sliderField('sigma8', '\u03c38', 0.40, 1.30, 0.0001, this.params.sigma8, 4)}
             ${this.sliderField('n_s', 'ns', 0.80, 1.15, 0.0001, this.params.n_s, 4)}
-            <label class="colossus-tk-check" for="colossus-ctrl-bao">
-              <input id="colossus-ctrl-bao" type="checkbox" data-ctrl="include_bao" ${this.params.include_bao ? 'checked' : ''} />
+            <label class="colossus-tk-check" data-cursor="pointer" for="colossus-ctrl-bao">
+              <input id="colossus-ctrl-bao" type="checkbox" data-cursor="pointer" data-ctrl="include_bao" ${this.params.include_bao ? 'checked' : ''} />
               Include Eisenstein &amp; Hu (1998) BAO wiggles
             </label>
 
@@ -679,7 +706,7 @@ export class ColossusToolkitModal {
 
             <div class="colossus-tk-field">
               <label class="colossus-tk-field-row" for="colossus-ctrl-mdef">Mass definition</label>
-              <select id="colossus-ctrl-mdef" class="colossus-tk-select" data-ctrl="mdef">
+              <select id="colossus-ctrl-mdef" class="colossus-tk-select" data-cursor="pointer" data-ctrl="mdef">
                 <option value="200m">200m (mean matter)</option>
                 <option value="200c">200c (critical)</option>
                 <option value="vir">vir (Bryan &amp; Norman 1998)</option>
@@ -687,14 +714,14 @@ export class ColossusToolkitModal {
             </div>
             <div class="colossus-tk-field">
               <label class="colossus-tk-field-row" for="colossus-ctrl-hmf">Halo Mass Function</label>
-              <select id="colossus-ctrl-hmf" class="colossus-tk-select" data-ctrl="hmf_model">
+              <select id="colossus-ctrl-hmf" class="colossus-tk-select" data-cursor="pointer" data-ctrl="hmf_model">
                 <option value="tinker08">Tinker et al. (2008)</option>
                 <option value="despali16">Despali et al. (2016)</option>
               </select>
             </div>
             <div class="colossus-tk-field">
               <label class="colossus-tk-field-row" for="colossus-ctrl-conc">Concentration c(M, z)</label>
-              <select id="colossus-ctrl-conc" class="colossus-tk-select" data-ctrl="conc_model">
+              <select id="colossus-ctrl-conc" class="colossus-tk-select" data-cursor="pointer" data-ctrl="conc_model">
                 <option value="diemer19">Diemer &amp; Joyce (2019)</option>
                 <option value="dutton14">Dutton &amp; Maccio (2014)</option>
                 <option value="ishiyama21">Ishiyama et al. (2021)</option>
@@ -705,8 +732,8 @@ export class ColossusToolkitModal {
             <div class="colossus-tk-field">
               <input id="colossus-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="colossus-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
-                <button type="button" class="colossus-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="clear-upload" style="display:none;">Clear</button>
               </div>
               <div class="colossus-tk-val" data-slot="upload-status" style="font-size:11px;color:var(--text-muted, #9299a8);white-space:normal;">No user dataset loaded</div>
             </div>
@@ -716,20 +743,20 @@ export class ColossusToolkitModal {
             <section class="colossus-tk-kpis" aria-label="Derived cosmological and halo metrics" data-slot="kpis"></section>
 
             <div class="colossus-tk-tablist" role="tablist" aria-label="COLOSSUS analysis views">
-              <button type="button" role="tab" tabindex="0" class="colossus-tk-tab" id="colossus-tab-profiles" aria-controls="colossus-panel-plots" aria-selected="true" data-tab="profiles">Density Profiles &amp; Splashback</button>
-              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" id="colossus-tab-power" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="power">Power Spectrum P(k) &amp; \u03c3(R)</button>
-              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" id="colossus-tab-hmf" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="hmf">Halo Mass Function</button>
-              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" id="colossus-tab-concentration" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="concentration">Concentration c(M, z)</button>
+              <button type="button" role="tab" tabindex="0" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-profiles" aria-controls="colossus-panel-plots" aria-selected="true" data-tab="profiles">Density Profiles &amp; Splashback</button>
+              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-power" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="power">Power Spectrum P(k) &amp; \u03c3(R)</button>
+              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-hmf" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="hmf">Halo Mass Function</button>
+              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-concentration" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="concentration">Concentration c(M, z)</button>
             </div>
 
             <section id="colossus-panel-plots" role="tabpanel" aria-labelledby="colossus-tab-profiles" class="colossus-tk-plots" data-slot="plots">
               <div class="colossus-tk-plot-box">
                 <div class="colossus-tk-plot-head" data-slot="plot-left-title">Halo Density Profiles (NFW, Einasto, DK14)</div>
-                <canvas role="img" class="colossus-tk-canvas" data-canvas="left" width="520" height="270" aria-label="Colossus left plot"></canvas>
+                <canvas role="img" class="colossus-tk-canvas" data-cursor="crosshair" data-canvas="left" width="520" height="270" aria-label="Colossus left plot"></canvas>
               </div>
               <div class="colossus-tk-plot-box" data-slot="plot-right-box">
                 <div class="colossus-tk-plot-head" data-slot="plot-right-title">Logarithmic Slope d ln \u03c1 / d ln r</div>
-                <canvas role="img" class="colossus-tk-canvas" data-canvas="right" width="520" height="270" aria-label="Colossus right plot"></canvas>
+                <canvas role="img" class="colossus-tk-canvas" data-cursor="crosshair" data-canvas="right" width="520" height="270" aria-label="Colossus right plot"></canvas>
               </div>
             </section>
 
@@ -739,14 +766,14 @@ export class ColossusToolkitModal {
               <div class="colossus-tk-code-box">
                 <div class="colossus-tk-plot-head">
                   <span>run_colossus.py (Synced GUI Parameters)</span>
-                  <button type="button" class="colossus-tk-btn" data-action="copy-py">Copy Script</button>
+                  <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="copy-py">Copy Script</button>
                 </div>
                 <pre class="colossus-tk-pre" data-slot="py-code"></pre>
               </div>
               <div class="colossus-tk-code-box">
                 <div class="colossus-tk-plot-head">
                   <span>BibTeX Citations (Diemer 2018+)</span>
-                  <button type="button" class="colossus-tk-btn" data-action="copy-bib-inline">Copy BibTeX</button>
+                  <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="copy-bib-inline">Copy BibTeX</button>
                 </div>
                 <pre class="colossus-tk-pre" data-slot="bibtex"></pre>
               </div>
@@ -763,6 +790,7 @@ export class ColossusToolkitModal {
     this.bindEvents(backdrop);
     document.body.appendChild(backdrop);
     this.backdrop = backdrop;
+    this.renderColdSkeletons();
   }
 
   private sliderField(
@@ -781,7 +809,7 @@ export class ColossusToolkitModal {
           <label for="${id}">${label}</label>
           <span class="colossus-tk-val" data-val="${key}">${formatColossusNumber(value, digits)}</span>
         </div>
-        <input id="${id}" class="colossus-tk-range" type="range" min="${min}" max="${max}" step="${step}" value="${value}" data-ctrl="${key}" data-digits="${digits}" />
+        <input id="${id}" class="colossus-tk-range" data-cursor="pointer" type="range" min="${min}" max="${max}" step="${step}" value="${value}" data-ctrl="${key}" data-digits="${digits}" />
       </div>
     `;
   }
@@ -1310,12 +1338,76 @@ export class ColossusToolkitModal {
     host.style.display = 'flex';
   }
 
+  private renderColdSkeletons(): void {
+    if (!this.backdrop) return;
+    const kpiHost = this.backdrop.querySelector<HTMLElement>('[data-slot="kpis"]');
+    if (kpiHost) {
+      kpiHost.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading COLOSSUS cosmology and splashback KPIs',
+        cards: [
+          { titleWidth: 42, lineWidths: [80, 62], compact: true },
+          { titleWidth: 36, lineWidths: [74, 58], compact: true },
+        ],
+      })}</div>`;
+    }
+    const pyEl = this.backdrop.querySelector<HTMLElement>('[data-slot="py-code"]');
+    if (pyEl) {
+      pyEl.innerHTML = renderSkeletonLines({
+        label: 'Loading COLOSSUS Python script',
+        widths: [58, 86, 74, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    const bibEl = this.backdrop.querySelector<HTMLElement>('[data-slot="bibtex"]');
+    if (bibEl) {
+      bibEl.innerHTML = renderSkeletonLines({
+        label: 'Loading COLOSSUS BibTeX citations',
+        widths: [52, 82, 68],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (!this.backdrop) return;
+    const kpiHost = this.backdrop.querySelector<HTMLElement>('[data-slot="kpis"]');
+    if (kpiHost) {
+      const labels = [
+        'Growth D(z) / f(z)',
+        'Peak Height \u03bd(M, z)',
+        'c200c / c200m',
+        'R200m (h\u207b\u00b9 kpc)',
+        'Splashback Rsp / R200m',
+        'Steepest DK14 Slope',
+      ];
+      kpiHost.innerHTML = labels
+        .map(
+          (label) => `
+            <div class="colossus-tk-kpi">
+              <div class="colossus-tk-kpi-label">${escapeHtml(label)}</div>
+              <div class="colossus-tk-kpi-value">&mdash;</div>
+            </div>`,
+        )
+        .join('');
+    }
+    const pyEl = this.backdrop.querySelector<HTMLElement>('[data-slot="py-code"]');
+    if (pyEl) pyEl.textContent = 'COLOSSUS Python script unavailable.';
+    const bibEl = this.backdrop.querySelector<HTMLElement>('[data-slot="bibtex"]');
+    if (bibEl) bibEl.textContent = 'COLOSSUS BibTeX citations unavailable.';
+  }
+
   private async runModel(): Promise<void> {
     this.clearDebounceTimer();
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const gen = ++this.requestGen;
+
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/colossus/run`, {
@@ -1334,6 +1426,9 @@ export class ColossusToolkitModal {
           // non-JSON body
         }
         this.setRunStatus(msg);
+        if (!this.lastResult) {
+          this.clearColdSkeletons();
+        }
         this.opts.onNotify?.('COLOSSUS run failed', msg);
         return;
       }
@@ -1359,6 +1454,9 @@ export class ColossusToolkitModal {
       if (gen !== this.requestGen) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setRunStatus(msg);
+      if (!this.lastResult) {
+        this.clearColdSkeletons();
+      }
       this.opts.onNotify?.('COLOSSUS run failed', msg);
     }
   }
