@@ -1161,10 +1161,218 @@ fn hosted_raycast_b_list_sweep_e2e_mock_server_json_csv_and_validation() {
     let csv_body = std::fs::read_to_string(&csv_out).expect("read csv output");
     let csv_lines: Vec<&str> = csv_body.lines().collect();
     assert_eq!(csv_lines.len(), 3);
+    assert!(csv_lines[0].starts_with("b_kpc,azimuth_deg,object_id,status,provenance,"));
     assert!(csv_lines[0].contains("HI_1216_log10_n_cm2,HI_1216_ew_ma"));
-    assert!(csv_lines[1].starts_with("15.000,cgm-488530,ok,hosted_option_b/disk_hit"));
-    assert!(csv_lines[2].starts_with("60.000,cgm-488530,unavailable,hosted_option_b_unavailable"));
+    assert!(csv_lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit"));
+    assert!(csv_lines[2].starts_with("60.000,,cgm-488530,unavailable,hosted_option_b_unavailable"));
     let _ = std::fs::remove_file(&csv_out);
 
     assert_eq!(server.join().expect("join mock"), 2);
+}
+
+#[test]
+fn hosted_raycast_2d_azimuth_radial_grid_sweep_e2e_mock_server_json_csv_and_table() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. CLI rejects conflicting flags and non-finite --azimuth-list values
+    for bad_args in [
+        vec![
+            "raycast",
+            "hosted",
+            "--azimuth-list",
+            "0,45,90",
+            "--azimuth-deg",
+            "30",
+        ],
+        vec![
+            "raycast",
+            "hosted",
+            "--azimuth-list",
+            "0,45,90",
+            "--p0",
+            "0,0,-100",
+            "--p1",
+            "0,0,100",
+        ],
+        vec!["raycast", "hosted", "--azimuth-list", "0,NaN"],
+        vec!["raycast", "hosted", "--azimuth-list", ""],
+    ] {
+        let res = Command::new(cgs_bin())
+            .args(&bad_args)
+            .output()
+            .expect("run invalid azimuth-list args");
+        assert!(
+            !res.status.success(),
+            "expected non-zero exit for {bad_args:?}"
+        );
+    }
+
+    // 2. End-to-end 2x3 Cartesian grid sweep (b_list=15,60 x azimuth_list=0,45,90)
+    // Run twice against mock server: once with --json + --csv-out, once human-readable table (12 total requests)
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let base_url = format!("http://{addr}");
+
+    let server = std::thread::spawn(move || {
+        let mut request_count = 0usize;
+        for idx in 0..12 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).expect("read hdr");
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdr_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let content_len: usize = hdr_text
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).expect("read body");
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            assert!(hdr_text.lines().any(|l| {
+                let lower = l.to_ascii_lowercase();
+                lower.starts_with("accept-encoding:") && lower.contains("gzip")
+            }));
+            request_count += 1;
+
+            let local_idx = idx % 6;
+            let payload = serde_json::json!({
+                "available": true,
+                "source": "hosted_option_b",
+                "object_id": "cgm-488530",
+                "cache_status": "disk_hit",
+                "oracle_proxied": false,
+                "num_cells_intersected": 25 + local_idx,
+                "total_nh_cm2": 1.0e19,
+                "total_ms": 2.1,
+                "spectra": [
+                    {
+                        "label": "HI 1216",
+                        "log10_n_cm2": 17.2 + 0.1 * (local_idx as f64),
+                        "kinematics": { "ew_ma": 250.0 + 15.0 * (local_idx as f64), "v_centroid_kms": 0.0, "dv90_kms": 45.0 }
+                    }
+                ]
+            });
+
+            let raw_json = serde_json::to_vec(&payload).expect("serialize");
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw_json).expect("gzip write");
+            let gz = enc.finish().expect("gzip finish");
+
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nx-cgs-cache: HIT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz.len()
+            );
+            stream.write_all(resp_head.as_bytes()).expect("write hdr");
+            stream.write_all(&gz).expect("write body");
+        }
+        request_count
+    });
+
+    let csv_out = std::env::temp_dir().join(format!(
+        "cgs-cli-int-2d-grid-{}-{}.csv",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+
+    // Run 1: --json + --csv-out
+    let out_json = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--b-list",
+            "15,60",
+            "--azimuth-list",
+            "0,45,90",
+            "--csv-out",
+            csv_out.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run 2D grid sweep --json");
+    assert!(
+        out_json.status.success(),
+        "2D grid sweep --json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let arr: serde_json::Value =
+        serde_json::from_slice(&out_json.stdout).expect("parse 2D sweep JSON");
+    let rows = arr.as_array().expect("JSON array");
+    assert_eq!(rows.len(), 6);
+    let expected = [
+        (15.0, 0.0),
+        (15.0, 45.0),
+        (15.0, 90.0),
+        (60.0, 0.0),
+        (60.0, 45.0),
+        (60.0, 90.0),
+    ];
+    for (i, &(exp_b, exp_az)) in expected.iter().enumerate() {
+        assert_eq!(rows[i]["b_kpc"], exp_b);
+        assert_eq!(rows[i]["azimuth_deg"], exp_az);
+        assert_eq!(rows[i]["status"], "ok");
+    }
+
+    let csv_body = std::fs::read_to_string(&csv_out).expect("read 2D csv");
+    let csv_lines: Vec<&str> = csv_body.lines().collect();
+    assert_eq!(csv_lines.len(), 7, "header + 6 rows: {csv_body}");
+    assert!(csv_lines[0].starts_with("b_kpc,azimuth_deg,object_id,status,provenance,"));
+    assert!(csv_lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit"));
+    assert!(csv_lines[6].starts_with("60.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit"));
+    let _ = std::fs::remove_file(&csv_out);
+
+    // Run 2: human-readable table
+    let out_table = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--b-list",
+            "15,60",
+            "--azimuth-list",
+            "0,45,90",
+        ])
+        .output()
+        .expect("run 2D grid sweep table");
+    assert!(
+        out_table.status.success(),
+        "2D grid sweep table failed: {}",
+        String::from_utf8_lossy(&out_table.stderr)
+    );
+    let table_text = String::from_utf8_lossy(&out_table.stdout);
+    assert!(
+        table_text.contains(
+            "Hosted Option B Azimuthal-Radial Grid Sweep: cgm-488530 (6 sightlines: 6 ok, 0 unavailable)"
+        ),
+        "unexpected table header: {table_text}"
+    );
+    assert!(table_text.contains("az [deg]"));
+    assert!(table_text.contains("45.0"));
+    assert!(table_text.contains("90.0"));
+
+    assert_eq!(server.join().expect("join mock"), 12);
 }
