@@ -7,6 +7,7 @@ import {
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
+import { resolve3DCursor, setElementCursor } from '../lib/cursorState';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
@@ -924,6 +925,7 @@ export class Viewport3D {
     ensureCameraPresetStyles();
     this.el = document.createElement('div');
     this.el.className = 'viewport-root local3d-viewport-root';
+    setElementCursor(this.el, resolve3DCursor({}));
     this.el.tabIndex = 0;
     this.el.setAttribute('role', 'region');
     this.el.setAttribute(
@@ -1335,6 +1337,7 @@ export class Viewport3D {
     this.iframeReady = false;
     const iframe = document.createElement('iframe');
     iframe.className = 'local3d-iframe';
+    setElementCursor(iframe, resolve3DCursor({}));
     iframe.style.width = '100%';
     iframe.style.height = '100%';
     iframe.style.border = '0';

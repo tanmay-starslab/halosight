@@ -18,6 +18,11 @@ function ensureSpectraInspectorStyles(): Promise<boolean> {
   return spectraInspectorCssPromise;
 }
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import {
+  lockGlobalCursor,
+  resolveSpectraCursor,
+  setElementCursor,
+} from '../lib/cursorState';
 import { sanitizeErrorMessage } from './ErrorBoundary';
 import { isTrustedViewportKeydownMessage, isTrustedViewportRayMessage } from '../lib/mainLifecycleGuards';
 import {
@@ -2089,6 +2094,8 @@ export class SpectraPane {
     const next: SpectraLayoutMode = mode === 'stack' ? 'stack' : 'grid';
     this.spectraLayoutMode = next;
     this.caliperDrag = null;
+    lockGlobalCursor(null);
+    setElementCursor(this.canvas, resolveSpectraCursor({}));
     this.suppressNextCanvasClick = false;
     this.cancelPendingStackClick();
     syncRovingTablistState(
@@ -2225,6 +2232,8 @@ export class SpectraPane {
       } else if (this.velocityBrushDrag) {
         consumeEscapeEvent(e);
         this.velocityBrushDrag = null;
+        lockGlobalCursor(null);
+        setElementCursor(this.canvas, resolveSpectraCursor({}));
         this.draw();
       } else if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack' && this.caliperRange) {
         consumeEscapeEvent(e);
@@ -5058,6 +5067,8 @@ export class SpectraPane {
     const hadCaliper = this.caliperRange !== null || this.caliperDrag !== null;
     this.caliperRange = null;
     this.caliperDrag = null;
+    lockGlobalCursor(null);
+    setElementCursor(this.canvas, resolveSpectraCursor({}));
     this.cancelPendingStackClick();
     if (this.caliperLatexTimer !== null) {
       window.clearTimeout(this.caliperLatexTimer);
@@ -6147,6 +6158,8 @@ export class SpectraPane {
         this.hoverReadout.hidden = isAnalysis;
         this.analysisView?.setVisible(isAnalysis);
         this.caliperDrag = null;
+        lockGlobalCursor(null);
+        setElementCursor(this.canvas, resolveSpectraCursor({}));
         this.cancelPendingStackClick();
         this.syncCaliperBadge();
         this.syncSubsetContribBadge();
@@ -6321,6 +6334,7 @@ export class SpectraPane {
         // ignore
       }
       this.velocityBrushDrag = null;
+      lockGlobalCursor(null);
       if (cancelled) {
         this.draw();
         return true;
@@ -6372,6 +6386,7 @@ export class SpectraPane {
         // ignore
       }
       this.caliperDrag = null;
+      lockGlobalCursor(null);
       if (cancelled) {
         this.draw();
         return;
@@ -6530,7 +6545,8 @@ export class SpectraPane {
           this.hoverVel = curVel;
           const vLo = Math.min(this.velocityBrushDrag.startVel, curVel);
           const vHi = Math.max(this.velocityBrushDrag.startVel, curVel);
-          this.canvas.style.cursor = 'col-resize';
+          setElementCursor(this.canvas, resolveSpectraCursor({ handleActive: true }));
+          lockGlobalCursor('col-resize');
           const vf = this.getVelocityFrameInfo();
           this.hoverReadout.textContent = `Brush ${vf.vTag} [${formatSignedVelocity(vLo * vf.scale)}, ${formatSignedVelocity(vHi * vf.scale)}] km/s`;
           this.hoverReadout.classList.add('visible');
@@ -6544,7 +6560,7 @@ export class SpectraPane {
         if (!dl) return;
         if (dl.showRail && x >= dl.railX) {
           const hit = dl.railRows.find((r) => y >= r.y && y <= r.y + r.h);
-          this.canvas.style.cursor = hit ? 'pointer' : 'default';
+          setElementCursor(this.canvas, resolveSpectraCursor({ hoveringMarker: Boolean(hit) }));
           if (hit) {
             const m = computeIonMetrics(hit.spec, store.get());
             this.hoverReadout.textContent = `${spaceIonLabel(hit.spec.label)}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
@@ -6558,7 +6574,7 @@ export class SpectraPane {
         }
         const inPlot =
           x >= dl.plotX && x <= dl.plotX + dl.plotW && y >= dl.plotY && y <= dl.plotY + dl.plotH;
-        this.canvas.style.cursor = inPlot ? 'crosshair' : 'default';
+        setElementCursor(this.canvas, resolveSpectraCursor({ inPlot }));
         if (inPlot) {
           this.hoverDetectPt = { x, y };
           const logR =
@@ -6605,7 +6621,8 @@ export class SpectraPane {
             const stripHit = this.hitTestStackStrip(x, y, sl);
             const activeSpec = stripHit?.strip.spec ?? sl.strips[0].spec;
             this.hoverIonIdx = stripHit?.strip.idx ?? 0;
-            this.canvas.style.cursor = 'ew-resize';
+            setElementCursor(this.canvas, resolveSpectraCursor({ handleActive: true }));
+            lockGlobalCursor('col-resize');
             this.syncCaliperBadge();
             this.hoverReadout.classList.remove('visible');
             this.scheduleHoverHighlight(activeSpec, (vLo + vHi) * 0.5);
@@ -6620,7 +6637,16 @@ export class SpectraPane {
           const vWin = sl.vWin;
           this.hoverIonIdx = hit.strip.idx;
           if (hit.inPlot) {
-            this.canvas.style.cursor = 'crosshair';
+            let nearCaliperEdge = false;
+            if (this.caliperRange && sl.plotW > 0 && vWin > 0) {
+              const xLo = sl.plotX + ((this.caliperRange[0] + vWin) / (2 * vWin)) * sl.plotW;
+              const xHi = sl.plotX + ((this.caliperRange[1] + vWin) / (2 * vWin)) * sl.plotW;
+              nearCaliperEdge = Math.abs(x - xLo) <= 7 || Math.abs(x - xHi) <= 7;
+            }
+            setElementCursor(
+              this.canvas,
+              resolveSpectraCursor({ handleActive: nearCaliperEdge, inPlot: true }),
+            );
             this.hoverVel = hit.vel;
             const pix = Math.max(
               0,
@@ -6649,7 +6675,7 @@ export class SpectraPane {
             this.hoverReadout.classList.add('visible');
             this.scheduleHoverHighlight(spec, this.hoverVel);
           } else {
-            this.canvas.style.cursor = 'pointer';
+            setElementCursor(this.canvas, resolveSpectraCursor({ hoveringMarker: true }));
             this.hoverVel = null;
             const m = computeIonMetrics(spec, store.get());
             this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
@@ -6661,7 +6687,7 @@ export class SpectraPane {
           const hadHover = this.hoverVel !== null || this.hoverIonIdx !== null;
           this.hoverVel = null;
           this.hoverIonIdx = null;
-          this.canvas.style.cursor = 'default';
+          setElementCursor(this.canvas, resolveSpectraCursor({}));
           this.hoverReadout.classList.remove('visible');
           this.syncSelectedHighlight();
           if (hadHover) this.draw(true);
@@ -6671,8 +6697,13 @@ export class SpectraPane {
 
       const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
       if (hit) {
-        this.canvas.style.cursor = 'pointer';
-        const { idx, col, layout } = hit;
+        const { idx, col, row, layout } = hit;
+        const cellTop = layout.pad.top + row * layout.cellH;
+        const inHeader = y - cellTop <= 24;
+        setElementCursor(
+          this.canvas,
+          resolveSpectraCursor({ hoveringMarker: inHeader, inPlot: !inHeader }),
+        );
         const localX = (x - layout.pad.left - col * layout.cellW - 8) / Math.max(1, layout.cellW - 16);
         const vWin = store.get().spectraControls.velWindow;
         this.hoverVel = Math.max(-vWin, Math.min(vWin, (localX * 2 - 1) * vWin));
@@ -6699,7 +6730,7 @@ export class SpectraPane {
         this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw(true);
       } else {
-        this.canvas.style.cursor = 'default';
+        setElementCursor(this.canvas, resolveSpectraCursor({}));
         this.syncSelectedHighlight();
       }
     };
@@ -6722,7 +6753,8 @@ export class SpectraPane {
       this.hoverVel = null;
       this.hoverIonIdx = null;
       this.hoverDetectPt = null;
-      this.canvas.style.cursor = 'default';
+      lockGlobalCursor(null);
+      setElementCursor(this.canvas, resolveSpectraCursor({}));
       this.hoverReadout.classList.remove('visible');
       this.syncSelectedHighlight();
       this.draw(true);

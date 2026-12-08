@@ -28,6 +28,11 @@ import {
   hasOpenModalOverlay,
 } from '../lib/modalOverlayGuard';
 import { isPtyShellTarget } from '../lib/shortcutKeys';
+import {
+  lockGlobalCursor,
+  resolveModalHeaderCursor,
+  setElementCursor,
+} from '../lib/cursorState';
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
 import { settingsStore } from '../state/settings';
 import { isValidScale, store } from '../state/store';
@@ -1249,6 +1254,7 @@ export class FloatingWindowManager {
 
     const titlebarEl = document.createElement('header');
     titlebarEl.className = 'cgs-fw-titlebar';
+    setElementCursor(titlebarEl, resolveModalHeaderCursor(false));
     titlebarEl.tabIndex = 0;
     titlebarEl.setAttribute('aria-label', `${options.title} window titlebar`);
     titlebarEl.setAttribute(
@@ -2011,6 +2017,8 @@ export class FloatingWindowManager {
     let startRect = { ...win.rect };
     if (!pendingUnmaximize) {
       win.el.classList.add('is-dragging');
+      setElementCursor(win.titlebarEl, resolveModalHeaderCursor(true));
+      lockGlobalCursor('grabbing');
     }
     const usePointer = this.usesPointerEvents();
 
@@ -2025,6 +2033,8 @@ export class FloatingWindowManager {
         win.maximized = false;
         win.el.classList.remove('is-maximized');
         win.el.classList.add('is-dragging');
+        setElementCursor(win.titlebarEl, resolveModalHeaderCursor(true));
+        lockGlobalCursor('grabbing');
         win.rect = clampWindowRect(
           {
             x: Math.round(startX - win.restoreRect.width / 2),
@@ -2054,6 +2064,8 @@ export class FloatingWindowManager {
 
     const detach = () => {
       win.el.classList.remove('is-dragging');
+      setElementCursor(win.titlebarEl, resolveModalHeaderCursor(false));
+      lockGlobalCursor(null);
       if (this.activeInteraction?.finish === detach) {
         this.activeInteraction = null;
       }

@@ -2,6 +2,7 @@ import './styles/fonts.css';
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
 import './styles/glass-icons.css';
+import './styles/contextual-cursors.css';
 import './styles/nonblocking-loading.css';
 import {
   API_BASE,
