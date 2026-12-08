@@ -86,7 +86,7 @@ function extractCssVar(block: string, varName: string): string {
 }
 
 describe('docs-site: search index coverage, keyboard shortcuts, mobile responsiveness, and contrast', () => {
-  it('indexes all 46 toolkits, 33 CLI subcommands, and 56 MCP tools without concatenated tag tokens', () => {
+  it('indexes all 46 toolkits, 34 CLI subcommands, and 56 MCP tools without concatenated tag tokens', () => {
     const { doc, searchApi, close } = mountDocsSite();
     try {
       const index = searchApi.getIndex();
@@ -121,13 +121,13 @@ describe('docs-site: search index coverage, keyboard shortcuts, mobile responsiv
         assert.ok(top12.includes('dual-engine-toolkits'), `Toolkit "${tk}" missing from top 12 search results`);
       }
 
-      // All 33 CLI subcommands searchable and separated by whitespace in indexed text
+      // All 34 CLI subcommands searchable and separated by whitespace in indexed text
       const cliEntry = index.find((e) => e.id === 'cgs-cli');
       assert.ok(cliEntry, 'Expected #cgs-cli search entry');
-      const cliTags = Array.from(doc.querySelectorAll('[aria-label="All 33 cgs-cli subcommands"] .tag')).map(
+      const cliTags = Array.from(doc.querySelectorAll('[aria-label="All 34 cgs-cli subcommands"] .tag')).map(
         (el) => el.textContent?.trim() ?? '',
       );
-      assert.equal(cliTags.length, 33);
+      assert.equal(cliTags.length, 34);
       for (const cmd of cliTags) {
         const top12 = searchApi
           .search(cmd)

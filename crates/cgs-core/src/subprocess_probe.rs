@@ -465,6 +465,64 @@ pub fn path_free_binary_label(path: &std::path::Path, fallback: &str) -> String 
         .to_string()
 }
 
+/// RAII isolated temporary directory for local external binary execution.
+///
+/// Creates a fresh unique directory under `std::env::temp_dir()` with owner-only
+/// permissions (`0o700` on Unix) and removes the entire tree on drop.
+pub struct IsolatedTempDir {
+    path: std::path::PathBuf,
+}
+
+impl IsolatedTempDir {
+    /// Create a fresh isolated temporary directory with the given sanitized prefix.
+    pub fn create(prefix: &str) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let safe_prefix: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(32)
+            .collect();
+        let safe_prefix = if safe_prefix.is_empty() {
+            "halosight_bin".to_string()
+        } else {
+            safe_prefix
+        };
+
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{safe_prefix}_{pid}_{nanos}_{seq}"));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self { path: dir })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4179,7 +4179,7 @@ void main() {
       return setSpecies(k && canShow(k) ? k : fld("nH") ? "nH" : Object.keys(manifest.gas.fields)[0], {nonBlocking: true});
     })();
   }
-  Object.assign(viewer, {dock, _attachFull, _attachThumb, _start});
+  Object.assign(viewer, {dock, _attachFull, _attachThumb, _start, nearestLine});
   Object.defineProperty(viewer, "docked", {get: () => docked, enumerable: true});
   resize(); selId = null; refreshLines(); select(app.getState().id, true);
   return viewer;

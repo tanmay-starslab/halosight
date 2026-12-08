@@ -16,6 +16,12 @@ import {
   unitToKpcFactor,
 } from '../api/client';
 import type { HostedSightlineEntry } from '../api/client';
+import {
+  lockGlobalCursor,
+  resolve2DMapCursor,
+  setElementCursor,
+  type CursorToken,
+} from '../lib/cursorState';
 import { customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
 import {
   COLORMAP_2D_CATEGORIES,
@@ -168,10 +174,10 @@ export function computeFitsCanvasHudLayout(
   const safeW = Math.max(200, Math.floor(cssW));
   const safeH = Math.max(180, Math.floor(cssH));
   const compact = safeW < 680 || safeH < 360;
-  const padL = compact ? 12 : 18;
-  const padR = compact ? 82 : 102;
-  const padT = compact ? 28 : 30;
-  const padB = compact ? 12 : 16;
+  const padL = compact ? 8 : 12;
+  const padR = compact ? 78 : 96;
+  const padT = compact ? 26 : 28;
+  const padB = compact ? 8 : 10;
 
   const availW = Math.max(48, safeW - padL - padR);
   const availH = Math.max(48, safeH - padT - padB);
@@ -186,7 +192,10 @@ export function computeFitsCanvasHudLayout(
 
   const mapW = Math.max(1, Math.min(availW, Math.round(rw)));
   const mapH = Math.max(1, Math.min(availH, Math.round(rh)));
-  const mapX = Math.max(padL, Math.floor(padL + (availW - mapW) * 0.5));
+  // Center the (map + right colorbar gutter) composite symmetrically across the stage width
+  const compositeW = mapW + padR;
+  const idealMapX = Math.floor((safeW - compositeW) * 0.5);
+  const mapX = Math.max(padL, Math.min(safeW - padR - mapW, idealMapX));
   const mapY = Math.max(padT, Math.floor(padT + (availH - mapH) * 0.5));
   const mapRect: FitsCanvasRect = { x: mapX, y: mapY, w: mapW, h: mapH };
 
@@ -204,7 +213,7 @@ export function computeFitsCanvasHudLayout(
     h: provH,
   };
 
-  const cbGap = compact ? 10 : 14;
+  const cbGap = compact ? 10 : 12;
   const cbW = compact ? 10 : 12;
   const cbX = mapX + mapW + cbGap;
   const colorbarBarRect: FitsCanvasRect = { x: cbX, y: mapY, w: cbW, h: mapH };
@@ -510,6 +519,8 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-workspace {
       display: none;
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-width: 0;
       min-height: 0;
       flex-direction: column;
@@ -715,6 +726,8 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-body {
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-height: 0;
       min-width: 0;
       display: flex;
@@ -726,7 +739,7 @@ function ensureFitsWorkspaceStyles(): void {
       flex-shrink: 0;
       height: clamp(148px, 24vh, 220px);
       min-height: 140px;
-      margin: 0 10px 8px;
+      margin: 0 6px 6px;
     }
     .cgs-fits-body > .obs2d-pv-panel.visible {
       height: 168px;
@@ -746,10 +759,12 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-body > .obs2d-drawer {
       flex-shrink: 0;
-      margin: 0 10px 10px;
+      margin: 0 6px 6px;
     }
     .cgs-fits-canvas-stage {
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-width: 0;
       min-height: 0;
       position: relative;
@@ -757,7 +772,7 @@ function ensureFitsWorkspaceStyles(): void {
       align-items: center;
       justify-content: center;
       background: var(--bg-canvas);
-      padding: 8px 10px;
+      padding: 4px 6px;
       overflow: hidden;
     }
     .cgs-fits-canvas {
@@ -1079,10 +1094,10 @@ function ensureFitsWorkspaceStyles(): void {
         font-size: 11px;
       }
       .cgs-fits-canvas-stage {
-        padding: 6px 8px;
+        padding: 4px 6px;
       }
       .cgs-fits-body > .obs2d-drawer {
-        margin: 0 8px 8px;
+        margin: 0 6px 6px;
       }
     }
     @media (max-width: 960px) {
@@ -1101,7 +1116,10 @@ function ensureFitsWorkspaceStyles(): void {
         font-size: 10.5px;
       }
       .cgs-fits-canvas-stage {
-        padding: 4px 6px;
+        padding: 4px 4px;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        margin: 0 4px 4px;
       }
       .cgs-fits-cmap-bar {
         padding: 4px 8px;
@@ -1118,6 +1136,76 @@ function ensureFitsWorkspaceStyles(): void {
       }
       .cgs-fits-range {
         width: 54px;
+      }
+    }
+    /* Desktop (>= 1024px): dock inspector & PV panel in a collapsible right rail so the
+       2D map canvas claims full vertical height and eliminates wasted left/right whitespace. */
+    @media (min-width: 1024px) {
+      .cgs-fits-body {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) clamp(280px, 24vw, 380px);
+        grid-template-rows: minmax(0, 1fr) auto;
+        gap: 0;
+      }
+      .cgs-fits-body.is-rail-collapsed,
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed):not(:has(> .obs2d-pv-panel.visible)) {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .cgs-fits-body > .cgs-fits-canvas-stage {
+        grid-column: 1;
+        grid-row: 1 / -1;
+        padding: 4px 6px;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        grid-column: 2;
+        grid-row: 1;
+        display: flex;
+        flex-direction: column;
+        height: auto;
+        min-height: 0;
+        margin: 0;
+        padding: 6px 8px;
+        gap: 8px;
+        border-top: none;
+        border-left: 1px solid var(--border-subtle);
+        overflow-y: auto;
+        overflow-x: hidden;
+      }
+      .cgs-fits-body > .obs2d-drawer.collapsed {
+        display: none;
+      }
+      .cgs-fits-body > .obs2d-drawer > .obs2d-card {
+        flex: 1 1 0;
+        min-height: 176px;
+      }
+      .cgs-fits-body > .obs2d-drawer .obs2d-profiler-body {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+        padding: 6px;
+      }
+      .cgs-fits-body > .obs2d-drawer .obs2d-stats-body {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(76px, 1fr);
+        gap: 6px;
+        padding: 6px;
+      }
+      .cgs-fits-body > .obs2d-pv-panel.visible {
+        grid-column: 2;
+        grid-row: 2;
+        height: clamp(168px, 30vh, 260px);
+        min-height: 136px;
+        margin: 0;
+        border-radius: 0;
+        border: none;
+        border-top: 1px solid var(--border-subtle);
+        border-left: 1px solid var(--border-subtle);
+      }
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed) > .obs2d-pv-panel.visible {
+        grid-row: 1 / -1;
+        height: auto;
+        min-height: 0;
+        border-top: none;
       }
     }
   
@@ -1262,6 +1350,8 @@ export class FitsWorkspace {
   private currentMapReal = false;
   private blinkFrameIdx = 0;
   private inspector: Observatory2DInspector;
+  private bodyEl!: HTMLElement;
+  private canvasStageEl!: HTMLElement;
   private canvasEl!: HTMLCanvasElement;
   private titleEl!: HTMLElement;
   private metaEl!: HTMLElement;
@@ -1394,7 +1484,10 @@ export class FitsWorkspace {
         this.redrawCanvas();
         this.syncColorbarStudioUi();
       },
-      onToolChange: () => this.emitStatusChange(),
+      onToolChange: () => {
+        this.syncCanvasCursor();
+        this.emitStatusChange();
+      },
       onNotify: this.opts.onNotify,
     });
 
@@ -1567,7 +1660,7 @@ export class FitsWorkspace {
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
         <div class="cgs-fits-canvas-stage" data-slot="canvas-stage">
-          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
+          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" tabindex="0" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
           <div class="cgs-fits-empty-state" data-slot="fits-empty-state" role="status" aria-live="polite" hidden>
             <div class="cgs-fits-empty-card">
               <p class="cgs-fits-empty-title" data-slot="fits-empty-title">No 2D map available</p>
@@ -1595,6 +1688,8 @@ export class FitsWorkspace {
     this.sliceOffsetLabelEl = this.el.querySelector('[data-slot="slice-offset-label"]')!;
     this.sliceOffsetSliderEl = this.el.querySelector('[data-slot="slice-offset-slider"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
+    this.bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
+    this.canvasStageEl = this.el.querySelector('[data-slot="canvas-stage"]')!;
     this.canvasEl = this.el.querySelector('[data-slot="fits-canvas"]')!;
     this.emptyStateEl = this.el.querySelector('[data-slot="fits-empty-state"]')!;
     this.emptyTitleEl = this.el.querySelector('[data-slot="fits-empty-title"]')!;
@@ -1621,7 +1716,7 @@ export class FitsWorkspace {
     });
 
     const headerEl = this.el.querySelector('.cgs-fits-header')!;
-    const bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
+    const bodyEl = this.bodyEl;
 
     headerEl.insertAdjacentElement('afterend', this.inspector.toolbarEl);
     this.cmapBarEl = this.buildColorbarStudioBar();
@@ -1630,12 +1725,13 @@ export class FitsWorkspace {
     bodyEl.appendChild(this.inspector.pvPanelEl);
     bodyEl.appendChild(this.inspector.drawerEl);
     this.el.appendChild(this.inspector.ds9OverlayEl);
+    this.syncBodyRailState();
 
     this.detachCanvas = this.inspector.attachCanvas(
       this.canvasEl,
       (w, h) => this.computeMapRect(w, h),
       undefined,
-      undefined,
+      () => this.canvasEl.focus?.({ preventScroll: true }),
       (w, h) => this.computeViewMapRectForCanvas(w, h),
     );
     this.detachViewport = this.attachViewportGestures();
@@ -1791,8 +1887,16 @@ export class FitsWorkspace {
           this.redrawCanvas();
         }
       });
+      this.ro.observe(this.canvasStageEl);
       this.ro.observe(this.canvasEl);
     }
+  }
+
+  private syncBodyRailState(): void {
+    if (!this.bodyEl || !this.inspector) return;
+    const drawerCollapsed = this.inspector.drawerEl?.classList?.contains('collapsed') ?? false;
+    const pvVisible = this.inspector.pvPanelEl?.classList?.contains('visible') ?? false;
+    this.bodyEl.classList.toggle('is-rail-collapsed', drawerCollapsed && !pvVisible);
   }
 
   toggleLiveSync(): void {
@@ -2366,6 +2470,26 @@ export class FitsWorkspace {
     }
   }
 
+  /** Undo the last 2D aperture or region edit. */
+  undoAperture(): boolean {
+    return this.inspector.undoRegion();
+  }
+
+  /** Redo the last undone 2D aperture or region edit. */
+  redoAperture(): boolean {
+    return this.inspector.redoRegion();
+  }
+
+  /** Delete the currently selected 2D aperture or region. */
+  deleteSelectedAperture(): boolean {
+    return this.inspector.deleteActiveRegion();
+  }
+
+  /** Clear all drawn 2D apertures and regions (undoable). */
+  clearApertures(): void {
+    this.inspector.clearRegions();
+  }
+
   loadDs9RegionsText(text: string, label: string): boolean {
     if (this.destroyed) return false;
     const imported = this.inspector.importDs9Text(text, { notify: false });
@@ -2449,12 +2573,94 @@ export class FitsWorkspace {
   resetViewport(redraw = true): void {
     this.viewport = { ...DEFAULT_MAP_2D_VIEWPORT };
     this.clearFineOverlay(false);
-    if (this.canvasEl) {
-      this.canvasEl.style.cursor = '';
-    }
+    lockGlobalCursor(null);
+    this.syncCanvasCursor();
     if (redraw && this.active) {
       this.redrawCanvas();
     }
+  }
+
+  private hitTestApertureHandle(
+    mx: number,
+    my: number,
+    viewRect: FitsCanvasRect,
+  ): 'move' | 'resize' | null {
+    const map = this.getDisplayMap();
+    if (!map || map.width <= 0 || map.height <= 0) return null;
+    const regions = this.inspector.getRegions();
+    if (!regions.length) return null;
+    const toCssX = (px: number) => viewRect.x + (px / map.width) * viewRect.w;
+    const toCssY = (py: number) =>
+      viewRect.y + (map.yUp ? 1 - py / map.height : py / map.height) * viewRect.h;
+    const scaleX = viewRect.w / map.width;
+    const scaleY = viewRect.h / map.height;
+
+    for (let i = regions.length - 1; i >= 0; i -= 1) {
+      const reg = regions[i];
+      if (reg.kind === 'circle' || reg.kind === 'annulus') {
+        const cx = toCssX(reg.cx);
+        const cy = toCssY(reg.cy);
+        const r = (reg.kind === 'circle' ? reg.r : reg.r_outer) * Math.min(scaleX, scaleY);
+        const dist = Math.hypot(mx - cx, my - cy);
+        if (Math.abs(dist - r) <= 7) return 'resize';
+        if (dist <= 9) return 'move';
+      } else if (reg.kind === 'box' || reg.kind === 'ellipse') {
+        const cx = toCssX(reg.cx);
+        const cy = toCssY(reg.cy);
+        const hw = (reg.kind === 'box' ? reg.width * 0.5 : reg.rx) * scaleX;
+        const hh = (reg.kind === 'box' ? reg.height * 0.5 : reg.ry) * scaleY;
+        const corners: Array<[number, number]> = [
+          [cx - hw, cy - hh],
+          [cx + hw, cy - hh],
+          [cx + hw, cy + hh],
+          [cx - hw, cy + hh],
+        ];
+        if (corners.some(([kx, ky]) => Math.hypot(mx - kx, my - ky) <= 8)) return 'resize';
+        if (Math.hypot(mx - cx, my - cy) <= 9) return 'move';
+      }
+    }
+    return null;
+  }
+
+  private syncCanvasCursor(opts?: {
+    panning?: boolean;
+    mx?: number;
+    my?: number;
+    mapRect?: FitsCanvasRect;
+    viewRect?: FitsCanvasRect;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+  }): CursorToken {
+    if (!this.canvasEl) return 'default';
+    const tool = this.inspector.getTool();
+    const inMapRect =
+      opts?.mx !== undefined && opts?.my !== undefined && opts?.mapRect
+        ? opts.mx >= opts.mapRect.x &&
+          opts.mx <= opts.mapRect.x + opts.mapRect.w &&
+          opts.my >= opts.mapRect.y &&
+          opts.my <= opts.mapRect.y + opts.mapRect.h
+        : true;
+    const apertureHandle =
+      !opts?.panning &&
+      tool === 'cursor' &&
+      inMapRect &&
+      opts?.mx !== undefined &&
+      opts?.my !== undefined &&
+      opts?.viewRect
+        ? this.hitTestApertureHandle(opts.mx, opts.my, opts.viewRect)
+        : null;
+    const zoomTool: 'in' | 'out' | null =
+      inMapRect && opts?.altKey ? 'out' : inMapRect && opts?.ctrlKey ? 'in' : null;
+    const token = resolve2DMapCursor({
+      tool,
+      panning: Boolean(opts?.panning),
+      canPan: this.viewport.zoom > 1.001,
+      inMapRect,
+      zoomTool,
+      apertureHandle,
+    });
+    setElementCursor(this.canvasEl, token);
+    return token;
   }
 
   private computeViewMapRectForCanvas(w: number, h: number): FitsCanvasRect {
@@ -2481,23 +2687,25 @@ export class FitsWorkspace {
     const inRect = (x: number, y: number, r: FitsCanvasRect) =>
       x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
 
-    const updateCursor = (mx?: number, my?: number, mapRect?: FitsCanvasRect) => {
-      if (mousePanId !== null) {
-        canvas.style.cursor = 'grabbing';
-        return;
-      }
-      if (
-        this.viewport.zoom > 1.001 &&
-        this.inspector.getTool() === 'cursor' &&
-        mx !== undefined &&
-        my !== undefined &&
-        mapRect &&
-        inRect(mx, my, mapRect)
-      ) {
-        canvas.style.cursor = 'grab';
-      } else if (canvas.style.cursor === 'grab' || canvas.style.cursor === 'grabbing') {
-        canvas.style.cursor = '';
-      }
+    const updateCursor = (
+      mx?: number,
+      my?: number,
+      mapRect?: FitsCanvasRect,
+      ev?: MouseEvent | PointerEvent | WheelEvent,
+    ) => {
+      const viewRect =
+        mapRect && canvas.getBoundingClientRect().width > 0
+          ? computeViewMapRect(mapRect, this.viewport)
+          : undefined;
+      this.syncCanvasCursor({
+        panning: mousePanId !== null,
+        mx,
+        my,
+        mapRect,
+        viewRect,
+        ctrlKey: Boolean(ev?.ctrlKey || ev?.metaKey),
+        altKey: Boolean(ev?.altKey),
+      });
     };
 
     const applyViewport = (next: Map2DViewport, debounceMs = 120) => {
@@ -2530,11 +2738,12 @@ export class FitsWorkspace {
       const factor = Math.max(0.5, Math.min(2.0, Math.exp(-rawDy * coeff)));
       const next = zoomMap2DViewportAt(this.viewport, mapRect, x, y, factor, this.getMaxZoom());
       applyViewport(next, 120);
-      updateCursor(x, y, mapRect);
+      updateCursor(x, y, mapRect, ev);
     };
 
     const onPointerDown = (ev: PointerEvent) => {
       if (!this.currentMap) return;
+      if (ev.defaultPrevented || this.inspector.isInteractingWithRegion()) return;
       const { rect, x, y } = getLocalPos(ev);
       if (rect.width <= 0 || rect.height <= 0) return;
       const mapRect = this.computeMapRect(rect.width, rect.height);
@@ -2559,7 +2768,8 @@ export class FitsWorkspace {
         mousePanId = ev.pointerId;
         mousePanPrev = { x, y };
         canvas.setPointerCapture?.(ev.pointerId);
-        updateCursor(x, y, mapRect);
+        lockGlobalCursor('grabbing');
+        updateCursor(x, y, mapRect, ev);
         if (ev.button === 1) ev.preventDefault();
       }
     };
@@ -2595,7 +2805,7 @@ export class FitsWorkspace {
         applyViewport(next, 120);
         return;
       }
-      updateCursor(x, y, mapRect);
+      updateCursor(x, y, mapRect, ev);
     };
 
     const endPointer = (ev: PointerEvent) => {
@@ -2609,11 +2819,12 @@ export class FitsWorkspace {
       if (mousePanId === ev.pointerId) {
         mousePanId = null;
         mousePanPrev = null;
+        lockGlobalCursor(null);
         const { rect, x, y } = getLocalPos(ev);
         if (rect.width > 0 && rect.height > 0) {
-          updateCursor(x, y, this.computeMapRect(rect.width, rect.height));
+          updateCursor(x, y, this.computeMapRect(rect.width, rect.height), ev);
         } else {
-          canvas.style.cursor = '';
+          this.syncCanvasCursor();
         }
       }
     };
@@ -2629,6 +2840,7 @@ export class FitsWorkspace {
       this.resetViewport(true);
     };
 
+    this.syncCanvasCursor();
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
@@ -2637,6 +2849,7 @@ export class FitsWorkspace {
     canvas.addEventListener('dblclick', onDblClick);
 
     return () => {
+      lockGlobalCursor(null);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
@@ -4444,6 +4657,7 @@ export class FitsWorkspace {
   }
 
   redrawCanvas(): void {
+    this.syncBodyRailState();
     const desc = this.getDisplayMap();
     if (!desc) {
       if (this.noMapText) this.drawNoMap(this.noMapText);
