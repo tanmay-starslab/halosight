@@ -9,6 +9,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitCsv,
@@ -955,20 +956,20 @@ export class GalapyToolkitModal {
             <p class="gp-tk-subtitle">UV-to-radio galaxy SED synthesis with two-component Charlot &amp; Fall dust attenuation, energy-balanced MBB + PAH re-emission, and radio continuum</p>
           </div></div>
           <div class="gp-tk-header-actions">
-            <button type="button" class="gp-tk-btn" data-action="install-env" hidden data-tooltip="Install Python galapy-fit package via HaloSight backend installer">Install galapy</button>
-            <button type="button" class="gp-tk-btn" data-action="run-upstream" hidden data-tooltip="Execute real upstream GalaPy Python SED fitting">Run Upstream</button>
+            <button type="button" class="gp-tk-btn" data-action="install-env" data-cursor="pointer" hidden data-tooltip="Install Python galapy-fit package via HaloSight backend installer">Install galapy</button>
+            <button type="button" class="gp-tk-btn" data-action="run-upstream" data-cursor="pointer" hidden data-tooltip="Execute real upstream GalaPy Python SED fitting">Run Upstream</button>
             ${
               this.options.onRunUpstream
-                ? `<button type="button" class="gp-tk-btn" data-action="sed-lab" data-tooltip="Hand off photometry and redshift to the Upstream SED Workbench">SED Lab</button>`
+                ? `<button type="button" class="gp-tk-btn" data-action="sed-lab" data-cursor="pointer" data-tooltip="Hand off photometry and redshift to the Upstream SED Workbench">SED Lab</button>`
                 : ''
             }
             ${
               this.options.onPopOut
-                ? `<button type="button" class="gp-tk-btn" data-action="popout" data-tooltip="Open GalaPy Studio in a dedicated window">Pop Out</button>`
+                ? `<button type="button" class="gp-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open GalaPy Studio in a dedicated window">Pop Out</button>`
                 : ''
             }
-            <button type="button" class="gp-tk-btn gp-tk-btn-primary" data-action="run" data-tooltip="Recompute panchromatic SED with current parameters">Run SED</button>
-            <button type="button" class="gp-tk-btn" data-action="close" aria-label="Close GalaPy Studio" data-tooltip="Close modal (Esc)">Close</button>
+            <button type="button" class="gp-tk-btn gp-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute panchromatic SED with current parameters">Run SED</button>
+            <button type="button" class="gp-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close GalaPy Studio" data-tooltip="Close modal (Esc)">Close</button>
           </div>
         </header>
 
@@ -977,7 +978,7 @@ export class GalapyToolkitModal {
             <div class="gp-tk-section">
               <h3 class="gp-tk-section-title">Astrophysical Preset</h3>
               <div class="gp-tk-field">
-                <select class="gp-tk-select" data-input="preset_id" aria-label="Astrophysical preset">
+                <select class="gp-tk-select" data-input="preset_id" data-cursor="pointer" aria-label="Astrophysical preset">
                   <option value="highz_dsfg">High-z Dusty Star-Forming Galaxy (z = 2.5)</option>
                   <option value="local_starburst">Local Starburst (M82-like, z = 0.01)</option>
                   <option value="mw_spiral">Milky Way Main-Sequence Spiral (z = 0.05)</option>
@@ -991,7 +992,7 @@ export class GalapyToolkitModal {
               <h3 class="gp-tk-section-title">Star Formation History</h3>
               <div class="gp-tk-field">
                 <label class="gp-tk-field-row" for="gp-sfh-kind"><span>SFH Model</span></label>
-                <select id="gp-sfh-kind" class="gp-tk-select" data-input="sfh_kind">
+                <select id="gp-sfh-kind" class="gp-tk-select" data-input="sfh_kind" data-cursor="pointer">
                   <option value="in_situ">In-Situ (Lapi / Pantoni)</option>
                   <option value="delayed_exponential">Delayed Exponential</option>
                   <option value="log_normal">Log-Normal</option>
@@ -1082,11 +1083,11 @@ export class GalapyToolkitModal {
                 <div class="gp-tk-field-row"><span>FIR-Radio &Delta;q_IR</span><span class="gp-tk-val" data-val="q_ir_offset">0.00</span></div>
                 <input class="gp-tk-range" type="range" min="-1.0" max="1.0" step="0.05" data-input="q_ir_offset" aria-label="Offset to FIR-radio correlation q_IR" />
               </div>
-              <label class="gp-tk-check">
+              <label class="gp-tk-check" data-cursor="pointer">
                 <input type="checkbox" data-input="include_radio" checked />
                 <span>Include Free-Free &amp; Synchrotron Radio</span>
               </label>
-              <label class="gp-tk-check">
+              <label class="gp-tk-check" data-cursor="pointer">
                 <input type="checkbox" data-input="include_igm" checked />
                 <span>Include Madau IGM Ly&alpha; Attenuation</span>
               </label>
@@ -1096,34 +1097,34 @@ export class GalapyToolkitModal {
               <h3 class="gp-tk-section-title">User Photometry / SED Data</h3>
               <input id="gp-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" hidden aria-label="Upload user photometry or spectrum file" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="gp-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
-                <button type="button" class="gp-tk-btn" data-action="clear-upload" hidden>Clear</button>
+                <button type="button" class="gp-tk-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="gp-tk-btn" data-action="clear-upload" data-cursor="pointer" hidden>Clear</button>
               </div>
               <div class="gp-tk-hint" data-slot="upload-status">No user dataset loaded</div>
             </div>
           </aside>
 
           <section class="gp-tk-main">
-            <div class="gp-tk-kpis" data-slot="kpis"></div>
+            <div class="gp-tk-kpis" data-slot="kpis">${this.buildKpisSkeletonHtml()}</div>
 
             <div class="gp-tk-tabs">
               <div class="gp-tk-tablist" role="tablist" aria-label="GalaPy output views">
-                <button type="button" id="gp-tk-tab-sed" class="gp-tk-tab" role="tab" tabindex="0" data-tab="sed" aria-controls="gp-tk-tabpanel" aria-selected="true">Panchromatic SED</button>
-                <button type="button" id="gp-tk-tab-sfh" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="sfh" aria-controls="gp-tk-tabpanel" aria-selected="false">SFH &amp; Energy Balance</button>
-                <button type="button" id="gp-tk-tab-photometry" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="photometry" aria-controls="gp-tk-tabpanel" aria-selected="false">Photometry (25 Bands)</button>
-                <button type="button" id="gp-tk-tab-export" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="export" aria-controls="gp-tk-tabpanel" aria-selected="false">Python &amp; BibTeX</button>
+                <button type="button" id="gp-tk-tab-sed" class="gp-tk-tab" role="tab" tabindex="0" data-tab="sed" data-cursor="pointer" aria-controls="gp-tk-tabpanel" aria-selected="true">Panchromatic SED</button>
+                <button type="button" id="gp-tk-tab-sfh" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="sfh" data-cursor="pointer" aria-controls="gp-tk-tabpanel" aria-selected="false">SFH &amp; Energy Balance</button>
+                <button type="button" id="gp-tk-tab-photometry" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="photometry" data-cursor="pointer" aria-controls="gp-tk-tabpanel" aria-selected="false">Photometry (25 Bands)</button>
+                <button type="button" id="gp-tk-tab-export" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="export" data-cursor="pointer" aria-controls="gp-tk-tabpanel" aria-selected="false">Python &amp; BibTeX</button>
               </div>
               <div class="gp-tk-header-actions">
-                <button type="button" class="gp-tk-btn" data-action="toggle-sed-mode" data-tooltip="Switch between observed flux density (mJy) and rest-frame luminosity">Observed F&nu; (mJy)</button>
-                <button type="button" class="gp-tk-btn" data-action="export-csv" data-tooltip="Download 25-band broadband photometry as CSV">CSV</button>
-                <button type="button" class="gp-tk-btn" data-action="export-json" data-tooltip="Download full GalaPy SED result as JSON">JSON</button>
-                <button type="button" class="gp-tk-btn" data-action="export-py" data-tooltip="Download canonical run_galapy.py script">run_galapy.py</button>
+                <button type="button" class="gp-tk-btn" data-action="toggle-sed-mode" data-cursor="pointer" data-tooltip="Switch between observed flux density (mJy) and rest-frame luminosity">Observed F&nu; (mJy)</button>
+                <button type="button" class="gp-tk-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Download 25-band broadband photometry as CSV">CSV</button>
+                <button type="button" class="gp-tk-btn" data-action="export-json" data-cursor="pointer" data-tooltip="Download full GalaPy SED result as JSON">JSON</button>
+                <button type="button" class="gp-tk-btn" data-action="export-py" data-cursor="pointer" data-tooltip="Download canonical run_galapy.py script">run_galapy.py</button>
               </div>
             </div>
 
             <div class="gp-tk-error-banner" data-slot="error-banner" role="alert" aria-live="assertive" hidden></div>
 
-            <div id="gp-tk-tabpanel" class="gp-tk-panel-wrap" data-slot="panel" role="tabpanel" aria-labelledby="gp-tk-tab-sed"></div>
+            <div id="gp-tk-tabpanel" class="gp-tk-panel-wrap" data-slot="panel" role="tabpanel" aria-labelledby="gp-tk-tab-sed">${this.buildPanelSkeletonHtml()}</div>
 
             <footer class="gp-tk-status-bar">
               <span data-slot="status-text" role="status" aria-live="polite">Ready</span>
@@ -1617,6 +1618,23 @@ export class GalapyToolkitModal {
     }
   }
 
+  private buildKpisSkeletonHtml(): string {
+    return renderSkeletonLines({
+      label: 'Loading GalaPy SED summary metrics',
+      widths: [58, 76, 64],
+    });
+  }
+
+  private buildPanelSkeletonHtml(): string {
+    return renderSkeletonCardStack({
+      label: 'Synthesizing GalaPy panchromatic SED',
+      cards: [
+        { titleWidth: 48, lineWidths: [84, 62] },
+        { titleWidth: 40, lineWidths: [76, 54] },
+      ],
+    });
+  }
+
   private async runModel(): Promise<void> {
     this.runController?.abort();
     const controller = new AbortController();
@@ -1625,6 +1643,12 @@ export class GalapyToolkitModal {
 
     const statusEl = this.backdrop.querySelector<HTMLElement>('[data-slot="status-text"]');
     if (statusEl) statusEl.textContent = 'Synthesizing panchromatic UV-to-radio SED...';
+    if (!this.result) {
+      const kpisEl = this.backdrop.querySelector<HTMLElement>('[data-slot="kpis"]');
+      if (kpisEl) kpisEl.innerHTML = this.buildKpisSkeletonHtml();
+      const panelEl = this.backdrop.querySelector<HTMLElement>('[data-slot="panel"]');
+      if (panelEl) panelEl.innerHTML = this.buildPanelSkeletonHtml();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/galapy/run`, {
@@ -1688,7 +1712,7 @@ export class GalapyToolkitModal {
     if (!panel || !this.result) return;
 
     if (this.activeTab === 'sed') {
-      panel.innerHTML = `<div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sed" aria-label="Galapy SED plot"></canvas></div>`;
+      panel.innerHTML = `<div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sed" data-cursor="crosshair" aria-label="Galapy SED plot"></canvas></div>`;
       const canvas = panel.querySelector<HTMLCanvasElement>('[data-canvas="sed"]');
       const box = panel.querySelector<HTMLElement>('.gp-tk-canvas-box');
       if (canvas && box) {
@@ -1719,7 +1743,7 @@ export class GalapyToolkitModal {
             <span class="gp-tk-subtitle">T_BC,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_bc_eff_k, 1))} K | T_ISM,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_ism_eff_k, 1))} K | MW Age = ${escapeHtml(fmtGalapyFinite(s.mass_weighted_age_gyr, 2))} Gyr</span>
           </div>
         </div>
-        <div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sfh" aria-label="Galapy star formation history plot"></canvas></div>
+        <div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sfh" data-cursor="crosshair" aria-label="Galapy star formation history plot"></canvas></div>
       `;
       const canvas = panel.querySelector<HTMLCanvasElement>('[data-canvas="sfh"]');
       const box = panel.querySelector<HTMLElement>('.gp-tk-canvas-box');

@@ -11,6 +11,8 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { lockGlobalCursor, setElementCursor } from '../lib/cursorState';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type LensingPhaseModalTab = 'lensing' | 'phase-space';
 export type LensingPresetId = 'cluster_macs_nfw' | 'galaxy_sie_lens' | 'active';
 export type LensingLayerId = 'lensed_arc' | 'kappa' | 'gamma' | 'mu';
@@ -318,6 +320,8 @@ function ensureStyles(): void {
     .lp-seg-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
+      min-width: 24px;
       padding: 3px 9px;
       border-radius: 5px;
       color: var(--text-secondary);
@@ -325,6 +329,9 @@ function ensureStyles(): void {
       cursor: pointer;
       border: 1px solid transparent;
       background: transparent;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
     }
     .lp-seg-btn:hover {
@@ -346,6 +353,8 @@ function ensureStyles(): void {
     .lp-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
+      min-width: 24px;
       padding: 4px 8px;
       border-radius: 6px;
       border: 1px solid var(--border-hairline);
@@ -353,6 +362,7 @@ function ensureStyles(): void {
       color: var(--text-secondary);
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 4px;
       white-space: nowrap;
       cursor: pointer;
@@ -373,7 +383,9 @@ function ensureStyles(): void {
     }
     .lp-btn-xs {
       font-size: 10px;
-      padding: 2px 6px;
+      min-height: 24px;
+      min-width: 24px;
+      padding: 2px 7px;
       border-radius: 5px;
     }
     .lp-subbar {
@@ -598,9 +610,6 @@ function ensureStyles(): void {
       display: block;
       width: 100%;
       height: 100%;
-    }
-    .lp-canvas.is-draggable {
-      cursor: crosshair;
     }
     .lp-kpi-k .cgs-math,
     .lp-panel-title .cgs-math,
@@ -854,7 +863,10 @@ export class LensingPhaseSpaceModal {
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
     this.openState = false;
-    this.draggingSource = false;
+    if (this.draggingSource) {
+      this.draggingSource = false;
+      lockGlobalCursor(null);
+    }
     this.el.classList.remove('open');
     if (!options.silent) {
       uisfx.play('popover-close');
@@ -864,6 +876,10 @@ export class LensingPhaseSpaceModal {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.draggingSource) {
+      this.draggingSource = false;
+      lockGlobalCursor(null);
+    }
     this._unbindRovingTablists();
     this.abortPendingRequests();
     if (this.lensDebounceTimer !== null) {
@@ -893,17 +909,24 @@ export class LensingPhaseSpaceModal {
           </div>
           <div class="lp-header-right">
             <div class="lp-seg" role="tablist" aria-label="Lab Tabs">
-              <button class="lp-seg-btn active" role="tab" tabindex="0" data-tab="lensing">Gravitational Lensing</button>
-              <button class="lp-seg-btn" role="tab" tabindex="-1" data-tab="phase-space">Cluster Phase-Space (Rhee+17)</button>
+              <button class="lp-seg-btn active" role="tab" tabindex="0" data-tab="lensing" data-cursor="pointer">Gravitational Lensing</button>
+              <button class="lp-seg-btn" role="tab" tabindex="-1" data-tab="phase-space" data-cursor="pointer">Cluster Phase-Space (Rhee+17)</button>
             </div>
-            <button class="lp-btn" data-action="close" data-tooltip="Close (Esc)" aria-label="Close modal">
+            <button class="lp-btn" data-action="close" data-cursor="pointer" data-tooltip="Close (Esc)" aria-label="Close modal">
               ${iconSvg('close', 13)}
             </button>
           </div>
         </div>
         <div class="lp-subbar" data-slot="subbar"></div>
         <div class="lp-body" data-slot="body">
-          <div class="lp-status-banner" role="status" aria-live="polite">Computing gravitational lensing maps...</div>
+          ${renderSkeletonCardStack({
+            label: 'Computing gravitational lensing maps',
+            cards: [
+              { titleWidth: 46, lineWidths: [82, 60] },
+              { titleWidth: 54, lineWidths: [78, 66] },
+              { titleWidth: 40, lineWidths: [72, 52] },
+            ],
+          })}
         </div>
       </div>
     `;
@@ -944,9 +967,9 @@ export class LensingPhaseSpaceModal {
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Lens preset">
-            <button class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" data-lens-preset="cluster_macs_nfw">TNG-Cluster Strong Lens</button>
-            <button class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" data-lens-preset="galaxy_sie_lens">SIE Galaxy Lens</button>
-            <button class="lp-seg-btn ${this.lensingPreset === 'active' ? 'active' : ''}" data-lens-preset="active">Active Snapshot</button>
+            <button class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" data-lens-preset="cluster_macs_nfw" data-cursor="pointer">TNG-Cluster Strong Lens</button>
+            <button class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" data-lens-preset="galaxy_sie_lens" data-cursor="pointer">SIE Galaxy Lens</button>
+            <button class="lp-seg-btn ${this.lensingPreset === 'active' ? 'active' : ''}" data-lens-preset="active" data-cursor="pointer">Active Snapshot</button>
           </div>
           <label class="lp-slider-group">
             <span>${formatMathHtml('$z_l$')}</span>
@@ -959,20 +982,20 @@ export class LensingPhaseSpaceModal {
             <span class="lp-mono-val" data-val="zs">${this.zSource.toFixed(2)}</span>
           </label>
           <div class="lp-seg" role="group" aria-label="Lensing map layer">
-            <button class="lp-seg-btn ${this.mapLayer === 'lensed_arc' ? 'active' : ''}" data-layer="lensed_arc">Mock JWST Arcs</button>
-            <button class="lp-seg-btn ${this.mapLayer === 'kappa' ? 'active' : ''}" data-layer="kappa">${formatMathHtml('Convergence $\\kappa$')}</button>
-            <button class="lp-seg-btn ${this.mapLayer === 'gamma' ? 'active' : ''}" data-layer="gamma">${formatMathHtml('Shear $|\\gamma|$')}</button>
-            <button class="lp-seg-btn ${this.mapLayer === 'mu' ? 'active' : ''}" data-layer="mu">${formatMathHtml('Mag $|\\mu|$')}</button>
+            <button class="lp-seg-btn ${this.mapLayer === 'lensed_arc' ? 'active' : ''}" data-layer="lensed_arc" data-cursor="pointer">Mock JWST Arcs</button>
+            <button class="lp-seg-btn ${this.mapLayer === 'kappa' ? 'active' : ''}" data-layer="kappa" data-cursor="pointer">${formatMathHtml('Convergence $\\kappa$')}</button>
+            <button class="lp-seg-btn ${this.mapLayer === 'gamma' ? 'active' : ''}" data-layer="gamma" data-cursor="pointer">${formatMathHtml('Shear $|\\gamma|$')}</button>
+            <button class="lp-seg-btn ${this.mapLayer === 'mu' ? 'active' : ''}" data-layer="mu" data-cursor="pointer">${formatMathHtml('Mag $|\\mu|$')}</button>
           </div>
-          <label class="lp-check-lbl">
+          <label class="lp-check-lbl" data-cursor="pointer">
             <input type="checkbox" data-toggle="crit" ${this.showCriticalCurves ? 'checked' : ''} />
             <span>Critical Curves</span>
           </label>
         </div>
         <div class="lp-controls-row">
-          <button class="lp-btn" data-export="lensing-fits">${iconSvg('download', 12)}<span>FITS</span></button>
-          <button class="lp-btn" data-export="lensing-csv">${iconSvg('download', 12)}<span>CSV</span></button>
-          <button class="lp-btn" data-export="lensing-latex"><span>ApJ LaTeX</span></button>
+          <button class="lp-btn" data-export="lensing-fits" data-cursor="pointer">${iconSvg('download', 12)}<span>FITS</span></button>
+          <button class="lp-btn" data-export="lensing-csv" data-cursor="pointer">${iconSvg('download', 12)}<span>CSV</span></button>
+          <button class="lp-btn" data-export="lensing-latex" data-cursor="pointer"><span>ApJ LaTeX</span></button>
         </div>
       `;
 
@@ -1068,22 +1091,22 @@ export class LensingPhaseSpaceModal {
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Cluster dataset">
-            <button class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" data-ps-preset="tng_cluster">TNG-Cluster Halo</button>
-            <button class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" data-ps-preset="virgo_group">Virgo-like Group</button>
-            <button class="lp-seg-btn ${this.phasePreset === 'session_catalog' ? 'active' : ''}" data-ps-preset="session_catalog">Session Catalog</button>
+            <button class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" data-ps-preset="tng_cluster" data-cursor="pointer">TNG-Cluster Halo</button>
+            <button class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" data-ps-preset="virgo_group" data-cursor="pointer">Virgo-like Group</button>
+            <button class="lp-seg-btn ${this.phasePreset === 'session_catalog' ? 'active' : ''}" data-ps-preset="session_catalog" data-cursor="pointer">Session Catalog</button>
           </div>
-          <label class="lp-check-lbl">
+          <label class="lp-check-lbl" data-cursor="pointer">
             <input type="checkbox" data-toggle="zones" ${this.showRheeZones ? 'checked' : ''} />
             <span>Rhee+17 Zones A-E</span>
           </label>
-          <label class="lp-check-lbl">
+          <label class="lp-check-lbl" data-cursor="pointer">
             <input type="checkbox" data-toggle="caustic" ${this.showCaustic ? 'checked' : ''} />
             <span>Escape Caustic</span>
           </label>
         </div>
         <div class="lp-controls-row">
-          <button class="lp-btn" data-export="ps-csv">${iconSvg('download', 12)}<span>CSV</span></button>
-          <button class="lp-btn" data-export="ps-latex"><span>ApJ LaTeX</span></button>
+          <button class="lp-btn" data-export="ps-csv" data-cursor="pointer">${iconSvg('download', 12)}<span>CSV</span></button>
+          <button class="lp-btn" data-export="ps-latex" data-cursor="pointer"><span>ApJ LaTeX</span></button>
         </div>
       `;
 
@@ -1153,7 +1176,14 @@ export class LensingPhaseSpaceModal {
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.lensingData) {
-      this.bodyEl.innerHTML = `<div class="lp-status-banner" role="status" aria-live="polite">Solving 2D FFT gravitational lensing potential and ray-tracing arcs...</div>`;
+      this.bodyEl.innerHTML = renderSkeletonCardStack({
+        label: 'Solving 2D FFT gravitational lensing potential and ray-tracing arcs',
+        cards: [
+          { titleWidth: 48, lineWidths: [84, 62] },
+          { titleWidth: 54, lineWidths: [76, 64] },
+          { titleWidth: 42, lineWidths: [70, 50] },
+        ],
+      });
     }
     try {
       const resp = await fetch(`${API_BASE}/api/lensing/analyze`, {
@@ -1235,7 +1265,14 @@ export class LensingPhaseSpaceModal {
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.phaseData) {
-      this.bodyEl.innerHTML = `<div class="lp-status-banner" role="status" aria-live="polite">Projecting cluster satellites into Rhee+17 phase space...</div>`;
+      this.bodyEl.innerHTML = renderSkeletonCardStack({
+        label: 'Projecting cluster satellites into Rhee+17 phase space',
+        cards: [
+          { titleWidth: 50, lineWidths: [82, 60] },
+          { titleWidth: 44, lineWidths: [76, 58] },
+          { titleWidth: 56, lineWidths: [72, 48] },
+        ],
+      });
     }
     try {
       const resp = await fetch(`${API_BASE}/api/phase-space/analyze`, {
@@ -1311,13 +1348,13 @@ export class LensingPhaseSpaceModal {
           <div class="lp-panel-head">
             <span class="lp-panel-title">${formatMathHtml('2D Lensing Sky Plane ($\\kappa, |\\gamma|, |\\mu|$ & Mock JWST Arcs)')}</span>
             <div class="lp-controls-row">
-              <button class="lp-btn lp-btn-xs" data-src-jump="ring" data-tooltip="Center source for Einstein ring">Ring (0,0)</button>
-              <button class="lp-btn lp-btn-xs" data-src-jump="arc" data-tooltip="Place near tangential caustic for giant arc">Giant Arc</button>
-              <button class="lp-btn lp-btn-xs" data-src-jump="quad" data-tooltip="Place inside diamond caustic for quad image">Quad</button>
+              <button class="lp-btn lp-btn-xs" data-src-jump="ring" data-cursor="pointer" data-tooltip="Center source for Einstein ring">Ring (0,0)</button>
+              <button class="lp-btn lp-btn-xs" data-src-jump="arc" data-cursor="pointer" data-tooltip="Place near tangential caustic for giant arc">Giant Arc</button>
+              <button class="lp-btn lp-btn-xs" data-src-jump="quad" data-cursor="pointer" data-tooltip="Place inside diamond caustic for quad image">Quad</button>
             </div>
           </div>
           <div class="lp-canvas-wrap">
-            <canvas role="img" class="lp-canvas is-draggable" data-canvas="lensing-map" aria-label="Lensing Phase Space lensing 2D spatial map plot"></canvas>
+            <canvas role="img" class="lp-canvas is-draggable" data-canvas="lensing-map" data-cursor="crosshair" aria-label="Lensing Phase Space lensing 2D spatial map plot"></canvas>
             <div class="lp-drag-hint">Click &amp; drag gold crosshair to move background source across caustic</div>
           </div>
         </div>
@@ -1327,7 +1364,7 @@ export class LensingPhaseSpaceModal {
             <span class="lp-panel-meta">${formatMathHtml(`$\\log_{10} M_{200c} = ${safeLog10Fixed(d.m200c_msun, 2)}$ | $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</span>
           </div>
           <div class="lp-canvas-wrap">
-            <canvas role="img" class="lp-canvas" data-canvas="delta-sigma" aria-label="Lensing Phase Space delta sigma plot"></canvas>
+            <canvas role="img" class="lp-canvas" data-canvas="delta-sigma" data-cursor="crosshair" aria-label="Lensing Phase Space delta sigma plot"></canvas>
           </div>
         </div>
       </div>
@@ -1382,6 +1419,8 @@ export class LensingPhaseSpaceModal {
       const pt = pointerToArcsec(ev);
       if (!pt) return;
       this.draggingSource = true;
+      setElementCursor(canvas, 'grabbing');
+      lockGlobalCursor('grabbing');
       canvas.setPointerCapture(ev.pointerId);
       this.triggerRaytrace(pt[0], pt[1]);
     });
@@ -1396,6 +1435,8 @@ export class LensingPhaseSpaceModal {
     const stopDrag = (ev: PointerEvent) => {
       if (!this.draggingSource) return;
       this.draggingSource = false;
+      setElementCursor(canvas, 'crosshair');
+      lockGlobalCursor(null);
       if (canvas.hasPointerCapture(ev.pointerId)) {
         canvas.releasePointerCapture(ev.pointerId);
       }
@@ -1537,7 +1578,7 @@ export class LensingPhaseSpaceModal {
             <span class="lp-panel-meta">Rhee+17 Zones A-E | Oman+13 Caustic</span>
           </div>
           <div class="lp-canvas-wrap">
-            <canvas role="img" class="lp-canvas" data-canvas="phase-space" aria-label="Lensing Phase Space phase diagram space plot"></canvas>
+            <canvas role="img" class="lp-canvas" data-canvas="phase-space" data-cursor="crosshair" aria-label="Lensing Phase Space phase diagram space plot"></canvas>
             <div class="lp-hover-badge" data-slot="ps-hover"></div>
           </div>
         </div>
@@ -1548,7 +1589,7 @@ export class LensingPhaseSpaceModal {
               <span class="lp-panel-meta">68% Wilson CI</span>
             </div>
             <div class="lp-canvas-wrap">
-              <canvas role="img" class="lp-canvas" data-canvas="zone-bars" aria-label="Lensing Phase Space zone bars plot"></canvas>
+              <canvas role="img" class="lp-canvas" data-canvas="zone-bars" data-cursor="crosshair" aria-label="Lensing Phase Space zone bars plot"></canvas>
             </div>
           </div>
           <div class="lp-table-wrap">
@@ -1606,6 +1647,7 @@ export class LensingPhaseSpaceModal {
       }
       if (best !== this.hoveredSat) {
         this.hoveredSat = best;
+        setElementCursor(canvas, best ? 'pointer' : 'crosshair');
         if (best) {
           badge.style.display = 'block';
           badge.textContent = `Subhalo #${best.id} | Zone ${best.zone_code} | r/R200=${best.r_over_r200.toFixed(2)} | |v|/sv=${best.abs_v_over_sigma.toFixed(2)} | t_infall=${best.t_infall_gyr.toFixed(1)} Gyr | ${best.is_quenched ? 'Quenched' : 'Star-Forming'}`;
@@ -1617,6 +1659,7 @@ export class LensingPhaseSpaceModal {
     });
 
     canvas.addEventListener('pointerleave', () => {
+      setElementCursor(canvas, 'crosshair');
       if (this.hoveredSat) {
         this.hoveredSat = null;
         badge.style.display = 'none';
