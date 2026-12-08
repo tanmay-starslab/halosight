@@ -814,7 +814,11 @@ pub fn compute_synchrotron_maps(
     let pix_area_kpc2 = pix_kpc * pix_kpc;
     let inv_pix_area_kpc2 = 1.0 / pix_area_kpc2;
 
-    let z = snapshot.meta.redshift.max(0.0);
+    let z = if snapshot.meta.redshift.is_finite() {
+        snapshot.meta.redshift.max(0.0)
+    } else {
+        0.0
+    };
     let one_plus_z = 1.0 + z;
     let d_a_mpc = distance_mpc / (one_plus_z * one_plus_z);
 
@@ -894,8 +898,16 @@ pub fn compute_synchrotron_maps(
             let x_sky = dx * right[0] + dy * right[1] + dz * right[2];
             let y_sky = dx * up[0] + dy * up[1] + dz * up[2];
             let los_kpc = dx * los[0] + dy * los[1] + dz * los[2];
+            if !x_sky.is_finite() || !y_sky.is_finite() || !los_kpc.is_finite() {
+                return None;
+            }
 
-            let hsml = (snapshot.hsml_kpc[i] as f64).max(0.25 * pix_kpc);
+            let hsml_raw = snapshot.hsml_kpc[i] as f64;
+            let hsml = if hsml_raw.is_finite() {
+                hsml_raw.max(0.25 * pix_kpc)
+            } else {
+                0.25 * pix_kpc
+            };
             // Standard M4 cubic-spline compact support radius is 2*h (giving smooth partition of unity)
             let r_kpc = (2.0 * hsml).max(0.75 * pix_kpc);
             if x_sky + r_kpc < -half_ext
@@ -909,7 +921,7 @@ pub fn compute_synchrotron_maps(
             let [bx, by, bz] = snapshot.b_field_ug(i);
             let b_sq_ug = bx * bx + by * by + bz * bz;
             let ne = snapshot.electron_density(i);
-            if b_sq_ug <= 1.0e-24 && ne <= 1.0e-12 {
+            if !b_sq_ug.is_finite() || !ne.is_finite() || (b_sq_ug <= 1.0e-24 && ne <= 1.0e-12) {
                 return None;
             }
 
@@ -964,7 +976,10 @@ pub fn compute_synchrotron_maps(
             // Observed Faraday Rotation Measure scales as RM_obs = RM_rest / (1 + z)^2.
             let drm_rad_m2 = drm_scale * ne * b_par * dl_kpc;
 
-            if di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15 {
+            if !di_1400_cgs.is_finite()
+                || !drm_rad_m2.is_finite()
+                || (di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15)
+            {
                 return None;
             }
 
@@ -1632,7 +1647,12 @@ pub fn compute_hi21cm_profile(
                 return None;
             }
             let v_los = vx * n_los[0] + vy * n_los[1] + vz * n_los[2];
-            let temp = (snapshot.temp_k[i] as f64).clamp(50.0, 1.0e7);
+            let temp_raw = snapshot.temp_k[i] as f64;
+            let temp = if temp_raw.is_finite() {
+                temp_raw.clamp(50.0, 1.0e7)
+            } else {
+                1.0e4
+            };
             let sigma_v = (KB_OVER_MP_KMS2_PER_K * temp + sigma_turb2).sqrt().max(0.5 * dv);
             Some(HiCell { m_hi, v_los, sigma_v })
         })
@@ -1733,7 +1753,12 @@ pub fn compute_hi21cm_profile(
 
     // Exact cosmological conversion (Meyer et al. 2017):
     // M_HI = (2.356e5 / (1 + z)) * D_L_Mpc^2 * \int S_nu(v) dv
-    let one_plus_z = 1.0 + snapshot.meta.redshift.max(0.0);
+    let one_plus_z = 1.0
+        + if snapshot.meta.redshift.is_finite() {
+            snapshot.meta.redshift.max(0.0)
+        } else {
+            0.0
+        };
     let mass_to_jy_kms = one_plus_z / (HI21CM_MASS_COEFF * distance_mpc * distance_mpc);
     let mass_to_jy_per_bin = mass_to_jy_kms * inv_dv;
     let mut flux_mjy = Vec::with_capacity(n_bins);
@@ -2059,7 +2084,7 @@ pub fn generate_demo_radio_disk(num_cells: usize) -> GasSnapshot {
     let mut raw_hi_weights = Vec::with_capacity(n_disk);
     let mut raw_hi_sum = 0.0_f64;
 
-    let exp_rmax_cdf = 1.0 - (-26.0 / r_scale).exp();
+    let exp_rmax_cdf = -(-26.0 / r_scale).exp_m1();
     for i in 0..n_disk {
         // Exponential radial sampling out to R_max = 26 kpc: r = -R_d ln(1 - u * (1 - exp(-R_max/R_d)))
         let u = rng.next_f64();

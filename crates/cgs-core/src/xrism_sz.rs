@@ -580,6 +580,12 @@ pub struct XrismBenchmarksBundle {
 
 /// Lanczos approximation to `ln(Gamma(z))` for `z > 0`, accurate to ~1e-13.
 pub fn ln_gamma(z: f64) -> f64 {
+    if z.is_infinite() && z.is_sign_positive() {
+        return f64::INFINITY;
+    }
+    if !z.is_finite() || z <= 0.0 {
+        return f64::NAN;
+    }
     const COEFFS: [f64; 9] = [
         0.999_999_999_999_809_9,
         676.520_368_121_885_1,
@@ -645,7 +651,8 @@ pub fn tsz_dimensionless_frequency(nu_ghz: f64) -> f64 {
     if !nu_ghz.is_finite() || nu_ghz <= 0.0 {
         return 0.0;
     }
-    (XRISM_H_PLANCK_CGS * (nu_ghz * 1.0e9)) / (XRISM_K_BOLTZ_CGS * XRISM_T_CMB_K)
+    const NU_GHZ_TO_X: f64 = (XRISM_H_PLANCK_CGS * 1.0e9) / (XRISM_K_BOLTZ_CGS * XRISM_T_CMB_K);
+    nu_ghz * NU_GHZ_TO_X
 }
 
 /// Non-relativistic thermal Sunyaev-Zel'dovich spectral distortion function
@@ -1046,16 +1053,34 @@ pub fn polytropic_hydrostatic_profile(
     beta: f64,
     polytropic_gamma: f64,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = r_kpc.len();
+    if !ne0_cm3.is_finite()
+        || !kt0_kev.is_finite()
+        || !rc_kpc.is_finite()
+        || !beta.is_finite()
+        || !polytropic_gamma.is_finite()
+        || ne0_cm3 < 0.0
+        || kt0_kev < 0.0
+        || rc_kpc <= 0.0
+    {
+        return (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    }
     const HSE_MASS_COEFF: f64 = -(XRISM_KPC_TO_CM * XRISM_KEV_TO_ERG)
         / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G * XRISM_MSUN_G);
     let inv_rc = 1.0 / rc_kpc;
     let neg_1p5_beta = -1.5 * beta;
     let gam_m1 = polytropic_gamma - 1.0;
     let slope_coeff = -3.0 * beta * polytropic_gamma;
-    let mut ne = Vec::with_capacity(r_kpc.len());
-    let mut kt = Vec::with_capacity(r_kpc.len());
-    let mut m_true = Vec::with_capacity(r_kpc.len());
+    let mut ne = Vec::with_capacity(n);
+    let mut kt = Vec::with_capacity(n);
+    let mut m_true = Vec::with_capacity(n);
     for &r in r_kpc {
+        if !r.is_finite() || r < 0.0 {
+            ne.push(0.0);
+            kt.push(0.0);
+            m_true.push(0.0);
+            continue;
+        }
         let u = r * inv_rc;
         let x2 = u * u;
         let one_plus_x2 = 1.0 + x2;
@@ -1063,11 +1088,21 @@ pub fn polytropic_hydrostatic_profile(
         let n_i = ne0_cm3 * density_factor;
         let t_i = kt0_kev * density_factor.powf(gam_m1);
         // Exact analytic slope: d ln(n_e * T)/d ln r = Gamma * d ln n_e / d ln r = -3 * beta * Gamma * x^2 / (1 + x^2)
-        let slope = slope_coeff * x2 / one_plus_x2;
+        // Guard against Inf/Inf = NaN when x^2 overflows at extreme radii.
+        let x2_frac = if x2.is_finite() {
+            x2 / one_plus_x2
+        } else {
+            1.0
+        };
+        let slope = slope_coeff * x2_frac;
         let m_msun = HSE_MASS_COEFF * r * t_i * slope;
-        ne.push(n_i);
-        kt.push(t_i);
-        m_true.push(m_msun.max(0.0));
+        ne.push(if n_i.is_finite() { n_i } else { 0.0 });
+        kt.push(if t_i.is_finite() { t_i } else { 0.0 });
+        m_true.push(if m_msun.is_finite() {
+            m_msun.max(0.0)
+        } else {
+            0.0
+        });
     }
     (ne, kt, m_true)
 }
@@ -1133,8 +1168,11 @@ impl SplitMix64 {
 /// AtomDB-calibrated CIE line emissivities for Fe XXV (`w, x, y, z`) and Fe XXVI (`Lyα1, Lyα2`)
 /// normalized relative to the Fe XXV `w` peak at $k_B T = 4.5$ keV, $Z_{\rm Fe} = 1\,Z_\odot$.
 pub fn cie_fe_k_emissivities(kt_kev: f64, z_fe_solar: f64) -> [f64; 6] {
+    if !kt_kev.is_finite() || !z_fe_solar.is_finite() || kt_kev <= 0.0 || z_fe_solar <= 0.0 {
+        return [0.0; 6];
+    }
     let t = kt_kev.clamp(0.4, 25.0);
-    let z_fe = z_fe_solar.max(0.0);
+    let z_fe = z_fe_solar;
     let log_t_kev = t.log10();
 
     // Fe XXV He-like CIE ionization fraction + excitation factor:
@@ -1152,7 +1190,7 @@ pub fn cie_fe_k_emissivities(kt_kev: f64, z_fe_solar: f64) -> [f64; 6] {
 
     // Fe XXVI H-like CIE ionization fraction + excitation factor: peaks around kT ~ 10.5 keV
     let d26 = (log_t_kev - 1.02) / 0.28;
-    let fe26_env = (-0.5 * d26 * d26).exp() * (1.0 - (-t / 2.8).exp());
+    let fe26_env = (-0.5 * d26 * d26).exp() * (-(-t / 2.8).exp_m1());
     let e_lya1 = z_fe * fe26_env * 0.86;
     let e_lya2 = z_fe * fe26_env * 0.43; // exact 2:1 fine-structure statistical weight
 
