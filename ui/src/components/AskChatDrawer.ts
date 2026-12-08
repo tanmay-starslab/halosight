@@ -3,7 +3,7 @@ import '../styles/ask-chat-drawer.css';
 import { uisfx } from '../utils/uisfx';
 import { lockGlobalCursor, setElementCursor } from '../lib/cursorState';
 import { ModalFocusTrap, resolveModalOpenerElement } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { formatInlineLatexHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
@@ -3856,6 +3856,19 @@ export class AskChatDrawer {
 
   private focusTrap: ModalFocusTrap | null = null;
 
+  /**
+   * Document-level Escape fallback while the drawer is open (e.g. if focus has not yet entered
+   * the drawer). Checks IME composition BEFORE consuming the event so cancelling an IME
+   * composition never gets swallowed by preventDefault().
+   */
+  private readonly onDocumentKeyDown = (e: KeyboardEvent): void => {
+    if (!this.opened || e.defaultPrevented || e.key !== 'Escape') return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (hasOpenModalOverlay(this.el)) return;
+    consumeEscapeEvent(e);
+    this.close();
+  };
+
   open(): void {
     if (this.opened) {
       this.refreshContextBanner();
@@ -3870,12 +3883,8 @@ export class AskChatDrawer {
     this.el.hidden = false;
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el, {
-      onEscape: (ev) => {
-        if (ev.isComposing || ev.keyCode === 229) return;
-        this.close();
-      },
-    })).activate({ focusFirst: false });
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    document.addEventListener('keydown', this.onDocumentKeyDown);
     uisfx.play('popover-open');
     if (this.apiBase !== null) {
       void this.probeRemoteEndpoint(true);
@@ -3890,6 +3899,7 @@ export class AskChatDrawer {
   close(): void {
     this.activeResizeCleanup?.();
     if (!this.opened) return;
+    document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.opened = false;
     this.activeTurnController?.abort();
@@ -3922,6 +3932,7 @@ export class AskChatDrawer {
 
   destroy(): void {
     this.activeResizeCleanup?.();
+    document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.close();
     this.activeTurnController?.abort();
     this.activeTurnController = null;

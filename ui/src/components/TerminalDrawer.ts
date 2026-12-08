@@ -62,7 +62,8 @@ export interface TerminalDrawerOptions {
 
 export const MAX_TERMINAL_DRAWER_ENTRIES = 50;
 export const TERMINAL_MIN_HEIGHT_PX = 180;
-export const TERMINAL_MAX_HEIGHT_PX = 760;
+/** Matches settingsStore.clampTerminalHeightPx upper bound (520px) so dragged heights persist without snap-back. */
+export const TERMINAL_MAX_HEIGHT_PX = 520;
 
 export function clampTerminalHeightPx(heightPx: number, viewportHeight = 900): number {
   const maxAllowed = Math.max(

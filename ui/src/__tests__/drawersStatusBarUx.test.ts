@@ -28,8 +28,9 @@ describe('Wave 171C: TerminalDrawer ergonomics, resize cursor lock & xterm-safe 
     assert.equal(clampTerminalHeightPx(80, 1000), TERMINAL_MIN_HEIGHT_PX);
     assert.equal(clampTerminalHeightPx(420, 1000), 420);
     assert.equal(clampTerminalHeightPx(1200, 1200), TERMINAL_MAX_HEIGHT_PX);
+    assert.equal(TERMINAL_MAX_HEIGHT_PX, 520, 'Must match settingsStore.clampTerminalHeightPx cap');
     // Respects 78% viewport cap on smaller screens
-    assert.equal(clampTerminalHeightPx(600, 600), Math.round(600 * 0.78));
+    assert.equal(clampTerminalHeightPx(600, 500), Math.round(500 * 0.78));
     // Non-finite values fall back safely
     assert.equal(clampTerminalHeightPx(Number.NaN, 1000), 360);
   });
@@ -139,9 +140,10 @@ describe('Wave 171C: AskChatDrawer ergonomics, col-resize cursor lock & focus re
     assert.match(src, /setElementCursor\(this\.sendBtnEl,\s*'pointer'\)/);
     assert.match(src, /setElementCursor\(this\.sendBtnEl,\s*next \? 'not-allowed' : 'pointer'\)/);
 
-    // Focus restoration & IME-safe Escape via ModalFocusTrap
+    // Focus restoration & IME-safe Escape (checks isComposing BEFORE consumeEscapeEvent)
     assert.match(src, /this\.openerEl = resolveModalOpenerElement\(/);
-    assert.match(src, /new ModalFocusTrap\(this\.el,\s*\{[\s\S]*?onEscape:/);
+    assert.match(src, /private readonly onDocumentKeyDown = \(e: KeyboardEvent\): void =>/);
+    assert.match(src, /if \(e\.isComposing \|\| e\.keyCode === 229\) return;[\s\S]*?consumeEscapeEvent\(e\);/);
     assert.match(src, /this\.openerEl\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
 
     // WCAG 2.2 AA >= 24x24px touch targets on drawer action controls
