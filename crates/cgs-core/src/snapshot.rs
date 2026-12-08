@@ -1338,7 +1338,7 @@ impl GasSnapshot {
             .to_ascii_lowercase();
 
         let mut snap = match ext.as_str() {
-            "cgs-snap" | "bin" => Self::load_cgs1_file(path)?,
+            "cgs-snap" | "cgs1" | "bin" => Self::load_cgs1_file(path)?,
             "npz" => Self::load_npz_file(path)?,
             "hdf5" | "h5" | "athdf" => Self::load_hdf5_via_bridge(path, None)?,
             other => return Err(SnapshotError::UnsupportedExtension(other.to_string())),

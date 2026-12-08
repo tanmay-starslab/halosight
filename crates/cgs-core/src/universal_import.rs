@@ -6016,7 +6016,7 @@ pub fn is_native_snapshot_path(path: &Path) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "cgs-snap" | "npz" | "hdf5" | "h5" | "athdf" => true,
+        "cgs-snap" | "cgs1" | "npz" | "hdf5" | "h5" | "athdf" => true,
         "bin" => is_cgs1_bin_file(path),
         "txt" => {
             is_ramses_info_filename(path)
