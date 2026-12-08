@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type MsaexpGrating =
   | 'prism_clear'
   | 'g140m_f100lp'
@@ -367,6 +368,8 @@ function ensureStyles(): void {
 }
 .msaexp-btn {
   padding: 6px 12px;
+  min-height: 24px;
+  min-width: 24px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle, rgba(148, 175, 220, 0.32));
   background: var(--bg-surface, rgba(25, 36, 58, 0.9));
@@ -420,6 +423,8 @@ function ensureStyles(): void {
 }
 .msaexp-preset-btn {
   padding: 5px 9px;
+  min-height: 24px;
+  min-width: 24px;
   border-radius: 7px;
   font-size: 11px;
   font-weight: 600;
@@ -449,6 +454,7 @@ function ensureStyles(): void {
 .msaexp-select {
   width: 100%;
   padding: 6px 8px;
+  min-height: 24px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle, rgba(148, 175, 220, 0.3));
   background: var(--bg-panel, #0f1626);
@@ -602,6 +608,7 @@ function ensureStyles(): void {
   .msaexp-btn,
   .msaexp-preset-btn {
     transition: none;
+    animation: none;
   }
 }
 `;
@@ -759,7 +766,7 @@ export class MsaexpToolkitModal {
 
     const presetButtons = MSAEXP_PRESETS.map(
       (p) =>
-        `<button type="button" class="msaexp-preset-btn${p.id === this.state.preset_id ? ' active' : ''}" data-preset="${escapeHtml(p.id)}" data-tooltip="${escapeHtml(p.summary)}">${escapeHtml(p.name)}</button>`,
+        `<button type="button" class="msaexp-preset-btn${p.id === this.state.preset_id ? ' active' : ''}" data-cursor="pointer" data-preset="${escapeHtml(p.id)}" data-tooltip="${escapeHtml(p.summary)}">${escapeHtml(p.name)}</button>`,
     ).join('');
 
     backdrop.innerHTML = `
@@ -771,8 +778,8 @@ export class MsaexpToolkitModal {
           </div></div>
           <div class="msaexp-header-actions">
             <span class="msaexp-pill" data-slot="bridge-pill" data-tooltip="Dual-Engine runtime status">Rust Native Engine</span>
-            <button type="button" class="msaexp-btn" data-action="popout" data-tooltip="Open msaexp in a dedicated browser window">Pop Out</button>
-            <button type="button" class="msaexp-btn" data-action="close" data-tooltip="Close msaexp Studio">Close</button>
+            <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open msaexp in a dedicated browser window">Pop Out</button>
+            <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="close" data-tooltip="Close msaexp Studio">Close</button>
           </div>
         </header>
         <div class="msaexp-body">
@@ -785,8 +792,8 @@ export class MsaexpToolkitModal {
               <h3>Upload Observed 1D Spectrum</h3>
               <input type="file" accept=".fits,.fit,.fts,.fits.gz,.csv,.tsv,.txt,.dat" data-slot="file-input" aria-label="Upload JWST FITS or CSV spectrum" style="display:none;" />
               <div class="msaexp-export-row">
-                <button type="button" class="msaexp-btn" data-action="upload-file" data-tooltip="Load a JWST SPEC1D/EXTRACT1D FITS (.fits, .fits.gz) or CSV/TSV spectrum">Upload FITS / CSV</button>
-                <button type="button" class="msaexp-btn" data-action="clear-upload" data-tooltip="Clear uploaded spectrum and return to preset synthesis" hidden>Clear</button>
+                <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="upload-file" data-tooltip="Load a JWST SPEC1D/EXTRACT1D FITS (.fits, .fits.gz) or CSV/TSV spectrum">Upload FITS / CSV</button>
+                <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="clear-upload" data-tooltip="Clear uploaded spectrum and return to preset synthesis" hidden>Clear</button>
               </div>
               <div class="msaexp-status-msg" data-slot="upload-label">Using synthetic preset (or upload DJA SPEC1D FITS / CSV)</div>
             </section>
@@ -794,7 +801,7 @@ export class MsaexpToolkitModal {
               <h3>Disperser &amp; Fitting Controls</h3>
               <div class="msaexp-field">
                 <label for="msaexp-grating">NIRSpec MSA Grating</label>
-                <select id="msaexp-grating" class="msaexp-select" data-field="grating">
+                <select id="msaexp-grating" class="msaexp-select" data-cursor="pointer" data-field="grating">
                   <option value="prism_clear">PRISM/CLEAR (0.60 to 5.30 um)</option>
                   <option value="g140m_f100lp">G140M/F100LP (0.97 to 1.88 um)</option>
                   <option value="g235m_f170lp">G235M/F170LP (1.66 to 3.17 um)</option>
@@ -806,67 +813,67 @@ export class MsaexpToolkitModal {
                   <label for="msaexp-z">Input Redshift z</label>
                   <output data-out="true_redshift">7.20</output>
                 </div>
-                <input id="msaexp-z" type="range" min="0.1" max="14.8" step="0.05" value="7.2" data-field="true_redshift" />
+                <input id="msaexp-z" type="range" min="0.1" max="14.8" step="0.05" value="7.2" data-cursor="pointer" data-field="true_redshift" />
               </div>
               <div class="msaexp-field">
                 <div class="msaexp-field-row">
                   <label for="msaexp-zmin">Grid z_min</label>
                   <output data-out="z_min">0.10</output>
                 </div>
-                <input id="msaexp-zmin" type="range" min="0.0" max="12.0" step="0.1" value="0.1" data-field="z_min" />
+                <input id="msaexp-zmin" type="range" min="0.0" max="12.0" step="0.1" value="0.1" data-cursor="pointer" data-field="z_min" />
               </div>
               <div class="msaexp-field">
                 <div class="msaexp-field-row">
                   <label for="msaexp-zmax">Grid z_max</label>
                   <output data-out="z_max">15.00</output>
                 </div>
-                <input id="msaexp-zmax" type="range" min="1.0" max="15.0" step="0.1" value="15.0" data-field="z_max" />
+                <input id="msaexp-zmax" type="range" min="1.0" max="15.0" step="0.1" value="15.0" data-cursor="pointer" data-field="z_max" />
               </div>
               <div class="msaexp-field">
                 <div class="msaexp-field-row">
                   <label for="msaexp-snr">Continuum SNR</label>
                   <output data-out="snr_continuum">18.0</output>
                 </div>
-                <input id="msaexp-snr" type="range" min="4" max="80" step="1" value="18" data-field="snr_continuum" />
+                <input id="msaexp-snr" type="range" min="4" max="80" step="1" value="18" data-cursor="pointer" data-field="snr_continuum" />
               </div>
               <div class="msaexp-field">
                 <div class="msaexp-field-row">
                   <label for="msaexp-lines">Line Strength Scale</label>
                   <output data-out="line_strength">1.60</output>
                 </div>
-                <input id="msaexp-lines" type="range" min="0.2" max="5.0" step="0.1" value="1.6" data-field="line_strength" />
+                <input id="msaexp-lines" type="range" min="0.2" max="5.0" step="0.1" value="1.6" data-cursor="pointer" data-field="line_strength" />
               </div>
               <div class="msaexp-field">
                 <div class="msaexp-field-row">
                   <label for="msaexp-ebv">Dust E(B-V) [mag]</label>
                   <output data-out="dust_ebv">0.12</output>
                 </div>
-                <input id="msaexp-ebv" type="range" min="0.0" max="1.2" step="0.02" value="0.12" data-field="dust_ebv" />
+                <input id="msaexp-ebv" type="range" min="0.0" max="1.2" step="0.02" value="0.12" data-cursor="pointer" data-field="dust_ebv" />
               </div>
               <div class="msaexp-field">
                 <div class="msaexp-field-row">
                   <label for="msaexp-lsf">Shutter LSF Scale</label>
                   <output data-out="lsf_scale">1.30</output>
                 </div>
-                <input id="msaexp-lsf" type="range" min="0.7" max="2.2" step="0.05" value="1.3" data-field="lsf_scale" />
+                <input id="msaexp-lsf" type="range" min="0.7" max="2.2" step="0.05" value="1.3" data-cursor="pointer" data-field="lsf_scale" />
               </div>
               <div class="msaexp-field">
                 <div class="msaexp-field-row">
                   <label for="msaexp-vel">Velocity Dispersion [km/s]</label>
                   <output data-out="velocity_disp_kms">85</output>
                 </div>
-                <input id="msaexp-vel" type="range" min="20" max="350" step="5" value="85" data-field="velocity_disp_kms" />
+                <input id="msaexp-vel" type="range" min="20" max="350" step="5" value="85" data-cursor="pointer" data-field="velocity_disp_kms" />
               </div>
-              <button type="button" class="msaexp-btn msaexp-btn-primary" style="width:100%" data-action="run" data-tooltip="Extract 1D spectrum and fit redshift posterior">Run NIRSpec Fit</button>
+              <button type="button" class="msaexp-btn msaexp-btn-primary" data-cursor="pointer" style="width:100%" data-action="run" data-tooltip="Extract 1D spectrum and fit redshift posterior">Run NIRSpec Fit</button>
               <div class="msaexp-status-msg" data-slot="status-msg" role="status" aria-live="polite"></div>
             </section>
             <section class="msaexp-card">
               <h3>Export Artifacts</h3>
               <div class="msaexp-export-row">
-                <button type="button" class="msaexp-btn" data-action="export-csv" data-tooltip="Download 1D spectrum and model as CSV">CSV</button>
-                <button type="button" class="msaexp-btn" data-action="export-json" data-tooltip="Download full msaexp JSON payload">JSON</button>
-                <button type="button" class="msaexp-btn" data-action="export-py" data-tooltip="Download reproducible run_msaexp.py script">Python</button>
-                <button type="button" class="msaexp-btn" data-action="export-bib" data-tooltip="Download BibTeX citations">BibTeX</button>
+                <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="export-csv" data-tooltip="Download 1D spectrum and model as CSV">CSV</button>
+                <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="export-json" data-tooltip="Download full msaexp JSON payload">JSON</button>
+                <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="export-py" data-tooltip="Download reproducible run_msaexp.py script">Python</button>
+                <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="export-bib" data-tooltip="Download BibTeX citations">BibTeX</button>
               </div>
             </section>
           </aside>
@@ -881,13 +888,13 @@ export class MsaexpToolkitModal {
             <section class="msaexp-card">
               <h3>2D Rectified MSA Trace &amp; 1D Optimal Extraction Spectrum</h3>
               <div class="msaexp-canvas-wrap">
-                <canvas role="img" class="msaexp-canvas" data-canvas="spectrum" aria-label="2D Rectified MSA Trace & 1D Optimal Extraction Spectrum"></canvas>
+                <canvas role="img" class="msaexp-canvas" data-cursor="crosshair" data-canvas="spectrum" aria-label="2D Rectified MSA Trace & 1D Optimal Extraction Spectrum"></canvas>
               </div>
             </section>
             <section class="msaexp-card">
               <h3>Redshift Posterior p(z)</h3>
               <div class="msaexp-canvas-wrap msaexp-pz-wrap">
-                <canvas role="img" class="msaexp-canvas" data-canvas="pz" aria-label="Msaexp pz plot"></canvas>
+                <canvas role="img" class="msaexp-canvas" data-cursor="crosshair" data-canvas="pz" aria-label="Msaexp pz plot"></canvas>
               </div>
             </section>
             <section class="msaexp-card">
@@ -1051,6 +1058,61 @@ export class MsaexpToolkitModal {
       this.resizeObserverPz = observeElementResize(this.pzCanvas, () => this.renderPzCanvas());
     }
     this.syncControlsFromState();
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    const kpis = this.el?.querySelector<HTMLElement>('[data-slot="kpis"]');
+    if (kpis) {
+      kpis.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading msaexp JWST NIRSpec redshift and Balmer KPIs',
+        cards: [
+          { titleWidth: 44, lineWidths: [76, 58], compact: true },
+          { titleWidth: 38, lineWidths: [70, 52], compact: true },
+        ],
+      })}</div>`;
+    }
+    const tbody = this.el?.querySelector<HTMLElement>('[data-slot="lines-tbody"]');
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
+        label: 'Loading msaexp nebular emission-line measurements',
+        widths: [60, 86, 74, 66],
+        includeTitle: true,
+        compact: true,
+      })}</td></tr>`;
+    }
+  }
+
+  private renderKpiMarkup(values: {
+    zSpec: string;
+    chi2: string;
+    lines: string;
+    ebv: string;
+    lsfR: string;
+  }): void {
+    const kpis = this.el?.querySelector<HTMLElement>('[data-slot="kpis"]');
+    if (!kpis) return;
+    kpis.innerHTML = `
+      <div class="msaexp-kpi"><div class="msaexp-kpi-label">Spectroscopic z_spec</div><div class="msaexp-kpi-value" data-kpi="z_spec">${escapeHtml(values.zSpec)}</div></div>
+      <div class="msaexp-kpi"><div class="msaexp-kpi-label">Reduced chi2 (dof)</div><div class="msaexp-kpi-value" data-kpi="chi2">${escapeHtml(values.chi2)}</div></div>
+      <div class="msaexp-kpi"><div class="msaexp-kpi-label">Lines Detected (SNR &ge; 3)</div><div class="msaexp-kpi-value" data-kpi="lines">${escapeHtml(values.lines)}</div></div>
+      <div class="msaexp-kpi"><div class="msaexp-kpi-label">Balmer E(B-V)</div><div class="msaexp-kpi-value" data-kpi="ebv">${escapeHtml(values.ebv)}</div></div>
+      <div class="msaexp-kpi"><div class="msaexp-kpi-label">Median LSF R</div><div class="msaexp-kpi-value" data-kpi="lsf_r">${escapeHtml(values.lsfR)}</div></div>
+    `;
+  }
+
+  private clearColdSkeletons(): void {
+    this.renderKpiMarkup({
+      zSpec: '---',
+      chi2: '---',
+      lines: '---',
+      ebv: '---',
+      lsfR: '---',
+    });
+    const tbody = this.el?.querySelector<HTMLElement>('[data-slot="lines-tbody"]');
+    if (tbody) {
+      tbody.innerHTML = '<tr><td colspan="8">msaexp emission-line table unavailable.</td></tr>';
+    }
   }
 
   private syncControlsFromState(): void {
@@ -1130,6 +1192,9 @@ export class MsaexpToolkitModal {
     this.runAbortController = controller;
     const seq = ++this.activeRequestSeq;
     this.setStatusMessage('Running JWST NIRSpec MSA extraction and redshift template fit...');
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    }
     try {
       const payload: Record<string, unknown> = this.uploadedFile
         ? {
@@ -1151,6 +1216,9 @@ export class MsaexpToolkitModal {
       if (!resp.ok) {
         const errText = await resp.text();
         if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
+        if (!this.lastResult) {
+          this.clearColdSkeletons();
+        }
         this.setStatusMessage(`Fit failed (${resp.status}): ${errText}`);
         return;
       }
@@ -1161,6 +1229,9 @@ export class MsaexpToolkitModal {
       this.setStatusMessage(msaexpStatusMessage(data));
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
+      if (!this.lastResult) {
+        this.clearColdSkeletons();
+      }
       this.setStatusMessage(`Network error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       if (this.runAbortController === controller) {
@@ -1171,18 +1242,13 @@ export class MsaexpToolkitModal {
 
   private renderResults(res: MsaexpToolkitResponse): void {
     if (!this.el) return;
-    const setKpi = (key: string, val: string) => {
-      const node = this.el?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
-      if (node) node.textContent = val;
-    };
-    setKpi(
-      'z_spec',
-      res.z_quality === 'no_detection' ? 'none' : `${res.z_spec.toFixed(4)} ± ${res.z_err.toFixed(4)}`,
-    );
-    setKpi('chi2', `${res.reduced_chi2.toFixed(2)} (${res.dof})`);
-    setKpi('lines', String(res.n_lines_detected));
-    setKpi('ebv', msaexpEbvText(res.balmer));
-    setKpi('lsf_r', `R = ${Math.round(res.median_lsf_r)}`);
+    this.renderKpiMarkup({
+      zSpec: res.z_quality === 'no_detection' ? 'none' : `${res.z_spec.toFixed(4)} ± ${res.z_err.toFixed(4)}`,
+      chi2: `${res.reduced_chi2.toFixed(2)} (${res.dof})`,
+      lines: String(res.n_lines_detected),
+      ebv: msaexpEbvText(res.balmer),
+      lsfR: `R = ${Math.round(res.median_lsf_r)}`,
+    });
 
     const tbody = this.el.querySelector<HTMLElement>('[data-slot="lines-tbody"]');
     if (tbody) {

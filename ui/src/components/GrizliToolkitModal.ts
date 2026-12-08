@@ -3,6 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
@@ -396,6 +397,8 @@ function ensureStyles(): void {
       font-size: 12px;
       font-weight: 600;
       padding: 6px 12px;
+      min-height: 24px;
+      min-width: 24px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
       background: var(--bg-surface, rgba(255, 255, 255, 0.06));
@@ -452,6 +455,7 @@ function ensureStyles(): void {
       font-family: var(--font-sans);
       font-size: 12px;
       padding: 6px 8px;
+      min-height: 24px;
       border-radius: 6px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
       background: var(--bg-input, rgba(15, 23, 42, 0.75));
@@ -505,6 +509,8 @@ function ensureStyles(): void {
       font-size: 12px;
       font-weight: 600;
       padding: 6px 12px;
+      min-height: 24px;
+      min-width: 24px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));
       background: transparent;
@@ -638,7 +644,7 @@ function ensureStyles(): void {
       border-color: #fca5a5;
     }
     @media (prefers-reduced-motion: reduce) {
-      .hs-grizli-btn, .hs-grizli-tab { transition: none; }
+      .hs-grizli-btn, .hs-grizli-tab { transition: none; animation: none; }
     }
   `;
   document.head.appendChild(style);
@@ -827,6 +833,9 @@ export class GrizliToolkitModal {
     this.isLoading = true;
     this.errorMsg = null;
     this.updateErrorBanner();
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
     try {
       const payload: GrizliToolkitRequest = useUpstreamBeams && this.beamsFitsPath.trim()
         ? { ...this.req, beams_fits_path: this.beamsFitsPath.trim() }
@@ -862,6 +871,9 @@ export class GrizliToolkitModal {
       this.activeEngineMode = 'analytical_preview';
       this.updateStatusBadge();
       this.errorMsg = err instanceof Error ? err.message : String(err);
+      if (!this.result) {
+        this.clearColdSkeletons();
+      }
     } finally {
       if (seq === this.runSeq) {
         if (this.activeAbortController === controller) {
@@ -888,21 +900,21 @@ export class GrizliToolkitModal {
           </div>
           <div class="hs-grizli-actions">
             <span class="hs-grizli-badge" data-role="bridge-badge" data-tooltip="In-app runs use a Synthetic forward model, not upstream grizli. Supply a confined *.beams.fits path and click Run Upstream to run real grizli.">Analytical Preview</span>
-            <button type="button" class="hs-grizli-btn" data-action="install-env" style="display:none;" data-tooltip="Install Python grizli package via HaloSight backend installer">Install grizli</button>
-            <button type="button" class="hs-grizli-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream grizli multifit.MultiBeam on the confined *.beams.fits path">Run Upstream</button>
+            <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="install-env" style="display:none;" data-tooltip="Install Python grizli package via HaloSight backend installer">Install grizli</button>
+            <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream grizli multifit.MultiBeam on the confined *.beams.fits path">Run Upstream</button>
             ${
               this.onPopOut
-                ? '<button type="button" class="hs-grizli-btn" data-action="popout" data-tooltip="Open grizli in a detached studio window">Pop Out</button>'
+                ? '<button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open grizli in a detached studio window">Pop Out</button>'
                 : ''
             }
-            <button type="button" class="hs-grizli-btn" data-action="close" data-tooltip="Close grizli Studio">Close</button>
+            <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="close" data-tooltip="Close grizli Studio">Close</button>
           </div>
         </div>
         <div class="hs-grizli-body">
           <aside class="hs-grizli-controls">
             <div class="hs-grizli-field">
               <label for="hs-grizli-preset">Survey Preset</label>
-              <select id="hs-grizli-preset" class="hs-grizli-select" data-input="preset">
+              <select id="hs-grizli-preset" class="hs-grizli-select" data-cursor="pointer" data-input="preset">
                 <option value="niriss_glass_z185">JWST NIRISS GR150R/C GLASS (z = 1.85)</option>
                 <option value="nircam_fresco_z52">JWST NIRCam WFSS F444W FRESCO (z = 5.20)</option>
                 <option value="nircam_eiger_z61">JWST NIRCam WFSS F356W EIGER (z = 6.12)</option>
@@ -911,7 +923,7 @@ export class GrizliToolkitModal {
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-grism">Grism Disperser</label>
-              <select id="hs-grizli-grism" class="hs-grizli-select" data-input="grism">
+              <select id="hs-grizli-grism" class="hs-grizli-select" data-cursor="pointer" data-input="grism">
                 <option value="niriss_gr150r">JWST NIRISS GR150R (0.80 - 2.22 um)</option>
                 <option value="niriss_gr150c">JWST NIRISS GR150C (0.80 - 2.22 um)</option>
                 <option value="nircam_wfss_f356w">JWST NIRCam WFSS F356W (3.14 - 3.98 um)</option>
@@ -922,7 +934,7 @@ export class GrizliToolkitModal {
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-pa">Position Angles (deg)</label>
-              <select id="hs-grizli-pa" class="hs-grizli-select" data-input="pa">
+              <select id="hs-grizli-pa" class="hs-grizli-select" data-cursor="pointer" data-input="pa">
                 <option value="0,90">2 Orthogonal PAs (0, 90 deg)</option>
                 <option value="15,105">2 Roll PAs (15, 105 deg)</option>
                 <option value="30,120">2 Roll PAs (30, 120 deg)</option>
@@ -932,38 +944,38 @@ export class GrizliToolkitModal {
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-z">Target Redshift z <output data-out="z_true"></output></label>
-              <input id="hs-grizli-z" type="range" min="0.4" max="7.0" step="0.02" data-input="z_true" />
+              <input id="hs-grizli-z" type="range" min="0.4" max="7.0" step="0.02" data-cursor="pointer" data-input="z_true" />
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-contam">Contamination Strength <output data-out="contam_strength"></output></label>
-              <input id="hs-grizli-contam" type="range" min="0" max="2.5" step="0.05" data-input="contam_strength" />
+              <input id="hs-grizli-contam" type="range" min="0" max="2.5" step="0.05" data-cursor="pointer" data-input="contam_strength" />
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-reff">Continuum R_e (arcsec) <output data-out="r_eff_arcsec"></output></label>
-              <input id="hs-grizli-reff" type="range" min="0.06" max="0.80" step="0.02" data-input="r_eff_arcsec" />
+              <input id="hs-grizli-reff" type="range" min="0.06" max="0.80" step="0.02" data-cursor="pointer" data-input="r_eff_arcsec" />
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-lscale">Line/Cont R_e Ratio <output data-out="line_r_eff_scale"></output></label>
-              <input id="hs-grizli-lscale" type="range" min="0.5" max="2.5" step="0.05" data-input="line_r_eff_scale" />
+              <input id="hs-grizli-lscale" type="range" min="0.5" max="2.5" step="0.05" data-cursor="pointer" data-input="line_r_eff_scale" />
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-ha">H-alpha Flux (1e-17 cgs) <output data-out="line_flux_ha_1e17"></output></label>
-              <input id="hs-grizli-ha" type="range" min="0" max="60" step="0.5" data-input="line_flux_ha_1e17" />
+              <input id="hs-grizli-ha" type="range" min="0" max="60" step="0.5" data-cursor="pointer" data-input="line_flux_ha_1e17" />
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-oiii">[OIII] 5007 Flux (1e-17 cgs) <output data-out="line_flux_oiii_1e17"></output></label>
-              <input id="hs-grizli-oiii" type="range" min="0" max="60" step="0.5" data-input="line_flux_oiii_1e17" />
+              <input id="hs-grizli-oiii" type="range" min="0" max="60" step="0.5" data-cursor="pointer" data-input="line_flux_oiii_1e17" />
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-oii">[OII] 3727 Flux (1e-17 cgs) <output data-out="line_flux_oii_1e17"></output></label>
-              <input id="hs-grizli-oii" type="range" min="0" max="40" step="0.5" data-input="line_flux_oii_1e17" />
+              <input id="hs-grizli-oii" type="range" min="0" max="40" step="0.5" data-cursor="pointer" data-input="line_flux_oii_1e17" />
             </div>
             <div class="hs-grizli-field">
               <label for="hs-grizli-upload-input">User 1D Spectrum / Grism Data</label>
               <input id="hs-grizli-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" style="display:none;" aria-label="Upload user 1D spectrum or grism catalog" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="hs-grizli-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
-                <button type="button" class="hs-grizli-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="clear-upload" style="display:none;">Clear</button>
               </div>
               <div data-role="upload-status" style="font-size:11px;opacity:0.85;">No user dataset loaded</div>
             </div>
@@ -971,11 +983,11 @@ export class GrizliToolkitModal {
               <label for="hs-grizli-beams-path">Upstream *.beams.fits Path</label>
               <input id="hs-grizli-beams-path" type="text" class="hs-grizli-select" data-input="beams_fits_path" placeholder="Confined path to *.beams.fits" />
             </div>
-            <button type="button" class="hs-grizli-btn hs-grizli-btn-primary" data-action="run">Forward-Model &amp; Fit p(z)</button>
+            <button type="button" class="hs-grizli-btn hs-grizli-btn-primary" data-cursor="pointer" data-action="run">Forward-Model &amp; Fit p(z)</button>
             <div class="hs-grizli-export-row">
-              <button type="button" class="hs-grizli-btn" data-action="export-csv" data-tooltip="Download optimal 1D extracted grism spectrum as CSV">CSV</button>
-              <button type="button" class="hs-grizli-btn" data-action="export-json" data-tooltip="Download full grizli multi-PA JSON payload">JSON</button>
-              <button type="button" class="hs-grizli-btn" data-action="export-py" data-tooltip="Download reproducible run_grizli.py script">Python</button>
+              <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="export-csv" data-tooltip="Download optimal 1D extracted grism spectrum as CSV">CSV</button>
+              <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="export-json" data-tooltip="Download full grizli multi-PA JSON payload">JSON</button>
+              <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="export-py" data-tooltip="Download reproducible run_grizli.py script">Python</button>
             </div>
           </aside>
           <section class="hs-grizli-stage">
@@ -983,10 +995,10 @@ export class GrizliToolkitModal {
             <div class="hs-grizli-kpi-row" data-role="kpi-row"></div>
             <div class="hs-grizli-tabs">
               <div class="hs-grizli-tab-group" role="tablist" aria-label="Grizli grism views">
-                <button type="button" id="grizli-tab-beams" class="hs-grizli-tab" role="tab" tabindex="0" data-tab="beams" aria-controls="grizli-tabpanel" aria-selected="true">2D Grism Beams</button>
-                <button type="button" id="grizli-tab-spec_pz" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="spec_pz" aria-controls="grizli-tabpanel" aria-selected="false">1D Spectrum & p(z)</button>
-                <button type="button" id="grizli-tab-line_maps" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="line_maps" aria-controls="grizli-tabpanel" aria-selected="false">2D Line Maps</button>
-                <button type="button" id="grizli-tab-code" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="code" aria-controls="grizli-tabpanel" aria-selected="false">Python & BibTeX</button>
+                <button type="button" id="grizli-tab-beams" class="hs-grizli-tab" role="tab" tabindex="0" data-cursor="pointer" data-tab="beams" aria-controls="grizli-tabpanel" aria-selected="true">2D Grism Beams</button>
+                <button type="button" id="grizli-tab-spec_pz" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="spec_pz" aria-controls="grizli-tabpanel" aria-selected="false">1D Spectrum & p(z)</button>
+                <button type="button" id="grizli-tab-line_maps" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="line_maps" aria-controls="grizli-tabpanel" aria-selected="false">2D Line Maps</button>
+                <button type="button" id="grizli-tab-code" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="code" aria-controls="grizli-tabpanel" aria-selected="false">Python & BibTeX</button>
               </div>
               <div data-role="pa-selector"></div>
             </div>
@@ -1000,6 +1012,42 @@ export class GrizliToolkitModal {
     this.unbindTablist?.();
     this.unbindTablist = bindRovingTablist(this.backdrop.querySelector<HTMLElement>('[role="tablist"]'));
     this.syncControlsFromRequest();
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    const kpiRow = this.backdrop?.querySelector<HTMLElement>('[data-role="kpi-row"]');
+    if (kpiRow) {
+      kpiRow.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading grizli slitless grism redshift and contamination KPIs',
+        cards: [
+          { titleWidth: 42, lineWidths: [78, 60], compact: true },
+          { titleWidth: 38, lineWidths: [72, 54], compact: true },
+        ],
+      })}</div>`;
+    }
+    const panel = this.backdrop?.querySelector<HTMLElement>('[data-role="panel"]');
+    if (panel) {
+      panel.innerHTML = renderSkeletonLines({
+        label: 'Loading grizli 2D grism beams, spectrum, and p(z) diagnostics',
+        widths: [56, 88, 76, 68],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    const kpiRow = this.backdrop?.querySelector<HTMLElement>('[data-role="kpi-row"]');
+    if (kpiRow) {
+      kpiRow.innerHTML = `<div class="hs-grizli-kpi"><div class="hs-grizli-kpi-label">Status</div><div class="hs-grizli-kpi-val">${this.errorMsg ? 'Unavailable' : 'Ready'}</div></div>`;
+    }
+    const panel = this.backdrop?.querySelector<HTMLElement>('[data-role="panel"]');
+    if (panel) {
+      panel.innerHTML = this.errorMsg
+        ? '<div class="hs-grizli-kpi-label">grizli grism diagnostics unavailable.</div>'
+        : '';
+    }
   }
 
   private bindControls(): void {
@@ -1300,7 +1348,11 @@ export class GrizliToolkitModal {
     if (!kpiRow || !paSlot) return;
 
     if (!this.result) {
-      kpiRow.innerHTML = `<div class="hs-grizli-kpi"><div class="hs-grizli-kpi-label">Status</div><div class="hs-grizli-kpi-val">${this.isLoading ? 'Running...' : 'Ready'}</div></div>`;
+      if (this.isLoading) {
+        this.renderColdSkeletons();
+      } else {
+        this.clearColdSkeletons();
+      }
       return;
     }
 
@@ -1336,7 +1388,7 @@ export class GrizliToolkitModal {
     paSlot.innerHTML = this.result.beams
       .map(
         (b, idx) =>
-          `<button type="button" class="hs-grizli-btn" data-pa-idx="${idx}" style="${
+          `<button type="button" class="hs-grizli-btn" data-cursor="pointer" data-pa-idx="${idx}" style="${
             idx === this.activePaIndex ? 'border-color:#0369a1;font-weight:700;' : ''
           }">PA ${Math.round(b.pa_deg)} deg</button>`,
       )
@@ -1394,7 +1446,7 @@ export class GrizliToolkitModal {
         )
         .join('');
       panel.innerHTML = `
-        <div class="hs-grizli-canvas-wrap" style="min-height:250px;"><canvas data-role="canvas" aria-label="Grizli diagnostic plot"></canvas></div>
+        <div class="hs-grizli-canvas-wrap" style="min-height:250px;"><canvas data-cursor="crosshair" data-role="canvas" aria-label="Grizli diagnostic plot"></canvas></div>
         <table class="hs-grizli-table">
           <thead>
             <tr>
@@ -1411,7 +1463,7 @@ export class GrizliToolkitModal {
         </table>
       `;
     } else {
-      panel.innerHTML = `<div class="hs-grizli-canvas-wrap"><canvas data-role="canvas" aria-label="Grizli diagnostic plot"></canvas></div>`;
+      panel.innerHTML = `<div class="hs-grizli-canvas-wrap"><canvas data-cursor="crosshair" data-role="canvas" aria-label="Grizli diagnostic plot"></canvas></div>`;
     }
 
     const wrap = panel.querySelector<HTMLElement>('.hs-grizli-canvas-wrap');
