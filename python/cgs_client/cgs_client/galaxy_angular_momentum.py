@@ -440,7 +440,7 @@ def romanowsky_fall12_j_star_kpc_kms(
     morph = _validate_morphology(morphology)
     params = FALL_RELATIONS[morph]
     log10_j = params.j0_dex + params.alpha * math.log10(m_star / params.m_pivot_msun)
-    return 10.0**log10_j
+    return math.pow(10.0, log10_j)
 
 
 def halo_specific_j_bullock01_kpc_kms(
