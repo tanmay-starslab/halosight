@@ -3,12 +3,13 @@
 A lightweight, stdlib-first Python SDK for driving a local or HPC **HaloSight (`cgs-server`)** instance from Jupyter notebooks, analysis scripts, and automated pipelines.
 
 ## Features
-- **Zero hard dependencies:** REST client over `urllib.request` and RFC 6455 `/ws/live` JSON-RPC 2.0 over stdlib `socket`/`ssl`.
+- **Zero hard dependencies:** REST client over `urllib.request` (with automatic `Accept-Encoding: gzip` bounded decompression) and RFC 6455 `/ws/live` JSON-RPC 2.0 over stdlib `socket`/`ssl`.
 - **Optional NumPy integration:** Push arbitrary 3D NumPy arrays directly into HaloSight (`push_numpy_volume`) and retrieve live 2D projection frames as `numpy.ndarray` (`get_frame`).
 - **`yt` / `Trident` LightRay import:** Send any `.h5` LightRay straight into HaloSight's 16-ion exact Voigt synthesizer (`load_trident_lightray`).
 - **3D FITS IFU Moment Maps & Spaxels:** Load MUSE / KCWI / iMaNGA / ALMA / VLA FITS datacubes and query Moment-0/1/2 maps and 1D spaxel spectra (`load_ifu`, `ifu_moments`, `ifu_spaxel`).
 - **46 Dual-Engine Astronomy Toolkits:** Uniform `toolkit_status(slug)`, `toolkit_run(slug, payload, prefer_upstream=True, engine_mode="upstream")`, and `toolkit_upstream(slug, payload)` access across all 46 canonical slugs in `CANONICAL_TOOLKIT_SLUGS` (35/46 real-upstream slugs listed in `REAL_UPSTREAM_TOOLKIT_SLUGS`), plus dedicated convenience wrappers for 16 toolkits (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`).
 - **Wave 151–157 Science & Volume Parity:** Explicit H I neutral-fraction model selection (`hi_model="snapshot"` or `"cloudy"`), opt-in literal `biboyd/SALSA` SPICE absorber extraction (`salsa_compat=True`), and `tng50-viz/2` dynamic local-HDF5 volume inspection (`local_viz_manifest`, `local_viz_luts`, `local_viz_emissivity_meta`).
+- **Hosted Option B Custom Raycasting & Probe Refresh:** Trace arbitrary 3D sightlines on Hugging Face Option B (`CGS1`) gas bundles via `hosted_raycast(object_id, p0=..., p1=..., ions=..., prefer_local=...)` with structured `HostedRayCastUnavailableError` handling (or `raise_on_unavailable=False`), and bypass cached status probes via `toolkit_status(slug, refresh=True)` and `backends_status(refresh=True)`.
 - **First-class JupyterLab / IPython Ergonomics:** Embed the interactive HaloSight Workbench directly in notebook cells with `embed_workbench(...)` / `HaloSightWidget` / `client.embed(...)`, and inspect structured API responses as clean, strictly HTML-escaped `_repr_html_()` summary cards (`CgsResponse`) with zero extra dependencies.
 
 ## Quickstart
@@ -84,7 +85,7 @@ client.embed(workspace="3d", object_id="cgm-488530", height=720)
 
 ## Error Handling
 
-- **REST methods** raise `CgsError(status_code, message, payload)` for HTTP 4xx/5xx responses, network/transport errors (`status_code == 0`), or invalid/non-finite JSON responses.
+- **REST methods** raise `CgsError(status_code, message, payload)` for HTTP 4xx/5xx responses, network/transport errors (`status_code == 0`), or invalid/non-finite JSON responses. `hosted_raycast(...)` raises the `CgsError` subclass `HostedRayCastUnavailableError` (exposing `object_id`, `fallback_reason`, `checked_urls`, and `oracle_note`) when no Option B gas bundle is available, unless `raise_on_unavailable=False` is passed.
 - **`/ws/live` JSON-RPC methods** (`ping_live`, `get_live_state`, `set_field`, `sync_ui_state`, `set_sightline`, `set_camera`, `set_projection_bounds`, `get_frame`) raise:
   - `LiveRpcError(code, message, data)` for JSON-RPC error replies from the server,
   - `PermissionError` when WebSocket authentication fails (HTTP 401/403),

@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from typing import Any, Callable, Iterable, Mapping, Sequence, cast
 
 from .jupyter import (
@@ -460,12 +461,90 @@ class CgsError(RuntimeError):
         self.payload = payload
 
 
+class HostedRayCastUnavailableError(CgsError):
+    """Raised when `POST /api/hosted/raycast` reports no Option B gas bundle is available.
+
+    Exposes the structured fields of `HostedRayCastUnavailable` (`object_id`, `source`,
+    `fallback_reason`, `checked_urls`, `oracle_note`, `error`, `available=False`) while
+    remaining a subclass of :class:`CgsError`.
+    """
+
+    def __init__(self, status: int, payload: Mapping[str, Any]) -> None:
+        self.available: bool = bool(payload.get("available", False))
+        self.source: str = str(payload.get("source", "hosted_option_b_unavailable"))
+        self.object_id: str = str(payload.get("object_id", ""))
+        self.fallback_reason: str = str(payload.get("fallback_reason", ""))
+        raw_urls = payload.get("checked_urls")
+        self.checked_urls: list[str] = (
+            [str(u) for u in raw_urls] if isinstance(raw_urls, list) else []
+        )
+        raw_note = payload.get("oracle_note")
+        self.oracle_note: str | None = str(raw_note) if raw_note is not None else None
+        self.error: str = str(payload.get("error", ""))
+        msg = (
+            self.fallback_reason
+            or self.error
+            or f"Hosted Option B raycast unavailable for {self.object_id}"
+        )
+        super().__init__(status, msg, dict(payload))
+
+
 def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
     """Read at most `max_bytes` from an HTTP response stream."""
     data = bytes(stream.read(max_bytes + 1))
     if len(data) > max_bytes:
         raise CgsError(0, f"HTTP response exceeded {max_bytes} byte limit")
     return data
+
+
+def _has_gzip_encoding(headers: Any) -> bool:
+    """Return True if HTTP response headers advertise gzip Content-Encoding."""
+    if headers is None:
+        return False
+    raw = headers.get("Content-Encoding") if hasattr(headers, "get") else None
+    if not raw or not isinstance(raw, str):
+        return False
+    tokens = [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
+    return bool(tokens) and tokens[-1] in ("gzip", "x-gzip")
+
+
+def _decompress_gzip_bounded(raw: bytes, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Decompress a gzip stream (single or concatenated members) with a strict byte cap."""
+    if not raw:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    remaining = raw
+    try:
+        while remaining:
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            limit = max_bytes - total + 1
+            chunk = decomp.decompress(remaining, limit)
+            total += len(chunk)
+            if total > max_bytes or decomp.unconsumed_tail:
+                raise CgsError(0, f"Decompressed HTTP response exceeded {max_bytes} byte limit")
+            if chunk:
+                chunks.append(chunk)
+            flushed = decomp.flush()
+            total += len(flushed)
+            if total > max_bytes:
+                raise CgsError(0, f"Decompressed HTTP response exceeded {max_bytes} byte limit")
+            if flushed:
+                chunks.append(flushed)
+            if not decomp.eof:
+                raise zlib.error("truncated gzip stream")
+            remaining = decomp.unused_data
+    except zlib.error as exc:
+        raise CgsError(0, f"Invalid gzip HTTP response: {exc}") from exc
+    return b"".join(chunks)
+
+
+def _read_response_bytes(resp: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Read a bounded HTTP response body, transparently decompressing gzip when indicated."""
+    raw = _read_bounded(resp, max_bytes)
+    if _has_gzip_encoding(getattr(resp, "headers", None)):
+        return _decompress_gzip_bounded(raw, max_bytes)
+    return raw
 
 
 class LiveRpcError(RuntimeError):
@@ -836,6 +915,7 @@ class CgsClient:
         ca_bundle: str | os.PathLike[str] | None = None,
         max_retries: int = 0,
         retry_backoff_s: float = 0.25,
+        compress: bool = True,
     ) -> None:
         raw_url = base_url if base_url is not None else os.environ.get("CGS_URL", "http://127.0.0.1:8790")
         self.base_url = validate_base_url(raw_url)
@@ -864,6 +944,9 @@ class CgsClient:
         if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
             raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
         self.retry_backoff_s = float(retry_backoff_s)
+        if not isinstance(compress, bool):
+            raise ValueError(f"compress must be a bool, got {compress!r}")
+        self.compress = compress
         self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
         self._ws: _StdlibWebSocket | None = None
         self._ws_lock = threading.RLock()
@@ -992,6 +1075,8 @@ class CgsClient:
                 url = f"{url}?{urllib.parse.urlencode(clean_q)}"
 
         req_headers = dict(headers)
+        if self.compress and not any(k.lower() == "accept-encoding" for k in req_headers):
+            req_headers["Accept-Encoding"] = "gzip"
         data: bytes | None = None
         if body is not None:
             req_headers["Content-Type"] = "application/json"
@@ -1023,6 +1108,11 @@ class CgsClient:
                         time.sleep(delay)
                     attempt += 1
                     continue
+                if raw_bytes and _has_gzip_encoding(getattr(exc, "headers", None)):
+                    try:
+                        raw_bytes = _decompress_gzip_bounded(raw_bytes, MAX_RESPONSE_BYTES)
+                    except CgsError:
+                        pass
                 raw_err = raw_bytes.decode("utf-8", errors="replace")
                 try:
                     err_payload = json.loads(raw_err, parse_constant=_reject_non_finite_json_constant)
@@ -1062,7 +1152,7 @@ class CgsClient:
         headers = {"Accept": _BINARY_ACCEPT if binary else "application/json"}
 
         def _handle_json(resp: Any, url: str) -> dict[str, Any]:
-            raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
+            raw = _read_response_bytes(resp, MAX_RESPONSE_BYTES)
             try:
                 if binary and raw and _content_type(resp) == BINARY_MIME:
                     parsed = decode_binary_payload(raw)
@@ -1089,7 +1179,7 @@ class CgsClient:
         headers = {"Accept": accept}
 
         def _handle_bytes(resp: Any, _url: str) -> bytes:
-            return _read_bounded(resp, MAX_RESPONSE_BYTES)
+            return _read_response_bytes(resp, MAX_RESPONSE_BYTES)
 
         return cast(bytes, self._execute_request(method, path, body, query, headers, _handle_bytes))
 
@@ -1477,6 +1567,173 @@ class CgsClient:
         if binary:
             return self._request_json("POST", "/api/raycast", body, binary=True)
         return self._request_json("POST", "/api/raycast", body)
+
+    def hosted_raycast(
+        self,
+        object_id: str | None = None,
+        *,
+        galaxy_id: str | None = None,
+        base_url: str | None = None,
+        bundle_url: str | None = None,
+        p0: Sequence[float] | None = None,
+        p1: Sequence[float] | None = None,
+        ray: dict[str, Any] | None = None,
+        impact_b: float | None = None,
+        azimuth_deg: float | None = None,
+        inclination_deg: float | None = None,
+        num_samples: int | None = None,
+        scale: str | None = None,
+        suite: str | None = None,
+        box_size: float | None = None,
+        ions: Sequence[str] | None = None,
+        instrument: str | None = None,
+        snr: float | None = None,
+        synthesis: dict[str, Any] | None = None,
+        model: str | None = None,
+        hi_model: str | None = None,
+        include_samples: bool = False,
+        include_flux_true: bool = True,
+        include_flux_lsf: bool = True,
+        include_absorbers: bool = True,
+        spice: dict[str, Any] | None = None,
+        salsa_compat: bool | None = None,
+        attribution: dict[str, Any] | None = None,
+        prefer_local: bool | None = None,
+        binary: bool = False,
+        raise_on_unavailable: bool = True,
+    ) -> dict[str, Any]:
+        """Run live Rust `cgs-core` raycasting on a Hosted Option B (`CGS1`) gas bundle (`POST /api/hosted/raycast`).
+
+        Accepts either ``object_id`` (canonical server field) or ``galaxy_id`` (convenience alias).
+        Sightline geometry may be specified via two-point ``p0``/``p1`` (kpc), explicit ``ray``,
+        or angular parameters (``impact_b``, ``azimuth_deg``, ``inclination_deg``).
+
+        When no Option B bundle exists yet (HTTP 404) or upstream is unreachable (HTTP 503),
+        raises :class:`HostedRayCastUnavailableError` (a :class:`CgsError` subclass exposing
+        ``object_id``, ``fallback_reason``, ``checked_urls``, and ``oracle_note``) by default,
+        or returns the structured ``available=False`` response when ``raise_on_unavailable=False``.
+        """
+        if object_id is not None and not isinstance(object_id, str):
+            raise ValueError(f"object_id must be a string, got {type(object_id).__name__}")
+        if galaxy_id is not None and not isinstance(galaxy_id, str):
+            raise ValueError(f"galaxy_id must be a string, got {type(galaxy_id).__name__}")
+        clean_obj = object_id.strip() if object_id is not None else ""
+        clean_gal = galaxy_id.strip() if galaxy_id is not None else ""
+        if clean_obj and clean_gal and clean_obj != clean_gal:
+            raise ValueError(
+                f"Conflicting object_id ({clean_obj!r}) and galaxy_id ({clean_gal!r})"
+            )
+        resolved_id = clean_obj or clean_gal
+        if not resolved_id:
+            raise ValueError("hosted_raycast requires a non-empty object_id (or galaxy_id)")
+
+        for flag_name, flag_val in (
+            ("include_samples", include_samples),
+            ("include_flux_true", include_flux_true),
+            ("include_flux_lsf", include_flux_lsf),
+            ("include_absorbers", include_absorbers),
+            ("binary", binary),
+            ("raise_on_unavailable", raise_on_unavailable),
+        ):
+            if not isinstance(flag_val, bool):
+                raise ValueError(f"{flag_name} must be a bool, got {flag_val!r}")
+
+        body: dict[str, Any] = {
+            "object_id": resolved_id,
+            "include_samples": include_samples,
+            "include_flux_true": include_flux_true,
+            "include_flux_lsf": include_flux_lsf,
+            "include_absorbers": include_absorbers,
+        }
+
+        if base_url is not None:
+            if not isinstance(base_url, str) or not base_url.strip():
+                raise ValueError("base_url must be a non-empty string")
+            body["base_url"] = base_url.strip()
+        if bundle_url is not None:
+            if not isinstance(bundle_url, str) or not bundle_url.strip():
+                raise ValueError("bundle_url must be a non-empty string")
+            body["bundle_url"] = bundle_url.strip()
+
+        if (p0 is None) != (p1 is None):
+            raise ValueError("Both p0 and p1 must be provided for two-point hosted raycast")
+        if p0 is not None and p1 is not None:
+            p0_vec = _validate_vec3(p0, "p0")
+            p1_vec = _validate_vec3(p1, "p1")
+            dx, dy, dz = p1_vec[0] - p0_vec[0], p1_vec[1] - p0_vec[1], p1_vec[2] - p0_vec[2]
+            seg_len = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if not math.isfinite(seg_len) or seg_len <= 1e-6:
+                raise ValueError("p0 and p1 must define a non-zero ray segment (length > 1e-6 kpc)")
+            body["p0"] = p0_vec
+            body["p1"] = p1_vec
+
+        if ray is not None:
+            if not isinstance(ray, dict):
+                raise ValueError(f"ray must be a dict, got {type(ray).__name__}")
+            body["ray"] = dict(ray)
+        if impact_b is not None:
+            body["impact_b"] = _validate_finite_float(impact_b, "impact_b")
+        if azimuth_deg is not None:
+            body["azimuth_deg"] = _validate_finite_float(azimuth_deg, "azimuth_deg")
+        if inclination_deg is not None:
+            body["inclination_deg"] = _validate_finite_float(inclination_deg, "inclination_deg")
+        if num_samples is not None:
+            body["num_samples"] = _validate_positive_int(num_samples, "num_samples")
+        if scale is not None:
+            body["scale"] = scale
+        if suite is not None:
+            body["suite"] = suite
+        if box_size is not None:
+            body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
+        if ions is not None:
+            if isinstance(ions, (str, bytes)):
+                raise ValueError("ions must be a sequence of ion name strings, not a single string")
+            ion_list: list[str] = []
+            for idx, ion in enumerate(ions):
+                if not isinstance(ion, str) or not ion.strip():
+                    raise ValueError(f"ions[{idx}] must be a non-empty string, got {ion!r}")
+                ion_list.append(ion.strip())
+            body["ions"] = ion_list
+        if instrument is not None:
+            if not isinstance(instrument, str) or not instrument.strip():
+                raise ValueError("instrument must be a non-empty string")
+            body["instrument"] = instrument.strip()
+        if snr is not None:
+            body["snr"] = _validate_finite_float(snr, "snr", min_val=0.0)
+        if synthesis is not None:
+            if not isinstance(synthesis, dict):
+                raise ValueError(f"synthesis must be a dict, got {type(synthesis).__name__}")
+            body["synthesis"] = dict(synthesis)
+        if model is not None:
+            body["model"] = model
+        if hi_model is not None:
+            body["hi_model"] = _validate_hi_model(hi_model)
+        merged_spice = _merge_spice_config(spice, salsa_compat)
+        if merged_spice is not None:
+            body["spice"] = merged_spice
+        if attribution is not None:
+            if not isinstance(attribution, dict):
+                raise ValueError(f"attribution must be a dict, got {type(attribution).__name__}")
+            body["attribution"] = dict(attribution)
+        if prefer_local is not None:
+            if not isinstance(prefer_local, bool):
+                raise ValueError(f"prefer_local must be a bool, got {prefer_local!r}")
+            body["prefer_local"] = prefer_local
+
+        try:
+            if binary:
+                return self._request_json("POST", "/api/hosted/raycast", body, binary=True)
+            return self._request_json("POST", "/api/hosted/raycast", body)
+        except CgsError as exc:
+            payload = exc.payload
+            if isinstance(payload, dict) and (
+                payload.get("source") == "hosted_option_b_unavailable"
+                or payload.get("available") is False
+            ):
+                if raise_on_unavailable:
+                    raise HostedRayCastUnavailableError(exc.status, payload) from exc
+                return cast(dict[str, Any], wrap_response(payload, endpoint="/api/hosted/raycast"))
+            raise
 
     def radial_profiles(
         self,
@@ -2112,10 +2369,14 @@ class CgsClient:
             body["deposition"] = deposition
         return self._request_bytes("POST", "/api/projections/fits", body, accept="application/fits")
 
-    def toolkit_status(self, toolkit_id: str) -> dict[str, Any]:
+    def toolkit_status(self, toolkit_id: str, *, refresh: bool = False) -> dict[str, Any]:
         """Query dual-engine toolkit availability and status."""
+        if not isinstance(refresh, bool):
+            raise ValueError(f"refresh must be a bool, got {refresh!r}")
         slug = validate_toolkit_id(toolkit_id)
         subpath = TOOLKIT_STATUS_SUBPATH.get(slug, "status")
+        if refresh:
+            return self._request_json("GET", f"/api/toolkits/{slug}/{subpath}", query={"refresh": "true"})
         return self._request_json("GET", f"/api/toolkits/{slug}/{subpath}")
 
     def toolkit_run(
@@ -2155,9 +2416,9 @@ class CgsClient:
             dict(payload) if payload is not None else {},
         )
 
-    def galapy_status(self) -> dict[str, Any]:
+    def galapy_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Check Dual-Engine GalaPy availability (`GET /api/toolkits/galapy/status`)."""
-        return self.toolkit_status("galapy")
+        return self.toolkit_status("galapy", refresh=refresh)
 
     def galapy_run(
         self,
@@ -2177,9 +2438,9 @@ class CgsClient:
         """Alias for :meth:`galapy_run`."""
         return self.galapy_run(payload, **kwargs)
 
-    def rbcodes_status(self) -> dict[str, Any]:
+    def rbcodes_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine rbcodes CGM spectroscopy bridge status (`GET /api/toolkits/rbcodes/status`)."""
-        return self.toolkit_status("rbcodes")
+        return self.toolkit_status("rbcodes", refresh=refresh)
 
     def rbcodes_run(
         self,
@@ -2199,9 +2460,9 @@ class CgsClient:
         """Alias for `rbcodes_run` (`POST /api/toolkits/rbcodes/run`)."""
         return self.rbcodes_run(payload, **kwargs)
 
-    def galax_status(self) -> dict[str, Any]:
+    def galax_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine galax (GalacticDynamics/galax) status (`GET /api/toolkits/galax/status`)."""
-        return self.toolkit_status("galax")
+        return self.toolkit_status("galax", refresh=refresh)
 
     def galax_run(
         self,
@@ -2221,9 +2482,9 @@ class CgsClient:
         """Alias for `galax_run` (`POST /api/toolkits/galax/run`)."""
         return self.galax_run(payload, **kwargs)
 
-    def halox_status(self) -> dict[str, Any]:
+    def halox_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine halox native autodiff and optional Python/JAX bridge status."""
-        return self.toolkit_status("halox")
+        return self.toolkit_status("halox", refresh=refresh)
 
     def halox_run(
         self,
@@ -2243,9 +2504,9 @@ class CgsClient:
         """Alias for `halox_run` (`POST /api/toolkits/halox/run`)."""
         return self.halox_run(payload, **kwargs)
 
-    def dsps_status(self) -> dict[str, Any]:
+    def dsps_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine DSPS/Diffstar native engine and optional Python/JAX bridge status."""
-        return self.toolkit_status("dsps")
+        return self.toolkit_status("dsps", refresh=refresh)
 
     def dsps_run(
         self,
@@ -2257,9 +2518,9 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("dsps", body)
 
-    def powderday_status(self) -> dict[str, Any]:
+    def powderday_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine Powderday/Firefly native dust-RT and optional Python bridge status."""
-        return self.toolkit_status("powderday")
+        return self.toolkit_status("powderday", refresh=refresh)
 
     def powderday_run(
         self,
@@ -2271,9 +2532,9 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("powderday", body)
 
-    def grizli_status(self) -> dict[str, Any]:
+    def grizli_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Report the synthetic grism engine and whether Python grizli is installed (`GET /api/toolkits/grizli/status`)."""
-        return self.toolkit_status("grizli")
+        return self.toolkit_status("grizli", refresh=refresh)
 
     def grizli_run(
         self,
@@ -2285,9 +2546,9 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("grizli", body)
 
-    def msaexp_status(self) -> dict[str, Any]:
+    def msaexp_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""
-        return self.toolkit_status("msaexp")
+        return self.toolkit_status("msaexp", refresh=refresh)
 
     def msaexp_run(
         self,
@@ -2307,9 +2568,9 @@ class CgsClient:
         """Alias for :meth:`msaexp_run`."""
         return self.msaexp_run(payload, **kwargs)
 
-    def pyigm_status(self) -> dict[str, Any]:
+    def pyigm_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine pyigm bridge availability (`GET /api/toolkits/pyigm/status`)."""
-        return self.toolkit_status("pyigm")
+        return self.toolkit_status("pyigm", refresh=refresh)
 
     def pyigm_run(
         self,
@@ -2329,9 +2590,9 @@ class CgsClient:
         """Alias for :meth:`pyigm_run`."""
         return self.pyigm_run(payload, **kwargs)
 
-    def pianistpy_status(self) -> dict[str, Any]:
+    def pianistpy_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine PIANISTpy native & Python/JAX bridge availability (`GET /api/toolkits/pianistpy/status`)."""
-        return self.toolkit_status("pianistpy")
+        return self.toolkit_status("pianistpy", refresh=refresh)
 
     def pianistpy_run(
         self,
@@ -2351,9 +2612,9 @@ class CgsClient:
         """Alias for `pianistpy_run` (`POST /api/toolkits/pianistpy/run`)."""
         return self.pianistpy_run(payload, **kwargs)
 
-    def agama_status(self) -> dict[str, Any]:
+    def agama_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine Agama native & local Python `agama` bridge availability (`GET /api/toolkits/agama/status`)."""
-        return self.toolkit_status("agama")
+        return self.toolkit_status("agama", refresh=refresh)
 
     def agama_run(
         self,
@@ -2365,9 +2626,9 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("agama", body)
 
-    def linetools_status(self) -> dict[str, Any]:
+    def linetools_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""
-        return self.toolkit_status("linetools")
+        return self.toolkit_status("linetools", refresh=refresh)
 
     def linetools_run(
         self,
@@ -2387,9 +2648,9 @@ class CgsClient:
         """Alias for :meth:`linetools_run`."""
         return self.linetools_run(payload, **kwargs)
 
-    def rascas_status(self) -> dict[str, Any]:
+    def rascas_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Check Dual-Engine RASCAS/COLT availability (`GET /api/toolkits/rascas/status`)."""
-        return self.toolkit_status("rascas")
+        return self.toolkit_status("rascas", refresh=refresh)
 
     def rascas_run(
         self,
@@ -2409,9 +2670,9 @@ class CgsClient:
         """Alias for :meth:`rascas_run`."""
         return self.rascas_run(payload, **kwargs)
 
-    def smart_status(self) -> dict[str, Any]:
+    def smart_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Check Dual-Engine SMART availability (`GET /api/toolkits/smart/status`)."""
-        return self.toolkit_status("smart")
+        return self.toolkit_status("smart", refresh=refresh)
 
     def smart_run(
         self,
@@ -2431,9 +2692,9 @@ class CgsClient:
         """Alias for :meth:`smart_run`."""
         return self.smart_run(payload, **kwargs)
 
-    def voigtfit_status(self) -> dict[str, Any]:
+    def voigtfit_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Dual-Engine VoigtFit native/Python bridge status (`GET /api/toolkits/voigtfit/status`)."""
-        return self.toolkit_status("voigtfit")
+        return self.toolkit_status("voigtfit", refresh=refresh)
 
     def voigtfit_run(
         self,
@@ -2483,9 +2744,9 @@ class CgsClient:
             **kwargs,
         )
 
-    def thor_status(self) -> dict[str, Any]:
+    def thor_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Check Dual-Engine THOR Voronoi MCRT availability (`GET /api/toolkits/thor/status`)."""
-        return self.toolkit_status("thor")
+        return self.toolkit_status("thor", refresh=refresh)
 
     def thor_run(
         self,
@@ -2509,6 +2770,8 @@ class CgsClient:
 
     def backends_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query local Python/native backend availability and execution modes (`GET /api/backends/status`)."""
+        if not isinstance(refresh, bool):
+            raise ValueError(f"refresh must be a bool, got {refresh!r}")
         query = {"refresh": "true"} if refresh else None
         return self._request_json("GET", "/api/backends/status", query=query)
 
