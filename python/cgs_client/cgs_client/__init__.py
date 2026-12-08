@@ -2,6 +2,7 @@
 
 from .client import (
     CANONICAL_TOOLKIT_SLUGS,
+    REAL_UPSTREAM_TOOLKIT_SLUGS,
     TOOLKIT_STATUS_SUBPATH,
     CgsClient,
     CgsError,
@@ -33,6 +34,7 @@ from .tools import (
 
 __all__ = [
     "CANONICAL_TOOLKIT_SLUGS",
+    "REAL_UPSTREAM_TOOLKIT_SLUGS",
     "CgsClient",
     "CgsError",
     "CgsResponse",

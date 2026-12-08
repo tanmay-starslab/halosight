@@ -204,6 +204,47 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "xspec",
 )
 
+# Canonical alphabetically sorted subset of CANONICAL_TOOLKIT_SLUGS (35/46) supporting
+# direct `uv`-managed real upstream Python execution via `/api/toolkits/{slug}/run`
+# (`prefer_upstream=True` / `engine_mode="upstream"`).
+REAL_UPSTREAM_TOOLKIT_SLUGS: tuple[str, ...] = (
+    "agama",
+    "arepo-sublink",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "colossus",
+    "dsps",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "galapy",
+    "galax",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "grizli",
+    "halotools",
+    "halox",
+    "lenstronomy",
+    "linetools",
+    "msaexp",
+    "phoebe",
+    "pianistpy",
+    "ppxf",
+    "prospector",
+    "pyigm",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rbcodes",
+    "rebound",
+    "rockstar",
+    "swift",
+    "trident-yt",
+    "voigtfit",
+)
+
 # Toolkits whose server status/capability handler is canonically mounted under
 # `/bridge` or `/engines` (in addition to the `/status` alias).
 TOOLKIT_STATUS_SUBPATH: dict[str, str] = {

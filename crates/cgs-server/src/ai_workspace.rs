@@ -940,7 +940,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 category: "toolkits".into(),
                 method: "GET".into(),
                 endpoint: "/api/toolkits/{toolkit_id}/status".into(),
-                description: "Check dual-engine toolkit availability via GET /api/toolkits/{toolkit_id}/status (or /bridge, /engines for toolkits mounted on those subpaths) across all 46 canonical toolkits.".into(),
+                description: "Check dual-engine toolkit availability and uv-managed upstream package status via GET /api/toolkits/{toolkit_id}/status (or /bridge, /engines for toolkits mounted on those subpaths) across all 46 canonical toolkits (35/46 support direct real upstream execution).".into(),
                 read_only: true,
                 requires_confirmation: false,
                 executable: true,
@@ -952,7 +952,11 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "type": "string",
                             "enum": crate::CANONICAL_TOOLKIT_SLUGS,
                             "pattern": "^[a-z0-9_-]+$",
-                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits)."
+                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits; 35/46 support direct uv-managed real upstream execution)."
+                        },
+                        "refresh": {
+                            "type": "boolean",
+                            "description": "When true, bypass cached availability probes and re-check the managed uv Python environment (?refresh=true)."
                         }
                     },
                     "required": ["toolkit_id"]
@@ -964,7 +968,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 category: "toolkits".into(),
                 method: "POST".into(),
                 endpoint: "/api/toolkits/{toolkit_id}/run".into(),
-                description: "Run any of the 46 canonical dual-engine astrophysics toolkits via POST /api/toolkits/{toolkit_id}/run.".into(),
+                description: "Run any of the 46 canonical dual-engine astrophysics toolkits via POST /api/toolkits/{toolkit_id}/run with structured toolkit_provenance. 35/46 toolkits support direct uv-managed real upstream Python execution when prefer_upstream=true or engine_mode='upstream' (falling back honestly to analytical preview if the managed env is not installed).".into(),
                 read_only: false,
                 requires_confirmation: true,
                 executable: true,
@@ -976,11 +980,20 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "type": "string",
                             "enum": crate::CANONICAL_TOOLKIT_SLUGS,
                             "pattern": "^[a-z0-9_-]+$",
-                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits)."
+                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits; 35/46 support direct uv-managed real upstream execution)."
                         },
                         "payload": {
                             "type": "object",
                             "description": "JSON request payload forwarded to the toolkit endpoint."
+                        },
+                        "prefer_upstream": {
+                            "type": "boolean",
+                            "description": "When true, dispatch to the real uv-managed upstream Python package (for the 35/46 supported toolkits) when installed."
+                        },
+                        "engine_mode": {
+                            "type": "string",
+                            "enum": ["auto", "preview", "upstream"],
+                            "description": "Execution mode preference ('auto', 'preview', or 'upstream')."
                         }
                     },
                     "required": ["toolkit_id"]
@@ -5867,6 +5880,11 @@ pub async fn execute_scientific_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            let refresh_opt = match args.get("refresh") {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err("toolkit_status 'refresh' must be a boolean"),
+            };
             if !crate::CANONICAL_TOOLKIT_SLUGS.contains(&toolkit_id) {
                 (
                     StatusCode::BAD_REQUEST,
@@ -5877,9 +5895,16 @@ pub async fn execute_scientific_tool(
                         )
                     }),
                 )
+            } else if let Err(msg) = refresh_opt {
+                (StatusCode::BAD_REQUEST, json!({ "error": msg }))
             } else {
+                let refresh = refresh_opt.unwrap_or(false);
                 let subpath = crate::toolkit_status_subpath(toolkit_id);
-                let uri = format!("/api/toolkits/{toolkit_id}/{subpath}");
+                let uri = if refresh {
+                    format!("/api/toolkits/{toolkit_id}/{subpath}?refresh=true")
+                } else {
+                    format!("/api/toolkits/{toolkit_id}/{subpath}")
+                };
                 match Box::pin(crate::invoke_local_api_bytes(
                     state.clone(),
                     "GET",
@@ -5891,9 +5916,16 @@ pub async fn execute_scientific_tool(
                     Ok((code, _, raw)) => {
                         let st = StatusCode::from_u16(code)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                        let val = serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
+                        let mut val = serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
                             json!({ "raw": String::from_utf8_lossy(&raw).into_owned() })
                         });
+                        if st.is_success() {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.entry("real_upstream_supported".to_string()).or_insert_with(
+                                    || json!(crate::toolkit_supports_real_upstream(toolkit_id)),
+                                );
+                            }
+                        }
                         (st, val)
                     }
                     Err(msg) => (
@@ -5920,12 +5952,50 @@ pub async fn execute_scientific_tool(
                     }),
                 )
             } else {
-                let payload_opt = match args.get("payload") {
-                    None | Some(Value::Null) => Ok(json!({})),
-                    Some(v) if v.is_object() => Ok(v.clone()),
-                    Some(_) => Err("toolkit_run 'payload' must be a JSON object"),
-                };
-                match payload_opt {
+                let payload_res: Result<Value, String> = (|| {
+                    let mut payload = match args.get("payload") {
+                        None | Some(Value::Null) => json!({}),
+                        Some(v) if v.is_object() => v.clone(),
+                        Some(_) => {
+                            return Err("toolkit_run 'payload' must be a JSON object".to_string());
+                        }
+                    };
+                    if let Some(obj) = payload.as_object_mut() {
+                        match args.get("prefer_upstream") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::Bool(b)) => {
+                                obj.entry("prefer_upstream".to_string())
+                                    .or_insert_with(|| json!(*b));
+                            }
+                            Some(_) => {
+                                return Err(
+                                    "toolkit_run 'prefer_upstream' must be a boolean".to_string()
+                                );
+                            }
+                        }
+                        match args.get("engine_mode") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(s)) => {
+                                let mode = s.trim();
+                                if !matches!(mode, "auto" | "preview" | "upstream") {
+                                    return Err(format!(
+                                        "toolkit_run 'engine_mode' must be one of 'auto', 'preview', or 'upstream' (got '{mode}')"
+                                    ));
+                                }
+                                obj.entry("engine_mode".to_string())
+                                    .or_insert_with(|| json!(mode));
+                            }
+                            Some(_) => {
+                                return Err(
+                                    "toolkit_run 'engine_mode' must be a string ('auto', 'preview', or 'upstream')"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Ok(payload)
+                })();
+                match payload_res {
                     Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
                     Ok(payload) => {
                         let uri = format!("/api/toolkits/{toolkit_id}/run");
@@ -5940,10 +6010,17 @@ pub async fn execute_scientific_tool(
                             Ok((code, _, raw)) => {
                                 let st = StatusCode::from_u16(code)
                                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                                let val =
+                                let mut val =
                                     serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
                                         json!({ "raw": String::from_utf8_lossy(&raw).into_owned() })
                                     });
+                                if st.is_success() {
+                                    let provenance = extract_toolkit_provenance(toolkit_id, &val);
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.entry("toolkit_provenance".to_string())
+                                            .or_insert(provenance);
+                                    }
+                                }
                                 (st, val)
                             }
                             Err(msg) => (
@@ -7395,6 +7472,137 @@ fn detect_ion_from_goal(goal_lower: &str) -> &'static str {
     }
 }
 
+/// Extract honest, structured provenance from any `/api/toolkits/{slug}/run` JSON response.
+/// Never claims `upstream_executed: true` unless the backend response explicitly reports it.
+pub fn extract_toolkit_provenance(toolkit_id: &str, response: &Value) -> Value {
+    let prov_obj = response.get("provenance").and_then(Value::as_object);
+    let upstream_executed = response
+        .get("upstream_executed")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| p.get("upstream_executed"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+
+    let engine_mode = response
+        .get("engine_mode")
+        .or_else(|| response.get("mode"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| p.get("engine_mode").or_else(|| p.get("mode")))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if upstream_executed {
+                "upstream".to_string()
+            } else {
+                "analytical_preview".to_string()
+            }
+        });
+
+    let execution_source = response
+        .get("execution_source")
+        .or_else(|| response.get("engine"))
+        .or_else(|| response.get("backend"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| {
+                    p.get("execution_source")
+                        .or_else(|| p.get("engine"))
+                        .or_else(|| p.get("backend"))
+                })
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string);
+
+    let engine_provenance = response
+        .get("engine_provenance")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| p.get("engine_provenance"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string);
+
+    let fallback_reason = response
+        .get("fallback_reason")
+        .or_else(|| response.get("upstream_error"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            prov_obj
+                .and_then(|p| p.get("fallback_reason").or_else(|| p.get("upstream_error")))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string);
+
+    json!({
+        "toolkit_id": toolkit_id,
+        "real_upstream_supported": crate::toolkit_supports_real_upstream(toolkit_id),
+        "upstream_executed": upstream_executed,
+        "engine_mode": engine_mode,
+        "execution_source": execution_source,
+        "engine_provenance": engine_provenance,
+        "fallback_reason": fallback_reason,
+    })
+}
+
+fn contains_word_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let t_bytes = token.as_bytes();
+    if t_bytes.is_empty() || t_bytes.len() > bytes.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(token) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_word(bytes[abs - 1]);
+        let right_idx = abs + t_bytes.len();
+        let right_ok = right_idx == bytes.len() || !is_word(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Detect an explicit real-upstream toolkit request in a natural-language goal.
+fn detect_toolkit_slug_from_goal(lower: &str) -> Option<&'static str> {
+    if contains_word_token(lower, "swiftsimio") {
+        return Some("swift");
+    }
+    if contains_word_token(lower, "statmorph") {
+        return Some("galfit");
+    }
+    if contains_word_token(lower, "pcigale") {
+        return Some("cigale");
+    }
+    for &slug in crate::REAL_UPSTREAM_TOOLKIT_SLUGS {
+        if slug == "swift" {
+            // Avoid matching generic English "swift" unless paired with simulation/toolkit context.
+            let has_swift_ctx = lower.contains("toolkit")
+                || lower.contains("snapshot")
+                || lower.contains("simulation")
+                || lower.contains("hdf5");
+            if has_swift_ctx && contains_word_token(lower, "swift") {
+                return Some("swift");
+            }
+            continue;
+        }
+        if contains_word_token(lower, slug) {
+            return Some(slug);
+        }
+    }
+    None
+}
+
 /// Deterministic offline scientific workflow planner: maps a natural-language astronomy
 /// goal into a concrete, bounded multi-step tool chain (`<= max_steps`).
 pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<AgentPlannedStep> {
@@ -7403,6 +7611,7 @@ pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<Age
     let impact_kpc = parse_impact_kpc_from_goal(goal);
     let survey_id = detect_survey_id_from_goal(&lower);
     let ion = detect_ion_from_goal(&lower);
+    let requested_toolkit = detect_toolkit_slug_from_goal(&lower);
 
     let mut steps: Vec<AgentPlannedStep> = Vec::new();
 
@@ -7504,6 +7713,21 @@ pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<Age
                 "sim_y": [14.7, 14.3, 13.9, 13.5, 13.1]
             }),
             rationale: format!("Cross-match simulated {ion} profile against {survey_id} survey"),
+        });
+    }
+
+    if let Some(slug) = requested_toolkit {
+        steps.push(AgentPlannedStep {
+            tool: "toolkit_run".into(),
+            arguments: json!({
+                "toolkit_id": slug,
+                "prefer_upstream": true,
+                "engine_mode": "auto",
+                "payload": {}
+            }),
+            rationale: format!(
+                "Execute dual-engine '{slug}' toolkit (preferring uv-managed real upstream when installed) with structured provenance"
+            ),
         });
     }
 
@@ -15606,5 +15830,223 @@ mod tests {
             .find(|t| t.name == "export_fits_cube")
             .expect("export_fits_cube tool");
         assert_eq!(cube.input_schema["properties"]["grid_n"]["minimum"], 8);
+    }
+
+    #[tokio::test]
+    async fn wave159_real_upstream_toolkits_schema_provenance_and_multistep_plan() {
+        // 1. REAL_UPSTREAM_TOOLKIT_SLUGS invariants (35/46 sorted subset of CANONICAL_TOOLKIT_SLUGS)
+        assert_eq!(crate::REAL_UPSTREAM_TOOLKIT_SLUGS.len(), 35);
+        for pair in crate::REAL_UPSTREAM_TOOLKIT_SLUGS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "REAL_UPSTREAM_TOOLKIT_SLUGS must be strictly sorted: {} >= {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for &slug in crate::REAL_UPSTREAM_TOOLKIT_SLUGS {
+            assert!(
+                crate::CANONICAL_TOOLKIT_SLUGS.contains(&slug),
+                "real-upstream slug '{slug}' missing from CANONICAL_TOOLKIT_SLUGS"
+            );
+            assert!(crate::toolkit_supports_real_upstream(slug));
+        }
+        assert!(!crate::toolkit_supports_real_upstream("cloudy"));
+
+        // 2. Schema exposes refresh on toolkit_status and prefer_upstream/engine_mode on toolkit_run
+        let manifest = build_tools_manifest();
+        let status_spec = manifest
+            .tools
+            .iter()
+            .find(|t| t.name == "toolkit_status")
+            .expect("toolkit_status spec");
+        assert_eq!(
+            status_spec.input_schema["properties"]["refresh"]["type"],
+            "boolean"
+        );
+        let run_spec = manifest
+            .tools
+            .iter()
+            .find(|t| t.name == "toolkit_run")
+            .expect("toolkit_run spec");
+        assert_eq!(
+            run_spec.input_schema["properties"]["prefer_upstream"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            run_spec.input_schema["properties"]["engine_mode"]["enum"],
+            json!(["auto", "preview", "upstream"])
+        );
+
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("w159-mcp")));
+
+        // 3. toolkit_status supports refresh=true, reports real_upstream_supported, rejects invalid refresh
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_status",
+                            "arguments": { "toolkit_id": "pyigm", "refresh": true }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = read_json(status_resp).await;
+        assert_eq!(status_body["ok"], true);
+        assert_eq!(status_body["result"]["real_upstream_supported"], true);
+
+        let bad_refresh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_status",
+                            "arguments": { "toolkit_id": "pyigm", "refresh": "yes" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_refresh.status(), StatusCode::BAD_REQUEST);
+
+        // 4. toolkit_run forwards prefer_upstream/engine_mode, validates inputs, and returns structured provenance
+        for slug in [
+            "agama",
+            "arepo-sublink",
+            "cigale",
+            "galfit",
+            "gizmo-fire",
+            "pyigm",
+            "ramses",
+            "swift",
+            "voigtfit",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "tool": "toolkit_run",
+                                "confirmed": true,
+                                "arguments": {
+                                    "toolkit_id": slug,
+                                    "prefer_upstream": false,
+                                    "engine_mode": "preview",
+                                    "payload": {}
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "toolkit_run failed for Wave 155/157 real-upstream toolkit '{slug}'"
+            );
+            let body = read_json(resp).await;
+            assert_eq!(body["ok"], true);
+            let prov = &body["result"]["toolkit_provenance"];
+            assert_eq!(prov["toolkit_id"], slug);
+            assert_eq!(prov["real_upstream_supported"], true);
+            assert!(prov["upstream_executed"].is_boolean());
+            assert!(prov["engine_mode"].is_string());
+        }
+
+        // Invalid engine_mode / prefer_upstream rejected with 400
+        let bad_mode = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_run",
+                            "confirmed": true,
+                            "arguments": {
+                                "toolkit_id": "pyigm",
+                                "engine_mode": "invalid_mode",
+                                "payload": {}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+        let bad_prefer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_run",
+                            "confirmed": true,
+                            "arguments": {
+                                "toolkit_id": "pyigm",
+                                "prefer_upstream": "yes",
+                                "payload": {}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_prefer.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Offline planner chains sightline census -> Voigt fit -> toolkit_run -> export_citations
+        // without false-triggering voigtfit on generic "voigt fit"
+        let plain_voigt = plan_offline_scientific_workflow("Cast sightline and run voigt fit", 5);
+        assert!(
+            plain_voigt.iter().all(|s| s.tool != "toolkit_run"),
+            "generic 'voigt fit' should not falsely trigger toolkit_run"
+        );
+
+        let full_plan = plan_offline_scientific_workflow(
+            "Run a sightline census, Voigt fit, pyigm toolkit analysis, and export bibtex citations",
+            6,
+        );
+        let planned_tools: Vec<&str> = full_plan.iter().map(|s| s.tool.as_str()).collect();
+        assert!(planned_tools.contains(&"survey_catalog"));
+        assert!(planned_tools.contains(&"voigt_fit"));
+        assert!(planned_tools.contains(&"toolkit_run"));
+        assert!(planned_tools.contains(&"export_citations"));
+        let tk_step = full_plan
+            .iter()
+            .find(|s| s.tool == "toolkit_run")
+            .expect("toolkit_run step");
+        assert_eq!(tk_step.arguments["toolkit_id"], "pyigm");
+        assert_eq!(tk_step.arguments["prefer_upstream"], true);
     }
 }
