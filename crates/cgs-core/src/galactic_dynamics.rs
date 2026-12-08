@@ -256,15 +256,23 @@ impl Default for MilkyWayPotential {
 impl MilkyWayPotential {
     /// Sanitize all parameters into physically valid positive bounds.
     pub fn sanitized(self) -> Self {
+        let def = Self::default();
+        let sanitize = |v: f64, fallback: f64, lo: f64, hi: f64| -> f64 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
         Self {
-            m_disk_msun: self.m_disk_msun.clamp(1.0e10, 2.0e11),
-            a_disk_kpc: self.a_disk_kpc.clamp(1.0, 8.0),
-            b_disk_kpc: self.b_disk_kpc.clamp(0.08, 1.5),
-            m_bulge_msun: self.m_bulge_msun.clamp(5.0e8, 3.0e10),
-            a_bulge_kpc: self.a_bulge_kpc.clamp(0.15, 3.0),
-            m_vir_halo_msun: self.m_vir_halo_msun.clamp(3.0e11, 3.0e12),
-            r_s_halo_kpc: self.r_s_halo_kpc.clamp(6.0, 40.0),
-            q_z_halo: self.q_z_halo.clamp(0.6, 1.4),
+            m_disk_msun: sanitize(self.m_disk_msun, def.m_disk_msun, 1.0e10, 2.0e11),
+            a_disk_kpc: sanitize(self.a_disk_kpc, def.a_disk_kpc, 1.0, 8.0),
+            b_disk_kpc: sanitize(self.b_disk_kpc, def.b_disk_kpc, 0.08, 1.5),
+            m_bulge_msun: sanitize(self.m_bulge_msun, def.m_bulge_msun, 5.0e8, 3.0e10),
+            a_bulge_kpc: sanitize(self.a_bulge_kpc, def.a_bulge_kpc, 0.15, 3.0),
+            m_vir_halo_msun: sanitize(self.m_vir_halo_msun, def.m_vir_halo_msun, 3.0e11, 3.0e12),
+            r_s_halo_kpc: sanitize(self.r_s_halo_kpc, def.r_s_halo_kpc, 6.0, 40.0),
+            q_z_halo: sanitize(self.q_z_halo, def.q_z_halo, 0.6, 1.4),
         }
     }
 
@@ -286,24 +294,43 @@ impl MilkyWayPotential {
     /// Miyamoto-Nagai disk potential Phi_d(R, z) in (km/s)^2.
     #[inline]
     pub fn phi_disk(&self, r_cyl: f64, z: f64) -> f64 {
+        if !r_cyl.is_finite() || !z.is_finite() {
+            return 0.0;
+        }
         let b_z = (z * z + self.b_disk_kpc * self.b_disk_kpc).sqrt();
         let d = (r_cyl * r_cyl + (self.a_disk_kpc + b_z).powi(2)).sqrt();
+        if !d.is_finite() || d <= 0.0 {
+            return 0.0;
+        }
         -G_GALDYN * self.m_disk_msun / d
     }
 
     /// Hernquist bulge potential Phi_b(r) in (km/s)^2.
     #[inline]
     pub fn phi_bulge(&self, r: f64) -> f64 {
-        -G_GALDYN * self.m_bulge_msun / (r + self.a_bulge_kpc)
+        if !r.is_finite() {
+            return 0.0;
+        }
+        let denom = r.abs() + self.a_bulge_kpc;
+        if !denom.is_finite() || denom <= 0.0 {
+            return 0.0;
+        }
+        -G_GALDYN * self.m_bulge_msun / denom
     }
 
     /// Flattened NFW halo potential Phi_h(R, z) in (km/s)^2.
     #[inline]
     pub fn phi_halo(&self, r_cyl: f64, z: f64) -> f64 {
+        if !r_cyl.is_finite() || !z.is_finite() {
+            return 0.0;
+        }
         let m_h = self.nfw_scale_mass_msun();
         let z_scaled = z / self.q_z_halo;
         let m = (r_cyl * r_cyl + z_scaled * z_scaled).sqrt();
         let u = m / self.r_s_halo_kpc;
+        if !u.is_finite() {
+            return 0.0;
+        }
         let factor = if u < 1e-6 {
             1.0 - 0.5 * u + (u * u) / 3.0
         } else {
@@ -328,17 +355,38 @@ impl MilkyWayPotential {
 
     /// Decomposed circular speed components `(v_total, v_disk, v_bulge, v_halo)` in km/s at midplane radius `r_kpc`.
     pub fn circular_velocity_components(&self, r_kpc: f64) -> (f64, f64, f64, f64) {
+        if !r_kpc.is_finite() {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
         let r = r_kpc.max(1e-3);
         let a_plus_b = self.a_disk_kpc + self.b_disk_kpc;
         let d2 = r * r + a_plus_b * a_plus_b;
-        let vc2_disk = G_GALDYN * self.m_disk_msun * r * r / (d2 * d2.sqrt());
+        let d3 = d2 * d2.sqrt();
+        let vc2_disk = if d3.is_finite() && d3 > 0.0 {
+            let v = G_GALDYN * self.m_disk_msun * r * r / d3;
+            if v.is_finite() { v } else { 0.0 }
+        } else {
+            0.0
+        };
 
-        let vc2_bulge = G_GALDYN * self.m_bulge_msun * r / (r + self.a_bulge_kpc).powi(2);
+        let r_plus_a = r + self.a_bulge_kpc;
+        let rpa2 = r_plus_a * r_plus_a;
+        let vc2_bulge = if rpa2.is_finite() && rpa2 > 0.0 {
+            let v = G_GALDYN * self.m_bulge_msun * r / rpa2;
+            if v.is_finite() { v } else { 0.0 }
+        } else {
+            0.0
+        };
 
         let m_h = self.nfw_scale_mass_msun();
         let u = r / self.r_s_halo_kpc;
         let g_u = crate::profiles::nfw_mass_fn(u);
-        let vc2_halo = G_GALDYN * m_h * g_u / r;
+        let vc2_halo_raw = G_GALDYN * m_h * g_u / r;
+        let vc2_halo = if vc2_halo_raw.is_finite() {
+            vc2_halo_raw
+        } else {
+            0.0
+        };
 
         let vc2_tot = (vc2_disk + vc2_bulge + vc2_halo).max(0.0);
         (
@@ -416,20 +464,32 @@ impl PreparedPotential {
 
     #[inline]
     fn potential_from_radii(&self, r_cyl: f64, r_sph: f64, z: f64) -> f64 {
+        if !r_cyl.is_finite() || !r_sph.is_finite() || !z.is_finite() {
+            return 0.0;
+        }
         let r2_cyl = r_cyl * r_cyl;
         let b_z = (z * z + self.b_disk_sq).sqrt();
         let a_plus_bz = self.a_disk_kpc + b_z;
-        let phi_disk = -self.gm_disk / (r2_cyl + a_plus_bz * a_plus_bz).sqrt();
-        let phi_bulge = -self.gm_bulge / (r_sph + self.a_bulge_kpc);
+        let d_disk = (r2_cyl + a_plus_bz * a_plus_bz).sqrt();
+        let phi_disk = if d_disk.is_finite() && d_disk > 0.0 {
+            -self.gm_disk / d_disk
+        } else {
+            0.0
+        };
+        let phi_bulge = -self.gm_bulge / (r_sph.abs() + self.a_bulge_kpc);
         let z_scaled = z * self.inv_qz;
         let m = (r2_cyl + z_scaled * z_scaled).sqrt();
         let u = m * self.inv_rs_halo;
-        let factor = if u < 1e-6 {
-            1.0 - 0.5 * u + (u * u) / 3.0
+        let phi_halo = if !u.is_finite() {
+            0.0
         } else {
-            u.ln_1p() / u
+            let factor = if u < 1e-6 {
+                1.0 - 0.5 * u + (u * u) / 3.0
+            } else {
+                u.ln_1p() / u
+            };
+            -self.gm_halo_over_rs * factor
         };
-        let phi_halo = -self.gm_halo_over_rs * factor;
         phi_disk + phi_bulge + phi_halo
     }
 
@@ -455,17 +515,37 @@ impl PreparedPotential {
 
     #[inline]
     fn circular_velocity_components(&self, r_kpc: f64) -> (f64, f64, f64, f64) {
+        if !r_kpc.is_finite() {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
         let r = r_kpc.max(1e-3);
         let r2 = r * r;
         let d2 = r2 + self.a_plus_b_disk_sq;
-        let vc2_disk = self.gm_disk * r2 / (d2 * d2.sqrt());
+        let d3 = d2 * d2.sqrt();
+        let vc2_disk = if d3.is_finite() && d3 > 0.0 {
+            let v = self.gm_disk * r2 / d3;
+            if v.is_finite() { v } else { 0.0 }
+        } else {
+            0.0
+        };
 
         let r_plus_a = r + self.a_bulge_kpc;
-        let vc2_bulge = self.gm_bulge * r / (r_plus_a * r_plus_a);
+        let rpa2 = r_plus_a * r_plus_a;
+        let vc2_bulge = if rpa2.is_finite() && rpa2 > 0.0 {
+            let v = self.gm_bulge * r / rpa2;
+            if v.is_finite() { v } else { 0.0 }
+        } else {
+            0.0
+        };
 
         let u = r * self.inv_rs_halo;
         let g_u = crate::profiles::nfw_mass_fn(u);
-        let vc2_halo = self.gm_halo * g_u / r;
+        let vc2_halo_raw = self.gm_halo * g_u / r;
+        let vc2_halo = if vc2_halo_raw.is_finite() {
+            vc2_halo_raw
+        } else {
+            0.0
+        };
 
         let vc2_tot = (vc2_disk + vc2_bulge + vc2_halo).max(0.0);
         (

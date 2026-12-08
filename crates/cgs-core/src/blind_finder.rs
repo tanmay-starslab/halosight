@@ -337,16 +337,28 @@ pub fn estimate_continuum(
     }
     let order = cfg.poly_order.clamp(1, 10).min(n / 4);
     let m = order + 1;
-    let clip_lo = cfg.clip_low_sigma.clamp(1.0, 6.0);
-    let clip_hi = cfg.clip_high_sigma.clamp(1.5, 10.0);
+    let clip_lo = if cfg.clip_low_sigma.is_finite() {
+        cfg.clip_low_sigma.clamp(1.0, 6.0)
+    } else {
+        2.5
+    };
+    let clip_hi = if cfg.clip_high_sigma.is_finite() {
+        cfg.clip_high_sigma.clamp(1.5, 10.0)
+    } else {
+        3.5
+    };
     let max_iter = cfg.max_iter.clamp(1, 30);
 
     let (w_min, w_max) = wave_a[..n]
         .iter()
         .copied()
+        .filter(|w| w.is_finite())
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), w| {
             (lo.min(w), hi.max(w))
         });
+    if !w_min.is_finite() || !w_max.is_finite() {
+        return Err("Spectrum contains no finite wavelength samples".into());
+    }
     let w_span = (w_max - w_min).max(1e-9);
     let inv_w_span_2 = 2.0 / w_span;
 
@@ -657,7 +669,11 @@ pub fn detect_absorption_lines(
     if scales.is_empty() {
         scales = DEFAULT_FILTER_SCALES_KMS.to_vec();
     }
-    let sigma_thresh = sigma_thresh.clamp(2.0, 20.0);
+    let sigma_thresh = if sigma_thresh.is_finite() {
+        sigma_thresh.clamp(2.0, 20.0)
+    } else {
+        5.0
+    };
 
     if n < 5 {
         return MatchedFilterResult {
@@ -680,7 +696,7 @@ pub fn detect_absorption_lines(
         } else {
             0.5 * (wave_a[i + 1] - wave_a[i - 1]).abs()
         };
-        dlam[i] = dl.max(1e-6);
+        dlam[i] = if dl.is_finite() { dl.max(1e-6) } else { 1e-6 };
         let dv = C_KMS * dlam[i] / wave_a[i].abs().max(1.0);
         if dv.is_finite() && dv > 0.0 {
             dvs.push(dv);
@@ -1336,7 +1352,11 @@ pub fn identify_doublet_systems(
     if detections.len() < 2 {
         return Vec::new();
     }
-    let vel_tol = vel_tol_kms.clamp(15.0, 200.0);
+    let vel_tol = if vel_tol_kms.is_finite() {
+        vel_tol_kms.clamp(15.0, 200.0)
+    } else {
+        50.0
+    };
     let doublet_specs = resolved_doublet_specs();
 
     // 1. Seed candidate redshifts from all ordered detection pairs matching canonical doublets
@@ -1979,8 +1999,16 @@ fn sort_spectrum_ascending(
 pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult, String> {
     let t0 = std::time::Instant::now();
     let max_k = req.max_components.clamp(1, 6);
-    let delta_bic_thresh = req.delta_bic_threshold.clamp(2.0, 30.0);
-    let v_win = req.v_window_kms.clamp(60.0, 1200.0);
+    let delta_bic_thresh = if req.delta_bic_threshold.is_finite() {
+        req.delta_bic_threshold.clamp(2.0, 30.0)
+    } else {
+        6.0
+    };
+    let v_win = if req.v_window_kms.is_finite() {
+        req.v_window_kms.clamp(60.0, 1200.0)
+    } else {
+        300.0
+    };
 
     // Resolve spectrum arrays (either supplied directly or from preset)
     let (wave_a, flux_norm, flux_norm_err, r_default, obj_default) = if !req.transitions.is_empty() {

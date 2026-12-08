@@ -648,7 +648,14 @@ pub fn censored_ion_log_likelihood(
     sigma: f64,
     flag: ObsCensorFlag,
 ) -> f64 {
-    let sig = sigma.max(0.01);
+    if !log_n_obs.is_finite() {
+        return -1.0e12;
+    }
+    let sig = if sigma.is_finite() {
+        sigma.max(0.01)
+    } else {
+        0.1
+    };
     let model = if log_n_model.is_finite() {
         log_n_model.clamp(4.0, 26.0)
     } else {
@@ -657,7 +664,8 @@ pub fn censored_ion_log_likelihood(
     match flag {
         ObsCensorFlag::Detection => {
             let z = (model - log_n_obs) / sig;
-            -0.5 * (z * z + (2.0 * PI * sig * sig).ln())
+            let val = -0.5 * (z * z + (2.0 * PI * sig * sig).ln());
+            if val.is_finite() { val } else { -1.0e12 }
         }
         ObsCensorFlag::UpperLimit => {
             // P(y_obs < y_lim | model) = Phi((y_lim - model)/sig) = 0.5 * erfc((model - y_lim)/(sqrt(2)*sig))
@@ -752,7 +760,11 @@ pub const UVB_LOG10_PHI_H_FG20: [f64; 5] = [4.1102, 4.9551, 5.4195, 5.6511, 5.55
 /// `fg20_spec_nu.dat`; the script checks every file's sha256 (FG20 `d0c04468...`).
 #[inline]
 pub fn log10_uvb_phi_h(redshift: f64, model: IonizationModel) -> f64 {
-    let z = redshift.clamp(0.0, 3.0);
+    let z = if redshift.is_finite() {
+        redshift.clamp(0.0, 3.0)
+    } else {
+        0.0
+    };
     const Z_NODES: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 3.0];
     let table = match model {
         IonizationModel::Cloudy17Fg11 => &UVB_LOG10_PHI_H_FG11,
