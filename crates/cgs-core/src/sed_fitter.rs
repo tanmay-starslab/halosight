@@ -421,7 +421,7 @@ pub fn cosmic_age_gyr(z: f64) -> f64 {
 
 /// Convert flux density in $\mu\mathrm{Jy}$ to AB magnitude.
 pub fn ujy_to_ab_mag(flux_ujy: f64) -> f64 {
-    if flux_ujy <= 1.0e-12 {
+    if !flux_ujy.is_finite() || flux_ujy <= 1.0e-12 {
         35.0
     } else {
         23.9 - 2.5 * flux_ujy.log10()
@@ -434,6 +434,9 @@ pub fn ujy_to_ab_mag(flux_ujy: f64) -> f64 {
 
 /// Ratio $A(\lambda) / A_V$ for a given rest-frame wavelength $\lambda_{\mathrm{rest}}$ in $\mu\mathrm{m}$.
 pub fn dust_attenuation_ratio(lambda_rest_um: f64, law: DustLaw, is_young_birth_cloud: bool) -> f64 {
+    if lambda_rest_um.is_nan() {
+        return 0.0;
+    }
     let lam = lambda_rest_um.clamp(0.05, 50.0);
     match law {
         DustLaw::Calzetti2000 => {
@@ -481,8 +484,11 @@ pub fn dust_attenuation_ratio(lambda_rest_um: f64, law: DustLaw, is_young_birth_
 
 /// Madau (1995) IGM Lyman-series and Lyman-continuum transmission $T_{\mathrm{IGM}} \in [0, 1]$.
 pub fn madau1995_igm_transmission(lambda_obs_um: f64, z: f64) -> f64 {
-    if z <= 1.0e-4 {
+    if !lambda_obs_um.is_finite() || !z.is_finite() || z <= 1.0e-4 {
         return 1.0;
+    }
+    if lambda_obs_um <= 0.0 {
+        return 0.0;
     }
     let lam_obs_a = lambda_obs_um * 1.0e4;
     let zp1 = 1.0 + z;
@@ -575,21 +581,30 @@ pub fn delayed_tau_sfr_and_mw_age(log_mstar: f64, age_gyr: f64, tau_gyr: f64) ->
 /// (returns $\pi B_\nu / (\sigma T^4)$ in $\mathrm{Hz}^{-1}$).
 #[inline]
 fn normalized_planck_nu(lambda_um: f64, temp_k: f64) -> f64 {
-    let lam_cm = lambda_um * 1.0e-4;
-    let nu = C_LIGHT_CGS / lam_cm;
-    let x = (H_PLANCK_CGS * nu) / (K_BOLTZ_CGS * temp_k.max(10.0));
-    if x > 700.0 {
+    if !lambda_um.is_finite() || lambda_um <= 0.0 {
         return 0.0;
     }
-    let exp_m1 = if x < 1.0e-5 {
-        x * (1.0 + 0.5 * x)
+    let t = if temp_k.is_finite() {
+        temp_k.max(10.0)
     } else {
-        x.exp() - 1.0
+        10.0
     };
+    let lam_cm = lambda_um * 1.0e-4;
+    let nu = C_LIGHT_CGS / lam_cm;
+    let h_over_kt = H_PLANCK_CGS / (K_BOLTZ_CGS * t);
+    let x = h_over_kt * nu;
+    if !x.is_finite() || x <= 0.0 || x > 700.0 {
+        return 0.0;
+    }
     // Normalization: int_0^inf x^3 / (e^x - 1) dx = pi^4 / 15
-    // So f(nu) dnu = (15 / pi^4) * (h / (k T)) * x^3 / (e^x - 1) dnu
-    let h_over_kt = H_PLANCK_CGS / (K_BOLTZ_CGS * temp_k.max(10.0));
-    (15.0 / PI.powi(4)) * h_over_kt * (x * x * x) / exp_m1
+    // Cancellation-free Rayleigh-Jeans branch avoids 0/0 as x -> 0.
+    let x3_over_expm1 = if x < 1.0e-5 {
+        (x * x) / (1.0 + 0.5 * x)
+    } else {
+        (x * x * x) / x.exp_m1()
+    };
+    let out = (15.0 / PI.powi(4)) * h_over_kt * x3_over_expm1;
+    if out.is_finite() && out > 0.0 { out } else { 0.0 }
 }
 
 /// Dust re-emission template (modified blackbody + PAH bands at 6.2, 7.7, 8.6, 11.3 um)
@@ -800,7 +815,15 @@ fn evaluate_sed_flux_components_with_quad(
     dl_cm: f64,
     quad: &SfhQuadrature,
 ) -> (f64, f64, f64, f64) {
-    let zp1 = 1.0 + redshift.max(0.0);
+    if !lambda_obs_um.is_finite() || lambda_obs_um <= 0.0 || !dl_cm.is_finite() || dl_cm <= 0.0 {
+        return (0.0, 0.0, 0.0, 1.0);
+    }
+    let z_eff = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
+    let zp1 = 1.0 + z_eff;
     let lam_rest = lambda_obs_um / zp1;
 
     // 1. Attenuated stellar continuum
@@ -826,8 +849,12 @@ fn evaluate_sed_flux_components_with_quad(
     let mut l_nu_old = 0.0;
     for bin in &quad.bins {
         let x_ms = bin.h_over_kt_ms * nu_rest;
-        let p_ms = if x_ms > 1.0e-10 && x_ms <= 700.0 {
-            let em1 = x_ms.exp_m1();
+        let p_ms = if x_ms.is_finite() && x_ms > 0.0 && x_ms <= 700.0 {
+            let em1 = if x_ms < 1.0e-5 {
+                x_ms * (1.0 + 0.5 * x_ms)
+            } else {
+                x_ms.exp_m1()
+            };
             if em1 > 0.0 {
                 bin.ms_planck_coeff / em1
             } else {
@@ -837,8 +864,12 @@ fn evaluate_sed_flux_components_with_quad(
             0.0
         };
         let x_rgb = bin.h_over_kt_rgb * nu_rest;
-        let p_rgb = if x_rgb > 1.0e-10 && x_rgb <= 700.0 {
-            let em1 = x_rgb.exp_m1();
+        let p_rgb = if x_rgb.is_finite() && x_rgb > 0.0 && x_rgb <= 700.0 {
+            let em1 = if x_rgb < 1.0e-5 {
+                x_rgb * (1.0 + 0.5 * x_rgb)
+            } else {
+                x_rgb.exp_m1()
+            };
             if em1 > 0.0 {
                 bin.rgb_planck_coeff / em1
             } else {
@@ -1499,8 +1530,12 @@ fn eval_node_lnu(
 
     for bin in &quad.bins {
         let x_ms = bin.h_over_kt_ms * nu_rest;
-        let p_ms = if x_ms > 1.0e-10 && x_ms <= 700.0 {
-            let em1 = x_ms.exp_m1();
+        let p_ms = if x_ms.is_finite() && x_ms > 0.0 && x_ms <= 700.0 {
+            let em1 = if x_ms < 1.0e-5 {
+                x_ms * (1.0 + 0.5 * x_ms)
+            } else {
+                x_ms.exp_m1()
+            };
             if em1 > 0.0 {
                 bin.ms_planck_coeff / em1
             } else {
@@ -1510,8 +1545,12 @@ fn eval_node_lnu(
             0.0
         };
         let x_rgb = bin.h_over_kt_rgb * nu_rest;
-        let p_rgb = if x_rgb > 1.0e-10 && x_rgb <= 700.0 {
-            let em1 = x_rgb.exp_m1();
+        let p_rgb = if x_rgb.is_finite() && x_rgb > 0.0 && x_rgb <= 700.0 {
+            let em1 = if x_rgb < 1.0e-5 {
+                x_rgb * (1.0 + 0.5 * x_rgb)
+            } else {
+                x_rgb.exp_m1()
+            };
             if em1 > 0.0 {
                 bin.rgb_planck_coeff / em1
             } else {

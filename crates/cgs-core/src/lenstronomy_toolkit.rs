@@ -782,9 +782,9 @@ fn nfw_lensing_kernels(u: f64) -> (f64, f64, f64) {
     if (u - 1.0).abs() < 1.0e-4 {
         let du = u - 1.0;
         let du2 = du * du;
-        let f_u = (1.0 / 3.0) - 0.4 * du + (3.0 / 7.0) * du2;
+        let f_u = (1.0 / 3.0) - 0.4 * du + (13.0 / 35.0) * du2;
         let h_u = ln_half_u + 1.0 - (2.0 / 3.0) * du + (7.0 / 15.0) * du2;
-        let g_pot = ln2 + 2.0 * du;
+        let g_pot = ln2 + 2.0 * du - (5.0 / 3.0) * du2;
         return (f_u, h_u, g_pot);
     }
     let u2 = u * u;

@@ -636,27 +636,37 @@ fn clamp_finite(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
 /// Exact Planck blackbody spectral radiance $B_\nu(T)$ in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
 #[inline]
 pub fn planck_b_nu_cgs(nu_hz: f64, temp_k: f64) -> f64 {
+    if !nu_hz.is_finite() || !temp_k.is_finite() {
+        return 0.0;
+    }
     let nu = nu_hz.max(1.0e6);
     let t = temp_k.max(2.725);
     let x = (H_PLANCK_CGS * nu) / (K_B_CGS * t);
-    let denom = if x > 500.0 {
-        f64::INFINITY
-    } else if x < 1.0e-5 {
-        x + 0.5 * x * x
-    } else {
-        x.exp_m1()
-    };
+    if !x.is_finite() || x > 500.0 {
+        return 0.0;
+    }
+    if x < 1.0e-5 {
+        // Cancellation-free Rayleigh-Jeans limit: avoids 0/0 when x -> 0 and nu^3 overflow.
+        let rj = (2.0 * K_B_CGS * t / (C_CGS * C_CGS)) * (nu * nu) / (1.0 + 0.5 * x);
+        return if rj.is_finite() && rj > 0.0 { rj } else { 0.0 };
+    }
+    let denom = x.exp_m1();
     if !denom.is_finite() || denom <= 0.0 {
         return 0.0;
     }
-    (2.0 * H_PLANCK_CGS * nu * nu * nu / (C_CGS * C_CGS)) / denom
+    let b = (2.0 * H_PLANCK_CGS / (C_CGS * C_CGS)) * (nu * nu * nu) / denom;
+    if b.is_finite() && b > 0.0 { b } else { 0.0 }
 }
 
 /// Modified blackbody dust opacity $\kappa_\nu = \kappa_{353}(\nu / 353\,\mathrm{GHz})^{\beta_d}$
 /// in $\mathrm{cm^2\,g^{-1}}$ (per gram of total gas, gas-to-dust ratio 100).
 #[inline]
 pub fn dust_opacity_cgs(nu_hz: f64) -> f64 {
-    KAPPA_353_CGS * (nu_hz.max(1.0e9) / NU_353_HZ).powf(DUST_BETA_EMISSIVITY)
+    if !nu_hz.is_finite() {
+        return 0.0;
+    }
+    let k = KAPPA_353_CGS * (nu_hz.max(1.0e9) / NU_353_HZ).powf(DUST_BETA_EMISSIVITY);
+    if k.is_finite() { k } else { 0.0 }
 }
 
 /// Smooth radiative-torque (RAT) grain-alignment efficiency $p_{\rm eff}(N_H) \in (0, p_0]$.
@@ -707,20 +717,33 @@ pub fn crutcher12_b_max_ug(nh_cm3: f64) -> f64 {
 /// $B_{\rm DCF} = Q_{\rm DCF} \sqrt{4\pi\rho}\,\sigma_v / \delta\phi$ with $Q_{\rm DCF} = 0.5$.
 #[inline]
 pub fn dcf_field_ug(nh_cm3: f64, sigma_v_kms: f64, delta_phi_rad: f64, q_factor: f64) -> f64 {
+    if !nh_cm3.is_finite()
+        || !sigma_v_kms.is_finite()
+        || !delta_phi_rad.is_finite()
+        || !q_factor.is_finite()
+        || q_factor <= 0.0
+    {
+        return 0.0;
+    }
     let rho = MU_H * M_P_G * nh_cm3.max(1.0e-6);
     let sigma_cms = sigma_v_kms.max(0.01) * KM_TO_CM;
     let dphi = delta_phi_rad.max(1.0e-4);
-    q_factor * (4.0 * PI * rho).sqrt() * (sigma_cms / dphi) * GAUSS_TO_UG
+    let b = q_factor * (4.0 * PI * rho).sqrt() * (sigma_cms / dphi) * GAUSS_TO_UG;
+    if b.is_finite() { b } else { 0.0 }
 }
 
 /// Compressible Skalidis & Tassis (2021, A&A 647, A186) magnetic field estimate [$\mu\mathrm{G}$]:
 /// $B_{\rm ST21} = \sqrt{2\pi\rho}\,\sigma_v / \sqrt{\delta\phi}$.
 #[inline]
 pub fn st21_field_ug(nh_cm3: f64, sigma_v_kms: f64, delta_phi_rad: f64) -> f64 {
+    if !nh_cm3.is_finite() || !sigma_v_kms.is_finite() || !delta_phi_rad.is_finite() {
+        return 0.0;
+    }
     let rho = MU_H * M_P_G * nh_cm3.max(1.0e-6);
     let sigma_cms = sigma_v_kms.max(0.01) * KM_TO_CM;
     let dphi = delta_phi_rad.max(1.0e-4);
-    (2.0 * PI * rho).sqrt() * (sigma_cms / dphi.sqrt()) * GAUSS_TO_UG
+    let b = (2.0 * PI * rho).sqrt() * (sigma_cms / dphi.sqrt()) * GAUSS_TO_UG;
+    if b.is_finite() { b } else { 0.0 }
 }
 
 /// Single-voxel input sample along a line of sight.
@@ -783,19 +806,28 @@ impl PlanckNuContext {
 
     #[inline]
     fn b_nu(&self, temp_k: f64) -> f64 {
+        if !temp_k.is_finite() || !self.prefactor_2hnu3_c2.is_finite() {
+            return 0.0;
+        }
         let t = temp_k.max(2.725);
         let x = self.hnu_over_kb / t;
-        let denom = if x > 500.0 {
-            f64::INFINITY
-        } else if x < 1.0e-5 {
-            x + 0.5 * x * x
-        } else {
-            x.exp_m1()
-        };
+        if !x.is_finite() || x > 500.0 {
+            return 0.0;
+        }
+        if x < 1.0e-5 {
+            let denom = x * (1.0 + 0.5 * x);
+            if !denom.is_finite() || denom <= 0.0 {
+                return 0.0;
+            }
+            let b = self.prefactor_2hnu3_c2 / denom;
+            return if b.is_finite() && b > 0.0 { b } else { 0.0 };
+        }
+        let denom = x.exp_m1();
         if !denom.is_finite() || denom <= 0.0 {
             return 0.0;
         }
-        self.prefactor_2hnu3_c2 / denom
+        let b = self.prefactor_2hnu3_c2 / denom;
+        if b.is_finite() && b > 0.0 { b } else { 0.0 }
     }
 }
 
