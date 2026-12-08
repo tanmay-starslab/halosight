@@ -192,7 +192,10 @@ enum Commands {
         json: bool,
     },
     /// Trace a single 3D sightline and print 16-ion column densities & equivalent widths.
+    /// Use `cgs raycast hosted ...` for live Rust Option B raycasting on hosted `.cgs1` gas bundles.
     Raycast {
+        #[command(subcommand)]
+        subcommand: Option<RaycastSubcommand>,
         #[arg(short, long, default_value = "demo-cgm")]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
@@ -749,8 +752,6 @@ enum Commands {
     Envs(Box<EnvsArgs>),
     /// List, inspect, and run manifest-backed real-tool labs in managed uv environments.
     Labs(Box<LabsArgs>),
-    /// Run live Rust Option B raycasting against hosted Hugging Face `.cgs1` gas bundles.
-    Hosted(Box<HostedArgs>),
 }
 
 /// Supported target shells for `cgs completions <shell>`.
@@ -1423,19 +1424,10 @@ enum LabsSubcommand {
     },
 }
 
-#[derive(clap::Args)]
-struct HostedArgs {
-    #[command(subcommand)]
-    command: HostedSubcommand,
-    /// Emit full machine-readable JSON output.
-    #[arg(long, global = true, default_value_t = false)]
-    json: bool,
-}
-
 #[derive(Subcommand)]
-enum HostedSubcommand {
+enum RaycastSubcommand {
     /// Cast a live Rust cgs-core sightline on a hosted Option B (CGS1) gas bundle via POST /api/hosted/raycast.
-    Raycast(Box<HostedRaycastArgs>),
+    Hosted(Box<HostedRaycastArgs>),
 }
 
 #[derive(clap::Args)]
@@ -1534,6 +1526,9 @@ struct HostedRaycastArgs {
     /// Consult only the local confined SSD cache without making network requests.
     #[arg(long, default_value_t = false)]
     prefer_local: bool,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 fn escape_latex(input: &str) -> String {
@@ -2487,7 +2482,6 @@ impl Cli {
             Commands::Serve { .. } | Commands::Completions { .. } => false,
             Commands::Bench { json, .. }
             | Commands::BuildIndex { json, .. }
-            | Commands::Raycast { json, .. }
             | Commands::RadialStats { json, .. }
             | Commands::Grizli { json, .. }
             | Commands::Halox { json, .. }
@@ -2517,7 +2511,15 @@ impl Cli {
             Commands::Orchestrator(args) => args.json,
             Commands::Envs(args) => args.json,
             Commands::Labs(args) => args.json,
-            Commands::Hosted(args) => args.json,
+            Commands::Raycast {
+                subcommand, json, ..
+            } => {
+                *json
+                    || matches!(
+                        subcommand,
+                        Some(RaycastSubcommand::Hosted(args)) if args.json
+                    )
+            }
         }
     }
 }
@@ -3997,6 +3999,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
 
         Commands::Raycast {
+            subcommand,
             snapshot,
             demo_cells,
             origin,
@@ -4020,6 +4023,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             latex,
             csv,
         } => {
+            if let Some(RaycastSubcommand::Hosted(mut ray_args)) = subcommand {
+                ray_args.json = ray_args.json || json;
+                return run_hosted_raycast_command(*ray_args).await;
+            }
             let ResolvedRaycastGeometry {
                 origin_kpc,
                 direction: dir,
@@ -6808,9 +6815,6 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Labs(args) => {
             run_labs_command(*args).await?;
         }
-        Commands::Hosted(args) => {
-            run_hosted_command(*args).await?;
-        }
     }
 
     Ok(())
@@ -7774,83 +7778,79 @@ fn format_hosted_raycast_summary(body: &serde_json::Value) -> String {
     out.trim_end().to_string()
 }
 
-async fn run_hosted_command(args: HostedArgs) -> Result<(), CliError> {
-    let HostedArgs { command, json } = args;
-    match command {
-        HostedSubcommand::Raycast(ray_args) => {
-            let req_body = build_hosted_raycast_request_body(&ray_args)?;
-            let (status_code, body) = if let Some(ref raw_url) = ray_args.url {
-                let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_millis(ray_args.timeout_ms))
-                    .build()
-                    .map_err(|e| {
-                        CliError::Runtime(format!("Failed to initialize HTTP client: {e}"))
-                    })?;
-                let body_bytes = serde_json::to_vec(&req_body)?;
-                let mut req = client
-                    .post(&endpoint)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_bytes);
-                let auth_token = ray_args
-                    .token
-                    .clone()
+async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), CliError> {
+    let json = ray_args.json;
+    let req_body = build_hosted_raycast_request_body(&ray_args)?;
+    let (status_code, body) = if let Some(ref raw_url) = ray_args.url {
+        let endpoint = resolve_hosted_raycast_endpoint(raw_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(ray_args.timeout_ms))
+            .build()
+            .map_err(|e| {
+                CliError::Runtime(format!("Failed to initialize HTTP client: {e}"))
+            })?;
+        let body_bytes = serde_json::to_vec(&req_body)?;
+        let mut req = client
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+        let auth_token = ray_args
+            .token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CGS_AUTH_TOKEN")
+                    .ok()
                     .filter(|t| !t.trim().is_empty())
-                    .or_else(|| {
-                        std::env::var("CGS_AUTH_TOKEN")
-                            .ok()
-                            .filter(|t| !t.trim().is_empty())
-                    });
-                if let Some(tok) = auth_token {
-                    req = req.header("Authorization", format!("Bearer {}", tok.trim()));
-                }
-                let resp = req.send().await.map_err(|e| {
-                    CliError::Runtime(format!("Hosted raycast request to '{endpoint}' failed: {e}"))
-                })?;
-                let code = resp.status().as_u16();
-                let bytes = resp.bytes().await.map_err(|e| {
-                    CliError::Runtime(format!(
-                        "Failed reading hosted raycast response from '{endpoint}': {e}"
-                    ))
-                })?;
-                let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-                    let preview = String::from_utf8_lossy(&bytes);
-                    CliError::Runtime(format!(
-                        "Invalid JSON response from '{endpoint}' (HTTP {code}): {e} ({})",
-                        preview.trim()
-                    ))
-                })?;
-                (code, parsed)
-            } else {
-                let state = local_app_state();
-                invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(req_body))
-                    .await
-                    .map_err(CliError::Runtime)?
-            };
-
-            if status_code >= 400 && !is_hosted_raycast_unavailable(&body) {
-                let msg = body
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        format!("hosted raycast failed with HTTP {status_code}: {body}")
-                    });
-                return Err(if status_code == 400 || status_code == 422 {
-                    CliError::Usage(msg)
-                } else {
-                    CliError::Runtime(msg)
-                });
-            }
-
-            if json {
-                println!("{}", serde_json::to_string_pretty(&body)?);
-            } else {
-                println!("{}", format_hosted_raycast_summary(&body));
-            }
-            Ok(())
+            });
+        if let Some(tok) = auth_token {
+            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
         }
+        let resp = req.send().await.map_err(|e| {
+            CliError::Runtime(format!("Hosted raycast request to '{endpoint}' failed: {e}"))
+        })?;
+        let code = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| {
+            CliError::Runtime(format!(
+                "Failed reading hosted raycast response from '{endpoint}': {e}"
+            ))
+        })?;
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            let preview = String::from_utf8_lossy(&bytes);
+            CliError::Runtime(format!(
+                "Invalid JSON response from '{endpoint}' (HTTP {code}): {e} ({})",
+                preview.trim()
+            ))
+        })?;
+        (code, parsed)
+    } else {
+        let state = local_app_state();
+        invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(req_body))
+            .await
+            .map_err(CliError::Runtime)?
+    };
+
+    if status_code >= 400 && !is_hosted_raycast_unavailable(&body) {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                format!("hosted raycast failed with HTTP {status_code}: {body}")
+            });
+        return Err(if status_code == 400 || status_code == 422 {
+            CliError::Usage(msg)
+        } else {
+            CliError::Runtime(msg)
+        });
     }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        println!("{}", format_hosted_raycast_summary(&body));
+    }
+    Ok(())
 }
 
 async fn write_raycast_spectrum_output(
@@ -11024,8 +11024,8 @@ mod tests {
     fn test_hosted_raycast_cli_parsing_and_conflicts() {
         let cli = Cli::try_parse_from([
             "cgs",
-            "hosted",
             "raycast",
+            "hosted",
             "--galaxy",
             "cgm-488530",
             "--base-url",
@@ -11037,24 +11037,26 @@ mod tests {
             "--prefer-local",
             "--json",
         ])
-        .expect("parse hosted raycast with -b");
+        .expect("parse raycast hosted with -b");
         assert!(cli.wants_json());
         match cli.command {
-            Commands::Hosted(args) => match args.command {
-                HostedSubcommand::Raycast(ray) => {
-                    assert_eq!(ray.object_id, "cgm-488530");
-                    assert_eq!(ray.b_kpc, Some(45.0));
-                    assert_eq!(ray.ions.as_deref(), Some("HI,MgII,OVI"));
-                    assert!(ray.prefer_local);
-                }
-            },
-            _ => panic!("expected Commands::Hosted"),
+            Commands::Raycast {
+                subcommand: Some(RaycastSubcommand::Hosted(ray)),
+                ..
+            } => {
+                assert_eq!(ray.object_id, "cgm-488530");
+                assert_eq!(ray.b_kpc, Some(45.0));
+                assert_eq!(ray.ions.as_deref(), Some("HI,MgII,OVI"));
+                assert!(ray.prefer_local);
+                assert!(ray.json);
+            }
+            _ => panic!("expected Commands::Raycast hosted subcommand"),
         }
 
         let cli_p0p1 = Cli::try_parse_from([
             "cgs",
-            "hosted",
             "raycast",
+            "hosted",
             "--object-id",
             "cgm-488530",
             "--p0",
@@ -11071,18 +11073,18 @@ mod tests {
             "cloudy",
             "--no-absorbers",
         ])
-        .expect("parse hosted raycast with --p0/--p1");
+        .expect("parse raycast hosted with --p0/--p1");
         assert!(!cli_p0p1.wants_json());
 
         assert!(
-            Cli::try_parse_from(["cgs", "hosted", "raycast", "--p0", "0,0,-100"]).is_err(),
+            Cli::try_parse_from(["cgs", "raycast", "hosted", "--p0", "0,0,-100"]).is_err(),
             "--p0 without --p1 must fail"
         );
         assert!(
             Cli::try_parse_from([
                 "cgs",
-                "hosted",
                 "raycast",
+                "hosted",
                 "--b-kpc",
                 "30",
                 "--p0",
@@ -11096,8 +11098,8 @@ mod tests {
         assert!(
             Cli::try_parse_from([
                 "cgs",
-                "hosted",
                 "raycast",
+                "hosted",
                 "--b-kpc",
                 "30",
                 "--impact-b",
@@ -11113,8 +11115,8 @@ mod tests {
         // 1. Impact parameter in kpc converts to exact p0->p1 segment with impact parameter b_kpc
         let cli_b = Cli::try_parse_from([
             "cgs",
-            "hosted",
             "raycast",
+            "hosted",
             "--galaxy",
             "cgm-488530",
             "--b-kpc",
@@ -11131,10 +11133,13 @@ mod tests {
             "--no-absorbers",
         ])
         .expect("parse");
-        let Commands::Hosted(h) = cli_b.command else {
-            panic!("expected Hosted");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli_b.command
+        else {
+            panic!("expected Raycast hosted");
         };
-        let HostedSubcommand::Raycast(ray) = h.command;
         let payload = build_hosted_raycast_request_body(&ray).expect("build payload");
         assert_eq!(payload["object_id"], "cgm-488530");
         assert_eq!(payload["ions"], serde_json::json!(["HI", "OVI", "CIV"]));
@@ -11155,8 +11160,8 @@ mod tests {
         // 2. Normalized --impact-b forwards angular fields directly
         let cli_frac = Cli::try_parse_from([
             "cgs",
-            "hosted",
             "raycast",
+            "hosted",
             "--object-id",
             "cgm-488530",
             "--impact-b",
@@ -11175,10 +11180,13 @@ mod tests {
             "cloudy",
         ])
         .expect("parse frac");
-        let Commands::Hosted(h_frac) = cli_frac.command else {
-            panic!("expected Hosted");
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray_frac)),
+            ..
+        } = cli_frac.command
+        else {
+            panic!("expected Raycast hosted");
         };
-        let HostedSubcommand::Raycast(ray_frac) = h_frac.command;
         let payload_frac = build_hosted_raycast_request_body(&ray_frac).expect("build frac payload");
         assert_eq!(payload_frac["impact_b"], 0.4);
         assert_eq!(payload_frac["azimuth_deg"], 45.0);
@@ -11190,17 +11198,29 @@ mod tests {
         assert!(payload_frac.get("p0").is_none());
 
         // 3. Validation errors
-        let bad_b = Cli::try_parse_from(["cgs", "hosted", "raycast", "--b-kpc", "-10.0"]).unwrap();
-        let Commands::Hosted(hb) = bad_b.command else { panic!() };
-        let HostedSubcommand::Raycast(rb) = hb.command;
+        let bad_b =
+            Cli::try_parse_from(["cgs", "raycast", "hosted", "--b-kpc", "-10.0"]).unwrap();
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(rb)),
+            ..
+        } = bad_b.command
+        else {
+            panic!()
+        };
         assert!(matches!(
             build_hosted_raycast_request_body(&rb),
             Err(CliError::Usage(_))
         ));
 
-        let bad_ions = Cli::try_parse_from(["cgs", "hosted", "raycast", "--ions", " , "]).unwrap();
-        let Commands::Hosted(hi) = bad_ions.command else { panic!() };
-        let HostedSubcommand::Raycast(ri) = hi.command;
+        let bad_ions =
+            Cli::try_parse_from(["cgs", "raycast", "hosted", "--ions", " , "]).unwrap();
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ri)),
+            ..
+        } = bad_ions.command
+        else {
+            panic!()
+        };
         assert!(matches!(
             build_hosted_raycast_request_body(&ri),
             Err(CliError::Usage(_))
@@ -11208,16 +11228,21 @@ mod tests {
 
         let bad_seg = Cli::try_parse_from([
             "cgs",
-            "hosted",
             "raycast",
+            "hosted",
             "--p0",
             "10,20,30",
             "--p1",
             "10,20,30",
         ])
         .unwrap();
-        let Commands::Hosted(hs) = bad_seg.command else { panic!() };
-        let HostedSubcommand::Raycast(rs) = hs.command;
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(rs)),
+            ..
+        } = bad_seg.command
+        else {
+            panic!()
+        };
         assert!(matches!(
             build_hosted_raycast_request_body(&rs),
             Err(CliError::Usage(_))
@@ -11318,8 +11343,8 @@ mod tests {
         let state = AppState::new("ui/dist".to_string(), tmp.join("cache"));
         let cli = Cli::try_parse_from([
             "cgs",
-            "hosted",
             "raycast",
+            "hosted",
             "--galaxy",
             "cgm-uncached-999999",
             "--b-kpc",
@@ -11330,8 +11355,13 @@ mod tests {
             "--json",
         ])
         .expect("parse");
-        let Commands::Hosted(h) = cli.command else { panic!() };
-        let HostedSubcommand::Raycast(ray) = h.command;
+        let Commands::Raycast {
+            subcommand: Some(RaycastSubcommand::Hosted(ray)),
+            ..
+        } = cli.command
+        else {
+            panic!()
+        };
         let payload = build_hosted_raycast_request_body(&ray).expect("payload");
         let (code, body) =
             invoke_local_api_json(state, "POST", "/api/hosted/raycast", Some(payload))

@@ -132,12 +132,12 @@ cgs raycast --demo-cells 2000 --csv
 cgs raycast --demo-cells 2000 --latex
 ```
 
-### Hosted Option B Raycasting (`cgs hosted raycast`)
-Cast a live Rust `cgs-core` sightline against a hosted Hugging Face Option B (`.cgs1`) gas bundle (in-process via local confined SSD cache, or against a running `cgs serve` with `--url`). If no `.cgs1` bundle is published or cached for that galaxy, `cgs hosted raycast` prints honest `HostedRayCastUnavailable` diagnostics (including `fallback_reason` and `checked_urls`):
+### Hosted Option B Raycasting (`cgs raycast hosted`)
+Cast a live Rust `cgs-core` sightline against a hosted Hugging Face Option B (`.cgs1`) gas bundle (in-process via local confined SSD cache, or against a running `cgs serve` with `--url`). If no `.cgs1` bundle is published or cached for that galaxy, `cgs raycast hosted` prints honest `HostedRayCastUnavailable` diagnostics (including `fallback_reason` and `checked_urls`):
 
 ```bash
 # Impact parameter b in kpc with ion filter and local-cache-only mode (no network)
-cgs hosted raycast \
+cgs raycast hosted \
   --galaxy cgm-488530 \
   --b-kpc 45 \
   --ions HI,MgII,CIV,OVI \
@@ -145,7 +145,7 @@ cgs hosted raycast \
   --json
 
 # Custom 2-point sightline against a running cgs serve instance
-cgs hosted raycast \
+cgs raycast hosted \
   --url http://127.0.0.1:8790 \
   --object-id cgm-488530 \
   --p0 -25,0,-150 \
