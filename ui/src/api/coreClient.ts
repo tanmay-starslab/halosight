@@ -6,10 +6,25 @@ import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
 import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
 import {
+  DEFAULT_COALESCER_TTL_MS,
+  RequestCoalescer,
+  appendRefreshQueryParam,
+  type CoalesceOptions,
+  type InvalidationListener,
+} from '../lib/requestCoalescer';
+import {
   coreAbortRegistry,
   createLinkedAbort,
   inFlightTracker,
 } from './requestScheduler';
+export {
+  DEFAULT_COALESCER_TTL_MS,
+  RequestCoalescer,
+  appendRefreshQueryParam,
+  type CoalesceOptions,
+  type InvalidationListener,
+  type RequestCoalescerOptions,
+} from '../lib/requestCoalescer';
 export {
   KeyedAbortController,
   coreAbortRegistry,
@@ -912,6 +927,114 @@ interface PackfileStatusFilePayload {
   entries?: PackfileStatusEntrySummary[];
 }
 
+/**
+ * Shared in-flight coalescer & short-TTL (15s) cache for read-only status and
+ * environment probe endpoints (`/api/backends/status`, `/api/envs`,
+ * `/api/toolkits/<id>/status`).
+ */
+export const statusRequestCoalescer = new RequestCoalescer({
+  defaultTtlMs: DEFAULT_COALESCER_TTL_MS,
+});
+
+export interface StatusFetchOptions extends CoalesceOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+}
+
+async function readStatusErrorMessage(resp: Response): Promise<string> {
+  try {
+    const body = (await resp.json()) as { error?: unknown };
+    if (typeof body?.error === 'string' && body.error.trim().length > 0) {
+      return body.error;
+    }
+  } catch {
+    // Response body was not JSON
+  }
+  return `HTTP ${resp.status}`;
+}
+
+/**
+ * Coalesced JSON `GET` helper for read-only status/environment endpoints.
+ *
+ * - Concurrent callers share a single in-flight HTTP request.
+ * - Successful responses are cached for `ttlMs` (default 15s).
+ * - Errors/non-2xx responses are never cached.
+ * - `refresh: true` bypasses the client cache and appends `?refresh=true`
+ *   (or `&refresh=true`) to also bypass server-side status probe caches.
+ */
+export function fetchCoalescedStatusJson<T>(
+  path: string,
+  opts: StatusFetchOptions = {},
+): Promise<T> {
+  const base = opts.apiBase ?? API_BASE;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const url = `${base}${normalizedPath}`;
+  const fetcher: typeof fetch = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+
+  return statusRequestCoalescer.get<T>(
+    url,
+    async (requestUrl, signal) => {
+      const resp = await fetcher(requestUrl, { signal });
+      if (!resp.ok) {
+        throw new Error(await readStatusErrorMessage(resp));
+      }
+      return (await resp.json()) as T;
+    },
+    {
+      refresh: opts.refresh,
+      ttlMs: opts.ttlMs,
+      signal: opts.signal,
+    },
+  );
+}
+
+/** Coalesced fetch for `GET /api/backends/status[?refresh=true]`. */
+export function fetchBackendsStatusJson<T = unknown>(
+  opts: StatusFetchOptions = {},
+): Promise<T> {
+  return fetchCoalescedStatusJson<T>('/api/backends/status', opts);
+}
+
+/** Coalesced fetch for `GET /api/envs[?sizes=1][&refresh=true]`. */
+export function fetchEnvsStatusJson<T = unknown>(
+  opts: StatusFetchOptions & { sizes?: boolean } = {},
+): Promise<T> {
+  const path = opts.sizes ? '/api/envs?sizes=1' : '/api/envs';
+  return fetchCoalescedStatusJson<T>(path, opts);
+}
+
+/** Coalesced fetch for `GET /api/toolkits/<id>/status[?refresh=true]`. */
+export function fetchToolkitStatusJson<T = unknown>(
+  toolkitId: string,
+  opts: StatusFetchOptions = {},
+): Promise<T> {
+  return fetchCoalescedStatusJson<T>(
+    `/api/toolkits/${encodeURIComponent(toolkitId)}/status`,
+    opts,
+  );
+}
+
+/** Invalidate cached status/env entries (all entries or matching key/path prefix). */
+export function invalidateStatusCaches(keyOrPrefix?: string): void {
+  statusRequestCoalescer.invalidate(keyOrPrefix);
+}
+
+/** Subscribe to status cache invalidations (used to keep secondary caches in sync). */
+export function onStatusCacheInvalidated(listener: InvalidationListener): () => void {
+  return statusRequestCoalescer.onInvalidate(listener);
+}
+
+/**
+ * Invalidate all client-side environment, backend, and toolkit status caches
+ * after any `/api/envs/*` mutation (install, update, repair, remove, cancel,
+ * cache clear) completes.
+ */
+export function notifyEnvMutationCompleted(): void {
+  statusRequestCoalescer.invalidate('/api/envs');
+  statusRequestCoalescer.invalidate('/api/backends/status');
+  statusRequestCoalescer.invalidate('/api/toolkits/');
+}
+
 interface PackfileStatusPayload {
   pack_dir_configured?: boolean;
   offline_ready?: boolean;
@@ -921,13 +1044,20 @@ interface PackfileStatusPayload {
 let packfileStatusCache: { fetchedAt: number; payload: PackfileStatusPayload | null } | null = null;
 const PACKFILE_STATUS_CACHE_TTL_MS = 10_000;
 
-export async function fetchPackfileStatusCached(signal?: AbortSignal): Promise<PackfileStatusPayload | null> {
-  if (packfileStatusCache && Date.now() - packfileStatusCache.fetchedAt < PACKFILE_STATUS_CACHE_TTL_MS) {
+export async function fetchPackfileStatusCached(
+  signal?: AbortSignal,
+  opts: { refresh?: boolean } = {},
+): Promise<PackfileStatusPayload | null> {
+  const forceRefresh = opts.refresh === true;
+  if (!forceRefresh && packfileStatusCache && Date.now() - packfileStatusCache.fetchedAt < PACKFILE_STATUS_CACHE_TTL_MS) {
     return packfileStatusCache.payload;
   }
   const cacheGen = clientDatasetCacheGeneration;
   try {
-    const res = await fetch(`${API_BASE}/api/packfile/status`, { signal });
+    const url = forceRefresh
+      ? appendRefreshQueryParam(`${API_BASE}/api/packfile/status`)
+      : `${API_BASE}/api/packfile/status`;
+    const res = await fetch(url, { signal });
     if (!res.ok) {
       if (cacheGen === clientDatasetCacheGeneration) {
         packfileStatusCache = { fetchedAt: Date.now(), payload: null };
@@ -2493,6 +2623,7 @@ export function clearClientDatasetCache(): { clearedEntries: number; freedBytes:
   hostedBinInFlight.clear();
   hostedCompsBundleInFlight.clear();
   packfileStatusCache = null;
+  statusRequestCoalescer.invalidate();
   return { clearedEntries, freedBytes };
 }
 

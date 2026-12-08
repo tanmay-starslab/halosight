@@ -1,4 +1,8 @@
-import { API_BASE } from '../api/client';
+import {
+  API_BASE,
+  fetchEnvsStatusJson,
+  notifyEnvMutationCompleted,
+} from '../api/coreClient';
 import { readNdjson } from './backendInstall';
 
 /** Client for the app-managed toolkit environments (`/api/envs*`, `crates/cgs-server/src/envs.rs`). */
@@ -62,6 +66,10 @@ interface Opts {
   apiBase?: string;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  /** When true, bypass both client and server TTL caches (`?refresh=true`). */
+  refresh?: boolean;
+  /** Optional client cache TTL override in milliseconds. */
+  ttlMs?: number;
 }
 
 const doFetch = (opts: Opts): typeof fetch => opts.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -77,11 +85,14 @@ async function errorOf(resp: Response): Promise<string> {
 }
 
 export async function fetchEnvs(sizes: boolean, opts: Opts = {}): Promise<EnvsStatus> {
-  const resp = await doFetch(opts)(`${opts.apiBase ?? API_BASE}/api/envs${sizes ? '?sizes=1' : ''}`, {
+  return fetchEnvsStatusJson<EnvsStatus>({
+    sizes,
+    apiBase: opts.apiBase,
+    fetchImpl: opts.fetchImpl,
     signal: opts.signal,
+    refresh: opts.refresh,
+    ttlMs: opts.ttlMs,
   });
-  if (!resp.ok) throw new Error(await errorOf(resp));
-  return (await resp.json()) as EnvsStatus;
 }
 
 /** Start an op. Install, update and repair return an op id; remove returns the bytes freed. */
@@ -95,6 +106,7 @@ export async function startEnvAction(
     { method: 'POST', signal: opts.signal },
   );
   if (!resp.ok) return { error: await errorOf(resp) };
+  notifyEnvMutationCompleted();
   const body = (await resp.json()) as { op_id?: string; freed_bytes?: number };
   return { opId: body.op_id, freedBytes: body.freed_bytes };
 }
@@ -132,6 +144,7 @@ export async function followEnvOp(
       };
     }
   });
+  notifyEnvMutationCompleted();
   return result;
 }
 
@@ -140,7 +153,11 @@ export async function cancelEnvOp(opId: string, opts: Opts = {}): Promise<string
     `${opts.apiBase ?? API_BASE}/api/envs/ops/${encodeURIComponent(opId)}/cancel`,
     { method: 'POST', signal: opts.signal },
   );
-  return resp.ok ? null : errorOf(resp);
+  if (resp.ok) {
+    notifyEnvMutationCompleted();
+    return null;
+  }
+  return errorOf(resp);
 }
 
 export async function clearEnvCache(opts: Opts = {}): Promise<string | null> {
@@ -148,7 +165,11 @@ export async function clearEnvCache(opts: Opts = {}): Promise<string | null> {
     method: 'DELETE',
     signal: opts.signal,
   });
-  return resp.ok ? null : errorOf(resp);
+  if (resp.ok) {
+    notifyEnvMutationCompleted();
+    return null;
+  }
+  return errorOf(resp);
 }
 
 /** The one button a group offers in its state (remove and cancel are separate). */

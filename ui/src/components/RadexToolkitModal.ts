@@ -1,7 +1,7 @@
 import '../styles/radex-toolkit-modal.css';
 import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { API_BASE } from '../api/client';
+import { API_BASE, notifyEnvMutationCompleted } from '../api/client';
 import { store } from '../state/store';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
@@ -1028,6 +1028,7 @@ export class RadexToolkitModal {
         const text = await resp.text();
         throw new Error(text || `HTTP ${resp.status}`);
       }
+      notifyEnvMutationCompleted();
       this.opts.onNotify?.('RADEX env install started', 'pythonradex managed uv environment');
       this.installEnvBtnEl.textContent = 'Install Started';
       window.setTimeout(() => {

@@ -10,7 +10,7 @@
  *   5. 1-Click PEP 8 `import yt` Script & Jupyter Notebook Export
  */
 
-import { API_BASE } from '../api/client';
+import { API_BASE, notifyEnvMutationCompleted } from '../api/client';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { workspaceRouter } from '../state/workspaceRouter';
@@ -1466,6 +1466,7 @@ export class YtWorkbenchModal {
         const body = (await resp.json().catch(() => ({}))) as { error?: string };
         this.setError(body.error ?? `Failed to start cgm env install (HTTP ${resp.status})`);
       } else {
+        notifyEnvMutationCompleted();
         this.setError(null);
         this.opts.onNotify?.('Started managed cgm env install', 'Refresh Status once installation completes');
         await this.refreshStatus(true);
