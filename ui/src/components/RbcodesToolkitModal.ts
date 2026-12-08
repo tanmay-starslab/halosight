@@ -1031,7 +1031,7 @@ export class RbcodesToolkitModal {
 
             <div class="rbc-tk-section">
               <div class="rbc-tk-section-title">Execution Engine</div>
-              <label class="rbc-tk-field" data-cursor="pointer" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
+              <label class="rbc-tk-field" data-cursor="pointer" style="flex-direction:row;align-items:center;gap:8px;">
                 <input type="checkbox" id="rbc-prefer-python" data-cursor="pointer" />
                 <span class="rbc-tk-label">Use Python rbcodes bridge (Legendre)</span>
               </label>
