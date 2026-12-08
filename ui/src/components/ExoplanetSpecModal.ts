@@ -12,6 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type ExoplanetTabId = 'transmission' | 'opacity' | 'tp-eclipse' | 'benchmarks';
 export type ExoplanetPresetId = 'wasp39b' | 'k2_18b' | 'trappist1e' | 'hd209458b' | 'wasp96b';
 export type JwstInstrumentId = 'nirspec_prism' | 'nirspec_g395h' | 'miri_lrs';
@@ -456,7 +457,7 @@ export class ExoplanetSpecModal {
           <div class="exospec-header-controls">
             <label class="exospec-select-wrap" data-tip-title="JWST Benchmark Exoplanet" data-tip="Switch between 5 curated JWST benchmark atmospheres spanning hot Jupiters, warm Saturns, Hycean sub-Neptunes, and rocky terrestrial worlds.">
               <span class="exospec-ctrl-label">Planet</span>
-              <select class="exospec-select" data-slot="preset-select" aria-label="Exoplanet Preset">
+              <select class="exospec-select" data-cursor="pointer" data-slot="preset-select" aria-label="Exoplanet Preset">
                 <option value="wasp39b">WASP-39b (ERS CO2 + SO2)</option>
                 <option value="k2_18b">K2-18b (Hycean CH4 + CO2)</option>
                 <option value="trappist1e">TRAPPIST-1e (Rocky N2 + O3)</option>
@@ -466,32 +467,32 @@ export class ExoplanetSpecModal {
             </label>
             <label class="exospec-select-wrap" data-tip-title="JWST Spectroscopic Mode" data-tip="Simulate NIRSpec PRISM (0.6-5.3 um), NIRSpec G395H (2.87-5.14 um), or MIRI LRS (5.0-12.0 um) photon noise and resolving power.">
               <span class="exospec-ctrl-label">JWST</span>
-              <select class="exospec-select" data-slot="inst-select" aria-label="JWST Instrument">
+              <select class="exospec-select" data-cursor="pointer" data-slot="inst-select" aria-label="JWST Instrument">
                 <option value="nirspec_prism">NIRSpec PRISM (0.6–5.3 μm)</option>
                 <option value="nirspec_g395h">NIRSpec G395H (2.87–5.14 μm)</option>
                 <option value="miri_lrs">MIRI LRS (5.0–12.0 μm)</option>
               </select>
             </label>
-            <button type="button" class="exospec-btn" data-action="export-csv" data-tip-title="Export Spectrum CSV" data-tip="Download RFC-4180 CSV of 0.5-12 um transmission depth, secondary eclipse depth, brightness temperature, and photosphere pressure.">CSV</button>
-            <button type="button" class="exospec-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* of per-species mixing ratios, feature amplitudes, and JWST detection significance.">ApJ TeX</button>
-            <button type="button" class="exospec-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Guillot 2010, Seager & Sasselov 2000, JWST ERS Team 2023, Rustamkulov+23, Alderson+23, Madhusudhan+23).">BibTeX</button>
-            <button type="button" class="exospec-close-btn" data-action="close" aria-label="Close Exoplanet Spectroscopy Studio">
+            <button type="button" class="exospec-btn" data-cursor="pointer" data-action="export-csv" data-tip-title="Export Spectrum CSV" data-tip="Download RFC-4180 CSV of 0.5-12 um transmission depth, secondary eclipse depth, brightness temperature, and photosphere pressure.">CSV</button>
+            <button type="button" class="exospec-btn" data-cursor="pointer" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* of per-species mixing ratios, feature amplitudes, and JWST detection significance.">ApJ TeX</button>
+            <button type="button" class="exospec-btn" data-cursor="pointer" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Guillot 2010, Seager & Sasselov 2000, JWST ERS Team 2023, Rustamkulov+23, Alderson+23, Madhusudhan+23).">BibTeX</button>
+            <button type="button" class="exospec-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Exoplanet Spectroscopy Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="exospec-tabs" role="tablist" aria-label="Exoplanet Spectroscopy Views">
-          <button type="button" class="exospec-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="transmission">
+          <button type="button" class="exospec-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-cursor="pointer" data-tab="transmission">
             1. JWST Transmission Spectrum
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="opacity">
+          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="opacity">
             2. Molecular Opacity Breakdown
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tp-eclipse">
+          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="tp-eclipse">
             ${formatMathHtml('3. $T(P)$ Profile & Secondary Eclipse')}
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
+          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="benchmarks">
             4. Multi-Transit S/N &amp; JWST Benchmarks
           </button>
         </nav>
@@ -502,7 +503,7 @@ export class ExoplanetSpecModal {
 
             <label class="exospec-bg-wrap">
               <span class="exospec-bg-label">Bulk Gas (Mean Mol. Weight μ)</span>
-              <select class="exospec-select exospec-select-full" data-slot="bg-select" aria-label="Bulk Background Gas">
+              <select class="exospec-select exospec-select-full" data-cursor="pointer" data-slot="bg-select" aria-label="Bulk Background Gas">
                 <option value="h2_he">H2/He Primordial (μ ~ 2.3 amu)</option>
                 <option value="n2">N2 Terrestrial (μ ~ 28.0 amu)</option>
                 <option value="co2">CO2 Venusian (μ ~ 44.0 amu)</option>
@@ -514,7 +515,7 @@ export class ExoplanetSpecModal {
                 <span>${formatMathHtml('Equilibrium $T_{\\rm eq}$')}</span>
                 <span class="mono" data-val="teq">1116 K</span>
               </div>
-              <input type="range" data-slider="teq" min="200" max="2800" step="10" value="1116" aria-label="Equilibrium temperature in Kelvin" />
+              <input type="range" data-cursor="pointer" data-slider="teq" min="200" max="2800" step="10" value="1116" aria-label="Equilibrium temperature in Kelvin" />
             </div>
 
             <div class="exospec-slider-row">
@@ -522,7 +523,7 @@ export class ExoplanetSpecModal {
                 <span>${formatMathHtml('Guillot $\\gamma_G$ (Vis/IR)')}</span>
                 <span class="mono" data-val="gammag">0.35</span>
               </div>
-              <input type="range" data-slider="gammag" min="0.10" max="4.00" step="0.05" value="0.35" aria-label="Guillot visible to IR opacity ratio" />
+              <input type="range" data-cursor="pointer" data-slider="gammag" min="0.10" max="4.00" step="0.05" value="0.35" aria-label="Guillot visible to IR opacity ratio" />
             </div>
 
             <div class="exospec-slider-row">
@@ -530,7 +531,7 @@ export class ExoplanetSpecModal {
                 <span>${formatMathHtml('Cloud Deck $\\log_{10} P_{\\rm cloud}$')}</span>
                 <span class="mono" data-val="pcloud">0.15 bar</span>
               </div>
-              <input type="range" data-slider="pcloud" min="-5.00" max="1.00" step="0.05" value="-0.82" aria-label="Cloud deck pressure in log10 bar" />
+              <input type="range" data-cursor="pointer" data-slider="pcloud" min="-5.00" max="1.00" step="0.05" value="-0.82" aria-label="Cloud deck pressure in log10 bar" />
             </div>
 
             <div class="exospec-slider-row">
@@ -538,7 +539,7 @@ export class ExoplanetSpecModal {
                 <span>Rayleigh Haze Factor</span>
                 <span class="mono" data-val="haze">2.0×</span>
               </div>
-              <input type="range" data-slider="haze" min="0.5" max="50.0" step="0.5" value="2.0" aria-label="Rayleigh haze enhancement factor" />
+              <input type="range" data-cursor="pointer" data-slider="haze" min="0.5" max="50.0" step="0.5" value="2.0" aria-label="Rayleigh haze enhancement factor" />
             </div>
 
             <div class="exospec-slider-row">
@@ -546,7 +547,7 @@ export class ExoplanetSpecModal {
                 <span>${formatMathHtml('JWST Transits $N_{\\rm tr}$')}</span>
                 <span class="mono" data-val="ntr">1</span>
               </div>
-              <input type="range" data-slider="ntr" min="1" max="50" step="1" value="1" aria-label="Number of stacked JWST transits" />
+              <input type="range" data-cursor="pointer" data-slider="ntr" min="1" max="50" step="1" value="1" aria-label="Number of stacked JWST transits" />
             </div>
 
             <div class="exospec-section-head">Molecular Mixing Ratios (${formatMathHtml('$\\log_{10} X_i$')})</div>
@@ -556,7 +557,7 @@ export class ExoplanetSpecModal {
                 <span>H<sub>2</sub>O (1.4 / 1.9 / 2.7 / 6.2 μm)</span>
                 <span class="mono" data-val="h2o">-2.30</span>
               </div>
-              <input type="range" data-slider="h2o" min="-9.0" max="-1.0" step="0.1" value="-2.3" aria-label="Log10 H2O volume mixing ratio" />
+              <input type="range" data-cursor="pointer" data-slider="h2o" min="-9.0" max="-1.0" step="0.1" value="-2.3" aria-label="Log10 H2O volume mixing ratio" />
             </div>
 
             <div class="exospec-slider-row">
@@ -564,7 +565,7 @@ export class ExoplanetSpecModal {
                 <span>CO<sub>2</sub> (4.3 μm Flagship)</span>
                 <span class="mono" data-val="co2">-3.85</span>
               </div>
-              <input type="range" data-slider="co2" min="-9.0" max="-1.0" step="0.05" value="-3.85" aria-label="Log10 CO2 volume mixing ratio" />
+              <input type="range" data-cursor="pointer" data-slider="co2" min="-9.0" max="-1.0" step="0.05" value="-3.85" aria-label="Log10 CO2 volume mixing ratio" />
             </div>
 
             <div class="exospec-slider-row">
@@ -572,7 +573,7 @@ export class ExoplanetSpecModal {
                 <span>CH<sub>4</sub> (3.3 / 7.7 μm)</span>
                 <span class="mono" data-val="ch4">-7.00</span>
               </div>
-              <input type="range" data-slider="ch4" min="-9.0" max="-1.0" step="0.1" value="-7.0" aria-label="Log10 CH4 volume mixing ratio" />
+              <input type="range" data-cursor="pointer" data-slider="ch4" min="-9.0" max="-1.0" step="0.1" value="-7.0" aria-label="Log10 CH4 volume mixing ratio" />
             </div>
 
             <div class="exospec-slider-row">
@@ -580,7 +581,7 @@ export class ExoplanetSpecModal {
                 <span>SO<sub>2</sub> (4.05 μm Photochem)</span>
                 <span class="mono" data-val="so2">-4.85</span>
               </div>
-              <input type="range" data-slider="so2" min="-10.0" max="-3.0" step="0.05" value="-4.85" aria-label="Log10 SO2 volume mixing ratio" />
+              <input type="range" data-cursor="pointer" data-slider="so2" min="-10.0" max="-3.0" step="0.05" value="-4.85" aria-label="Log10 SO2 volume mixing ratio" />
             </div>
 
             <div class="exospec-slider-row">
@@ -588,7 +589,7 @@ export class ExoplanetSpecModal {
                 <span>O<sub>3</sub> (9.6 μm Biosignature)</span>
                 <span class="mono" data-val="o3">-12.0</span>
               </div>
-              <input type="range" data-slider="o3" min="-12.0" max="-3.5" step="0.1" value="-12.0" aria-label="Log10 O3 volume mixing ratio" />
+              <input type="range" data-cursor="pointer" data-slider="o3" min="-12.0" max="-3.5" step="0.1" value="-12.0" aria-label="Log10 O3 volume mixing ratio" />
             </div>
 
             <div class="exospec-slider-row">
@@ -596,21 +597,21 @@ export class ExoplanetSpecModal {
                 <span>CO (2.35 / 4.67 μm)</span>
                 <span class="mono" data-val="co">-2.50</span>
               </div>
-              <input type="range" data-slider="co" min="-9.0" max="-1.0" step="0.1" value="-2.5" aria-label="Log10 CO volume mixing ratio" />
+              <input type="range" data-cursor="pointer" data-slider="co" min="-9.0" max="-1.0" step="0.1" value="-2.5" aria-label="Log10 CO volume mixing ratio" />
             </div>
 
             <div class="exospec-section-head">Plot Overlays</div>
             <div class="exospec-toggles">
-              <label class="exospec-check">
-                <input type="checkbox" data-toggle="errbars" checked />
+              <label class="exospec-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" data-toggle="errbars" checked />
                 <span>Mock JWST Photon Error Bars</span>
               </label>
-              <label class="exospec-check">
-                <input type="checkbox" data-toggle="callouts" checked />
+              <label class="exospec-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" data-toggle="callouts" checked />
                 <span>Molecular Band Callout Labels</span>
               </label>
-              <label class="exospec-check">
-                <input type="checkbox" data-toggle="zoom-inst" checked />
+              <label class="exospec-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" data-toggle="zoom-inst" checked />
                 <span>Zoom Tab 1 to JWST Bandpass</span>
               </label>
             </div>
@@ -635,7 +636,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="trans-badge">NIRSpec PRISM</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas role="img" data-canvas="transmission" aria-label="Exoplanet Spec transmission plot"></canvas>
+                    <canvas role="img" data-cursor="crosshair" data-canvas="transmission" aria-label="Exoplanet Spec transmission plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-canvas-card exospec-canvas-tall">
@@ -644,7 +645,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="resid-badge">Leave-One-Out</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas role="img" data-canvas="resid-sigma" aria-label="Exoplanet Spec residuals sigma plot"></canvas>
+                    <canvas role="img" data-cursor="crosshair" data-canvas="resid-sigma" aria-label="Exoplanet Spec residuals sigma plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -684,7 +685,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono">Isolated Species + Cloud/Rayleigh</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas role="img" data-canvas="opacity-overlay" aria-label="Exoplanet Spec opacity overlay plot"></canvas>
+                    <canvas role="img" data-cursor="crosshair" data-canvas="opacity-overlay" aria-label="Exoplanet Spec opacity overlay plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-canvas-card exospec-canvas-xl">
@@ -693,7 +694,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono">ppm Above Baseline</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas role="img" data-canvas="opacity-excess" aria-label="Exoplanet Spec opacity excess plot"></canvas>
+                    <canvas role="img" data-cursor="crosshair" data-canvas="opacity-excess" aria-label="Exoplanet Spec opacity excess plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -708,7 +709,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="tp-badge">60 Layers</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas role="img" data-canvas="tp-profile" aria-label="Exoplanet Spec tp profile plot"></canvas>
+                    <canvas role="img" data-cursor="crosshair" data-canvas="tp-profile" aria-label="Exoplanet Spec tp profile plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-canvas-card exospec-canvas-xl">
@@ -717,7 +718,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="eclipse-badge">Thermal Emission</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas role="img" data-canvas="eclipse-emission" aria-label="Exoplanet Spec eclipse emission plot"></canvas>
+                    <canvas role="img" data-cursor="crosshair" data-canvas="eclipse-emission" aria-label="Exoplanet Spec eclipse emission plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -732,7 +733,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="sn-badge">3σ | 5σ Thresholds</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas role="img" data-canvas="transit-sn" aria-label="Exoplanet Spec transit sn plot"></canvas>
+                    <canvas role="img" data-cursor="crosshair" data-canvas="transit-sn" aria-label="Exoplanet Spec transit sn plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-table-card exospec-bench-card">
@@ -779,6 +780,33 @@ export class ExoplanetSpecModal {
     this.tpCanvas = this.el.querySelector('[data-canvas="tp-profile"]')!;
     this.eclipseCanvas = this.el.querySelector('[data-canvas="eclipse-emission"]')!;
     this.snCanvas = this.el.querySelector('[data-canvas="transit-sn"]')!;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading JWST exoplanet spectroscopy KPIs',
+      cards: [{ titleWidth: 44, lineWidths: [82, 62], compact: true }],
+    })}</div>`;
+    this.speciesTableBodyEl.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
+      label: 'Loading molecular species detection budget',
+      widths: [60, 86, 70],
+      includeTitle: true,
+      compact: true,
+    })}</td></tr>`;
+    this.speciesChipBarEl.innerHTML = renderSkeletonLines({
+      label: 'Loading molecular opacity toggles',
+      widths: [84],
+      compact: true,
+    });
+    if (!this.benchmarks) {
+      this.benchTableBodyEl.innerHTML = `<tr><td colspan="6">${renderSkeletonLines({
+        label: 'Loading JWST exoplanet benchmarks',
+        widths: [58, 84, 68],
+        includeTitle: true,
+        compact: true,
+      })}</td></tr>`;
+    }
   }
 
   private bindEvents(): void {
@@ -977,6 +1005,9 @@ export class ExoplanetSpecModal {
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Running RT…';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     try {
       const tasks: Promise<void>[] = [];
       tasks.push(
@@ -1020,6 +1051,14 @@ export class ExoplanetSpecModal {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.speciesTableBodyEl.innerHTML = `<tr><td colspan="8">Radiative transfer spectrum unavailable.</td></tr>`;
+        this.speciesChipBarEl.innerHTML = '';
+        if (!this.benchmarks) {
+          this.benchTableBodyEl.innerHTML = `<tr><td colspan="6">JWST benchmarks unavailable.</td></tr>`;
+        }
+      }
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
@@ -1128,7 +1167,7 @@ export class ExoplanetSpecModal {
         const active = this.isolatedSpecies.has(sp.species_id);
         const col = speciesColor(sp.species_id, t);
         return `
-          <button type="button" class="exospec-chip ${active ? 'active' : ''}" data-species-chip="${escapeHtml(sp.species_id)}">
+          <button type="button" class="exospec-chip ${active ? 'active' : ''}" data-cursor="pointer" data-species-chip="${escapeHtml(sp.species_id)}">
             <span class="exospec-swatch" style="background:${col}"></span>
             <span>${speciesHtml(sp.species_id)}</span>
             <span class="mono exospec-chip-ppm">${sp.peak_feature_ppm.toFixed(0)} ppm</span>
@@ -1161,7 +1200,7 @@ export class ExoplanetSpecModal {
       .map((b) => {
         const active = b.preset_id === this.preset;
         return `
-          <tr class="exospec-bench-click ${active ? 'exospec-row-highlight' : ''}" data-load-preset="${escapeHtml(b.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
+          <tr class="exospec-bench-click ${active ? 'exospec-row-highlight' : ''}" data-cursor="pointer" data-load-preset="${escapeHtml(b.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
             <td><strong>${escapeHtml(b.planet_name)}</strong></td>
             <td class="mono">${formatRadiusLabelHtml(b.r_p_label)}</td>
             <td class="mono">${Math.round(b.t_eq_k)} K</td>

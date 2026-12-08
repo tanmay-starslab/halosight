@@ -5,6 +5,7 @@ import {
   isEditableKeyTarget,
   isInteractiveSpaceTarget,
 } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { store } from '../state/store';
 import { getCachedRgbLut256 } from '../utils/canvasPerf';
 import { formatMathHtml } from '../utils/mathFormat';
@@ -312,6 +313,8 @@ function ensureStyles(): void {
     .ts-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
+      min-width: 24px;
       padding: 4px 9px;
       border-radius: 6px;
       border: 1px solid var(--border-hairline);
@@ -378,6 +381,7 @@ function ensureStyles(): void {
     .ts-select {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
       padding: 4px 8px;
       border-radius: 6px;
       border: 1px solid var(--border-hairline);
@@ -406,6 +410,8 @@ function ensureStyles(): void {
     .ts-seg-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
+      min-width: 24px;
       padding: 3px 8px;
       border-radius: 5px;
       color: var(--text-secondary);
@@ -490,6 +496,26 @@ function ensureStyles(): void {
       width: 100%;
       height: 100%;
       display: block;
+    }
+    .ts-viewport-skeleton {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(7, 9, 16, 0.88);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .ts-viewport-skeleton[hidden] {
+      display: none;
+    }
+    .ts-viewport-skeleton > .cgs-skeleton-stack {
+      max-width: 340px;
+    }
+    [data-theme='light'] .ts-viewport-skeleton {
+      background: rgba(244, 242, 236, 0.92);
     }
     .ts-readout-strip {
       display: flex;
@@ -671,8 +697,11 @@ function ensureStyles(): void {
       display: flex;
       flex-direction: column;
       align-items: center;
+      justify-content: center;
       gap: 1px;
       cursor: pointer;
+      min-height: 24px;
+      min-width: 24px;
       padding: 1px 3px;
       border-radius: 4px;
       border: none;
@@ -822,6 +851,7 @@ export class TimeSeriesStudioModal {
   private lockedBadge!: HTMLElement;
   private exportStatusEl!: HTMLElement;
   private mainCanvas!: HTMLCanvasElement;
+  private viewportSkeleton!: HTMLElement;
   private readoutStrip!: HTMLElement;
   private sparkCanvases: HTMLCanvasElement[] = [];
   private sparkValSlots: HTMLElement[] = [];
@@ -954,21 +984,21 @@ export class TimeSeriesStudioModal {
           <div class="ts-title-group">
             <span class="ts-icon-badge">${iconSvg('timeseries', 15)}</span>
             <h2 class="ts-title">Evolution Time-Series &amp; Movie Studio</h2>
-            <span class="ts-pill" data-slot="status-pill" role="status" aria-live="polite">Loading sequence...</span>
+            <span class="ts-pill" data-slot="status-pill" role="status" aria-live="polite">Initializing</span>
             <span class="ts-pill ts-pill-locked" data-slot="locked-badge">Locked Range</span>
           </div>
           <div class="ts-header-right">
             <span class="ts-export-status" data-slot="export-status" role="status" aria-live="polite"></span>
-            <button type="button" class="ts-btn" data-action="export-webm" data-tooltip="Record WebM movie using MediaRecorder">
+            <button type="button" class="ts-btn" data-cursor="pointer" data-action="export-webm" data-tooltip="Record WebM movie using MediaRecorder">
               ${iconSvg('download', 12)}<span>Export WebM</span>
             </button>
-            <button type="button" class="ts-btn ts-btn-primary" data-action="export-gif" data-tooltip="Encode 256-color Animated GIF89a with burned-in HUD">
+            <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="export-gif" data-tooltip="Encode 256-color Animated GIF89a with burned-in HUD">
               ${iconSvg('download', 12)}<span>Export GIF</span>
             </button>
-            <button type="button" class="ts-btn" data-action="export-pngs" data-tooltip="Export numbered PNG frames ZIP archive">
+            <button type="button" class="ts-btn" data-cursor="pointer" data-action="export-pngs" data-tooltip="Export numbered PNG frames ZIP archive">
               ${iconSvg('download', 12)}<span>Export PNGs</span>
             </button>
-            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close Time-Series Studio" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn-flat" data-cursor="pointer" data-action="close" aria-label="Close Time-Series Studio" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -976,28 +1006,28 @@ export class TimeSeriesStudioModal {
 
         <div class="ts-subbar">
           <div class="ts-controls-row">
-            <select class="ts-select" data-slot="preset-select" aria-label="Evolution Sequence Preset">
+            <select class="ts-select" data-cursor="pointer" data-slot="preset-select" aria-label="Evolution Sequence Preset">
               <option value="evolving_cgm_outflow">Evolving CGM Outflow (z = 2.0 -&gt; 0.0)</option>
               <option value="cluster_merger_shock">Cluster Merger Shock (z = 1.5 -&gt; 0.0)</option>
               <option value="local">Load Local Snapshot Directory / Glob...</option>
             </select>
 
             <div class="ts-seg" role="group" aria-label="Physical Field">
-              <button type="button" class="ts-seg-btn active" data-field="nh">nH</button>
-              <button type="button" class="ts-seg-btn" data-field="temp">T</button>
-              <button type="button" class="ts-seg-btn" data-field="z">Z</button>
-              <button type="button" class="ts-seg-btn" data-field="ovi">O VI</button>
-              <button type="button" class="ts-seg-btn" data-field="bmag">|B|</button>
+              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-field="nh">nH</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="temp">T</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="z">Z</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="ovi">O VI</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="bmag">|B|</button>
             </div>
 
             <div class="ts-seg" role="group" aria-label="Camera Orientation">
-              <button type="button" class="ts-seg-btn" data-view="face">Face-on</button>
-              <button type="button" class="ts-seg-btn active" data-view="edge">Edge-on</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-view="face">Face-on</button>
+              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-view="edge">Edge-on</button>
             </div>
           </div>
 
           <div class="ts-controls-row">
-            <button type="button" class="ts-btn" data-action="toggle-orbit" aria-pressed="true" data-tooltip="Display smooth orbit angle telemetry in viewport HUD">
+            <button type="button" class="ts-btn" data-cursor="pointer" data-action="toggle-orbit" aria-pressed="true" data-tooltip="Display smooth orbit angle telemetry in viewport HUD">
               Orbit HUD: On
             </button>
           </div>
@@ -1011,15 +1041,30 @@ export class TimeSeriesStudioModal {
             placeholder="/path/to/subbox/*.hdf5 or /path/to/snapdirs/ (comma-separated paths also supported)"
             aria-label="Local snapshot directory or glob pattern"
           />
-          <button type="button" class="ts-btn ts-btn-primary" data-action="load-local">Load Sequence</button>
+          <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="load-local">Load Sequence</button>
         </div>
 
         <div class="ts-stage">
           <div class="ts-viewport-col">
             <div class="ts-canvas-frame">
-              <canvas class="ts-main-canvas" data-slot="main-canvas"></canvas>
+              <canvas class="ts-main-canvas" data-slot="main-canvas" role="img" aria-label="Time-series evolution viewport" data-cursor="crosshair"></canvas>
+              <div class="ts-viewport-skeleton" data-slot="viewport-skeleton">
+                ${renderSkeletonCardStack({
+                  label: 'Loading time-series evolution sequence',
+                  cards: [
+                    { titleWidth: 48, lineWidths: [86, 68] },
+                    { titleWidth: 36, lineWidths: [74, 52], compact: true },
+                  ],
+                })}
+              </div>
             </div>
-            <div class="ts-readout-strip" data-slot="readout-strip"></div>
+            <div class="ts-readout-strip" data-slot="readout-strip">
+              ${renderSkeletonLines({
+                label: 'Loading epoch telemetry metrics',
+                widths: [78],
+                compact: true,
+              })}
+            </div>
           </div>
 
           <div class="ts-sparks-col">
@@ -1028,8 +1073,8 @@ export class TimeSeriesStudioModal {
                 <span class="ts-spark-title">SFR &amp; log N(O VI)</span>
                 <span class="ts-spark-vals" data-spark-vals="0"></span>
               </div>
-              <div class="ts-spark-canvas-wrap" data-spark-wrap="0">
-                <canvas class="ts-spark-canvas" data-spark-canvas="0"></canvas>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="0" data-cursor="ew-resize">
+                <canvas class="ts-spark-canvas" data-spark-canvas="0" role="img" aria-label="SFR and log N O VI sparkline" data-cursor="crosshair"></canvas>
               </div>
             </div>
 
@@ -1038,8 +1083,8 @@ export class TimeSeriesStudioModal {
                 <span class="ts-spark-title">Central <i>n</i><sub>e</sub> &amp; <i>T</i><sub>sl</sub></span>
                 <span class="ts-spark-vals" data-spark-vals="1"></span>
               </div>
-              <div class="ts-spark-canvas-wrap" data-spark-wrap="1">
-                <canvas class="ts-spark-canvas" data-spark-canvas="1"></canvas>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="1" data-cursor="ew-resize">
+                <canvas class="ts-spark-canvas" data-spark-canvas="1" role="img" aria-label="Central electron density and temperature sparkline" data-cursor="crosshair"></canvas>
               </div>
             </div>
 
@@ -1048,8 +1093,8 @@ export class TimeSeriesStudioModal {
                 <span class="ts-spark-title">FRB DM &amp; Compton-y</span>
                 <span class="ts-spark-vals" data-spark-vals="2"></span>
               </div>
-              <div class="ts-spark-canvas-wrap" data-spark-wrap="2">
-                <canvas class="ts-spark-canvas" data-spark-canvas="2"></canvas>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="2" data-cursor="ew-resize">
+                <canvas class="ts-spark-canvas" data-spark-canvas="2" role="img" aria-label="FRB dispersion measure and Compton-y sparkline" data-cursor="crosshair"></canvas>
               </div>
             </div>
           </div>
@@ -1058,21 +1103,21 @@ export class TimeSeriesStudioModal {
         <div class="ts-transport">
           <div class="ts-transport-row">
             <div class="ts-transport-left">
-              <button type="button" class="ts-btn ts-btn-primary" data-action="play-pause" data-tooltip="Play or Pause (Space)">
+              <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="play-pause" data-tooltip="Play or Pause (Space)">
                 Play
               </button>
-              <button type="button" class="ts-btn" data-action="step-back" data-tooltip="Step Backward">Prev</button>
-              <button type="button" class="ts-btn" data-action="step-fwd" data-tooltip="Step Forward">Next</button>
-              <button type="button" class="ts-btn" data-action="toggle-mode" data-tooltip="Toggle Loop or Boomerang playback">
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="step-back" data-tooltip="Step Backward">Prev</button>
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="step-fwd" data-tooltip="Step Forward">Next</button>
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="toggle-mode" data-tooltip="Toggle Loop or Boomerang playback">
                 Mode: Loop
               </button>
-              <select class="ts-select" data-slot="fps-select" aria-label="Playback FPS">
+              <select class="ts-select" data-cursor="pointer" data-slot="fps-select" aria-label="Playback FPS">
                 <option value="6">6 fps</option>
                 <option value="12" selected>12 fps</option>
                 <option value="24">24 fps</option>
                 <option value="30">30 fps</option>
               </select>
-              <button type="button" class="ts-btn" data-action="toggle-smooth" aria-pressed="true" data-tooltip="4x temporal subframe interpolation">
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="toggle-smooth" aria-pressed="true" data-tooltip="4x temporal subframe interpolation">
                 4x Subframes: On
               </button>
             </div>
@@ -1085,6 +1130,7 @@ export class TimeSeriesStudioModal {
             <input
               type="range"
               class="ts-scrubber"
+              data-cursor="pointer"
               data-slot="scrubber"
               min="0"
               max="7"
@@ -1092,7 +1138,13 @@ export class TimeSeriesStudioModal {
               value="0"
               aria-label="Cosmic Time and Redshift Scrubber"
             />
-            <div class="ts-epoch-ticks" data-slot="epoch-ticks"></div>
+            <div class="ts-epoch-ticks" data-slot="epoch-ticks">
+              ${renderSkeletonLines({
+                label: 'Loading evolution epoch timeline',
+                widths: [92],
+                compact: true,
+              })}
+            </div>
           </div>
         </div>
       </div>
@@ -1105,6 +1157,7 @@ export class TimeSeriesStudioModal {
     this.lockedBadge = this.el.querySelector('[data-slot="locked-badge"]')!;
     this.exportStatusEl = this.el.querySelector('[data-slot="export-status"]')!;
     this.mainCanvas = this.el.querySelector('[data-slot="main-canvas"]')!;
+    this.viewportSkeleton = this.el.querySelector('[data-slot="viewport-skeleton"]')!;
     this.readoutStrip = this.el.querySelector('[data-slot="readout-strip"]')!;
     this.sparkCanvases = [0, 1, 2].map(
       (i) => this.el.querySelector(`[data-spark-canvas="${i}"]`)!,
@@ -1377,6 +1430,9 @@ export class TimeSeriesStudioModal {
 
   private async openSequence(localOpts?: { paths?: string[]; dir_glob?: string }): Promise<void> {
     this.statusPill.textContent = 'Building sequence...';
+    if (!this.activeFrame && this.viewportSkeleton) {
+      this.viewportSkeleton.hidden = false;
+    }
     const body: Record<string, unknown> = {
       field: this.field,
       view: this.view,
@@ -1427,6 +1483,7 @@ export class TimeSeriesStudioModal {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
       this.statusPill.textContent = `Error: ${msg}`;
       this.options.onNotify?.('Failed to open time-series sequence', msg);
     } finally {
@@ -1460,6 +1517,7 @@ export class TimeSeriesStudioModal {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
       this.activeFrame = json;
+      if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
       this.updateHeaderMeta(
         json.locked_joint_bounds,
         json.field_units,
@@ -1478,6 +1536,7 @@ export class TimeSeriesStudioModal {
         return null;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.activeFrame && this.viewportSkeleton) this.viewportSkeleton.hidden = true;
       this.statusPill.textContent = `Frame error: ${msg}`;
       return null;
     } finally {
@@ -1523,7 +1582,7 @@ export class TimeSeriesStudioModal {
     this.ticksWrap.innerHTML = epochs
       .map(
         (ep) => `
-          <button type="button" class="ts-epoch-tick" data-epoch-idx="${ep.epoch_idx}" data-tooltip="Jump to Snap ${ep.snap_num}">
+          <button type="button" class="ts-epoch-tick" data-cursor="pointer" data-epoch-idx="${ep.epoch_idx}" data-tooltip="Jump to Snap ${ep.snap_num}">
             <span>z=${ep.redshift.toFixed(2)}</span>
             <span class="ts-tick-sub">${ep.lookback_gyr.toFixed(1)} Gyr</span>
           </button>

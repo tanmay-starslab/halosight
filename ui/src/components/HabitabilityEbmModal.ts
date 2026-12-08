@@ -10,6 +10,7 @@ import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type HabitabilityTabId = 'hz' | 'snowball' | 'seasonal' | 'benchmarks';
 export type HabitabilityPresetId =
   | 'earth_modern'
@@ -646,7 +647,7 @@ export class HabitabilityEbmModal {
           <div class="hab-header-controls">
             <div class="hab-select-wrap">
               <label class="hab-ctrl-label" for="hab-preset-select">Planet</label>
-              <select id="hab-preset-select" class="hab-select" data-slot="preset-select">
+              <select id="hab-preset-select" class="hab-select" data-cursor="pointer" data-slot="preset-select">
                 <option value="earth_modern">Earth (1.00 AU, G2V)</option>
                 <option value="trappist1e">TRAPPIST-1e (0.029 AU, M8V)</option>
                 <option value="proxima_cen_b">Proxima Centauri b (0.049 AU, M5.5V)</option>
@@ -654,27 +655,27 @@ export class HabitabilityEbmModal {
                 <option value="toi_700d">TOI-700 d (0.163 AU, M2V)</option>
               </select>
             </div>
-            <button class="hab-btn" type="button" data-action="export-csv" data-tooltip="Download 1D climate EBM latitude bands and hysteresis table as CSV">CSV</button>
-            <button class="hab-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX habitability scorecard">ApJ LaTeX</button>
-            <button class="hab-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
-            <button class="hab-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active planet preset">Reset</button>
-            <button class="hab-close-btn" type="button" data-action="close" aria-label="Close Lab">
+            <button class="hab-btn" type="button" data-cursor="pointer" data-action="export-csv" data-tooltip="Download 1D climate EBM latitude bands and hysteresis table as CSV">CSV</button>
+            <button class="hab-btn" type="button" data-cursor="pointer" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX habitability scorecard">ApJ LaTeX</button>
+            <button class="hab-btn" type="button" data-cursor="pointer" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="hab-btn" type="button" data-cursor="pointer" data-action="reset" data-tooltip="Reset sliders to active planet preset">Reset</button>
+            <button class="hab-close-btn" type="button" data-cursor="pointer" data-action="close" aria-label="Close Lab">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
         <div class="hab-tabs" role="tablist" aria-label="Planetary Habitability and Climate Views">
-          <button class="hab-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="hz">
+          <button class="hab-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-cursor="pointer" data-tab="hz">
             1. Kopparapu+13 Habitable Zone &amp; Planets
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="snowball">
+          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="snowball">
             2. Snowball Earth Hysteresis &amp; Bifurcation
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="seasonal">
+          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="seasonal">
             3. Seasonal Obliquity &amp; Tidal-Locking Map
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
+          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="benchmarks">
             4. Habitability Benchmarks &amp; ESI Scorecard
           </button>
         </div>
@@ -688,7 +689,7 @@ export class HabitabilityEbmModal {
                 <span>Stellar T<sub>eff</sub></span>
                 <span class="mono" data-val="tEff">5778 K</span>
               </div>
-              <input type="range" min="2500" max="7200" step="20" value="5778" data-param="tEff" aria-label="Host Star Effective Temperature" />
+              <input type="range" data-cursor="pointer" min="2500" max="7200" step="20" value="5778" data-param="tEff" aria-label="Host Star Effective Temperature" />
             </div>
 
             <div class="hab-slider-row">
@@ -696,7 +697,7 @@ export class HabitabilityEbmModal {
                 <span>Luminosity log<sub>10</sub>(L / L<sub>&#9737;</sub>)</span>
                 <span class="mono" data-val="logL">0.00 dex</span>
               </div>
-              <input type="range" min="-3.5" max="1.0" step="0.02" value="0.0" data-param="logL" aria-label="Log10 Stellar Luminosity" />
+              <input type="range" data-cursor="pointer" min="-3.5" max="1.0" step="0.02" value="0.0" data-param="logL" aria-label="Log10 Stellar Luminosity" />
             </div>
 
             <div class="hab-slider-row">
@@ -704,7 +705,7 @@ export class HabitabilityEbmModal {
                 <span>Semi-Major Axis a</span>
                 <span class="mono" data-val="logA">1.000 AU</span>
               </div>
-              <input type="range" min="-1.70" max="0.40" step="0.005" value="0.0" data-param="logA" aria-label="Log10 Orbital Semi-Major Axis" />
+              <input type="range" data-cursor="pointer" min="-1.70" max="0.40" step="0.005" value="0.0" data-param="logA" aria-label="Log10 Orbital Semi-Major Axis" />
             </div>
 
             <div class="hab-slider-row">
@@ -712,7 +713,7 @@ export class HabitabilityEbmModal {
                 <span>Axial Obliquity &#952;<sub>obl</sub></span>
                 <span class="mono" data-val="obliquity">23.4&deg;</span>
               </div>
-              <input type="range" min="0" max="90" step="0.5" value="23.44" data-param="obliquity" aria-label="Planetary Axial Obliquity" />
+              <input type="range" data-cursor="pointer" min="0" max="90" step="0.5" value="23.44" data-param="obliquity" aria-label="Planetary Axial Obliquity" />
             </div>
 
             <div class="hab-slider-row">
@@ -720,7 +721,7 @@ export class HabitabilityEbmModal {
                 <span>Eccentricity e</span>
                 <span class="mono" data-val="ecc">0.017</span>
               </div>
-              <input type="range" min="0" max="0.40" step="0.005" value="0.0167" data-param="ecc" aria-label="Orbital Eccentricity" />
+              <input type="range" data-cursor="pointer" min="0" max="0.40" step="0.005" value="0.0167" data-param="ecc" aria-label="Orbital Eccentricity" />
             </div>
 
             <div class="hab-section-head">1D Climate EBM &amp; Atmosphere</div>
@@ -730,7 +731,7 @@ export class HabitabilityEbmModal {
                 <span>Greenhouse pCO<sub>2</sub></span>
                 <span class="mono" data-val="logPco2">400 ppm</span>
               </div>
-              <input type="range" min="-4.0" max="1.0" step="0.05" value="-3.3979" data-param="logPco2" aria-label="Log10 Atmospheric CO2 Partial Pressure" />
+              <input type="range" data-cursor="pointer" min="-4.0" max="1.0" step="0.05" value="-3.3979" data-param="logPco2" aria-label="Log10 Atmospheric CO2 Partial Pressure" />
             </div>
 
             <div class="hab-slider-row">
@@ -738,7 +739,7 @@ export class HabitabilityEbmModal {
                 <span>Heat Diffusion D</span>
                 <span class="mono" data-val="diffusion">0.44 W m<sup>-2</sup> K<sup>-1</sup></span>
               </div>
-              <input type="range" min="0.10" max="1.20" step="0.02" value="0.44" data-param="diffusion" aria-label="Meridional Heat Diffusion Coefficient" />
+              <input type="range" data-cursor="pointer" min="0.10" max="1.20" step="0.02" value="0.44" data-param="diffusion" aria-label="Meridional Heat Diffusion Coefficient" />
             </div>
 
             <div class="hab-slider-row">
@@ -746,28 +747,28 @@ export class HabitabilityEbmModal {
                 <span>Tidal Factor Q<sub>p</sub></span>
                 <span class="mono" data-val="tidalQ">100</span>
               </div>
-              <input type="range" min="10" max="500" step="10" value="100" data-param="tidalQ" aria-label="Planetary Tidal Dissipation Factor" />
+              <input type="range" data-cursor="pointer" min="10" max="500" step="10" value="100" data-param="tidalQ" aria-label="Planetary Tidal Dissipation Factor" />
             </div>
 
             <div class="hab-field-row">
               <label class="hab-field-label" for="hab-start-state">Initial Climate Branch</label>
-              <select id="hab-start-state" class="hab-select hab-select-full" data-slot="start-state">
+              <select id="hab-start-state" class="hab-select hab-select-full" data-cursor="pointer" data-slot="start-state">
                 <option value="warm">Warm-Start (Temperate Ocean)</option>
                 <option value="cold">Cold-Start (Snowball Glaciation)</option>
               </select>
             </div>
 
             <div class="hab-toggles">
-              <label class="hab-check">
-                <input type="checkbox" checked data-toggle="ref-planets" />
+              <label class="hab-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" checked data-toggle="ref-planets" />
                 <span>Overlay Solar System &amp; Exoplanets</span>
               </label>
-              <label class="hab-check">
-                <input type="checkbox" checked data-toggle="cold-overlay" />
+              <label class="hab-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" checked data-toggle="cold-overlay" />
                 <span>Show Warm vs. Cold Branch Profile</span>
               </label>
-              <label class="hab-check">
-                <input type="checkbox" checked data-toggle="freeze-contour" />
+              <label class="hab-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" checked data-toggle="freeze-contour" />
                 <span>Show 273 K Freezing Contour</span>
               </label>
             </div>
@@ -790,7 +791,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-hz">Conservative HZ</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas role="img" class="hab-canvas" data-canvas="hz" aria-label="Habitability Ebm hz plot"></canvas>
+                    <canvas role="img" class="hab-canvas" data-cursor="crosshair" data-canvas="hz" aria-label="Habitability Ebm hz plot"></canvas>
                   </div>
                 </div>
                 <div class="hab-canvas-card">
@@ -799,7 +800,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-lat">48 Bands</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas role="img" class="hab-canvas" data-canvas="lat-temp" aria-label="Habitability Ebm lat temp plot"></canvas>
+                    <canvas role="img" class="hab-canvas" data-cursor="crosshair" data-canvas="lat-temp" aria-label="Habitability Ebm lat temp plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -813,7 +814,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-hyst">Bistable Loop</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas role="img" class="hab-canvas" data-canvas="hyst" aria-label="Habitability Ebm hyst plot"></canvas>
+                    <canvas role="img" class="hab-canvas" data-cursor="crosshair" data-canvas="hyst" aria-label="Habitability Ebm hyst plot"></canvas>
                   </div>
                 </div>
                 <div class="hab-canvas-card">
@@ -822,7 +823,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-flux">Energy Balance</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas role="img" class="hab-canvas" data-canvas="flux" aria-label="Habitability Ebm flux plot"></canvas>
+                    <canvas role="img" class="hab-canvas" data-cursor="crosshair" data-canvas="flux" aria-label="Habitability Ebm flux plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -836,7 +837,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-season">48 x 24 PDE</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas role="img" class="hab-canvas" data-canvas="season" aria-label="Habitability Ebm season plot"></canvas>
+                    <canvas role="img" class="hab-canvas" data-cursor="crosshair" data-canvas="season" aria-label="Habitability Ebm season plot"></canvas>
                   </div>
                 </div>
                 <div class="hab-canvas-card">
@@ -845,7 +846,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-tidal">M-Dwarf Wall</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas role="img" class="hab-canvas" data-canvas="tidal" aria-label="Habitability Ebm tidal plot"></canvas>
+                    <canvas role="img" class="hab-canvas" data-cursor="crosshair" data-canvas="tidal" aria-label="Habitability Ebm tidal plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -905,6 +906,32 @@ export class HabitabilityEbmModal {
     this.benchBodyEl = this.el.querySelector('[data-slot="bench-body"]') as HTMLElement;
     this.esiCardEl = this.el.querySelector('[data-slot="esi-card"]') as HTMLElement;
     this.refsCardEl = this.el.querySelector('[data-slot="refs-card"]') as HTMLElement;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading 1D climate EBM KPI metrics',
+      cards: [{ titleWidth: 44, lineWidths: [82, 60], compact: true }],
+    })}</div>`;
+    this.benchBodyEl.innerHTML = `<tr><td colspan="12">${renderSkeletonLines({
+      label: 'Loading habitable-zone exoplanet benchmarks',
+      widths: [60, 86, 70],
+      includeTitle: true,
+      compact: true,
+    })}</td></tr>`;
+    this.esiCardEl.innerHTML = renderSkeletonLines({
+      label: 'Loading Earth Similarity Index breakdown',
+      widths: [54, 82, 68, 76],
+      includeTitle: true,
+      compact: true,
+    });
+    this.refsCardEl.innerHTML = renderSkeletonLines({
+      label: 'Loading astrophysical habitability literature citations',
+      widths: [60, 88, 72],
+      includeTitle: true,
+      compact: true,
+    });
   }
 
   private bindEvents(): void {
@@ -1086,6 +1113,9 @@ export class HabitabilityEbmModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving EBM...';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/habitability/analyze`, {
         method: 'POST',
@@ -1105,6 +1135,12 @@ export class HabitabilityEbmModal {
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.benchBodyEl.innerHTML = `<tr><td colspan="12">Habitability EBM scorecard unavailable.</td></tr>`;
+        this.esiCardEl.innerHTML = '';
+        this.refsCardEl.innerHTML = '';
+      }
       this.opts.onNotify?.('Habitability EBM analysis failed', String(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -2290,7 +2326,7 @@ export class HabitabilityEbmModal {
         const pillCls =
           row.f_hab >= 0.50 ? 'hab-pill-good' : row.f_hab > 0.05 ? 'hab-pill-warn' : 'hab-pill-cold';
         return `
-          <tr class="hab-row-click ${active}" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
+          <tr class="hab-row-click ${active}" data-cursor="pointer" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td class="mono">${escapeHtml(row.spectral_type)}</td>
             <td class="mono">${row.semi_major_axis_au < 0.1 ? row.semi_major_axis_au.toFixed(4) : row.semi_major_axis_au.toFixed(3)}</td>
@@ -2372,7 +2408,11 @@ export class HabitabilityEbmModal {
                     `<div class="hab-ref-item"><strong>${escapeHtml(r.key)}</strong>${escapeHtml(r.citation)}</div>`,
                 )
                 .join('')
-            : '<div class="hab-ref-item">Loading Kopparapu+13/14, Budyko (1969), Sellers (1969), North (1975), Williams &amp; Kasting (1997), and exoplanet HZ citations...</div>'
+            : renderSkeletonLines({
+                label: 'Loading astrophysical habitability literature citations',
+                widths: [64, 88, 72],
+                compact: true,
+              })
         }
       </div>
     `;
