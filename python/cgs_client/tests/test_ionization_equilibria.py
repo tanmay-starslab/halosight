@@ -160,6 +160,25 @@ def test_saha_hydrogen_equilibrium_dataclass_consistency() -> None:
         state.temp_k = 1.0e4  # type: ignore[misc]
 
 
+def test_saha_hydrogen_equilibrium_preserves_trace_neutral_fraction() -> None:
+    # Regression test: for highly ionized gas where x rounds to 1.0,
+    # neutral_fraction and n_hi_cm3 must not suffer 1 - x cancellation to 0.0.
+    state = ie.saha_hydrogen_equilibrium(20000.0, 1.0)
+    expected_x_hi = 1.0 / ie.saha_ion_ratio(20000.0, 1.0, ie.HYDROGEN_IONIZATION_ENERGY_EV)
+    assert state.ionized_fraction == 1.0
+    assert state.neutral_fraction > 0.0
+    assert math.isclose(state.neutral_fraction, expected_x_hi, rel_tol=1e-12)
+    assert math.isclose(state.n_hi_cm3, expected_x_hi, rel_tol=1e-12)
+    assert math.isclose(state.neutral_fraction, 3.91e-19, rel_tol=1e-2)
+
+    # Even deeper in the fully-ionized regime (ln(r) > 50)
+    hot_state = ie.saha_hydrogen_equilibrium(1.0e5, 1.0)
+    expected_hot_x_hi = 1.0 / ie.saha_ion_ratio(1.0e5, 1.0, ie.HYDROGEN_IONIZATION_ENERGY_EV)
+    assert hot_state.ionized_fraction == 1.0
+    assert hot_state.neutral_fraction > 0.0
+    assert math.isclose(hot_state.neutral_fraction, expected_hot_x_hi, rel_tol=1e-12)
+
+
 @pytest.mark.parametrize("bad_val", [0.0, -5.0, math.nan, math.inf, True, False, None])
 def test_saha_hydrogen_rejects_invalid_inputs(bad_val: Any) -> None:
     with pytest.raises(ValueError):
@@ -264,6 +283,21 @@ def test_photoionization_case_a_vs_case_b_and_equilibrium_state() -> None:
     assert state.n_e_cm3 == state.n_hii_cm3
     with pytest.raises(dataclasses.FrozenInstanceError):
         state.neutral_fraction = 0.5  # type: ignore[misc]
+
+
+def test_photoionization_equilibrium_preserves_trace_ionized_fraction() -> None:
+    # Regression test: in strongly neutral gas where x_HI rounds to 1.0,
+    # ionized_fraction and n_e_cm3 must remain accurately represented via
+    # sqrt(x_HI / beta) rather than cancelling to 0.0.
+    gamma = 1.0e-50
+    n_h = 1.0e2
+    temp_k = 1.0e4
+    state = ie.photoionization_equilibrium(gamma, n_h, temp_k, case="B")
+    expected_x_hii = math.sqrt(gamma / (n_h * state.recombination_coeff_cm3_s))
+    assert state.neutral_fraction == 1.0
+    assert state.ionized_fraction > 0.0
+    assert math.isclose(state.ionized_fraction, expected_x_hii, rel_tol=1e-12)
+    assert math.isclose(state.n_e_cm3, expected_x_hii * n_h, rel_tol=1e-12)
 
 
 def test_photoionization_rejects_invalid_inputs() -> None:

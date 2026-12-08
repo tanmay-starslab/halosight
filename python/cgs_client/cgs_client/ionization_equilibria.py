@@ -395,6 +395,34 @@ def saha_ion_ratio(
     return _safe_exp(log_ratio)
 
 
+def _saha_hydrogen_log_r(temp_k: float, n_h_total_cm3: float) -> float:
+    """Natural logarithm of the dimensionless Saha parameter ``r = S(T) / n_H``."""
+    # 2 * g_HII / g_HI = 2 * 1 / 2 = 1, so ln(2 * g_HII / g_HI) = 0.
+    log_lambda = _log_thermal_de_broglie_wavelength_cm(temp_k)
+    boltzmann_arg = (HYDROGEN_IONIZATION_ENERGY_EV * EV_ERG) / (KB_ERG_K * temp_k)
+    return -3.0 * log_lambda - boltzmann_arg - math.log(n_h_total_cm3)
+
+
+def _saha_fractions_from_log_r(log_r: float) -> tuple[float, float]:
+    """Return cancellation-free ``(ionized_fraction, neutral_fraction)`` from ``ln(r)``."""
+    if log_r >= 50.0:
+        # 1 - x = x^2 / r ~ 1/r < 2e-22; x rounds to 1.0 while 1 - x remains representable.
+        return 1.0, _safe_exp(-log_r)
+    if log_r >= 0.0:
+        # r >= 1: x = 2 / (1 + sqrt(1 + 4/r)), and 1 - x = x^2 / r avoids 1 - x cancellation.
+        inv_r = math.exp(-log_r)
+        x_ion = 2.0 / (1.0 + math.sqrt(1.0 + 4.0 * inv_r))
+        return x_ion, x_ion * x_ion * inv_r
+    if log_r <= 2.0 * _MIN_EXP_ARG:
+        return 0.0, 1.0
+
+    # 0 < r < 1: x = 2*sqrt(r) / (sqrt(r) + sqrt(r + 4)) < 0.618, so 1 - x has no cancellation.
+    sqrt_r = math.exp(0.5 * log_r)
+    r = math.exp(log_r) if log_r > _MIN_EXP_ARG else 0.0
+    x_ion = (2.0 * sqrt_r) / (sqrt_r + math.sqrt(r + 4.0))
+    return x_ion, 1.0 - x_ion
+
+
 def saha_hydrogen_ionized_fraction(temp_k: float, n_h_total_cm3: float) -> float:
     """Exact pure-hydrogen LTE Saha ionized fraction :math:`x = n_e / n_{\\mathrm{H}}`.
 
@@ -443,26 +471,8 @@ def saha_hydrogen_ionized_fraction(temp_k: float, n_h_total_cm3: float) -> float
     """
     t = _validate_positive(temp_k, "temp_k")
     n_h = _validate_positive(n_h_total_cm3, "n_h_total_cm3")
-
-    # 2 * g_HII / g_HI = 2 * 1 / 2 = 1, so ln(2 * g_HII / g_HI) = 0.
-    log_lambda = _log_thermal_de_broglie_wavelength_cm(t)
-    boltzmann_arg = (HYDROGEN_IONIZATION_ENERGY_EV * EV_ERG) / (KB_ERG_K * t)
-    log_r = -3.0 * log_lambda - boltzmann_arg - math.log(n_h)
-
-    if log_r >= 50.0:
-        # 1 - x ~ 1/r < 2e-22 < eps_mach / 2; exact float64 value is 1.0.
-        return 1.0
-    if log_r >= 0.0:
-        # r >= 1: x = 2 / (1 + sqrt(1 + 4/r)) avoids r^2 overflow.
-        inv_r = math.exp(-log_r)
-        return 2.0 / (1.0 + math.sqrt(1.0 + 4.0 * inv_r))
-    if log_r <= 2.0 * _MIN_EXP_ARG:
-        return 0.0
-
-    # 0 < r < 1: x = 2*sqrt(r) / (sqrt(r) + sqrt(r + 4)).
-    sqrt_r = math.exp(0.5 * log_r)
-    r = math.exp(log_r) if log_r > _MIN_EXP_ARG else 0.0
-    return (2.0 * sqrt_r) / (sqrt_r + math.sqrt(r + 4.0))
+    x_ion, _ = _saha_fractions_from_log_r(_saha_hydrogen_log_r(t, n_h))
+    return x_ion
 
 
 def saha_hydrogen_equilibrium(
@@ -470,6 +480,11 @@ def saha_hydrogen_equilibrium(
     n_h_total_cm3: float,
 ) -> SahaEquilibriumState:
     """Compute a complete pure-hydrogen LTE Saha equilibrium state.
+
+    Both ``ionized_fraction`` and ``neutral_fraction`` are computed directly
+    from the Saha equilibrium parameter without subtractive cancellation, so
+    trace neutral fractions in highly ionized gas (where ``ionized_fraction``
+    rounds to ``1.0``) remain accurately represented.
 
     Parameters
     ----------
@@ -492,8 +507,7 @@ def saha_hydrogen_equilibrium(
     """
     t = _validate_positive(temp_k, "temp_k")
     n_h = _validate_positive(n_h_total_cm3, "n_h_total_cm3")
-    x_ion = saha_hydrogen_ionized_fraction(t, n_h)
-    x_neut = 1.0 - x_ion
+    x_ion, x_neut = _saha_fractions_from_log_r(_saha_hydrogen_log_r(t, n_h))
     n_ion = x_ion * n_h
     return SahaEquilibriumState(
         temp_k=t,
@@ -571,6 +585,34 @@ def hydrogen_recombination_coeff_cm3_s(
     return norm * math.exp(exponent)
 
 
+def _photoionization_fractions(
+    gamma: float,
+    n_h: float,
+    alpha: float,
+) -> tuple[float, float]:
+    """Return cancellation-free ``(neutral_fraction, ionized_fraction)``."""
+    if gamma == 0.0:
+        return 1.0, 0.0
+
+    log_beta = math.log(n_h) + math.log(alpha) - math.log(gamma)
+    if log_beta >= 100.0:
+        # 1 - x_HI = sqrt(x_HI / beta) ~ beta^(-1/2) < 2e-22; x_HI rounds to 1.0.
+        return 1.0, _safe_exp(-0.5 * log_beta)
+    if log_beta <= _MIN_EXP_ARG:
+        return 0.0, 1.0
+
+    beta = math.exp(log_beta)
+    if beta >= 1.0:
+        inv_beta = 1.0 / beta
+        x_hi = 1.0 / (1.0 + 0.5 * inv_beta + math.sqrt(inv_beta + 0.25 * inv_beta * inv_beta))
+        # Exact balance: (1 - x_HI)^2 = x_HI / beta avoids 1 - x_HI cancellation.
+        x_hii = math.sqrt(x_hi * inv_beta)
+        return x_hi, x_hii
+
+    x_hi = (2.0 * beta) / (2.0 * beta + 1.0 + math.sqrt(4.0 * beta + 1.0))
+    return x_hi, 1.0 - x_hi
+
+
 def photoionization_neutral_fraction(
     gamma_hi_s: float,
     n_h_cm3: float,
@@ -636,23 +678,9 @@ def photoionization_neutral_fraction(
     t = _validate_positive(temp_k, "temp_k")
     resolved_case = _validate_case(case)
 
-    if gamma == 0.0:
-        return 1.0
-
     alpha = hydrogen_recombination_coeff_cm3_s(t, case=resolved_case)
-    log_beta = math.log(n_h) + math.log(alpha) - math.log(gamma)
-
-    if log_beta >= 100.0:
-        # 1 - x_HI ~ 1 / sqrt(beta) < 2e-22; exact float64 value is 1.0.
-        return 1.0
-    if log_beta <= _MIN_EXP_ARG:
-        return 0.0
-
-    beta = math.exp(log_beta)
-    if beta >= 1.0:
-        inv_beta = 1.0 / beta
-        return 1.0 / (1.0 + 0.5 * inv_beta + math.sqrt(inv_beta + 0.25 * inv_beta * inv_beta))
-    return (2.0 * beta) / (2.0 * beta + 1.0 + math.sqrt(4.0 * beta + 1.0))
+    x_hi, _ = _photoionization_fractions(gamma, n_h, alpha)
+    return x_hi
 
 
 def photoionization_equilibrium(
@@ -663,6 +691,11 @@ def photoionization_equilibrium(
     case: RecombinationCase = "B",
 ) -> PhotoionizationEquilibriumState:
     """Compute a complete pure-hydrogen photoionization equilibrium state.
+
+    Both ``neutral_fraction`` and ``ionized_fraction`` are computed directly
+    without subtractive cancellation, preserving trace ionized fractions in
+    strongly neutral gas as well as trace neutral fractions in highly ionized
+    gas.
 
     Parameters
     ----------
@@ -694,8 +727,7 @@ def photoionization_equilibrium(
     resolved_case = _validate_case(case)
 
     alpha = hydrogen_recombination_coeff_cm3_s(t, case=resolved_case)
-    x_hi = photoionization_neutral_fraction(gamma, n_h, t, case=resolved_case)
-    x_hii = 1.0 - x_hi
+    x_hi, x_hii = _photoionization_fractions(gamma, n_h, alpha)
     n_hii = x_hii * n_h
     return PhotoionizationEquilibriumState(
         gamma_hi_s=gamma,
