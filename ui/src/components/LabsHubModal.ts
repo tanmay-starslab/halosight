@@ -6,6 +6,7 @@ import { getLabGlassIcon } from '../icons/labGlassIcons';
 import {
   fetchBackendsStatus,
   getCachedBackendsStatus,
+  isBackendsStatusReachable,
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
 } from '../lib/backendProvenance';
@@ -179,9 +180,12 @@ export class LabsHubModal {
         this.renderGrid();
       }
     });
-    this._unsubBackends = subscribeBackendsStatus((payload) => {
-      if (this.backendBannerEl && payload) {
-        this.backendBannerEl.hidden = true;
+    this._unsubBackends = subscribeBackendsStatus(() => {
+      if (this.backendBannerEl) {
+        const reachable = isBackendsStatusReachable();
+        if (reachable !== null) {
+          this.backendBannerEl.hidden = reachable;
+        }
       }
       if (this.openState) {
         this.renderGrid();
@@ -1068,7 +1072,8 @@ export class LabsHubModal {
   private async probeBackendsStatus(force: boolean): Promise<void> {
     const payload = await fetchBackendsStatus({ force });
     if (this.destroyed || !this.backendBannerEl) return;
-    this.backendBannerEl.hidden = payload !== null;
+    const reachable = isBackendsStatusReachable();
+    this.backendBannerEl.hidden = reachable !== false;
     if (payload && this.openState) {
       this.renderGrid();
     }

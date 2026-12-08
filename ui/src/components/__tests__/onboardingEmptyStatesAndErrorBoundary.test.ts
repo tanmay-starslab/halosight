@@ -10,7 +10,7 @@ import {
 import { FitsWorkspace } from '../FitsWorkspace';
 import { LabsHubModal } from '../LabsHubModal';
 import { StudioWorkspace } from '../StudioWorkspace';
-import { resetBackendsStatusCacheForTests } from '../../lib/backendProvenance';
+import { isBackendsStatusReachable, resetBackendsStatusCacheForTests } from '../../lib/backendProvenance';
 import type { LabsHubModalOptions } from '../../data/labsHubCatalog';
 
 function makeDom() {
@@ -202,7 +202,7 @@ describe('w160b ErrorBoundary, empty states, and disconnected-backend recovery',
 
     globalThis.fetch = (async () => {
       fetchCalls += 1;
-      if (fetchCalls === 1) {
+      if (fetchCalls === 1 || fetchCalls === 3) {
         throw new Error('Failed to fetch');
       }
       return {
@@ -237,7 +237,14 @@ describe('w160b ErrorBoundary, empty states, and disconnected-backend recovery',
       // Retry succeeds -> banner hides
       retryBtn.click();
       await new Promise((r) => setTimeout(r, 10));
+      assert.equal(isBackendsStatusReachable(), true);
       assert.equal(banner.hidden, true, 'banner must hide once backend status probe succeeds');
+
+      // Subsequent disconnect after cached success must still reveal banner
+      retryBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(isBackendsStatusReachable(), false);
+      assert.equal(banner.hidden, false, 'banner must reappear if backend disconnects after cached success');
 
       // Verify toolkitsOnly empty state does not leak stale Starred copy
       const starredBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="toggle-starred-filter"]')!;

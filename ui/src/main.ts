@@ -6966,7 +6966,7 @@ function showDesktopStatusBanner(
   actions.style.gap = '6px';
   actions.style.marginLeft = 'auto';
 
-  if (level === 'error') {
+  if (level === 'error' && onRetry) {
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.textContent = 'Retry';
@@ -6981,11 +6981,7 @@ function showDesktopStatusBanner(
     retry.style.cursor = 'pointer';
     retry.addEventListener('click', () => {
       banner.remove();
-      if (onRetry) {
-        onRetry();
-      } else if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
-        window.location.reload();
-      }
+      onRetry();
     });
     actions.appendChild(retry);
   }
@@ -7016,7 +7012,7 @@ if (typeof document !== 'undefined') {
       if (startupError) {
         showDesktopStatusBanner(
           'error',
-          `HaloSight embedded server failed to start: ${startupError}`,
+          `HaloSight embedded server failed to start: ${startupError}. Quit and relaunch HaloSight to retry.`,
         );
         return;
       }
