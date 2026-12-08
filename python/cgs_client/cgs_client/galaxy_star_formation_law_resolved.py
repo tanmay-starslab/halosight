@@ -320,7 +320,7 @@ def shi11_extended_ks_sigma_sfr(
     a_gas = _validate_positive(alpha_gas, "alpha_gas")
 
     log10_sfr = log10_a + a_star * math.log10(sigma_star) + a_gas * math.log10(sigma_gas)
-    return 10.0**log10_sfr
+    return math.pow(10.0, log10_sfr)
 
 
 def orbital_period_gyr(radius_kpc: float, v_circ_kms: float) -> float:
