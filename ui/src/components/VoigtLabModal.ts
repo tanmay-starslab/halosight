@@ -441,8 +441,14 @@ export class VoigtLabModal {
   private fileInputEl!: HTMLInputElement;
   private canvasTitleEl!: HTMLElement;
   private metricsStripEl!: HTMLElement;
+  private canvasWrapEl!: HTMLElement;
   private canvasEl!: HTMLCanvasElement;
+  private loadingHairlineEl!: HTMLElement;
+  private computingPillEl!: HTMLElement;
+  private computingTextEl!: HTMLElement;
+  private coldSkeletonEl!: HTMLElement;
   private hoverReadoutEl!: HTMLElement;
+  private activeAsyncTasks = new Map<string, string>();
   private compTableBodyEl!: HTMLElement;
   private compCountEl!: HTMLElement;
   private summaryGridEl!: HTMLElement;
@@ -461,6 +467,7 @@ export class VoigtLabModal {
       this.pointerMoveScheduler.flush();
       this.draggingCompIdx = null;
       this.canvasEl.classList.remove('is-dragging');
+      this.canvasEl.setAttribute('data-cursor', 'crosshair');
       this.renderComponentTable();
     }
   };
@@ -517,13 +524,14 @@ export class VoigtLabModal {
               type="button"
               class="icon-btn"
               data-vl-close
+              data-cursor="pointer"
               aria-label="Close Voigt and AOD Fitting Lab"
               data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
 
           <div class="vl-header-controls">
-            <select class="vl-select" data-slot="vl-source" aria-label="Spectrum source">
+            <select class="vl-select" data-slot="vl-source" data-cursor="pointer" aria-label="Spectrum source">
               <option value="demo_cos_ovi" selected>Demo: HST/COS O VI Doublet</option>
               <option value="demo_hires_mgii">Demo: Keck/HIRES Mg II Doublet</option>
               <option value="active_ion">Active Sightline Ion</option>
@@ -534,6 +542,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn"
               data-vl-upload
+              data-cursor="pointer"
               data-tooltip="Upload observed 1D spectrum (CSV, ASCII, VPFIT, or 1D FITS)"
             >
               ${iconSvg('folder', 12)}
@@ -546,7 +555,7 @@ export class VoigtLabModal {
               hidden
             />
 
-            <select class="vl-select" data-slot="vl-resolving-power" aria-label="Spectrograph resolving power">
+            <select class="vl-select" data-slot="vl-resolving-power" data-cursor="pointer" aria-label="Spectrograph resolving power">
               <option value="18000" selected>HST/COS (R 18,000)</option>
               <option value="45000">Keck/HIRES (R 45,000)</option>
               <option value="60000">VLT/UVES (R 60,000)</option>
@@ -557,6 +566,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn active"
               data-vl-joint
+              data-cursor="pointer"
               aria-pressed="true"
               data-tooltip="Simultaneously fit strong and weak doublet transitions with shared parameters"
             >Joint Doublet</button>
@@ -565,6 +575,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn"
               data-vl-place-mode
+              data-cursor="pointer"
               aria-pressed="false"
               data-tooltip="Click directly on the flux spectrum to place a new Voigt component"
             >Click to Place</button>
@@ -573,6 +584,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn"
               data-vl-add-comp
+              data-cursor="pointer"
               data-tooltip="Add a new Voigt component"
             >+ Add Comp</button>
 
@@ -580,6 +592,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn vl-btn-primary"
               data-vl-fit
+              data-cursor="pointer"
               data-tooltip="Run Damped Levenberg-Marquardt Voigt fit with Jacobian 1-sigma covariance"
             >
               ${iconSvg('refresh', 12)}
@@ -590,6 +603,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn"
               data-vl-copy-latex
+              data-cursor="pointer"
               data-tooltip="Copy publication-ready ApJ deluxetable with 1-sigma uncertainties"
             >Copy ApJ LaTeX</button>
 
@@ -597,6 +611,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn"
               data-vl-export-csv
+              data-cursor="pointer"
               data-tooltip="Download fitted Voigt components and model metrics as CSV"
             >Export CSV</button>
           </div>
@@ -608,8 +623,40 @@ export class VoigtLabModal {
               <span class="vl-panel-title" data-slot="vl-canvas-title">O VI 1031.93 + 1037.62 Å</span>
               <div class="vl-metrics-strip mono" data-slot="vl-metrics-strip"></div>
             </div>
-            <div class="vl-canvas-wrap">
-              <canvas role="img" class="vl-canvas" data-slot="vl-canvas" aria-label="Voigt Lab vl plot"></canvas>
+            <div class="vl-canvas-wrap cgs-stale-surface" data-slot="vl-canvas-wrap">
+              <div class="cgs-loading-hairline" data-slot="vl-loading-hairline" hidden></div>
+              <div
+                class="cgs-computing-pill"
+                data-slot="vl-computing-pill"
+                role="status"
+                aria-live="polite"
+                hidden
+              >
+                <span class="cgs-computing-dot" aria-hidden="true"></span>
+                <span data-slot="vl-computing-text">Computing…</span>
+              </div>
+              <div
+                class="vl-cold-skeleton"
+                data-slot="vl-cold-skeleton"
+                role="status"
+                aria-busy="false"
+                aria-label="Loading Voigt spectrum"
+                style="position:absolute;inset:0;z-index:15;padding:18px;pointer-events:none;background:var(--canvas-bg);"
+                hidden
+              >
+                <div class="cgs-skeleton-stack">
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:44%"></div>
+                    <div class="cgs-skeleton-line" style="width:96%;height:140px"></div>
+                    <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:68%"></div>
+                  </div>
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:32%"></div>
+                    <div class="cgs-skeleton-line" style="width:92%;height:68px"></div>
+                  </div>
+                </div>
+              </div>
+              <canvas role="img" class="vl-canvas" data-slot="vl-canvas" data-cursor="crosshair" aria-label="Voigt Lab vl plot"></canvas>
             </div>
             <div class="vl-canvas-foot mono">
               <span data-slot="vl-hover-readout">Drag component ticks C1, C2 horizontally or enable Click to Place</span>
@@ -622,8 +669,8 @@ export class VoigtLabModal {
               <div class="vl-section-head">
                 <span class="vl-panel-title" data-slot="vl-comp-count">Voigt Components (0)</span>
                 <div style="display:flex;gap:5px;">
-                  <button type="button" class="vl-btn vl-btn-sm" data-vl-auto-seed data-tooltip="Auto-seed components from AOD peaks">Auto-Seed</button>
-                  <button type="button" class="vl-btn vl-btn-sm" data-vl-add-comp-side>+ Comp</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-vl-auto-seed data-cursor="pointer" data-tooltip="Auto-seed components from AOD peaks">Auto-Seed</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-vl-add-comp-side data-cursor="pointer">+ Comp</button>
                 </div>
               </div>
               <div class="vl-section-body">
@@ -648,10 +695,10 @@ export class VoigtLabModal {
               <div class="vl-section-head">
                 <span class="vl-panel-title">Offline Rest-Wavelength Line-ID Matcher</span>
                 <div style="display:flex;gap:4px;">
-                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="1215.67">Lyα</button>
-                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="1031.93">O VI</button>
-                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="1548.20">C IV</button>
-                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="2796.35">Mg II</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="1215.67" data-cursor="pointer">Lyα</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="1031.93" data-cursor="pointer">O VI</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="1548.20" data-cursor="pointer">C IV</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-line-preset="2796.35" data-cursor="pointer">Mg II</button>
                 </div>
               </div>
               <div class="vl-section-body">
@@ -685,7 +732,7 @@ export class VoigtLabModal {
             </div>
 
             <details class="vl-details">
-              <summary>
+              <summary data-cursor="pointer">
                 <span>Observed 1D Upload &amp; Continuum Spline</span>
                 <span class="mono" style="font-size:10.5px;color:var(--text-muted);">CSV / ASCII / FITS</span>
               </summary>
@@ -704,9 +751,9 @@ export class VoigtLabModal {
                   5 PCHIP spline anchor nodes active (monotone cubic continuum)
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="vl-btn vl-btn-sm" data-vl-upload-alt>Choose FITS / CSV File</button>
-                  <button type="button" class="vl-btn vl-btn-sm" data-vl-apply-spline>Apply Continuum Spline</button>
-                  <button type="button" class="vl-btn vl-btn-sm" data-vl-reset-flat>Reset Flat (1.0)</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-vl-upload-alt data-cursor="pointer">Choose FITS / CSV File</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-vl-apply-spline data-cursor="pointer">Apply Continuum Spline</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-vl-reset-flat data-cursor="pointer">Reset Flat (1.0)</button>
                 </div>
               </div>
             </details>
@@ -726,7 +773,12 @@ export class VoigtLabModal {
     this.fileInputEl = this.el.querySelector('[data-slot="vl-file-input"]')!;
     this.canvasTitleEl = this.el.querySelector('[data-slot="vl-canvas-title"]')!;
     this.metricsStripEl = this.el.querySelector('[data-slot="vl-metrics-strip"]')!;
+    this.canvasWrapEl = this.el.querySelector('[data-slot="vl-canvas-wrap"]')!;
     this.canvasEl = this.el.querySelector('[data-slot="vl-canvas"]')!;
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="vl-loading-hairline"]')!;
+    this.computingPillEl = this.el.querySelector('[data-slot="vl-computing-pill"]')!;
+    this.computingTextEl = this.el.querySelector('[data-slot="vl-computing-text"]')!;
+    this.coldSkeletonEl = this.el.querySelector('[data-slot="vl-cold-skeleton"]')!;
     this.hoverReadoutEl = this.el.querySelector('[data-slot="vl-hover-readout"]')!;
     this.compTableBodyEl = this.el.querySelector('[data-slot="vl-comp-tbody"]')!;
     this.compCountEl = this.el.querySelector('[data-slot="vl-comp-count"]')!;
@@ -976,6 +1028,8 @@ export class VoigtLabModal {
     this.lineIdAbortCtrl?.abort();
     this.lineIdAbortCtrl = null;
     this.lineIdReqSeq++;
+    this.activeAsyncTasks?.clear();
+    this.syncLoadingUi();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -989,6 +1043,37 @@ export class VoigtLabModal {
     this.statusEl.textContent = msg;
     this.statusEl.classList.toggle('is-ok', tone === 'ok');
     this.statusEl.classList.toggle('is-warn', tone === 'warn');
+  }
+
+  private beginAsyncTask(key: string, label: string): void {
+    if (!this.activeAsyncTasks) this.activeAsyncTasks = new Map<string, string>();
+    this.activeAsyncTasks.set(key, label);
+    this.syncLoadingUi();
+  }
+
+  private endAsyncTask(key: string): void {
+    this.activeAsyncTasks?.delete(key);
+    this.syncLoadingUi();
+  }
+
+  private syncLoadingUi(): void {
+    const tasks = this.activeAsyncTasks;
+    const busy = Boolean(tasks && tasks.size > 0);
+    const labels = tasks ? Array.from(tasks.values()) : [];
+    const activeLabel = labels.length > 0 ? labels[labels.length - 1] : '';
+    if (this.loadingHairlineEl) this.loadingHairlineEl.hidden = !busy;
+    if (this.computingPillEl) this.computingPillEl.hidden = !busy;
+    if (activeLabel && this.computingTextEl) {
+      this.computingTextEl.textContent = activeLabel;
+    }
+    const showColdSkeleton = busy && this.spectrum === null;
+    if (this.coldSkeletonEl) {
+      this.coldSkeletonEl.hidden = !showColdSkeleton;
+      this.coldSkeletonEl.setAttribute('aria-busy', showColdSkeleton ? 'true' : 'false');
+    }
+    if (this.canvasWrapEl) {
+      this.canvasWrapEl.classList.toggle('is-stale-loading', busy && this.spectrum !== null);
+    }
   }
 
   private syncHeaderState(): void {
@@ -1010,6 +1095,7 @@ export class VoigtLabModal {
     const isCurrent = () => seq === this.spectrumReqSeq && !ctrl.signal.aborted;
 
     this.setStatus('Loading benchmark doublet…', 'warn');
+    this.beginAsyncTask('spectrum', 'Loading benchmark doublet…');
     try {
       const resp = await fetch(`${API_BASE}/api/voigt/parse-spectrum`, {
         method: 'POST',
@@ -1032,7 +1118,10 @@ export class VoigtLabModal {
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Load error: ${msg}`, 'warn');
     } finally {
-      if (this.spectrumAbortCtrl === ctrl) this.spectrumAbortCtrl = null;
+      if (this.spectrumAbortCtrl === ctrl) {
+        this.spectrumAbortCtrl = null;
+        this.endAsyncTask('spectrum');
+      }
     }
   }
 
@@ -1227,6 +1316,7 @@ export class VoigtLabModal {
     this.fitting = true;
     this.fitBtnEl.disabled = true;
     this.setStatus('Running Damped LM Voigt Fit…', 'warn');
+    this.beginAsyncTask('fit', 'Refitting Voigt profile…');
     uisfx.play('click');
 
     const transitions: Array<Record<string, unknown>> = [
@@ -1308,6 +1398,7 @@ export class VoigtLabModal {
     } finally {
       this.fitting = false;
       this.fitBtnEl.disabled = false;
+      this.endAsyncTask('fit');
     }
   }
 
@@ -1346,6 +1437,7 @@ export class VoigtLabModal {
         flux_err: p.flux_err,
       };
     }
+    this.beginAsyncTask('aod', 'Computing AOD optical depth…');
     try {
       const resp = await fetch(`${API_BASE}/api/voigt/aod`, {
         method: 'POST',
@@ -1370,7 +1462,10 @@ export class VoigtLabModal {
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`AOD error: ${msg}`, 'warn');
     } finally {
-      if (this.aodAbortCtrl === ctrl) this.aodAbortCtrl = null;
+      if (this.aodAbortCtrl === ctrl) {
+        this.aodAbortCtrl = null;
+        this.endAsyncTask('aod');
+      }
     }
   }
 
@@ -1403,6 +1498,20 @@ export class VoigtLabModal {
     const ctrl = new AbortController();
     this.lineIdAbortCtrl = ctrl;
     const isCurrent = () => seq === this.lineIdReqSeq && !ctrl.signal.aborted;
+    if (this.lineResultsBodyEl?.children && this.lineResultsBodyEl.children.length === 0) {
+      this.lineResultsBodyEl.innerHTML = [74, 58, 66]
+        .map(
+          (w) => `
+          <tr role="status" aria-busy="true" aria-label="Loading rest-wavelength line matches">
+            <td><div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:${w}%"></div></td>
+            <td><div class="cgs-skeleton-line" style="width:68%"></div></td>
+            <td><div class="cgs-skeleton-line" style="width:52%"></div></td>
+            <td><div class="cgs-skeleton-line" style="width:60%"></div></td>
+            <td><div class="cgs-skeleton-line" style="width:64%"></div></td>
+          </tr>`,
+        )
+        .join('');
+    }
     try {
       const url = `${API_BASE}/api/voigt/line-catalog?obs_wave_a=${encodeURIComponent(obsW)}&z=${encodeURIComponent(z)}&tol_a=${encodeURIComponent(tol)}`;
       const resp = await fetch(url, { signal: ctrl.signal });
@@ -1459,6 +1568,7 @@ export class VoigtLabModal {
     const isCurrent = () => seq === this.spectrumReqSeq && !ctrl.signal.aborted;
 
     this.setStatus(`Parsing ${file.name}…`, 'warn');
+    this.beginAsyncTask('spectrum', `Parsing ${file.name}…`);
     const isFits = /\.(fits|fit|fts)$/i.test(file.name);
     const lam = Number(this.uploadLamInputEl.value);
     const z = Number(this.uploadZInputEl.value);
@@ -1508,7 +1618,10 @@ export class VoigtLabModal {
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Upload failed: ${msg}`, 'warn');
     } finally {
-      if (this.spectrumAbortCtrl === ctrl) this.spectrumAbortCtrl = null;
+      if (this.spectrumAbortCtrl === ctrl) {
+        this.spectrumAbortCtrl = null;
+        this.endAsyncTask('spectrum');
+      }
     }
   }
 
@@ -1529,6 +1642,10 @@ export class VoigtLabModal {
         ]
       : this.continuumNodes;
 
+    this.beginAsyncTask(
+      'spectrum',
+      resetFlat ? 'Resetting flat continuum…' : 'Applying continuum spline…',
+    );
     try {
       const resp = await fetch(`${API_BASE}/api/voigt/parse-spectrum`, {
         method: 'POST',
@@ -1565,7 +1682,10 @@ export class VoigtLabModal {
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Continuum update failed: ${msg}`, 'warn');
     } finally {
-      if (this.spectrumAbortCtrl === ctrl) this.spectrumAbortCtrl = null;
+      if (this.spectrumAbortCtrl === ctrl) {
+        this.spectrumAbortCtrl = null;
+        this.endAsyncTask('spectrum');
+      }
     }
   }
 
@@ -1654,7 +1774,7 @@ export class VoigtLabModal {
               <input type="checkbox" data-comp-fix="${idx}" ${c.fixed ? 'checked' : ''} aria-label="Fix component ${idx + 1}" />
             </td>
             <td style="padding-top:5px;">
-              <button type="button" class="vl-del-btn" data-comp-del="${idx}" data-tooltip="Remove component ${idx + 1}" aria-label="Remove component ${idx + 1}">${iconSvg('close', 11)}</button>
+              <button type="button" class="vl-del-btn" data-comp-del="${idx}" data-cursor="pointer" data-tooltip="Remove component ${idx + 1}" aria-label="Remove component ${idx + 1}">${iconSvg('close', 11)}</button>
             </td>
           </tr>
         `;
@@ -1796,6 +1916,7 @@ export class VoigtLabModal {
       if (hitIdx !== null && !ev.shiftKey) {
         this.draggingCompIdx = hitIdx;
         this.canvasEl.classList.add('is-dragging');
+        this.canvasEl.setAttribute('data-cursor', 'ew-resize');
         return;
       }
 

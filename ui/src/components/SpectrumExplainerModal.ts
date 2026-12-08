@@ -194,6 +194,8 @@ function ensureExplainerModalStyles(): void {
     }
 
     .explainer-fullscreen-btn {
+      min-width: 24px;
+      min-height: 24px;
       height: 26px;
       padding: 0 9px;
       border-radius: 7px;
@@ -237,6 +239,8 @@ function ensureExplainerModalStyles(): void {
     }
 
     .explainer-close-btn {
+      min-width: 24px;
+      min-height: 24px;
       width: 26px;
       height: 26px;
       border-radius: 7px;
@@ -263,6 +267,31 @@ function ensureExplainerModalStyles(): void {
       background: #04050a;
     }
 
+    [data-theme='light'] .explainer-frame-wrap,
+    [data-theme='light'] .explainer-story-frame {
+      background: #f8f7f3;
+    }
+
+    .explainer-skeleton-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 15;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 24px;
+      background: #04050a;
+      pointer-events: none;
+    }
+
+    .explainer-skeleton-overlay[hidden] {
+      display: none !important;
+    }
+
+    [data-theme='light'] .explainer-skeleton-overlay {
+      background: #f8f7f3;
+    }
+
     .explainer-story-frame {
       display: block;
       width: 100%;
@@ -278,7 +307,9 @@ function ensureExplainerModalStyles(): void {
 
     @media (prefers-reduced-motion: reduce) {
       .explainer-card,
-      .modal-backdrop.open .explainer-card {
+      .modal-backdrop.open .explainer-card,
+      .explainer-fullscreen-btn,
+      .explainer-close-btn {
         animation: none !important;
         transition: none !important;
       }
@@ -300,11 +331,17 @@ export class SpectrumExplainerModal {
   private cardEl!: HTMLElement;
   private fullscreenBtnEl!: HTMLButtonElement;
   private closeBtnEl!: HTMLButtonElement;
+  private frameWrapEl!: HTMLElement;
   private frameEl!: HTMLIFrameElement;
+  private loadingHairlineEl!: HTMLElement;
+  private computingPillEl!: HTMLElement;
+  private computingTextEl!: HTMLElement;
+  private skeletonEl!: HTMLElement;
   private statusEl!: HTMLElement;
 
   private openState = false;
   private fullscreenState = false;
+  private frameLoadedOnce = false;
   private activeCase: StoryCaseId = 'full';
   private previousFocus: HTMLElement | null = null;
   private themeObserver: MutationObserver | null = null;
@@ -357,6 +394,7 @@ export class SpectrumExplainerModal {
               type="button"
               class="explainer-fullscreen-btn"
               data-explainer-fullscreen
+              data-cursor="pointer"
               aria-pressed="false"
               data-tooltip="Toggle Full Screen (F)"
             >
@@ -367,13 +405,46 @@ export class SpectrumExplainerModal {
               type="button"
               class="explainer-close-btn"
               data-explainer-close
+              data-cursor="pointer"
               aria-label="Close spectrum explainer"
               data-tooltip="Close (Esc)"
             >${iconSvg('close', 13)}</button>
           </div>
         </div>
 
-        <div class="explainer-frame-wrap">
+        <div class="explainer-frame-wrap cgs-stale-surface" data-explainer-frame-wrap>
+          <div class="cgs-loading-hairline" data-explainer-loading-hairline hidden></div>
+          <div
+            class="cgs-computing-pill"
+            data-explainer-computing-pill
+            role="status"
+            aria-live="polite"
+            hidden
+          >
+            <span class="cgs-computing-dot" aria-hidden="true"></span>
+            <span data-explainer-computing-text>Loading spectrum story…</span>
+          </div>
+          <div
+            class="explainer-skeleton-overlay"
+            data-explainer-skeleton
+            role="status"
+            aria-busy="false"
+            aria-label="Loading spectrum explainer story"
+            hidden
+          >
+            <div class="cgs-skeleton-stack">
+              <div class="cgs-skeleton-card">
+                <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:46%"></div>
+                <div class="cgs-skeleton-line" style="width:82%"></div>
+                <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:64%"></div>
+              </div>
+              <div class="cgs-skeleton-card">
+                <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:34%"></div>
+                <div class="cgs-skeleton-line" style="width:94%;height:140px"></div>
+                <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:52%"></div>
+              </div>
+            </div>
+          </div>
           <iframe
             class="explainer-story-frame"
             data-explainer-frame
@@ -388,7 +459,12 @@ export class SpectrumExplainerModal {
     this.cardEl = this.el.querySelector<HTMLElement>('[data-explainer-dialog]')!;
     this.fullscreenBtnEl = this.el.querySelector<HTMLButtonElement>('[data-explainer-fullscreen]')!;
     this.closeBtnEl = this.el.querySelector<HTMLButtonElement>('[data-explainer-close]')!;
+    this.frameWrapEl = this.el.querySelector<HTMLElement>('[data-explainer-frame-wrap]')!;
     this.frameEl = this.el.querySelector<HTMLIFrameElement>('[data-explainer-frame]')!;
+    this.loadingHairlineEl = this.el.querySelector<HTMLElement>('[data-explainer-loading-hairline]')!;
+    this.computingPillEl = this.el.querySelector<HTMLElement>('[data-explainer-computing-pill]')!;
+    this.computingTextEl = this.el.querySelector<HTMLElement>('[data-explainer-computing-text]')!;
+    this.skeletonEl = this.el.querySelector<HTMLElement>('[data-explainer-skeleton]')!;
     this.statusEl = this.el.querySelector<HTMLElement>('[data-explainer-status]')!;
   }
 
@@ -408,6 +484,12 @@ export class SpectrumExplainerModal {
     });
 
     this.frameEl.addEventListener('load', () => {
+      const currentSrc = this.frameEl.getAttribute('src') ?? '';
+      if (!this.openState || currentSrc === '' || currentSrc === 'about:blank') {
+        return;
+      }
+      this.frameLoadedOnce = true;
+      this.setLoadingState(false);
       this.syncThemeToFrame();
       this.syncSettingsToFrame();
     });
@@ -593,6 +675,16 @@ export class SpectrumExplainerModal {
     }
   }
 
+  private setLoadingState(loading: boolean, label = 'Loading spectrum story…'): void {
+    this.loadingHairlineEl.hidden = !loading;
+    this.computingPillEl.hidden = !loading;
+    this.computingTextEl.textContent = label;
+    const showColdSkeleton = loading && !this.frameLoadedOnce;
+    this.skeletonEl.hidden = !showColdSkeleton;
+    this.skeletonEl.setAttribute('aria-busy', showColdSkeleton ? 'true' : 'false');
+    this.frameWrapEl.classList.toggle('is-stale-loading', loading && this.frameLoadedOnce);
+  }
+
   private loadStoryIntoFrame(storyCase: StoryCaseId): void {
     const theme = this.currentTheme();
     try {
@@ -602,6 +694,12 @@ export class SpectrumExplainerModal {
     }
     const url = buildStoryUrl(storyCase, theme);
     if (this.frameEl.getAttribute('src') !== url) {
+      this.setLoadingState(
+        true,
+        this.frameLoadedOnce
+          ? `Switching story (${storyCase})…`
+          : `Loading spectrum story (${storyCase})…`,
+      );
       this.frameEl.src = url;
     }
     if (this.statusEl) {
@@ -667,6 +765,8 @@ export class SpectrumExplainerModal {
     document.removeEventListener('keydown', this.onKeyDownBound, true);
 
     // Unload embedded page cleanly so WebGL/audio stops immediately on close
+    this.frameLoadedOnce = false;
+    this.setLoadingState(false);
     this.frameEl.src = 'about:blank';
 
     if (!opts.silent) {

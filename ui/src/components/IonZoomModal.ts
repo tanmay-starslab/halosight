@@ -1108,6 +1108,17 @@ function ensureZoomStyles(): void {
       background: var(--canvas-bg);
       overflow: hidden;
     }
+    .ion-zoom-cold-skeleton {
+      position: absolute;
+      inset: 0;
+      z-index: 15;
+      padding: 18px;
+      background: var(--canvas-bg);
+      pointer-events: none;
+    }
+    .ion-zoom-cold-skeleton[hidden] {
+      display: none !important;
+    }
     .ion-zoom-canvas {
       display: block;
       width: 100%;
@@ -1580,7 +1591,9 @@ function ensureZoomStyles(): void {
       transition: background-color 120ms ease, color 120ms ease;
     }
     @media (prefers-reduced-motion: reduce) {
-      .ion-zoom-lines-pill {
+      .ion-zoom-lines-pill,
+      .ion-zoom-blink-btn,
+      .ion-zoom-hud {
         transition: none;
       }
     }
@@ -2431,9 +2444,14 @@ export class IonZoomModal {
   private exportAsciiBtn!: HTMLButtonElement;
   private canvasWrap!: HTMLElement;
   private canvas!: HTMLCanvasElement;
+  private loadingHairlineEl!: HTMLElement;
+  private computingPillEl!: HTMLElement;
+  private computingTextEl!: HTMLElement;
+  private coldSkeletonEl!: HTMLElement;
   private ctx!: CanvasRenderingContext2D;
   private hudEl!: HTMLElement;
   private resetZoomBtn!: HTMLButtonElement;
+  private activeAsyncTasks = new Map<string, string>();
   private tableTitleEl!: HTMLElement;
   private tableMetaEl!: HTMLElement;
   private tableHeadEl!: HTMLElement;
@@ -2773,6 +2791,7 @@ export class IonZoomModal {
                   type="button"
                   class="ion-zoom-blink-btn"
                   data-zoom-prev-ion
+                  data-cursor="pointer"
                   data-tooltip="Previous ion (ArrowLeft) — preserves zoom &amp; caliper"
                   aria-label="Previous ion"
                   disabled
@@ -2781,6 +2800,7 @@ export class IonZoomModal {
                   type="button"
                   class="ion-zoom-blink-btn"
                   data-zoom-next-ion
+                  data-cursor="pointer"
                   data-tooltip="Next ion (ArrowRight) — preserves zoom &amp; caliper"
                   aria-label="Next ion"
                   disabled
@@ -2798,6 +2818,7 @@ export class IonZoomModal {
               type="button"
               class="primary-btn"
               data-action="refit-voigt"
+              data-cursor="pointer"
               data-tooltip="Run fresh multi-component Faddeeva Voigt refit on noisy observation"
               style="height:28px;padding:0 10px;font-size:12px;"
             >
@@ -2808,6 +2829,7 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn"
               data-action="open-voigt-lab"
+              data-cursor="pointer"
               data-tooltip="Open this spectrum in the Interactive Voigt &amp; AOD Fitting Lab (LM + Jacobian 1-sigma + N_a(v))"
               style="height:28px;padding:0 9px;font-size:12px;"
             >Open in Voigt Lab</button>
@@ -2815,6 +2837,7 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn"
               data-zoom-copy-latex
+              data-cursor="pointer"
               data-tooltip="Copy publication-ready LaTeX kinematics table row for this ion"
               style="height:28px;padding:0 9px;font-size:12px;"
             >LaTeX</button>
@@ -2822,6 +2845,7 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn"
               data-action="export-png"
+              data-cursor="pointer"
               data-tooltip="Export 2x Retina publication-grade PNG"
               style="height:28px;padding:0 9px;font-size:12px;"
             >PNG</button>
@@ -2829,6 +2853,7 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn"
               data-action="export-csv"
+              data-cursor="pointer"
               data-tooltip="Export velocity, flux, Voigt model & O−C residual CSV"
               style="height:28px;padding:0 9px;font-size:12px;"
             >CSV</button>
@@ -2836,6 +2861,7 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn"
               data-action="export-fits"
+              data-cursor="pointer"
               data-tooltip="Download observer-ready 1D FITS spectrum (WAVE_OBS_A, FLUX, ERROR, TAU)"
               style="height:28px;padding:0 9px;font-size:12px;"
             >FITS</button>
@@ -2843,6 +2869,7 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn"
               data-action="export-ascii"
+              data-cursor="pointer"
               data-tooltip="Download VPFIT / linetools-ready ASCII (.dat) 1D spectrum"
               style="height:28px;padding:0 9px;font-size:12px;"
             >ASCII</button>
@@ -2850,6 +2877,7 @@ export class IonZoomModal {
               type="button"
               class="icon-btn"
               data-action="close"
+              data-cursor="pointer"
               data-tooltip="Close (Esc)"
               aria-label="Close ion zoom modal"
             >${iconSvg('close', 14)}</button>
@@ -2865,6 +2893,7 @@ export class IonZoomModal {
               class="toggle-chip"
               data-zoom-measure
               data-voigt-only
+              data-cursor="pointer"
               aria-pressed="false"
               data-tooltip="Drag across flux plot to measure EW/AOD velocity window (or hold Shift+Drag anytime)"
             >Measure</button>
@@ -2873,6 +2902,7 @@ export class IonZoomModal {
               class="toggle-chip"
               data-zoom-continuum
               data-voigt-only
+              data-cursor="pointer"
               aria-pressed="false"
               data-tooltip="Fit local Legendre continuum (order 0-4) with Sembach &amp; Savage (1992) error propagation"
             >Continuum</button>
@@ -2881,13 +2911,14 @@ export class IonZoomModal {
               class="toggle-chip"
               data-zoom-lines
               data-voigt-only
+              data-cursor="pointer"
               aria-pressed="false"
               data-tooltip="Overlay curated rest-frame spectral line lists with snap-back redshift slider"
             >Lines</button>
             <div class="segmented" role="group" aria-label="Ion zoom view mode">
-              <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
-              <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
-              <button type="button" class="segmented-btn" data-zoom-view="thermal" aria-pressed="false">${formatMathHtml('T / b_nt')}</button>
+              <button type="button" class="segmented-btn active" data-zoom-view="voigt" data-cursor="pointer" aria-pressed="true">Voigt Profile</button>
+              <button type="button" class="segmented-btn" data-zoom-view="cog" data-cursor="pointer" aria-pressed="false">Curve of Growth</button>
+              <button type="button" class="segmented-btn" data-zoom-view="thermal" data-cursor="pointer" aria-pressed="false">${formatMathHtml('T / b_nt')}</button>
             </div>
             <label
               class="ion-zoom-lsf-picker ion-zoom-partner-picker"
@@ -2899,17 +2930,18 @@ export class IonZoomModal {
               <select
                 class="ion-zoom-lsf-select mono"
                 data-zoom-thermal-partner
+                data-cursor="pointer"
                 aria-label="Partner ion for thermal vs non-thermal decomposition"
               ></select>
             </label>
             <div class="segmented" role="group" aria-label="X-axis coordinate" data-voigt-only>
-              <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" aria-pressed="true">${formatMathHtml('v [km s^-1]')}</button>
-              <button type="button" class="segmented-btn" data-zoom-xaxis="wave" aria-pressed="false">${formatMathHtml('λ_rest [Å]')}</button>
+              <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" data-cursor="pointer" aria-pressed="true">${formatMathHtml('v [km s^-1]')}</button>
+              <button type="button" class="segmented-btn" data-zoom-xaxis="wave" data-cursor="pointer" aria-pressed="false">${formatMathHtml('λ_rest [Å]')}</button>
             </div>
-            <button type="button" class="toggle-chip active" data-layer="obs" data-voigt-only data-tooltip="Toggle observed steps-mid histogram">Obs</button>
-            <button type="button" class="toggle-chip active" data-layer="intrinsic" data-voigt-only data-tooltip="Toggle unconvolved intrinsic profile">Intrinsic</button>
-            <button type="button" class="toggle-chip active" data-layer="model" data-voigt-only data-tooltip="Toggle composite Voigt model">Voigt</button>
-            <button type="button" class="toggle-chip active" data-layer="components" data-voigt-only data-tooltip="Toggle dashed individual components">Comps</button>
+            <button type="button" class="toggle-chip active" data-layer="obs" data-voigt-only data-cursor="pointer" data-tooltip="Toggle observed steps-mid histogram">Obs</button>
+            <button type="button" class="toggle-chip active" data-layer="intrinsic" data-voigt-only data-cursor="pointer" data-tooltip="Toggle unconvolved intrinsic profile">Intrinsic</button>
+            <button type="button" class="toggle-chip active" data-layer="model" data-voigt-only data-cursor="pointer" data-tooltip="Toggle composite Voigt model">Voigt</button>
+            <button type="button" class="toggle-chip active" data-layer="components" data-voigt-only data-cursor="pointer" data-tooltip="Toggle dashed individual components">Comps</button>
             <label
               class="ion-zoom-lsf-picker"
               data-zoom-lsf-picker
@@ -2920,6 +2952,7 @@ export class IonZoomModal {
               <select
                 class="ion-zoom-lsf-select mono"
                 data-zoom-lsf-compare
+                data-cursor="pointer"
                 aria-label="Compare instrument LSF resolving power"
               >
                 ${LSF_COMPARE_PRESETS.map(
@@ -2938,6 +2971,7 @@ export class IonZoomModal {
             type="button"
             class="ion-zoom-lsf-clear"
             data-zoom-lsf-clear
+            data-cursor="pointer"
             data-tooltip="Clear LSF resolution comparison overlay"
           >Off ×</button>
         </div>
@@ -2949,12 +2983,14 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-zoom-copy-caliper
+              data-cursor="pointer"
               data-tooltip="Copy caliper window EW and AOD measurement row"
             >Copy Row</button>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-zoom-clear-caliper
+              data-cursor="pointer"
               data-tooltip="Clear velocity caliper window"
             >Clear ×</button>
           </div>
@@ -2965,11 +3001,11 @@ export class IonZoomModal {
             <span class="ion-zoom-continuum-tag">CONTINUUM</span>
             <span>Order</span>
             <span class="ion-zoom-continuum-deg-group" role="group" aria-label="Legendre polynomial degree">
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="0" aria-pressed="false">0</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn active" data-cont-deg="1" aria-pressed="true">1</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="2" aria-pressed="false">2</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="3" aria-pressed="false">3</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="4" aria-pressed="false">4</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="0" data-cursor="pointer" aria-pressed="false">0</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn active" data-cont-deg="1" data-cursor="pointer" aria-pressed="true">1</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="2" data-cursor="pointer" aria-pressed="false">2</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="3" data-cursor="pointer" aria-pressed="false">3</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="4" data-cursor="pointer" aria-pressed="false">4</button>
             </span>
             <div class="ion-zoom-continuum-metrics" data-slot="continuum-metrics"></div>
           </div>
@@ -2978,6 +3014,7 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-norm
+              data-cursor="pointer"
               aria-pressed="false"
               data-tooltip="Toggle normalized flux F/C view"
             >Norm F/C</button>
@@ -2985,18 +3022,21 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-auto
+              data-cursor="pointer"
               data-tooltip="Reset continuum anchor windows to automatic sidebands"
             >Auto</button>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-apply
+              data-cursor="pointer"
               data-tooltip="Apply continuum normalization and refit Voigt components"
             >Apply &amp; Refit</button>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-clear
+              data-cursor="pointer"
               data-tooltip="Clear continuum fit and restore original flux"
             >Clear ×</button>
           </div>
@@ -3007,6 +3047,7 @@ export class IonZoomModal {
             <select
               class="ion-zoom-lines-select mono"
               data-zoom-lines-preset
+              data-cursor="pointer"
               aria-label="Rest-frame spectral line-list preset"
             >
               ${LINE_LIST_PRESETS.map(
@@ -3014,9 +3055,9 @@ export class IonZoomModal {
               ).join('')}
             </select>
             <div class="ion-zoom-lines-pills" role="group" aria-label="Line-list redshift anchor">
-              <button type="button" class="ion-zoom-lines-pill active" data-lines-anchor="host" aria-pressed="true">Host z</button>
-              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="mw" aria-pressed="false">MW z=0</button>
-              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="custom" aria-pressed="false">Custom z</button>
+              <button type="button" class="ion-zoom-lines-pill active" data-lines-anchor="host" data-cursor="pointer" aria-pressed="true">Host z</button>
+              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="mw" data-cursor="pointer" aria-pressed="false">MW z=0</button>
+              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="custom" data-cursor="pointer" aria-pressed="false">Custom z</button>
             </div>
             <label class="ion-zoom-lines-z-label">
               <span>z</span>
@@ -3050,20 +3091,53 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-zoom-lines-reset
+              data-cursor="pointer"
               data-tooltip="Reset line-list shift back to 0 km/s"
             >0 km/s</button>
           </div>
         </div>
 
-        <div class="ion-zoom-canvas-wrap" data-slot="canvas-wrap">
+        <div class="ion-zoom-canvas-wrap cgs-stale-surface" data-slot="canvas-wrap">
+          <div class="cgs-loading-hairline" data-slot="zoom-loading-hairline" hidden></div>
+          <div
+            class="cgs-computing-pill"
+            data-slot="zoom-computing-pill"
+            role="status"
+            aria-live="polite"
+            hidden
+          >
+            <span class="cgs-computing-dot" aria-hidden="true"></span>
+            <span data-slot="zoom-computing-text">Computing…</span>
+          </div>
+          <div
+            class="ion-zoom-cold-skeleton"
+            data-slot="zoom-cold-skeleton"
+            role="status"
+            aria-busy="false"
+            aria-label="Loading ion velocity profile"
+            hidden
+          >
+            <div class="cgs-skeleton-stack">
+              <div class="cgs-skeleton-card">
+                <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:40%"></div>
+                <div class="cgs-skeleton-line" style="width:96%;height:150px"></div>
+                <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:62%"></div>
+              </div>
+              <div class="cgs-skeleton-card">
+                <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:30%"></div>
+                <div class="cgs-skeleton-line" style="width:92%;height:64px"></div>
+              </div>
+            </div>
+          </div>
           <canvas
             class="ion-zoom-canvas"
             data-slot="canvas"
+            data-cursor="crosshair"
             tabindex="0"
             role="application"
             aria-label="Single-ion velocity profile canvas. Use Left and Right arrow keys to probe velocity, Shift plus Arrows for fine steps, Enter to highlight in 3D."
           ></canvas>
-          <button type="button" class="ion-zoom-reset-btn mono" data-action="reset-zoom" hidden>↺ Reset Zoom</button>
+          <button type="button" class="ion-zoom-reset-btn mono" data-action="reset-zoom" data-cursor="pointer" hidden>↺ Reset Zoom</button>
           <div class="ion-zoom-hud mono" data-slot="hud"></div>
         </div>
 
@@ -3077,6 +3151,7 @@ export class IonZoomModal {
                 class="mini-pill-btn ion-zoom-thermal-latex-btn"
                 data-zoom-copy-thermal-latex
                 data-thermal-only
+                data-cursor="pointer"
                 hidden
                 data-tooltip="Copy publication-ready LaTeX table for matched T / b_nt cloud thermometer"
               >Copy LaTeX</button>
@@ -3142,6 +3217,10 @@ export class IonZoomModal {
     this.exportAsciiBtn = this.el.querySelector('[data-action="export-ascii"]')!;
     this.canvasWrap = this.el.querySelector('[data-slot="canvas-wrap"]')!;
     this.canvas = this.el.querySelector('[data-slot="canvas"]')!;
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="zoom-loading-hairline"]')!;
+    this.computingPillEl = this.el.querySelector('[data-slot="zoom-computing-pill"]')!;
+    this.computingTextEl = this.el.querySelector('[data-slot="zoom-computing-text"]')!;
+    this.coldSkeletonEl = this.el.querySelector('[data-slot="zoom-cold-skeleton"]')!;
     this.ctx = this.canvas.getContext('2d')!;
     this.hudEl = this.el.querySelector('[data-slot="hud"]')!;
     this.resetZoomBtn = this.el.querySelector('[data-action="reset-zoom"]')!;
@@ -3947,6 +4026,8 @@ export class IonZoomModal {
     this.setMeasureMode(false);
     this.hudEl.classList.remove('visible');
     this.canvas.classList.remove('is-handle-hover');
+    this.activeAsyncTasks?.clear();
+    this.syncLoadingUi();
     const opener = this.openerEl;
     this.openerEl = null;
     if (opener && document.contains(opener)) {
@@ -4111,6 +4192,37 @@ export class IonZoomModal {
     this.linesResetBtn.disabled = Math.abs(totalDv) < 0.05 && this.lineOverlayScrubDvKms === 0;
   }
 
+  private beginAsyncTask(key: string, label: string): void {
+    if (!this.activeAsyncTasks) this.activeAsyncTasks = new Map<string, string>();
+    this.activeAsyncTasks.set(key, label);
+    this.syncLoadingUi();
+  }
+
+  private endAsyncTask(key: string): void {
+    this.activeAsyncTasks?.delete(key);
+    this.syncLoadingUi();
+  }
+
+  private syncLoadingUi(): void {
+    const tasks = this.activeAsyncTasks;
+    const busy = Boolean(tasks && tasks.size > 0);
+    const labels = tasks ? Array.from(tasks.values()) : [];
+    const activeLabel = labels.length > 0 ? labels[labels.length - 1] : '';
+    if (this.loadingHairlineEl) this.loadingHairlineEl.hidden = !busy;
+    if (this.computingPillEl) this.computingPillEl.hidden = !busy;
+    if (activeLabel && this.computingTextEl) {
+      this.computingTextEl.textContent = activeLabel;
+    }
+    const showColdSkeleton = busy && this.context === null;
+    if (this.coldSkeletonEl) {
+      this.coldSkeletonEl.hidden = !showColdSkeleton;
+      this.coldSkeletonEl.setAttribute('aria-busy', showColdSkeleton ? 'true' : 'false');
+    }
+    if (this.canvasWrap) {
+      this.canvasWrap.classList.toggle('is-stale-loading', busy && this.context !== null);
+    }
+  }
+
   private ensureCogDataForActiveIon(): void {
     if (!this.context) return;
     const { spec } = this.context;
@@ -4134,14 +4246,21 @@ export class IonZoomModal {
 
     const token = ++this.cogFetchToken;
     if (!serverLine) return;
-    void fetchCogDataset(ionKey, atom).then((dataset) => {
-      if (token !== this.cogFetchToken || !this.openState || !this.context) return;
-      if (getCanonicalIonKey(this.context.spec) !== ionKey) return;
-      this.cogDataset = dataset;
-      if (this.viewMode === 'cog') {
-        this.draw();
-      }
-    });
+    this.beginAsyncTask('cog', 'Syncing Curve of Growth…');
+    void fetchCogDataset(ionKey, atom)
+      .then((dataset) => {
+        if (token !== this.cogFetchToken || !this.openState || !this.context) return;
+        if (getCanonicalIonKey(this.context.spec) !== ionKey) return;
+        this.cogDataset = dataset;
+        if (this.viewMode === 'cog') {
+          this.draw();
+        }
+      })
+      .finally(() => {
+        if (token === this.cogFetchToken) {
+          this.endAsyncTask('cog');
+        }
+      });
   }
 
   private syncTableRowHighlight(): void {
@@ -4841,6 +4960,7 @@ export class IonZoomModal {
     this.refitBtn.classList.add('ion-zoom-btn-busy');
     const origHtml = this.refitBtn.innerHTML;
     this.refitBtn.innerHTML = '<span>Refitting…</span>';
+    this.beginAsyncTask('refit', 'Refitting Voigt profile…');
 
     requestAnimationFrame(() => {
       try {
@@ -4913,6 +5033,7 @@ export class IonZoomModal {
       } finally {
         this.refitBtn.classList.remove('ion-zoom-btn-busy');
         this.refitBtn.innerHTML = origHtml;
+        this.endAsyncTask('refit');
       }
     });
   }
@@ -5604,6 +5725,7 @@ export class IonZoomModal {
       })),
     };
 
+    this.beginAsyncTask('thermal', 'Computing thermal decomposition…');
     void fetch(`${API_BASE}/api/kinematics/thermal-decomp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5656,6 +5778,11 @@ export class IonZoomModal {
       })
       .catch(() => {
         // Offline / client-only fallback is already exact
+      })
+      .finally(() => {
+        if (token === this.thermalFetchToken) {
+          this.endAsyncTask('thermal');
+        }
       });
   }
 
@@ -8437,6 +8564,7 @@ export class IonZoomModal {
     const idleLabel = format === 'fits' ? 'FITS' : 'ASCII';
     btn.disabled = true;
     btn.classList.add('ion-zoom-btn-busy');
+    this.beginAsyncTask('export', `Exporting ${idleLabel} spectrum…`);
 
     try {
       const obsState = getObservatoryState();
@@ -8493,6 +8621,7 @@ export class IonZoomModal {
     } finally {
       btn.disabled = false;
       btn.classList.remove('ion-zoom-btn-busy');
+      this.endAsyncTask('export');
     }
   }
 
