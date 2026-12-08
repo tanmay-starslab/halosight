@@ -2157,6 +2157,41 @@ pub fn run_thor_toolkit_with_timeout(
             };
             sp.flux_normalized = val.clamp(0.0, 1.0);
         }
+        let mut blue_peak_v = 0.0_f64;
+        let mut blue_peak_f = -1.0_f64;
+        let mut red_peak_v = 0.0_f64;
+        let mut red_peak_f = -1.0_f64;
+        let mut blue_sum = 0.0_f64;
+        let mut red_sum = 0.0_f64;
+        for sp in &res.spectrum {
+            if sp.velocity_kms < 0.0 {
+                blue_sum += sp.flux_normalized;
+                if sp.flux_normalized > blue_peak_f {
+                    blue_peak_f = sp.flux_normalized;
+                    blue_peak_v = sp.velocity_kms;
+                }
+            } else {
+                red_sum += sp.flux_normalized;
+                if sp.flux_normalized > red_peak_f {
+                    red_peak_f = sp.flux_normalized;
+                    red_peak_v = sp.velocity_kms;
+                }
+            }
+        }
+        res.diagnostics.blue_peak_v_kms = blue_peak_v;
+        res.diagnostics.red_peak_v_kms = red_peak_v;
+        res.diagnostics.peak_separation_kms = (red_peak_v - blue_peak_v).abs();
+        res.diagnostics.blue_to_red_flux_ratio = if red_sum > 1.0e-12 {
+            blue_sum / red_sum
+        } else {
+            0.0
+        };
+        let total_sum = blue_sum + red_sum;
+        res.diagnostics.asymmetry_index = if total_sum > 1.0e-12 {
+            (red_sum - blue_sum) / total_sum
+        } else {
+            0.0
+        };
         if let Some(f_esc) = f_esc_opt {
             res.diagnostics.f_esc = f_esc;
             res.diagnostics.f_dust_absorbed = (1.0 - f_esc - res.diagnostics.f_truncated).max(0.0);

@@ -586,22 +586,31 @@ pub fn sanitized_stderr_snippet(stderr: &[u8], max_chars: usize) -> Option<Strin
     if line.is_empty() {
         return None;
     }
-    // Redact tokens that look like host filesystem paths (/foo/bar or C:\foo\bar).
-    let mut cleaned_tokens = Vec::new();
+    // Redact tokens that look like host filesystem paths, including quoted or `key=path` forms
+    // (e.g. `'/home/alice/file.in'`, `file=/home/alice/file.in`, `path="C:\Users\a\file.dat"`).
+    let mut cleaned_tokens: Vec<String> = Vec::new();
     for tok in line.split_whitespace() {
-        let looks_unix_path = tok.starts_with('/') && tok.len() > 1;
-        let looks_win_path = tok.len() >= 3
-            && tok.as_bytes()[0].is_ascii_alphabetic()
-            && tok.as_bytes()[1] == b':'
-            && (tok.as_bytes()[2] == b'\\' || tok.as_bytes()[2] == b'/');
+        let (prefix, rest) = if let Some((k, v)) = tok.split_once('=') {
+            (format!("{k}="), v)
+        } else {
+            (String::new(), tok)
+        };
+        let trimmed = rest.trim_matches(|c: char| {
+            matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':')
+        });
+        let looks_unix_path = trimmed.starts_with('/') && trimmed.len() > 1;
+        let looks_win_path = trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
         if looks_unix_path || looks_win_path {
-            let base = tok
+            let base = trimmed
                 .rsplit(['/', '\\'])
                 .find(|s| !s.is_empty())
                 .unwrap_or("<path>");
-            cleaned_tokens.push(base);
+            cleaned_tokens.push(format!("{prefix}{base}"));
         } else {
-            cleaned_tokens.push(tok);
+            cleaned_tokens.push(tok.to_string());
         }
     }
     let joined = cleaned_tokens.join(" ");

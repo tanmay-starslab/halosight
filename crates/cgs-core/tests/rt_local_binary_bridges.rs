@@ -298,6 +298,18 @@ exit 0"#,
             "expected ALMA 870um flux = 95.0 mJy from mock SKIRT output, got {}",
             resp.alma_flux_mjy
         );
+        // Verify ALMA map peak tracks the renormalized imported flux
+        let preview_req = SkirtToolkitRequest {
+            prefer_upstream: false,
+            ..req.clone()
+        };
+        let preview = run_skirt_toolkit_with_mode(&preview_req, false);
+        let expected_scale = resp.alma_flux_mjy / preview.alma_flux_mjy;
+        assert!(
+            (resp.alma_map_peak_mjy_sr - preview.alma_map_peak_mjy_sr * expected_scale).abs()
+                < 1e-6 * resp.alma_map_peak_mjy_sr.max(1.0),
+            "ALMA map peak must remain flux-consistent with imported SKIRT flux"
+        );
     }
 
     // 2c. Non-zero exit -> fallback
@@ -513,6 +525,17 @@ exit 0"#,
             res.engine_mode
         );
         assert!((res.diagnostics.f_esc - 0.72).abs() < 1e-6);
+        assert!(
+            res.diagnostics.red_peak_v_kms > 100.0 && res.diagnostics.blue_peak_v_kms < -100.0,
+            "recomputed THOR peaks should reflect imported double-peaked spectrum: blue={} red={}",
+            res.diagnostics.blue_peak_v_kms,
+            res.diagnostics.red_peak_v_kms
+        );
+        assert!(
+            res.diagnostics.asymmetry_index > 0.2,
+            "red-dominated imported spectrum should yield positive asymmetry_index, got {}",
+            res.diagnostics.asymmetry_index
+        );
     }
 
     // 4c. Non-zero exit -> fallback
@@ -591,14 +614,17 @@ fn confined_reader_rejects_traversal_separators_symlinks_and_caps_size() {
         );
     }
 
-    // Stderr sanitizer redacts Unix & Windows absolute paths and control chars
+    // Stderr sanitizer redacts Unix & Windows absolute paths (including quoted and key=path forms) and control chars
     let snippet = sanitized_stderr_snippet(
-        b"err: /home/alice/private/model.in and C:\\Users\\alice\\data.dat failed\x07\n",
-        120,
+        b"err: '/home/alice/private/model.in' file=/var/tmp/secret/run.cfg path=\"C:\\Users\\alice\\data.dat\" failed\x07\n",
+        180,
     )
     .unwrap();
-    assert!(!snippet.contains("/home/alice"));
-    assert!(!snippet.contains("C:\\Users\\alice"));
+    assert!(!snippet.contains("/home/alice"), "leaked quoted unix path: {snippet}");
+    assert!(!snippet.contains("/var/tmp/secret"), "leaked key=unix path: {snippet}");
+    assert!(!snippet.contains("C:\\Users\\alice"), "leaked quoted win path: {snippet}");
     assert!(snippet.contains("model.in"));
+    assert!(snippet.contains("file=run.cfg"));
+    assert!(snippet.contains("path=data.dat"));
     assert!(!snippet.contains('\x07'));
 }

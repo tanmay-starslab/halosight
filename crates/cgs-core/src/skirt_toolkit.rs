@@ -1853,7 +1853,16 @@ pub fn run_skirt_toolkit_with_timeout(
             }
             pt.total_flux_mjy = flux_mjy;
         }
-        resp.alma_flux_mjy = interp_skirt_sed_flux_jy(&pts, resp.alma_band_um) * 1_000.0;
+        let old_alma_mjy = resp.alma_flux_mjy;
+        let new_alma_mjy = interp_skirt_sed_flux_jy(&pts, resp.alma_band_um) * 1_000.0;
+        if old_alma_mjy > 1.0e-30 && new_alma_mjy.is_finite() && new_alma_mjy >= 0.0 {
+            let alma_scale = (new_alma_mjy / old_alma_mjy).clamp(0.0, 1.0e6);
+            for cell in &mut resp.alma_map {
+                *cell *= alma_scale;
+            }
+            resp.alma_map_peak_mjy_sr *= alma_scale;
+        }
+        resp.alma_flux_mjy = new_alma_mjy;
         resp.engine_status.active_engine = format!("upstream_{bin_label}");
         resp.engine_status.dual_engine_mode = "real_upstream".to_string();
         resp.engine_status.upstream_executed = true;
