@@ -9,7 +9,7 @@
  * - d = R (x_box_kpc - center_kpc) with R = `frame.rows`. Catalog `p0`/`p1` are halo-centred box-frame kpc
  *   (a face-on ray runs along `galaxy.Lhat`), so they are rotated by R before projection.
  */
-import { formatPhysicalLength, getPhysicalRayBounds, toServerAssetUrl, unitToKpcFactor } from '../api/client';
+import { formatPhysicalLength, getPhysicalRayBounds, toServerAssetUrl, unitToKpcFactor } from '../api/coreClient';
 import type { CosmicObject, VolumeCube } from '../types';
 import type { Map2DAxisId, ProjectedRay2D } from './fitsWorkspaceSync';
 
