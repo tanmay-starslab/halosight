@@ -2085,6 +2085,8 @@ export class SpectraPane {
     const next: SpectraLayoutMode = mode === 'stack' ? 'stack' : 'grid';
     this.spectraLayoutMode = next;
     this.caliperDrag = null;
+    lockGlobalCursor(null);
+    setElementCursor(this.canvas, resolveSpectraCursor({}));
     this.suppressNextCanvasClick = false;
     this.cancelPendingStackClick();
     syncRovingTablistState(
@@ -2221,7 +2223,8 @@ export class SpectraPane {
       } else if (this.velocityBrushDrag) {
         consumeEscapeEvent(e);
         this.velocityBrushDrag = null;
-      lockGlobalCursor(null);
+        lockGlobalCursor(null);
+        setElementCursor(this.canvas, resolveSpectraCursor({}));
         this.draw();
       } else if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack' && this.caliperRange) {
         consumeEscapeEvent(e);
@@ -5048,6 +5051,8 @@ export class SpectraPane {
     const hadCaliper = this.caliperRange !== null || this.caliperDrag !== null;
     this.caliperRange = null;
     this.caliperDrag = null;
+    lockGlobalCursor(null);
+    setElementCursor(this.canvas, resolveSpectraCursor({}));
     this.cancelPendingStackClick();
     if (this.caliperLatexTimer !== null) {
       window.clearTimeout(this.caliperLatexTimer);
@@ -6110,7 +6115,8 @@ export class SpectraPane {
         this.hoverReadout.hidden = isAnalysis;
         this.analysisView?.setVisible(isAnalysis);
         this.caliperDrag = null;
-      lockGlobalCursor(null);
+        lockGlobalCursor(null);
+        setElementCursor(this.canvas, resolveSpectraCursor({}));
         this.cancelPendingStackClick();
         this.syncCaliperBadge();
         this.syncSubsetContribBadge();

@@ -169,7 +169,15 @@ export function attachPicker(viewer, root, app) {
   function hitHandle(ev) { const p = px(ev), rad = ev.pointerType === "touch" ? 24 : 12; let best = null, bd = rad;
     for (const w of ["p0", "p1"]) { if (!P[w]) continue; const s = screenOf(P[w]); if (!s) continue; const d = Math.hypot(s.x - p.x, s.y - p.y); if (d <= bd) { bd = d; best = w; } }
     return best; }
+  function ensurePickerCursorStyle() {
+    if (typeof document === "undefined" || !document.head || document.getElementById("cgs-picker-cursor-styles")) return;
+    const st = document.createElement("style");
+    st.id = "cgs-picker-cursor-styles";
+    st.textContent = '[data-cursor="crosshair"]{cursor:crosshair}';
+    document.head.appendChild(st);
+  }
   function enter() { if (!T || mode) return; mode = true; viewer.picking = true;
+    ensurePickerCursorStyle();
     const n = new T.Vector3(); viewer.camera.getWorldDirection(n); plane = n.toArray();
     G.disc.quaternion.setFromUnitVectors(new T.Vector3(0, 0, 1), n); G.disc.visible = true;
     bMode.setAttribute("aria-pressed", "true"); bMode.textContent = "Picking… (Esc to stop)";
