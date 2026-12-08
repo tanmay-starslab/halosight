@@ -5658,23 +5658,100 @@ pub async fn galfit_toolkit_status_handler(
 }
 
 async fn xspec_toolkit_run_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(req): axum::Json<cgs_core::xspec_toolkit::XspecToolkitRequest>,
 ) -> axum::response::Response {
+    use crate::backends_api::BackendExecutionMode;
     use axum::response::IntoResponse;
-    match tokio::task::spawn_blocking(move || cgs_core::xspec_toolkit::run_xspec_toolkit(&req)).await
-    {
-        Ok(Ok(resp)) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
-        Ok(Err(msg)) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("XSPEC worker failed: {err}") })),
-        )
-            .into_response(),
+
+    let mode = state.backends.mode_for("xspec");
+    let want_upstream = (req.prefer_upstream && mode != BackendExecutionMode::Preview)
+        || mode == BackendExecutionMode::Upstream;
+
+    let mut resp =
+        match tokio::task::spawn_blocking(move || cgs_core::xspec_toolkit::run_xspec_toolkit(&req))
+            .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(msg)) => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": format!("XSPEC worker failed: {err}") })),
+                )
+                    .into_response();
+            }
+        };
+
+    if want_upstream {
+        let bin_opt = cgs_core::xspec_toolkit::resolve_xspec_binary();
+        match bin_opt {
+            Some(bin_path) => {
+                let exec_res = tokio::task::spawn_blocking(move || {
+                    let r = cgs_core::xspec_toolkit::execute_local_xspec_binary(
+                        &bin_path,
+                        &mut resp,
+                        cgs_core::xspec_toolkit::LOCAL_XSPEC_TIMEOUT,
+                    );
+                    (resp, r)
+                })
+                .await;
+                match exec_res {
+                    Ok((updated, Ok(()))) => {
+                        return (axum::http::StatusCode::OK, axum::Json(updated)).into_response();
+                    }
+                    Ok((updated, Err(reason))) => {
+                        if mode == BackendExecutionMode::Upstream {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({
+                                    "error": format!("Upstream XSPEC execution did not succeed in 'upstream' mode: {reason}"),
+                                    "engine_mode": "analytical_preview",
+                                    "upstream_executed": false,
+                                })),
+                            )
+                                .into_response();
+                        }
+                        return (axum::http::StatusCode::OK, axum::Json(updated)).into_response();
+                    }
+                    Err(join_err) => {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({
+                                "error": format!("Local XSPEC execution task failed: {join_err}")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            None => {
+                let reason =
+                    "No local HEASoft xspec binary detected on $HEADAS/bin/xspec, XSPEC_EXE, or PATH; showing Analytical Preview."
+                        .to_string();
+                if mode == BackendExecutionMode::Upstream {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "error": format!("Upstream XSPEC unavailable in 'upstream' mode: {reason}"),
+                            "engine_mode": "analytical_preview",
+                            "upstream_executed": false,
+                        })),
+                    )
+                        .into_response();
+                }
+                resp.upstream_note = Some(reason);
+            }
+        }
     }
+
+    (axum::http::StatusCode::OK, axum::Json(resp)).into_response()
 }
 
 async fn xspec_toolkit_status_handler() -> axum::Json<cgs_core::xspec_toolkit::XspecBridgeStatus> {
@@ -5704,19 +5781,92 @@ static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 async fn vpfit_toolkit_run_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(req): axum::Json<cgs_core::VpfitRequest>,
 ) -> impl axum::response::IntoResponse {
-    match tokio::task::spawn_blocking(move || cgs_core::evaluate_vpfit_studio(&req)).await {
-        Ok(Ok(res)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res))),
-        Ok(Err(msg)) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": msg })),
-        ),
-        Err(_) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": "VPFIT evaluation task failed" })),
-        ),
+    use crate::backends_api::BackendExecutionMode;
+
+    let mode = state.backends.mode_for("vpfit");
+    let want_upstream = (req.prefer_upstream && mode != BackendExecutionMode::Preview)
+        || mode == BackendExecutionMode::Upstream;
+
+    let mut res = match tokio::task::spawn_blocking(move || cgs_core::evaluate_vpfit_studio(&req))
+        .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(msg)) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": msg })),
+            );
+        }
+        Err(_) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": "VPFIT evaluation task failed" })),
+            );
+        }
+    };
+
+    if want_upstream {
+        match cgs_core::vpfit_toolkit::resolve_vpfit_binary() {
+            Some(bin_path) => {
+                let exec_res = tokio::task::spawn_blocking(move || {
+                    let r = cgs_core::vpfit_toolkit::execute_local_vpfit_binary(
+                        &bin_path,
+                        &mut res,
+                        cgs_core::vpfit_toolkit::LOCAL_VPFIT_TIMEOUT,
+                    );
+                    (res, r)
+                })
+                .await;
+                match exec_res {
+                    Ok((updated, Ok(()))) => {
+                        return (axum::http::StatusCode::OK, axum::Json(serde_json::json!(updated)));
+                    }
+                    Ok((updated, Err(reason))) => {
+                        if mode == BackendExecutionMode::Upstream {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({
+                                    "error": format!("Upstream VPFIT execution did not succeed in 'upstream' mode: {reason}"),
+                                    "engine_mode": "analytical_preview",
+                                    "upstream_executed": false,
+                                })),
+                            );
+                        }
+                        return (axum::http::StatusCode::OK, axum::Json(serde_json::json!(updated)));
+                    }
+                    Err(_) => {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({
+                                "error": "Local VPFIT execution task failed"
+                            })),
+                        );
+                    }
+                }
+            }
+            None => {
+                let reason =
+                    "No local VPFIT binary detected on VPFIT_EXE or PATH; showing Analytical Preview."
+                        .to_string();
+                if mode == BackendExecutionMode::Upstream {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "error": format!("Upstream VPFIT unavailable in 'upstream' mode: {reason}"),
+                            "engine_mode": "analytical_preview",
+                            "upstream_executed": false,
+                        })),
+                    );
+                }
+                res.upstream_note = Some(reason);
+            }
+        }
     }
+
+    (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res)))
 }
 
 fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
@@ -7270,9 +7420,17 @@ pub mod ppxf_toolkit_api {
         }
 
         #[cfg(unix)]
+        fn vpfit_env_lock() -> &'static tokio::sync::Mutex<()> {
+            static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+            LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        }
+
+        #[cfg(unix)]
         #[test]
         fn vpfit_exe_env_override_discovers_binary_and_rejects_missing_path() {
             use std::os::unix::fs::PermissionsExt;
+
+            let _env_lock = vpfit_env_lock().blocking_lock();
 
             struct EnvReset(Option<std::ffi::OsString>);
             impl Drop for EnvReset {
@@ -7319,6 +7477,146 @@ pub mod ppxf_toolkit_api {
                 assert!(!st_missing.vpfit.available);
                 assert!(st_missing.vpfit.executable_path.is_none());
             }
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn vpfit_and_xspec_run_handlers_execute_local_mock_binaries_honestly() {
+            use axum::{
+                body::Body,
+                http::{header, Request, StatusCode},
+            };
+            use http_body_util::BodyExt;
+            use std::os::unix::fs::PermissionsExt;
+            use tower::ServiceExt;
+
+            let _env_lock = vpfit_env_lock().lock().await;
+
+            struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+            impl Drop for EnvRestore {
+                fn drop(&mut self) {
+                    match self.1.take() {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+            let _vpfit_guard = EnvRestore("VPFIT_EXE", std::env::var_os("VPFIT_EXE"));
+            let _headas_guard = EnvRestore("HEADAS", std::env::var_os("HEADAS"));
+
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-vpfit-xspec-api-test-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let headas_bin = tmp.join("headas").join("bin");
+            std::fs::create_dir_all(&headas_bin).unwrap();
+
+            // 1. Mock VPFIT binary
+            let fake_vpfit = tmp.join("vpfit12");
+            std::fs::write(
+                &fake_vpfit,
+                r#"#!/bin/sh
+set -e
+cat >/dev/null
+cat > fort.26 <<'EOF'
+! chi2_nu = 1.031
+%%
+HI     0.2249200a 0.000005 17.900A 0.200 15.1100 0.0150
+%%
+EOF
+echo "Chisq = 121.00  reduced chisq = 1.031"
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_vpfit, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var("VPFIT_EXE", &fake_vpfit);
+
+            // 2. Mock HEASoft XSPEC binary under $HEADAS/bin/xspec
+            let fake_xspec = headas_bin.join("xspec");
+            std::fs::write(
+                &fake_xspec,
+                r#"#!/bin/sh
+set -e
+test "$PGPLOT_DEV" = "/null"
+cat <<'EOF'
+Test statistic : C-Statistic  129.80  using 140 PHA bins.
+Reduced chi-squared = 0.954 for 136 degrees of freedom
+   1    1   phabs      nH         10^22    0.17200      +/-  0.010
+   2    2   powerlaw   PhoIndex            1.8800       +/-  0.030
+EOF
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_xspec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var("HEADAS", tmp.join("headas"));
+
+            let state = crate::AppState::new(tmp.clone(), tmp.join("ui"));
+            let app = crate::build_router(state);
+
+            // Verify POST /api/toolkits/vpfit/run with prefer_upstream=true
+            let vp_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/vpfit/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "prefer_upstream": true }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(vp_resp.status(), StatusCode::OK);
+            let vp_text = String::from_utf8(
+                vp_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(
+                !vp_text.contains(tmp.to_str().unwrap()),
+                "VPFIT response must never leak raw VPFIT_EXE path"
+            );
+            let vp_val: serde_json::Value = serde_json::from_str(&vp_text).unwrap();
+            assert_eq!(vp_val["engine_mode"], "upstream");
+            assert_eq!(vp_val["engine_used"], "upstream_vpfit (vpfit12)");
+            assert_eq!(vp_val["upstream_executed"], true);
+            assert!((vp_val["chi2_red"].as_f64().unwrap() - 1.031).abs() < 1e-6);
+
+            // Verify POST /api/toolkits/xspec/run with prefer_upstream=true
+            let xs_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/xspec/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "prefer_upstream": true }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(xs_resp.status(), StatusCode::OK);
+            let xs_text = String::from_utf8(
+                xs_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(
+                !xs_text.contains(tmp.to_str().unwrap()),
+                "XSPEC response must never leak raw HEADAS path"
+            );
+            let xs_val: serde_json::Value = serde_json::from_str(&xs_text).unwrap();
+            assert_eq!(xs_val["engine_mode"], "upstream");
+            assert_eq!(xs_val["engine_used"], "upstream_xspec (xspec)");
+            assert_eq!(xs_val["upstream_executed"], true);
+            assert!((xs_val["fitted_params"]["nh_1e22"].as_f64().unwrap() - 0.172).abs() < 1e-6);
+            assert!((xs_val["fit_stats"]["c_stat"].as_f64().unwrap() - 129.80).abs() < 1e-6);
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

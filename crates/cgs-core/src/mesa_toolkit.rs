@@ -50,7 +50,8 @@ const INV_1E6: f64 = 1.0e-6;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static MESA_BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, MesaBridgeStatus)>>> = OnceLock::new();
+type MesaCacheEntry = (Option<std::ffi::OsString>, Instant, MesaBridgeStatus);
+static MESA_BRIDGE_CACHE: OnceLock<Mutex<Option<MesaCacheEntry>>> = OnceLock::new();
 
 /// Canonical BibTeX citations for MESA (Paxton et al. 2011, 2019).
 pub const MESA_BIBTEX: &str = r#"@ARTICLE{Paxton2011ApJS..192....3P,
@@ -348,6 +349,12 @@ pub struct MesaToolkitResult {
     pub inlist_project: String,
     pub run_mesa_sh: String,
     pub bibtex: String,
+    /// `true` iff a real local MESA binary under `MESA_DIR` executed and produced parseable `history.data`.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Optional provenance / fallback explanation (never contains raw host paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_note: Option<String>,
 }
 
 /// Observed or benchmark HRD target star parsed from CSV/TSV upload.
@@ -1647,6 +1654,8 @@ pub fn run_mesa_toolkit(req: &MesaToolkitRequest) -> MesaToolkitResult {
         inlist_project,
         run_mesa_sh,
         bibtex: MESA_BIBTEX.to_string(),
+        upstream_executed: false,
+        upstream_note: None,
     }
 }
 
@@ -1932,14 +1941,15 @@ pub fn detect_mesa_bridge_with_python(
 /// Detect local MESA / `py_mesa_reader` availability with a 60-second in-process cache
 /// and a bounded 3-second subprocess timeout.
 pub fn detect_mesa_bridge() -> MesaBridgeStatus {
+    let mesa_key = std::env::var_os("MESA_DIR");
     let lock = MESA_BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = match lock.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
+        if let Some((ref cached_key, ts, ref cached)) = *guard {
+            if *cached_key == mesa_key && ts.elapsed() < BRIDGE_CACHE_TTL {
                 return cached.clone();
             }
         }
@@ -1949,8 +1959,187 @@ pub fn detect_mesa_bridge() -> MesaBridgeStatus {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    *guard = Some((Instant::now(), fresh.clone()));
+    *guard = Some((mesa_key, Instant::now(), fresh.clone()));
     fresh
+}
+
+/// Default bounded wall-clock timeout for local MESA execution.
+pub const LOCAL_MESA_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCAL_MESA_MAX_STDOUT_BYTES: usize = 512 * 1024;
+const LOCAL_MESA_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Resolve a validated local `MESA_DIR` directory from the environment (without exposing its path).
+pub fn resolve_mesa_dir() -> Option<std::path::PathBuf> {
+    let raw = std::env::var("MESA_DIR").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = std::path::PathBuf::from(trimmed);
+    p.is_dir().then_some(p)
+}
+
+/// Resolve a pre-built executable MESA runner (`star` or `rn`) inside `mesa_dir`.
+pub fn resolve_mesa_executable(mesa_dir: &Path) -> Option<std::path::PathBuf> {
+    let candidates = [
+        mesa_dir.join("star").join("work").join("star"),
+        mesa_dir.join("star").join("work").join("rn"),
+        mesa_dir.join("bin").join("star"),
+    ];
+    candidates
+        .into_iter()
+        .find(|p| crate::subprocess_probe::is_executable_file(p))
+}
+
+/// Execute a locally installed MESA binary under `mesa_dir` in an isolated temp workspace
+/// on the sanitized `inlist_project`, with bounded wall-clock timeout and real `history.data`
+/// parsing via [`parse_mesa_upload_native`].
+pub fn execute_local_mesa_binary(
+    mesa_dir: &Path,
+    res: &mut MesaToolkitResult,
+    timeout: Duration,
+) -> Result<(), String> {
+    let exe = resolve_mesa_executable(mesa_dir).ok_or_else(|| {
+        let msg = "MESA_DIR is configured, but no executable pre-built star/rn runner was found under $MESA_DIR/star/work or $MESA_DIR/bin; showing Analytical Preview.".to_string();
+        res.upstream_note = Some(msg.clone());
+        msg
+    })?;
+    let bin_label = crate::subprocess_probe::path_free_binary_label(&exe, "star");
+    let mesa_ver = std::fs::read_to_string(mesa_dir.join("data").join("version_number"))
+        .ok()
+        .and_then(|s| sanitize_version_string(&s))
+        .unwrap_or_else(|| "local".to_string());
+
+    let tmp_dir = crate::subprocess_probe::IsolatedTempDir::create("halosight_mesa_run")
+        .map_err(|e| format!("Could not create isolated temp workspace for local MESA ({e})"))?;
+
+    let safe_name = sanitize_mesa_identifier(&res.config.project_name, "halosight_mesa_run");
+    let logs_named = tmp_dir.path().join(format!("LOGS_{safe_name}"));
+    let logs_default = tmp_dir.path().join("LOGS");
+    let _ = std::fs::create_dir_all(&logs_named);
+    let _ = std::fs::create_dir_all(&logs_default);
+
+    // Write sanitized inlist_project and canonical MESA root `inlist`
+    let safe_inlist = res.inlist_project.replace('\0', "");
+    std::fs::write(tmp_dir.path().join("inlist_project"), &safe_inlist)
+        .map_err(|e| format!("Could not write inlist_project in temp workspace ({e})"))?;
+    let root_inlist = "\
+&star_job
+    read_extra_star_job_inlist(1) = .true.
+    extra_star_job_inlist_name(1) = 'inlist_project'
+/
+&eos
+    read_extra_eos_inlist(1) = .true.
+    extra_eos_inlist_name(1) = 'inlist_project'
+/
+&kap
+    read_extra_kap_inlist(1) = .true.
+    extra_kap_inlist_name(1) = 'inlist_project'
+/
+&controls
+    read_extra_controls_inlist(1) = .true.
+    extra_controls_inlist_name(1) = 'inlist_project'
+/
+";
+    std::fs::write(tmp_dir.path().join("inlist"), root_inlist)
+        .map_err(|e| format!("Could not write MESA root inlist in temp workspace ({e})"))?;
+
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(tmp_dir.path())
+        .env("MESA_DIR", mesa_dir)
+        .env("OMP_NUM_THREADS", "2");
+
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        LOCAL_MESA_MAX_STDOUT_BYTES,
+        LOCAL_MESA_MAX_STDERR_BYTES,
+    )
+    .map_err(|err| match err {
+        crate::subprocess_probe::BoundedProbeError::Timeout => {
+            let msg = format!(
+                "Local MESA runner ('{bin_label}') timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs()
+            );
+            res.upstream_note = Some(msg.clone());
+            msg
+        }
+        crate::subprocess_probe::BoundedProbeError::Spawn(e) => {
+            let msg = format!(
+                "Failed to spawn local MESA runner ('{bin_label}'): {e}; showing Analytical Preview."
+            );
+            res.upstream_note = Some(msg.clone());
+            msg
+        }
+        crate::subprocess_probe::BoundedProbeError::Io(e) => {
+            let msg = format!(
+                "I/O error while reading local MESA runner ('{bin_label}') output: {e}; showing Analytical Preview."
+            );
+            res.upstream_note = Some(msg.clone());
+            msg
+        }
+    })?;
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let msg = format!(
+            "Local MESA runner ('{bin_label}') exited with status {code}; showing Analytical Preview."
+        );
+        res.upstream_note = Some(msg.clone());
+        return Err(msg);
+    }
+
+    let history_candidates = [
+        logs_named.join("history.data"),
+        logs_default.join("history.data"),
+        tmp_dir.path().join("history.data"),
+    ];
+    let history_content = history_candidates
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .ok_or_else(|| {
+            let msg = format!(
+                "Local MESA runner ('{bin_label}') exited 0 without producing history.data; showing Analytical Preview."
+            );
+            res.upstream_note = Some(msg.clone());
+            msg
+        })?;
+
+    let parsed = parse_mesa_upload_native("history.data", &history_content).map_err(|e| {
+        let msg = format!(
+            "Local MESA runner ('{bin_label}') produced unparseable history.data ({e}); showing Analytical Preview."
+        );
+        res.upstream_note = Some(msg.clone());
+        msg
+    })?;
+
+    let track = parsed.track;
+    if track.is_empty() {
+        let msg = format!(
+            "Local MESA runner ('{bin_label}') history.data contained 0 track rows; showing Analytical Preview."
+        );
+        res.upstream_note = Some(msg.clone());
+        return Err(msg);
+    }
+
+    if let Some(summary) = parsed.summary {
+        res.summary = summary;
+    }
+    res.markers = parsed.markers;
+
+    let n_models = track.len();
+    res.track = track;
+    res.engine_mode = "upstream".to_string();
+    res.engine_label = format!("Upstream MESA ({mesa_ver})");
+    res.upstream_executed = true;
+    res.upstream_note = Some(format!(
+        "Executed real local MESA runner ('{bin_label}', version {mesa_ver}) on inlist_project in an isolated temp workspace and parsed {n_models} history.data models."
+    ));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3005,5 +3194,74 @@ Arcturus,3.632,2.23,1.66,7.1e9
         assert_eq!(csv.targets.len(), 2);
         assert_eq!(csv.targets[0].label, "Sun");
         assert!((csv.targets[1].log_l_lsun - 2.23).abs() < 1e-9);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_local_mesa_binary_parses_history_data_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock_mesa =
+            crate::subprocess_probe::IsolatedTempDir::create("cgs_mesa_mock_dir").unwrap();
+        let data_dir = mock_mesa.path().join("data");
+        let work_dir = mock_mesa.path().join("star").join("work");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(data_dir.join("version_number"), "r24.08.1\n").unwrap();
+
+        let star_bin = work_dir.join("star");
+        std::fs::write(
+            &star_bin,
+            r#"#!/bin/sh
+set -e
+test -n "$MESA_DIR"
+test -f inlist
+test -f inlist_project
+mkdir -p LOGS
+cat > LOGS/history.data <<'EOF'
+         1          2          3
+version_number   compiler   build
+"r24.08.1"      "gfortran" "13.2"
+
+         1          2          3          4          5          6          7
+model_number star_age star_mass log_L log_Teff log_center_T center_h1
+         1  1.0e5   1.000  -0.14   3.758   7.15   0.70
+        50  4.5e9   0.998   0.02   3.762   7.19   0.35
+       120  1.1e10  0.982   2.85   3.535   7.96   0.00
+EOF
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&star_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut res = run_mesa_toolkit(&MesaToolkitRequest::default());
+        assert_eq!(res.engine_mode, "analytical_preview");
+        assert!(!res.upstream_executed);
+
+        execute_local_mesa_binary(mock_mesa.path(), &mut res, Duration::from_secs(5))
+            .expect("mock MESA runner should succeed");
+        assert_eq!(res.engine_mode, "upstream");
+        assert_eq!(res.engine_label, "Upstream MESA (r24.08.1)");
+        assert!(res.upstream_executed);
+        assert_eq!(res.track.len(), 3);
+        assert_eq!(res.track[2].model_number, 120);
+        assert!((res.summary.final_mass_msun - 0.982).abs() < 1e-6);
+        assert!(
+            !res.upstream_note
+                .as_deref()
+                .unwrap_or("")
+                .contains(mock_mesa.path().to_str().unwrap()),
+            "upstream_note must never leak MESA_DIR path"
+        );
+
+        // Verify timeout enforcement kills hung MESA binary
+        std::fs::write(&star_bin, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&star_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut res_hang = run_mesa_toolkit(&MesaToolkitRequest::default());
+        let err = execute_local_mesa_binary(mock_mesa.path(), &mut res_hang, Duration::from_millis(200))
+            .expect_err("hung MESA runner must time out");
+        assert!(err.contains("timed out"));
+        assert!(!res_hang.upstream_executed);
+        assert_eq!(res_hang.engine_mode, "analytical_preview");
     }
 }
