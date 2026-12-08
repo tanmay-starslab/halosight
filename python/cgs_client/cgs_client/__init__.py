@@ -2,7 +2,10 @@
 
 from .client import (
     CANONICAL_TOOLKIT_SLUGS,
+    REAL_UPSTREAM_TOOLKIT_SLUGS,
     TOOLKIT_STATUS_SUBPATH,
+    VALID_ENGINE_MODES,
+    VALID_HI_MODELS,
     CgsClient,
     CgsError,
     LiveRpcError,
@@ -39,7 +42,10 @@ __all__ = [
     "DEFAULT_REGISTRY",
     "HaloSightWidget",
     "LiveRpcError",
+    "REAL_UPSTREAM_TOOLKIT_SLUGS",
     "TOOLKIT_STATUS_SUBPATH",
+    "VALID_ENGINE_MODES",
+    "VALID_HI_MODELS",
     "ToolError",
     "ToolRegistrationError",
     "ToolRegistry",

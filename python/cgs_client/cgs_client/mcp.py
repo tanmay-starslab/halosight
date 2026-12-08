@@ -1447,6 +1447,23 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "scale": {"type": "string"},
                 "suite": {"type": "string"},
                 "model": {"type": "string"},
+                "hi_model": {
+                    "type": "string",
+                    "enum": ["snapshot", "cloudy"],
+                    "description": "H I neutral-fraction source ('snapshot' default or 'cloudy').",
+                },
+                "include_absorbers": {
+                    "type": "boolean",
+                    "description": "Include SPICE absorber extraction for all ions.",
+                },
+                "spice": {
+                    "type": "object",
+                    "description": "Optional SPICE absorber extraction config (e.g. {'salsa_compat': true}).",
+                },
+                "salsa_compat": {
+                    "type": "boolean",
+                    "description": "Opt into literal biboyd/SALSA (5fa2162) SPICE extraction semantics.",
+                },
             },
             "required": ["p0_kpc", "p1_kpc"],
         },
@@ -2724,6 +2741,36 @@ class CgsMcpServer:
             for opt_key in ("object_id", "scale", "suite", "model"):
                 if opt_key in arguments:
                     payload[opt_key] = arguments[opt_key]
+            if "hi_model" in arguments and arguments["hi_model"] is not None:
+                raw_hi = arguments["hi_model"]
+                if raw_hi not in ("snapshot", "cloudy"):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_raycast_two_point 'hi_model' must be 'snapshot' or 'cloudy'",
+                    )
+                payload["hi_model"] = raw_hi
+            if arguments.get("include_absorbers") is True:
+                payload["include_absorbers"] = True
+            raw_spice = arguments.get("spice")
+            raw_salsa_compat = arguments.get("salsa_compat")
+            if raw_spice is not None and not isinstance(raw_spice, dict):
+                return self._err(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "halosight_raycast_two_point 'spice' must be an object",
+                )
+            if raw_salsa_compat is not None and not isinstance(raw_salsa_compat, bool):
+                return self._err(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "halosight_raycast_two_point 'salsa_compat' must be a boolean",
+                )
+            if raw_spice is not None or raw_salsa_compat is not None:
+                merged_spice: Dict[str, Any] = dict(raw_spice) if isinstance(raw_spice, dict) else {}
+                if raw_salsa_compat is not None:
+                    merged_spice["salsa_compat"] = raw_salsa_compat
+                payload["spice"] = merged_spice
             http_method = "POST"
             path = "/api/raycast"
         else:  # pragma: no cover

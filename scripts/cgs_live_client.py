@@ -1186,6 +1186,10 @@ class HaloSightLiveClient:
         impact_b_kpc: float | None = None,
         azimuth_deg: float = 0.0,
         inclination_deg: float = 45.0,
+        hi_model: str | None = None,
+        include_absorbers: bool = False,
+        spice: dict[str, Any] | None = None,
+        salsa_compat: bool | None = None,
         binary: bool = False,
         **kwargs: Any,
     ) -> CgsResult:
@@ -1231,6 +1235,21 @@ class HaloSightLiveClient:
             ray["hubble_flow"] = bool(hubble_flow)
 
         payload: dict[str, Any] = {"ray": ray, **kwargs}
+        if hi_model is not None:
+            if hi_model not in ("snapshot", "cloudy"):
+                raise ValueError(f"Invalid hi_model {hi_model!r}: expected 'snapshot' or 'cloudy'")
+            payload["hi_model"] = hi_model
+        if include_absorbers:
+            payload["include_absorbers"] = True
+        if spice is not None or salsa_compat is not None:
+            if spice is not None and not isinstance(spice, dict):
+                raise ValueError(f"spice must be a dict, got {type(spice).__name__}")
+            if salsa_compat is not None and not isinstance(salsa_compat, bool):
+                raise ValueError(f"salsa_compat must be a bool, got {salsa_compat!r}")
+            merged_spice: dict[str, Any] = dict(spice) if spice is not None else {}
+            if salsa_compat is not None:
+                merged_spice["salsa_compat"] = salsa_compat
+            payload["spice"] = merged_spice
         return self._http_json(
             "POST",
             "/api/ray/cast",
@@ -1680,13 +1699,71 @@ class HaloSightLiveClient:
         self,
         toolkit_id: str,
         payload: dict[str, Any] | None = None,
+        *,
+        prefer_upstream: bool | None = None,
+        engine_mode: str | None = None,
         **kwargs: Any,
     ) -> CgsResult:
         """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
         slug = validate_toolkit_id(toolkit_id)
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if prefer_upstream is not None:
+            if not isinstance(prefer_upstream, bool):
+                raise ValueError(f"prefer_upstream must be a bool, got {prefer_upstream!r}")
+            body["prefer_upstream"] = prefer_upstream
+        if engine_mode is not None:
+            if engine_mode not in ("auto", "preview", "upstream"):
+                raise ValueError(f"Invalid engine_mode {engine_mode!r}: expected 'auto', 'preview', or 'upstream'")
+            body["engine_mode"] = engine_mode
         return self._http_json("POST", f"/api/toolkits/{slug}/run", body, title=f"Toolkit Run ({slug})")
+
+    def toolkit_upstream(
+        self,
+        toolkit_id: str,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Run a toolkit's dedicated upstream route (`POST /api/toolkits/{toolkit_id}/upstream`)."""
+        slug = validate_toolkit_id(toolkit_id)
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._http_json("POST", f"/api/toolkits/{slug}/upstream", body, title=f"Toolkit Upstream ({slug})")
+
+    def local_viz_manifest(
+        self,
+        *,
+        n: int | None = None,
+        object_id: str | None = None,
+        scale: str | None = None,
+        suite: str | None = None,
+        box_size: float | None = None,
+        stretch: str | None = None,
+        model: str | None = None,
+    ) -> CgsResult:
+        """Fetch the live `tng50-viz/2` volume manifest (`GET /api/local-viz/manifest_v2.json`)."""
+        q: dict[str, Any] = {}
+        if n is not None:
+            if isinstance(n, bool) or not isinstance(n, int) or not (16 <= n <= 256):
+                raise ValueError(f"n must be an integer in [16, 256], got {n!r}")
+            q["n"] = n
+        if object_id is not None:
+            q["object_id"] = object_id
+        if scale is not None:
+            q["scale"] = scale
+        if suite is not None:
+            q["suite"] = suite
+        if box_size is not None:
+            if isinstance(box_size, bool) or not math.isfinite(float(box_size)) or float(box_size) <= 0.0:
+                raise ValueError(f"box_size must be a finite positive number, got {box_size!r}")
+            q["box_size"] = float(box_size)
+        if stretch is not None:
+            q["stretch"] = stretch
+        if model is not None:
+            q["model"] = model
+        qs = urllib.parse.urlencode(q)
+        path = f"/api/local-viz/manifest_v2.json?{qs}" if qs else "/api/local-viz/manifest_v2.json"
+        return self._http_json("GET", path, title="Local-Viz Manifest (tng50-viz/2)")
 
     def ai_tools(self) -> CgsResult:
         """Fetch the MCP-compatible AI tool manifest (`GET /api/ai/tools`)."""

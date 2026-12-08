@@ -1601,3 +1601,122 @@ def test_sdk_parity_envs_labs_exports_two_point_raycast_and_params() -> None:
     assert "HaloSight Radial Profiles" in CgsResponse({"bins": []}, endpoint="/api/analysis/radial-profiles")._repr_html_()
     assert "HaloSight Managed Environments" in CgsResponse({"groups": []}, endpoint="/api/envs")._repr_html_()
     assert "HaloSight Real-Tool Labs" in CgsResponse({"labs": []}, endpoint="/api/labs")._repr_html_()
+
+
+def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz() -> None:
+    from cgs_client import (
+        CANONICAL_TOOLKIT_SLUGS,
+        REAL_UPSTREAM_TOOLKIT_SLUGS,
+        VALID_ENGINE_MODES,
+        VALID_HI_MODELS,
+    )
+
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 46
+    assert len(REAL_UPSTREAM_TOOLKIT_SLUGS) == 35
+    assert set(REAL_UPSTREAM_TOOLKIT_SLUGS).issubset(set(CANONICAL_TOOLKIT_SLUGS))
+    assert VALID_HI_MODELS == ("snapshot", "cloudy")
+    assert VALID_ENGINE_MODES == ("auto", "preview", "upstream")
+
+    calls: list[tuple[str, str, Any, Any]] = []
+
+    def fake_json(method: str, path: str, body: Any = None, query: Any = None, *, binary: bool = False) -> Any:
+        calls.append((method, path, body, query))
+        return {"ok": True}
+
+    c = CgsClient("http://127.0.0.1:8790")
+    with mock.patch.object(c, "_request_json", side_effect=fake_json):
+        # 1. cast_ray with hi_model + include_absorbers + salsa_compat
+        c.cast_ray(hi_model="cloudy", include_absorbers=True, salsa_compat=True)
+        assert calls[-1][1] == "/api/ray/cast"
+        assert calls[-1][2]["hi_model"] == "cloudy"
+        assert calls[-1][2]["include_absorbers"] is True
+        assert calls[-1][2]["spice"] == {"salsa_compat": True}
+
+        # 2. raycast_two_point with hi_model + merged spice + salsa_compat
+        c.raycast_two_point(
+            [-100.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            hi_model="snapshot",
+            spice={"frac": 0.8},
+            salsa_compat=True,
+        )
+        assert calls[-1][1] == "/api/raycast"
+        assert calls[-1][2]["hi_model"] == "snapshot"
+        assert calls[-1][2]["spice"] == {"frac": 0.8, "salsa_compat": True}
+
+        # 3. survey_absorber_catalog with salsa_compat
+        c.survey_absorber_catalog(num_rays=8, salsa_compat=True)
+        assert calls[-1][1] == "/api/survey/absorber-catalog"
+        assert calls[-1][2]["num_rays"] == 8
+        assert calls[-1][2]["spice"] == {"salsa_compat": True}
+
+        # 4. toolkit_run with prefer_upstream + engine_mode, and toolkit_upstream
+        c.toolkit_run("colossus", {"redshift": 0.5}, prefer_upstream=True, engine_mode="upstream")
+        assert calls[-1] == (
+            "POST",
+            "/api/toolkits/colossus/run",
+            {"redshift": 0.5, "prefer_upstream": True, "engine_mode": "upstream"},
+            None,
+        )
+        c.toolkit_upstream("bagpipes", {"preset_id": "highz"})
+        assert calls[-1] == ("POST", "/api/toolkits/bagpipes/upstream", {"preset_id": "highz"}, None)
+
+        # 5. tng50-viz/2 local-viz helpers
+        c.local_viz_manifest(n=64, object_id="cgm-488530", scale="CGM", model="c23-fg20", box_size=400.0)
+        assert calls[-1] == (
+            "GET",
+            "/api/local-viz/manifest_v2.json",
+            None,
+            {"n": 64, "object_id": "cgm-488530", "scale": "CGM", "box_size": 400.0, "model": "c23-fg20"},
+        )
+        c.local_viz_luts()
+        assert calls[-1] == ("GET", "/api/local-viz/luts/luts.json", None, None)
+        c.local_viz_emissivity_meta()
+        assert calls[-1] == ("GET", "/api/local-viz/cloudy_emissivity_meta.json", None, None)
+
+        # Validation errors
+        with pytest.raises(ValueError, match="Invalid hi_model"):
+            c.cast_ray(hi_model="bogus")
+        with pytest.raises(ValueError, match="salsa_compat must be a bool"):
+            c.cast_ray(salsa_compat="yes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="spice must be a dict"):
+            c.cast_ray(spice=["bad"])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="prefer_upstream must be a bool"):
+            c.toolkit_run("colossus", {}, prefer_upstream=1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Invalid engine_mode"):
+            c.toolkit_run("colossus", {}, engine_mode="invalid")
+        with pytest.raises(ValueError, match="n must be"):
+            c.local_viz_manifest(n=8)
+        with pytest.raises(ValueError, match="n must be"):
+            c.local_viz_manifest(n=512)
+
+
+def test_wave157_sdk_tour_example_dry_run() -> None:
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / "examples" / "wave157_sdk_tour.py"
+    assert script.is_file()
+    proc = subprocess.run(
+        [sys.executable, str(script), "--dry-run", "--hi-model", "cloudy", "--salsa-compat"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    summary = json.loads(proc.stdout)
+    assert summary["dry_run"] is True
+    assert summary["canonical_toolkits"] == 46
+    assert summary["real_upstream_toolkits"] == 35
+    assert summary["local_viz_schema"] == "tng50-viz/2"
+    assert summary["hi_source"] == "cloudy_table"
+    assert summary["survey_salsa_compat"] is True
+    assert summary["toolkit_ok"] is True
+    paths = [r["path"] for r in summary["recorded_requests"]]
+    assert paths == [
+        "/api/health",
+        "/api/local-viz/manifest_v2.json",
+        "/api/ray/cast",
+        "/api/survey/absorber-catalog",
+        "/api/toolkits/colossus/run",
+    ]
