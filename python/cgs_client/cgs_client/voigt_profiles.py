@@ -413,7 +413,7 @@ def voigt_equivalent_width_angstrom(
 
     using the smooth algebraic mapping :math:`u = u_0 \\tan\\theta`
     (:math:`\\theta \\in [0, \\pi/2)`) with adaptive characteristic scale
-    :math:`u_0 = \\max(1, \\sqrt{\\ln\\max(1, \\tau_0)}, \\sqrt{\\tau_0 a / \\sqrt{\\pi}})`
+    :math:`u_0 = \\max(1, a, \\sqrt{\\ln\\max(1, \\tau_0)}, \\sqrt{\\tau_0 a / \\sqrt{\\pi}})`
     and 64-panel 8-point Gauss-Legendre quadrature. Uses ``-math.expm1(-tau)``
     to preserve full precision in the optically thin limit.
 
@@ -447,7 +447,7 @@ def voigt_equivalent_width_angstrom(
 
     u_gauss = math.sqrt(max(1.0, math.log(max(1.0, tau0))))
     u_lorentz = math.sqrt(tau0) * math.sqrt(a * INV_SQRT_PI) if a > 0.0 else 0.0
-    u0 = max(1.0, u_gauss, u_lorentz)
+    u0 = max(1.0, a, u_gauss, u_lorentz)
 
     half_pi = 0.5 * math.pi
     dtheta = half_pi / float(_EW_QUADRATURE_PANELS)

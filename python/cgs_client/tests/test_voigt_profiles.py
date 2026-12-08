@@ -253,6 +253,19 @@ class TestEquivalentWidth:
         ew_thin_a = PI_E2_OVER_MEC2 * n_thin * LYA_F_OSC * lam_cm * lam_cm / ANGSTROM_TO_CM
         assert ew_got == pytest.approx(ew_thin_a, rel=1e-3)
 
+    @pytest.mark.parametrize("gamma_s", [1.0e13, 1.0e16, 1.0e18])
+    def test_broad_lorentzian_optically_thin_ew(self, gamma_s: float) -> None:
+        # Regression test: large damping parameter a >> 1 in the optically-thin
+        # regime must preserve the exact linear curve-of-growth normalization.
+        n_cm2 = 1.0e8
+        b_kms = 1.0
+        lam_a = 1000.0
+        f_osc = 1.0
+        ew_got = voigt_equivalent_width_angstrom(n_cm2, b_kms, lam_a, f_osc, gamma_s)
+        lam_cm = lam_a * ANGSTROM_TO_CM
+        ew_thin_a = (PI_E2_OVER_MEC2 * n_cm2 * f_osc * lam_cm * lam_cm) / ANGSTROM_TO_CM
+        assert ew_got == pytest.approx(ew_thin_a, rel=1e-4)
+
     def test_ew_matches_direct_flux_profile_integration(self) -> None:
         n_cm2 = 1.0e14
         b_kms = 20.0
