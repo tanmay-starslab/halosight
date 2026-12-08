@@ -11,6 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type CmbTabId = 'tt' | 'pol' | 'bb_lens' | 'scorecard';
 export type CmbPresetId =
   | 'planck18_lcdm'
@@ -293,6 +294,7 @@ export class CmbSpectraModal {
 
   private data: CmbSpectraResult | null = null;
   private benchmarks: CmbBenchmarksBundle | null = null;
+  private lastError: string | null = null;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
 
@@ -421,7 +423,7 @@ export class CmbSpectraModal {
           <div class="cmb-header-controls">
             <label class="cmb-select-wrap" data-tip-title="Cosmological Model Preset" data-tip="Switch across 5 calibrated CMB benchmarks: Planck 2018 Fiducial, ACT DR6 High-ell, Hubble-Tension Early Expansion, Massive Neutrinos (0.30 eV), and Inflationary Tensor r = 0.030.">
               <span class="cmb-ctrl-label">Preset</span>
-              <select class="cmb-select" data-slot="preset-select" aria-label="CMB Cosmology Preset">
+              <select class="cmb-select" data-slot="preset-select" data-cursor="pointer" aria-label="CMB Cosmology Preset">
                 <option value="planck18_lcdm">Planck 2018 Fiducial</option>
                 <option value="act_dr6_high_l">ACT DR6 + SPT High-ℓ</option>
                 <option value="early_dark_energy_h0">Hubble Tension (H₀ = 72.5)</option>
@@ -429,26 +431,26 @@ export class CmbSpectraModal {
                 <option value="inflation_r003_bicep">Inflation Tensor (r = 0.030)</option>
               </select>
             </label>
-            <button type="button" class="cmb-btn" data-action="export-csv" data-tip-title="Export Spectra CSV" data-tip="Download RFC-4180 CSV containing TT, TE, EE, BB (primordial + lensing), lensing potential, and Planck 2018 fractional residuals.">CSV</button>
-            <button type="button" class="cmb-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing acoustic geometry and fit quality across all 5 cosmological presets.">ApJ TeX</button>
-            <button type="button" class="cmb-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download 9 verified ADS BibTeX entries (Hu &amp; Sugiyama 1995/1996, Planck 2018 VI/VIII, ACT DR6, SPT-3G, BICEP/Keck BK18, CMB-S4, LiteBIRD).">BibTeX</button>
-            <button type="button" class="cmb-close-btn" data-action="close" aria-label="Close CMB Power Spectra Lab">
+            <button type="button" class="cmb-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Spectra CSV" data-tip="Download RFC-4180 CSV containing TT, TE, EE, BB (primordial + lensing), lensing potential, and Planck 2018 fractional residuals.">CSV</button>
+            <button type="button" class="cmb-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing acoustic geometry and fit quality across all 5 cosmological presets.">ApJ TeX</button>
+            <button type="button" class="cmb-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download 9 verified ADS BibTeX entries (Hu &amp; Sugiyama 1995/1996, Planck 2018 VI/VIII, ACT DR6, SPT-3G, BICEP/Keck BK18, CMB-S4, LiteBIRD).">BibTeX</button>
+            <button type="button" class="cmb-close-btn" data-action="close" data-cursor="pointer" aria-label="Close CMB Power Spectra Lab">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="cmb-tabs" role="tablist" aria-label="CMB Spectra Analysis Views">
-          <button type="button" class="cmb-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="tt">
+          <button type="button" class="cmb-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="tt" data-cursor="pointer">
             1. Temperature TT &amp; Acoustic Peaks
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="pol">
+          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="pol" data-cursor="pointer">
             2. Polarization TE &amp; EE Reionization
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bb_lens">
+          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bb_lens" data-cursor="pointer">
             3. Inflationary B-Modes &amp; CMB Lensing
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scorecard">
+          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scorecard" data-cursor="pointer">
             4. Parameter Diagnostics &amp; Survey Scorecard
           </button>
         </nav>
@@ -462,7 +464,7 @@ export class CmbSpectraModal {
                 <span>Hubble Rate <i>H</i><sub>0</sub></span>
                 <span class="mono" data-val="h0">67.36 km/s/Mpc</span>
               </div>
-              <input type="range" data-slider="h0" min="55.0" max="82.0" step="0.1" value="67.36" aria-label="Hubble constant H0" />
+              <input type="range" data-slider="h0" min="55.0" max="82.0" step="0.1" value="67.36" data-cursor="pointer" aria-label="Hubble constant H0" />
             </div>
 
             <div class="cmb-slider-row">
@@ -470,7 +472,7 @@ export class CmbSpectraModal {
                 <span>Baryons Ω<sub>b</sub><i>h</i><sup>2</sup></span>
                 <span class="mono" data-val="omega_b_h2">0.02237</span>
               </div>
-              <input type="range" data-slider="omega_b_h2" min="0.0150" max="0.0320" step="0.0001" value="0.02237" aria-label="Physical baryon density Omega_b h^2" />
+              <input type="range" data-slider="omega_b_h2" min="0.0150" max="0.0320" step="0.0001" value="0.02237" data-cursor="pointer" aria-label="Physical baryon density Omega_b h^2" />
             </div>
 
             <div class="cmb-slider-row">
@@ -478,7 +480,7 @@ export class CmbSpectraModal {
                 <span>Cold Dark Matter Ω<sub>c</sub><i>h</i><sup>2</sup></span>
                 <span class="mono" data-val="omega_c_h2">0.1200</span>
               </div>
-              <input type="range" data-slider="omega_c_h2" min="0.0800" max="0.1700" step="0.0005" value="0.1200" aria-label="Physical CDM density Omega_c h^2" />
+              <input type="range" data-slider="omega_c_h2" min="0.0800" max="0.1700" step="0.0005" value="0.1200" data-cursor="pointer" aria-label="Physical CDM density Omega_c h^2" />
             </div>
 
             <div class="cmb-slider-row">
@@ -486,7 +488,7 @@ export class CmbSpectraModal {
                 <span>Scalar Tilt <i>n</i><sub>s</sub></span>
                 <span class="mono" data-val="n_s">0.9649</span>
               </div>
-              <input type="range" data-slider="n_s" min="0.880" max="1.050" step="0.001" value="0.9649" aria-label="Scalar spectral index n_s" />
+              <input type="range" data-slider="n_s" min="0.880" max="1.050" step="0.001" value="0.9649" data-cursor="pointer" aria-label="Scalar spectral index n_s" />
             </div>
 
             <div class="cmb-slider-row">
@@ -494,7 +496,7 @@ export class CmbSpectraModal {
                 <span>Amplitude ln(10<sup>10</sup><i>A</i><sub>s</sub>)</span>
                 <span class="mono" data-val="ln10_as">3.044</span>
               </div>
-              <input type="range" data-slider="ln10_as" min="2.700" max="3.400" step="0.005" value="3.044" aria-label="Log primordial scalar amplitude" />
+              <input type="range" data-slider="ln10_as" min="2.700" max="3.400" step="0.005" value="3.044" data-cursor="pointer" aria-label="Log primordial scalar amplitude" />
             </div>
 
             <div class="cmb-slider-row">
@@ -502,7 +504,7 @@ export class CmbSpectraModal {
                 <span>Reionization Depth <i>τ</i><sub>e</sub></span>
                 <span class="mono" data-val="tau_reio">0.0544</span>
               </div>
-              <input type="range" data-slider="tau_reio" min="0.010" max="0.160" step="0.001" value="0.0544" aria-label="Optical depth to reionization tau_e" />
+              <input type="range" data-slider="tau_reio" min="0.010" max="0.160" step="0.001" value="0.0544" data-cursor="pointer" aria-label="Optical depth to reionization tau_e" />
             </div>
 
             <div class="cmb-section-head">Inflation, Neutrinos &amp; Lensing</div>
@@ -512,7 +514,7 @@ export class CmbSpectraModal {
                 <span>Tensor Ratio <i>r</i><sub>0.05</sub></span>
                 <span class="mono" data-val="r_tensor">0.000</span>
               </div>
-              <input type="range" data-slider="r_tensor" min="0.000" max="0.100" step="0.001" value="0.000" aria-label="Tensor to scalar ratio r_0.05" />
+              <input type="range" data-slider="r_tensor" min="0.000" max="0.100" step="0.001" value="0.000" data-cursor="pointer" aria-label="Tensor to scalar ratio r_0.05" />
             </div>
 
             <div class="cmb-slider-row">
@@ -520,7 +522,7 @@ export class CmbSpectraModal {
                 <span>Relativistic Species <i>N</i><sub>eff</sub></span>
                 <span class="mono" data-val="n_eff">3.046</span>
               </div>
-              <input type="range" data-slider="n_eff" min="2.00" max="4.50" step="0.02" value="3.046" aria-label="Effective number of neutrino species N_eff" />
+              <input type="range" data-slider="n_eff" min="2.00" max="4.50" step="0.02" value="3.046" data-cursor="pointer" aria-label="Effective number of neutrino species N_eff" />
             </div>
 
             <div class="cmb-slider-row">
@@ -528,7 +530,7 @@ export class CmbSpectraModal {
                 <span>Neutrino Mass Σ<i>m</i><sub>ν</sub></span>
                 <span class="mono" data-val="sum_mnu_ev">0.06 eV</span>
               </div>
-              <input type="range" data-slider="sum_mnu_ev" min="0.00" max="0.60" step="0.01" value="0.06" aria-label="Sum of neutrino masses in eV" />
+              <input type="range" data-slider="sum_mnu_ev" min="0.00" max="0.60" step="0.01" value="0.06" data-cursor="pointer" aria-label="Sum of neutrino masses in eV" />
             </div>
 
             <div class="cmb-slider-row">
@@ -536,21 +538,21 @@ export class CmbSpectraModal {
                 <span>Lensing Amplitude <i>A</i><sub>L</sub></span>
                 <span class="mono" data-val="a_lens">1.00</span>
               </div>
-              <input type="range" data-slider="a_lens" min="0.00" max="2.00" step="0.05" value="1.00" aria-label="Gravitational lensing amplitude A_L" />
+              <input type="range" data-slider="a_lens" min="0.00" max="2.00" step="0.05" value="1.00" data-cursor="pointer" aria-label="Gravitational lensing amplitude A_L" />
             </div>
 
             <div class="cmb-section-head">Plot Overlays</div>
             <div class="cmb-toggles">
-              <label class="cmb-check">
-                <input type="checkbox" data-toggle="obs" checked />
+              <label class="cmb-check" data-cursor="pointer">
+                <input type="checkbox" data-toggle="obs" data-cursor="pointer" checked />
                 <span>Planck 2018 / ACT / SPT / BK18 Data</span>
               </label>
-              <label class="cmb-check">
-                <input type="checkbox" data-toggle="ref" checked />
+              <label class="cmb-check" data-cursor="pointer">
+                <input type="checkbox" data-toggle="ref" data-cursor="pointer" checked />
                 <span>Planck 2018 Fiducial Baseline</span>
               </label>
-              <label class="cmb-check">
-                <input type="checkbox" data-toggle="forecasts" checked />
+              <label class="cmb-check" data-cursor="pointer">
+                <input type="checkbox" data-toggle="forecasts" data-cursor="pointer" checked />
                 <span>Unlensed TT / CMB-S4 / LiteBIRD</span>
               </label>
             </div>
@@ -576,7 +578,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-tt">Planck18 | ACT DR6 | SPT-3G</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas role="img" class="cmb-canvas" data-canvas="tt" aria-label="Cmb Spectra tt plot"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="tt" data-cursor="crosshair" aria-label="Cmb Spectra tt plot"></canvas>
                   </div>
                 </div>
 
@@ -586,7 +588,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-resid">Δ<i>D</i><sub>ℓ</sub> / <i>D</i><sub>ℓ,P18</sub> (%)</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas role="img" class="cmb-canvas" data-canvas="resid" aria-label="Cmb Spectra residuals plot"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="resid" data-cursor="crosshair" aria-label="Cmb Spectra residuals plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -601,7 +603,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-te">Out-of-Phase Acoustic Sign</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas role="img" class="cmb-canvas" data-canvas="te" aria-label="Cmb Spectra te plot"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="te" data-cursor="crosshair" aria-label="Cmb Spectra te plot"></canvas>
                   </div>
                 </div>
 
@@ -611,7 +613,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-ee">Low-ℓ Bump ∝ <i>τ</i><sub>e</sub><sup>2</sup></span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas role="img" class="cmb-canvas" data-canvas="ee" aria-label="Cmb Spectra ee plot"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="ee" data-cursor="crosshair" aria-label="Cmb Spectra ee plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -626,7 +628,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-bb">BK18 | LiteBIRD | CMB-S4</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas role="img" class="cmb-canvas" data-canvas="bb" aria-label="Cmb Spectra bb plot"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="bb" data-cursor="crosshair" aria-label="Cmb Spectra bb plot"></canvas>
                   </div>
                 </div>
 
@@ -636,7 +638,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-lens">Planck18 | ACT DR6 | Σ<i>m</i><sub>ν</sub></span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas role="img" class="cmb-canvas" data-canvas="lens" aria-label="Cmb Spectra lens plot"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="lens" data-cursor="crosshair" aria-label="Cmb Spectra lens plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -895,12 +897,67 @@ export class CmbSpectraModal {
     };
   }
 
+  private renderColdSkeletons(): void {
+    if (this.lastError) return;
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Computing CMB acoustic geometry and power spectra metrics',
+        cards: [
+          { titleWidth: 44, lineWidths: [78, 56], compact: true },
+          { titleWidth: 38, lineWidths: [72, 50], compact: true },
+        ],
+      })}</div>`;
+    }
+    if (this.geomTableBodyEl) {
+      this.geomTableBodyEl.innerHTML = `<tr><td colspan="3">${renderSkeletonLines({
+        label: 'Loading derived recombination and acoustic geometry',
+        widths: [84, 72, 60],
+        compact: true,
+      })}</td></tr>`;
+    }
+    if (this.peaksTableBodyEl) {
+      this.peaksTableBodyEl.innerHTML = `<tr><td colspan="4">${renderSkeletonLines({
+        label: 'Loading acoustic Doppler peak atlas',
+        widths: [82, 68, 58],
+        compact: true,
+      })}</td></tr>`;
+    }
+    if (this.scorecardBodyEl) {
+      this.scorecardBodyEl.innerHTML = `<tr><td colspan="12">${renderSkeletonCardStack({
+        label: 'Loading cosmological model survey scorecard',
+        cards: [
+          { titleWidth: 46, lineWidths: [86, 70] },
+          { titleWidth: 40, lineWidths: [78, 64], compact: true },
+        ],
+      })}</td></tr>`;
+    }
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl && this.kpiStripEl.querySelector('.cgs-skeleton-stack')) {
+      this.kpiStripEl.innerHTML = '';
+    }
+    if (this.geomTableBodyEl && this.geomTableBodyEl.querySelector('.cgs-skeleton-stack')) {
+      this.geomTableBodyEl.innerHTML = '';
+    }
+    if (this.peaksTableBodyEl && this.peaksTableBodyEl.querySelector('.cgs-skeleton-stack')) {
+      this.peaksTableBodyEl.innerHTML = '';
+    }
+    if (this.scorecardBodyEl && this.scorecardBodyEl.querySelector('.cgs-skeleton-stack')) {
+      this.scorecardBodyEl.innerHTML = '';
+    }
+  }
+
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
+    this.lastError = null;
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     this.statusEl.textContent = 'Computing...';
     try {
       const tasks: Array<Promise<Response>> = [
@@ -928,6 +985,7 @@ export class CmbSpectraModal {
         this.benchmarks = bench;
       }
       this.data = analysis;
+      this.lastError = null;
       this.statusEl.textContent = `${analysis.elapsed_ms.toFixed(1)} ms | ℓ ≤ 4000`;
       this.renderKpiStrip();
       this.renderScorecardTab();
@@ -935,6 +993,10 @@ export class CmbSpectraModal {
       this.redrawActiveTab();
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      this.lastError = err instanceof Error ? err.message : String(err);
+      if (!this.data) {
+        this.clearColdSkeletonsOnError();
+      }
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('CMB Spectra request failed', String(err));
     } finally {
@@ -1091,7 +1153,7 @@ export class CmbSpectraModal {
         const isActive = row.preset_id === this.preset;
         const chiCls = row.chi2_red <= 1.35 ? 'cmb-sig-good' : 'cmb-sig-warn';
         return `
-          <tr class="cmb-bench-click ${isActive ? 'cmb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${isActive}">
+          <tr class="cmb-bench-click ${isActive ? 'cmb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isActive}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td class="mono">${row.h0.toFixed(2)}</td>
             <td class="mono">${row.n_eff.toFixed(2)}</td>

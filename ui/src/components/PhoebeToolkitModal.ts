@@ -8,6 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
 export type PhoebeEngineMode = 'auto' | 'upstream' | 'preview';
@@ -543,6 +544,7 @@ export class PhoebeToolkitModal {
   private activeTab: PhoebeTabId = 'lc_rv';
   private config: PhoebeRunConfig = { ...PHOEBE_PRESETS.detached_kepler.config };
   private lastResult: PhoebeRunResponse | null = null;
+  private lastError: string | null = null;
   private bridgeStatus: PhoebeBridgeStatus | null = null;
   private runAbortController: AbortController | null = null;
   private bridgeAbortController: AbortController | null = null;
@@ -724,6 +726,19 @@ export class PhoebeToolkitModal {
             grid-template-columns: 1fr;
           }
         }
+        .phoebe-modal-card button,
+        .phoebe-preset-btn,
+        .phoebe-modal-card [role="tab"] {
+          min-height: 24px;
+          min-width: 24px;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .phoebe-modal-card button,
+          .phoebe-preset-btn {
+            transition: none !important;
+            animation: none !important;
+          }
+        }
       `;
       document.head.appendChild(style);
     }
@@ -731,7 +746,7 @@ export class PhoebeToolkitModal {
     const presetButtons = (Object.values(PHOEBE_PRESETS) as PhoebePresetSpec[])
       .map(
         (p) =>
-          `<button type="button" class="phoebe-preset-btn" data-preset="${escapeHtml(p.id)}" aria-pressed="${
+          `<button type="button" class="phoebe-preset-btn" data-preset="${escapeHtml(p.id)}" data-cursor="pointer" aria-pressed="${
             p.id === this.activePreset ? 'true' : 'false'
           }">${escapeHtml(p.label)}</button>`,
       )
@@ -746,9 +761,9 @@ export class PhoebeToolkitModal {
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span id="phoebe-bridge-badge" aria-live="polite" style="font-size:0.74rem;padding:4px 8px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);">Analytical Preview (Native Rust)</span>
-            <button type="button" id="phoebe-install-env-btn" class="btn-secondary" hidden aria-label="Install upstream PHOEBE via managed uv environment" style="min-height:24px;font-size:0.74rem;padding:4px 8px;">Install PHOEBE (uv)</button>
-            <button type="button" id="phoebe-popout-btn" class="btn-secondary" aria-label="Open PHOEBE Studio in a new tab" style="font-size:0.76rem;padding:5px 10px;">Pop Out</button>
-            <button type="button" id="phoebe-close-btn" class="modal-close-btn" aria-label="Close PHOEBE Studio">&times;</button>
+            <button type="button" id="phoebe-install-env-btn" class="btn-secondary" data-cursor="pointer" hidden aria-label="Install upstream PHOEBE via managed uv environment" style="min-height:24px;font-size:0.74rem;padding:4px 8px;">Install PHOEBE (uv)</button>
+            <button type="button" id="phoebe-popout-btn" class="btn-secondary" data-cursor="pointer" aria-label="Open PHOEBE Studio in a new tab" style="font-size:0.76rem;padding:5px 10px;">Pop Out</button>
+            <button type="button" id="phoebe-close-btn" class="modal-close-btn" data-cursor="pointer" aria-label="Close PHOEBE Studio">&times;</button>
           </div>
         </header>
 
@@ -760,7 +775,7 @@ export class PhoebeToolkitModal {
           <aside class="phoebe-controls" aria-label="Binary parameters" style="display:flex;flex-direction:column;gap:10px;padding-right:6px;">
             <div class="phoebe-field">
               <label for="phoebe-engine-mode">Execution Engine</label>
-              <select id="phoebe-engine-mode" style="width:100%;">
+              <select id="phoebe-engine-mode" data-cursor="pointer" style="width:100%;">
                 <option value="auto">Auto (Upstream PHOEBE -&gt; Native Preview)</option>
                 <option value="upstream">Upstream PHOEBE (Python)</option>
                 <option value="preview">Analytical Preview (Native Rust)</option>
@@ -768,7 +783,7 @@ export class PhoebeToolkitModal {
             </div>
             <div class="phoebe-field">
               <label for="phoebe-morphology">Roche Morphology</label>
-              <select id="phoebe-morphology" style="width:100%;">
+              <select id="phoebe-morphology" data-cursor="pointer" style="width:100%;">
                 <option value="detached">Detached</option>
                 <option value="semi_detached">Semi-Detached (Algol)</option>
                 <option value="contact">Contact (W UMa)</option>
@@ -776,7 +791,7 @@ export class PhoebeToolkitModal {
             </div>
             <div class="phoebe-field">
               <label for="phoebe-passband">Photometric Passband</label>
-              <select id="phoebe-passband" style="width:100%;">
+              <select id="phoebe-passband" data-cursor="pointer" style="width:100%;">
                 <option value="kepler">Kepler (640 nm)</option>
                 <option value="tess">TESS (786 nm)</option>
                 <option value="johnson_v">Johnson V (550 nm)</option>
@@ -788,73 +803,73 @@ export class PhoebeToolkitModal {
 
             <div class="phoebe-slider-row">
               <label for="phoebe-period">Period P (days) <span id="phoebe-period-val">4.20</span></label>
-              <input id="phoebe-period" type="range" min="0.25" max="25" step="0.05" value="4.20" />
+              <input id="phoebe-period" type="range" min="0.25" max="25" step="0.05" value="4.20" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-m1">Primary Mass M<sub>1</sub> (M<sub>&#9737;</sub>) <span id="phoebe-m1-val">1.35</span></label>
-              <input id="phoebe-m1" type="range" min="0.3" max="12" step="0.05" value="1.35" />
+              <input id="phoebe-m1" type="range" min="0.3" max="12" step="0.05" value="1.35" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-q">Mass Ratio q = M<sub>2</sub>/M<sub>1</sub> <span id="phoebe-q-val">0.78</span></label>
-              <input id="phoebe-q" type="range" min="0.1" max="1.5" step="0.02" value="0.78" />
+              <input id="phoebe-q" type="range" min="0.1" max="1.5" step="0.02" value="0.78" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-r1">Primary Radius R<sub>1</sub> (R<sub>&#9737;</sub>) <span id="phoebe-r1-val">1.45</span></label>
-              <input id="phoebe-r1" type="range" min="0.3" max="6.0" step="0.05" value="1.45" />
+              <input id="phoebe-r1" type="range" min="0.3" max="6.0" step="0.05" value="1.45" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-r2">Secondary Radius R<sub>2</sub> (R<sub>&#9737;</sub>) <span id="phoebe-r2-val">1.08</span></label>
-              <input id="phoebe-r2" type="range" min="0.25" max="6.0" step="0.05" value="1.08" />
+              <input id="phoebe-r2" type="range" min="0.25" max="6.0" step="0.05" value="1.08" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-fillout">Contact Fillout Factor f <span id="phoebe-fillout-val">0.25</span></label>
-              <input id="phoebe-fillout" type="range" min="0" max="0.90" step="0.05" value="0.25" />
+              <input id="phoebe-fillout" type="range" min="0" max="0.90" step="0.05" value="0.25" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-t1">Primary T<sub>eff,1</sub> (K) <span id="phoebe-t1-val">6500</span></label>
-              <input id="phoebe-t1" type="range" min="3200" max="20000" step="100" value="6500" />
+              <input id="phoebe-t1" type="range" min="3200" max="20000" step="100" value="6500" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-t2">Secondary T<sub>eff,2</sub> (K) <span id="phoebe-t2-val">5650</span></label>
-              <input id="phoebe-t2" type="range" min="3000" max="16000" step="100" value="5650" />
+              <input id="phoebe-t2" type="range" min="3000" max="16000" step="100" value="5650" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-incl">Inclination i (deg) <span id="phoebe-incl-val">88.5</span></label>
-              <input id="phoebe-incl" type="range" min="45" max="90" step="0.1" value="88.5" />
+              <input id="phoebe-incl" type="range" min="45" max="90" step="0.1" value="88.5" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-ecc">Eccentricity e <span id="phoebe-ecc-val">0.00</span></label>
-              <input id="phoebe-ecc" type="range" min="0" max="0.7" step="0.01" value="0.00" />
+              <input id="phoebe-ecc" type="range" min="0" max="0.7" step="0.01" value="0.00" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-omega">Periastron &omega; (deg) <span id="phoebe-omega-val">90</span></label>
-              <input id="phoebe-omega" type="range" min="0" max="355" step="5" value="90" />
+              <input id="phoebe-omega" type="range" min="0" max="355" step="5" value="90" data-cursor="pointer" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-l3">Third Light l<sub>3</sub> <span id="phoebe-l3-val">0.00</span></label>
-              <input id="phoebe-l3" type="range" min="0" max="0.6" step="0.02" value="0.00" />
+              <input id="phoebe-l3" type="range" min="0" max="0.6" step="0.02" value="0.00" data-cursor="pointer" />
             </div>
 
             <fieldset style="border:1px solid rgba(148,163,184,0.22);border-radius:8px;padding:8px 10px;">
               <legend style="font-size:0.75rem;padding:0 4px;">Proximity Effects</legend>
-              <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;margin-bottom:4px;">
-                <input id="phoebe-ellipsoidal" type="checkbox" checked /> Ellipsoidal tidal distortion
+              <label data-cursor="pointer" style="display:flex;align-items:center;gap:6px;font-size:0.78rem;margin-bottom:4px;">
+                <input id="phoebe-ellipsoidal" type="checkbox" checked data-cursor="pointer" /> Ellipsoidal tidal distortion
               </label>
-              <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;margin-bottom:4px;">
-                <input id="phoebe-reflection" type="checkbox" checked /> Irradiation and reflection
+              <label data-cursor="pointer" style="display:flex;align-items:center;gap:6px;font-size:0.78rem;margin-bottom:4px;">
+                <input id="phoebe-reflection" type="checkbox" checked data-cursor="pointer" /> Irradiation and reflection
               </label>
-              <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;">
-                <input id="phoebe-beaming" type="checkbox" checked /> Relativistic Doppler beaming
+              <label data-cursor="pointer" style="display:flex;align-items:center;gap:6px;font-size:0.78rem;">
+                <input id="phoebe-beaming" type="checkbox" checked data-cursor="pointer" /> Relativistic Doppler beaming
               </label>
             </fieldset>
 
             <fieldset style="border:1px solid rgba(148,163,184,0.22);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;">
               <legend style="font-size:0.75rem;padding:0 4px;">Observed LC / RV Data</legend>
-              <input id="phoebe-obs-file" type="file" accept=".csv,.tsv,.dat,.txt,.json" aria-label="Upload observed LC or RV CSV/JSON file" style="font-size:0.74rem;width:100%;" />
+              <input id="phoebe-obs-file" type="file" accept=".csv,.tsv,.dat,.txt,.json" data-cursor="pointer" aria-label="Upload observed LC or RV CSV/JSON file" style="font-size:0.74rem;width:100%;" />
               <textarea id="phoebe-obs-paste" rows="3" placeholder="phase,flux,err,rv1,rv2,rv_err" aria-label="Paste observed LC or RV CSV/JSON data" style="width:100%;font-size:0.72rem;font-family:var(--font-mono,monospace);background:var(--bg-elevated,var(--bg-subtle));color:var(--text-primary);border:1px solid var(--border-hairline);border-radius:6px;padding:4px 6px;"></textarea>
               <div style="display:flex;gap:6px;">
-                <button type="button" id="phoebe-obs-apply-btn" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;flex:1;">Load Pasted</button>
-                <button type="button" id="phoebe-obs-clear-btn" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;">Clear</button>
+                <button type="button" id="phoebe-obs-apply-btn" class="btn-secondary" data-cursor="pointer" style="font-size:0.72rem;padding:4px 8px;flex:1;">Load Pasted</button>
+                <button type="button" id="phoebe-obs-clear-btn" class="btn-secondary" data-cursor="pointer" style="font-size:0.72rem;padding:4px 8px;">Clear</button>
               </div>
               <div id="phoebe-obs-summary" aria-live="polite" style="font-size:0.72rem;opacity:0.82;">No observed dataset loaded (mock noise only).</div>
             </fieldset>
@@ -865,39 +880,39 @@ export class PhoebeToolkitModal {
 
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:6px;">
               <div role="tablist" aria-label="PHOEBE analysis views" style="display:flex;gap:6px;">
-                <button type="button" role="tab" tabindex="0" id="phoebe-tab-lc_rv" data-tab="lc_rv" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
-                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-roche" data-tab="roche" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
-                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-script" data-tab="script" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
-                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-bibtex" data-tab="bibtex" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
+                <button type="button" role="tab" tabindex="0" id="phoebe-tab-lc_rv" data-tab="lc_rv" data-cursor="pointer" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-roche" data-tab="roche" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-script" data-tab="script" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-bibtex" data-tab="bibtex" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" id="phoebe-export-lc-rv-csv" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export LC/RV CSV</button>
-                <button type="button" id="phoebe-export-roche-csv" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export Roche CSV</button>
-                <button type="button" id="phoebe-export-json" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export JSON</button>
+                <button type="button" id="phoebe-export-lc-rv-csv" class="btn-secondary" data-cursor="pointer" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export LC/RV CSV</button>
+                <button type="button" id="phoebe-export-roche-csv" class="btn-secondary" data-cursor="pointer" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export Roche CSV</button>
+                <button type="button" id="phoebe-export-json" class="btn-secondary" data-cursor="pointer" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export JSON</button>
               </div>
             </div>
 
             <div id="phoebe-status-line" aria-live="polite" style="font-size:0.78rem;min-height:18px;opacity:0.82;"></div>
 
             <div id="phoebe-panel-lc_rv" role="tabpanel" aria-labelledby="phoebe-tab-lc_rv">
-              <canvas role="img" id="phoebe-lc-rv-canvas" width="760" height="460" aria-label="Phase-folded eclipsing binary light curve and radial velocity curves" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+              <canvas role="img" id="phoebe-lc-rv-canvas" width="760" height="460" data-cursor="crosshair" aria-label="Phase-folded eclipsing binary light curve and radial velocity curves" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
             </div>
 
             <div id="phoebe-panel-roche" role="tabpanel" aria-labelledby="phoebe-tab-roche" hidden>
-              <canvas role="img" id="phoebe-roche-canvas" width="760" height="420" aria-label="Equatorial Roche-potential binary cross-section" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+              <canvas role="img" id="phoebe-roche-canvas" width="760" height="420" data-cursor="crosshair" aria-label="Equatorial Roche-potential binary cross-section" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
             </div>
 
             <div id="phoebe-panel-script" role="tabpanel" aria-labelledby="phoebe-tab-script" hidden>
               <div style="display:flex;gap:8px;margin-bottom:8px;">
-                <button type="button" id="phoebe-copy-script" class="btn-secondary">Copy Script</button>
-                <button type="button" id="phoebe-download-script" class="btn-secondary">Download run_phoebe.py</button>
+                <button type="button" id="phoebe-copy-script" class="btn-secondary" data-cursor="pointer">Copy Script</button>
+                <button type="button" id="phoebe-download-script" class="btn-secondary" data-cursor="pointer">Download run_phoebe.py</button>
               </div>
               <pre id="phoebe-script-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:var(--bg-elevated, var(--bg-subtle));color:var(--text-primary);border:1px solid var(--border-hairline);border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
             </div>
 
             <div id="phoebe-panel-bibtex" role="tabpanel" aria-labelledby="phoebe-tab-bibtex" hidden>
               <div style="display:flex;gap:8px;margin-bottom:8px;">
-                <button type="button" id="phoebe-copy-bibtex" class="btn-secondary">Copy BibTeX</button>
+                <button type="button" id="phoebe-copy-bibtex" class="btn-secondary" data-cursor="pointer">Copy BibTeX</button>
               </div>
               <pre id="phoebe-bibtex-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:var(--bg-elevated, var(--bg-subtle));color:var(--text-primary);border:1px solid var(--border-hairline);border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
             </div>
@@ -1310,8 +1325,32 @@ export class PhoebeToolkitModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    if (!this.overlay || this.lastError) return;
+    const kpiGrid = this.overlay.querySelector<HTMLElement>('#phoebe-kpi-grid');
+    if (kpiGrid) {
+      kpiGrid.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Synthesizing PHOEBE binary light curve and Roche metrics',
+        cards: [
+          { titleWidth: 44, lineWidths: [76, 54], compact: true },
+          { titleWidth: 38, lineWidths: [70, 50], compact: true },
+        ],
+      })}</div>`;
+    }
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    if (!this.overlay) return;
+    const kpiGrid = this.overlay.querySelector<HTMLElement>('#phoebe-kpi-grid');
+    if (kpiGrid && kpiGrid.querySelector('.cgs-skeleton-stack')) {
+      kpiGrid.innerHTML = '';
+    }
+  }
+
   private clearResultsOnError(errorMessage: string): void {
     this.lastResult = null;
+    this.lastError = errorMessage;
+    this.clearColdSkeletonsOnError();
     if (!this.overlay) return;
     const kpiGrid = this.overlay.querySelector<HTMLElement>('#phoebe-kpi-grid');
     if (kpiGrid) {
@@ -1341,6 +1380,11 @@ export class PhoebeToolkitModal {
     const controller = new AbortController();
     this.runAbortController = controller;
     const reqGen = ++this.runRequestGen;
+
+    this.lastError = null;
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    }
 
     const statusLine = this.overlay?.querySelector<HTMLElement>('#phoebe-status-line');
     if (statusLine) statusLine.textContent = 'Synthesizing light curve, radial velocities, and Roche geometry...';
