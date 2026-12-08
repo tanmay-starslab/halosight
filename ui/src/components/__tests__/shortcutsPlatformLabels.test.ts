@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { IN_3D_VIEW_SCOPE, SHORTCUT_GROUPS, shortcutScope } from '../ShortcutsModal';
+import {
+  IN_3D_VIEW_SCOPE,
+  SHORTCUT_GROUPS,
+  SPECTRA_PANE_SHORTCUT_SCOPE,
+  shortcutScope,
+} from '../ShortcutsModal';
+import { matchSpectraHistoryShortcut } from '../../lib/spectraHistory';
 import {
   formatShortcutLabel,
   primaryShortcutAction,
@@ -21,7 +27,13 @@ function chordEvent(label: string, mac: boolean, swapModifier = false): Shortcut
   const m = /^Mod\+(Shift\+)?(.)$/.exec(label);
   assert.ok(m, `unexpected Mod label ${label}`);
   const ch = m[2];
-  const code = /[a-z]/i.test(ch) ? `Key${ch.toUpperCase()}` : ch === ',' ? 'Comma' : '';
+  const code = /[a-z]/i.test(ch)
+    ? `Key${ch.toUpperCase()}`
+    : /[0-9]/.test(ch)
+      ? `Digit${ch}`
+      : ch === ','
+        ? 'Comma'
+        : '';
   const useMeta = mac !== swapModifier;
   return {
     key: m[1] ? ch.toUpperCase() : ch.toLowerCase(),
@@ -70,6 +82,11 @@ describe('SHORTCUT_GROUPS keys are platform-neutral and reach the dispatcher', (
   });
 
   const modKeys = ALL_KEYS.filter((k) => k.startsWith('Mod+'));
+  const globalModKeys = ALL_ITEMS.filter(
+    ({ group, item }) => shortcutScope(group, item) !== SPECTRA_PANE_SHORTCUT_SCOPE,
+  )
+    .flatMap(({ item }) => item.keys)
+    .filter((k) => k.startsWith('Mod+'));
 
   it('documents every command chord the dispatcher accepts, including Mod+Y redo', () => {
     for (const k of ['Mod+K', 'Mod+B', 'Mod+J', 'Mod+Z', 'Mod+Shift+Z', 'Mod+Y', 'Mod+Shift+E', 'Mod+S', 'Mod+Shift+L', 'Mod+Shift+J', 'Mod+O', 'Mod+,']) {
@@ -81,7 +98,7 @@ describe('SHORTCUT_GROUPS keys are platform-neutral and reach the dispatcher', (
     const os = mac ? 'macOS' : 'Windows/Linux';
     it(`every documented Mod chord fires with the ${os} command key and not with the other one`, () => {
       const ctx = { mac, editable: false, cgm: true };
-      for (const k of modKeys) {
+      for (const k of globalModKeys) {
         assert.notEqual(primaryShortcutAction(chordEvent(k, mac), ctx), null, `${os}: ${k} must reach a handler`);
         assert.equal(
           primaryShortcutAction(chordEvent(k, mac, true), ctx),
@@ -89,6 +106,11 @@ describe('SHORTCUT_GROUPS keys are platform-neutral and reach the dispatcher', (
           `${os}: ${k} with the other modifier must not fire, so its label must not be shown`,
         );
       }
+      assert.equal(
+        matchSpectraHistoryShortcut(chordEvent('Mod+0', mac)),
+        'reset-zoom',
+        `${os}: Mod+0 must reach SpectraPane reset-zoom handler`,
+      );
     });
   }
 

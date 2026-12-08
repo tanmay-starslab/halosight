@@ -16,7 +16,7 @@ export interface ShortcutItem {
 }
 
 export interface ShortcutGroup {
-  id: 'navigation' | 'camera' | 'spectra' | 'studio';
+  id: 'navigation' | 'camera' | 'maps2d' | 'spectra' | 'analysis' | 'studio';
   title: string;
   /** Applies to every item in the group. */
   scope?: string;
@@ -28,6 +28,15 @@ export const CGM_SHORTCUT_SCOPE = '3D View and Spectra only';
 
 /** portals/unified3d keyboard camera steps: only while the 3D iframe has focus (there ← → orbit instead of stepping sightlines). */
 export const IN_3D_VIEW_SCOPE = 'While the 3D view has focus';
+
+/** 2D Maps workspace (Observatory 2D Inspector / FITS viewer). */
+export const MAPS_2D_SHORTCUT_SCOPE = '2D Maps workspace';
+
+/** Spectra pane local history & zoom/pan shortcuts. */
+export const SPECTRA_PANE_SHORTCUT_SCOPE = 'While Spectra pane has focus';
+
+/** Analysis workspace local history & phase-diagram controls. */
+export const ANALYSIS_PANE_SHORTCUT_SCOPE = 'While Analysis pane has focus';
 
 export const RESEARCH_ONLY_SHORTCUT_NOTE = 'Research mode only';
 
@@ -66,11 +75,13 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
   },
   {
     id: 'camera',
-    title: '3D Camera & Ray',
+    title: '3D Viewport & Camera',
     scope: CGM_SHORTCUT_SCOPE,
     items: [
       { keys: ['Space'], description: 'Cast Sightline Ray' },
-      { keys: ['1', '2', '3', '0'], description: '3D Camera Presets (Face/Edge/Iso/Reset)' },
+      { keys: ['1', '2', '3', '0'], description: 'Canonical 3D Views (Face-on / Edge-on / Isometric / Reset)' },
+      { keys: ['Mod+Z'], description: 'Camera Undo', scope: IN_3D_VIEW_SCOPE },
+      { keys: ['Mod+Shift+Z', 'Mod+Y'], description: 'Camera Redo', scope: IN_3D_VIEW_SCOPE },
       { keys: ['R'], description: 'Re-center 3D Camera' },
       { keys: ['O'], description: 'Toggle Auto-Orbit' },
       { keys: ['H'], description: 'Hands-Free Head & Hand' },
@@ -83,18 +94,47 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     ],
   },
   {
+    id: 'maps2d',
+    title: '2D Maps & Apertures',
+    scope: MAPS_2D_SHORTCUT_SCOPE,
+    items: [
+      { keys: ['Mod+Z'], description: 'Aperture Undo' },
+      { keys: ['Mod+Shift+Z', 'Mod+Y'], description: 'Aperture Redo' },
+      { keys: ['Delete', 'Backspace'], description: 'Clear / Delete Active Aperture' },
+      { keys: ['Toolbar'], description: 'Toggle Colormap Invert (_r)' },
+      { keys: ['Toolbar'], description: 'Auto-Scale vmin / vmax (1st–99th pct)' },
+      { keys: ['Toolbar'], description: 'Toggle Right Rail Collapse' },
+    ],
+  },
+  {
     id: 'spectra',
-    title: 'Spectra & Analysis',
+    title: 'Spectra Pane',
     scope: CGM_SHORTCUT_SCOPE,
     items: [
+      { keys: ['Mod+Z'], description: 'Spectrum Zoom / Pan Undo', scope: SPECTRA_PANE_SHORTCUT_SCOPE },
+      { keys: ['Mod+Shift+Z', 'Mod+Y'], description: 'Spectrum Zoom / Pan Redo', scope: SPECTRA_PANE_SHORTCUT_SCOPE },
+      { keys: ['Mod+0'], description: 'Reset Spectrum Zoom', scope: SPECTRA_PANE_SHORTCUT_SCOPE },
+      { keys: ['Scroll'], description: 'Wheel Zoom-to-Cursor', scope: SPECTRA_PANE_SHORTCUT_SCOPE },
+      { keys: ['Drag'], description: 'Drag-to-Pan Zoomed Spectrum', scope: SPECTRA_PANE_SHORTCUT_SCOPE },
+      { keys: ['Shift+Drag'], description: 'Velocity Brush / EW Caliper' },
       { keys: ['V'], description: 'Grid / Stack Spectra' },
       { keys: ['Shift+C'], description: 'Toggle Spectra Controls Bar' },
       { keys: ['Shift+B'], description: 'Cycle Comparison Mode (Overlay / Diff / Blink)' },
-      { keys: ['Shift+Drag'], description: 'EW Caliper in Ion Zoom' },
       { keys: ['←', '→'], description: 'Blink Ions in Ion Zoom' },
       { keys: ['P'], description: 'Pin / Clear Comparison Ref' },
       { keys: ['F'], description: 'Bookmark Favorite Halo' },
       { keys: ['Click Ion'], description: 'Open High-Res Voigt Zoom' },
+    ],
+  },
+  {
+    id: 'analysis',
+    title: 'Analysis Workspace',
+    scope: ANALYSIS_PANE_SHORTCUT_SCOPE,
+    items: [
+      { keys: ['Mod+Z'], description: 'Analysis View / Filter Undo' },
+      { keys: ['Mod+Shift+Z', 'Mod+Y'], description: 'Analysis View / Filter Redo' },
+      { keys: ['Toolbar'], description: 'Phase-Diagram Colormap & Invert (_r)' },
+      { keys: ['Toolbar'], description: 'Phase-Diagram Auto-Scale vmin / vmax' },
     ],
   },
   {

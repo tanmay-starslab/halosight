@@ -592,6 +592,75 @@ export class CommandPalette {
     item.run();
   }
 
+  private ensureWorkspaceActive(
+    workspace: WorkspaceId,
+    opts: { paneView?: 'spectra' | 'analysis' } = {},
+  ): boolean {
+    const activeWs = workspaceRouter.getActive();
+    const needsWorkspaceSwitch =
+      workspace === 'fits'
+        ? activeWs !== 'fits'
+        : workspace === 'cgm'
+          ? activeWs !== 'cgm'
+          : activeWs !== 'spectra' && activeWs !== 'cgm';
+    if (needsWorkspaceSwitch) {
+      if (this.extraActions.onSelectWorkspace) {
+        this.extraActions.onSelectWorkspace(workspace);
+      } else {
+        workspaceRouter.setActive(workspace);
+      }
+    }
+    let switchedTab = false;
+    if (opts.paneView && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+      const tabBtn = document.querySelector<HTMLButtonElement>(
+        `.pane-tab[data-view="${opts.paneView}"]`,
+      );
+      if (tabBtn && tabBtn.getAttribute('aria-selected') !== 'true') {
+        tabBtn.click();
+        switchedTab = true;
+      }
+    }
+    return needsWorkspaceSwitch || switchedTab;
+  }
+
+  private runWorkspaceButtonAction(
+    workspace: WorkspaceId,
+    selector: string,
+    opts: { paneView?: 'spectra' | 'analysis' } = {},
+  ): void {
+    const switched = this.ensureWorkspaceActive(workspace, opts);
+    const trigger = () => {
+      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+      const btn = document.querySelector<HTMLButtonElement>(selector);
+      if (btn && !btn.disabled) {
+        btn.click();
+      }
+    };
+    if (switched && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(trigger);
+    } else {
+      trigger();
+    }
+  }
+
+  private focusWorkspacePane(
+    workspace: WorkspaceId,
+    selector: string,
+    opts: { paneView?: 'spectra' | 'analysis' } = {},
+  ): void {
+    const switched = this.ensureWorkspaceActive(workspace, opts);
+    const focusEl = () => {
+      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+      const el = document.querySelector<HTMLElement>(selector);
+      el?.focus?.({ preventScroll: true });
+    };
+    if (switched && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(focusEl);
+    } else {
+      focusEl();
+    }
+  }
+
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
@@ -1853,7 +1922,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Face-on',
       '1 — Align 3D stage to disk normal (0° inclination)',
-      'camera preset face-on face view disk normal 3d stage 1',
+      'camera preset canonical view face-on face view disk normal 3d viewport stage 1',
       26,
       () => this.extraActions.onCameraPreset?.('face-on'),
     );
@@ -1862,7 +1931,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Edge-on',
       '2 — Align 3D stage edge-on (90° inclination)',
-      'camera preset edge-on edge view inclination 3d stage 2',
+      'camera preset canonical view edge-on edge view inclination 3d viewport stage 2',
       26,
       () => this.extraActions.onCameraPreset?.('edge-on'),
     );
@@ -1871,7 +1940,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Isometric',
       '3 — 35°/45° isometric 3D projection',
-      'camera preset isometric iso 3d projection 3',
+      'camera preset canonical view isometric iso 3d viewport projection 3',
       26,
       () => this.extraActions.onCameraPreset?.('iso'),
     );
@@ -1880,7 +1949,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Reset',
       '0 / R — Restore scale-appropriate default home view',
-      'camera preset reset home recenter 3d stage 0 r',
+      'camera preset canonical view reset home recenter 3d viewport stage 0 r',
       26,
       () => this.extraActions.onCameraPreset?.('reset'),
     );
@@ -2329,6 +2398,194 @@ export class CommandPalette {
       'update version release upgrade check',
       18,
       () => store.openUpdateModal(),
+    );
+
+    // Pro-Studio Workspace Shortcuts & Quick Actions (2D Maps, 3D Viewport, Spectra Pane, Analysis)
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Aperture Undo',
+      `${formatShortcutLabel('Mod+Z')} — Undo the last 2D aperture or region edit`,
+      '2d maps fits observatory aperture region undo history ctrl+z cmd+z',
+      23,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-undo]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Aperture Redo',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Redo the last undone 2D aperture edit`,
+      '2d maps fits observatory aperture region redo history ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-redo]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Clear / Delete Aperture',
+      'Delete / Backspace — Delete active 2D aperture or clear drawn regions',
+      '2d maps fits observatory aperture region delete backspace clear remove',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-clear]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Toggle Colormap Invert (_r)',
+      'Toolbar — Invert the active 2D map colormap LUT (_r)',
+      '2d maps fits colormap invert reverse _r lut colorbar',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-action="cmap-invert"]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Auto-Scale vmin / vmax',
+      'Toolbar — Auto-scale 2D map vmin/vmax to 1st–99th percentiles',
+      '2d maps fits auto scale vmin vmax percentile colorbar limits stretch',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-action="scale-auto-p1-99"]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Toggle Right Rail Collapse',
+      'Toolbar — Collapse or expand the 2D Maps cursor profiler right rail',
+      '2d maps fits right rail collapse expand drawer profiler sidebar toggle',
+      21,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-toggle-drawer]'),
+    );
+
+    this.pushItem(
+      items,
+      '3D Viewport',
+      '3D Viewport: Camera Undo',
+      `${formatShortcutLabel('Mod+Z')} — Step back to the previous 3D camera viewpoint`,
+      '3d viewport camera undo history viewpoint fly-to ctrl+z cmd+z',
+      23,
+      () => this.runWorkspaceButtonAction('cgm', '[data-camera-history="undo"]'),
+    );
+    this.pushItem(
+      items,
+      '3D Viewport',
+      '3D Viewport: Camera Redo',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Re-apply the undone 3D camera viewpoint`,
+      '3d viewport camera redo history viewpoint fly-to ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () => this.runWorkspaceButtonAction('cgm', '[data-camera-history="redo"]'),
+    );
+
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Undo Zoom / Pan',
+      `${formatShortcutLabel('Mod+Z')} — Undo the last spectrum velocity zoom or pan step`,
+      'spectra pane spectrum zoom pan undo history velocity ctrl+z cmd+z',
+      23,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-action="spectra-history-undo"]', {
+          paneView: 'spectra',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Redo Zoom / Pan',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Redo the last undone spectrum zoom or pan step`,
+      'spectra pane spectrum zoom pan redo history velocity ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-action="spectra-history-redo"]', {
+          paneView: 'spectra',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Reset Zoom',
+      `${formatShortcutLabel('Mod+0')} — Restore full velocity range in the Spectra pane`,
+      'spectra pane spectrum reset zoom full velocity window ctrl+0 cmd+0',
+      23,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-action="spectra-reset-zoom"]', {
+          paneView: 'spectra',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Wheel Zoom-to-Cursor',
+      'Scroll — Zoom spectrum velocity window anchored at the pointer cursor',
+      'spectra pane spectrum wheel scroll zoom cursor velocity pointer',
+      20,
+      () => this.focusWorkspacePane('spectra', '.spectra-canvas, #spectra-pane', { paneView: 'spectra' }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Drag-to-Pan',
+      'Drag — Pan zoomed spectrum velocity window horizontally',
+      'spectra pane spectrum drag pan velocity window scroll',
+      20,
+      () => this.focusWorkspacePane('spectra', '.spectra-canvas, #spectra-pane', { paneView: 'spectra' }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Velocity Brush (Shift+Drag)',
+      'Shift+Drag — Brush a velocity range across spectra and 3D sightline',
+      'spectra pane spectrum shift drag velocity brush caliper ew selection',
+      21,
+      () => this.focusWorkspacePane('spectra', '.spectra-canvas, #spectra-pane', { paneView: 'spectra' }),
+    );
+
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Undo View / Filter',
+      `${formatShortcutLabel('Mod+Z')} — Undo the last Analysis workspace view or filter change`,
+      'analysis workspace view filter undo history phase diagram ctrl+z cmd+z',
+      23,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-analysis-undo]', {
+          paneView: 'analysis',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Redo View / Filter',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Redo the last undone Analysis view or filter change`,
+      'analysis workspace view filter redo history phase diagram ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-analysis-redo]', {
+          paneView: 'analysis',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Phase-Diagram Colormap Invert (_r)',
+      'Toolbar — Invert phase-diagram publication colormap LUT (_r)',
+      'analysis workspace phase diagram colormap invert reverse _r lut colorbar',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-phase-cmap-invert]', {
+          paneView: 'analysis',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Phase-Diagram Auto vmin / vmax',
+      'Toolbar — Auto-range phase-diagram colorbar vmin/vmax to active sightline data',
+      'analysis workspace phase diagram auto scale range vmin vmax colorbar',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-phase-range-auto]', {
+          paneView: 'analysis',
+        }),
     );
 
     for (const scaleId of SCALE_ORDER) {
