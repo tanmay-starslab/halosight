@@ -4147,14 +4147,10 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
         return true;
     }
     let mut segs = path.split('/').filter(|s| !s.is_empty());
-    if matches!(segs.next(), Some("api"))
+    matches!(segs.next(), Some("api"))
         && matches!(segs.next(), Some("toolkits"))
         && segs.next().is_some()
         && matches!(segs.next(), Some("upstream" | "upload"))
-    {
-        return true;
-    }
-    false
 }
 
 /// Downgrade `public` Cache-Control directives to `private` so token-protected responses
