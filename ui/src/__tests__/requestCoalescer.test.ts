@@ -277,6 +277,34 @@ describe('RequestCoalescer', () => {
       undefined,
     );
   });
+
+  it('prevents an older overlapping request from overwriting a newer refresh=true cache entry', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+
+    let resolveOlder!: (val: { state: string }) => void;
+    const olderPromise = coalescer.get('/api/envs', () => {
+      return new Promise<{ state: string }>((res) => {
+        resolveOlder = res;
+      });
+    });
+
+    // While olderPromise is still in flight, a forced refresh completes with fresher data
+    const refreshed = await coalescer.get(
+      '/api/envs',
+      async () => ({ state: 'ready' }),
+      { refresh: true },
+    );
+    assert.deepEqual(refreshed, { state: 'ready' });
+    assert.deepEqual(coalescer.peek('/api/envs'), { state: 'ready' });
+
+    // Older request resolves later: its caller still gets its value, but it must NOT clobber the cache
+    resolveOlder({ state: 'absent' });
+    assert.deepEqual(await olderPromise, { state: 'absent' });
+    assert.deepEqual(coalescer.peek('/api/envs'), { state: 'ready' });
+
+    const nextRead = await coalescer.get('/api/envs', async () => ({ state: 'unexpected' }));
+    assert.deepEqual(nextRead, { state: 'ready' });
+  });
 });
 
 describe('coreClient + managedEnvs status coalescing & env-mutation invalidation', () => {

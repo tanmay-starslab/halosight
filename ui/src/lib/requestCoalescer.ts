@@ -210,6 +210,9 @@ export class RequestCoalescer {
       }
     }
 
+    if (refresh) {
+      this.keyGenerations.set(key, (this.keyGenerations.get(key) ?? 0) + 1);
+    }
     const startGlobalGen = this.globalGeneration;
     const startKeyGen = this.keyGenerations.get(key) ?? 0;
     const requestKey = refresh ? appendRefreshQueryParam(key) : key;
