@@ -68,10 +68,16 @@ struct CachedStatusEntry {
     fingerprint: StatusEnvFingerprint,
 }
 
+#[derive(Debug, Default)]
+struct StatusCacheInner {
+    epoch: u64,
+    entries: HashMap<String, CachedStatusEntry>,
+}
+
 /// Thread-safe, bounded TTL cache for status probe HTTP responses.
 #[derive(Debug)]
 pub struct StatusProbeCache {
-    entries: RwLock<HashMap<String, CachedStatusEntry>>,
+    inner: RwLock<StatusCacheInner>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -96,7 +102,7 @@ impl StatusProbeCache {
     /// Create a cache with custom TTL and capacity bound (minimum 1).
     pub fn with_ttl_and_capacity(ttl: Duration, max_entries: usize) -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            inner: RwLock::new(StatusCacheInner::default()),
             ttl,
             max_entries: max_entries.max(1),
         }
@@ -107,14 +113,19 @@ impl StatusProbeCache {
         self.ttl
     }
 
+    /// Current invalidation epoch, incremented atomically on every `invalidate_all()`.
+    pub fn epoch(&self) -> u64 {
+        self.inner.read().map(|g| g.epoch).unwrap_or(0)
+    }
+
     /// Look up a cached response if present, unexpired, and matching `fingerprint`.
     pub fn get(
         &self,
         key: &str,
         fingerprint: &StatusEnvFingerprint,
     ) -> Option<(Bytes, HeaderMap)> {
-        let guard = self.entries.read().ok()?;
-        let entry = guard.get(key)?;
+        let guard = self.inner.read().ok()?;
+        let entry = guard.entries.get(key)?;
         if entry.captured_at.elapsed() < self.ttl && entry.fingerprint == *fingerprint {
             Some((entry.body.clone(), entry.headers.clone()))
         } else {
@@ -130,25 +141,45 @@ impl StatusProbeCache {
         headers: HeaderMap,
         fingerprint: StatusEnvFingerprint,
     ) {
-        let Ok(mut guard) = self.entries.write() else {
-            return;
+        let epoch = self.epoch();
+        let _ = self.insert_if_epoch(epoch, key, body, headers, fingerprint);
+    }
+
+    /// Atomically insert a cached response only if no `invalidate_all()` occurred since
+    /// `expected_epoch` was captured before the probe started. Returns `true` if stored.
+    pub fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: String,
+        body: Bytes,
+        headers: HeaderMap,
+        fingerprint: StatusEnvFingerprint,
+    ) -> bool {
+        let Ok(mut guard) = self.inner.write() else {
+            return false;
         };
-        if !guard.contains_key(&key) && guard.len() >= self.max_entries {
+        if guard.epoch != expected_epoch {
+            return false;
+        }
+        if !guard.entries.contains_key(&key) && guard.entries.len() >= self.max_entries {
             let ttl = self.ttl;
-            guard.retain(|_, entry| entry.captured_at.elapsed() < ttl);
-            while guard.len() >= self.max_entries {
+            guard
+                .entries
+                .retain(|_, entry| entry.captured_at.elapsed() < ttl);
+            while guard.entries.len() >= self.max_entries {
                 if let Some(oldest_key) = guard
+                    .entries
                     .iter()
                     .min_by_key(|(_, entry)| entry.captured_at)
                     .map(|(k, _)| k.clone())
                 {
-                    guard.remove(&oldest_key);
+                    guard.entries.remove(&oldest_key);
                 } else {
                     break;
                 }
             }
         }
-        guard.insert(
+        guard.entries.insert(
             key,
             CachedStatusEntry {
                 body,
@@ -157,18 +188,21 @@ impl StatusProbeCache {
                 fingerprint,
             },
         );
+        true
     }
 
-    /// Remove all cached entries (e.g. after environment or package mutations).
+    /// Remove all cached entries and bump the invalidation epoch atomically so in-flight
+    /// probes started before this clear cannot repopulate stale entries.
     pub fn invalidate_all(&self) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
+        if let Ok(mut guard) = self.inner.write() {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.entries.clear();
         }
     }
 
     /// Current number of stored entries (including any not yet pruned).
     pub fn len(&self) -> usize {
-        self.entries.read().map(|g| g.len()).unwrap_or(0)
+        self.inner.read().map(|g| g.entries.len()).unwrap_or(0)
     }
 
     /// Returns `true` when no entries are stored.
@@ -250,6 +284,7 @@ pub async fn status_probe_cache_middleware(
     let path_key = req.uri().path().to_string();
     let (refresh_flag, nocache_flag) = parse_cache_bypass_flags(req.uri().query());
     let force_refresh = refresh_flag || nocache_flag;
+    let cache_epoch = state.status_probe_cache.epoch();
     let fingerprint = StatusEnvFingerprint::capture(&state);
 
     if !force_refresh {
@@ -300,12 +335,14 @@ pub async fn status_probe_cache_middleware(
     let (mut parts, body) = resp.into_parts();
     match axum::body::to_bytes(body, MAX_CACHED_STATUS_BODY_BYTES).await {
         Ok(bytes) => {
-            // Only populate the cache if no env mutation raced with the in-flight probe.
+            // Only populate the cache if neither an env mutation nor an explicit
+            // invalidation (`invalidate_status_probe_caches`) raced with the in-flight probe.
             if state.envs.generation() == fingerprint.env_gen {
                 let mut cached_headers = parts.headers.clone();
                 cached_headers.remove(X_CGS_CACHE_HEADER);
                 cached_headers.remove(header::CONTENT_LENGTH);
-                state.status_probe_cache.insert(
+                state.status_probe_cache.insert_if_epoch(
+                    cache_epoch,
                     path_key,
                     bytes.clone(),
                     cached_headers,
@@ -426,6 +463,27 @@ mod tests {
 
         cache.invalidate_all();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn unit_in_flight_insert_rejected_after_invalidate() {
+        let cache = StatusProbeCache::new();
+        let fp = sample_fingerprint(0);
+        let pre_probe_epoch = cache.epoch();
+
+        // Explicit invalidation (e.g. POST /api/backends/install or /api/cache/clear)
+        // happens while the probe is in flight.
+        cache.invalidate_all();
+
+        let stored = cache.insert_if_epoch(
+            pre_probe_epoch,
+            "/api/toolkits/rebound/status".into(),
+            Bytes::from_static(br#"{"stale":true}"#),
+            json_headers(),
+            fp.clone(),
+        );
+        assert!(!stored, "stale in-flight probe must not repopulate cache");
+        assert!(cache.get("/api/toolkits/rebound/status", &fp).is_none());
     }
 
     #[test]
