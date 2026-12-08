@@ -107,7 +107,7 @@ pub mod shocks_api;
 pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod splats_api;
-pub mod status_cache;
+pub use cache::status_cache;
 pub mod bridge_worker;
 pub mod star_hsml;
 pub mod starforge_api;
