@@ -22,7 +22,10 @@
 //!   flux ratios.
 
 use crate::subprocess_probe::{
-    run_bounded_command_timeout, DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
+    path_free_binary_label, probe_external_binary, read_confined_text_file,
+    run_bounded_command_timeout, sanitized_stderr_snippet, BoundedProbeError, IsolatedTempDir,
+    DEFAULT_CONFINED_OUTPUT_MAX_BYTES, DEFAULT_PROBE_MAX_STDERR_BYTES,
+    DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -30,6 +33,13 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Default wall-clock timeout for local THOR binary execution.
+pub const THOR_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn default_thor_engine_mode() -> String {
+    "Analytical Preview".to_string()
+}
 
 const C_LIGHT_KMS: f64 = 299_792.458;
 const C_LIGHT_CMS: f64 = 2.997_924_58e10;
@@ -196,6 +206,9 @@ pub struct ThorToolkitRequest {
     pub x_crit_override: Option<f64>,
     /// Deterministic PRNG seed for bit-for-bit reproducible photon packets.
     pub seed: u64,
+    /// When true, prefer executing a local `thor` binary in an isolated temp directory.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 impl Default for ThorToolkitRequest {
@@ -221,6 +234,7 @@ impl Default for ThorToolkitRequest {
             core_skipping: true,
             x_crit_override: None,
             seed: 42,
+            prefer_upstream: false,
         }
     }
 }
@@ -317,6 +331,15 @@ pub struct ThorBridgeStatus {
 pub struct ThorToolkitResult {
     pub toolkit_id: String,
     pub engine_used: String,
+    /// Honest human-readable provenance (`"Analytical Preview"` or `"Real Upstream (<binary>)"`).
+    #[serde(default = "default_thor_engine_mode")]
+    pub engine_mode: String,
+    /// True ONLY when this response incorporated results computed by a local THOR binary.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Optional path-free provenance detail explaining upstream execution or fallback.
+    #[serde(default)]
+    pub upstream_note: Option<String>,
     pub preset_id: String,
     pub line: ThorResonantLine,
     pub line_display_name: String,
@@ -366,6 +389,7 @@ pub fn thor_presets() -> Vec<ThorPreset> {
                 core_skipping: true,
                 x_crit_override: None,
                 seed: 108,
+                prefer_upstream: false,
             },
         },
         ThorPreset {
@@ -393,6 +417,7 @@ pub fn thor_presets() -> Vec<ThorPreset> {
                 core_skipping: true,
                 x_crit_override: None,
                 seed: 7,
+                prefer_upstream: false,
             },
         },
         ThorPreset {
@@ -420,6 +445,7 @@ pub fn thor_presets() -> Vec<ThorPreset> {
                 core_skipping: true,
                 x_crit_override: None,
                 seed: 2796,
+                prefer_upstream: false,
             },
         },
         ThorPreset {
@@ -447,6 +473,7 @@ pub fn thor_presets() -> Vec<ThorPreset> {
                 core_skipping: true,
                 x_crit_override: None,
                 seed: 1548,
+                prefer_upstream: false,
             },
         },
     ]
@@ -1637,6 +1664,9 @@ pub fn run_thor_toolkit(req: &ThorToolkitRequest) -> Result<ThorToolkitResult, S
     Ok(ThorToolkitResult {
         toolkit_id: "thor".to_string(),
         engine_used: "halosight-rust-thor-mcrt".to_string(),
+        engine_mode: default_thor_engine_mode(),
+        upstream_executed: false,
+        upstream_note: None,
         preset_id: req.preset_id.clone(),
         line: req.line,
         line_display_name: req.line.display_name().to_string(),
@@ -1828,45 +1858,18 @@ pub fn detect_local_thor_bridge_with_options(
     status
 }
 
-fn is_executable_file(path: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
-}
-
-fn find_executable_in_path(name: &str) -> bool {
-    let candidate = std::path::Path::new(name);
-    if candidate.components().count() > 1 {
-        return is_executable_file(candidate);
-    }
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            if is_executable_file(&dir.join(name)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn probe_local_thor_bridge_uncached(
     thor_exe: Option<&str>,
     python_exe: Option<&str>,
 ) -> ThorBridgeStatus {
     // 1. Check optional THOR binary via THOR_EXE or PATH without requiring `--version` exit 0
-    let thor_bin_available = thor_exe
-        .map(find_executable_in_path)
-        .unwrap_or(false)
-        || find_executable_in_path("thor");
+    let path_os = std::env::var_os("PATH");
+    let thor_bin_available = crate::subprocess_probe::probe_external_binary_with_env(
+        thor_exe,
+        path_os.as_deref(),
+        &["thor", "THOR", "thor.exe", "THOR.exe"],
+    )
+    .is_some();
 
     // 2. Check optional Python `thor` / `h5py` / `numpy` / `mpi4py` bridge
     let probe_script = "import importlib.util, json; \
@@ -1924,6 +1927,289 @@ fn probe_local_thor_bridge_uncached(
             .to_string(),
         probe_note,
     }
+}
+
+/// Generate a sanitized `thor_params.ini` configuration file for local THOR CLI execution.
+pub fn build_thor_params_ini(req: &ThorToolkitRequest) -> String {
+    let x_crit_str = match req.x_crit_override {
+        Some(xc) => format!("{xc:.4}"),
+        None => "auto".to_string(),
+    };
+    format!(
+        "# Generated by HaloSight Dual-Engine THOR Studio (Byrohl & Nelson 2026)\n\
+         [THOR]\n\
+         preset_id = {preset}\n\
+         line = {line}\n\
+         log10_column_density_cm2 = {log_n:.4}\n\
+         temperature_k = {temp:.2}\n\
+         v_turb_kms = {vturb:.3}\n\
+         v_exp_kms = {vexp:.3}\n\
+         velocity_profile = {vprof}\n\
+         tau_dust = {tdust:.4}\n\
+         dust_albedo = {albedo:.4}\n\
+         r_inner_kpc = {rin:.3}\n\
+         r_outer_kpc = {rout:.3}\n\
+         density_slope = {alpha:.3}\n\
+         intrinsic_fwhm_kms = {fwhm:.2}\n\
+         redshift = {z:.4}\n\
+         log10_luminosity_erg_s = {logl:.3}\n\
+         n_voronoi_cells = {ncells}\n\
+         n_photons = {nphot}\n\
+         core_skipping = {cskip}\n\
+         x_crit = {xcrit}\n\
+         seed = {seed}\n\
+         output_spectrum = thor_spectrum.dat\n",
+        preset = req.preset_id,
+        line = req.line.as_str(),
+        log_n = req.log10_column_density_cm2,
+        temp = req.temperature_k,
+        vturb = req.v_turb_kms,
+        vexp = req.v_exp_kms,
+        vprof = req.velocity_profile.as_str(),
+        tdust = req.tau_dust,
+        albedo = req.dust_albedo,
+        rin = req.r_inner_kpc,
+        rout = req.r_outer_kpc,
+        alpha = req.density_slope,
+        fwhm = req.intrinsic_fwhm_kms,
+        z = req.redshift,
+        logl = req.log10_luminosity_erg_s,
+        ncells = req.n_voronoi_cells,
+        nphot = req.n_photons,
+        cskip = if req.core_skipping { 1 } else { 0 },
+        xcrit = x_crit_str,
+        seed = req.seed,
+    )
+}
+
+/// Parse upstream THOR emergent spectrum table (`velocity_kms  flux`) and optional
+/// `# f_esc = <value>` metadata header.
+fn parse_upstream_thor_spectrum(text: &str) -> (Vec<(f64, f64)>, Option<f64>) {
+    let mut pts = Vec::new();
+    let mut f_esc_opt: Option<f64> = None;
+
+    for raw in text.lines() {
+        let ln = raw.trim();
+        if ln.is_empty() {
+            continue;
+        }
+        if ln.starts_with('#') || ln.starts_with('!') {
+            let lowered = ln.to_ascii_lowercase();
+            if let Some(idx) = lowered.find("f_esc") {
+                if let Some(after) = ln[idx..].split('=').nth(1) {
+                    if let Some(tok) = after.split_whitespace().next() {
+                        if let Ok(v) = tok.trim_end_matches(',').parse::<f64>() {
+                            if v.is_finite() && (0.0..=1.0).contains(&v) {
+                                f_esc_opt = Some(v);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let cleaned = ln.replace(',', " ");
+        let mut parts = cleaned.split_whitespace();
+        if let (Some(vs), Some(fs)) = (parts.next(), parts.next()) {
+            if let (Ok(v), Ok(f)) = (vs.parse::<f64>(), fs.parse::<f64>()) {
+                if v.is_finite() && f.is_finite() {
+                    pts.push((v, f.max(0.0)));
+                }
+            }
+        }
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    (pts, f_esc_opt)
+}
+
+/// Run the THOR Voronoi MCRT toolkit, optionally invoking a local `thor` binary in an
+/// isolated temporary directory with bounded timeout and memory-capped stdout/stderr capture.
+///
+/// Falls back cleanly to `"Analytical Preview"` whenever no local binary is installed or
+/// execution fails, times out, or produces no parseable spectrum output.
+pub fn run_thor_toolkit_with_mode(
+    req: &ThorToolkitRequest,
+    allow_upstream: bool,
+) -> Result<ThorToolkitResult, String> {
+    run_thor_toolkit_with_timeout(req, allow_upstream, THOR_UPSTREAM_TIMEOUT)
+}
+
+/// Timeout-parameterized variant of [`run_thor_toolkit_with_mode`] for deterministic testing.
+pub fn run_thor_toolkit_with_timeout(
+    req: &ThorToolkitRequest,
+    allow_upstream: bool,
+    timeout: Duration,
+) -> Result<ThorToolkitResult, String> {
+    let mut res = run_thor_toolkit(req)?;
+    if !allow_upstream && !req.prefer_upstream {
+        return Ok(res);
+    }
+
+    let Some(bin_path) =
+        probe_external_binary(Some("THOR_EXE"), &["thor", "THOR", "thor.exe", "THOR.exe"])
+    else {
+        res.upstream_note = Some(
+            "No local THOR binary detected on THOR_EXE or PATH; showing Analytical Preview."
+                .to_string(),
+        );
+        return Ok(res);
+    };
+
+    let bin_label = path_free_binary_label(&bin_path, "thor");
+    let tmp_dir = match IsolatedTempDir::new("thor-upstream") {
+        Ok(dir) => dir,
+        Err(e) => {
+            res.upstream_note = Some(format!(
+                "Could not create temp workspace for local {bin_label} ({e}); showing Analytical Preview."
+            ));
+            return Ok(res);
+        }
+    };
+
+    let ini_content = build_thor_params_ini(req);
+    let ini_path = tmp_dir.path().join("thor_params.ini");
+    if let Err(e) = std::fs::write(&ini_path, &ini_content) {
+        res.upstream_note = Some(format!(
+            "Could not write thor_params.ini ({e}); showing Analytical Preview."
+        ));
+        return Ok(res);
+    }
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg("thor_params.ini").current_dir(tmp_dir.path());
+    let output = match run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        Ok(out) => out,
+        Err(BoundedProbeError::Timeout) => {
+            res.upstream_note = Some(format!(
+                "Local {bin_label} run timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs().max(1)
+            ));
+            return Ok(res);
+        }
+        Err(BoundedProbeError::Spawn(e)) | Err(BoundedProbeError::Io(e)) => {
+            res.upstream_note = Some(format!(
+                "Failed to execute local {bin_label} binary ({e}); showing Analytical Preview."
+            ));
+            return Ok(res);
+        }
+    };
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let detail = sanitized_stderr_snippet(&output.stderr, 160)
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        res.upstream_note = Some(format!(
+            "Local {bin_label} exited with status {code}{detail}; showing Analytical Preview."
+        ));
+        return Ok(res);
+    }
+
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    let mut f_esc_opt: Option<f64> = None;
+    for fname in ["thor_spectrum.dat", "thor_output.dat"] {
+        if let Some(txt) =
+            read_confined_text_file(tmp_dir.path(), fname, DEFAULT_CONFINED_OUTPUT_MAX_BYTES)
+        {
+            let (parsed, fe) = parse_upstream_thor_spectrum(&txt);
+            if parsed.len() >= 5 {
+                pts = parsed;
+                f_esc_opt = fe;
+                break;
+            }
+        }
+    }
+    if pts.len() < 5 {
+        if let Ok(stdout_str) = std::str::from_utf8(&output.stdout) {
+            let (parsed, fe) = parse_upstream_thor_spectrum(stdout_str);
+            if parsed.len() >= 5 {
+                pts = parsed;
+                f_esc_opt = fe;
+            }
+        }
+    }
+
+    let peak_up = pts.iter().map(|(_, f)| *f).fold(0.0_f64, f64::max);
+    if pts.len() >= 5 && peak_up > 0.0 {
+        for sp in &mut res.spectrum {
+            let v = sp.velocity_kms;
+            let val = if v <= pts[0].0 || v >= pts[pts.len() - 1].0 {
+                0.0
+            } else {
+                let pos = pts.partition_point(|(pv, _)| *pv < v);
+                let (v0, f0) = pts[pos - 1];
+                let (v1, f1) = pts[pos];
+                let frac = if (v1 - v0).abs() > 1.0e-12 {
+                    (v - v0) / (v1 - v0)
+                } else {
+                    0.0
+                };
+                (f0 + frac * (f1 - f0)) / peak_up
+            };
+            sp.flux_normalized = val.clamp(0.0, 1.0);
+        }
+        let mut blue_peak_v = 0.0_f64;
+        let mut blue_peak_f = -1.0_f64;
+        let mut red_peak_v = 0.0_f64;
+        let mut red_peak_f = -1.0_f64;
+        let mut blue_sum = 0.0_f64;
+        let mut red_sum = 0.0_f64;
+        for sp in &res.spectrum {
+            if sp.velocity_kms < 0.0 {
+                blue_sum += sp.flux_normalized;
+                if sp.flux_normalized > blue_peak_f {
+                    blue_peak_f = sp.flux_normalized;
+                    blue_peak_v = sp.velocity_kms;
+                }
+            } else {
+                red_sum += sp.flux_normalized;
+                if sp.flux_normalized > red_peak_f {
+                    red_peak_f = sp.flux_normalized;
+                    red_peak_v = sp.velocity_kms;
+                }
+            }
+        }
+        res.diagnostics.blue_peak_v_kms = blue_peak_v;
+        res.diagnostics.red_peak_v_kms = red_peak_v;
+        res.diagnostics.peak_separation_kms = (red_peak_v - blue_peak_v).abs();
+        res.diagnostics.blue_to_red_flux_ratio = if red_sum > 1.0e-12 {
+            blue_sum / red_sum
+        } else {
+            0.0
+        };
+        let total_sum = blue_sum + red_sum;
+        res.diagnostics.asymmetry_index = if total_sum > 1.0e-12 {
+            (red_sum - blue_sum) / total_sum
+        } else {
+            0.0
+        };
+        if let Some(f_esc) = f_esc_opt {
+            res.diagnostics.f_esc = f_esc;
+            res.diagnostics.f_dust_absorbed = (1.0 - f_esc - res.diagnostics.f_truncated).max(0.0);
+        }
+        res.engine_used = format!("upstream_{bin_label}");
+        res.engine_mode = format!("Real Upstream ({bin_label})");
+        res.upstream_executed = true;
+        res.upstream_note = Some(format!(
+            "Executed local {bin_label} binary on thor_params.ini and parsed {} spectrum bins.",
+            pts.len()
+        ));
+    } else {
+        res.upstream_note = Some(format!(
+            "Local {bin_label} exited 0 without parseable confined spectrum output; showing Analytical Preview."
+        ));
+    }
+
+    Ok(res)
 }
 
 #[cfg(test)]

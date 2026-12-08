@@ -465,10 +465,15 @@ pub fn path_free_binary_label(path: &std::path::Path, fallback: &str) -> String 
         .to_string()
 }
 
-/// RAII isolated temporary directory for local external binary execution.
+/// Default maximum size (2 MiB) when reading text outputs emitted by local external binaries.
+pub const DEFAULT_CONFINED_OUTPUT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// RAII-guarded isolated temporary directory for local external binary execution.
 ///
 /// Creates a fresh unique directory under `std::env::temp_dir()` with owner-only
-/// permissions (`0o700` on Unix) and removes the entire tree on drop.
+/// permissions (`0o700` on Unix) using an atomic sequence counter + PID so concurrent runs
+/// never collide, and removes the entire tree automatically on drop (including on panic).
+#[derive(Debug)]
 pub struct IsolatedTempDir {
     path: std::path::PathBuf,
 }
@@ -490,26 +495,46 @@ impl IsolatedTempDir {
             })
             .take(32)
             .collect();
-        let safe_prefix = if safe_prefix.is_empty() {
-            "halosight_bin".to_string()
+        let prefix_part = if safe_prefix.is_empty() {
+            "halosight_bin"
         } else {
-            safe_prefix
+            &safe_prefix
         };
-
         let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{safe_prefix}_{pid}_{nanos}_{seq}"));
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let base = std::env::temp_dir();
+
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = base.join(format!("cgs-{prefix_part}-{pid}-{seq}-{nanos}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    return Ok(Self { path: candidate });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         }
-        Ok(Self { path: dir })
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique isolated temp directory attempts",
+        ))
+    }
+
+    /// Alias for [`Self::create`].
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        Self::create(prefix)
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -520,6 +545,101 @@ impl IsolatedTempDir {
 impl Drop for IsolatedTempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Safely read a regular, non-symlink text file strictly confined inside `root`.
+///
+/// Rejects path traversal (`..`), path separators, symlinks, non-regular files, and files
+/// whose canonical path escapes `root`, while capping read memory at `max_bytes`.
+pub fn read_confined_text_file(
+    root: &std::path::Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::path::Component;
+
+    let rel = std::path::Path::new(filename);
+    let mut comps = rel.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+    if filename.contains('/') || filename.contains('\\') {
+        return None;
+    }
+
+    let candidate = root.join(rel);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+
+    let file = std::fs::File::open(&canon_file).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(8192));
+    let mut limited = file.take(max_bytes as u64);
+    limited.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Return a sanitized single-line stderr diagnostic snippet (free of control characters and
+/// stripped of obvious absolute host paths) suitable for `upstream_note` fields.
+pub fn sanitized_stderr_snippet(stderr: &[u8], max_chars: usize) -> Option<String> {
+    if stderr.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return None;
+    }
+    // Redact tokens that look like host filesystem paths, including quoted or `key=path` forms
+    // (e.g. `'/home/alice/file.in'`, `file=/home/alice/file.in`, `path="C:\Users\a\file.dat"`).
+    let mut cleaned_tokens: Vec<String> = Vec::new();
+    for tok in line.split_whitespace() {
+        let (prefix, rest) = if let Some((k, v)) = tok.split_once('=') {
+            (format!("{k}="), v)
+        } else {
+            (String::new(), tok)
+        };
+        let trimmed = rest.trim_matches(|c: char| {
+            matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':')
+        });
+        let looks_unix_path = trimmed.starts_with('/') && trimmed.len() > 1;
+        let looks_win_path = trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
+        if looks_unix_path || looks_win_path {
+            let base = trimmed
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
+                .unwrap_or("<path>");
+            cleaned_tokens.push(format!("{prefix}{base}"));
+        } else {
+            cleaned_tokens.push(tok.to_string());
+        }
+    }
+    let joined = cleaned_tokens.join(" ");
+    let sanitized: String = joined
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
     }
 }
 
@@ -767,5 +887,60 @@ mod tests {
         assert_eq!(path_found.as_deref(), Some(exe.as_path()));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn confined_reader_rejects_traversal_separators_symlinks_and_caps_size() {
+        let dir = IsolatedTempDir::new("w159-confinement").unwrap();
+        let ok_file = dir.path().join("output.dat");
+        std::fs::write(&ok_file, "ABCDEFGH").unwrap();
+
+        // Valid confined file succeeds and respects byte cap
+        assert_eq!(
+            read_confined_text_file(dir.path(), "output.dat", 4).as_deref(),
+            Some("ABCD")
+        );
+        // Traversal and path separators are strictly rejected
+        assert!(read_confined_text_file(dir.path(), "../output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "sub/output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "sub\\output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "", 64).is_none());
+
+        // Symlink escaping the isolated temp directory is rejected (Unix)
+        #[cfg(unix)]
+        {
+            let outside = IsolatedTempDir::new("w159-confinement-outside").unwrap();
+            let secret = outside.path().join("secret.dat");
+            std::fs::write(&secret, "TOP_SECRET").unwrap();
+            let link = dir.path().join("escape.dat");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(
+                read_confined_text_file(dir.path(), "escape.dat", 64).is_none(),
+                "symlink escaping isolated workspace must be rejected"
+            );
+        }
+
+        // Stderr sanitizer redacts Unix & Windows absolute paths (including quoted and key=path forms) and control chars
+        let snippet = sanitized_stderr_snippet(
+            b"err: '/home/alice/private/model.in' file=/var/tmp/secret/run.cfg path=\"C:\\Users\\alice\\data.dat\" failed\x07\n",
+            180,
+        )
+        .unwrap();
+        assert!(
+            !snippet.contains("/home/alice"),
+            "leaked quoted unix path: {snippet}"
+        );
+        assert!(
+            !snippet.contains("/var/tmp/secret"),
+            "leaked key=unix path: {snippet}"
+        );
+        assert!(
+            !snippet.contains("C:\\Users\\alice"),
+            "leaked quoted win path: {snippet}"
+        );
+        assert!(snippet.contains("model.in"));
+        assert!(snippet.contains("file=run.cfg"));
+        assert!(snippet.contains("path=data.dat"));
+        assert!(!snippet.contains('\x07'));
     }
 }
