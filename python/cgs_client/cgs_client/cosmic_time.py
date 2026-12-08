@@ -162,9 +162,11 @@ def _asinh_diff_from_u(u_hi: float, u_lo: float, delta_ratio: float) -> float:
         return 0.0
     if u_lo == 0.0:
         return math.asinh(u_hi)
-    diff_sq = (u_hi * u_hi) * _one_minus_inv_cube(delta_ratio)
-    denom = u_hi * math.hypot(1.0, u_lo) + u_lo * math.hypot(1.0, u_hi)
-    return math.asinh(diff_sq / denom)
+    # Cancel common factor u_hi so tiny u_hi (extreme z) never underflows via u_hi**2.
+    ratio = u_lo / u_hi
+    numer = u_hi * _one_minus_inv_cube(delta_ratio)
+    denom = math.hypot(1.0, u_lo) + ratio * math.hypot(1.0, u_hi)
+    return math.asinh(numer / denom)
 
 
 def _elapsed_time_validated_gyr(

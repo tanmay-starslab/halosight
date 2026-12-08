@@ -231,6 +231,12 @@ class TestTimeBetweenRedshifts:
         expected_ds = t_h * math.log(4.0 / 2.0)
         assert math.isclose(dt_ds, expected_ds, rel_tol=1.0e-14)
 
+    def test_extreme_high_z_interval_no_premature_underflow(self) -> None:
+        dt = ct.time_between_redshifts_gyr(1.0e110, 2.0e110)
+        dt_age = ct.cosmic_age_gyr(1.0e110) - ct.cosmic_age_gyr(2.0e110)
+        assert dt > 0.0
+        assert math.isclose(dt, dt_age, rel_tol=1.0e-14)
+
 
 class TestSandageLoebDrift:
     """Tests for sandage_loeb_velocity_drift_cm_s_decade."""
