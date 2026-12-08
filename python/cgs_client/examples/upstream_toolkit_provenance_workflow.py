@@ -48,15 +48,28 @@ _REAL_UPSTREAM_SET = frozenset(REAL_UPSTREAM_TOOLKIT_SLUGS)
 def _classify_toolkit_status(slug: str, status_payload: dict[str, Any]) -> dict[str, Any]:
     """Classify a toolkit status response into ``real_upstream`` vs ``analytical_preview``."""
     supported = slug in _REAL_UPSTREAM_SET
+    slug_key = f"{slug.replace('-', '_')}_available"
 
-    # Check common status fields returned by HaloSight toolkit status endpoints.
-    explicit_avail = status_payload.get("upstream_available")
-    if not isinstance(explicit_avail, bool):
-        explicit_avail = status_payload.get("available")
-    if not isinstance(explicit_avail, bool):
-        explicit_avail = status_payload.get("installed")
-    if not isinstance(explicit_avail, bool):
-        explicit_avail = status_payload.get("ready")
+    # Recognize readiness booleans emitted by HaloSight's toolkit status handlers
+    # (e.g. colossus_available, external_bridge_ready, python_bridge_available,
+    # upstream_available, available, installed, ready).
+    readiness_keys = (
+        "upstream_available",
+        slug_key,
+        "external_bridge_ready",
+        "python_bridge_available",
+        "available",
+        "installed",
+        "ready",
+    )
+    bool_signals = [
+        status_payload[key]
+        for key in readiness_keys
+        if isinstance(status_payload.get(key), bool)
+    ]
+    explicit_avail: bool | None = None
+    if bool_signals:
+        explicit_avail = any(bool_signals)
 
     mode_raw = (
         status_payload.get("execution_mode")
@@ -65,10 +78,21 @@ def _classify_toolkit_status(slug: str, status_payload: dict[str, Any]) -> dict[
         or ""
     )
     execution_mode = str(mode_raw).strip()
+    mode_is_upstream = execution_mode.lower() in (
+        "upstream",
+        "real_upstream",
+        "upstream_ready",
+        "native",
+    )
 
-    upstream_available = bool(supported and explicit_avail is True)
-    if not upstream_available and supported and explicit_avail is None:
-        upstream_available = execution_mode.lower() in ("upstream", "real_upstream", "native")
+    if not supported:
+        upstream_available = False
+    elif explicit_avail is True:
+        upstream_available = True
+    elif explicit_avail is False:
+        upstream_available = False
+    else:
+        upstream_available = mode_is_upstream
 
     provenance_class = "real_upstream" if upstream_available else "analytical_preview"
     return {

@@ -91,10 +91,6 @@ def _extract_ion_metrics(
                 ew = float(raw_ew) if isinstance(raw_ew, (int, float)) else None
                 return log_n, ew
 
-    if want == "HI":
-        total_nh = response.get("total_nh_cm2")
-        if isinstance(total_nh, (int, float)) and total_nh > 0:
-            return math.log10(float(total_nh)), None
     return None, None
 
 

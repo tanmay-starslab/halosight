@@ -321,7 +321,12 @@ def test_upstream_toolkit_provenance_workflow_e2e_json_report(
                 _send_json_response(
                     self,
                     200,
-                    {"toolkit": "colossus", "upstream_available": True, "execution_mode": "upstream"},
+                    {
+                        "toolkit": "colossus",
+                        "colossus_available": True,
+                        "external_bridge_ready": True,
+                        "engine_mode": "upstream_ready",
+                    },
                     use_gzip=True,
                 )
                 return
@@ -329,7 +334,11 @@ def test_upstream_toolkit_provenance_workflow_e2e_json_report(
                 _send_json_response(
                     self,
                     200,
-                    {"toolkit": "pyigm", "upstream_available": True, "execution_mode": "upstream"},
+                    {
+                        "toolkit": "pyigm",
+                        "python_bridge_available": True,
+                        "engine_mode": "upstream_ready",
+                    },
                     use_gzip=True,
                 )
                 return
@@ -337,7 +346,7 @@ def test_upstream_toolkit_provenance_workflow_e2e_json_report(
                 _send_json_response(
                     self,
                     200,
-                    {"toolkit": "cloudy", "upstream_available": False, "execution_mode": "analytical_preview"},
+                    {"toolkit": "cloudy", "upstream_available": False, "engine_mode": "analytical_preview"},
                     use_gzip=True,
                 )
                 return
@@ -512,3 +521,70 @@ def test_upstream_toolkit_provenance_workflow_honest_preview_fallback(
     assert report["workflow_run"]["provenance_class"] == "analytical_preview"
     assert report["workflow_run"]["provenance"]["upstream_executed"] is False
     assert report["workflow_run"]["provenance"]["fallback_reason"] == "uv env not installed"
+
+
+def test_hosted_option_b_omitted_hi_does_not_substitute_total_nh(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When H I is omitted from requested ions, hi_log10_n_cm2 must stay empty (not log10(total_nh_cm2))."""
+    mod = _load_example_module("hosted_option_b_sightline_workflow.py")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/health":
+                _send_json_response(self, 200, {"status": "ok"}, use_gzip=True)
+                return
+            _send_json_response(self, 404, {"error": "not found"}, use_gzip=False)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/api/hosted/raycast":
+                _send_json_response(
+                    self,
+                    200,
+                    {
+                        "available": True,
+                        "source": "hosted_option_b",
+                        "object_id": body["object_id"],
+                        "synthetic": False,
+                        "hi_source": "cloudy",
+                        "total_nh_cm2": 1.0e20,
+                        "spectra": [
+                            {"name": "OVI", "log10_n_cm2": 14.3, "ew_angstrom": 0.16},
+                        ],
+                    },
+                    use_gzip=True,
+                )
+                return
+            _send_json_response(self, 404, {"error": "not found"}, use_gzip=False)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    httpd, base_url = _start_threaded_mock_server(_Handler)
+    try:
+        rc = mod.main(
+            [
+                "--url",
+                base_url,
+                "--object-id",
+                "cgm-tng50_halo_342447",
+                "--impact-b-kpc",
+                "50",
+                "--ions",
+                "O VI",
+            ]
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert rc == 0
+    rows = list(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    assert len(rows) == 1
+    assert rows[0]["total_nh_cm2"] == "1e+20"
+    assert rows[0]["hi_log10_n_cm2"] == ""
+    assert rows[0]["hi_ew_angstrom"] == ""
+    assert rows[0]["ovi_log10_n_cm2"] == "14.3"
+
