@@ -368,18 +368,33 @@ describe('Viewport3D Pro-Studio Toolbar, Undo/Redo, Fly-To, Cursor & Interactive
       assert.ok(undoCamMsg, 'Expected cgs:camera message on undo');
       assert.deepEqual(undoCamMsg.position, [0, 0, 120]);
 
-      // Ctrl+Shift+Z triggers redo
+      // Multi-echo suppression: multiple cgs:camera-pose-changed echoes from setProjectionMode / setFov / final pose
+      // must NOT truncate the redo stack or add spurious history entries
+      emitPose([120, 0, 0]);
+      emitPose([120, 0, 0]);
+      emitPose([0, 0, 120]);
+      assert.equal(vp.getCameraHistoryLength(), 2, 'Undo echoes must not inflate history');
+      assert.equal(vp.canRedoCamera(), true, 'Undo echoes must not truncate redo branch');
+
+      // Forwarded iframe cgs:keydown (Ctrl+Shift+Z) routes to redoCamera and stops propagation
       posted.length = 0;
-      vp.el.dispatchEvent(
-        new window.KeyboardEvent('keydown', {
+      let stoppedPropagation = false;
+      internals.handleMessage({
+        source: fakeWin,
+        origin: 'http://localhost',
+        stopImmediatePropagation: () => {
+          stoppedPropagation = true;
+        },
+        data: {
+          type: 'cgs:keydown',
           key: 'z',
           ctrlKey: true,
           shiftKey: true,
-          bubbles: true,
-        }) as unknown as Event,
-      );
+        },
+      } as unknown as MessageEvent);
+      assert.equal(stoppedPropagation, true, 'Expected iframe cgs:keydown redo to stop propagation');
       const redoCamMsg = posted.find((m) => m.type === 'cgs:camera');
-      assert.ok(redoCamMsg, 'Expected cgs:camera message on redo');
+      assert.ok(redoCamMsg, 'Expected cgs:camera message on iframe cgs:keydown redo');
       assert.deepEqual(redoCamMsg.position, [120, 0, 0]);
 
       // Preset button sends durationMs=0 under reduced motion, 280ms otherwise

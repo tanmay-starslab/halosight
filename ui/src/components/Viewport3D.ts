@@ -15,6 +15,7 @@ import {
   DEFAULT_INTERACTIVE_DPR_CAP,
   DEFAULT_INTERACTIVE_DPR_SETTLE_MS,
   InteractiveDprController,
+  cameraSnapshotEquals,
   computeInteractiveDprDirective,
   interpolateCameraSnapshot,
   resolveCameraHistoryShortcut,
@@ -637,7 +638,7 @@ function ensureCameraPresetStyles(): void {
 .cgs-cam-history-btn {
   flex: 1 1 0;
   min-width: 0;
-  height: 22px;
+  height: 24px;
   font-size: 12px;
   line-height: 1;
 }
@@ -898,12 +899,14 @@ export class Viewport3D {
   private undoBtnEl: HTMLButtonElement | null = null;
   private redoBtnEl: HTMLButtonElement | null = null;
   private cameraHistory = new CameraHistory(DEFAULT_CAMERA_HISTORY_LIMIT);
-  private suppressNextHistoryRecord = false;
+  private historySuppressUntilMs = 0;
+  private historySuppressedTargetPose: CameraSnapshot | null = null;
   private cameraFlyToRaf: number | null = null;
   private cameraFlyToToken = 0;
   private interactiveDprCap = DEFAULT_INTERACTIVE_DPR_CAP;
   private interactiveDpr: InteractiveDprController;
   private pointerDragActive = false;
+  private detachIframeInteractionListeners: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
   private customRayListeners = new Set<(ray: CustomRayRequest) => void>();
@@ -1015,6 +1018,7 @@ export class Viewport3D {
         return;
       }
       this.cancelCameraFlyTo();
+      this.clearHistoryEchoSuppression();
       this.pointerDragActive = true;
       setElementCursor(this.el, resolve3DCursor({ dragging: true }));
       lockGlobalCursor('grabbing');
@@ -1029,6 +1033,7 @@ export class Viewport3D {
     };
     this.onViewportWheelBound = () => {
       this.cancelCameraFlyTo();
+      this.clearHistoryEchoSuppression();
       this.interactiveDpr.pulseWheel();
     };
     this.el.addEventListener('pointerdown', this.onViewportPointerDownBound);
@@ -1785,6 +1790,73 @@ export class Viewport3D {
     this.post({ type: 'cgs:set-adaptive-quality', ...effective });
   }
 
+  private clearHistoryEchoSuppression(): void {
+    this.historySuppressUntilMs = 0;
+    this.historySuppressedTargetPose = null;
+  }
+
+  private detachIframeInteractionBridge(): void {
+    if (this.detachIframeInteractionListeners) {
+      try {
+        this.detachIframeInteractionListeners();
+      } catch {
+        // ignore detached iframe document errors
+      }
+      this.detachIframeInteractionListeners = null;
+    }
+  }
+
+  /**
+   * Bridge pointer drag & wheel zoom bursts directly from the same-origin 3D
+   * iframe canvas so real canvas interactions immediately cancel host-side
+   * fly-to animations and engage interactive DPR scaling.
+   */
+  private attachIframeInteractionBridge(): void {
+    this.detachIframeInteractionBridge();
+    if (!this.iframe) return;
+    try {
+      const doc = this.iframe.contentDocument;
+      const win = this.iframe.contentWindow;
+      if (!doc || typeof doc.addEventListener !== 'function') return;
+
+      const onCanvasPointerDown = (ev: Event) => {
+        const target = ev.target as HTMLElement | null;
+        if (
+          target &&
+          typeof target.closest === 'function' &&
+          target.closest('button, input, select, textarea, a, [role="dialog"], [role="toolbar"]')
+        ) {
+          return;
+        }
+        this.cancelCameraFlyTo();
+        this.clearHistoryEchoSuppression();
+        this.interactiveDpr.beginDrag();
+      };
+      const onCanvasPointerEnd = () => {
+        this.interactiveDpr.endDrag();
+      };
+      const onCanvasWheel = () => {
+        this.cancelCameraFlyTo();
+        this.clearHistoryEchoSuppression();
+        this.interactiveDpr.pulseWheel();
+      };
+
+      doc.addEventListener('pointerdown', onCanvasPointerDown, true);
+      doc.addEventListener('wheel', onCanvasWheel, { passive: true, capture: true });
+      win?.addEventListener?.('pointerup', onCanvasPointerEnd, true);
+      win?.addEventListener?.('pointercancel', onCanvasPointerEnd, true);
+
+      this.detachIframeInteractionListeners = () => {
+        doc.removeEventListener('pointerdown', onCanvasPointerDown, true);
+        doc.removeEventListener('wheel', onCanvasWheel, true);
+        win?.removeEventListener?.('pointerup', onCanvasPointerEnd, true);
+        win?.removeEventListener?.('pointercancel', onCanvasPointerEnd, true);
+      };
+    } catch {
+      // Cross-origin iframe fallback: postMessage bridge remains active
+    }
+  }
+
   private handleInteractiveDprChange(active: boolean): void {
     if (this.disposed || this.destroyed) return;
     if (active) {
@@ -1990,9 +2062,10 @@ export class Viewport3D {
       const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
       this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
     }
+    this.detachIframeInteractionBridge();
     this.cancelCameraFlyTo();
     this.cameraHistory.clear();
-    this.suppressNextHistoryRecord = false;
+    this.clearHistoryEchoSuppression();
     this.syncCameraHistoryButtonsUI();
     this.lastKnownCameraPose = null;
     this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
@@ -2058,6 +2131,7 @@ export class Viewport3D {
   }
 
   private syncLiveStateAfterReady(): void {
+    this.attachIframeInteractionBridge();
     const state = store.get();
     this.lastSentLayers = state.layers;
     this.post({ type: 'cgs-set-theme', theme: state.theme });
@@ -3098,14 +3172,50 @@ export class Viewport3D {
         this.dopplerRayEnabled = msg.enabled;
       }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    } else if (msg.type === 'cgs:keydown') {
+      const historyAction = resolveCameraHistoryShortcut({
+        key: typeof msg.key === 'string' ? msg.key : '',
+        code: typeof msg.code === 'string' ? msg.code : undefined,
+        ctrlKey: Boolean(msg.ctrlKey),
+        metaKey: Boolean(msg.metaKey),
+        shiftKey: Boolean(msg.shiftKey),
+        altKey: Boolean(msg.altKey),
+      });
+      if (historyAction === 'undo' && this.canUndoCamera()) {
+        if (typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        this.undoCamera();
+      } else if (historyAction === 'redo' && this.canRedoCamera()) {
+        if (typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        this.redoCamera();
+      }
     } else if (msg.type === 'cgs:camera-pose-changed' || msg.type === 'cgs:camera-pose-result') {
       const parsed = sanitizeViewportCameraState(msg.pose);
       if (parsed) {
         this.lastKnownCameraPose = parsed;
         if (msg.type === 'cgs:camera-pose-changed') {
-          if (this.suppressNextHistoryRecord) {
-            this.suppressNextHistoryRecord = false;
-          } else if (this.cameraFlyToRaf === null) {
+          const now = Date.now();
+          if (this.cameraFlyToRaf !== null) {
+            // Ignore intermediate echoes while host-side fly-to is running
+          } else if (now < this.historySuppressUntilMs) {
+            // Suppress all synchronous/queued echoes from programmatic undo/redo cgs:camera updates
+            if (
+              this.historySuppressedTargetPose &&
+              cameraSnapshotEquals(parsed, this.historySuppressedTargetPose)
+            ) {
+              this.historySuppressedTargetPose = null;
+            }
+          } else if (
+            this.historySuppressedTargetPose &&
+            cameraSnapshotEquals(parsed, this.historySuppressedTargetPose)
+          ) {
+            // Suppress a single late final echo matching the suppressed target pose
+            this.historySuppressedTargetPose = null;
+          } else {
+            this.historySuppressedTargetPose = null;
             this.cameraHistory.record({
               ...parsed,
               preset: this.activeCameraPreset,
@@ -3116,6 +3226,7 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs:camera-interact-start') {
       this.cancelCameraFlyTo();
+      this.clearHistoryEchoSuppression();
       this.interactiveDpr.beginDrag();
     } else if (msg.type === 'cgs:camera-interact-end') {
       this.interactiveDpr.endDrag();
@@ -3242,6 +3353,7 @@ export class Viewport3D {
 
   setCameraPreset(preset: CameraPreset): void {
     this.cancelCameraFlyTo();
+    this.clearHistoryEchoSuppression();
     this.syncActivePresetUI(preset);
     if (!this.iframeReady) {
       this.pendingCameraPreset = preset;
@@ -3283,7 +3395,12 @@ export class Viewport3D {
     const startPose = this.lastKnownCameraPose;
 
     const applyFrame = (frame: ViewportCameraState, isFinal: boolean): void => {
-      this.suppressNextHistoryRecord = !recordHistory || !isFinal;
+      if (!recordHistory || !isFinal) {
+        this.historySuppressUntilMs = Date.now() + 250;
+        this.historySuppressedTargetPose = { ...cleanTarget };
+      } else {
+        this.clearHistoryEchoSuppression();
+      }
       this.applyCameraPose(frame);
       if (isFinal && recordHistory) {
         this.cameraHistory.record({ ...frame, preset: this.activeCameraPreset });
@@ -3982,13 +4099,14 @@ export class Viewport3D {
       setElementCursor(this.el, resolve3DCursor({}));
       lockGlobalCursor(null);
     }
+    this.detachIframeInteractionBridge();
     this.cancelCameraFlyTo();
     this.interactiveDpr.dispose();
     if (this.el.dataset.interactiveDpr !== undefined) {
       delete this.el.dataset.interactiveDpr;
     }
     this.cameraHistory.clear();
-    this.suppressNextHistoryRecord = false;
+    this.clearHistoryEchoSuppression();
     this.undoBtnEl = null;
     this.redoBtnEl = null;
     this.pendingSubsetMask = null;
