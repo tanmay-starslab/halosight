@@ -1239,10 +1239,28 @@ pub mod status_cache {
         let force_refresh = refresh_flag || nocache_flag;
         let cache_epoch = state.status_probe_cache.epoch();
         let fingerprint = StatusEnvFingerprint::capture(&state);
+        let mut inm_headers = HeaderMap::new();
+        for val in req.headers().get_all(header::IF_NONE_MATCH) {
+            inm_headers.append(header::IF_NONE_MATCH, val.clone());
+        }
 
         if !force_refresh {
             if let Some((body, mut headers)) = state.status_probe_cache.get(&path_key, &fingerprint) {
+                let etag = headers
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::compute_sha256_etag(&body));
+                if crate::if_none_match_matches(&inm_headers, &etag) {
+                    return crate::not_modified_response(&etag, "private, no-cache");
+                }
                 headers.insert(X_CGS_CACHE_HEADER, HeaderValue::from_static("HIT"));
+                headers
+                    .entry(header::CACHE_CONTROL)
+                    .or_insert_with(|| HeaderValue::from_static("private, no-cache"));
+                if let Ok(val) = HeaderValue::from_str(&etag) {
+                    headers.insert(header::ETAG, val);
+                }
                 let mut resp = Response::new(Body::from(body));
                 *resp.status_mut() = StatusCode::OK;
                 *resp.headers_mut() = headers;
@@ -1288,6 +1306,19 @@ pub mod status_cache {
         let (mut parts, body) = resp.into_parts();
         match axum::body::to_bytes(body, MAX_CACHED_STATUS_BODY_BYTES).await {
             Ok(bytes) => {
+                let etag = parts
+                    .headers
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::compute_sha256_etag(&bytes));
+                parts
+                    .headers
+                    .entry(header::CACHE_CONTROL)
+                    .or_insert_with(|| HeaderValue::from_static("private, no-cache"));
+                if let Ok(val) = HeaderValue::from_str(&etag) {
+                    parts.headers.insert(header::ETAG, val);
+                }
                 // Only populate the cache if neither an env mutation nor an explicit
                 // invalidation (`invalidate_status_probe_caches`) raced with the in-flight probe.
                 if state.envs.generation() == fingerprint.env_gen {
@@ -1301,6 +1332,9 @@ pub mod status_cache {
                         cached_headers,
                         fingerprint,
                     );
+                }
+                if crate::if_none_match_matches(&inm_headers, &etag) {
+                    return crate::not_modified_response(&etag, "private, no-cache");
                 }
                 parts
                     .headers
@@ -1818,6 +1852,111 @@ pub mod status_cache {
                 .unwrap();
             assert_eq!(r5.status(), StatusCode::OK);
             assert_eq!(r5.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "MISS");
+        }
+
+        #[tokio::test]
+        async fn test_status_probe_cache_etag_304() {
+            let tmp = crate::test_temp::TestTempDir::new("cgs-status-probe-etag-304");
+            let state = AppState::new("ui/dist", tmp.path());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&calls);
+
+            let app = Router::new()
+                .route(
+                    "/api/toolkits/testkit/status",
+                    get(move || {
+                        let c = Arc::clone(&calls_clone);
+                        async move {
+                            let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                            Json(serde_json::json!({ "ok": true, "probe_call": n }))
+                        }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    status_probe_cache_middleware,
+                ));
+
+            // 1. Cold GET -> 200 OK, MISS, ETag, Cache-Control
+            let r1 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/testkit/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK);
+            assert_eq!(r1.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "MISS");
+            let etag = r1
+                .headers()
+                .get(header::ETAG)
+                .expect("status middleware must emit ETag")
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                r1.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, no-cache"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // 2. Warm GET with matching If-None-Match -> 304 Not Modified, empty body, HIT, no extra probe
+            let r2 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/testkit/status")
+                        .header(header::IF_NONE_MATCH, &etag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(r2.headers().get(header::ETAG).unwrap(), etag.as_str());
+            assert_eq!(r2.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "HIT");
+            let b2 = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(b2.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // 3. Warm GET with weak comma-separated If-None-Match -> 304 Not Modified
+            let r3 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/testkit/status")
+                        .header(header::IF_NONE_MATCH, format!("\"other\", W/{etag}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // 4. Warm GET with mismatched If-None-Match -> 200 OK with full body, HIT
+            let r4 = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/testkit/status")
+                        .header(header::IF_NONE_MATCH, "\"stale\"")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r4.status(), StatusCode::OK);
+            assert_eq!(r4.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "HIT");
+            let b4 = axum::body::to_bytes(r4.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(!b4.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
     }
 }

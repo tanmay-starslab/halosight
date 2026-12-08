@@ -998,3 +998,173 @@ fn test_cli_remote_gzip_and_cache_header_observability() {
         .starts_with("GET /api/toolkits/pyigm/status?refresh=true HTTP/"));
     assert!(seen[4].0.starts_with("GET /api/health HTTP/"));
 }
+
+#[test]
+fn hosted_raycast_b_list_sweep_e2e_mock_server_json_csv_and_validation() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. CLI rejects conflicting flags and negative --b-list values
+    let conflict = Command::new(cgs_bin())
+        .args(["raycast", "hosted", "--b-list", "15,30", "--b-kpc", "20"])
+        .output()
+        .expect("run conflicting flags");
+    assert!(
+        !conflict.status.success(),
+        "expected non-zero exit for --b-list + --b-kpc conflict"
+    );
+
+    let negative = Command::new(cgs_bin())
+        .args(["raycast", "hosted", "--b-list", "15,-5"])
+        .output()
+        .expect("run negative b-list");
+    assert!(
+        !negative.status.success(),
+        "expected non-zero exit for negative --b-list entry"
+    );
+
+    // 2. End-to-end loopback mock server sweep returning gzip 200 OK + 404 HostedRayCastUnavailable
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let base_url = format!("http://{addr}");
+
+    let server = std::thread::spawn(move || {
+        let mut request_count = 0usize;
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).expect("read hdr");
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdr_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let content_len: usize = hdr_text
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).expect("read body");
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            assert!(
+                hdr_text.lines().any(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.starts_with("accept-encoding:") && lower.contains("gzip")
+                }),
+                "expected Accept-Encoding: gzip"
+            );
+            request_count += 1;
+
+            let (status_line, payload) = if idx == 0 {
+                (
+                    "HTTP/1.1 200 OK",
+                    serde_json::json!({
+                        "available": true,
+                        "source": "hosted_option_b",
+                        "object_id": "cgm-488530",
+                        "cache_status": "disk_hit",
+                        "oracle_proxied": false,
+                        "num_cells_intersected": 28,
+                        "total_nh_cm2": 1.0e19,
+                        "total_ms": 2.4,
+                        "spectra": [
+                            {
+                                "label": "HI 1216",
+                                "log10_n_cm2": 17.50,
+                                "kinematics": { "ew_ma": 320.5, "v_centroid_kms": 4.0, "dv90_kms": 55.0 }
+                            }
+                        ]
+                    }),
+                )
+            } else {
+                (
+                    "HTTP/1.1 404 Not Found",
+                    serde_json::json!({
+                        "available": false,
+                        "source": "hosted_option_b_unavailable",
+                        "object_id": "cgm-488530",
+                        "fallback_reason": "No CGS1 bundle for second ray",
+                        "error": "HostedRayCastUnavailable"
+                    }),
+                )
+            };
+
+            let raw_json = serde_json::to_vec(&payload).expect("serialize");
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw_json).expect("gzip write");
+            let gz = enc.finish().expect("gzip finish");
+
+            let resp_head = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nx-cgs-cache: HIT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz.len()
+            );
+            stream.write_all(resp_head.as_bytes()).expect("write hdr");
+            stream.write_all(&gz).expect("write body");
+        }
+        request_count
+    });
+
+    let csv_out = std::env::temp_dir().join(format!(
+        "cgs-cli-int-b-sweep-{}-{}.csv",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+
+    let out = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--b-list",
+            "15,60",
+            "--csv-out",
+            csv_out.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run cgs raycast hosted --b-list");
+
+    assert!(
+        out.status.success(),
+        "cgs raycast hosted --b-list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let arr: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse sweep JSON array");
+    let rows = arr.as_array().expect("JSON array output");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["b_kpc"], 15.0);
+    assert_eq!(rows[0]["status"], "ok");
+    assert_eq!(rows[0]["provenance"], "hosted_option_b/disk_hit");
+    assert_eq!(rows[0]["ions"][0]["log10_n_cm2"], 17.5);
+    assert_eq!(rows[1]["b_kpc"], 60.0);
+    assert_eq!(rows[1]["status"], "unavailable");
+    assert_eq!(rows[1]["http_status"], 404);
+
+    let csv_body = std::fs::read_to_string(&csv_out).expect("read csv output");
+    let csv_lines: Vec<&str> = csv_body.lines().collect();
+    assert_eq!(csv_lines.len(), 3);
+    assert!(csv_lines[0].contains("HI_1216_log10_n_cm2,HI_1216_ew_ma"));
+    assert!(csv_lines[1].starts_with("15.000,cgm-488530,ok,hosted_option_b/disk_hit"));
+    assert!(csv_lines[2].starts_with("60.000,cgm-488530,unavailable,hosted_option_b_unavailable"));
+    let _ = std::fs::remove_file(&csv_out);
+
+    assert_eq!(server.join().expect("join mock"), 2);
+}
