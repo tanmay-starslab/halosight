@@ -153,7 +153,7 @@ def ccm89_a_lambda_over_a_v(wavelength_a: float, *, r_v: float = CCM89_RV_DEFAUL
 
     if x < 1.1:
         # Infrared: 0.3 <= x < 1.1 um^-1 (Eqs. 2a, 2b)
-        x161 = x**1.61
+        x161 = math.pow(x, 1.61)
         a_x = 0.574 * x161
         b_x = -0.527 * x161
     elif x <= 3.3:
@@ -288,7 +288,7 @@ def attenuate_flux(flux: float, a_lambda_mag: float) -> float:
     """
     f_val = _require_finite_float(flux, "flux")
     a_mag = _validate_non_negative(a_lambda_mag, "a_lambda_mag")
-    return f_val * (10.0 ** (-0.4 * a_mag))
+    return f_val * math.pow(10.0, -0.4 * a_mag)
 
 
 def deredden_flux(flux: float, a_lambda_mag: float) -> float:
@@ -321,7 +321,7 @@ def deredden_flux(flux: float, a_lambda_mag: float) -> float:
     f_val = _require_finite_float(flux, "flux")
     a_mag = _validate_non_negative(a_lambda_mag, "a_lambda_mag")
     try:
-        factor = 10.0 ** (0.4 * a_mag)
+        factor = math.pow(10.0, 0.4 * a_mag)
     except OverflowError as exc:
         raise ValueError(f"a_lambda_mag={a_mag!r} overflows float64 dereddening factor") from exc
     out = f_val * factor
