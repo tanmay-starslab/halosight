@@ -11,6 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type TransientsTabId = 'lightcurves' | 'kilonova' | 'tde' | 'snr';
 export type TransientKindId = 'sn_ia' | 'sn_iip' | 'sn_ibc' | 'kilonova' | 'tde';
 
@@ -450,7 +451,7 @@ export class TransientsModal {
           <div class="trn-header-controls">
             <label class="trn-preset-wrap" data-tip-title="Transient Channel Preset" data-tip="Switch between Type Ia Arnett, Type II-P Popov plateau, Stripped SN Ib/c, AT2017gfo r-process kilonova, and SMBH TDE.">
               <span class="trn-ctrl-label">Transient</span>
-              <select class="trn-select" data-slot="kind-select" aria-label="Transient Channel Preset">
+              <select class="trn-select" data-cursor="pointer" data-slot="kind-select" aria-label="Transient Channel Preset">
                 <option value="sn_ia">SN Ia (Arnett 56Ni, z = 0.05)</option>
                 <option value="sn_iip">SN II-P Plateau (Popov 1993)</option>
                 <option value="sn_ibc">Stripped SN Ib/c (Core-Collapse)</option>
@@ -458,32 +459,32 @@ export class TransientsModal {
                 <option value="tde">SMBH TDE (ASASSN-14li-like)</option>
               </select>
             </label>
-            <button type="button" class="trn-btn" data-action="export-csv" data-tip-title="Export Light Curve CSV" data-tip="Download multiband ugrizy + Ks AB magnitudes and bolometric evolution as CSV.">CSV</button>
-            <button type="button" class="trn-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of SN, kilonova, TDE, and SNR momentum parameters.">ApJ TeX</button>
-            <button type="button" class="trn-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download ADS BibTeX citations (Arnett 1982, Popov 1993, Metzger 2019, Hills 1975, Kim & Ostriker 2015).">BibTeX</button>
-            <button type="button" class="trn-close-btn" data-action="close" aria-label="Close Transients Studio">
+            <button type="button" class="trn-btn" data-cursor="pointer" data-action="export-csv" data-tip-title="Export Light Curve CSV" data-tip="Download multiband ugrizy + Ks AB magnitudes and bolometric evolution as CSV.">CSV</button>
+            <button type="button" class="trn-btn" data-cursor="pointer" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of SN, kilonova, TDE, and SNR momentum parameters.">ApJ TeX</button>
+            <button type="button" class="trn-btn" data-cursor="pointer" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download ADS BibTeX citations (Arnett 1982, Popov 1993, Metzger 2019, Hills 1975, Kim & Ostriker 2015).">BibTeX</button>
+            <button type="button" class="trn-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Transients Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="trn-tabs" role="tablist" aria-label="Time-Domain Multi-Messenger Views">
-          <button type="button" class="trn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="lightcurves"
+          <button type="button" class="trn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-cursor="pointer" data-tab="lightcurves"
             data-tip-title="Multiband ugrizy Light Curves"
             data-tip="Arnett (1982) and Popov (1993) SN, kilonova, and TDE ugrizy AB light curves against Rubin LSST and ZTF 5-sigma depths.">
             ${formatMathHtml('1. Multiband $ugrizy$ Light Curves (SN / Kilonova / TDE)')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="kilonova"
+          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="kilonova"
             data-tip-title="AT2017gfo / GW170817 Kilonova Lab"
             data-tip="Metzger (2019) blue + red lanthanide two-component r-process kilonova compared against digitized AT2017gfo photometry at 40 Mpc.">
             ${formatMathHtml('2. AT2017gfo / GW170817 $r$-Process Kilonova Lab')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tde"
+          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="tde"
             data-tip-title="TDE Fallback & Hills Mass Plane"
             data-tip="Exact tidal radius vs. Schwarzschild/Kerr capture Hills mass and t⁻⁵/³ fallback luminosity against Eddington limit.">
             ${formatMathHtml('3. TDE Fallback & Hills Mass Plane')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="snr"
+          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="snr"
             data-tip-title="Sedov-Taylor / Snowplow SNR ISM Feedback"
             data-tip="Free expansion, Sedov-Taylor t^(2/5), shell cooling t_sf, and Kim & Ostriker (2015) terminal radial momentum from active snapshot ISM.">
             ${formatMathHtml('4. Sedov-Taylor / Snowplow SNR ISM Feedback')}
@@ -499,7 +500,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Redshift $z$')}</span>
                 <span class="mono" data-val="z">0.050</span>
               </div>
-              <input type="range" data-slider="z" min="0.001" max="1.20" step="0.0002" value="0.05" aria-label="Transient redshift z" />
+              <input type="range" data-cursor="pointer" data-slider="z" min="0.001" max="1.20" step="0.0002" value="0.05" aria-label="Transient redshift z" />
             </div>
 
             <div class="trn-slider-row">
@@ -507,7 +508,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Ejecta Mass $M_{\\rm ej}$ [$M_\\odot$]')}</span>
                 <span class="mono" data-val="mej">1.40</span>
               </div>
-              <input type="range" data-slider="mej" min="0.005" max="20.0" step="0.005" value="1.40" aria-label="Supernova ejecta mass" />
+              <input type="range" data-cursor="pointer" data-slider="mej" min="0.005" max="20.0" step="0.005" value="1.40" aria-label="Supernova ejecta mass" />
             </div>
 
             <div class="trn-slider-row">
@@ -515,7 +516,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Nickel Mass $M_{\\rm Ni}$ [$M_\\odot$]')}</span>
                 <span class="mono" data-val="mni">0.60</span>
               </div>
-              <input type="range" data-slider="mni" min="0.00" max="1.20" step="0.005" value="0.60" aria-label="Nickel-56 mass" />
+              <input type="range" data-cursor="pointer" data-slider="mni" min="0.00" max="1.20" step="0.005" value="0.60" aria-label="Nickel-56 mass" />
             </div>
 
             <div class="trn-slider-row">
@@ -523,7 +524,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Kinetic Energy $E_{51}$ [$10^{51}$ erg]')}</span>
                 <span class="mono" data-val="e51">1.00</span>
               </div>
-              <input type="range" data-slider="e51" min="0.001" max="5.00" step="0.001" value="1.00" aria-label="Explosion energy E51" />
+              <input type="range" data-cursor="pointer" data-slider="e51" min="0.001" max="5.00" step="0.001" value="1.00" aria-label="Explosion energy E51" />
             </div>
 
             <div class="trn-section-head">Kilonova (AT2017gfo) Ejecta</div>
@@ -533,7 +534,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Blue Ejecta $M_{\\rm blue}$ [$M_\\odot$]')}</span>
                 <span class="mono" data-val="mblue">0.020</span>
               </div>
-              <input type="range" data-slider="mblue" min="0.004" max="0.060" step="0.002" value="0.020" aria-label="Kilonova blue ejecta mass" />
+              <input type="range" data-cursor="pointer" data-slider="mblue" min="0.004" max="0.060" step="0.002" value="0.020" aria-label="Kilonova blue ejecta mass" />
             </div>
 
             <div class="trn-slider-row">
@@ -541,7 +542,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Red Ejecta $M_{\\rm red}$ [$M_\\odot$]')}</span>
                 <span class="mono" data-val="mred">0.045</span>
               </div>
-              <input type="range" data-slider="mred" min="0.005" max="0.100" step="0.002" value="0.045" aria-label="Kilonova red ejecta mass" />
+              <input type="range" data-cursor="pointer" data-slider="mred" min="0.005" max="0.100" step="0.002" value="0.045" aria-label="Kilonova red ejecta mass" />
             </div>
 
             <div class="trn-slider-row">
@@ -549,7 +550,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Lanthanide $\\kappa_{\\rm red}$ [cm$^2$ g$^{-1}$]')}</span>
                 <span class="mono" data-val="kred">10.0</span>
               </div>
-              <input type="range" data-slider="kred" min="2.0" max="20.0" step="0.5" value="10.0" aria-label="Kilonova red opacity" />
+              <input type="range" data-cursor="pointer" data-slider="kred" min="2.0" max="20.0" step="0.5" value="10.0" aria-label="Kilonova red opacity" />
             </div>
 
             <div class="trn-section-head">TDE SMBH &amp; SNR Host ISM</div>
@@ -559,7 +560,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('$\\log_{10}(M_{\\rm BH}/M_\\odot)$')}</span>
                 <span class="mono" data-val="logmbh">6.40</span>
               </div>
-              <input type="range" data-slider="logmbh" min="5.0" max="9.0" step="0.05" value="6.40" aria-label="SMBH mass for TDE" />
+              <input type="range" data-cursor="pointer" data-slider="logmbh" min="5.0" max="9.0" step="0.05" value="6.40" aria-label="SMBH mass for TDE" />
             </div>
 
             <div class="trn-slider-row">
@@ -567,7 +568,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Kerr Spin $a_\\star$ (TDE Hills)')}</span>
                 <span class="mono" data-val="spin">0.50</span>
               </div>
-              <input type="range" data-slider="spin" min="0.00" max="0.99" step="0.01" value="0.50" aria-label="SMBH Kerr spin" />
+              <input type="range" data-cursor="pointer" data-slider="spin" min="0.00" max="0.99" step="0.01" value="0.50" aria-label="SMBH Kerr spin" />
             </div>
 
             <div class="trn-slider-row">
@@ -575,20 +576,20 @@ export class TransientsModal {
                 <span>${formatMathHtml('ISM $\\log_{10}(n_H)$ [cm$^{-3}$]')}</span>
                 <span class="mono" data-val="lognh">0.00</span>
               </div>
-              <input type="range" data-slider="lognh" min="-3.0" max="3.0" step="0.10" value="0.00" aria-label="Ambient ISM log density" />
+              <input type="range" data-cursor="pointer" data-slider="lognh" min="-3.0" max="3.0" step="0.10" value="0.00" aria-label="Ambient ISM log density" />
             </div>
 
             <div class="trn-toggles">
-              <label class="trn-check">
-                <input type="checkbox" data-toggle="depths" checked />
+              <label class="trn-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" data-toggle="depths" checked />
                 <span>${formatMathHtml('Rubin LSST & ZTF 5$\\sigma$ Depths')}</span>
               </label>
-              <label class="trn-check">
-                <input type="checkbox" data-toggle="obs2017" checked />
+              <label class="trn-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" data-toggle="obs2017" checked />
                 <span>AT2017gfo / GW170817 Photometry</span>
               </label>
-              <label class="trn-check">
-                <input type="checkbox" data-toggle="snap-ism" checked />
+              <label class="trn-check" data-cursor="pointer">
+                <input type="checkbox" data-cursor="pointer" data-toggle="snap-ism" checked />
                 <span>${formatMathHtml('Sync SNR $n_H, Z$ from Snapshot')}</span>
               </label>
             </div>
@@ -612,7 +613,7 @@ export class TransientsModal {
                   <span class="trn-badge mono" data-slot="lc-badge">LSST r-band</span>
                 </div>
                 <div class="trn-canvas-wrap trn-hero-wrap">
-                  <canvas role="img" class="trn-canvas" data-canvas="lc-mag" aria-label="Transients light curve mag plot"></canvas>
+                  <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="lc-mag" aria-label="Transients light curve mag plot"></canvas>
                 </div>
               </div>
               <div class="trn-grid-2">
@@ -622,7 +623,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="bol-badge">Arnett Rule</span>
                   </div>
                   <div class="trn-canvas-wrap trn-sub-wrap">
-                    <canvas role="img" class="trn-canvas" data-canvas="lc-bol" aria-label="Transients light curve bol plot"></canvas>
+                    <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="lc-bol" aria-label="Transients light curve bol plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-table-card">
@@ -655,7 +656,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="kn-chi2-badge">chi2 --</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas role="img" class="trn-canvas" data-canvas="kn-fit" aria-label="Transients kn fit plot"></canvas>
+                    <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="kn-fit" aria-label="Transients kn fit plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-canvas-card">
@@ -664,7 +665,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="kn-color-badge">g - Ks</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas role="img" class="trn-canvas" data-canvas="kn-color" aria-label="Transients kn color plot"></canvas>
+                    <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="kn-color" aria-label="Transients kn color plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -696,7 +697,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="tde-hills-badge">Disruptable</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas role="img" class="trn-canvas" data-canvas="tde-hills" aria-label="Transients tde hills plot"></canvas>
+                    <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="tde-hills" aria-label="Transients tde hills plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-canvas-card">
@@ -705,7 +706,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="tde-edd-badge">Eddington</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas role="img" class="trn-canvas" data-canvas="tde-fallback" aria-label="Transients tde fallback plot"></canvas>
+                    <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="tde-fallback" aria-label="Transients tde fallback plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -737,7 +738,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="snr-phase-badge">t_sf --</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas role="img" class="trn-canvas" data-canvas="snr-radius" aria-label="Transients snr radius plot"></canvas>
+                    <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="snr-radius" aria-label="Transients snr radius plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-canvas-card">
@@ -746,7 +747,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="snr-snap-badge">ISM</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas role="img" class="trn-canvas" data-canvas="snr-momentum" aria-label="Transients snr momentum plot"></canvas>
+                    <canvas role="img" class="trn-canvas" data-cursor="crosshair" data-canvas="snr-momentum" aria-label="Transients snr momentum plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -789,6 +790,38 @@ export class TransientsModal {
     this.tdeFallbackCanvas = this.el.querySelector('[data-canvas="tde-fallback"]')!;
     this.snrRadiusCanvas = this.el.querySelector('[data-canvas="snr-radius"]')!;
     this.snrMomentumCanvas = this.el.querySelector('[data-canvas="snr-momentum"]')!;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading transient KPI diagnostics',
+      cards: [{ titleWidth: 42, lineWidths: [82, 60], compact: true }],
+    })}</div>`;
+    this.lcTableBodyEl.innerHTML = `<tr><td colspan="3">${renderSkeletonLines({
+      label: 'Loading survey detectability diagnostics',
+      widths: [58, 84, 70],
+      includeTitle: true,
+      compact: true,
+    })}</td></tr>`;
+    this.knTableBodyEl.innerHTML = `<tr><td colspan="6">${renderSkeletonLines({
+      label: 'Loading AT2017gfo kilonova ejecta diagnostics',
+      widths: [52, 86, 68],
+      includeTitle: true,
+      compact: true,
+    })}</td></tr>`;
+    this.tdeTableBodyEl.innerHTML = `<tr><td colspan="6">${renderSkeletonLines({
+      label: 'Loading TDE observational benchmarks',
+      widths: [56, 82, 64],
+      includeTitle: true,
+      compact: true,
+    })}</td></tr>`;
+    this.snrTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonLines({
+      label: 'Loading Sedov-Taylor SNR feedback diagnostics',
+      widths: [60, 80, 66],
+      includeTitle: true,
+      compact: true,
+    })}</td></tr>`;
   }
 
   private bindEvents(): void {
@@ -982,6 +1015,9 @@ export class TransientsModal {
     const seq = ++this.reqSeq;
     this.loading = true;
     this.statusEl.textContent = 'Computing...';
+    if (!this.lcData || !this.snrData) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const reqs: Promise<Response>[] = [
@@ -1034,6 +1070,13 @@ export class TransientsModal {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
       this.statusEl.textContent = 'Error';
+      if (!this.lcData || !this.snrData) {
+        this.kpiStripEl.innerHTML = '';
+        this.lcTableBodyEl.innerHTML = `<tr><td colspan="3">Transient synthesis unavailable.</td></tr>`;
+        this.knTableBodyEl.innerHTML = `<tr><td colspan="6">Kilonova diagnostics unavailable.</td></tr>`;
+        this.tdeTableBodyEl.innerHTML = `<tr><td colspan="6">TDE benchmarks unavailable.</td></tr>`;
+        this.snrTableBodyEl.innerHTML = `<tr><td colspan="5">SNR feedback diagnostics unavailable.</td></tr>`;
+      }
       this.opts.onNotify?.('Transients Studio computation failed', String(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
