@@ -103,7 +103,7 @@ SARAZIN88_PROTON_MFP_REF_KPC: float = 23.0
 #: Spitzer (1962) / Sarazin (1988) electron-proton equilibration time at T_e = 10^8 K, n_e = 10^-3 cm^-3 [Myr].
 SPITZER62_TEP_REF_MYR: float = 630.0
 
-#: Spitzer (1962) / Braginskii (1965) / Sarazin (1988) ion dynamic viscosity at T = 10^8 K, ln Lambda = 40 [g cm^-1 s^-1].
+#: Spitzer (1962) / Braginskii (1965) / Sarazin (1988) ion viscosity at T = 10^8 K, ln Lambda = 40 [g cm^-1 s^-1].
 SPITZER62_VISCOSITY_REF_CGS: float = 5500.0
 
 #: Precomputed Debye-length prefactor sqrt(k_B / (4 * pi * e^2)) [cm K^-1/2 cm^-3/2].
