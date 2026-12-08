@@ -1483,7 +1483,14 @@ export class TimeSeriesStudioModal {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
+      if (!this.activeFrame) {
+        if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
+        this.readoutStrip.innerHTML =
+          '<span class="ts-readout-item">Sequence telemetry unavailable.</span>';
+      }
+      if (!this.manifest) {
+        this.ticksWrap.innerHTML = '';
+      }
       this.statusPill.textContent = `Error: ${msg}`;
       this.options.onNotify?.('Failed to open time-series sequence', msg);
     } finally {
@@ -1536,7 +1543,11 @@ export class TimeSeriesStudioModal {
         return null;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      if (!this.activeFrame && this.viewportSkeleton) this.viewportSkeleton.hidden = true;
+      if (!this.activeFrame) {
+        if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
+        this.readoutStrip.innerHTML =
+          '<span class="ts-readout-item">Epoch telemetry unavailable.</span>';
+      }
       this.statusPill.textContent = `Frame error: ${msg}`;
       return null;
     } finally {

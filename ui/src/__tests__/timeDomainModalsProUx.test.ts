@@ -40,6 +40,10 @@ describe('Wave 172E Time-Domain & Exoplanet Modals Pro-Studio UX', () => {
     assert.match(src, /min-width:\s*24px;/);
     assert.match(src, /\[data-theme='light'\] \.ts-viewport-skeleton/);
     assert.match(src, /@media \(prefers-reduced-motion: reduce\)/);
+
+    // Terminal failure paths clear readout & epoch skeletons instead of leaving aria-busy stuck
+    assert.match(src, /Sequence telemetry unavailable\./);
+    assert.match(src, /Epoch telemetry unavailable\./);
   });
 
   it('wires cold shimmer skeletons and semantic cursors in TransientsModal', () => {
@@ -104,6 +108,9 @@ describe('Wave 172E Time-Domain & Exoplanet Modals Pro-Studio UX', () => {
     }
     assert.match(src, /class="exospec-chip [^"]*" data-cursor="pointer"/);
     assert.match(src, /class="exospec-bench-click [^"]*" data-cursor="pointer"/);
+
+    // Independent settlement prevents partial failures from stranding skeletons
+    assert.match(src, /Promise\.allSettled\(\[analyzePromise, benchPromise\]\)/);
   });
 
   it('wires cold shimmer skeletons, replaces raw Loading citations text, and adds semantic cursors in HabitabilityEbmModal', () => {

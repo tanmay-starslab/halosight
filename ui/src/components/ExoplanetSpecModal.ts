@@ -1009,54 +1009,53 @@ export class ExoplanetSpecModal {
       this.renderColdSkeletons();
     }
     try {
-      const tasks: Promise<void>[] = [];
-      tasks.push(
-        fetch(`${API_BASE}/api/exoplanet/analyze`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: ctrl.signal,
-          body: JSON.stringify(this.buildRequestPayload()),
-        }).then(async (r) => {
-          if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const json = (await r.json()) as ExoplanetSpecResult;
-          if (!ctrl.signal.aborted && seq === this.reqSeq) this.data = json;
-        }),
-      );
+      const needBenchmarks = loadBenchmarks || !this.benchmarks;
+      const analyzePromise = fetch(`${API_BASE}/api/exoplanet/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify(this.buildRequestPayload()),
+      }).then(async (r) => {
+        if (ctrl.signal.aborted || seq !== this.reqSeq) return null;
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return (await r.json()) as ExoplanetSpecResult;
+      });
 
-      if (loadBenchmarks || !this.benchmarks) {
-        tasks.push(
-          fetch(`${API_BASE}/api/exoplanet/benchmarks`, { signal: ctrl.signal }).then(async (r) => {
-            if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const benchPromise = needBenchmarks
+        ? fetch(`${API_BASE}/api/exoplanet/benchmarks`, { signal: ctrl.signal }).then(async (r) => {
+            if (ctrl.signal.aborted || seq !== this.reqSeq) return null;
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            const bench = (await r.json()) as ExoplanetBenchmarksBundle;
-            if (!ctrl.signal.aborted && seq === this.reqSeq) this.benchmarks = bench;
-          }),
-        );
-      }
+            return (await r.json()) as ExoplanetBenchmarksBundle;
+          })
+        : Promise.resolve(this.benchmarks);
 
-      await Promise.all(tasks);
+      const [analyzeRes, benchRes] = await Promise.allSettled([analyzePromise, benchPromise]);
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
 
-      if (this.data) {
+      if (benchRes.status === 'fulfilled' && benchRes.value) {
+        this.benchmarks = benchRes.value;
+        this.renderBenchmarksTable();
+      } else if (benchRes.status === 'rejected' && !this.benchmarks) {
+        this.benchTableBodyEl.innerHTML = `<tr><td colspan="6">JWST benchmarks unavailable.</td></tr>`;
+      }
+
+      if (analyzeRes.status === 'fulfilled' && analyzeRes.value) {
+        this.data = analyzeRes.value;
         const shortName = this.data.preset_name.split('(')[0].trim();
         this.statusEl.textContent = `${shortName} | ${this.data.elapsed_ms.toFixed(1)} ms`;
         this.renderKpis(this.data);
         this.renderSpeciesTable(this.data);
         this.renderSpeciesChipBar(this.data);
-        this.renderBenchmarksTable();
+        if (this.benchmarks) this.renderBenchmarksTable();
         this.redrawActiveTab();
-      }
-    } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = `Error: ${msg}`;
-      if (!this.data) {
-        this.kpiStripEl.innerHTML = '';
-        this.speciesTableBodyEl.innerHTML = `<tr><td colspan="8">Radiative transfer spectrum unavailable.</td></tr>`;
-        this.speciesChipBarEl.innerHTML = '';
-        if (!this.benchmarks) {
-          this.benchTableBodyEl.innerHTML = `<tr><td colspan="6">JWST benchmarks unavailable.</td></tr>`;
+      } else if (analyzeRes.status === 'rejected') {
+        const err = analyzeRes.reason;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.statusEl.textContent = `Error: ${msg}`;
+        if (!this.data) {
+          this.kpiStripEl.innerHTML = '';
+          this.speciesTableBodyEl.innerHTML = `<tr><td colspan="8">Radiative transfer spectrum unavailable.</td></tr>`;
+          this.speciesChipBarEl.innerHTML = '';
         }
       }
     } finally {
