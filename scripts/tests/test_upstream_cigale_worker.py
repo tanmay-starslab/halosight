@@ -255,3 +255,30 @@ def test_extract_cigale_outputs_separates_savefluxes_metrics_from_photometry(
     bands = {p["band"] for p in photometry}
     assert bands == {"galex.FUV", "sdss.gp"}
 
+
+def test_patch_cigale_ini_neutralizes_parameters_file_and_mixed_case_data_file() -> None:
+    """Cycle 4 security: user-supplied pcigale.ini must not read arbitrary host files via parameters_file or DATA_FILE."""
+    mod = _load_worker()
+    hostile_ini = (
+        "DATA_FILE = /etc/shadow\n"
+        "Parameters_File = /etc/passwd\n"
+        "CORES = 64\n"
+        "analysis_method = pdf_analysis\n"
+        "[[redshifting]]\n"
+        "  redshift = 0.2\n"
+    )
+    patched, method = mod._patch_cigale_ini(
+        hostile_ini,
+        has_observations=False,
+        obs_bands=[],
+        redshift=0.25,
+    )
+    assert method == "savefluxes"
+    assert "/etc/shadow" not in patched
+    assert "/etc/passwd" not in patched
+    assert "data_file =" in patched
+    assert "parameters_file =" in patched
+    assert "cores = 1" in patched
+    assert "redshift = 0.250000" in patched
+
+
