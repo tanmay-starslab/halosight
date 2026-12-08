@@ -256,6 +256,7 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       'core:event:allow-unlisten',
       { identifier: 'opener:allow-open-url', allow: [{ url: 'https://*' }] },
       'allow-get-embedded-server-config',
+      'allow-take-pending-open-files',
       'allow-desktop-update-check',
       'allow-desktop-update-install',
       'allow-start-openrouter-oauth-listener',
@@ -278,6 +279,19 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     // The launch token comes from the OS CSPRNG on every platform, never from a hash of pid and time.
     assert.match(mainRs, /getrandom::fill\(&mut bytes\)/);
     assert.doesNotMatch(mainRs, /RandomState|\/dev\/urandom/);
+  });
+
+  it('src-tauri/tauri.conf.json declares OS file-open associations for .fits, .hdf5, .h5, and .cgs1', () => {
+    const tauriDir = resolve(process.cwd(), '..', 'src-tauri');
+    const conf = JSON.parse(readFileSync(join(tauriDir, 'tauri.conf.json'), 'utf8')) as {
+      bundle?: { fileAssociations?: Array<{ ext: string[]; mimeType?: string; role?: string }> };
+    };
+    const assocs = conf.bundle?.fileAssociations ?? [];
+    assert.ok(assocs.length >= 3, 'expected fileAssociations for FITS, HDF5, and CGS1');
+    const exts = new Set(assocs.flatMap((a) => a.ext.map((e) => e.toLowerCase())));
+    for (const required of ['fits', 'hdf5', 'h5', 'cgs1']) {
+      assert.ok(exts.has(required), `missing file association for .${required}`);
+    }
   });
 
   it('externalHttpsUrl sends only absolute https links outside the app to the system browser', () => {

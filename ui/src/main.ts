@@ -264,6 +264,9 @@ interface TauriEventLike<T = unknown> {
 }
 
 interface TauriGlobalLike {
+  core?: {
+    invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
   event?: {
     listen?: (
       eventName: string,
@@ -409,6 +412,34 @@ function installWindowHdf5DropOverlay(
       const paths = Array.isArray(ev.payload) ? (ev.payload as string[]) : [];
       void controller.handleNativePaths(paths);
     });
+    // OS file-open associations (.fits, .hdf5, .h5, .cgs1) from macOS RunEvent::Opened or CLI launch
+    bindTauri('cgs-open-file', (ev) => {
+      const paths = Array.isArray(ev.payload)
+        ? (ev.payload as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : [];
+      if (paths.length > 0) {
+        void controller.handleNativePaths(paths);
+      }
+    });
+  }
+
+  const tauriInvoke = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.core?.invoke;
+  if (
+    typeof tauriInvoke === 'function' &&
+    !isPopoutSearch(window.location.search) &&
+    !parseToolkitFromSearch(window.location.search)
+  ) {
+    void tauriInvoke<string[]>('take_pending_open_files')
+      .then((pending) => {
+        if (tauriBag.disposed || !Array.isArray(pending) || pending.length === 0) return;
+        const paths = pending.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+        if (paths.length > 0) {
+          void controller.handleNativePaths(paths);
+        }
+      })
+      .catch(() => {
+        // Ignore ACL or unavailable command errors in non-main / browser contexts
+      });
   }
 
   return () => {
@@ -5670,7 +5701,9 @@ function bootstrap(): () => void {
           .then(() => {
             const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
             if (late && store.get().activeObject.id !== late.id) {
-              store.selectObject(late);
+              workspaceRouter.runWithRemoteSyncSuppression(() => {
+                store.selectObject(late);
+              });
             }
           })
           .catch((err: unknown) => {
