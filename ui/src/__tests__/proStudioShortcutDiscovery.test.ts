@@ -247,4 +247,55 @@ describe('Pro-Studio Command Palette Discovery (Mod+K)', () => {
     h.clickRow('2D Maps: Toggle Colormap Invert (_r)');
     assert.deepEqual(switchedWorkspaces, ['fits']);
   });
+
+  it('reveals the Spectra pane when running Spectra or Analysis commands from full-width 3D (layoutMode === 3d)', () => {
+    const switchedWorkspaces: string[] = [];
+    mod.workspaceRouter.setActive('cgm');
+    mod.store.patch({ layoutMode: '3d' });
+    const h = openPalette({
+      onSelectWorkspace: (ws) => {
+        switchedWorkspaces.push(ws);
+        mod.workspaceRouter.setActive(ws);
+      },
+    });
+
+    h.search('spectra reset zoom');
+    h.clickRow('Spectra: Reset Zoom');
+    assert.deepEqual(switchedWorkspaces, ['spectra']);
+    assert.equal(mod.workspaceRouter.getActive(), 'spectra');
+  });
+
+  it('waits for lazily-mounted workspace controls before activating them', async () => {
+    mod.workspaceRouter.setActive('cgm');
+    let clicked = 0;
+    let mounted = false;
+    const origQuerySelector = (document as unknown as { querySelector?: unknown }).querySelector;
+    (document as unknown as { querySelector: (sel: string) => unknown }).querySelector = (sel: string) => {
+      if (mounted && sel === '[data-action="cmap-invert"]') {
+        return { disabled: false, click: () => { clicked += 1; } };
+      }
+      return null;
+    };
+    try {
+      const h = openPalette({
+        onSelectWorkspace: (ws) => {
+          mod.workspaceRouter.setActive(ws);
+          setTimeout(() => {
+            mounted = true;
+          }, 30);
+        },
+      });
+      h.search('2d maps colormap invert');
+      h.clickRow('2D Maps: Toggle Colormap Invert (_r)');
+      assert.equal(clicked, 0, 'button is not yet mounted synchronously');
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(clicked, 1, 'CommandPalette must activate lazily-mounted control once available');
+    } finally {
+      if (origQuerySelector === undefined) {
+        delete (document as unknown as { querySelector?: unknown }).querySelector;
+      } else {
+        (document as unknown as { querySelector?: unknown }).querySelector = origQuerySelector;
+      }
+    }
+  });
 });

@@ -421,6 +421,7 @@ export class CommandPalette {
   }
 
   dispose(): void {
+    this.clearPendingWorkspaceAction();
     this.focusTrap?.destroy();
     this.unsubStore?.();
     this.unsubStore = null;
@@ -592,17 +593,36 @@ export class CommandPalette {
     item.run();
   }
 
+  private pendingWorkspaceActionTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private clearPendingWorkspaceAction(): void {
+    if (this.pendingWorkspaceActionTimer !== null) {
+      clearTimeout(this.pendingWorkspaceActionTimer);
+      this.pendingWorkspaceActionTimer = null;
+    }
+  }
+
   private ensureWorkspaceActive(
     workspace: WorkspaceId,
     opts: { paneView?: 'spectra' | 'analysis' } = {},
   ): boolean {
     const activeWs = workspaceRouter.getActive();
-    const needsWorkspaceSwitch =
-      workspace === 'fits'
-        ? activeWs !== 'fits'
-        : workspace === 'cgm'
-          ? activeWs !== 'cgm'
-          : activeWs !== 'spectra' && activeWs !== 'cgm';
+    const effectiveLayout = resolveEffectiveSplitLayout(activeWs, store.get().layoutMode);
+    let needsWorkspaceSwitch = false;
+    if (workspace === 'fits') {
+      needsWorkspaceSwitch = activeWs !== 'fits';
+    } else if (workspace === 'cgm') {
+      needsWorkspaceSwitch = activeWs !== 'cgm';
+      if (!needsWorkspaceSwitch && effectiveLayout === 'spectra') {
+        store.patch({ layoutMode: 'split' });
+        needsWorkspaceSwitch = true;
+      }
+    } else {
+      // 'spectra' / Analysis requires the Spectra pane to be visible (not hidden by full-width 3D).
+      const spectraVisible =
+        activeWs === 'spectra' || (activeWs === 'cgm' && effectiveLayout !== '3d');
+      needsWorkspaceSwitch = !spectraVisible;
+    }
     if (needsWorkspaceSwitch) {
       if (this.extraActions.onSelectWorkspace) {
         this.extraActions.onSelectWorkspace(workspace);
@@ -623,24 +643,54 @@ export class CommandPalette {
     return needsWorkspaceSwitch || switchedTab;
   }
 
+  private waitForElementAndRun<T extends Element>(
+    selector: string,
+    switched: boolean,
+    onFound: (el: T) => void,
+    maxAttempts = 40,
+    intervalMs = 50,
+  ): void {
+    this.clearPendingWorkspaceAction();
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+
+    const tryRun = (remaining: number) => {
+      const el = document.querySelector<T>(selector);
+      if (el) {
+        this.pendingWorkspaceActionTimer = null;
+        onFound(el);
+        return;
+      }
+      if (remaining <= 0) {
+        this.pendingWorkspaceActionTimer = null;
+        return;
+      }
+      const timer = setTimeout(() => tryRun(remaining - 1), intervalMs);
+      if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      this.pendingWorkspaceActionTimer = timer;
+    };
+
+    if (!switched) {
+      tryRun(0);
+    } else if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => tryRun(maxAttempts));
+    } else {
+      tryRun(maxAttempts);
+    }
+  }
+
   private runWorkspaceButtonAction(
     workspace: WorkspaceId,
     selector: string,
     opts: { paneView?: 'spectra' | 'analysis' } = {},
   ): void {
     const switched = this.ensureWorkspaceActive(workspace, opts);
-    const trigger = () => {
-      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
-      const btn = document.querySelector<HTMLButtonElement>(selector);
-      if (btn && !btn.disabled) {
+    this.waitForElementAndRun<HTMLButtonElement>(selector, switched, (btn) => {
+      if (!btn.disabled) {
         btn.click();
       }
-    };
-    if (switched && typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(trigger);
-    } else {
-      trigger();
-    }
+    });
   }
 
   private focusWorkspacePane(
@@ -649,16 +699,9 @@ export class CommandPalette {
     opts: { paneView?: 'spectra' | 'analysis' } = {},
   ): void {
     const switched = this.ensureWorkspaceActive(workspace, opts);
-    const focusEl = () => {
-      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
-      const el = document.querySelector<HTMLElement>(selector);
-      el?.focus?.({ preventScroll: true });
-    };
-    if (switched && typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(focusEl);
-    } else {
-      focusEl();
-    }
+    this.waitForElementAndRun<HTMLElement>(selector, switched, (el) => {
+      el.focus?.({ preventScroll: true });
+    });
   }
 
   private rebuildCatalogItems(): void {
