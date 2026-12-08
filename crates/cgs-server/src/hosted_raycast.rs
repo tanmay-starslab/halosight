@@ -89,7 +89,7 @@ pub struct HostedRayCastRequest {
     #[serde(default)]
     pub snr: Option<f64>,
     #[serde(default)]
-    pub synthesis: SynthesisConfig,
+    pub synthesis: Option<SynthesisConfig>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -279,12 +279,16 @@ pub(crate) fn resolve_option_b_candidate_urls(
     Ok(out)
 }
 
-fn apply_instrument_shorthand(synth: &mut SynthesisConfig, instrument: Option<&str>) {
+fn apply_instrument_shorthand(
+    synth: &mut SynthesisConfig,
+    instrument: Option<&str>,
+    synthesis_was_omitted: bool,
+) {
     let Some(inst) = instrument.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
     let lower = inst.to_ascii_lowercase();
-    if synth.resolving_power.is_none() {
+    if synthesis_was_omitted || synth.resolving_power.is_none() {
         if lower.contains("cos") {
             synth.resolving_power = Some(18_000.0);
         } else if lower.contains("stis") {
@@ -297,7 +301,7 @@ fn apply_instrument_shorthand(synth: &mut SynthesisConfig, instrument: Option<&s
             synth.resolving_power = Some(140_000.0);
         }
     }
-    if synth.resolving_power_xray.is_none() {
+    if synthesis_was_omitted || synth.resolving_power_xray.is_none() {
         if lower.contains("xrism") || lower.contains("resolve") {
             synth.resolving_power_xray = Some(1_200.0);
         } else if lower.contains("athena") || lower.contains("x-ifu") || lower.contains("xifu") {
@@ -493,6 +497,15 @@ async fn load_or_fetch_hosted_bundle(
             }
         }
 
+        // Enforce strict cache-only behavior when `prefer_local: true`: never hit network on miss
+        if prefer_local {
+            let exists = tokio::fs::try_exists(&cache_path).await.unwrap_or(false);
+            if !exists {
+                last_err = format!("{url}: not in local SSD cache (prefer_local=true)");
+                continue;
+            }
+        }
+
         // Download or hit confined DiskCache
         let cache_header = match fetch_and_cache_to_disk_with_opts(
             state,
@@ -600,17 +613,20 @@ pub(crate) async fn hosted_raycast_handler(
     };
     let object_id = req.object_id.trim().to_string();
 
+    let synthesis_was_omitted = req.synthesis.is_none();
+    let mut synthesis = req.synthesis.clone().unwrap_or_default();
     if let Some(snr) = req.snr {
         if !snr.is_finite() || snr < 0.0 {
             return bad(format!("snr must be a finite non-negative number, got {snr}"));
         }
-        req.synthesis.snr = Some(snr);
+        synthesis.snr = Some(snr);
     }
-    apply_instrument_shorthand(&mut req.synthesis, req.instrument.as_deref());
-    if let Err(msg) = validate_synthesis_config(&req.synthesis) {
+    apply_instrument_shorthand(&mut synthesis, req.instrument.as_deref(), synthesis_was_omitted);
+    if let Err(msg) = validate_synthesis_config(&synthesis) {
         return bad(msg);
     }
-    req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
+    synthesis.num_pixels = synthesis.num_pixels.min(MAX_NUM_PIXELS);
+    req.synthesis = Some(synthesis.clone());
 
     if let Some(ref attr) = req.attribution {
         if let Err(msg) = validate_attribution_request(attr) {
@@ -712,7 +728,7 @@ pub(crate) async fn hosted_raycast_handler(
     let include_flux_true = req.include_flux_true;
     let include_flux_lsf = req.include_flux_lsf;
     let attribution_req = req.attribution.clone();
-    let synthesis_in = req.synthesis.clone();
+    let synthesis_in = synthesis;
 
     let res = tokio::task::spawn_blocking(move || {
         let t_total = std::time::Instant::now();
@@ -961,6 +977,23 @@ mod tests {
         state.hosted_http_client = reqwest::Client::new();
         let app = crate::build_router(state);
 
+        // 0. With prefer_local: true, an uncached bundle must NOT trigger a network download
+        let (status0, body0) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-342447",
+                "base_url": base_url,
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0],
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(status0, StatusCode::NOT_FOUND, "body={body0}");
+        assert_eq!(body0["available"], false);
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 0);
+
         // 1. Live download + angular ray + ion filter + instrument shorthand
         let (status, body) = post_json(
             &app,
@@ -1070,6 +1103,17 @@ mod tests {
         )
         .await;
         assert_eq!(st4, StatusCode::BAD_REQUEST);
+
+        // Verify instrument shorthand overrides default R when synthesis is omitted
+        let mut synth = SynthesisConfig::default();
+        apply_instrument_shorthand(&mut synth, Some("ESPRESSO"), true);
+        assert_eq!(synth.resolving_power, Some(140_000.0));
+        let mut synth_explicit = SynthesisConfig {
+            resolving_power: Some(30_000.0),
+            ..SynthesisConfig::default()
+        };
+        apply_instrument_shorthand(&mut synth_explicit, Some("ESPRESSO"), false);
+        assert_eq!(synth_explicit.resolving_power, Some(30_000.0));
     }
 
     #[tokio::test]
