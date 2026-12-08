@@ -20,7 +20,7 @@ effective half-light radius without requiring ``astropy`` or ``scipy``:
   :math:`\\mathrm{sSFR} = (\\mathrm{SFR} / M_*) \\times 10^9\\,\\mathrm{Gyr}^{-1}`
   and :math:`t_{\\mathrm{double}} = 1 / \\mathrm{sSFR}` in Gyr.
 - **Galaxy Size-Mass Relation** — van der Wel et al. (2014, ApJ, 788, 28,
-  Table 1 at :math:`z \\approx 0.25`):
+  Table 1 low-:math:`z` parameterization):
   :math:`R_e = A (M_* / 5 \\times 10^{10}\\,M_\\odot)^{\\alpha}` for late-type
   (:math:`A = 6.0\\,\\mathrm{kpc}, \\alpha = 0.22`) and early-type
   (:math:`A = 3.5\\,\\mathrm{kpc}, \\alpha = 0.75`) galaxies.
@@ -119,16 +119,16 @@ SPEAGLE14_INTERCEPT_T_COEFF: float = 0.11
 #: van der Wel et al. (2014, ApJ, 788, 28, Table 1) pivot stellar mass [Msun].
 VANDERWEL14_PIVOT_MASS_MSUN: float = 5.0e10
 
-#: van der Wel et al. (2014, Table 1, z ~ 0.25) late-type normalization A [kpc].
+#: van der Wel et al. (2014, Table 1, rounded low-z) late-type normalization A [kpc].
 VANDERWEL14_LATE_A_KPC: float = 6.0
 
-#: van der Wel et al. (2014, Table 1, z ~ 0.25) late-type power-law slope alpha.
+#: van der Wel et al. (2014, Table 1, rounded low-z) late-type power-law slope alpha.
 VANDERWEL14_LATE_ALPHA: float = 0.22
 
-#: van der Wel et al. (2014, Table 1, z ~ 0.25) early-type normalization A [kpc].
+#: van der Wel et al. (2014, Table 1, rounded low-z) early-type normalization A [kpc].
 VANDERWEL14_EARLY_A_KPC: float = 3.5
 
-#: van der Wel et al. (2014, Table 1, z ~ 0.25) early-type power-law slope alpha.
+#: van der Wel et al. (2014, Table 1, rounded low-z) early-type power-law slope alpha.
 VANDERWEL14_EARLY_ALPHA: float = 0.75
 
 
@@ -374,7 +374,8 @@ def vanderwel14_effective_radius_kpc(
 ) -> float:
     """Effective half-light radius :math:`R_e` from the van der Wel et al. (2014) size-mass relation.
 
-    Implements van der Wel et al. (2014, ApJ, 788, 28, Table 1 at :math:`z \\approx 0.25`):
+    Implements the rounded low-:math:`z` parameterization of van der Wel et al.
+    (2014, ApJ, 788, 28, Table 1):
 
     .. math::
         R_e = A \\left(\\frac{M_*}{5 \\times 10^{10}\\,M_\\odot}\\right)^{\\alpha}
@@ -382,6 +383,15 @@ def vanderwel14_effective_radius_kpc(
     with:
     - ``"late"`` (star-forming / late-type): :math:`A = 6.0\\,\\mathrm{kpc}`, :math:`\\alpha = 0.22`
     - ``"early"`` (quiescent / early-type): :math:`A = 3.5\\,\\mathrm{kpc}`, :math:`\\alpha = 0.75`
+
+    Note: the exact Table 1 row at :math:`z = 0.25` lists
+    :math:`\\log_{10}(A/\\mathrm{kpc}) = 0.86` (:math:`7.24\\,\\mathrm{kpc}`),
+    :math:`\\alpha = 0.25` for late-type galaxies and
+    :math:`\\log_{10}(A/\\mathrm{kpc}) = 0.60` (:math:`3.98\\,\\mathrm{kpc}`),
+    :math:`\\alpha = 0.75` for early-type galaxies, while the :math:`z = 0.75`
+    late-type row has :math:`\\log_{10}(A/\\mathrm{kpc}) = 0.78`
+    (:math:`6.03\\,\\mathrm{kpc}`), :math:`\\alpha = 0.22`. The rounded low-:math:`z`
+    defaults above are retained as the module's canonical benchmark values.
 
     Parameters
     ----------
