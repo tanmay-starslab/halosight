@@ -654,7 +654,7 @@ impl LensingFitsLayer {
 
     pub fn bunit(self) -> &'static str {
         match self {
-            Self::Kappa | Self::Gamma | Self::Mu => "dimensionless",
+            Self::Kappa | Self::Gamma | Self::Mu => "",
             Self::Sigma => "Msun pc^-2",
             Self::LensedArc => "norm_flux",
         }
