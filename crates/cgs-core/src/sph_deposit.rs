@@ -120,7 +120,7 @@ pub fn kernel_3d(kernel: SphKernel, q: f64) -> f64 {
 /// `I_1 = (z r + R^2 asinh(z / R)) / 2` and `I_k = (z r^k + k R^2 I_(k-2)) / (k + 1)`.
 pub fn projected_kernel(kernel: SphKernel, r_proj: f64) -> f64 {
     let rr = r_proj.abs();
-    if rr >= 1.0 {
+    if !(rr.is_finite() && rr < 1.0) {
         return 0.0;
     }
     let r2 = rr * rr;
@@ -166,10 +166,11 @@ pub fn projected_kernel(kernel: SphKernel, r_proj: f64) -> f64 {
 pub fn projected_cubic_spline_weight(q: f64) -> f64 {
     const N_BINS: usize = 512;
     static LUT: std::sync::OnceLock<[f64; N_BINS + 1]> = std::sync::OnceLock::new();
+    let q = q.abs();
     if !(q.is_finite() && q < 1.0) {
         return 0.0;
     }
-    if q <= 0.0 {
+    if q == 0.0 {
         return 1.0;
     }
     let lut = LUT.get_or_init(|| {

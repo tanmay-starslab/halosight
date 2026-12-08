@@ -1450,8 +1450,14 @@ pub fn all_16_ion_densities_with_elements(
         let Some(n_x_over_n_h) = tracked_number_ratio(spec.id, x_h_mass_frac, el) else {
             continue;
         };
-        if z_pos > 0.0 && spec.solar_abundance > 0.0 {
-            out[idx] *= n_x_over_n_h / (spec.solar_abundance * z_pos);
+        let denom = spec.solar_abundance * z_pos;
+        let scale = if denom > 0.0 && denom.is_finite() {
+            n_x_over_n_h / denom
+        } else {
+            f64::NAN
+        };
+        if scale.is_finite() && out[idx] > 0.0 {
+            out[idx] *= scale;
         } else {
             let f_ion = ion_fraction_cloudy_with_model(
                 spec.id,
@@ -1506,7 +1512,15 @@ pub fn tracked_abundance_scale(
 ) -> f64 {
     let solar = ion.spec().solar_abundance;
     match tracked_number_ratio(ion, x_h_mass_frac, el) {
-        Some(r) if metallicity_zsun > 0.0 && solar > 0.0 => r / (solar * metallicity_zsun),
+        Some(r) if metallicity_zsun.is_finite() && metallicity_zsun > 0.0 && solar > 0.0 => {
+            let denom = solar * metallicity_zsun;
+            let scale = if denom > 0.0 && denom.is_finite() {
+                r / denom
+            } else {
+                1.0
+            };
+            if scale.is_finite() { scale } else { 1.0 }
+        }
         _ => 1.0,
     }
 }
