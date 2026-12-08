@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile } from '../lib/exportUtils';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type JwstDiagramTab = 'bpt_nii' | 'vo87_sii' | 'vo87_oi' | 'whan';
 export type DustLawId = 'cardelli89' | 'calzetti00';
 export type JwstPresetId =
@@ -488,6 +489,18 @@ function ensureStyles(): void {
       height: 100%;
       display: block;
     }
+    .jwst-neb-loading-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      pointer-events: none;
+    }
+    .jwst-neb-loading-overlay[hidden] {
+      display: none !important;
+    }
     .jwst-neb-cards {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -573,6 +586,7 @@ export class JwstNebularModal {
   private presets: JwstNebularPresetSpec[] = [];
   private result: JwstNebularAnalysisResult | null = null;
   private canvas: HTMLCanvasElement;
+  private canvasLoadingEl: HTMLElement | null;
   private cardsEl: HTMLElement;
   private errorEl: HTMLElement;
   private presetSelect: HTMLSelectElement;
@@ -606,7 +620,7 @@ export class JwstNebularModal {
               <div class="jwst-neb-subtitle">BPT, VO87, WHAN, Direct T<sub>e</sub>, Doublet n<sub>e</sub>, Strong-Line Metallicity</div>
             </div>
           </div>
-          <button type="button" class="jwst-neb-close" aria-label="Close">×</button>
+          <button type="button" class="jwst-neb-close" data-cursor="pointer" aria-label="Close">×</button>
         </div>
         <div class="jwst-neb-body">
           <div class="jwst-neb-controls">
@@ -614,7 +628,7 @@ export class JwstNebularModal {
               <div class="jwst-neb-section-title">Target &amp; Dust Model</div>
               <div class="jwst-neb-field">
                 <label for="jwst-neb-preset">Benchmark Preset</label>
-                <select id="jwst-neb-preset"></select>
+                <select id="jwst-neb-preset" data-cursor="pointer"></select>
               </div>
               <div class="jwst-neb-flux-grid">
                 <div class="jwst-neb-field">
@@ -623,14 +637,14 @@ export class JwstNebularModal {
                 </div>
                 <div class="jwst-neb-field">
                   <label for="jwst-neb-dust">Dust Law</label>
-                  <select id="jwst-neb-dust">
+                  <select id="jwst-neb-dust" data-cursor="pointer">
                     <option value="cardelli89">Cardelli+89 (Rᵥ = 3.1)</option>
                     <option value="calzetti00">Calzetti+00 (Rᵥ = 4.05)</option>
                   </select>
                 </div>
               </div>
-              <label class="jwst-neb-checkbox">
-                <input id="jwst-neb-dust-apply" type="checkbox" checked />
+              <label class="jwst-neb-checkbox" data-cursor="pointer">
+                <input id="jwst-neb-dust-apply" type="checkbox" data-cursor="pointer" checked />
                 <span>Apply Balmer dereddening (Hα/Hβ = 2.86)</span>
               </label>
             </div>
@@ -654,29 +668,46 @@ export class JwstNebularModal {
               </div>
             </div>
             <div class="jwst-neb-actions">
-              <button type="button" class="jwst-neb-btn primary" data-action="analyze">Analyze</button>
-              <button type="button" class="jwst-neb-btn" data-action="csv">CSV</button>
-              <button type="button" class="jwst-neb-btn" data-action="latex">ApJ LaTeX</button>
+              <button type="button" class="jwst-neb-btn primary" data-action="analyze" data-cursor="pointer">Analyze</button>
+              <button type="button" class="jwst-neb-btn" data-action="csv" data-cursor="pointer">CSV</button>
+              <button type="button" class="jwst-neb-btn" data-action="latex" data-cursor="pointer">ApJ LaTeX</button>
             </div>
             <div class="jwst-neb-error" id="jwst-neb-error" role="alert" aria-live="assertive"></div>
           </div>
           <div class="jwst-neb-main">
             <div class="jwst-neb-tabs" role="tablist" aria-label="Diagnostic diagram views">
-              <button type="button" class="jwst-neb-tab active" role="tab" aria-selected="true" tabindex="0" data-tab="bpt_nii">BPT [N II]</button>
-              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="vo87_sii">VO87 [S II]</button>
-              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="vo87_oi">VO87 [O I]</button>
-              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="whan">WHAN</button>
+              <button type="button" class="jwst-neb-tab active" role="tab" aria-selected="true" tabindex="0" data-tab="bpt_nii" data-cursor="pointer">BPT [N II]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="vo87_sii" data-cursor="pointer">VO87 [S II]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="vo87_oi" data-cursor="pointer">VO87 [O I]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="whan" data-cursor="pointer">WHAN</button>
             </div>
             <div class="jwst-neb-canvas-wrap">
-              <canvas class="jwst-neb-canvas" role="img" aria-label="Classic BPT ([N II]) Diagram"></canvas>
+              <canvas class="jwst-neb-canvas" role="img" data-cursor="crosshair" aria-label="Classic BPT ([N II]) Diagram"></canvas>
+              <div class="jwst-neb-loading-overlay" data-slot="jwst-neb-canvas-loading">
+                ${renderSkeletonCardStack({
+                  label: 'Loading JWST nebular diagnostic diagram',
+                  cards: [{ titleWidth: 44, lineWidths: [80, 62] }],
+                })}
+              </div>
             </div>
-            <div class="jwst-neb-cards" id="jwst-neb-cards"></div>
+            <div class="jwst-neb-cards" id="jwst-neb-cards">
+              <div style="grid-column: 1 / -1;">
+                ${renderSkeletonCardStack({
+                  label: 'Loading JWST nebular emission-line diagnostics',
+                  cards: [
+                    { titleWidth: 46, lineWidths: [78, 64] },
+                    { titleWidth: 40, lineWidths: [72, 58] },
+                  ],
+                })}
+              </div>
+            </div>
           </div>
         </div>
       </div>
     `;
 
     this.canvas = this.el.querySelector('.jwst-neb-canvas') as HTMLCanvasElement;
+    this.canvasLoadingEl = this.el.querySelector('[data-slot="jwst-neb-canvas-loading"]');
     this.cardsEl = this.el.querySelector('#jwst-neb-cards') as HTMLElement;
     this.errorEl = this.el.querySelector('#jwst-neb-error') as HTMLElement;
     this.presetSelect = this.el.querySelector('#jwst-neb-preset') as HTMLSelectElement;
@@ -845,7 +876,25 @@ export class JwstNebularModal {
         this.applyPresetToInputs(this.presets[0]);
       }
     } catch (err) {
+      this.setColdLoadingSkeletons(false);
       this.showError(`Failed to load presets: ${String(err)}`);
+    }
+  }
+
+  private setColdLoadingSkeletons(active: boolean): void {
+    if (this.canvasLoadingEl) {
+      this.canvasLoadingEl.hidden = !active;
+    }
+    if (!this.result && this.cardsEl) {
+      this.cardsEl.innerHTML = active
+        ? `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+            label: 'Loading JWST nebular emission-line diagnostics',
+            cards: [
+              { titleWidth: 46, lineWidths: [78, 64] },
+              { titleWidth: 40, lineWidths: [72, 58] },
+            ],
+          })}</div>`
+        : '';
     }
   }
 
@@ -892,6 +941,10 @@ export class JwstNebularModal {
       };
     }
 
+    if (!this.result) {
+      this.setColdLoadingSkeletons(true);
+    }
+
     const controller = new AbortController();
     this.analyzeAbort = controller;
     try {
@@ -908,6 +961,7 @@ export class JwstNebularModal {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
       this.result = json as JwstNebularAnalysisResult;
+      this.setColdLoadingSkeletons(false);
       this.renderCards();
       this.renderCanvas();
     } catch (err) {
@@ -918,6 +972,7 @@ export class JwstNebularModal {
       ) {
         return;
       }
+      this.setColdLoadingSkeletons(false);
       this.showError(String(err));
     } finally {
       if (this.analyzeAbort === controller) {

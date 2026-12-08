@@ -7,6 +7,7 @@ import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { UI_SANS } from '../utils/typography';
 export type NebularSourceId = 'demo_nebular_disk' | 'demo_starburst' | 'active';
@@ -327,6 +328,7 @@ export class JwstAlmaModal {
   private statusEl!: HTMLElement;
   private bodyGridEl!: HTMLElement;
   private kpiStripEl!: HTMLElement;
+  private bptLoadingEl!: HTMLElement;
   private bptCanvasEl!: HTMLCanvasElement;
   private bptReadoutEl!: HTMLElement;
   private bptLegendEl!: HTMLElement;
@@ -389,41 +391,48 @@ export class JwstAlmaModal {
           </div>
 
           <div class="ja-header-controls">
-            <select class="ja-select" data-slot="ja-source" aria-label="Target galaxy source">
+            <select class="ja-select" data-slot="ja-source" data-cursor="pointer" aria-label="Target galaxy source">
               <option value="demo_nebular_disk" selected>Spiral + AGN</option>
               <option value="demo_starburst">Dusty ULIRG</option>
               <option value="active">Active Snap</option>
             </select>
 
             <div class="ja-seg-group" role="group" aria-label="Dust attenuation law">
-              <button type="button" class="ja-seg-btn active" data-ja-dust="calzetti2000" aria-pressed="true" data-tooltip="Calzetti et al. (2000) starburst attenuation curve (R_V = 4.05)">Calzetti</button>
-              <button type="button" class="ja-seg-btn" data-ja-dust="cardelli1989" aria-pressed="false" data-tooltip="Cardelli, Clayton &amp; Mathis (1989) extinction curve (R_V = 3.10)">CCM89</button>
+              <button type="button" class="ja-seg-btn active" data-ja-dust="calzetti2000" data-cursor="pointer" aria-pressed="true" data-tooltip="Calzetti et al. (2000) starburst attenuation curve (R_V = 4.05)">Calzetti</button>
+              <button type="button" class="ja-seg-btn" data-ja-dust="cardelli1989" data-cursor="pointer" aria-pressed="false" data-tooltip="Cardelli, Clayton &amp; Mathis (1989) extinction curve (R_V = 3.10)">CCM89</button>
             </div>
 
             <div class="ja-seg-group" role="group" aria-label="Observatory workspace view">
-              <button type="button" class="ja-seg-btn active" data-ja-tab="overview" aria-pressed="true">4-Panel</button>
-              <button type="button" class="ja-seg-btn" data-ja-tab="bpt_map" aria-pressed="false">BPT + Map</button>
-              <button type="button" class="ja-seg-btn" data-ja-tab="metallicity" aria-pressed="false">${formatMathHtml('$\\nabla_R Z$')}</button>
-              <button type="button" class="ja-seg-btn" data-ja-tab="sed" aria-pressed="false">SED Table</button>
+              <button type="button" class="ja-seg-btn active" data-ja-tab="overview" data-cursor="pointer" aria-pressed="true">4-Panel</button>
+              <button type="button" class="ja-seg-btn" data-ja-tab="bpt_map" data-cursor="pointer" aria-pressed="false">BPT + Map</button>
+              <button type="button" class="ja-seg-btn" data-ja-tab="metallicity" data-cursor="pointer" aria-pressed="false">${formatMathHtml('$\\nabla_R Z$')}</button>
+              <button type="button" class="ja-seg-btn" data-ja-tab="sed" data-cursor="pointer" aria-pressed="false">SED Table</button>
             </div>
 
-            <button type="button" class="ja-action-btn" data-ja-fits data-tooltip="Download active 2D nebular/dust map as FITS/WCS">
+            <button type="button" class="ja-action-btn" data-ja-fits data-cursor="pointer" data-tooltip="Download active 2D nebular/dust map as FITS/WCS">
               ${iconSvg('download', 12)}
               <span>FITS</span>
             </button>
-            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-csv data-tooltip="Export radial metallicity gradient and JWST/ALMA photometry as CSV">
+            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-csv data-cursor="pointer" data-tooltip="Export radial metallicity gradient and JWST/ALMA photometry as CSV">
               <span>CSV</span>
             </button>
-            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-latex data-tooltip="Copy ApJ LaTeX deluxetable summary to clipboard">
+            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-latex data-cursor="pointer" data-tooltip="Copy ApJ LaTeX deluxetable summary to clipboard">
               <span>LaTeX</span>
             </button>
-            <button type="button" class="icon-btn" data-ja-close aria-label="Close JWST and ALMA Nebular Observatory" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn" data-ja-close data-cursor="pointer" aria-label="Close JWST and ALMA Nebular Observatory" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
-        <div class="ja-kpi-strip" data-slot="ja-kpi-strip"></div>
+        <div class="ja-kpi-strip" data-slot="ja-kpi-strip">
+          <div style="grid-column: 1 / -1;">
+            ${renderSkeletonCardStack({
+              label: 'Loading JWST and ALMA nebular KPIs',
+              cards: [{ titleWidth: 38, lineWidths: [76], compact: true }],
+            })}
+          </div>
+        </div>
 
         <div class="ja-grid mode-overview" data-slot="ja-grid">
           <!-- Panel 1: BPT / WHAN Diagram -->
@@ -432,16 +441,22 @@ export class JwstAlmaModal {
               <div class="ja-panel-head-left">
                 <span class="ja-panel-title">${formatMathHtml('BPT / WHAN Ionization Diagnostics')}</span>
                 <div class="ja-mini-seg" role="group" aria-label="BPT diagnostic axis">
-                  <button type="button" class="ja-mini-btn active" data-ja-bpt="nii" aria-pressed="true">[N II]</button>
-                  <button type="button" class="ja-mini-btn" data-ja-bpt="sii" aria-pressed="false">[S II]</button>
-                  <button type="button" class="ja-mini-btn" data-ja-bpt="oi" aria-pressed="false">[O I]</button>
-                  <button type="button" class="ja-mini-btn" data-ja-bpt="whan" aria-pressed="false">WHAN</button>
+                  <button type="button" class="ja-mini-btn active" data-ja-bpt="nii" data-cursor="pointer" aria-pressed="true">[N II]</button>
+                  <button type="button" class="ja-mini-btn" data-ja-bpt="sii" data-cursor="pointer" aria-pressed="false">[S II]</button>
+                  <button type="button" class="ja-mini-btn" data-ja-bpt="oi" data-cursor="pointer" aria-pressed="false">[O I]</button>
+                  <button type="button" class="ja-mini-btn" data-ja-bpt="whan" data-cursor="pointer" aria-pressed="false">WHAN</button>
                 </div>
               </div>
               <span class="ja-panel-readout mono" data-slot="ja-bpt-readout">Hover spaxel to link 2D map</span>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas role="img" class="ja-canvas" data-slot="ja-bpt-canvas" aria-label="Jwst Alma ja BPT diagnostic diagram plot"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-bpt-canvas" data-cursor="crosshair" aria-label="Jwst Alma ja BPT diagnostic diagram plot"></canvas>
+              <div data-slot="ja-bpt-loading" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;pointer-events:none;">
+                ${renderSkeletonCardStack({
+                  label: 'Loading BPT nebular spaxels',
+                  cards: [{ titleWidth: 46, lineWidths: [82, 64] }],
+                })}
+              </div>
             </div>
             <div class="ja-panel-foot" data-slot="ja-bpt-legend"></div>
           </section>
@@ -452,17 +467,17 @@ export class JwstAlmaModal {
               <div class="ja-panel-head-left">
                 <span class="ja-panel-title">2D IFU Map</span>
                 <div class="ja-mini-seg" role="group" aria-label="2D nebular map layer">
-                  <button type="button" class="ja-mini-btn active" data-ja-layer="ha" aria-pressed="true">${formatMathHtml('Hα')}</button>
-                  <button type="button" class="ja-mini-btn" data-ja-layer="ebv" aria-pressed="false">${formatMathHtml('E(B-V)')}</button>
-                  <button type="button" class="ja-mini-btn" data-ja-layer="oiii_hb" aria-pressed="false">${formatMathHtml('[O III]/Hβ')}</button>
-                  <button type="button" class="ja-mini-btn" data-ja-layer="bpt_class" aria-pressed="false">BPT</button>
-                  <button type="button" class="ja-mini-btn" data-ja-layer="oh_true" aria-pressed="false">O/H</button>
+                  <button type="button" class="ja-mini-btn active" data-ja-layer="ha" data-cursor="pointer" aria-pressed="true">${formatMathHtml('Hα')}</button>
+                  <button type="button" class="ja-mini-btn" data-ja-layer="ebv" data-cursor="pointer" aria-pressed="false">${formatMathHtml('E(B-V)')}</button>
+                  <button type="button" class="ja-mini-btn" data-ja-layer="oiii_hb" data-cursor="pointer" aria-pressed="false">${formatMathHtml('[O III]/Hβ')}</button>
+                  <button type="button" class="ja-mini-btn" data-ja-layer="bpt_class" data-cursor="pointer" aria-pressed="false">BPT</button>
+                  <button type="button" class="ja-mini-btn" data-ja-layer="oh_true" data-cursor="pointer" aria-pressed="false">O/H</button>
                 </div>
               </div>
               <span class="ja-panel-readout mono" data-slot="ja-map-readout">Hover spaxel to inspect</span>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas role="img" class="ja-canvas" data-slot="ja-map-canvas" aria-label="Jwst Alma ja 2D spatial map plot"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-map-canvas" data-cursor="crosshair" aria-label="Jwst Alma ja 2D spatial map plot"></canvas>
             </div>
           </section>
 
@@ -475,7 +490,7 @@ export class JwstAlmaModal {
               <span class="ja-panel-readout mono" data-slot="ja-metal-readout">True vs PP04 N2 / O3N2 / R23</span>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas role="img" class="ja-canvas" data-slot="ja-metal-canvas" aria-label="Jwst Alma ja metal plot"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-metal-canvas" data-cursor="crosshair" aria-label="Jwst Alma ja metal plot"></canvas>
             </div>
           </section>
 
@@ -485,8 +500,8 @@ export class JwstAlmaModal {
               <div class="ja-panel-head-left">
                 <span class="ja-panel-title">UV–Submm SED (JWST &amp; ALMA)</span>
                 <div class="ja-mini-seg" role="group" aria-label="SED vertical axis units">
-                  <button type="button" class="ja-mini-btn active" data-ja-sedy="nu_fnu" aria-pressed="true">${formatMathHtml('$\\nu F_\\nu$')}</button>
-                  <button type="button" class="ja-mini-btn" data-ja-sedy="fnu_mjy" aria-pressed="false">${formatMathHtml('$F_\\nu$ [mJy]')}</button>
+                  <button type="button" class="ja-mini-btn active" data-ja-sedy="nu_fnu" data-cursor="pointer" aria-pressed="true">${formatMathHtml('$\\nu F_\\nu$')}</button>
+                  <button type="button" class="ja-mini-btn" data-ja-sedy="fnu_mjy" data-cursor="pointer" aria-pressed="false">${formatMathHtml('$F_\\nu$ [mJy]')}</button>
                 </div>
               </div>
               <div class="ja-sed-controls">
@@ -496,6 +511,7 @@ export class JwstAlmaModal {
                     type="range"
                     class="ja-z-slider"
                     data-slot="ja-z-slider"
+                    data-cursor="pointer"
                     min="0"
                     max="10"
                     step="0.1"
@@ -508,7 +524,7 @@ export class JwstAlmaModal {
               </div>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas role="img" class="ja-canvas" data-slot="ja-sed-canvas" aria-label="Jwst Alma ja SED plot"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-sed-canvas" data-cursor="crosshair" aria-label="Jwst Alma ja SED plot"></canvas>
             </div>
           </section>
 
@@ -530,7 +546,16 @@ export class JwstAlmaModal {
                     <th>5σ SNR</th>
                   </tr>
                 </thead>
-                <tbody data-slot="ja-phot-tbody"></tbody>
+                <tbody data-slot="ja-phot-tbody">
+                  <tr>
+                    <td colspan="6">
+                      ${renderSkeletonLines({
+                        label: 'Loading JWST and ALMA synthetic photometry',
+                        widths: [68, 84, 56],
+                      })}
+                    </td>
+                  </tr>
+                </tbody>
               </table>
             </div>
           </section>
@@ -541,6 +566,7 @@ export class JwstAlmaModal {
     this.statusEl = this.el.querySelector('[data-slot="ja-status"]')!;
     this.bodyGridEl = this.el.querySelector('[data-slot="ja-grid"]')!;
     this.kpiStripEl = this.el.querySelector('[data-slot="ja-kpi-strip"]')!;
+    this.bptLoadingEl = this.el.querySelector('[data-slot="ja-bpt-loading"]')!;
     this.bptCanvasEl = this.el.querySelector('[data-slot="ja-bpt-canvas"]')!;
     this.bptReadoutEl = this.el.querySelector('[data-slot="ja-bpt-readout"]')!;
     this.bptLegendEl = this.el.querySelector('[data-slot="ja-bpt-legend"]')!;
@@ -826,6 +852,33 @@ export class JwstAlmaModal {
     }
   }
 
+  private setColdLoadingSkeletons(active: boolean): void {
+    if (this.bptLoadingEl) {
+      this.bptLoadingEl.hidden = !active;
+      if (this.bptLoadingEl.style) {
+        this.bptLoadingEl.style.display = active ? 'flex' : 'none';
+      }
+    }
+    if (!this.data) {
+      if (this.kpiStripEl) {
+        this.kpiStripEl.innerHTML = active
+          ? `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+              label: 'Loading JWST and ALMA nebular KPIs',
+              cards: [{ titleWidth: 38, lineWidths: [76], compact: true }],
+            })}</div>`
+          : '';
+      }
+      if (this.photTableBodyEl) {
+        this.photTableBodyEl.innerHTML = active
+          ? `<tr><td colspan="6">${renderSkeletonLines({
+              label: 'Loading JWST and ALMA synthetic photometry',
+              widths: [68, 84, 56],
+            })}</td></tr>`
+          : '';
+      }
+    }
+  }
+
   private async fetchFullAnalysis(): Promise<void> {
     this.pendingSedRefresh = false;
     this.abortCtrl?.abort();
@@ -833,6 +886,9 @@ export class JwstAlmaModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Synthesizing…';
+    if (!this.data) {
+      this.setColdLoadingSkeletons(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/nebular-sed/analyze`, {
@@ -854,6 +910,7 @@ export class JwstAlmaModal {
       const json = (await resp.json()) as NebularSedApiResponse;
       if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       this.data = json;
+      this.setColdLoadingSkeletons(false);
       this.cachedMapKey = '';
       this.linkedSpaxel = null;
       this.statusEl.textContent = `${json.bpt.fractions.n_detected} spaxels | ${json.elapsed_ms.toFixed(0)} ms`;
@@ -864,6 +921,7 @@ export class JwstAlmaModal {
     } catch (e) {
       if (ctrl.signal.aborted || (e as Error)?.name === 'AbortError') return;
       if (seq !== this.reqSeq || !this.openState) return;
+      this.setColdLoadingSkeletons(false);
       this.statusEl.textContent = `Error: ${(e as Error).message}`;
     }
   }
@@ -1035,10 +1093,6 @@ export class JwstAlmaModal {
     ctx.fillRect(0, 0, w, h);
 
     if (!this.data) {
-      ctx.fillStyle = isLight ? '#4b515e' : '#9299a8';
-      ctx.font = `12px ${UI_SANS}`;
-      ctx.textAlign = 'center';
-      ctx.fillText('Loading BPT nebular spaxels…', w / 2, h / 2);
       return;
     }
 
