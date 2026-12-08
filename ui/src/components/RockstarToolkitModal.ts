@@ -10,6 +10,7 @@ import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -458,6 +459,7 @@ function injectRockstarToolkitStyles(): void {
     }
     .rockstar-tk-btn {
       appearance: none;
+      min-height: 28px;
       border: 1px solid rgba(148, 163, 184, 0.28);
       background: rgba(30, 41, 59, 0.72);
       color: #e2e8f0;
@@ -615,6 +617,7 @@ function injectRockstarToolkitStyles(): void {
     }
     .rockstar-tk-tab {
       appearance: none;
+      min-height: 28px;
       background: transparent;
       border: 1px solid transparent;
       color: #94a3b8;
@@ -632,10 +635,25 @@ function injectRockstarToolkitStyles(): void {
     .rockstar-tk-panel { display: none; flex-direction: column; gap: 10px; }
     .rockstar-tk-panel.is-active { display: flex; }
     .rockstar-tk-canvas-wrap {
+      position: relative;
       background: #070d17;
       border: 1px solid rgba(148, 163, 184, 0.18);
       border-radius: 10px;
       padding: 8px;
+    }
+    .rockstar-tk-canvas-skeleton {
+      position: absolute;
+      inset: 8px;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      padding: 12px;
+      border-radius: 6px;
+      background: var(--bg-panel, #070d17);
+    }
+    .rockstar-tk-canvas-skeleton[hidden] { display: none; }
+    [data-theme='light'] .rockstar-tk-canvas-skeleton {
+      background: var(--bg-canvas, #ebebe5);
     }
     .rockstar-tk-canvas { width: 100%; height: 340px; display: block; border-radius: 6px; }
     .rockstar-tk-table-wrap {
@@ -975,14 +993,14 @@ export class RockstarToolkitModal {
           </div>
           <div class="rockstar-tk-actions">
             <span class="rockstar-tk-engine-badge" data-slot="engine" role="status" aria-live="polite">Analytical Preview</span>
-            <button type="button" class="rockstar-tk-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment (ytree, pynbody) for real upstream halo analysis">Install Managed Env (cgm)</button>
-            <button type="button" class="rockstar-tk-btn" data-action="run-upstream" style="display:none;" data-tooltip="Run real upstream halo and merger-tree analysis in managed cgm env">Run Upstream</button>
-            <button type="button" class="rockstar-tk-btn" data-action="export-csv" data-tooltip="Export halo and subhalo catalog as CSV">Export CSV</button>
-            <button type="button" class="rockstar-tk-btn" data-action="export-json" data-tooltip="Export full halo catalog and engine provenance as JSON">Export JSON</button>
-            <button type="button" class="rockstar-tk-btn" data-action="popout" aria-label="Pop out ROCKSTAR Studio in a new window">
+            <button type="button" class="rockstar-tk-btn" data-action="install-env" data-cursor="pointer" style="display:none;" data-tooltip="Install managed cgm environment (ytree, pynbody) for real upstream halo analysis">Install Managed Env (cgm)</button>
+            <button type="button" class="rockstar-tk-btn" data-action="run-upstream" data-cursor="pointer" style="display:none;" data-tooltip="Run real upstream halo and merger-tree analysis in managed cgm env">Run Upstream</button>
+            <button type="button" class="rockstar-tk-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Export halo and subhalo catalog as CSV">Export CSV</button>
+            <button type="button" class="rockstar-tk-btn" data-action="export-json" data-cursor="pointer" data-tooltip="Export full halo catalog and engine provenance as JSON">Export JSON</button>
+            <button type="button" class="rockstar-tk-btn" data-action="popout" data-cursor="pointer" aria-label="Pop out ROCKSTAR Studio in a new window">
               ${iconSvg('hex', 13)} Pop Out
             </button>
-            <button type="button" class="rockstar-tk-btn" data-action="close" aria-label="Close ROCKSTAR Studio">Close</button>
+            <button type="button" class="rockstar-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close ROCKSTAR Studio">Close</button>
           </div>
         </header>
         <div class="rockstar-tk-body">
@@ -991,7 +1009,7 @@ export class RockstarToolkitModal {
               <div class="rockstar-tk-section-label">Astrophysics Preset</div>
               <div class="rockstar-tk-field">
                 <label for="rockstar-preset" class="rockstar-tk-field-head"><span>Halo Regime</span></label>
-                <select id="rockstar-preset" class="rockstar-tk-select" data-ctrl="preset">
+                <select id="rockstar-preset" class="rockstar-tk-select" data-ctrl="preset" data-cursor="pointer">
                   <option value="mw_lstar">Milky Way L* Halo (z = 0.0)</option>
                   <option value="major_merger">Equal-Mass Major Merger (6D Split)</option>
                   <option value="coma_cluster">Rich Galaxy Cluster (Coma-like)</option>
@@ -1065,15 +1083,15 @@ export class RockstarToolkitModal {
               </div>
               <div class="rockstar-tk-field">
                 <label for="rockstar-mdef" class="rockstar-tk-field-head"><span>Mass Definition</span></label>
-                <select id="rockstar-mdef" class="rockstar-tk-select" data-ctrl="mass_definition">
+                <select id="rockstar-mdef" class="rockstar-tk-select" data-ctrl="mass_definition" data-cursor="pointer">
                   <option value="vir">Virial (Bryan &amp; Norman 1998)</option>
                   <option value="m200c">200c (200 × critical density)</option>
                   <option value="m500c">500c (500 × critical density)</option>
                   <option value="m200b">200b (200 × mean density)</option>
                 </select>
               </div>
-              <label class="rockstar-tk-check" for="rockstar-merger">
-                <input id="rockstar-merger" type="checkbox" data-ctrl="include_major_merger" />
+              <label class="rockstar-tk-check" for="rockstar-merger" data-cursor="pointer">
+                <input id="rockstar-merger" type="checkbox" data-ctrl="include_major_merger" data-cursor="pointer" />
                 <span>Include Major Merger Companion</span>
               </label>
             </div>
@@ -1083,14 +1101,14 @@ export class RockstarToolkitModal {
               <div class="rockstar-tk-field">
                 <input id="rockstar-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="rockstar-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
-                  <button type="button" class="rockstar-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                  <button type="button" class="rockstar-tk-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                  <button type="button" class="rockstar-tk-btn" data-action="clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
                 </div>
                 <span data-slot="upload-status" style="font-size:11px;color:var(--text-muted, #9fb1c8);">No user dataset loaded</span>
               </div>
             </div>
 
-            <button type="button" class="rockstar-tk-btn primary" data-action="run">Run 6D ROCKSTAR Finder</button>
+            <button type="button" class="rockstar-tk-btn primary" data-action="run" data-cursor="pointer">Run 6D ROCKSTAR Finder</button>
           </aside>
 
           <main class="rockstar-tk-main">
@@ -1125,27 +1143,30 @@ export class RockstarToolkitModal {
             <section class="rockstar-tk-upstream-panel" data-slot="upstream-panel" hidden></section>
 
             <div class="rockstar-tk-tabs" role="tablist" aria-label="ROCKSTAR visualization views">
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" tabindex="0" data-tab="phase">6D Phase-Space Map</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf">Subhalo Mass Function</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah">Consistent-Trees MAH</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" tabindex="-1" data-tab="catalog">Catalog &amp; Exporters</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" tabindex="0" data-tab="phase" data-cursor="pointer">6D Phase-Space Map</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf" data-cursor="pointer">Subhalo Mass Function</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah" data-cursor="pointer">Consistent-Trees MAH</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" tabindex="-1" data-tab="catalog" data-cursor="pointer">Catalog &amp; Exporters</button>
             </div>
 
             <section id="rockstar-panel-phase" class="rockstar-tk-panel is-active" role="tabpanel" aria-labelledby="rockstar-tab-phase" data-panel="phase">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas role="img" class="rockstar-tk-canvas" data-canvas="phase" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
+                <div class="rockstar-tk-canvas-skeleton" data-slot="phase-skeleton" hidden></div>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="phase" data-cursor="crosshair" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-shmf" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-shmf" data-panel="shmf">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas role="img" class="rockstar-tk-canvas" data-canvas="shmf" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
+                <div class="rockstar-tk-canvas-skeleton" data-slot="shmf-skeleton" hidden></div>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="shmf" data-cursor="crosshair" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-mah" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-mah" data-panel="mah">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas role="img" class="rockstar-tk-canvas" data-canvas="mah" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
+                <div class="rockstar-tk-canvas-skeleton" data-slot="mah-skeleton" hidden></div>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="mah" data-cursor="crosshair" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
               </div>
             </section>
 
@@ -1170,14 +1191,14 @@ export class RockstarToolkitModal {
 
               <div class="rockstar-tk-export-bar">
                 <div class="rockstar-tk-actions">
-                  <button type="button" class="rockstar-tk-btn is-active" aria-pressed="true" data-export-tab="cfg">rockstar.cfg</button>
-                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="sh">run_rockstar.sh</button>
-                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="py">Python (ytree)</button>
-                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="bib">BibTeX</button>
+                  <button type="button" class="rockstar-tk-btn is-active" aria-pressed="true" data-export-tab="cfg" data-cursor="pointer">rockstar.cfg</button>
+                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="sh" data-cursor="pointer">run_rockstar.sh</button>
+                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="py" data-cursor="pointer">Python (ytree)</button>
+                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="bib" data-cursor="pointer">BibTeX</button>
                 </div>
                 <div class="rockstar-tk-actions">
-                  <button type="button" class="rockstar-tk-btn" data-action="copy-export">Copy</button>
-                  <button type="button" class="rockstar-tk-btn primary" data-action="download-export">Download</button>
+                  <button type="button" class="rockstar-tk-btn" data-action="copy-export" data-cursor="pointer">Copy</button>
+                  <button type="button" class="rockstar-tk-btn primary" data-action="download-export" data-cursor="pointer">Download</button>
                 </div>
               </div>
               <pre class="rockstar-tk-code" data-slot="export-preview"></pre>
@@ -1588,10 +1609,54 @@ export class RockstarToolkitModal {
     `;
   }
 
+  private setColdLoading(active: boolean): void {
+    if (!this.backdrop) return;
+    const slots: Array<{ slot: string; label: string }> = [
+      { slot: 'phase-skeleton', label: 'Running 6D phase-space ROCKSTAR halo finder' },
+      { slot: 'shmf-skeleton', label: 'Computing subhalo mass function' },
+      { slot: 'mah-skeleton', label: 'Computing Consistent-Trees mass accretion history' },
+    ];
+    for (const { slot, label } of slots) {
+      const el = this.backdrop.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      if (!el) continue;
+      if (active) {
+        el.hidden = false;
+        el.innerHTML = renderSkeletonCardStack({
+          label,
+          cards: [
+            { titleWidth: 44, lineWidths: [90, 82, 74] },
+            { titleWidth: 36, lineWidths: [78, 64], compact: true },
+          ],
+        });
+      } else {
+        el.hidden = true;
+        el.innerHTML = '';
+      }
+    }
+    if (active) {
+      const tbody = this.backdrop.querySelector<HTMLElement>('[data-slot="catalog-rows"]');
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
+          label: 'Loading ROCKSTAR halo catalog',
+          widths: [86, 74, 62],
+          compact: true,
+        })}</td></tr>`;
+      }
+    }
+  }
+
   private async runUpstreamModel(): Promise<void> {
     const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
     if (statusLine) {
       statusLine.innerHTML = '<span>Running upstream ROCKSTAR / ytree / pynbody analysis...</span><span>Managed cgm env</span>';
+    }
+    const upstreamPanel = this.backdrop?.querySelector<HTMLElement>('[data-slot="upstream-panel"]');
+    if (upstreamPanel) {
+      upstreamPanel.hidden = false;
+      upstreamPanel.innerHTML = renderSkeletonCardStack({
+        label: 'Running upstream ROCKSTAR halo analysis',
+        cards: [{ titleWidth: 48, lineWidths: [86, 72], compact: true }],
+      });
     }
     try {
       const body: Record<string, unknown> = {
@@ -1743,6 +1808,9 @@ export class RockstarToolkitModal {
     if (statusLine) {
       statusLine.innerHTML = '<span>Running 6D phase-space FOF and Consistent-Trees solver...</span><span>Behroozi et al. (2013a,b)</span>';
     }
+    if (!this.result) {
+      this.setColdLoading(true);
+    }
 
     try {
       const runBody: Record<string, unknown> = { ...this.params };
@@ -1780,6 +1848,7 @@ export class RockstarToolkitModal {
       this.renderResult();
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') return;
+      this.setColdLoading(false);
       if (statusLine) {
         statusLine.innerHTML = `<span>Solver error: ${escapeHtml(String(err))}</span><span>Check local server</span>`;
       }
@@ -1788,6 +1857,7 @@ export class RockstarToolkitModal {
 
   private renderResult(): void {
     if (!this.result || !this.backdrop) return;
+    this.setColdLoading(false);
     const r = this.result;
     const h = r.host_halo;
 

@@ -14,6 +14,7 @@ import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export { formatFinite };
 export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
 export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
@@ -352,6 +353,7 @@ function ensureStyles(): void {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 28px;
   padding: 6px 11px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
@@ -408,6 +410,7 @@ function ensureStyles(): void {
   gap: 6px;
 }
 .pynbody-tk-preset {
+  min-height: 28px;
   padding: 6px 8px;
   border-radius: 7px;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -496,6 +499,7 @@ function ensureStyles(): void {
   padding-bottom: 8px;
 }
 .pynbody-tk-tab {
+  min-height: 28px;
   padding: 6px 12px;
   border-radius: 7px;
   border: 1px solid transparent;
@@ -530,6 +534,7 @@ function ensureStyles(): void {
   }
 }
 .pynbody-tk-canvas-box {
+  position: relative;
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 10px;
   background: rgba(8, 10, 15, 0.85);
@@ -537,6 +542,22 @@ function ensureStyles(): void {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.pynbody-tk-canvas-skeleton {
+  position: absolute;
+  inset: 34px 10px 10px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  padding: 10px;
+  border-radius: 6px;
+  background: rgba(8, 10, 15, 0.94);
+}
+.pynbody-tk-canvas-skeleton[hidden] {
+  display: none;
+}
+[data-theme='light'] .pynbody-tk-canvas-skeleton {
+  background: var(--bg-canvas, #ebebe5);
 }
 .pynbody-tk-canvas-title {
   font-size: 12px;
@@ -826,10 +847,10 @@ export class PynbodyToolkitModal {
             <span class="pynbody-tk-engine-badge" data-slot="engine" aria-live="polite">Analytical Preview</span>
           </div>
           <div class="pynbody-tk-actions">
-            <button type="button" class="pynbody-tk-btn" data-action="export-py">Export Python Script</button>
-            <button type="button" class="pynbody-tk-btn" data-action="copy-bibtex">Copy BibTeX</button>
-            <button type="button" class="pynbody-tk-btn" data-action="popout">Pop Out</button>
-            <button type="button" class="pynbody-tk-btn" data-action="close" aria-label="Close pynbody Tangos toolkit">
+            <button type="button" class="pynbody-tk-btn" data-action="export-py" data-cursor="pointer">Export Python Script</button>
+            <button type="button" class="pynbody-tk-btn" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
+            <button type="button" class="pynbody-tk-btn" data-action="popout" data-cursor="pointer">Pop Out</button>
+            <button type="button" class="pynbody-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close pynbody Tangos toolkit">
               ${iconSvg('close', 14)} Close
             </button>
           </div>
@@ -841,10 +862,10 @@ export class PynbodyToolkitModal {
             <div>
               <h3 class="pynbody-tk-section-title">Simulation Presets</h3>
               <div class="pynbody-tk-presets" data-slot="presets">
-                <button type="button" class="pynbody-tk-preset active" data-preset="nihao_mw">NIHAO MW Disk</button>
-                <button type="button" class="pynbody-tk-preset" data-preset="romulus25_etg">Romulus25 ETG</button>
-                <button type="button" class="pynbody-tk-preset" data-preset="fire2_dwarf">FIRE-2 Dwarf</button>
-                <button type="button" class="pynbody-tk-preset" data-preset="tng50_highz_disk">TNG50 z=2 Disk</button>
+                <button type="button" class="pynbody-tk-preset active" data-preset="nihao_mw" data-cursor="pointer">NIHAO MW Disk</button>
+                <button type="button" class="pynbody-tk-preset" data-preset="romulus25_etg" data-cursor="pointer">Romulus25 ETG</button>
+                <button type="button" class="pynbody-tk-preset" data-preset="fire2_dwarf" data-cursor="pointer">FIRE-2 Dwarf</button>
+                <button type="button" class="pynbody-tk-preset" data-preset="tng50_highz_disk" data-cursor="pointer">TNG50 z=2 Disk</button>
               </div>
             </div>
 
@@ -856,7 +877,7 @@ export class PynbodyToolkitModal {
 
             <div class="pynbody-tk-field">
               <label for="pynbody-format" class="pynbody-tk-field-row">Snapshot Format</label>
-              <select id="pynbody-format" class="pynbody-tk-select" data-ctrl="sim_format">
+              <select id="pynbody-format" class="pynbody-tk-select" data-ctrl="sim_format" data-cursor="pointer">
                 <option value="tipsy">Tipsy / ChaNGa / GASOLINE2</option>
                 <option value="gadget">Gadget / GIZMO HDF5</option>
                 <option value="ramses">RAMSES AMR</option>
@@ -878,7 +899,7 @@ export class PynbodyToolkitModal {
 
             <div class="pynbody-tk-field">
               <label for="pynbody-align" class="pynbody-tk-field-row">Alignment Frame</label>
-              <select id="pynbody-align" class="pynbody-tk-select" data-ctrl="alignment">
+              <select id="pynbody-align" class="pynbody-tk-select" data-ctrl="alignment" data-cursor="pointer">
                 <option value="face_on">Face-On (L along +z)</option>
                 <option value="edge_on">Edge-On (L along +y)</option>
                 <option value="principal_axes">Principal Inertia Axes</option>
@@ -1056,16 +1077,16 @@ export class PynbodyToolkitModal {
             </section>
 
             <div class="pynbody-tk-tablist" role="tablist" aria-label="pynbody and Tangos Analysis Views">
-              <button type="button" role="tab" id="pynbody-tab-profiles" class="pynbody-tk-tab active" data-tab="profiles" aria-selected="true" aria-controls="pynbody-panel-profiles" tabindex="0">
+              <button type="button" role="tab" id="pynbody-tab-profiles" class="pynbody-tk-tab active" data-tab="profiles" data-cursor="pointer" aria-selected="true" aria-controls="pynbody-panel-profiles" tabindex="0">
                 Rotation &amp; Toomre Q
               </button>
-              <button type="button" role="tab" id="pynbody-tab-circularity" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false" aria-controls="pynbody-panel-circularity" tabindex="-1">
+              <button type="button" role="tab" id="pynbody-tab-circularity" class="pynbody-tk-tab" data-tab="circularity" data-cursor="pointer" aria-selected="false" aria-controls="pynbody-panel-circularity" tabindex="-1">
                 Circularity &amp; Alignment
               </button>
-              <button type="button" role="tab" id="pynbody-tab-tangos" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false" aria-controls="pynbody-panel-tangos" tabindex="-1">
+              <button type="button" role="tab" id="pynbody-tab-tangos" class="pynbody-tk-tab" data-tab="tangos" data-cursor="pointer" aria-selected="false" aria-controls="pynbody-panel-tangos" tabindex="-1">
                 Tangos Merger Tree
               </button>
-              <button type="button" role="tab" id="pynbody-tab-export" class="pynbody-tk-tab" data-tab="export" aria-selected="false" aria-controls="pynbody-panel-export" tabindex="-1">
+              <button type="button" role="tab" id="pynbody-tab-export" class="pynbody-tk-tab" data-tab="export" data-cursor="pointer" aria-selected="false" aria-controls="pynbody-panel-export" tabindex="-1">
                 Python &amp; BibTeX
               </button>
             </div>
@@ -1074,11 +1095,13 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Multi-Component Rotation Curve v_circ(r)</div>
-                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
+                  <div class="pynbody-tk-canvas-skeleton" data-slot="vcirc-skeleton" hidden></div>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="vcirc" data-cursor="crosshair" aria-label="Multi-component rotation curve plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Toomre Q Stability &amp; SFR Surface Density</div>
-                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
+                  <div class="pynbody-tk-canvas-skeleton" data-slot="toomre-skeleton" hidden></div>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="toomre" data-cursor="crosshair" aria-label="Toomre Q and star formation surface density plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1087,7 +1110,8 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Stellar Circularity Distribution P(j_z / j_circ)</div>
-                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
+                  <div class="pynbody-tk-canvas-skeleton" data-slot="circ-skeleton" hidden></div>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="circ" data-cursor="crosshair" aria-label="Stellar kinematic circularity histogram"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Angular Momentum &amp; Reduced Inertia Alignment</div>
@@ -1100,11 +1124,13 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
-                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
+                  <div class="pynbody-tk-canvas-skeleton" data-slot="tangos-mass-skeleton" hidden></div>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-mass" data-cursor="crosshair" aria-label="Tangos progenitor mass evolution plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Morphology D/T &amp; sSFR Along Merger Tree</div>
-                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
+                  <div class="pynbody-tk-canvas-skeleton" data-slot="tangos-dt-skeleton" hidden></div>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-dt" data-cursor="crosshair" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1417,6 +1443,44 @@ export class PynbodyToolkitModal {
     }
   }
 
+  private setColdLoading(active: boolean): void {
+    if (!this.backdrop) return;
+    const slots: Array<{ slot: string; label: string }> = [
+      { slot: 'vcirc-skeleton', label: 'Computing pynbody multi-component rotation curve' },
+      { slot: 'toomre-skeleton', label: 'Computing Toomre Q stability profile' },
+      { slot: 'circ-skeleton', label: 'Computing stellar circularity distribution' },
+      { slot: 'tangos-mass-skeleton', label: 'Computing Tangos progenitor mass assembly' },
+      { slot: 'tangos-dt-skeleton', label: 'Computing Tangos morphology evolution' },
+    ];
+    for (const { slot, label } of slots) {
+      const el = this.backdrop.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      if (!el) continue;
+      if (active) {
+        el.hidden = false;
+        el.innerHTML = renderSkeletonCardStack({
+          label,
+          cards: [
+            { titleWidth: 46, lineWidths: [90, 78] },
+            { titleWidth: 38, lineWidths: [82, 66], compact: true },
+          ],
+        });
+      } else {
+        el.hidden = true;
+        el.innerHTML = '';
+      }
+    }
+    if (active) {
+      const alignSlot = this.backdrop.querySelector<HTMLElement>('[data-slot="alignment-table"]');
+      if (alignSlot) {
+        alignSlot.innerHTML = renderSkeletonLines({
+          label: 'Computing angular momentum alignment diagnostics',
+          widths: [60, 88, 76, 82, 68],
+          includeTitle: true,
+        });
+      }
+    }
+  }
+
   private async runModel(): Promise<void> {
     const gen = ++this.requestGen;
     this.abortCtrl?.abort();
@@ -1425,6 +1489,9 @@ export class PynbodyToolkitModal {
 
     const statusEl = this.backdrop?.querySelector<HTMLElement>('[data-slot="status"]');
     if (statusEl) statusEl.textContent = 'Computing halo, disk, circularity, and Tangos merger-tree profiles...';
+    if (!this.lastResponse) {
+      this.setColdLoading(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pynbody-tangos/run`, {
@@ -1455,6 +1522,7 @@ export class PynbodyToolkitModal {
       this.renderResponse(data);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || !this.isOpen || gen !== this.requestGen) return;
+      this.setColdLoading(false);
       if (statusEl) {
         statusEl.textContent = `Evaluation failed: ${(err as Error)?.message ?? 'network error'}`;
       }
@@ -1463,6 +1531,7 @@ export class PynbodyToolkitModal {
 
   private renderResponse(data: PynbodyToolkitResponse): void {
     if (!this.backdrop) return;
+    this.setColdLoading(false);
     const setKpi = (key: string, val: string) => {
       const el = this.backdrop?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
       if (el) el.textContent = val;

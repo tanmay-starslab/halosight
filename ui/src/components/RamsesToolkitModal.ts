@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { fmtSciHtml } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -452,6 +453,7 @@ function ensureStyles(): void {
       padding-bottom: 6px;
     }
     .ramses-tab {
+      min-height: 28px;
       background: transparent;
       border: 1px solid transparent;
       color: var(--text-muted, #94a3b8);
@@ -474,6 +476,21 @@ function ensureStyles(): void {
       padding: 8px;
       height: 290px;
       position: relative;
+    }
+    .ramses-plot-skeleton {
+      position: absolute;
+      inset: 8px;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      padding: 12px;
+      border-radius: 6px;
+      background: var(--canvas-bg, #0a101b);
+    }
+    .ramses-plot-skeleton[hidden] { display: none; }
+    .ramses-kpi-skeleton { grid-column: 1 / -1; }
+    [data-theme='light'] .ramses-plot-skeleton {
+      background: #f7f7f2;
     }
     .ramses-canvas { width: 100%; height: 100%; display: block; }
     .ramses-lower {
@@ -521,6 +538,10 @@ function ensureStyles(): void {
       white-space: pre;
     }
     .ramses-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 28px;
       background: rgba(56, 189, 248, 0.16);
       border: 1px solid rgba(56, 189, 248, 0.4);
       color: #e0f2fe;
@@ -777,11 +798,11 @@ export class RamsesToolkitModal {
           </div>
           <div class="ramses-header-actions">
             <span class="ramses-status-pill" data-role="bridge-status" aria-live="polite">Analytical Preview</span>
-            <button type="button" class="ramses-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment with yt and osyris for RAMSES snapshots">Install Managed Env (cgm)</button>
-            <button type="button" class="ramses-btn" data-action="run-upstream" style="display:none;" data-tooltip="Verify local pymses / osyris / yt upstream reader readiness">Run Upstream</button>
-            <button type="button" class="ramses-btn" data-action="export-csv" data-tooltip="Export AMR octree levels as CSV">Export CSV</button>
-            <button type="button" class="ramses-btn" data-action="export-json" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
-            <button type="button" class="ramses-close" data-action="close" aria-label="Close RAMSES Studio">&times;</button>
+            <button type="button" class="ramses-btn" data-action="install-env" data-cursor="pointer" style="display:none;" data-tooltip="Install managed cgm environment with yt and osyris for RAMSES snapshots">Install Managed Env (cgm)</button>
+            <button type="button" class="ramses-btn" data-action="run-upstream" data-cursor="pointer" style="display:none;" data-tooltip="Verify local pymses / osyris / yt upstream reader readiness">Run Upstream</button>
+            <button type="button" class="ramses-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Export AMR octree levels as CSV">Export CSV</button>
+            <button type="button" class="ramses-btn" data-action="export-json" data-cursor="pointer" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
+            <button type="button" class="ramses-close" data-action="close" data-cursor="pointer" aria-label="Close RAMSES Studio">&times;</button>
           </div>
         </header>
 
@@ -789,7 +810,7 @@ export class RamsesToolkitModal {
           <aside class="ramses-controls" aria-label="AMR Simulation Parameters">
             <div class="ramses-field">
               <label for="ramses-preset">Simulation Preset</label>
-              <select id="ramses-preset" data-param="preset">
+              <select id="ramses-preset" data-param="preset" data-cursor="pointer">
                 <option value="cosmo_zoom_cgm">Cosmological Zoom-In CGM (z = 2.0)</option>
                 <option value="isolated_disk_ism">Isolated Disk Galaxy ISM (z = 0.0)</option>
                 <option value="gmc_turbulent_collapse">Turbulent GMC Collapse (100 pc)</option>
@@ -909,9 +930,9 @@ export class RamsesToolkitModal {
             </div>
 
             <div class="ramses-toggles" aria-label="Physics Modules">
-              <label><input type="checkbox" data-param="cosmoEnabled" checked /> Cosmo</label>
-              <label><input type="checkbox" data-param="rtEnabled" checked /> RAMSES-RT</label>
-              <label><input type="checkbox" data-param="mhdEnabled" checked /> CT-MHD</label>
+              <label data-cursor="pointer"><input type="checkbox" data-param="cosmoEnabled" data-cursor="pointer" checked /> Cosmo</label>
+              <label data-cursor="pointer"><input type="checkbox" data-param="rtEnabled" data-cursor="pointer" checked /> RAMSES-RT</label>
+              <label data-cursor="pointer"><input type="checkbox" data-param="mhdEnabled" data-cursor="pointer" checked /> CT-MHD</label>
             </div>
 
             <div class="ramses-upstream-box">
@@ -921,7 +942,7 @@ export class RamsesToolkitModal {
               </div>
               <div class="ramses-field">
                 <label for="ramses-upstream-reader">Upstream Reader</label>
-                <select id="ramses-upstream-reader" data-role="upstream-reader">
+                <select id="ramses-upstream-reader" data-role="upstream-reader" data-cursor="pointer">
                   <option value="auto">Auto (osyris / yt / pymses)</option>
                   <option value="osyris">osyris.RamsesDataset</option>
                   <option value="yt">yt.load</option>
@@ -935,8 +956,8 @@ export class RamsesToolkitModal {
               <label for="ramses-upload-input">User AMR / Snapshot / Namelist Data</label>
               <input id="ramses-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="ramses-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5 / NML</button>
-                <button type="button" class="ramses-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="ramses-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / JSON / HDF5 / NML</button>
+                <button type="button" class="ramses-btn" data-action="clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <span data-slot="upload-status" style="font-size:11px;color:var(--text-muted, #94a3b8);">No user dataset loaded</span>
             </div>
@@ -947,13 +968,14 @@ export class RamsesToolkitModal {
             <div class="ramses-kpi-strip" data-role="kpi"></div>
 
             <div class="ramses-tabs" role="tablist" aria-label="Diagnostic Plot Views" data-tablist="plot">
-              <button type="button" id="ramses-plot-tab-octree" class="ramses-tab active" role="tab" aria-selected="true" aria-controls="ramses-plot-panel" tabindex="0" data-plot-tab="octree">Octree Hierarchy</button>
-              <button type="button" id="ramses-plot-tab-jeans" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="jeans">Truelove Jeans Floor</button>
-              <button type="button" id="ramses-plot-tab-mach" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="mach">Turbulent Mach PDF</button>
+              <button type="button" id="ramses-plot-tab-octree" class="ramses-tab active" role="tab" aria-selected="true" aria-controls="ramses-plot-panel" tabindex="0" data-plot-tab="octree" data-cursor="pointer">Octree Hierarchy</button>
+              <button type="button" id="ramses-plot-tab-jeans" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="jeans" data-cursor="pointer">Truelove Jeans Floor</button>
+              <button type="button" id="ramses-plot-tab-mach" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="mach" data-cursor="pointer">Turbulent Mach PDF</button>
             </div>
 
             <div class="ramses-plot-wrap" id="ramses-plot-panel" role="tabpanel" aria-labelledby="ramses-plot-tab-octree">
-              <canvas role="img" class="ramses-canvas" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
+              <div class="ramses-plot-skeleton" data-role="plot-skeleton" hidden></div>
+              <canvas role="img" class="ramses-canvas" data-cursor="crosshair" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
             </div>
 
             <div class="ramses-lower">
@@ -981,13 +1003,13 @@ export class RamsesToolkitModal {
               <section class="ramses-panel">
                 <div class="ramses-panel-head">
                   <div class="ramses-tabs" role="tablist" aria-label="Export Artifacts" data-tablist="export" style="border:none;padding:0">
-                    <button type="button" id="ramses-export-tab-nml" class="ramses-tab active" role="tab" aria-selected="true" aria-controls="ramses-export-panel" tabindex="0" data-export-tab="nml">ramses.nml</button>
-                    <button type="button" id="ramses-export-tab-pymses" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-export-panel" tabindex="-1" data-export-tab="pymses">run_pymses.py</button>
-                    <button type="button" id="ramses-export-tab-bibtex" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-export-panel" tabindex="-1" data-export-tab="bibtex">BibTeX</button>
+                    <button type="button" id="ramses-export-tab-nml" class="ramses-tab active" role="tab" aria-selected="true" aria-controls="ramses-export-panel" tabindex="0" data-export-tab="nml" data-cursor="pointer">ramses.nml</button>
+                    <button type="button" id="ramses-export-tab-pymses" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-export-panel" tabindex="-1" data-export-tab="pymses" data-cursor="pointer">run_pymses.py</button>
+                    <button type="button" id="ramses-export-tab-bibtex" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-export-panel" tabindex="-1" data-export-tab="bibtex" data-cursor="pointer">BibTeX</button>
                   </div>
                   <div style="display:flex;gap:6px;">
-                    <button type="button" class="ramses-btn" data-action="copy-export">Copy</button>
-                    <button type="button" class="ramses-btn" data-action="download-export">Download</button>
+                    <button type="button" class="ramses-btn" data-action="copy-export" data-cursor="pointer">Copy</button>
+                    <button type="button" class="ramses-btn" data-action="download-export" data-cursor="pointer">Download</button>
                   </div>
                 </div>
                 <pre class="ramses-code" id="ramses-export-panel" role="tabpanel" aria-labelledby="ramses-export-tab-nml" tabindex="0" data-role="export-code"></pre>
@@ -1676,11 +1698,52 @@ export class RamsesToolkitModal {
     }
   }
 
+  private setColdLoading(active: boolean): void {
+    if (!this.root) return;
+    const plotSkel = this.root.querySelector<HTMLElement>('[data-role="plot-skeleton"]');
+    if (plotSkel) {
+      if (active) {
+        plotSkel.hidden = false;
+        plotSkel.innerHTML = renderSkeletonCardStack({
+          label: 'Rendering RAMSES AMR diagnostic plot',
+          cards: [
+            { titleWidth: 42, lineWidths: [92, 84, 76] },
+            { titleWidth: 34, lineWidths: [72], compact: true },
+          ],
+        });
+      } else {
+        plotSkel.hidden = true;
+        plotSkel.innerHTML = '';
+      }
+    }
+    if (active) {
+      const kpiEl = this.root.querySelector<HTMLElement>('[data-role="kpi"]');
+      if (kpiEl) {
+        kpiEl.innerHTML = renderSkeletonCardStack({
+          label: 'Computing RAMSES AMR summary metrics',
+          className: 'ramses-kpi-skeleton',
+          cards: [{ titleWidth: 48, lineWidths: [84, 66], compact: true }],
+        });
+      }
+      const tbody = this.root.querySelector<HTMLElement>('[data-role="octree-table"]');
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="6">${renderSkeletonLines({
+          label: 'Loading RAMSES AMR octree levels',
+          widths: [88, 76, 68, 60],
+          compact: true,
+        })}</td></tr>`;
+      }
+    }
+  }
+
   private async runSimulation(): Promise<void> {
     this.runAbort?.abort();
     const ctrl = new AbortController();
     this.runAbort = ctrl;
     const gen = ++this.runGen;
+    if (!this.lastResponse) {
+      this.setColdLoading(true);
+    }
 
     const payload = {
       preset: this.params.preset,
@@ -1757,12 +1820,14 @@ export class RamsesToolkitModal {
       el.hidden = true;
       el.textContent = '';
     } else {
+      this.setColdLoading(false);
       el.hidden = false;
       el.textContent = message;
     }
   }
 
   private renderAll(): void {
+    this.setColdLoading(false);
     this.renderKpis();
     this.renderOctreeTable();
     this.renderExportCode();

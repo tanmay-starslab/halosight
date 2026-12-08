@@ -12,6 +12,7 @@ import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { LabView } from './LabView';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 type TempDiagId = 'oiii4363_5007' | 'nii5755_6584';
 type DensityDiagId = 'sii6716_6731' | 'oii3729_3726' | 'ariv4711_4740';
 type PynebPresetId = 'orion' | 'izw18' | 'ngc7027' | 'm101_ngc5471';
@@ -341,6 +342,7 @@ function injectPynebStyles(): void {
       padding-bottom: 8px;
     }
     .pyneb-tab-btn {
+      min-height: 28px;
       padding: 6px 12px;
       border-radius: 6px;
       border: 1px solid transparent;
@@ -418,6 +420,7 @@ function injectPynebStyles(): void {
       flex-wrap: wrap;
     }
     .pyneb-btn {
+      min-height: 28px;
       padding: 7px 12px;
       border-radius: 6px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
@@ -653,7 +656,7 @@ export class PynebToolkitModal {
             <span style="font-size:11px;color:var(--text-secondary,#94a3b8);">Luridiana et al. 2015</span>
             <span class="pyneb-engine-badge" data-pyneb-engine-badge aria-live="polite">Analytical Preview</span>
           </div>
-          <button type="button" class="modal-close" data-pyneb-close aria-label="Close">&times;</button>
+          <button type="button" class="modal-close" data-pyneb-close data-cursor="pointer" aria-label="Close">&times;</button>
         </div>
         <div data-pyneb-realtools-slot></div>
         <div class="pyneb-tabbar" data-pyneb-tabbar></div>
@@ -789,12 +792,12 @@ export class PynebToolkitModal {
     host.innerHTML = `
       <div class="pyneb-field">
         <label for="pyneb-preset">Benchmark Preset</label>
-        <select id="pyneb-preset" data-pyneb-preset>${presetOptions}</select>
+        <select id="pyneb-preset" data-pyneb-preset data-cursor="pointer">${presetOptions}</select>
       </div>
 
       <div class="pyneb-field">
         <label for="pyneb-engine">Solver Engine</label>
-        <select id="pyneb-engine" data-pyneb-field="engine_mode">
+        <select id="pyneb-engine" data-pyneb-field="engine_mode" data-cursor="pointer">
           <option value="native_rust" ${this.req.engine_mode === 'native_rust' ? 'selected' : ''}>Native Rust (5-Level)</option>
           <option value="external_pyneb" ${this.req.engine_mode === 'external_pyneb' ? 'selected' : ''}>${extLabel}</option>
         </select>
@@ -803,14 +806,14 @@ export class PynebToolkitModal {
       <div class="pyneb-section-title">Cross-Intersection Pair</div>
       <div class="pyneb-field">
         <label for="pyneb-tdiag">Temperature Diagnostic</label>
-        <select id="pyneb-tdiag" data-pyneb-field="primary_temp_diag">
+        <select id="pyneb-tdiag" data-pyneb-field="primary_temp_diag" data-cursor="pointer">
           <option value="oiii4363_5007" ${this.req.primary_temp_diag === 'oiii4363_5007' ? 'selected' : ''}>[O III] 4363/5007</option>
           <option value="nii5755_6584" ${this.req.primary_temp_diag === 'nii5755_6584' ? 'selected' : ''}>[N II] 5755/6584</option>
         </select>
       </div>
       <div class="pyneb-field">
         <label for="pyneb-ddiag">Density Diagnostic</label>
-        <select id="pyneb-ddiag" data-pyneb-field="primary_density_diag">
+        <select id="pyneb-ddiag" data-pyneb-field="primary_density_diag" data-cursor="pointer">
           <option value="sii6716_6731" ${this.req.primary_density_diag === 'sii6716_6731' ? 'selected' : ''}>[S II] 6716/6731</option>
           <option value="oii3729_3726" ${this.req.primary_density_diag === 'oii3729_3726' ? 'selected' : ''}>[O II] 3729/3726</option>
           <option value="ariv4711_4740" ${this.req.primary_density_diag === 'ariv4711_4740' ? 'selected' : ''}>[Ar IV] 4711/4740</option>
@@ -856,7 +859,7 @@ export class PynebToolkitModal {
       </div>
 
       <div class="pyneb-actions" style="margin-top:4px;">
-        <button type="button" class="pyneb-btn pyneb-btn-primary" data-pyneb-run style="flex:1;">
+        <button type="button" class="pyneb-btn pyneb-btn-primary" data-pyneb-run data-cursor="pointer" style="flex:1;">
           ${this.loading ? 'Solving...' : 'Solve Diagnostics'}
         </button>
       </div>
@@ -987,6 +990,30 @@ export class PynebToolkitModal {
     let tabBody = '';
     if (this.errorMsg) {
       tabBody = `<div style="padding:12px;border-radius:8px;background:rgba(220,38,38,0.12);border:1px solid #dc2626;color:var(--text-primary,#f8fafc);font-size:12px;">${escapeHtml(this.errorMsg)}</div>`;
+    } else if (this.loading && !d) {
+      if (this.activeTab === 'diagnostics') {
+        tabBody = renderSkeletonCardStack({
+          label: 'Solving PyNeb nebular diagnostics',
+          cards: [
+            { titleWidth: 42, lineWidths: [92, 86, 74] },
+            { titleWidth: 34, lineWidths: [82, 68], compact: true },
+          ],
+        });
+      } else if (this.activeTab === 'abundances') {
+        tabBody = renderSkeletonCardStack({
+          label: 'Computing PyNeb ionic abundances',
+          cards: [
+            { titleWidth: 46, lineWidths: [88, 76, 68], compact: true },
+            { titleWidth: 38, lineWidths: [80, 62], compact: true },
+          ],
+        });
+      } else {
+        tabBody = renderSkeletonLines({
+          label: 'Generating run_pyneb.py and BibTeX',
+          widths: [52, 92, 84, 78, 64],
+          includeTitle: true,
+        });
+      }
     } else if (this.activeTab === 'diagnostics') {
       const rows = (d?.intersections ?? [])
         .map(
@@ -1003,7 +1030,7 @@ export class PynebToolkitModal {
 
       tabBody = `
         <div class="pyneb-canvas-wrap">
-          <canvas role="img" class="pyneb-canvas" data-pyneb-canvas aria-label="Pyneb diagnostic plot"></canvas>
+          <canvas role="img" class="pyneb-canvas" data-pyneb-canvas data-cursor="crosshair" aria-label="Pyneb diagnostic plot"></canvas>
           <div class="pyneb-hover-readout" data-pyneb-hover>Hover plot to inspect (log<sub>10</sub> n<sub>e</sub>, T<sub>e</sub>)</div>
         </div>
         <table class="pyneb-table">
@@ -1075,9 +1102,9 @@ export class PynebToolkitModal {
     } else {
       tabBody = `
         <div class="pyneb-actions">
-          <button type="button" class="pyneb-btn pyneb-btn-primary" data-pyneb-dl-py>Download run_pyneb.py</button>
-          <button type="button" class="pyneb-btn" data-pyneb-copy-py>Copy Script</button>
-          <button type="button" class="pyneb-btn" data-pyneb-copy-bib>Copy BibTeX</button>
+          <button type="button" class="pyneb-btn pyneb-btn-primary" data-pyneb-dl-py data-cursor="pointer">Download run_pyneb.py</button>
+          <button type="button" class="pyneb-btn" data-pyneb-copy-py data-cursor="pointer">Copy Script</button>
+          <button type="button" class="pyneb-btn" data-pyneb-copy-bib data-cursor="pointer">Copy BibTeX</button>
         </div>
         <pre class="pyneb-code">${escapeHtml(d?.run_pyneb_py ?? '# Run solver to generate run_pyneb.py')}</pre>
         <pre class="pyneb-code" style="max-height:140px;">${escapeHtml(d?.bibtex ?? '')}</pre>
@@ -1086,10 +1113,10 @@ export class PynebToolkitModal {
 
     const tabs = `
       <div class="pyneb-tabs" role="tablist" aria-label="PyNeb analysis views">
-        <button type="button" id="pyneb-tab-lab" role="tab" aria-selected="${lab ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${lab ? '0' : '-1'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
-        <button type="button" id="pyneb-tab-diagnostics" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${this.activeTab === 'diagnostics' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
-        <button type="button" id="pyneb-tab-abundances" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${this.activeTab === 'abundances' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
-        <button type="button" id="pyneb-tab-script" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${this.activeTab === 'script' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
+        <button type="button" id="pyneb-tab-lab" role="tab" aria-selected="${lab ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${lab ? '0' : '-1'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-cursor="pointer" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
+        <button type="button" id="pyneb-tab-diagnostics" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${this.activeTab === 'diagnostics' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics" data-cursor="pointer">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
+        <button type="button" id="pyneb-tab-abundances" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${this.activeTab === 'abundances' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances" data-cursor="pointer">Ionic Abundances</button>
+        <button type="button" id="pyneb-tab-script" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" aria-controls="pyneb-tabpanel" tabindex="${this.activeTab === 'script' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script" data-cursor="pointer">run_pyneb.py &amp; BibTeX</button>
       </div>`;
 
     host.setAttribute('aria-labelledby', `pyneb-tab-${this.activeTab}`);
@@ -1419,6 +1446,9 @@ export class PynebToolkitModal {
     this.loading = true;
     this.errorMsg = null;
     this.syncRunButton();
+    if (!this.data) {
+      this.renderMain();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pyneb/run`, {
