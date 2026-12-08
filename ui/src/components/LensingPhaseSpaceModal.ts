@@ -852,6 +852,13 @@ export class LensingPhaseSpaceModal {
     this.pendingBeta = null;
   }
 
+  private releaseSourceDragLock(): void {
+    if (this.draggingSource) {
+      this.draggingSource = false;
+      lockGlobalCursor(null);
+    }
+  }
+
   close(options: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
     this.abortPendingRequests();
@@ -863,10 +870,7 @@ export class LensingPhaseSpaceModal {
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
     this.openState = false;
-    if (this.draggingSource) {
-      this.draggingSource = false;
-      lockGlobalCursor(null);
-    }
+    this.releaseSourceDragLock();
     this.el.classList.remove('open');
     if (!options.silent) {
       uisfx.play('popover-close');
@@ -876,10 +880,7 @@ export class LensingPhaseSpaceModal {
 
   destroy(): void {
     this.destroyed = true;
-    if (this.draggingSource) {
-      this.draggingSource = false;
-      lockGlobalCursor(null);
-    }
+    this.releaseSourceDragLock();
     this._unbindRovingTablists();
     this.abortPendingRequests();
     if (this.lensDebounceTimer !== null) {
@@ -1176,6 +1177,7 @@ export class LensingPhaseSpaceModal {
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.lensingData) {
+      this.releaseSourceDragLock();
       this.bodyEl.innerHTML = renderSkeletonCardStack({
         label: 'Solving 2D FFT gravitational lensing potential and ray-tracing arcs',
         cards: [
@@ -1208,6 +1210,7 @@ export class LensingPhaseSpaceModal {
       this.renderLensingBody();
     } catch (e) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.releaseSourceDragLock();
       this.errorMsg = e instanceof Error ? e.message : String(e);
       this.bodyEl.innerHTML = `<div class="lp-status-banner" role="alert" aria-live="polite">Lensing computation failed: ${escapeHtml(this.errorMsg)}</div>`;
     } finally {
@@ -1265,6 +1268,7 @@ export class LensingPhaseSpaceModal {
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.phaseData) {
+      this.releaseSourceDragLock();
       this.bodyEl.innerHTML = renderSkeletonCardStack({
         label: 'Projecting cluster satellites into Rhee+17 phase space',
         cards: [
@@ -1295,6 +1299,7 @@ export class LensingPhaseSpaceModal {
       this.renderPhaseSpaceBody();
     } catch (e) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.releaseSourceDragLock();
       this.errorMsg = e instanceof Error ? e.message : String(e);
       this.bodyEl.innerHTML = `<div class="lp-status-banner" role="alert" aria-live="polite">Phase-space analysis failed: ${escapeHtml(this.errorMsg)}</div>`;
     } finally {
@@ -1307,6 +1312,7 @@ export class LensingPhaseSpaceModal {
   private renderLensingBody(): void {
     const d = this.lensingData;
     if (!d) return;
+    this.releaseSourceDragLock();
     this.sourcePillEl.textContent = d.source_label;
 
     const regimeClass = d.is_supercritical ? 'is-strong' : 'is-weak';
@@ -1432,17 +1438,17 @@ export class LensingPhaseSpaceModal {
       this.triggerRaytrace(pt[0], pt[1]);
     });
 
-    const stopDrag = (ev: PointerEvent) => {
+    const stopDrag = (ev?: PointerEvent) => {
       if (!this.draggingSource) return;
-      this.draggingSource = false;
+      this.releaseSourceDragLock();
       setElementCursor(canvas, 'crosshair');
-      lockGlobalCursor(null);
-      if (canvas.hasPointerCapture(ev.pointerId)) {
+      if (ev && canvas.hasPointerCapture(ev.pointerId)) {
         canvas.releasePointerCapture(ev.pointerId);
       }
     };
     canvas.addEventListener('pointerup', stopDrag);
     canvas.addEventListener('pointercancel', stopDrag);
+    canvas.addEventListener('lostpointercapture', () => stopDrag());
   }
 
   private triggerRaytrace(bx: number, by: number): void {
@@ -1519,6 +1525,7 @@ export class LensingPhaseSpaceModal {
   private renderPhaseSpaceBody(): void {
     const d = this.phaseData;
     if (!d) return;
+    this.releaseSourceDragLock();
     this.sourcePillEl.textContent = d.source_label;
 
     const zoneStats = Array.isArray(d.zone_stats) ? d.zone_stats : [];

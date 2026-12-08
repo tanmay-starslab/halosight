@@ -263,6 +263,8 @@ describe('Wave 174A galaxy, dynamics, and lensing modals shimmer skeletons & sem
     assert.match(src, /lockGlobalCursor\('grabbing'\)/);
     assert.match(src, /setElementCursor\(canvas, 'crosshair'\)/);
     assert.match(src, /setElementCursor\(canvas, best \? 'pointer' : 'crosshair'\)/);
+    assert.match(src, /addEventListener\('lostpointercapture'/);
+    assert.match(src, /releaseSourceDragLock\(\)/);
     assert.match(src, /\.lp-btn-xs \{[\s\S]*?min-height: 24px;[\s\S]*?min-width: 24px;/);
 
     assert.doesNotMatch(src, /Computing gravitational lensing maps\.\.\./);
@@ -342,6 +344,94 @@ describe('Wave 174A galaxy, dynamics, and lensing modals shimmer skeletons & sem
       await phaseReq;
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('clears cold-load skeletons on non-aborted fetch errors in GalacticDynamicsModal and GalapyToolkitModal', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: 'backend unavailable' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    try {
+      const gdModal = Object.create(GalacticDynamicsModal.prototype) as Record<string, unknown>;
+      gdModal.destroyed = false;
+      gdModal.pendingRefresh = false;
+      gdModal.integrateAbortController = null;
+      gdModal.reqSeq = 0;
+      gdModal.data = null;
+      gdModal.statusEl = { textContent: '' };
+      gdModal.kpiStripEl = { innerHTML: '' };
+      gdModal.benchTableBodyEl = { innerHTML: '' };
+      gdModal.buildPayload = () => ({ preset: 'gd1_stream' });
+      gdModal.opts = {};
+
+      await (gdModal as unknown as { refreshAll: () => Promise<void> }).refreshAll();
+      assert.equal((gdModal.kpiStripEl as { innerHTML: string }).innerHTML, '');
+      assert.equal((gdModal.benchTableBodyEl as { innerHTML: string }).innerHTML, '');
+
+      const gpKpisEl = { innerHTML: '' };
+      const gpPanelEl = { innerHTML: '' };
+      const gpStatusEl = { textContent: '' };
+      const gpModal = Object.create(GalapyToolkitModal.prototype) as Record<string, unknown>;
+      gpModal.runController = null;
+      gpModal.runRequestGen = 0;
+      gpModal.result = null;
+      gpModal.req = { preset_id: 'highz_dsfg' };
+      gpModal.backdrop = {
+        querySelector: (sel: string) => {
+          if (sel === '[data-slot="kpis"]') return gpKpisEl;
+          if (sel === '[data-slot="panel"]') return gpPanelEl;
+          if (sel === '[data-slot="status-text"]') return gpStatusEl;
+          return null;
+        },
+      };
+      gpModal.showErrorBanner = () => {};
+
+      await (gpModal as unknown as { runModel: () => Promise<void> }).runModel();
+      assert.equal(gpKpisEl.innerHTML, '');
+      assert.equal(gpPanelEl.innerHTML, '');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('LensingPhaseSpaceModal releases draggingSource and global cursor lock when fetchLensingAnalysis replaces body on error', async () => {
+    const origFetch = globalThis.fetch;
+    const origDoc = globalThis.document;
+    const dataset: Record<string, string | undefined> = { cursorLock: 'grabbing' };
+    (globalThis as unknown as { document: unknown }).document = {
+      documentElement: { dataset },
+    };
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: 'fft failed' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    try {
+      const modal = Object.create(LensingPhaseSpaceModal.prototype) as Record<string, unknown>;
+      modal.destroyed = false;
+      modal.pendingLensRefresh = false;
+      modal.analyzeAbortController = null;
+      modal.reqSeq = 0;
+      modal.errorMsg = null;
+      modal.activeTab = 'lensing';
+      modal.lensingPreset = 'cluster_macs_nfw';
+      modal.zLens = 0.35;
+      modal.zSource = 1.5;
+      modal.lensingData = { cache_key: 'existing' };
+      modal.draggingSource = true;
+      modal.bodyEl = { innerHTML: '' };
+
+      await (modal as unknown as { fetchLensingAnalysis: () => Promise<void> }).fetchLensingAnalysis();
+      assert.equal(modal.draggingSource, false);
+      assert.equal(dataset.cursorLock, undefined);
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as unknown as { document: unknown }).document = origDoc;
     }
   });
 });

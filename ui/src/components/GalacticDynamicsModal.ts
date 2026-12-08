@@ -906,6 +906,10 @@ export class GalacticDynamicsModal {
       this.redrawActiveTab();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.benchTableBodyEl.innerHTML = '';
+      }
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Galactic Dynamics API Error', String(err));
     } finally {

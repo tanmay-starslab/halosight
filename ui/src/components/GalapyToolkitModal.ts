@@ -1676,6 +1676,12 @@ export class GalapyToolkitModal {
     } catch (err) {
       if (controller.signal.aborted || gen !== this.runRequestGen) return;
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.result) {
+        const kpisEl = this.backdrop.querySelector<HTMLElement>('[data-slot="kpis"]');
+        if (kpisEl) kpisEl.innerHTML = '';
+        const panelEl = this.backdrop.querySelector<HTMLElement>('[data-slot="panel"]');
+        if (panelEl) panelEl.innerHTML = '';
+      }
       this.showErrorBanner(msg);
       if (statusEl) statusEl.textContent = 'Error running GalaPy model';
     }

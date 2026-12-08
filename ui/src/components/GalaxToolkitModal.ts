@@ -1800,6 +1800,12 @@ export class GalaxToolkitModal {
     }
   }
 
+  private clearColdLoadingGradSkeleton(): void {
+    if (this.lastResult) return;
+    const tbody = this.backdrop?.querySelector<HTMLElement>('[data-galax-grad-tbody]');
+    if (tbody) tbody.innerHTML = '';
+  }
+
   private async runSimulation(): Promise<void> {
     this.runAbort?.abort();
     const ctrl = new AbortController();
@@ -1821,6 +1827,7 @@ export class GalaxToolkitModal {
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
         this.setColdLoadingVisible(false);
+        this.clearColdLoadingGradSkeleton();
         this.setError(payload.error || `galax request failed (${resp.status})`);
         return;
       }
@@ -1831,6 +1838,7 @@ export class GalaxToolkitModal {
       if (gen !== this.runRequestGen) return;
       if ((err as Error)?.name === 'AbortError') return;
       this.setColdLoadingVisible(false);
+      this.clearColdLoadingGradSkeleton();
       this.setError(`Failed to run galax simulation: ${(err as Error)?.message ?? 'network error'}`);
     }
   }
