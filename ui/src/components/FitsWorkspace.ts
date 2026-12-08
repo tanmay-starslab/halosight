@@ -1419,7 +1419,6 @@ export class FitsWorkspace {
   private fetching = false;
   private loading = false;
   private inFlightDone: (() => void) | null = null;
-  private canvasStageEl: HTMLElement | null = null;
   private loadingHairlineEl: HTMLElement | null = null;
   private computingPillEl: HTMLElement | null = null;
   private needsRefresh = true;
@@ -1698,7 +1697,6 @@ export class FitsWorkspace {
     this.fieldSelectEl = this.el.querySelector('[data-slot="field-select"]')!;
     this.ytModeSelectEl = this.el.querySelector('[data-slot="yt-mode-select"]')!;
     this.sliceOffsetGroupEl = this.el.querySelector('[data-slot="slice-offset-group"]')!;
-    this.canvasStageEl = this.el.querySelector('[data-slot="canvas-stage"]');
     this.loadingHairlineEl = this.el.querySelector('[data-slot="fits-loading-hairline"]');
     this.computingPillEl = this.el.querySelector('[data-slot="fits-computing-pill"]');
     this.sliceOffsetLabelEl = this.el.querySelector('[data-slot="slice-offset-label"]')!;
