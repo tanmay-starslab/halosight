@@ -377,7 +377,7 @@ def emission_measure_from_halpha_rayleigh(
     """
     i_ha = _validate_positive(intensity_rayleigh, "intensity_rayleigh")
     t_k = _validate_positive(temp_k, "temp_k")
-    return EM_COEFF_RAYLEIGH_1E4K * ((t_k / 1.0e4) ** EM_TEMP_EXPONENT) * i_ha
+    return EM_COEFF_RAYLEIGH_1E4K * math.pow(t_k / 1.0e4, EM_TEMP_EXPONENT) * i_ha
 
 
 def halpha_rayleigh_from_emission_measure(
@@ -404,7 +404,7 @@ def halpha_rayleigh_from_emission_measure(
     """
     em = _validate_positive(em_pc_cm6, "em_pc_cm6")
     t_k = _validate_positive(temp_k, "temp_k")
-    return em / (EM_COEFF_RAYLEIGH_1E4K * ((t_k / 1.0e4) ** EM_TEMP_EXPONENT))
+    return em / (EM_COEFF_RAYLEIGH_1E4K * math.pow(t_k / 1.0e4, EM_TEMP_EXPONENT))
 
 
 def volume_filling_factor_dm_em(
@@ -588,7 +588,7 @@ def dig_fraction_from_halpha_sb(
 
     if sb <= sigma_0:
         return 1.0
-    return min(1.0, (sb / sigma_0) ** (-beta))
+    return min(1.0, math.pow(sb / sigma_0, -beta))
 
 
 def classify_dig_vs_hii(
@@ -647,7 +647,7 @@ def case_b_recombination_coeff_cm3_s(temp_k: float = 1.0e4) -> float:
         :math:`\\mathrm{cm^3\\,s^{-1}}`.
     """
     t_k = _validate_positive(temp_k, "temp_k")
-    return ALPHA_B_1E4K_CM3_S * ((t_k / 1.0e4) ** ALPHA_B_TEMP_EXPONENT)
+    return ALPHA_B_1E4K_CM3_S * math.pow(t_k / 1.0e4, ALPHA_B_TEMP_EXPONENT)
 
 
 def recombination_power_per_area_erg_s_cm2(
