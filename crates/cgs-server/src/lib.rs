@@ -4807,6 +4807,52 @@ pub const CANONICAL_TOOLKIT_SLUGS: &[&str] = &[
     "xspec",
 ];
 
+/// Canonical alphabetically sorted subset of `CANONICAL_TOOLKIT_SLUGS` (35/46) supporting
+/// direct `uv`-managed real upstream Python execution via `/api/toolkits/{slug}/run`
+/// (`prefer_upstream: true` / `engine_mode: "upstream"`).
+pub const REAL_UPSTREAM_TOOLKIT_SLUGS: &[&str] = &[
+    "agama",
+    "arepo-sublink",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "colossus",
+    "dsps",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "galapy",
+    "galax",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "grizli",
+    "halotools",
+    "halox",
+    "lenstronomy",
+    "linetools",
+    "msaexp",
+    "phoebe",
+    "pianistpy",
+    "ppxf",
+    "prospector",
+    "pyigm",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rbcodes",
+    "rebound",
+    "rockstar",
+    "swift",
+    "trident-yt",
+    "voigtfit",
+];
+
+/// Return true if `slug` supports direct `uv`-managed real upstream execution.
+pub fn toolkit_supports_real_upstream(slug: &str) -> bool {
+    REAL_UPSTREAM_TOOLKIT_SLUGS.contains(&slug)
+}
+
 /// Return the status route subpath (`status`, `bridge`, or `engines`) for a canonical toolkit slug.
 pub fn toolkit_status_subpath(slug: &str) -> &'static str {
     match slug {
