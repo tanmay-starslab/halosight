@@ -1632,3 +1632,190 @@ fn hosted_raycast_3d_inclination_grid_sweep_e2e_mock_server_and_summary_json() {
 
     assert_eq!(server.join().expect("join mock"), 16);
 }
+
+#[test]
+fn test_cli_health_check_etag_and_refresh_200_to_304() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock etag server");
+    let addr = listener.local_addr().expect("mock local addr");
+    let base_url = format!("http://{addr}");
+
+    // Two CLI invocations, 5 HTTP requests each = 10 total requests:
+    //   Run 1 (`--url <base_url> --check-etag --json`):
+    //     1. GET /api/health
+    //     2. GET /api/backends/status                      -> 200 + ETag + HIT
+    //     3. GET /api/backends/status (If-None-Match)      -> 304 + 0 B
+    //     4. GET /api/envs                                 -> 200 + ETag + MISS
+    //     5. GET /api/envs (If-None-Match)                 -> 304 + 0 B
+    //   Run 2 (`--server <base_url>/api/health --check-etag --refresh`):
+    //     6. GET /api/health
+    //     7. GET /api/backends/status?refresh=true         -> 200 + ETag + MISS
+    //     8. GET /api/backends/status (If-None-Match)      -> 304 + 0 B
+    //     9. GET /api/envs                                 -> 200 + ETag + MISS
+    //    10. GET /api/envs (If-None-Match)                 -> 304 + 0 B
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read http request");
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("").to_string();
+            let if_none_match = req.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("if-none-match") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            });
+            seen.push((first_line.clone(), if_none_match.clone()));
+
+            if first_line.starts_with("GET /api/health ") {
+                let body = serde_json::json!({
+                    "status": "ok",
+                    "engine": "cgs-core-rust",
+                    "version": "0.8.2",
+                    "uptime_secs": 125
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write health");
+            } else if first_line.starts_with("GET /api/backends/status") {
+                let etag = "W/\"backends-v1-abc\"";
+                if if_none_match.as_deref() == Some(etag) {
+                    let resp = format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: private, no-cache\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write backends 304");
+                } else {
+                    let cache = if first_line.contains("?refresh=true") {
+                        "MISS"
+                    } else {
+                        "HIT"
+                    };
+                    let body = serde_json::json!({
+                        "installed_packages": 12,
+                        "total_packages": 46
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag}\r\nx-cgs-cache: {cache}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write backends 200");
+                }
+            } else if first_line.starts_with("GET /api/envs") {
+                let etag = "W/\"envs-v1-xyz\"";
+                if if_none_match.as_deref() == Some(etag) {
+                    let resp = format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: private, no-cache\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write envs 304");
+                } else {
+                    let body = serde_json::json!({
+                        "envs": [],
+                        "default_env": "system"
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag}\r\nx-cgs-cache: MISS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write envs 200");
+                }
+            } else {
+                panic!("unexpected request: {first_line}");
+            }
+        }
+        seen
+    });
+
+    // Run 1: `--json` with `--check-etag`
+    let out_json = Command::new(cgs_bin())
+        .args(["health", "--url", &base_url, "--check-etag", "--json"])
+        .output()
+        .expect("run cgs health --check-etag --json");
+    assert!(
+        out_json.status.success(),
+        "cgs health --check-etag --json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let j: serde_json::Value =
+        serde_json::from_slice(&out_json.stdout).expect("parse health etag json");
+    assert_eq!(j["uptime_secs"], 125);
+    assert_eq!(j["etag_diagnostics"]["refresh"], false);
+    assert_eq!(j["etag_diagnostics"]["all_revalidated_304"], true);
+    assert_eq!(j["etag_diagnostics"]["revalidated_count"], 2);
+    assert_eq!(j["etag_diagnostics"]["total_count"], 2);
+    let probes = j["etag_diagnostics"]["probes"]
+        .as_array()
+        .expect("probes array");
+    assert_eq!(probes.len(), 2);
+    assert_eq!(probes[0]["endpoint"], "/api/backends/status");
+    assert_eq!(probes[0]["status"], 200);
+    assert_eq!(probes[0]["etag"], "W/\"backends-v1-abc\"");
+    assert_eq!(probes[0]["x_cgs_cache"], "HIT");
+    assert!(probes[0]["body_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(probes[0]["conditional_status"], 304);
+    assert_eq!(probes[0]["conditional_body_bytes"], 0);
+    assert_eq!(probes[0]["revalidated_304"], true);
+
+    assert_eq!(probes[1]["endpoint"], "/api/envs");
+    assert_eq!(probes[1]["status"], 200);
+    assert_eq!(probes[1]["etag"], "W/\"envs-v1-xyz\"");
+    assert_eq!(probes[1]["x_cgs_cache"], "MISS");
+    assert!(probes[1]["body_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(probes[1]["conditional_status"], 304);
+    assert_eq!(probes[1]["conditional_body_bytes"], 0);
+    assert_eq!(probes[1]["revalidated_304"], true);
+
+    // Run 2: human-readable with `--server <base_url>/api/health --check-etag --refresh`
+    let health_endpoint = format!("{base_url}/api/health");
+    let out_text = Command::new(cgs_bin())
+        .args([
+            "health",
+            "--server",
+            &health_endpoint,
+            "--check-etag",
+            "--refresh",
+        ])
+        .output()
+        .expect("run cgs health --server --check-etag --refresh");
+    assert!(
+        out_text.status.success(),
+        "cgs health --server --check-etag --refresh failed: {}",
+        String::from_utf8_lossy(&out_text.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out_text.stdout);
+    assert!(stdout.contains("Uptime:    125s (2m 5s)"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("ETag/304:  2/2 revalidated (304 Not Modified) [refresh]"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("/api/backends/status: 200 -> 304 OK"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("cache=MISS"), "stdout: {stdout}");
+    assert!(stdout.contains("/api/envs: 200 -> 304 OK"), "stdout: {stdout}");
+    assert!(stdout.contains("-> 0 B"), "stdout: {stdout}");
+
+    let seen = server.join().expect("join mock etag server");
+    assert_eq!(seen.len(), 10);
+    assert!(seen[1].0.starts_with("GET /api/backends/status HTTP/"));
+    assert_eq!(seen[2].1.as_deref(), Some("W/\"backends-v1-abc\""));
+    assert_eq!(seen[4].1.as_deref(), Some("W/\"envs-v1-xyz\""));
+    assert!(seen[6].0.starts_with("GET /api/backends/status?refresh=true HTTP/"));
+    assert!(seen[7].0.starts_with("GET /api/backends/status HTTP/"));
+    assert_eq!(seen[7].1.as_deref(), Some("W/\"backends-v1-abc\""));
+    assert_eq!(seen[9].1.as_deref(), Some("W/\"envs-v1-xyz\""));
+}

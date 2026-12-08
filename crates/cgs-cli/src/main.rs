@@ -1301,7 +1301,7 @@ struct InspectArgs {
 struct HealthArgs {
     /// Optional base URL of a running `cgs serve` instance (e.g. http://127.0.0.1:8790).
     /// When omitted, checks local in-process HaloSight engine health.
-    #[arg(long)]
+    #[arg(long, alias = "server")]
     url: Option<String>,
     /// Optional bearer token for authenticating `--url` probes (defaults to CGS_AUTH_TOKEN env var).
     #[arg(long)]
@@ -1313,6 +1313,13 @@ struct HealthArgs {
         value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(100..=60_000)
     )]
     timeout_ms: u64,
+    /// Verify RFC 9110 ETag / 304 Not Modified revalidation on `/api/backends/status` and `/api/envs`.
+    /// Requires `--url` (or `--server`).
+    #[arg(long, default_value_t = false, requires = "url")]
+    check_etag: bool,
+    /// Bypass cached backend probe results (`?refresh=true`) during `--check-etag` diagnostics.
+    #[arg(long, default_value_t = false, requires = "check_etag")]
+    refresh: bool,
     /// Emit full machine-readable JSON health report.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -7435,6 +7442,225 @@ fn parse_cache_status_header(headers: &reqwest::header::HeaderMap) -> Option<Str
         .map(|s| s.to_ascii_uppercase())
 }
 
+fn parse_etag_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn normalize_health_base_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/api/health")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn build_conditional_get_request(
+    client: &reqwest::Client,
+    url: &str,
+    etag: Option<&str>,
+    token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client.get(url);
+    if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+    }
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    req
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EtagProbeResult {
+    endpoint: String,
+    url: String,
+    conditional_url: String,
+    status: u16,
+    etag: Option<String>,
+    x_cgs_cache: Option<String>,
+    body_bytes: usize,
+    latency_ms: f64,
+    conditional_status: Option<u16>,
+    conditional_body_bytes: Option<usize>,
+    conditional_latency_ms: Option<f64>,
+    revalidated_304: bool,
+}
+
+impl EtagProbeResult {
+    fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "endpoint": self.endpoint,
+            "url": self.url,
+            "conditional_url": self.conditional_url,
+            "status": self.status,
+            "etag": self.etag,
+            "x_cgs_cache": self.x_cgs_cache,
+            "body_bytes": self.body_bytes,
+            "latency_ms": self.latency_ms,
+            "conditional_status": self.conditional_status,
+            "conditional_body_bytes": self.conditional_body_bytes,
+            "conditional_latency_ms": self.conditional_latency_ms,
+            "revalidated_304": self.revalidated_304,
+        })
+    }
+}
+
+fn build_etag_probe_targets(refresh: bool) -> [(&'static str, &'static str, &'static str); 2] {
+    [
+        (
+            "/api/backends/status",
+            build_backends_status_uri(refresh),
+            "/api/backends/status",
+        ),
+        ("/api/envs", "/api/envs", "/api/envs"),
+    ]
+}
+
+fn format_uptime_secs(uptime_secs: u64) -> String {
+    if uptime_secs < 60 {
+        format!("{uptime_secs}s")
+    } else if uptime_secs < 3_600 {
+        let mins = uptime_secs / 60;
+        let secs = uptime_secs % 60;
+        format!("{uptime_secs}s ({mins}m {secs}s)")
+    } else {
+        let hours = uptime_secs / 3_600;
+        let mins = (uptime_secs % 3_600) / 60;
+        let secs = uptime_secs % 60;
+        format!("{uptime_secs}s ({hours}h {mins}m {secs}s)")
+    }
+}
+
+fn format_etag_probe_line(probe: &EtagProbeResult) -> String {
+    let cache_part = probe
+        .x_cgs_cache
+        .as_deref()
+        .map(|c| format!(", cache={c}"))
+        .unwrap_or_default();
+    match (
+        probe.etag.as_deref(),
+        probe.conditional_status,
+        probe.conditional_body_bytes,
+        probe.conditional_latency_ms,
+    ) {
+        (Some(tag), Some(cond_status), Some(cond_bytes), Some(cond_ms)) => {
+            let verdict = if probe.revalidated_304 { "OK" } else { "MISMATCH" };
+            format!(
+                "  {}: {} -> {} {} (etag={}{}, {} B -> {} B, {:.2} ms -> {:.2} ms)",
+                probe.endpoint,
+                probe.status,
+                cond_status,
+                verdict,
+                tag,
+                cache_part,
+                probe.body_bytes,
+                cond_bytes,
+                probe.latency_ms,
+                cond_ms
+            )
+        }
+        _ => format!(
+            "  {}: {} (no ETag header{}, {} B, {:.2} ms)",
+            probe.endpoint, probe.status, cache_part, probe.body_bytes, probe.latency_ms
+        ),
+    }
+}
+
+fn etag_diagnostics_json(refresh: bool, probes: &[EtagProbeResult]) -> serde_json::Value {
+    let revalidated_count = probes.iter().filter(|p| p.revalidated_304).count();
+    let total_count = probes.len();
+    serde_json::json!({
+        "refresh": refresh,
+        "all_revalidated_304": total_count > 0 && revalidated_count == total_count,
+        "revalidated_count": revalidated_count,
+        "total_count": total_count,
+        "probes": probes.iter().map(EtagProbeResult::to_json_value).collect::<Vec<_>>(),
+    })
+}
+
+async fn probe_endpoint_etag(
+    client: &reqwest::Client,
+    base_url: &str,
+    endpoint_label: &str,
+    initial_uri: &str,
+    conditional_uri: &str,
+    auth_token: Option<&str>,
+) -> Result<EtagProbeResult, CliError> {
+    let initial_url = resolve_remote_api_url(base_url, initial_uri)?;
+    let conditional_url = resolve_remote_api_url(base_url, conditional_uri)?;
+
+    let t0 = Instant::now();
+    let resp1 = build_conditional_get_request(client, &initial_url, None, auth_token)
+        .send()
+        .await
+        .map_err(|e| {
+            CliError::Runtime(format!(
+                "ETag diagnostic probe to '{initial_url}' failed: {e}"
+            ))
+        })?;
+    let status = resp1.status().as_u16();
+    let etag = parse_etag_header(resp1.headers());
+    let x_cgs_cache = parse_cache_status_header(resp1.headers());
+    let body1 = resp1.bytes().await.map_err(|e| {
+        CliError::Runtime(format!(
+            "Failed reading ETag diagnostic response from '{initial_url}': {e}"
+        ))
+    })?;
+    let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let body_bytes = body1.len();
+
+    let (conditional_status, conditional_body_bytes, conditional_latency_ms) =
+        if let Some(ref tag) = etag {
+            let t1 = Instant::now();
+            let resp2 = build_conditional_get_request(
+                client,
+                &conditional_url,
+                Some(tag.as_str()),
+                auth_token,
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                CliError::Runtime(format!(
+                    "Conditional ETag probe to '{conditional_url}' failed: {e}"
+                ))
+            })?;
+            let cond_status = resp2.status().as_u16();
+            let body2 = resp2.bytes().await.map_err(|e| {
+                CliError::Runtime(format!(
+                    "Failed reading conditional ETag response from '{conditional_url}': {e}"
+                ))
+            })?;
+            let cond_latency_ms = (t1.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+            (Some(cond_status), Some(body2.len()), Some(cond_latency_ms))
+        } else {
+            (None, None, None)
+        };
+
+    let revalidated_304 =
+        etag.is_some() && conditional_status == Some(304) && conditional_body_bytes == Some(0);
+
+    Ok(EtagProbeResult {
+        endpoint: endpoint_label.to_string(),
+        url: initial_url,
+        conditional_url,
+        status,
+        etag,
+        x_cgs_cache,
+        body_bytes,
+        latency_ms,
+        conditional_status,
+        conditional_body_bytes,
+        conditional_latency_ms,
+        revalidated_304,
+    })
+}
+
 fn format_cache_latency_suffix(latency_ms: f64, cache_status: Option<&str>) -> String {
     match cache_status {
         Some(cs) => format!("{latency_ms:.2} ms, cache: {cs}"),
@@ -7528,16 +7754,16 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
         url,
         token,
         timeout_ms,
+        check_etag,
+        refresh,
         json,
     } = args;
 
     if let Some(raw_url) = url {
         let probe_url = resolve_remote_api_url(&raw_url, "/api/health")?;
         let client = build_remote_http_client(timeout_ms)?;
-        let mut req = client.get(&probe_url);
-        if let Some(tok) = resolve_remote_auth_token(token.as_deref()) {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
+        let auth_token = resolve_remote_auth_token(token.as_deref());
+        let req = build_conditional_get_request(&client, &probe_url, None, auth_token.as_deref());
         let t0 = Instant::now();
         let resp = req.send().await.map_err(|e| {
             CliError::Runtime(format!("Health probe to '{probe_url}' failed: {e}"))
@@ -7562,12 +7788,38 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
                 "Invalid JSON health response from '{probe_url}': {e}"
             ))
         })?;
+        let etag_probes = if check_etag {
+            let base_url = normalize_health_base_url(&raw_url);
+            let mut probes = Vec::with_capacity(2);
+            for (endpoint_label, initial_uri, conditional_uri) in build_etag_probe_targets(refresh)
+            {
+                let probe = probe_endpoint_etag(
+                    &client,
+                    &base_url,
+                    endpoint_label,
+                    initial_uri,
+                    conditional_uri,
+                    auth_token.as_deref(),
+                )
+                .await?;
+                probes.push(probe);
+            }
+            Some(probes)
+        } else {
+            None
+        };
         if let Some(obj) = body.as_object_mut() {
             obj.insert("mode".to_string(), serde_json::json!("remote"));
             obj.insert("url".to_string(), serde_json::json!(probe_url));
             obj.insert("latency_ms".to_string(), serde_json::json!(latency_ms));
             if let Some(ref cs) = cache_status {
                 obj.insert("cache".to_string(), serde_json::json!(cs));
+            }
+            if let Some(ref probes) = etag_probes {
+                obj.insert(
+                    "etag_diagnostics".to_string(),
+                    etag_diagnostics_json(refresh, probes),
+                );
             }
         }
         if json {
@@ -7589,6 +7841,20 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
             println!("HaloSight Health: {status} (remote)");
             println!("Endpoint:  {probe_url} ({meta})");
             println!("Engine:    {engine} v{version}");
+            if let Some(uptime_secs) = body.get("uptime_secs").and_then(|v| v.as_u64()) {
+                println!("Uptime:    {}", format_uptime_secs(uptime_secs));
+            }
+            if let Some(ref probes) = etag_probes {
+                let passed = probes.iter().filter(|p| p.revalidated_304).count();
+                println!(
+                    "ETag/304:  {passed}/{} revalidated (304 Not Modified){}",
+                    probes.len(),
+                    if refresh { " [refresh]" } else { "" }
+                );
+                for probe in probes {
+                    println!("{}", format_etag_probe_line(probe));
+                }
+            }
         }
         return Ok(());
     }
@@ -7628,6 +7894,9 @@ async fn run_health_command(args: HealthArgs) -> Result<(), CliError> {
             .unwrap_or("unknown");
         println!("HaloSight Health: {status} (local)");
         println!("Engine:    {engine} v{version}");
+        if let Some(uptime_secs) = body.get("uptime_secs").and_then(|v| v.as_u64()) {
+            println!("Uptime:    {}", format_uptime_secs(uptime_secs));
+        }
         println!("Models:    c17-fg11, c23-fg20 ({} ions)", ALL_IONS.len());
         println!("Cache dir: {}", cache_dir.display());
     }
@@ -14180,5 +14449,202 @@ mod tests {
             assert!((got_az - exp_az).abs() < 1e-6, "idx {i}: az={got_az}");
             assert!((got_inc - exp_inc).abs() < 1e-6, "idx {i}: inc={got_inc}");
         }
+    }
+
+    #[test]
+    fn test_health_etag_diagnostics_helpers_and_cli_parsing() {
+        // 1. ETag header extraction
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_etag_header(&headers), None);
+        headers.insert(
+            reqwest::header::ETAG,
+            reqwest::header::HeaderValue::from_static("  W/\"abc123\"  "),
+        );
+        assert_eq!(parse_etag_header(&headers).as_deref(), Some("W/\"abc123\""));
+        headers.insert(
+            reqwest::header::ETAG,
+            reqwest::header::HeaderValue::from_static("\"strong-tag\""),
+        );
+        assert_eq!(
+            parse_etag_header(&headers).as_deref(),
+            Some("\"strong-tag\"")
+        );
+        headers.insert(
+            reqwest::header::ETAG,
+            reqwest::header::HeaderValue::from_static("   "),
+        );
+        assert_eq!(parse_etag_header(&headers), None);
+
+        // 2. Base URL normalization when /api/health suffix is present
+        assert_eq!(
+            normalize_health_base_url("http://127.0.0.1:8790/"),
+            "http://127.0.0.1:8790"
+        );
+        assert_eq!(
+            normalize_health_base_url("http://127.0.0.1:8790/api/health"),
+            "http://127.0.0.1:8790"
+        );
+        assert_eq!(
+            normalize_health_base_url("http://127.0.0.1:8790/api/health/"),
+            "http://127.0.0.1:8790"
+        );
+
+        // 3. Conditional GET request builder
+        let client = build_remote_http_client(3_000).expect("build client");
+        let req_plain = build_conditional_get_request(
+            &client,
+            "http://127.0.0.1:8790/api/envs",
+            None,
+            None,
+        )
+        .build()
+        .expect("build plain request");
+        assert!(req_plain.headers().get(reqwest::header::IF_NONE_MATCH).is_none());
+        assert!(req_plain.headers().get(reqwest::header::AUTHORIZATION).is_none());
+
+        let req_cond = build_conditional_get_request(
+            &client,
+            "http://127.0.0.1:8790/api/envs",
+            Some("W/\"env-etag\""),
+            Some("secret-tok"),
+        )
+        .build()
+        .expect("build conditional request");
+        assert_eq!(
+            req_cond
+                .headers()
+                .get(reqwest::header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok()),
+            Some("W/\"env-etag\"")
+        );
+        assert_eq!(
+            req_cond
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer secret-tok")
+        );
+
+        // 4. Probe target URIs for refresh=false vs refresh=true
+        assert_eq!(
+            build_etag_probe_targets(false),
+            [
+                (
+                    "/api/backends/status",
+                    "/api/backends/status",
+                    "/api/backends/status",
+                ),
+                ("/api/envs", "/api/envs", "/api/envs"),
+            ]
+        );
+        assert_eq!(
+            build_etag_probe_targets(true),
+            [
+                (
+                    "/api/backends/status",
+                    "/api/backends/status?refresh=true",
+                    "/api/backends/status",
+                ),
+                ("/api/envs", "/api/envs", "/api/envs"),
+            ]
+        );
+
+        // 5. Uptime & ETag probe summary formatters
+        assert_eq!(format_uptime_secs(0), "0s");
+        assert_eq!(format_uptime_secs(42), "42s");
+        assert_eq!(format_uptime_secs(125), "125s (2m 5s)");
+        assert_eq!(format_uptime_secs(3661), "3661s (1h 1m 1s)");
+
+        let ok_probe = EtagProbeResult {
+            endpoint: "/api/backends/status".to_string(),
+            url: "http://127.0.0.1:8790/api/backends/status".to_string(),
+            conditional_url: "http://127.0.0.1:8790/api/backends/status".to_string(),
+            status: 200,
+            etag: Some("W/\"abc\"".to_string()),
+            x_cgs_cache: Some("HIT".to_string()),
+            body_bytes: 512,
+            latency_ms: 3.1,
+            conditional_status: Some(304),
+            conditional_body_bytes: Some(0),
+            conditional_latency_ms: Some(0.8),
+            revalidated_304: true,
+        };
+        let ok_line = format_etag_probe_line(&ok_probe);
+        assert!(ok_line.contains("/api/backends/status: 200 -> 304 OK"), "{ok_line}");
+        assert!(ok_line.contains("etag=W/\"abc\""), "{ok_line}");
+        assert!(ok_line.contains("cache=HIT"), "{ok_line}");
+        assert!(ok_line.contains("512 B -> 0 B"), "{ok_line}");
+
+        let mismatch_probe = EtagProbeResult {
+            endpoint: "/api/envs".to_string(),
+            url: "http://127.0.0.1:8790/api/envs".to_string(),
+            conditional_url: "http://127.0.0.1:8790/api/envs".to_string(),
+            status: 200,
+            etag: Some("W/\"def\"".to_string()),
+            x_cgs_cache: Some("MISS".to_string()),
+            body_bytes: 256,
+            latency_ms: 2.0,
+            conditional_status: Some(200),
+            conditional_body_bytes: Some(256),
+            conditional_latency_ms: Some(1.9),
+            revalidated_304: false,
+        };
+        let mismatch_line = format_etag_probe_line(&mismatch_probe);
+        assert!(mismatch_line.contains("200 -> 200 MISMATCH"), "{mismatch_line}");
+
+        let missing_probe = EtagProbeResult {
+            endpoint: "/api/envs".to_string(),
+            url: "http://127.0.0.1:8790/api/envs".to_string(),
+            conditional_url: "http://127.0.0.1:8790/api/envs".to_string(),
+            status: 200,
+            etag: None,
+            x_cgs_cache: None,
+            body_bytes: 128,
+            latency_ms: 1.5,
+            conditional_status: None,
+            conditional_body_bytes: None,
+            conditional_latency_ms: None,
+            revalidated_304: false,
+        };
+        let missing_line = format_etag_probe_line(&missing_probe);
+        assert!(missing_line.contains("no ETag header"), "{missing_line}");
+
+        let diag_json = etag_diagnostics_json(true, &[ok_probe, mismatch_probe]);
+        assert_eq!(diag_json["refresh"], true);
+        assert_eq!(diag_json["all_revalidated_304"], false);
+        assert_eq!(diag_json["revalidated_count"], 1);
+        assert_eq!(diag_json["total_count"], 2);
+        assert_eq!(diag_json["probes"].as_array().map(Vec::len), Some(2));
+
+        // 6. CLI flag parsing for `cgs health --check-etag [--refresh]`
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "health",
+            "--server",
+            "http://127.0.0.1:8790",
+            "--check-etag",
+            "--refresh",
+            "--json",
+        ])
+        .expect("parse health --server --check-etag --refresh --json");
+        match parsed.command {
+            Commands::Health(args) => {
+                assert_eq!(args.url.as_deref(), Some("http://127.0.0.1:8790"));
+                assert!(args.check_etag);
+                assert!(args.refresh);
+                assert!(args.json);
+            }
+            _ => panic!("expected Commands::Health"),
+        }
+
+        // `--check-etag` requires `--url` / `--server`
+        assert!(Cli::try_parse_from(["cgs", "health", "--check-etag"]).is_err());
+        // `--refresh` requires `--check-etag`
+        assert!(
+            Cli::try_parse_from(["cgs", "health", "--url", "http://127.0.0.1:8790", "--refresh"])
+                .is_err()
+        );
+        // Top-level subcommand count remains strictly 34
+        assert_eq!(Cli::command().get_subcommands().count(), 34);
     }
 }
