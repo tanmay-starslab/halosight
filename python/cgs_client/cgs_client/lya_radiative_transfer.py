@@ -86,8 +86,9 @@ LYA_CASE_B_ERG_S_PER_MSUN_YR: float = 1.1e42
 #: Hayes et al. (2011, ApJ, 730, 8) default dust-free normalization C_Lya.
 HAYES11_C_LYA_DEFAULT: float = 0.445
 
-#: Hayes et al. (2011, ApJ, 730, 8) default effective attenuation coefficient k_Lya.
-HAYES11_K_LYA_DEFAULT: float = 12.0
+#: Hayes et al. (2011, ApJ, 730, 8) fitted effective attenuation coefficient k_Lya
+#: (jointly fitted with C_Lya = 0.445; cf. Calzetti et al. 2000 k(1216 A) = 12.0).
+HAYES11_K_LYA_DEFAULT: float = 13.8
 
 
 def _is_bool_like(value: Any) -> bool:
@@ -309,7 +310,9 @@ def hayes11_lya_escape_fraction(
         10^{-0.4\\,E(B-V)\\,k_{\\mathrm{Ly}\\alpha}} \\in (0, 1]
 
     with default empirical parameters :math:`C_{\\mathrm{Ly}\\alpha} = 0.445` and
-    :math:`k_{\\mathrm{Ly}\\alpha} = 12.0`.
+    :math:`k_{\\mathrm{Ly}\\alpha} = 13.8` (Hayes et al. 2011 two-parameter fit;
+    for comparison, the Calzetti et al. 2000 attenuation curve gives
+    :math:`k(1216\\,\\mathrm{\\AA}) = 12.0`).
 
     Parameters
     ----------
@@ -320,7 +323,7 @@ def hayes11_lya_escape_fraction(
         (default ``0.445``).
     k_lya:
         Effective attenuation coefficient :math:`k_{\\mathrm{Ly}\\alpha} > 0` at Ly-alpha
-        (default ``12.0``).
+        (default ``13.8``).
 
     Returns
     -------

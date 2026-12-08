@@ -187,13 +187,14 @@ def test_hayes11_escape_fraction_ebv_zero_and_monotone_decline() -> None:
 
 
 def test_hayes11_escape_fraction_exact_formula_and_custom_params() -> None:
+    assert HAYES11_K_LYA_DEFAULT == pytest.approx(13.8, rel=1e-14)
     ebv = 0.25
-    expected = HAYES11_C_LYA_DEFAULT * math.pow(10.0, -0.4 * ebv * HAYES11_K_LYA_DEFAULT)
+    expected = HAYES11_C_LYA_DEFAULT * math.pow(10.0, -0.4 * ebv * 13.8)
     assert hayes11_lya_escape_fraction(ebv) == pytest.approx(expected, rel=1e-14)
 
-    # Custom c_lya and k_lya
+    # Custom c_lya and k_lya (e.g. Calzetti+00 k(1216 A) = 12.0)
     c_custom = 0.6
-    k_custom = 10.0
+    k_custom = 12.0
     expected_custom = c_custom * math.pow(10.0, -0.4 * ebv * k_custom)
     assert hayes11_lya_escape_fraction(
         ebv, c_lya=c_custom, k_lya=k_custom
