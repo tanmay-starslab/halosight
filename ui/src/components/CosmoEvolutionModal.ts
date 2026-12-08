@@ -11,6 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type CosmoEvoTabId = 'assembly' | 'sfh' | 'accretion' | 'scanner';
 export type CosmoEvoPresetId =
   | 'fire2_m12i_mw'
@@ -390,7 +391,7 @@ export class CosmoEvolutionModal {
           <div class="cosmo-evo-header-controls">
             <label class="cosmo-evo-select-wrap" data-tip-title="Simulation Evolution Preset" data-tip="Switch across 5 calibrated FIRE-2, IllustrisTNG TNG50-1, SIMBA AGN-Jet, Dwarf, and Cluster BCG baryon-cycle tracks.">
               <span class="cosmo-evo-ctrl-label">Preset</span>
-              <select class="cosmo-evo-select" data-slot="preset-select" aria-label="Simulation Evolution Preset">
+              <select class="cosmo-evo-select" data-slot="preset-select" data-cursor="pointer" aria-label="Simulation Evolution Preset">
                 <option value="fire2_m12i_mw">FIRE-2 m12i Milky Way (1.2e12)</option>
                 <option value="tng50_mw_subhalo">IllustrisTNG TNG50-1 MW (1.3e12)</option>
                 <option value="simba_agn_quenched">SIMBA AGN-Jet Quenched (5.0e12)</option>
@@ -398,37 +399,37 @@ export class CosmoEvolutionModal {
                 <option value="cluster_bcg_14">Massive Cluster BCG (1.0e14)</option>
               </select>
             </label>
-            <button type="button" class="cosmo-evo-btn" data-action="export-csv" data-tip-title="Export Evolution CSV" data-tip="Download RFC-4180 CSV across all 90 redshift steps from z = 10 to z = 0.">CSV</button>
-            <button type="button" class="cosmo-evo-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* comparing all 5 simulation baryon-cycle presets.">ApJ TeX</button>
-            <button type="button" class="cosmo-evo-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX entries for Fakhouri+10, Dekel &amp; Birnboim 06, Behroozi+19, Speagle+14, Popesso+23, FIRE-2, TNG50, SIMBA, and Tumlinson+17.">BibTeX</button>
-            <button type="button" class="cosmo-evo-close-btn" data-action="close" aria-label="Close Cosmological Halo Assembly and Baryon-Cycle Lab">
+            <button type="button" class="cosmo-evo-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Evolution CSV" data-tip="Download RFC-4180 CSV across all 90 redshift steps from z = 10 to z = 0.">CSV</button>
+            <button type="button" class="cosmo-evo-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* comparing all 5 simulation baryon-cycle presets.">ApJ TeX</button>
+            <button type="button" class="cosmo-evo-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX entries for Fakhouri+10, Dekel &amp; Birnboim 06, Behroozi+19, Speagle+14, Popesso+23, FIRE-2, TNG50, SIMBA, and Tumlinson+17.">BibTeX</button>
+            <button type="button" class="cosmo-evo-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Cosmological Halo Assembly and Baryon-Cycle Lab">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="cosmo-evo-tabs" role="tablist" aria-label="Cosmological Assembly Views">
-          <button type="button" class="cosmo-evo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="assembly">
+          <button type="button" class="cosmo-evo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="assembly" data-cursor="pointer">
             1. Halo Assembly &amp; Baryon Reservoirs
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sfh">
+          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sfh" data-cursor="pointer">
             2. SFH, Main Sequence &amp; Quenching
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="accretion">
+          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="accretion" data-cursor="pointer">
             3. Cold vs. Hot Accretion &amp; Metal Retention
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scanner">
+          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scanner" data-cursor="pointer">
             4. Multi-Snapshot Directory Scanner &amp; Benchmarks
           </button>
         </nav>
 
         <div class="cosmo-evo-scrubber" aria-label="Redshift Time-Slider Epoch Scrubber">
           <div class="cosmo-evo-scrubber-left">
-            <button type="button" class="cosmo-evo-play-btn" data-action="toggle-play" aria-label="Play or pause redshift evolution">
+            <button type="button" class="cosmo-evo-play-btn" data-action="toggle-play" data-cursor="pointer" aria-label="Play or pause redshift evolution">
               Play
             </button>
-            <button type="button" class="cosmo-evo-step-btn" data-action="step-prev" aria-label="Previous cosmic epoch">◀</button>
-            <button type="button" class="cosmo-evo-step-btn" data-action="step-next" aria-label="Next cosmic epoch">▶</button>
+            <button type="button" class="cosmo-evo-step-btn" data-action="step-prev" data-cursor="pointer" aria-label="Previous cosmic epoch">◀</button>
+            <button type="button" class="cosmo-evo-step-btn" data-action="step-next" data-cursor="pointer" aria-label="Next cosmic epoch">▶</button>
             <span class="cosmo-evo-scrubber-label">Redshift Time-Slider</span>
           </div>
           <div class="cosmo-evo-scrubber-track">
@@ -437,10 +438,10 @@ export class CosmoEvolutionModal {
             <span class="mono cosmo-evo-edge-label"><i>z</i> = 0</span>
           </div>
           <div class="cosmo-evo-scrubber-right">
-            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="6">z=6</button>
-            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="2">z=2</button>
-            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="1">z=1</button>
-            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="0">z=0</button>
+            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="6" data-cursor="pointer">z=6</button>
+            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="2" data-cursor="pointer">z=2</button>
+            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="1" data-cursor="pointer">z=1</button>
+            <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="0" data-cursor="pointer">z=0</button>
             <span class="cosmo-evo-epoch-readout mono" data-slot="epoch-readout">z = 0.00 | t = 13.79 Gyr</span>
           </div>
         </div>
@@ -540,7 +541,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-mass">Fakhouri+10</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="mass" aria-label="Cosmo Evolution mass plot"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="mass" data-cursor="crosshair" aria-label="Cosmo Evolution mass plot"></canvas>
                   </div>
                 </div>
 
@@ -550,7 +551,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-budget">Exact Closure</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="budget" aria-label="Cosmo Evolution budget plot"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="budget" data-cursor="crosshair" aria-label="Cosmo Evolution budget plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -565,7 +566,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-sfh">Main Sequence</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="sfh" aria-label="Cosmo Evolution star formation history plot"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="sfh" data-cursor="crosshair" aria-label="Cosmo Evolution star formation history plot"></canvas>
                   </div>
                 </div>
 
@@ -575,7 +576,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-shmr">UniverseMachine</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="shmr" aria-label="Cosmo Evolution shmr plot"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="shmr" data-cursor="crosshair" aria-label="Cosmo Evolution shmr plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -590,7 +591,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-accretion">Cold vs. Hot</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="accretion" aria-label="Cosmo Evolution accretion plot"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="accretion" data-cursor="crosshair" aria-label="Cosmo Evolution accretion plot"></canvas>
                   </div>
                 </div>
 
@@ -600,7 +601,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-metals">COS-Halos</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="metals" aria-label="Cosmo Evolution metals plot"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="metals" data-cursor="crosshair" aria-label="Cosmo Evolution metals plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -621,7 +622,7 @@ export class CosmoEvolutionModal {
                     placeholder="/path/to/simulation/output (detects FIRE-2 snapdir, TNG50 cutout, SIMBA &amp; Gadget HDF5)"
                     aria-label="Local snapshot directory path"
                   />
-                  <button type="button" class="cosmo-evo-btn cosmo-evo-btn-primary" data-action="scan-dir">
+                  <button type="button" class="cosmo-evo-btn cosmo-evo-btn-primary" data-action="scan-dir" data-cursor="pointer">
                     Scan Directory
                   </button>
                 </div>
@@ -1003,6 +1004,22 @@ export class CosmoEvolutionModal {
     };
   }
 
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
+      label: 'Loading cosmological halo assembly metrics',
+      widths: [58, 86],
+      includeTitle: true,
+      compact: true,
+    })}</div>`;
+    this.benchTableBodyEl.innerHTML = `<tr><td colspan="11">${renderSkeletonCardStack({
+      label: 'Loading baryon-cycle benchmarks',
+      cards: [
+        { titleWidth: 46, lineWidths: [84, 62], compact: true },
+        { titleWidth: 38, lineWidths: [76, 54], compact: true },
+      ],
+    })}</td></tr>`;
+  }
+
   private async refreshAll(): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -1010,6 +1027,9 @@ export class CosmoEvolutionModal {
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating…';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/cosmo-evo/analyze`, {
         method: 'POST',
@@ -1038,6 +1058,10 @@ export class CosmoEvolutionModal {
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = `<div class="cosmo-evo-kpi" style="grid-column:1/-1"><span class="cosmo-evo-kpi-label">Status</span><span class="cosmo-evo-kpi-sub">${escapeHtml(String(err))}</span></div>`;
+        this.benchTableBodyEl.innerHTML = `<tr><td colspan="11" class="cosmo-evo-empty-cell cosmo-evo-err-cell">${escapeHtml(String(err))}</td></tr>`;
+      }
       this.opts.onNotify?.('Cosmological Assembly API Error', String(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -1055,6 +1079,13 @@ export class CosmoEvolutionModal {
     this.scanAbortCtrl = ctrl;
     const seq = ++this.scanReqSeq;
     this.scanStatusEl.textContent = 'Scanning…';
+    this.scanTableBodyEl.innerHTML = `<tr><td colspan="7">${renderSkeletonCardStack({
+      label: 'Scanning local simulation snapshots',
+      cards: [
+        { titleWidth: 48, lineWidths: [82, 60], compact: true },
+        { titleWidth: 36, lineWidths: [70], compact: true },
+      ],
+    })}</td></tr>`;
     try {
       const resp = await fetch(`${API_BASE}/api/cosmo-evo/scan-dir`, {
         method: 'POST',
@@ -1210,7 +1241,7 @@ export class CosmoEvolutionModal {
         const zqStr = row.z_quench !== null ? row.z_quench.toFixed(2) : 'SF';
         const zqCls = row.z_quench !== null ? 'cosmo-evo-sig-warn' : 'cosmo-evo-sig-good';
         return `
-          <tr class="cosmo-evo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
+          <tr class="cosmo-evo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td>${escapeHtml(row.suite)}</td>
             <td class="mono">${row.log10_m_vir_z0.toFixed(2)}</td>
