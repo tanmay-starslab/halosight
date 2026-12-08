@@ -4146,13 +4146,13 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
     if blocked_prefix {
         return true;
     }
-    if let Some(rest) = path.strip_prefix("/api/toolkits/") {
-        let mut segs = rest.split('/').filter(|s| !s.is_empty());
-        if let (Some(_toolkit), Some(action)) = (segs.next(), segs.next()) {
-            if matches!(action, "upstream" | "upload") {
-                return true;
-            }
-        }
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    if matches!(segs.next(), Some("api"))
+        && matches!(segs.next(), Some("toolkits"))
+        && segs.next().is_some()
+        && matches!(segs.next(), Some("upstream" | "upload"))
+    {
+        return true;
     }
     false
 }
