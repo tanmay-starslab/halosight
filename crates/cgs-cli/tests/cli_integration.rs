@@ -814,3 +814,187 @@ fn test_cli_map_volume_aliases_inspect_backends_and_toolkit_e2e() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_cli_remote_gzip_and_cache_header_observability() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+    let addr = listener.local_addr().expect("mock local addr");
+    let base_url = format!("http://{addr}");
+
+    // Serve 5 requests:
+    // 1. GET /api/backends/status (human-readable, HIT)
+    // 2. GET /api/backends/status?refresh=true (--json, MISS)
+    // 3. GET /api/toolkits/pyigm/status (human-readable, HIT)
+    // 4. GET /api/toolkits/pyigm/status?refresh=true (--json, MISS)
+    // 5. GET /api/health (human-readable, HIT)
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read http request");
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("").to_string();
+            let has_gzip = req.lines().any(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.starts_with("accept-encoding:") && lower.contains("gzip")
+            });
+            let is_refresh = first_line.contains("?refresh=true");
+            seen.push((first_line.clone(), has_gzip));
+
+            let cache_val = if is_refresh { "MISS" } else { "HIT" };
+            let payload = if first_line.contains("/api/backends/status") {
+                serde_json::json!({
+                    "python_version": "3.11.9",
+                    "python_executable": "/opt/cgs/venv/bin/python",
+                    "env_type": "uv",
+                    "installed_packages": 12,
+                    "total_packages": 46,
+                    "toolkit_count": 46,
+                    "probe_duration_ms": 18,
+                    "padding": "HaloSight-backends-gzip-wire-reduction-".repeat(24)
+                })
+            } else if first_line.contains("/api/toolkits/pyigm/status") {
+                serde_json::json!({
+                    "toolkit_id": "pyigm",
+                    "available": true,
+                    "backend": "python_bridge",
+                    "refresh_seen": is_refresh,
+                    "padding": "HaloSight-toolkit-gzip-wire-reduction-".repeat(24)
+                })
+            } else {
+                serde_json::json!({
+                    "status": "ok",
+                    "engine": "halosight-cgs-server",
+                    "version": "0.8.2"
+                })
+            };
+
+            let raw = serde_json::to_vec(&payload).expect("serialize payload");
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw).expect("gzip encode");
+            let gz = enc.finish().expect("gzip finish");
+
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nx-cgs-cache: {cache_val}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz.len()
+            );
+            stream.write_all(resp_head.as_bytes()).expect("write resp head");
+            stream.write_all(&gz).expect("write resp body");
+        }
+        seen
+    });
+
+    // 1. `cgs backends --url ...` human-readable output surfaces cache: HIT and decoded fields
+    let be_text = Command::new(cgs_bin())
+        .args(["backends", "--url", &base_url])
+        .output()
+        .expect("run cgs backends --url");
+    assert!(
+        be_text.status.success(),
+        "cgs backends --url failed: {}",
+        String::from_utf8_lossy(&be_text.stderr)
+    );
+    let be_stdout = String::from_utf8_lossy(&be_text.stdout);
+    assert!(be_stdout.contains("cache: HIT"), "stdout: {be_stdout}");
+    assert!(be_stdout.contains("3.11.9"), "stdout: {be_stdout}");
+    assert!(be_stdout.contains("12/46"), "stdout: {be_stdout}");
+
+    // 2. `cgs backends --url ... --refresh --json` forwards ?refresh=true and surfaces remote.cache = MISS
+    let be_json = Command::new(cgs_bin())
+        .args(["backends", "--url", &base_url, "--refresh", "--json"])
+        .output()
+        .expect("run cgs backends --url --refresh --json");
+    assert!(
+        be_json.status.success(),
+        "cgs backends --url --refresh --json failed: {}",
+        String::from_utf8_lossy(&be_json.stderr)
+    );
+    let bj: serde_json::Value =
+        serde_json::from_slice(&be_json.stdout).expect("parse backends remote json");
+    assert_eq!(bj["toolkit_count"], 46);
+    assert_eq!(bj["remote"]["cache"], "MISS");
+    assert_eq!(
+        bj["remote"]["url"],
+        format!("{base_url}/api/backends/status?refresh=true")
+    );
+
+    // 3. `cgs toolkit pyigm --status --url ...` human-readable output surfaces cache: HIT
+    let tk_text = Command::new(cgs_bin())
+        .args(["toolkit", "pyigm", "--status", "--url", &base_url])
+        .output()
+        .expect("run cgs toolkit pyigm --status --url");
+    assert!(
+        tk_text.status.success(),
+        "cgs toolkit pyigm --status --url failed: {}",
+        String::from_utf8_lossy(&tk_text.stderr)
+    );
+    let tk_stdout = String::from_utf8_lossy(&tk_text.stdout);
+    assert!(tk_stdout.contains("cache: HIT"), "stdout: {tk_stdout}");
+    assert!(tk_stdout.contains("\"toolkit_id\": \"pyigm\""), "stdout: {tk_stdout}");
+
+    // 4. `cgs toolkit pyigm --status --refresh --url ... --json` forwards ?refresh=true and MISS
+    let tk_json = Command::new(cgs_bin())
+        .args([
+            "toolkit",
+            "pyigm",
+            "--status",
+            "--refresh",
+            "--url",
+            &base_url,
+            "--json",
+        ])
+        .output()
+        .expect("run cgs toolkit pyigm --status --refresh --url --json");
+    assert!(
+        tk_json.status.success(),
+        "cgs toolkit --status --refresh --url --json failed: {}",
+        String::from_utf8_lossy(&tk_json.stderr)
+    );
+    let tj: serde_json::Value =
+        serde_json::from_slice(&tk_json.stdout).expect("parse toolkit remote json");
+    assert_eq!(tj["toolkit_id"], "pyigm");
+    assert_eq!(tj["refresh_seen"], true);
+    assert_eq!(tj["remote"]["cache"], "MISS");
+    assert_eq!(
+        tj["remote"]["url"],
+        format!("{base_url}/api/toolkits/pyigm/status?refresh=true")
+    );
+
+    // 5. `cgs health --url ...` decodes gzipped response and surfaces cache: HIT
+    let hl_text = Command::new(cgs_bin())
+        .args(["health", "--url", &base_url])
+        .output()
+        .expect("run cgs health --url");
+    assert!(
+        hl_text.status.success(),
+        "cgs health --url failed: {}",
+        String::from_utf8_lossy(&hl_text.stderr)
+    );
+    let hl_stdout = String::from_utf8_lossy(&hl_text.stdout);
+    assert!(
+        hl_stdout.contains("HaloSight Health: ok (remote)"),
+        "stdout: {hl_stdout}"
+    );
+    assert!(hl_stdout.contains("cache: HIT"), "stdout: {hl_stdout}");
+
+    let seen = server.join().expect("join mock server");
+    assert_eq!(seen.len(), 5);
+    for (req_line, has_gzip) in &seen {
+        assert!(
+            *has_gzip,
+            "remote cgs request did not send Accept-Encoding: gzip: {req_line}"
+        );
+    }
+    assert!(seen[0].0.starts_with("GET /api/backends/status HTTP/"));
+    assert!(seen[1].0.starts_with("GET /api/backends/status?refresh=true HTTP/"));
+    assert!(seen[2].0.starts_with("GET /api/toolkits/pyigm/status HTTP/"));
+    assert!(seen[3]
+        .0
+        .starts_with("GET /api/toolkits/pyigm/status?refresh=true HTTP/"));
+    assert!(seen[4].0.starts_with("GET /api/health HTTP/"));
+}

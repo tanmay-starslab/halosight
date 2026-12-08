@@ -274,6 +274,7 @@ dependencies = [
  "cgs-core",
  "cgs-server",
  "clap",
+ "flate2",
  "reqwest",
  "serde_json",
  "tokio",
