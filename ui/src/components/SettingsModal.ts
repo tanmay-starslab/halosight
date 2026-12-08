@@ -8,6 +8,7 @@ import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, getClientCacheBytes, syncServerCacheQuota } from '../api/client';
 import {
   cancelDesktopOpenRouterOAuthListener,
+  fetchBackendsStatusJson,
   isTauriRuntime,
 } from '../api/coreClient';
 import {
@@ -3090,6 +3091,7 @@ export class SettingsModal {
     this.el.querySelector('[data-action="refresh-backends"]')?.addEventListener('click', () => {
       uisfx.play('select');
       void this.refreshBackendsStatus(true);
+      void this.managedEnvs?.refresh(true);
     });
 
     const searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="backends-search"]');
@@ -3401,14 +3403,11 @@ export class SettingsModal {
     }
 
     try {
-      const url = forceRefresh
-        ? `${API_BASE}/api/backends/status?refresh=1`
-        : `${API_BASE}/api/backends/status`;
-      const resp = await fetch(url, { signal: controller.signal });
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-      const data = (await resp.json()) as BackendsStatusPayload;
+      // Coalesced GET /api/backends/status (appends ?refresh=true when forceRefresh is set)
+      const data = await fetchBackendsStatusJson<BackendsStatusPayload>({
+        refresh: forceRefresh,
+        signal: controller.signal,
+      });
       if (controller.signal.aborted) return;
       this.backendsPayload = {
         ...data,

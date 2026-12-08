@@ -22,7 +22,7 @@
  */
 
 import { API_BASE } from '../api/client';
-import { type EnvGroup, followEnvOp, primaryEnvAction, startEnvAction } from '../lib/managedEnvs';
+import { type EnvGroup, fetchEnvs, followEnvOp, primaryEnvAction, startEnvAction } from '../lib/managedEnvs';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
 
@@ -1191,9 +1191,8 @@ export class UpstreamSpecPipelineModal {
       if (!this.openState || seq !== this.statusReqSeq) return;
       this.statusData = nextStatus;
       try {
-        const envResp = await fetch(`${API_BASE}/api/envs`, { signal: controller?.signal });
-        if (envResp.ok && this.openState && seq === this.statusReqSeq) {
-          const envData = (await envResp.json()) as { groups?: EnvGroup[] };
+        const envData = await fetchEnvs(false, { signal: controller?.signal });
+        if (this.openState && seq === this.statusReqSeq) {
           this.cgmEnvGroup = Array.isArray(envData.groups)
             ? envData.groups.find((g) => g.id === 'cgm') ?? null
             : null;

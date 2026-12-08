@@ -80,13 +80,18 @@ export class ManagedEnvsSection {
     this.runs.clear();
   }
 
-  refresh(): Promise<void> {
+  refresh(force = false): Promise<void> {
     if (this.destroyed) return Promise.resolve();
+    if (force) {
+      this.refreshAbort?.abort();
+      this.refreshAbort = null;
+      this.loading = null;
+    }
     this.loading ??= (async () => {
       const ctrl = new AbortController();
       this.refreshAbort = ctrl;
       try {
-        this.status = await fetchEnvs(true, { signal: ctrl.signal });
+        this.status = await fetchEnvs(true, { signal: ctrl.signal, refresh: force });
         if (this.destroyed || ctrl.signal.aborted) return;
         this.loadError = null;
         for (const g of this.status.groups) {
@@ -96,9 +101,11 @@ export class ManagedEnvsSection {
         if (this.destroyed || ctrl.signal.aborted) return;
         this.loadError = err instanceof Error ? err.message : String(err);
       } finally {
-        if (this.refreshAbort === ctrl) this.refreshAbort = null;
-        this.loading = null;
-        if (!this.destroyed) this.render();
+        if (this.refreshAbort === ctrl) {
+          this.refreshAbort = null;
+          this.loading = null;
+        }
+        if (!this.destroyed && !ctrl.signal.aborted) this.render();
       }
     })();
     return this.loading;
@@ -117,7 +124,7 @@ export class ManagedEnvsSection {
     if (action === 'clear-cache') {
       const err = await clearEnvCache();
       this.notify?.(err ? 'Could not clear the download cache' : 'Download cache cleared', err ?? undefined);
-      await this.refresh();
+      await this.refresh(true);
       return;
     }
     if (action === 'remove' && this.confirmRemove !== group) {
@@ -142,7 +149,7 @@ export class ManagedEnvsSection {
     }
     if (action === 'remove') {
       this.notify?.(`Removed ${group}`, res.freedBytes ? `${formatBytes(res.freedBytes)} freed` : undefined);
-      await this.refresh();
+      await this.refresh(true);
       return;
     }
     if (res.opId) await this.follow(group, res.opId);
@@ -188,7 +195,7 @@ export class ManagedEnvsSection {
       this.lastLog.set(group, { error: result.error ?? 'Failed', log: run.log });
       this.notify?.(`Install failed: ${group}`, result.error ?? undefined);
     }
-    await this.refresh();
+    await this.refresh(true);
   }
 
   private progressText(run: RunState): string {
