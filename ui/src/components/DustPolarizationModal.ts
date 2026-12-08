@@ -12,6 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
 export type DustPolPresetId =
   | 'orion_a_alma'
@@ -456,7 +457,7 @@ export class DustPolarizationModal {
           <div class="dustpol-header-controls">
             <label class="dustpol-ctrl-wrap">
               <span class="dustpol-ctrl-label">Model</span>
-              <select class="dustpol-select" data-slot="preset-select" aria-label="Dust polarization preset">
+              <select class="dustpol-select" data-slot="preset-select" data-cursor="pointer" aria-label="Dust polarization preset">
                 <option value="orion_a_alma">Orion A Filament / ALMA Band 7</option>
                 <option value="planck_353_cloud">Planck 353 GHz Molecular Cloud</option>
                 <option value="fire2_spiral_hawc">FIRE-2 Spiral Arm / HAWC+</option>
@@ -464,32 +465,32 @@ export class DustPolarizationModal {
                 <option value="active_snapshot">Active Loaded GasSnapshot</option>
               </select>
             </label>
-            <button type="button" class="dustpol-btn" data-action="export-csv" data-tooltip="Export Stokes, HRO, DCF/ST21 and Zeeman tables as RFC-4180 CSV">
+            <button type="button" class="dustpol-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Export Stokes, HRO, DCF/ST21 and Zeeman tables as RFC-4180 CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
             </button>
-            <button type="button" class="dustpol-btn" data-action="export-latex" data-tooltip="Export ApJ deluxetable* LaTeX table">
+            <button type="button" class="dustpol-btn" data-action="export-latex" data-cursor="pointer" data-tooltip="Export ApJ deluxetable* LaTeX table">
               ${iconSvg('file', 12)}<span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="dustpol-btn" data-action="export-bibtex" data-tooltip="Export ADS BibTeX references">
+            <button type="button" class="dustpol-btn" data-action="export-bibtex" data-cursor="pointer" data-tooltip="Export ADS BibTeX references">
               ${iconSvg('file', 12)}<span>BibTeX</span>
             </button>
-            <button type="button" class="dustpol-close-btn" data-action="close" aria-label="Close Dust Polarization Studio">
+            <button type="button" class="dustpol-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Dust Polarization Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="dustpol-tabs" role="tablist" aria-label="Dust polarization analysis views">
-          <button type="button" id="dustpol-tab-stokes" class="dustpol-tab-btn active" role="tab" aria-selected="true" aria-controls="dustpol-pane-stokes" tabindex="0" data-tab="stokes">
+          <button type="button" id="dustpol-tab-stokes" class="dustpol-tab-btn active" role="tab" aria-selected="true" aria-controls="dustpol-pane-stokes" tabindex="0" data-tab="stokes" data-cursor="pointer">
             <span>1. ${formatMathHtml('Stokes $I/Q/U$ & $B_{\\rm POS}$ Drapery Map')}</span>
           </button>
-          <button type="button" id="dustpol-tab-hro_rat" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-hro_rat" tabindex="-1" data-tab="hro_rat">
+          <button type="button" id="dustpol-tab-hro_rat" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-hro_rat" tabindex="-1" data-tab="hro_rat" data-cursor="pointer">
             <span>2. ${formatMathHtml('HRO $\\xi(N_H)$ & RAT Depolarization $p(N_H)$')}</span>
           </button>
-          <button type="button" id="dustpol-tab-dcf_st21" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-dcf_st21" tabindex="-1" data-tab="dcf_st21">
+          <button type="button" id="dustpol-tab-dcf_st21" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-dcf_st21" tabindex="-1" data-tab="dcf_st21" data-cursor="pointer">
             <span>3. ${formatMathHtml('DCF vs. ST21 vs. True $B$-Field Diagnostics')}</span>
           </button>
-          <button type="button" id="dustpol-tab-zeeman" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-zeeman" tabindex="-1" data-tab="zeeman">
+          <button type="button" id="dustpol-tab-zeeman" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-zeeman" tabindex="-1" data-tab="zeeman" data-cursor="pointer">
             <span>4. ${formatMathHtml('Zeeman $B_{\\rm LOS}$–$n_H$ Crutcher+12 Plane')}</span>
           </button>
         </nav>
@@ -500,7 +501,7 @@ export class DustPolarizationModal {
 
             <label class="dustpol-field-row">
               <span>Observatory Band</span>
-              <select class="dustpol-select dustpol-select-full" data-slot="band-select" aria-label="Observatory polarimetric band">
+              <select class="dustpol-select dustpol-select-full" data-slot="band-select" data-cursor="pointer" aria-label="Observatory polarimetric band">
                 <option value="alma_band7">ALMA Band 7 (870 um / 345 GHz)</option>
                 <option value="planck_353">Planck HFI 353 GHz (850 um)</option>
                 <option value="alma_band6">ALMA Band 6 (1.3 mm / 230 GHz)</option>
@@ -512,7 +513,7 @@ export class DustPolarizationModal {
             <div class="dustpol-inline-grid">
               <label class="dustpol-field-row">
                 <span>LOS Axis</span>
-                <select class="dustpol-select dustpol-select-full" data-slot="axis-select" aria-label="Line of sight axis">
+                <select class="dustpol-select dustpol-select-full" data-slot="axis-select" data-cursor="pointer" aria-label="Line of sight axis">
                   <option value="z">XY (LOS Z)</option>
                   <option value="y">XZ (LOS Y)</option>
                   <option value="x">YZ (LOS X)</option>
@@ -520,7 +521,7 @@ export class DustPolarizationModal {
               </label>
               <label class="dustpol-field-row">
                 <span>Map Layer</span>
-                <select class="dustpol-select dustpol-select-full" data-slot="layer-select" aria-label="Displayed polarimetric layer">
+                <select class="dustpol-select dustpol-select-full" data-slot="layer-select" data-cursor="pointer" aria-label="Displayed polarimetric layer">
                   <option value="stokes_i">Stokes I</option>
                   <option value="nh_col">Column Nₕ</option>
                   <option value="pol_frac">Pol. p (%)</option>
@@ -538,7 +539,7 @@ export class DustPolarizationModal {
                 <label for="dustpol-p0">${formatMathHtml('Intrinsic Pol. $p_0$')}</label>
                 <span class="mono" data-val="p0">15.0%</span>
               </div>
-              <input id="dustpol-p0" type="range" min="0.04" max="0.25" step="0.005" value="0.15" data-param="p0" />
+              <input id="dustpol-p0" type="range" min="0.04" max="0.25" step="0.005" value="0.15" data-param="p0" data-cursor="pointer" />
             </div>
 
             <div class="dustpol-slider-row">
@@ -546,7 +547,7 @@ export class DustPolarizationModal {
                 <label for="dustpol-alpha">${formatMathHtml('RAT Slope $\\alpha_p$')}</label>
                 <span class="mono" data-val="alpha">0.52</span>
               </div>
-              <input id="dustpol-alpha" type="range" min="0.00" max="1.00" step="0.02" value="0.52" data-param="alpha" />
+              <input id="dustpol-alpha" type="range" min="0.00" max="1.00" step="0.02" value="0.52" data-param="alpha" data-cursor="pointer" />
             </div>
 
             <div class="dustpol-slider-row">
@@ -554,7 +555,7 @@ export class DustPolarizationModal {
                 <label for="dustpol-td">${formatMathHtml('Dust Temp. $T_d$')}</label>
                 <span class="mono" data-val="td">22.0 K</span>
               </div>
-              <input id="dustpol-td" type="range" min="10" max="50" step="0.5" value="22.0" data-param="td" />
+              <input id="dustpol-td" type="range" min="10" max="50" step="0.5" value="22.0" data-param="td" data-cursor="pointer" />
             </div>
 
             <div class="dustpol-slider-row">
@@ -562,7 +563,7 @@ export class DustPolarizationModal {
                 <label for="dustpol-sigmav">${formatMathHtml('Turbulence $\\sigma_v$')}</label>
                 <span class="mono" data-val="sigmav">1.15 km s<sup>&minus;1</sup></span>
               </div>
-              <input id="dustpol-sigmav" type="range" min="0.25" max="12.0" step="0.01" value="1.15" data-param="sigmav" />
+              <input id="dustpol-sigmav" type="range" min="0.25" max="12.0" step="0.01" value="1.15" data-param="sigmav" data-cursor="pointer" />
             </div>
 
             <div class="dustpol-slider-row">
@@ -570,7 +571,7 @@ export class DustPolarizationModal {
                 <label for="dustpol-ma">${formatMathHtml('Alfvén Mach $M_A$')}</label>
                 <span class="mono" data-val="ma">0.82</span>
               </div>
-              <input id="dustpol-ma" type="range" min="0.20" max="2.40" step="0.01" value="0.82" data-param="ma" />
+              <input id="dustpol-ma" type="range" min="0.20" max="2.40" step="0.01" value="0.82" data-param="ma" data-cursor="pointer" />
             </div>
 
             <div class="dustpol-slider-row">
@@ -578,24 +579,24 @@ export class DustPolarizationModal {
                 <label for="dustpol-inc">${formatMathHtml('Inclination $\\gamma_{\\rm tilt}$')}</label>
                 <span class="mono" data-val="inc">72&deg;</span>
               </div>
-              <input id="dustpol-inc" type="range" min="15" max="90" step="1" value="72" data-param="inc" />
+              <input id="dustpol-inc" type="range" min="15" max="90" step="1" value="72" data-param="inc" data-cursor="pointer" />
             </div>
 
             <div class="dustpol-section-head">Overlays</div>
             <div class="dustpol-toggles">
-              <label class="dustpol-check">
+              <label class="dustpol-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="drapery" checked />
                 <span>Planck LIC Drapery Texture</span>
               </label>
-              <label class="dustpol-check">
+              <label class="dustpol-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="vectors" checked />
                 <span>${formatMathHtml('$B_{\\rm POS}$ Half-Vector Whiskers ($\\chi + \\pi/2$)')}</span>
               </label>
-              <label class="dustpol-check">
+              <label class="dustpol-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="contours" checked />
                 <span>${formatMathHtml('Column-Density $N_H$ Contours')}</span>
               </label>
-              <label class="dustpol-check">
+              <label class="dustpol-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="benchmarks" checked />
                 <span>Planck / ALMA / HAWC+ / Crutcher+12 Overlays</span>
               </label>
@@ -618,7 +619,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-readout mono" data-slot="hover-readout">${formatMathHtml('Hover map to inspect $(I, Q, U, p, \\theta_B, N_H, B_{\\rm LOS})$')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-map-main-wrap">
-                    <canvas role="img" class="dustpol-canvas" data-canvas="main-map" aria-label="Dust Polarization diagnostic 2D spatial map plot"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="main-map" data-cursor="crosshair" aria-label="Dust Polarization diagnostic 2D spatial map plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-qu-col">
@@ -628,7 +629,7 @@ export class DustPolarizationModal {
                       <span class="dustpol-sub-badge mono" data-slot="q-badge"></span>
                     </div>
                     <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
-                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-q" aria-label="Dust Polarization stokes q plot"></canvas>
+                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-q" data-cursor="crosshair" aria-label="Dust Polarization stokes q plot"></canvas>
                     </div>
                   </div>
                   <div class="dustpol-panel-card">
@@ -637,7 +638,7 @@ export class DustPolarizationModal {
                       <span class="dustpol-sub-badge mono" data-slot="u-badge"></span>
                     </div>
                     <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
-                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-u" aria-label="Dust Polarization stokes u plot"></canvas>
+                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-u" data-cursor="crosshair" aria-label="Dust Polarization stokes u plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -652,7 +653,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Histogram of Relative Orientations $\\xi(N_H)$ (Soler+13 / Planck XXXV)')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas role="img" class="dustpol-canvas" data-canvas="hro-xi" aria-label="Dust Polarization hro xi plot"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="hro-xi" data-cursor="crosshair" aria-label="Dust Polarization hro xi plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-panel-card">
@@ -660,7 +661,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('RAT Depolarization $p(N_H) \\propto N_H^{-\\alpha_p}$ & Field Tangling')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas role="img" class="dustpol-canvas" data-canvas="rat-depol" aria-label="Dust Polarization rat depol plot"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="rat-depol" data-cursor="crosshair" aria-label="Dust Polarization rat depol plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -669,7 +670,7 @@ export class DustPolarizationModal {
                   <span class="dustpol-card-title">${formatMathHtml('Relative Orientation PDF $P(\\phi)$: Diffuse Striations vs. Dense Filament')}</span>
                 </div>
                 <div class="dustpol-canvas-wrap dustpol-plot-short-wrap">
-                  <canvas role="img" class="dustpol-canvas" data-canvas="hro-hist" aria-label="Dust Polarization hro histogram plot"></canvas>
+                  <canvas role="img" class="dustpol-canvas" data-canvas="hro-hist" data-cursor="crosshair" aria-label="Dust Polarization hro histogram plot"></canvas>
                 </div>
               </div>
             </section>
@@ -682,7 +683,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Magnetic Field Strength: $B_{\\rm DCF}$ vs. $B_{\\rm ST21}$ vs. True $|B_{\\rm 3D}|$')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-comp" aria-label="Dust Polarization dcf comp plot"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-comp" data-cursor="crosshair" aria-label="Dust Polarization dcf comp plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-panel-card">
@@ -690,7 +691,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Estimator Accuracy Ratio $B_{\\rm est} / |B_{\\rm true}|$ vs. Density Shell')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-ratio" aria-label="Dust Polarization dcf ratio plot"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-ratio" data-cursor="crosshair" aria-label="Dust Polarization dcf ratio plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -721,7 +722,7 @@ export class DustPolarizationModal {
                   <span class="dustpol-card-title">${formatMathHtml('Zeeman $|B_{\\rm LOS}|$ vs. $n_H$ Crutcher (2012) Scaling ($B_{\\max} \\propto n_H^{0.65}$ above $n_0 = 300\\,\\mathrm{cm}^{-3}$)')}</span>
                 </div>
                 <div class="dustpol-canvas-wrap dustpol-plot-zeeman-wrap">
-                  <canvas role="img" class="dustpol-canvas" data-canvas="zeeman-plane" aria-label="Dust Polarization zeeman plane plot"></canvas>
+                  <canvas role="img" class="dustpol-canvas" data-canvas="zeeman-plane" data-cursor="crosshair" aria-label="Dust Polarization zeeman plane plot"></canvas>
                 </div>
               </div>
               <div class="dustpol-table-wrap">
@@ -965,6 +966,29 @@ export class DustPolarizationModal {
     }, 110);
   }
 
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Synthesizing dust polarization and magnetic field metrics',
+        cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+    }
+    if (this.dcfTableBodyEl) {
+      this.dcfTableBodyEl.innerHTML = `<tr><td colspan="9">${renderSkeletonLines({
+        label: 'Loading DCF and ST21 density shell comparison',
+        widths: [86, 70, 78],
+        compact: true,
+      })}</td></tr>`;
+    }
+    if (!this.benchmarks && this.benchTableBodyEl) {
+      this.benchTableBodyEl.innerHTML = `<tr><td colspan="8">${renderSkeletonLines({
+        label: 'Loading observatory polarimetric benchmarks',
+        widths: [84, 68, 76],
+        compact: true,
+      })}</td></tr>`;
+    }
+  }
+
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
     if (this.destroyed) return;
     this.pendingRefresh = false;
@@ -972,6 +996,9 @@ export class DustPolarizationModal {
     const controller = new AbortController();
     this.refreshAbortController = controller;
     const seq = ++this.reqSeq;
+    if (!this.synthData || !this.hroDcfData) {
+      this.renderColdSkeletons();
+    }
     this.statusEl.textContent = 'Synthesizing Stokes & HRO...';
     const payload = JSON.stringify(this.buildRequestPayload());
 

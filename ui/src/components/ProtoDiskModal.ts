@@ -12,6 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type ProtoDiskTabId = 'continuum' | 'kinematics' | 'snowlines' | 'drift';
 export type ProtoDiskPresetId = 'hl_tau' | 'as_209' | 'hd_163296' | 'tw_hya' | 'elias_24';
 export type AlmaBandId = 'band6' | 'band7';
@@ -449,7 +450,7 @@ export class ProtoDiskModal {
           <div class="pdisk-header-controls">
             <label class="pdisk-select-wrap" data-tip-title="ALMA DSHARP / MAPS Disk Preset" data-tip="Switch between 5 iconic protoplanetary disks calibrated to ALMA DSHARP and MAPS observations.">
               <span class="pdisk-ctrl-label">Disk</span>
-              <select class="pdisk-select" data-slot="preset-select" aria-label="Disk Preset">
+              <select class="pdisk-select" data-slot="preset-select" data-cursor="pointer" aria-label="Disk Preset">
                 <option value="hd_163296">HD 163296 (Pinte+18 CO Kink)</option>
                 <option value="hl_tau">HL Tau (3-Gap Multi-Ring)</option>
                 <option value="as_209">AS 209 (DSHARP Nested Gaps)</option>
@@ -459,31 +460,31 @@ export class ProtoDiskModal {
             </label>
             <label class="pdisk-select-wrap" data-tip-title="ALMA Observing Band" data-tip="Synthesize Band 6 (1.3 mm / 12CO 2-1) or Band 7 (870 um / 12CO 3-2) continuum and line kinematics.">
               <span class="pdisk-ctrl-label">ALMA</span>
-              <select class="pdisk-select" data-slot="band-select" aria-label="ALMA Band">
+              <select class="pdisk-select" data-slot="band-select" data-cursor="pointer" aria-label="ALMA Band">
                 <option value="band6">Band 6 (1.3 mm | 230 GHz)</option>
                 <option value="band7">Band 7 (870 µm | 346 GHz)</option>
               </select>
             </label>
-            <button type="button" class="pdisk-btn" data-action="export-csv" data-tip-title="Export Radial Disk CSV" data-tip="Download RFC-4180 CSV table of 0.1-300 AU disk structure, snowline C/O, Stokes numbers, drift, and ALMA intensity.">CSV</button>
-            <button type="button" class="pdisk-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of planet gaps, Kanagawa+15 depths, snowlines, and Pinte+18 kinks.">ApJ TeX</button>
-            <button type="button" class="pdisk-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Lynden-Bell & Pringle 1974, Chiang & Goldreich 1997, Oberg+11, Kanagawa+15, DSHARP, Pinte+18, MAPS).">BibTeX</button>
-            <button type="button" class="pdisk-close-btn" data-action="close" aria-label="Close Protoplanetary Disk Studio">
+            <button type="button" class="pdisk-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Radial Disk CSV" data-tip="Download RFC-4180 CSV table of 0.1-300 AU disk structure, snowline C/O, Stokes numbers, drift, and ALMA intensity.">CSV</button>
+            <button type="button" class="pdisk-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of planet gaps, Kanagawa+15 depths, snowlines, and Pinte+18 kinks.">ApJ TeX</button>
+            <button type="button" class="pdisk-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Lynden-Bell & Pringle 1974, Chiang & Goldreich 1997, Oberg+11, Kanagawa+15, DSHARP, Pinte+18, MAPS).">BibTeX</button>
+            <button type="button" class="pdisk-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Protoplanetary Disk Studio">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="pdisk-tabs" role="tablist" aria-label="Protoplanetary Disk Studio Views">
-          <button type="button" class="pdisk-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="continuum">
+          <button type="button" class="pdisk-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="continuum" data-cursor="pointer">
             ${formatMathHtml('1. ALMA 1.3 mm Continuum Rings & Planet Gaps')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="kinematics">
+          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="kinematics" data-cursor="pointer">
             ${formatMathHtml('2. CO Keplerian Kinematics & Pinte+18 Velocity Kink')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="snowlines">
+          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="snowlines" data-cursor="pointer">
             ${formatMathHtml('3. Snowlines, C/O Ratio & Toomre $Q(r)$')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="drift">
+          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="drift" data-cursor="pointer">
             ${formatMathHtml('4. Dust Radial Drift, Stokes $\\mathrm{St}$ & DSHARP Benchmarks')}
           </button>
         </nav>
@@ -497,7 +498,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('Stellar Mass $M_\\star$')}</span>
                 <span class="mono" data-val="mstar">2.04 M☉</span>
               </div>
-              <input type="range" data-slider="mstar" min="0.20" max="3.00" step="0.02" value="2.04" aria-label="Stellar mass in solar masses" />
+              <input type="range" data-slider="mstar" min="0.20" max="3.00" step="0.02" value="2.04" data-cursor="pointer" aria-label="Stellar mass in solar masses" />
             </div>
 
             <div class="pdisk-slider-row">
@@ -505,7 +506,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('Stellar Luminosity $L_\\star$')}</span>
                 <span class="mono" data-val="lstar">17.0 L☉</span>
               </div>
-              <input type="range" data-slider="lstar" min="0.10" max="30.0" step="0.10" value="17.0" aria-label="Stellar luminosity in solar luminosities" />
+              <input type="range" data-slider="lstar" min="0.10" max="30.0" step="0.10" value="17.0" data-cursor="pointer" aria-label="Stellar luminosity in solar luminosities" />
             </div>
 
             <div class="pdisk-slider-row">
@@ -513,7 +514,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('Disk Gas Mass $M_{\\rm disk}$')}</span>
                 <span class="mono" data-val="mdisk">0.140 M☉</span>
               </div>
-              <input type="range" data-slider="mdisk" min="0.005" max="0.250" step="0.005" value="0.140" aria-label="Disk gas mass in solar masses" />
+              <input type="range" data-slider="mdisk" min="0.005" max="0.250" step="0.005" value="0.140" data-cursor="pointer" aria-label="Disk gas mass in solar masses" />
             </div>
 
             <div class="pdisk-slider-row">
@@ -521,7 +522,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('Turbulence $\\log_{10}\\alpha$')}</span>
                 <span class="mono" data-val="alpha">-3.00</span>
               </div>
-              <input type="range" data-slider="alpha" min="-4.00" max="-2.00" step="0.05" value="-3.00" aria-label="Shakura-Sunyaev viscosity alpha" />
+              <input type="range" data-slider="alpha" min="-4.00" max="-2.00" step="0.05" value="-3.00" data-cursor="pointer" aria-label="Shakura-Sunyaev viscosity alpha" />
             </div>
 
             <div class="pdisk-section-head">Primary Planet Gap</div>
@@ -531,7 +532,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('Planet Mass $M_p$')}</span>
                 <span class="mono" data-val="mp">2.00 <i>M</i><sub>Jup</sub></span>
               </div>
-              <input type="range" data-slider="mp" min="0.05" max="5.00" step="0.05" value="2.00" aria-label="Primary planet mass in Jupiter masses" />
+              <input type="range" data-slider="mp" min="0.05" max="5.00" step="0.05" value="2.00" data-cursor="pointer" aria-label="Primary planet mass in Jupiter masses" />
             </div>
 
             <div class="pdisk-slider-row">
@@ -539,7 +540,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('Orbit Radius $r_p$')}</span>
                 <span class="mono" data-val="rp">215 AU</span>
               </div>
-              <input type="range" data-slider="rp" min="8" max="260" step="1" value="215" aria-label="Primary planet radius in AU" />
+              <input type="range" data-slider="rp" min="8" max="260" step="1" value="215" data-cursor="pointer" aria-label="Primary planet radius in AU" />
             </div>
 
             <div class="pdisk-section-head">ALMA Projection &amp; CO Channel</div>
@@ -549,7 +550,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('Inclination $i$')}</span>
                 <span class="mono" data-val="inc">46.7°</span>
               </div>
-              <input type="range" data-slider="inc" min="0" max="74" step="0.5" value="46.7" aria-label="Disk inclination angle in degrees" />
+              <input type="range" data-slider="inc" min="0" max="74" step="0.5" value="46.7" data-cursor="pointer" aria-label="Disk inclination angle in degrees" />
             </div>
 
             <div class="pdisk-slider-row">
@@ -557,7 +558,7 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('ALMA Beam FWHM')}</span>
                 <span class="mono" data-val="beam">0.042"</span>
               </div>
-              <input type="range" data-slider="beam" min="0.015" max="0.140" step="0.002" value="0.042" aria-label="ALMA synthesized beam FWHM in arcsec" />
+              <input type="range" data-slider="beam" min="0.015" max="0.140" step="0.002" value="0.042" data-cursor="pointer" aria-label="ALMA synthesized beam FWHM in arcsec" />
             </div>
 
             <div class="pdisk-slider-row">
@@ -565,20 +566,20 @@ export class ProtoDiskModal {
                 <span>${formatMathHtml('CO Channel $v_{\\rm ch}$')}</span>
                 <span class="mono" data-val="vch">+1.45 km/s</span>
               </div>
-              <input type="range" data-slider="vch" min="-5.50" max="5.50" step="0.05" value="1.45" aria-label="CO channel velocity in km per second" />
+              <input type="range" data-slider="vch" min="-5.50" max="5.50" step="0.05" value="1.45" data-cursor="pointer" aria-label="CO channel velocity in km per second" />
             </div>
 
             <div class="pdisk-section-head">Overlays</div>
             <div class="pdisk-toggles">
-              <label class="pdisk-check">
+              <label class="pdisk-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="snowlines" checked />
                 <span>Snowline Rings (H<sub>2</sub>O / CO<sub>2</sub> / CO)</span>
               </label>
-              <label class="pdisk-check">
+              <label class="pdisk-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="planets" checked />
                 <span>Planet Markers &amp; ALMA Beam</span>
               </label>
-              <label class="pdisk-check">
+              <label class="pdisk-check" data-cursor="pointer">
                 <input type="checkbox" data-toggle="residual-mode" />
                 <span>${formatMathHtml('Tab 2 Right: Residual $\\Delta v_{\\rm kink}$ Map')}</span>
               </label>
@@ -604,7 +605,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="cont-badge">FWHM 0.042"</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="continuum" aria-label="Proto Disk continuum plot"></canvas>
+                    <canvas role="img" data-canvas="continuum" data-cursor="crosshair" aria-label="Proto Disk continuum plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -613,7 +614,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">0.1–300 AU</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="radial-sigma" aria-label="Proto Disk radial profile sigma plot"></canvas>
+                    <canvas role="img" data-canvas="radial-sigma" data-cursor="crosshair" aria-label="Proto Disk radial profile sigma plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -653,7 +654,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="mom1-badge">km/s</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="co-mom1" aria-label="Proto Disk co mom1 plot"></canvas>
+                    <canvas role="img" data-canvas="co-mom1" data-cursor="crosshair" aria-label="Proto Disk co mom1 plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -662,7 +663,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="co-right-badge">v_ch</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="co-right" aria-label="Proto Disk co right plot"></canvas>
+                    <canvas role="img" data-canvas="co-right" data-cursor="crosshair" aria-label="Proto Disk co right plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -673,7 +674,7 @@ export class ProtoDiskModal {
                   <span class="pdisk-card-meta mono" data-slot="kink-cut-badge">Pinte+18</span>
                 </div>
                 <div class="pdisk-canvas-wrap">
-                  <canvas role="img" data-canvas="kink-cut" aria-label="Proto Disk kink cut plot"></canvas>
+                  <canvas role="img" data-canvas="kink-cut" data-cursor="crosshair" aria-label="Proto Disk kink cut plot"></canvas>
                 </div>
               </div>
             </section>
@@ -687,7 +688,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">H<sub>2</sub>O | CO<sub>2</sub> | CO | N<sub>2</sub></span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="snowlines" aria-label="Proto Disk snowlines plot"></canvas>
+                    <canvas role="img" data-canvas="snowlines" data-cursor="crosshair" aria-label="Proto Disk snowlines plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -696,7 +697,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="toomre-badge">Q_min</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="toomre" aria-label="Proto Disk toomre plot"></canvas>
+                    <canvas role="img" data-canvas="toomre" data-cursor="crosshair" aria-label="Proto Disk toomre plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -734,7 +735,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">St = 1 Drift Barrier</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="stokes" aria-label="Proto Disk stokes plot"></canvas>
+                    <canvas role="img" data-canvas="stokes" data-cursor="crosshair" aria-label="Proto Disk stokes plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -743,7 +744,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">m/s (Outward > 0)</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas role="img" data-canvas="drift" aria-label="Proto Disk drift plot"></canvas>
+                    <canvas role="img" data-canvas="drift" data-cursor="crosshair" aria-label="Proto Disk drift plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -963,11 +964,44 @@ export class ProtoDiskModal {
     }, 65);
   }
 
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Synthesizing protoplanetary disk metrics',
+        cards: [{ titleWidth: 44, lineWidths: [76, 58], compact: true }],
+      })}</div>`;
+    }
+    if (this.gapTableBodyEl) {
+      this.gapTableBodyEl.innerHTML = `<tr><td colspan="9">${renderSkeletonLines({
+        label: 'Loading planet-carved gap table',
+        widths: [84, 70, 76],
+        compact: true,
+      })}</td></tr>`;
+    }
+    if (this.snowTableBodyEl) {
+      this.snowTableBodyEl.innerHTML = `<tr><td colspan="7">${renderSkeletonLines({
+        label: 'Loading chemical snowline inventory',
+        widths: [82, 68, 74],
+        compact: true,
+      })}</td></tr>`;
+    }
+    if (!this.benchmarks && this.benchTableBodyEl) {
+      this.benchTableBodyEl.innerHTML = `<tr><td colspan="11">${renderSkeletonLines({
+        label: 'Loading ALMA DSHARP and MAPS disk benchmarks',
+        widths: [88, 74, 80],
+        compact: true,
+      })}</td></tr>`;
+    }
+  }
+
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     this.statusEl.textContent = 'Synthesizing ALMA disk…';
 
     try {
@@ -1145,7 +1179,7 @@ export class ProtoDiskModal {
         const clickable = Boolean(b.preset_id);
         return `
         <tr class="${isCurrent ? 'pdisk-row-highlight' : ''} ${clickable ? 'pdisk-bench-click' : ''}" ${
-          b.preset_id ? `data-load-preset="${escapeHtml(b.preset_id)}" tabindex="0" role="button" aria-pressed="${isCurrent}"` : ''
+          b.preset_id ? `data-load-preset="${escapeHtml(b.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isCurrent}"` : ''
         }>
           <td><strong>${escapeHtml(b.disk_name)}</strong></td>
           <td>${escapeHtml(b.survey)}</td>
