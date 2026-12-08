@@ -256,9 +256,23 @@ export function detectUploadedFormat(filename: string, bytes?: Uint8Array): Uplo
   return 'csv';
 }
 
+function isNonFiniteToken(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return (
+    lower === 'nan' ||
+    lower === 'null' ||
+    lower === 'inf' ||
+    lower === '+inf' ||
+    lower === '-inf' ||
+    lower === 'infinity' ||
+    lower === '+infinity' ||
+    lower === '-infinity'
+  );
+}
+
 function parseCellValue(raw: string): number | string | null {
   const trimmed = raw.trim();
-  if (trimmed === '' || trimmed.toLowerCase() === 'nan' || trimmed.toLowerCase() === 'null') {
+  if (trimmed === '' || isNonFiniteToken(trimmed)) {
     return null;
   }
   const num = Number(trimmed);
@@ -333,7 +347,9 @@ export function parseDelimitedText(filename: string, text: string): UploadedTool
       : 'whitespace';
 
   const firstCells = splitCsvLine(first, delimiter).map((s) => s.trim());
-  const firstLineIsHeader = firstCells.some((c) => c !== '' && !Number.isFinite(Number(c)));
+  const firstLineIsHeader = firstCells.some(
+    (c) => c !== '' && !isNonFiniteToken(c) && !Number.isFinite(Number(c)),
+  );
 
   let columns: string[];
   let startIdx: number;
@@ -429,6 +445,34 @@ export function parseJsonDataset(filename: string, text: string): UploadedToolki
       };
     }
 
+    // Check for HaloSight provenance export wrapper { provenance, params, result }
+    const nestedObjKey = ['result', 'results', 'output', 'payload'].find(
+      (k) => obj[k] && typeof obj[k] === 'object',
+    );
+    if (nestedObjKey) {
+      for (const metaContainerKey of ['provenance', 'params', 'parameters', 'meta']) {
+        const mc = obj[metaContainerKey];
+        if (mc && typeof mc === 'object' && !Array.isArray(mc)) {
+          for (const [mk, mv] of Object.entries(mc as Record<string, unknown>)) {
+            if (typeof mv === 'string' || typeof mv === 'number' || typeof mv === 'boolean') {
+              metadata[mk] = mv;
+            }
+          }
+        }
+      }
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === nestedObjKey) continue;
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          metadata[k] = v;
+        }
+      }
+      const sub = parseJsonDataset(filename, JSON.stringify(obj[nestedObjKey]));
+      return {
+        ...sub,
+        metadata: { ...metadata, ...sub.metadata },
+      };
+    }
+
     // Check for column-oriented arrays { colA: [...], colB: [...] }
     const arrayEntries = Object.entries(obj).filter(([, v]) => Array.isArray(v) && v.length > 0);
     if (arrayEntries.length > 0) {
@@ -518,10 +562,25 @@ function parseFitsHeader(bytes: Uint8Array, offset: number): FitsHeader | null {
       }
       if (card.slice(8, 10) !== '= ') continue;
       let valRaw = card.slice(10).trim();
-      // Strip inline comment outside single quotes
+      // Strip inline comment outside single quotes, decoding FITS doubled '' escapes
       if (valRaw.startsWith("'")) {
-        const endQuote = valRaw.indexOf("'", 1);
-        valRaw = endQuote > 0 ? valRaw.slice(1, endQuote).trim() : valRaw.slice(1).trim();
+        let out = '';
+        let idx = 1;
+        while (idx < valRaw.length) {
+          const ch = valRaw[idx];
+          if (ch === "'") {
+            if (valRaw[idx + 1] === "'") {
+              out += "'";
+              idx += 2;
+            } else {
+              break;
+            }
+          } else {
+            out += ch;
+            idx += 1;
+          }
+        }
+        valRaw = out.trim();
       } else {
         const slash = valRaw.indexOf('/');
         if (slash >= 0) valRaw = valRaw.slice(0, slash).trim();
@@ -654,6 +713,11 @@ export function parseFitsBytes(filename: string, bytes: Uint8Array): UploadedToo
           }
           rows.push(row);
         }
+        if (rows.length === 0) {
+          throw new Error(
+            `FITS BINTABLE in ${filename} is truncated (declared ${nRows} rows of ${rowBytes} bytes, but 0 complete rows present)`,
+          );
+        }
         const columns = colDefs.map((c) => c.name);
         const numericColumns = columns.filter((col) =>
           rows.some((r) => typeof r[col] === 'number' && Number.isFinite(r[col] as number)),
@@ -692,6 +756,11 @@ export function parseFitsBytes(filename: string, bytes: Uint8Array): UploadedToo
         }
         rows.push(row);
       }
+      if (rows.length === 0) {
+        throw new Error(
+          `FITS ASCII TABLE in ${filename} is truncated (declared ${nRows} rows of ${rowBytes} bytes, but 0 complete rows present)`,
+        );
+      }
       const columns = colDefs.map((c) => c.name);
       const numericColumns = columns.filter((col) =>
         rows.some((r) => typeof r[col] === 'number' && Number.isFinite(r[col] as number)),
@@ -717,23 +786,39 @@ export function parseFitsBytes(filename: string, bytes: Uint8Array): UploadedToo
   const bitpix = Number(primary.cards.BITPIX ?? '0');
   if (naxis >= 1 && n1 > 0 && (bitpix === -32 || bitpix === -64)) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const crval1 = Number(primary.cards.CRVAL1 ?? '0');
-    const cdelt1 = Number(primary.cards.CDELT1 ?? primary.cards.CD1_1 ?? '1');
-    const crpix1 = Number(primary.cards.CRPIX1 ?? '1');
+    const crval1Raw = Number(primary.cards.CRVAL1 ?? '0');
+    const cdelt1Raw = Number(primary.cards.CDELT1 ?? primary.cards.CD1_1 ?? '1');
+    const crpix1Raw = Number(primary.cards.CRPIX1 ?? '1');
+    const crval1 = Number.isFinite(crval1Raw) ? crval1Raw : 0;
+    const cdelt1 = Number.isFinite(cdelt1Raw) && cdelt1Raw !== 0 ? cdelt1Raw : 1;
+    const crpix1 = Number.isFinite(crpix1Raw) ? crpix1Raw : 1;
+    const bscaleRaw = Number(primary.cards.BSCALE ?? '1');
+    const bzeroRaw = Number(primary.cards.BZERO ?? '0');
+    const bscale = Number.isFinite(bscaleRaw) ? bscaleRaw : 1;
+    const bzero = Number.isFinite(bzeroRaw) ? bzeroRaw : 0;
     const stride = Math.abs(bitpix) / 8;
     const rows: UploadedRow[] = [];
     for (let i = 0; i < n1; i += 1) {
       const p = primary.dataOffset + i * stride;
       if (p + stride > bytes.length) break;
-      const val = bitpix === -64 ? dv.getFloat64(p, false) : dv.getFloat32(p, false);
+      const raw = bitpix === -64 ? dv.getFloat64(p, false) : dv.getFloat32(p, false);
+      const val = Number.isFinite(raw) ? raw * bscale + bzero : Number.NaN;
       const coord = crval1 + (i + 1 - crpix1) * cdelt1;
       rows.push({ axis1: coord, value: Number.isFinite(val) ? val : null });
     }
+    if (rows.length === 0) {
+      throw new Error(
+        `FITS 1D primary array in ${filename} is truncated (declared NAXIS1=${n1}, but 0 samples present)`,
+      );
+    }
+    const numericColumns = ['axis1', 'value'].filter((col) =>
+      rows.some((r) => typeof r[col] === 'number' && Number.isFinite(r[col] as number)),
+    );
     return {
       filename,
       format: 'fits',
       columns: ['axis1', 'value'],
-      numericColumns: ['axis1', 'value'],
+      numericColumns,
       rows,
       rowCount: rows.length,
       metadata,
@@ -753,6 +838,11 @@ export function parseHdf5Bytes(filename: string, bytes: Uint8Array): UploadedToo
     throw new Error(`HDF5 file ${filename} is missing the standard 8-byte HDF5 superblock signature`);
   }
   const superblockVersion = bytes.length > 8 ? bytes[8] : 0;
+  if (superblockVersion > 3) {
+    throw new Error(
+      `HDF5 file ${filename} has invalid superblock version ${superblockVersion} (expected 0..3)`,
+    );
+  }
   const sizeKb = (bytes.length / 1024).toFixed(1);
   return {
     filename,
