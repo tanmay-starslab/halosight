@@ -325,13 +325,17 @@ def wavelength_to_velocity_kms(
     """
     lam0, z = _validate_rest_wavelength_and_redshift(rest_wavelength_a, redshift)
     lam_ref = lam0 * (1.0 + z)
-    if _is_real_scalar(wavelength_a):
-        return _wavelength_scalar_to_velocity_kms(
-            float(wavelength_a), lam_ref, relativistic=relativistic
-        )
     if isinstance(wavelength_a, (bool, str, bytes, bytearray)):
         raise ValueError(
             f"wavelength_a must be a finite real number or numeric sequence, not {type(wavelength_a).__name__}."
+        )
+    if isinstance(wavelength_a, (int, float)):
+        return _wavelength_scalar_to_velocity_kms(
+            float(wavelength_a), lam_ref, relativistic=relativistic
+        )
+    if isinstance(wavelength_a, numbers.Real):
+        return _wavelength_scalar_to_velocity_kms(
+            float(wavelength_a), lam_ref, relativistic=relativistic
         )
     try:
         iterator = iter(wavelength_a)
@@ -402,13 +406,17 @@ def velocity_to_wavelength_a(
     """
     lam0, z = _validate_rest_wavelength_and_redshift(rest_wavelength_a, redshift)
     lam_ref = lam0 * (1.0 + z)
-    if _is_real_scalar(velocity_kms):
-        return _velocity_scalar_to_wavelength_a(
-            float(velocity_kms), lam_ref, relativistic=relativistic
-        )
     if isinstance(velocity_kms, (bool, str, bytes, bytearray)):
         raise ValueError(
             f"velocity_kms must be a finite real number or numeric sequence, not {type(velocity_kms).__name__}."
+        )
+    if isinstance(velocity_kms, (int, float)):
+        return _velocity_scalar_to_wavelength_a(
+            float(velocity_kms), lam_ref, relativistic=relativistic
+        )
+    if isinstance(velocity_kms, numbers.Real):
+        return _velocity_scalar_to_wavelength_a(
+            float(velocity_kms), lam_ref, relativistic=relativistic
         )
     try:
         iterator = iter(velocity_kms)
