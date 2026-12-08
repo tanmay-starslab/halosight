@@ -104,6 +104,9 @@ impl DustLaw {
     /// Evaluate dust attenuation curve $k(\lambda) = A(\lambda) / E(B-V)$ at wavelength
     /// `lambda_um` [$\mu\mathrm{m}$].
     pub fn k_lambda(self, lambda_um: f64) -> f64 {
+        if !lambda_um.is_finite() {
+            return 0.0;
+        }
         let lam = lambda_um.clamp(0.0912, 100.0);
         match self {
             Self::Calzetti2000 => calzetti2000_k(lam),
@@ -115,6 +118,10 @@ impl DustLaw {
 /// Calzetti et al. (2000), ApJ 533, 682, Eq. (4) attenuation curve $k(\lambda)$ ($R_V = 4.05$),
 /// smoothly extrapolated into the far-UV ($0.0912\text{–}0.12\,\mu\mathrm{m}$) and NIR/MIR ($>2.2\,\mu\mathrm{m}$).
 pub fn calzetti2000_k(lambda_um: f64) -> f64 {
+    if !lambda_um.is_finite() {
+        return 0.0;
+    }
+    let lambda_um = lambda_um.max(0.0912);
     const RV: f64 = 4.05;
     const INV_012: f64 = 1.0 / 0.12;
     const K_012: f64 =
@@ -138,6 +145,9 @@ pub fn calzetti2000_k(lambda_um: f64) -> f64 {
 
 /// Cardelli, Clayton & Mathis (1989), ApJ 345, 245 Milky Way extinction curve $k(\lambda) = R_V A(\lambda)/A_V$.
 pub fn cardelli1989_k(lambda_um: f64, r_v: f64) -> f64 {
+    if !lambda_um.is_finite() || !r_v.is_finite() || r_v <= 0.0 {
+        return 0.0;
+    }
     let x = 1.0 / lambda_um.max(0.0912); // um^-1
     let (a, b) = if x < 1.1 {
         // Infrared & Far-IR (continuous power law for x < 1.1 um^-1)
@@ -227,19 +237,21 @@ impl BptClass {
 /// Kauffmann et al. (2003), MNRAS 346, 1055 pure star-forming upper envelope on `[N II]/Hα`.
 #[inline]
 pub fn kauffmann03_nii_curve(log_nii_ha: f64) -> Option<f64> {
-    if log_nii_ha >= 0.05 {
+    if !log_nii_ha.is_finite() || log_nii_ha >= 0.05 {
         return None;
     }
-    Some(0.61 / (log_nii_ha - 0.05) + 1.30)
+    let y = 0.61 / (log_nii_ha - 0.05) + 1.30;
+    y.is_finite().then_some(y)
 }
 
 /// Kewley et al. (2001), ApJ 556, 121 maximum starburst line on `[N II]/Hα`.
 #[inline]
 pub fn kewley01_nii_curve(log_nii_ha: f64) -> Option<f64> {
-    if log_nii_ha >= 0.47 {
+    if !log_nii_ha.is_finite() || log_nii_ha >= 0.47 {
         return None;
     }
-    Some(0.61 / (log_nii_ha - 0.47) + 1.19)
+    let y = 0.61 / (log_nii_ha - 0.47) + 1.19;
+    y.is_finite().then_some(y)
 }
 
 /// Schawinski et al. (2007), MNRAS 382, 1415 Seyfert / LINER demarcation on `[N II]/Hα`.
@@ -251,10 +263,11 @@ pub fn schawinski07_nii_seyfert_liner(log_nii_ha: f64) -> f64 {
 /// Kewley et al. (2001) maximum starburst line on `[S II]/Hα`.
 #[inline]
 pub fn kewley01_sii_curve(log_sii_ha: f64) -> Option<f64> {
-    if log_sii_ha >= 0.32 {
+    if !log_sii_ha.is_finite() || log_sii_ha >= 0.32 {
         return None;
     }
-    Some(0.72 / (log_sii_ha - 0.32) + 1.30)
+    let y = 0.72 / (log_sii_ha - 0.32) + 1.30;
+    y.is_finite().then_some(y)
 }
 
 /// Kewley et al. (2006), MNRAS 372, 961 Seyfert / LINER demarcation on `[S II]/Hα`.
@@ -266,10 +279,11 @@ pub fn kewley06_sii_seyfert_liner(log_sii_ha: f64) -> f64 {
 /// Kewley et al. (2001) maximum starburst line on `[O I]/Hα`.
 #[inline]
 pub fn kewley01_oi_curve(log_oi_ha: f64) -> Option<f64> {
-    if log_oi_ha >= -0.59 {
+    if !log_oi_ha.is_finite() || log_oi_ha >= -0.59 {
         return None;
     }
-    Some(0.73 / (log_oi_ha + 0.59) + 1.33)
+    let y = 0.73 / (log_oi_ha + 0.59) + 1.33;
+    y.is_finite().then_some(y)
 }
 
 /// Kewley et al. (2006) Seyfert / LINER demarcation on `[O I]/Hα`.
@@ -281,7 +295,7 @@ pub fn kewley06_oi_seyfert_liner(log_oi_ha: f64) -> f64 {
 /// Classify a spaxel on the `[N II]/Hα` vs `[O III]/Hβ` BPT diagram using exact
 /// Kauffmann+03, Kewley+01, and Schawinski+07 boundaries.
 pub fn classify_bpt_nii(log_nii_ha: f64, log_oiii_hb: f64, ew_ha_ang: f64) -> BptClass {
-    if !log_nii_ha.is_finite() || !log_oiii_hb.is_finite() {
+    if !log_nii_ha.is_finite() || !log_oiii_hb.is_finite() || !ew_ha_ang.is_finite() {
         return BptClass::NoEmission;
     }
     if ew_ha_ang < 1.5 {
@@ -325,20 +339,35 @@ pub fn classify_whan(log_nii_ha: f64, ew_ha_ang: f64) -> BptClass {
 /// Pettini & Pagel (2004) N2 strong-line metallicity calibration: $12+\log(\mathrm{O/H}) = 8.90 + 0.57\,\mathrm{N2}$.
 #[inline]
 pub fn metallicity_pp04_n2(log_nii_ha: f64) -> f64 {
-    (8.90 + 0.57 * log_nii_ha.clamp(-2.5, 0.3)).clamp(7.4, 9.25)
+    let n2 = if log_nii_ha.is_nan() {
+        -2.5
+    } else {
+        log_nii_ha.clamp(-2.5, 0.3)
+    };
+    (8.90 + 0.57 * n2).clamp(7.4, 9.25)
 }
 
 /// Pettini & Pagel (2004) O3N2 strong-line metallicity calibration: $12+\log(\mathrm{O/H}) = 8.73 - 0.32\,\mathrm{O3N2}$.
 #[inline]
 pub fn metallicity_pp04_o3n2(log_oiii_hb: f64, log_nii_ha: f64) -> f64 {
-    let o3n2 = (log_oiii_hb - log_nii_ha).clamp(-1.0, 2.5);
+    let diff = log_oiii_hb - log_nii_ha;
+    let o3n2 = if diff.is_nan() {
+        0.0
+    } else {
+        diff.clamp(-1.0, 2.5)
+    };
     (8.73 - 0.32 * o3n2).clamp(7.5, 9.2)
 }
 
 /// Marino et al. (2013) CALIFA-updated O3N2 calibration: $12+\log(\mathrm{O/H}) = 8.533 - 0.214\,\mathrm{O3N2}$.
 #[inline]
 pub fn metallicity_marino13_o3n2(log_oiii_hb: f64, log_nii_ha: f64) -> f64 {
-    let o3n2 = (log_oiii_hb - log_nii_ha).clamp(-1.1, 1.7);
+    let diff = log_oiii_hb - log_nii_ha;
+    let o3n2 = if diff.is_nan() {
+        0.0
+    } else {
+        diff.clamp(-1.1, 1.7)
+    };
     (8.533 - 0.214 * o3n2).clamp(7.8, 9.0)
 }
 
@@ -346,7 +375,11 @@ pub fn metallicity_marino13_o3n2(log_oiii_hb: f64, log_nii_ha: f64) -> f64 {
 /// $\log R_{23} = \log(([\mathrm{O\,II}] + 1.33[\mathrm{O\,III}])/\mathrm{H}\beta)$ with N2 branch disambiguation.
 #[inline]
 pub fn metallicity_r23(log_r23: f64, log_nii_ha: f64) -> f64 {
-    let x = log_r23.clamp(-0.2, 1.05);
+    let x = if log_r23.is_nan() {
+        0.0
+    } else {
+        log_r23.clamp(-0.2, 1.05)
+    };
     if log_nii_ha >= -1.1 {
         // Upper branch (metal-rich)
         (9.265 - 0.33 * x - 0.202 * x * x - 0.207 * x.powi(3) - 0.333 * x.powi(4)).clamp(8.0, 9.25)
@@ -1549,6 +1582,9 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
 /// Planck blackbody specific intensity $B_\nu(T)$ [$\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$].
 #[inline]
 fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
+    if !nu_hz.is_finite() || nu_hz <= 0.0 {
+        return 0.0;
+    }
     let t = if temp_k.is_finite() {
         temp_k.max(2.725)
     } else {
@@ -1558,13 +1594,13 @@ fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
     if !x.is_finite() || x > 500.0 {
         return 0.0;
     }
-    let denom = if x < 1e-4 {
-        x + 0.5 * x * x
-    } else {
-        x.exp() - 1.0
+    if x < 1e-4 {
+        let rj = (2.0 * K_BOLTZ_CGS * t / (C_CGS * C_CGS)) * (nu_hz * nu_hz) / (1.0 + 0.5 * x);
+        return if rj.is_finite() && rj > 0.0 { rj } else { 0.0 };
     }
-    .max(f64::MIN_POSITIVE);
-    (2.0 * H_PLANCK_CGS * nu_hz.powi(3) / (C_CGS * C_CGS)) / denom
+    let denom = x.exp_m1().max(f64::MIN_POSITIVE);
+    let b = (2.0 * H_PLANCK_CGS * nu_hz.powi(3) / (C_CGS * C_CGS)) / denom;
+    if b.is_finite() && b > 0.0 { b } else { 0.0 }
 }
 
 /// Precomputed wavelength-independent SSP parameters for a single `(mass, age, Z)` stellar bin.

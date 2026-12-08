@@ -545,10 +545,26 @@ pub fn rho_crit_planck18_msun_kpc3(z: f64) -> f64 {
 
 /// Dimensionless NFW surface density function $f(x)$ (Wright & Brainerd 2000, Eq. 11).
 fn nfw_proj_f(x_raw: f64) -> f64 {
-    let x = x_raw.max(1.0e-5);
+    if x_raw.is_infinite() && x_raw.is_sign_positive() {
+        return 0.0;
+    }
+    let x = if x_raw.is_finite() {
+        x_raw.max(1.0e-5)
+    } else {
+        1.0e-5
+    };
     if (x - 1.0).abs() < 1.0e-4 {
-        // Smooth Taylor expansion around x = 1: 1/3 - (2/5)(x - 1)
-        return (1.0 / 3.0) - 0.4 * (x - 1.0);
+        // Smooth C^2 Taylor expansion around removable singularity x = 1:
+        // f(1 + d) = 1/3 - (2/5)d + (13/35)d^2 + O(d^3)
+        let d = x - 1.0;
+        return (1.0 / 3.0) - 0.4 * d + (13.0 / 35.0) * d * d;
+    }
+    if x > 1.0e75 {
+        return if x > 1.0e150 {
+            0.0
+        } else {
+            (1.0 - PI / (2.0 * x)) / (x * x)
+        };
     }
     if x < 1.0 {
         let s = (1.0 - x * x).sqrt();
@@ -565,9 +581,20 @@ fn nfw_proj_f(x_raw: f64) -> f64 {
 /// Dimensionless NFW enclosed projected mass function $g(x) = \int_0^x x' f(x')\,dx'$
 /// (Wright & Brainerd 2000, Eq. 13).
 fn nfw_proj_g(x_raw: f64) -> f64 {
-    let x = x_raw.max(1.0e-5);
+    if x_raw.is_infinite() && x_raw.is_sign_positive() {
+        return f64::INFINITY;
+    }
+    let x = if x_raw.is_finite() {
+        x_raw.max(1.0e-5)
+    } else {
+        1.0e-5
+    };
     if (x - 1.0).abs() < 1.0e-4 {
-        return 1.0 + 0.5_f64.ln() + (x - 1.0) / 3.0;
+        let d = x - 1.0;
+        return 1.0 + 0.5_f64.ln() + d / 3.0 - (d * d) / 30.0;
+    }
+    if x > 1.0e75 {
+        return (0.5 * x).ln() + PI / (2.0 * x);
     }
     if x < 1.0 {
         let x2 = x * x;
@@ -584,10 +611,19 @@ fn nfw_proj_g(x_raw: f64) -> f64 {
 
 /// Compute NFW scale parameters `(r_s_kpc, rho_s_msun_kpc3, r200c_kpc)` from `(M200c, c200c, z)`.
 pub fn nfw_scale_params(m200c_msun: f64, c200c: f64, z: f64) -> (f64, f64, f64) {
-    let m = m200c_msun.max(1.0);
-    let rho_c = rho_crit_planck18_msun_kpc3(z);
+    let m = if m200c_msun.is_finite() {
+        m200c_msun.max(1.0)
+    } else {
+        1.0
+    };
+    let z_c = if z.is_finite() { z.max(0.0) } else { 0.0 };
+    let rho_c = rho_crit_planck18_msun_kpc3(z_c);
     let r200c_kpc = (3.0 * m / (4.0 * PI * 200.0 * rho_c)).cbrt().max(1.0e-4);
-    let c = c200c.clamp(1.5, 30.0);
+    let c = if c200c.is_finite() {
+        c200c.clamp(1.5, 30.0)
+    } else {
+        5.0
+    };
     let r_s = (r200c_kpc / c).max(1.0e-4);
     let a_c = (1.0 + c).ln() - c / (1.0 + c);
     let rho_s = m / (4.0 * PI * r_s.powi(3) * a_c);
@@ -604,7 +640,17 @@ pub fn nfw_sigma_msun_kpc2(r_kpc: f64, m200c_msun: f64, c200c: f64, z: f64) -> f
 /// using precomputed `(r_s, rho_s)` scale parameters.
 #[inline]
 fn nfw_delta_sigma_from_scale_msun_pc2(r_kpc: f64, r_s: f64, rho_s: f64) -> f64 {
-    let x = (r_kpc / r_s).max(1.0e-5);
+    if r_kpc.is_infinite() && r_kpc.is_sign_positive() {
+        return 0.0;
+    }
+    let x = if r_kpc.is_finite() {
+        (r_kpc / r_s).max(1.0e-5)
+    } else {
+        1.0e-5
+    };
+    if x > 1.0e150 {
+        return 0.0;
+    }
     let ds_kpc2 = 2.0 * rho_s * r_s * (2.0 * nfw_proj_g(x) / (x * x) - nfw_proj_f(x));
     (ds_kpc2 * 1.0e-6).max(0.0)
 }
@@ -880,6 +926,9 @@ pub fn build_analytical_sis_sigma(
 ) -> Vec<f64> {
     if grid_n == 0 {
         return Vec::new();
+    }
+    if !sigma_v_kms.is_finite() || !half_extent_kpc.is_finite() || half_extent_kpc <= 0.0 {
+        return vec![0.0f64; grid_n * grid_n];
     }
     let dx = (2.0 * half_extent_kpc) / (grid_n as f64);
     let half_n = 0.5 * (grid_n as f64);
