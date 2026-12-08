@@ -265,3 +265,44 @@ def test_ci_e2e_with_server_fails_fast_and_dumps_log_on_crash_and_timeout(tmp_pa
     assert res_hang.returncode != 0
     assert "failed /api/health readiness check" in res_hang.stderr
     assert "HANG_STARTUP_MARKER" in res_hang.stderr
+
+
+def test_tiered_ci_path_filter_nextest_and_gate() -> None:
+    ci = _load_yaml(WORKFLOWS / "ci.yml")
+    on_block = ci[True]
+    assert "schedule" in on_block and on_block["schedule"], "ci.yml must include a nightly schedule trigger"
+    assert "workflow_dispatch" in on_block, "ci.yml must include workflow_dispatch"
+
+    concurrency = ci["concurrency"]
+    assert "pull_request" in str(concurrency.get("cancel-in-progress", ""))
+
+    jobs = ci["jobs"]
+    assert "changes" in jobs, "ci.yml must define a changes path-filter job"
+    outputs = set((jobs["changes"].get("outputs") or {}).keys())
+    assert {"full", "rust", "ui", "python", "tauri", "grizli"} <= outputs
+
+    # cross-platform must NOT trigger on ui or python alone
+    xp_if = str(jobs["cross-platform"].get("if", ""))
+    assert "needs.changes.outputs.full == 'true'" in xp_if
+    assert "needs.changes.outputs.rust == 'true'" in xp_if
+    assert "needs.changes.outputs.tauri == 'true'" in xp_if
+    assert "needs.changes.outputs.ui" not in xp_if
+    assert "needs.changes.outputs.python" not in xp_if
+
+    # ui must run whenever tauri or cross-platform runs so ui-e2e-bundle is always produced
+    ui_if = str(jobs["ui"].get("if", ""))
+    for flag in ("full", "ui", "rust", "tauri"):
+        assert f"needs.changes.outputs.{flag} == 'true'" in ui_if
+
+    # cargo-nextest + doctests in both rust and cross-platform
+    for job_id in ("rust", "cross-platform"):
+        runs = "\n".join(str(s.get("run", "")) for s in jobs[job_id]["steps"])
+        assert "cargo nextest run --locked --workspace" in runs
+        assert "cargo test --locked --workspace --doc" in runs
+
+    # ci-gate must run with always() and depend on every other job in ci.yml
+    gate = jobs["ci-gate"]
+    assert str(gate.get("if", "")).strip() == "always()"
+    expected_needs = set(jobs.keys()) - {"ci-gate"}
+    assert set(gate["needs"]) == expected_needs
+
