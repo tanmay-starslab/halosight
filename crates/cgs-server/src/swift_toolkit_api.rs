@@ -104,7 +104,12 @@ fn resolve_confined_swift_snapshot(
     let allowed_roots = upstream_runner::allowed_upstream_data_roots(Some(state.cache.root()));
     let canonical = security::validate_confined_local_path(raw_path, &allowed_roots, true)?;
     let label = security::sanitized_path_label(&canonical);
-    if !canonical.is_file() || !has_swift_hdf5_ext(&canonical) {
+    if !canonical.is_file() {
+        return Err(format!(
+            "'{label}' must be a regular SWIFT HDF5 snapshot file for upstream swiftsimio execution"
+        ));
+    }
+    if !has_swift_hdf5_ext(&canonical) {
         return Err(format!(
             "'{label}' must be a SWIFT HDF5 snapshot (.hdf5/.h5) for upstream swiftsimio execution"
         ));
@@ -936,6 +941,7 @@ EOF
     }
 
     #[tokio::test]
+<<<<<<< HEAD
     async fn api_toolkits_swift_upstream_confines_upload_ref_and_dataset_path() {
         let tmp = crate::test_temp::unique_test_dir("swift-upload-confine");
         let state = AppState::new(tmp.clone(), tmp.join("ui"));
@@ -948,23 +954,79 @@ EOF
             serde_json::json!({ "dataset_path": "-evil.hdf5" }),
             serde_json::json!({ "dataset_path": "/etc/hosts" }),
         ] {
+=======
+    async fn swift_rejects_directory_and_symlink_escape_snapshot_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs_swift_sec_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let fake_dir = tmp.join("not_a_file.hdf5");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // Directory with .hdf5 suffix must be rejected with 400
+        for uri in ["/api/toolkits/swift/run", "/api/toolkits/swift/upstream"] {
+>>>>>>> origin/main
             let resp = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method("POST")
+<<<<<<< HEAD
                         .uri("/api/toolkits/swift/upstream")
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(bad.to_string()))
+=======
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "snapshot_path": fake_dir.to_string_lossy() })
+                                .to_string(),
+                        ))
+>>>>>>> origin/main
                         .unwrap(),
                 )
                 .await
                 .unwrap();
+<<<<<<< HEAD
             assert_eq!(
                 resp.status(),
                 StatusCode::BAD_REQUEST,
                 "expected 400 for invalid swift upstream payload {bad}"
             );
+=======
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+
+        #[cfg(unix)]
+        {
+            let escape_link = tmp.join("escape.hdf5");
+            std::os::unix::fs::symlink("/etc/passwd", &escape_link).unwrap();
+            for uri in ["/api/toolkits/swift/run", "/api/toolkits/swift/upstream"] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({ "snapshot_path": escape_link.to_string_lossy() })
+                                    .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+            }
+>>>>>>> origin/main
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

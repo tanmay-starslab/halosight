@@ -52,6 +52,32 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "fileAssociations": [
+      {
+        "ext": ["fits", "fit", "fts"],
+        "name": "FITS Astronomical Data",
+        "description": "Flexible Image Transport System (FITS) image or data cube",
+        "mimeType": "application/fits",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["hdf5", "h5"],
+        "name": "HDF5 Simulation Snapshot",
+        "description": "Hierarchical Data Format 5 cosmological simulation snapshot",
+        "mimeType": "application/x-hdf5",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["cgs1", "cgs-snap"],
+        "name": "HaloSight Binary Snapshot",
+        "description": "HaloSight native binary simulation snapshot",
+        "mimeType": "application/x-halosight-cgs1",
+        "role": "Viewer",
+        "rank": "Owner"
+      }
+    ],
     "macOS": {
       "entitlements": "Entitlements.plist"
     }

@@ -1376,6 +1376,8 @@ fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
 thread_local! {
     static COARSE_LSF_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>)> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static COS_PADDED_LSF_SCRATCH: std::cell::RefCell<Vec<f64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Precomputed LSF convolution plan for repeated forward-model evaluations inside Voigt fitters.
@@ -1549,9 +1551,12 @@ impl LsfPlan {
                 }
             }
             Self::CosFft { lsf, dv, lambda_a } => {
-                let mut tmp = vec![0.0_f64; padded_flux.len()];
-                lsf.convolve_into(padded_flux, *dv, *lambda_a, &mut tmp);
-                out.copy_from_slice(&tmp[pad..pad + n]);
+                COS_PADDED_LSF_SCRATCH.with(|cell| {
+                    let mut tmp = cell.borrow_mut();
+                    tmp.resize(padded_flux.len(), 0.0);
+                    lsf.convolve_into(padded_flux, *dv, *lambda_a, &mut tmp[..padded_flux.len()]);
+                    out.copy_from_slice(&tmp[pad..pad + n]);
+                });
             }
             _ => self.convolve_into(&padded_flux[..n], out),
         }
@@ -4470,5 +4475,46 @@ mod tests {
         assert_eq!(fit_nan_desc.components.len(), 1);
         assert!((fit_nan_desc.components[0].v_center_kms - 10.0).abs() < 1.5);
         assert!(fit_nan_desc.reduced_chi2.is_finite());
+    }
+
+    #[test]
+    fn cos_fft_padded_lsf_plan_reuses_scratch_exact_parity() {
+        let lsf = crate::cos_lsf::CosLsf::CosG130mLp4;
+        let dv = 0.25_f64;
+        let lambda_obs_a = 1215.67_f64;
+        let n = 4096usize;
+        let plan = LsfPlan::build(n, dv, lambda_obs_a, None, Some(lsf));
+        assert!(
+            matches!(plan, LsfPlan::CosFft { .. }),
+            "expected CosFft plan for fine grid dv={dv}"
+        );
+        let pad = plan.pad_radius();
+        let padded_len = n + 2 * pad;
+        let padded_flux: Vec<f64> = (0..padded_len)
+            .map(|i| {
+                let x = (i as f64 - 0.5 * padded_len as f64) * dv;
+                1.0 - 0.7 * (-((x / 20.0).powi(2))).exp()
+            })
+            .collect();
+
+        let ref_full = lsf.convolve(&padded_flux, dv, lambda_obs_a);
+        let ref_slice = &ref_full[pad..pad + n];
+
+        let mut out1 = vec![0.0_f64; n];
+        let mut out2 = vec![0.0_f64; n];
+        plan.convolve_padded_into(&padded_flux, &mut out1);
+        plan.convolve_padded_into(&padded_flux, &mut out2);
+
+        assert_eq!(out1, out2, "repeated scratch-reusing calls must be bit-identical");
+        for i in 0..n {
+            let rel = (out1[i] - ref_slice[i]).abs() / ref_slice[i].abs().max(1e-30);
+            assert!(
+                rel <= 1e-12,
+                "pixel {i}: got={:.15e} vs ref={:.15e} (rel={:.3e})",
+                out1[i],
+                ref_slice[i],
+                rel
+            );
+        }
     }
 }

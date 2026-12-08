@@ -8,6 +8,7 @@
     "core:event:allow-unlisten",
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] },
     "allow-get-embedded-server-config",
+    "allow-take-pending-open-files",
     "allow-desktop-update-check",
     "allow-desktop-update-install",
     "allow-start-openrouter-oauth-listener",
