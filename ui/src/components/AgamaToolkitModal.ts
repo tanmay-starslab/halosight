@@ -1,6 +1,6 @@
 import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, formatSciUnicode } from '../utils/mathFormat';
@@ -345,6 +345,10 @@ export function defaultAgamaRequest(): AgamaToolkitRequest {
   return { ...AGAMA_PRESET_REQUESTS.mw_mcmillan_qiso };
 }
 
+function fmtAgamaCsvNum(v: number, decimals: number): string {
+  return Number.isFinite(v) ? v.toFixed(decimals) : '';
+}
+
 export function formatAgamaStarsCsv(particles: readonly AgamaMockStar[]): string {
   const lines = [
     'id,component,r_kpc,z_kpc,phi_rad,v_r_kms,v_phi_kms,v_z_kms,j_r_kpc_kms,j_z_kpc_kms,j_phi_kpc_kms,r_peri_kpc,r_apo_kpc,z_max_kpc,eccentricity,log10_f_j',
@@ -352,22 +356,22 @@ export function formatAgamaStarsCsv(particles: readonly AgamaMockStar[]): string
   for (const s of particles) {
     lines.push(
       [
-        s.id,
-        s.component,
-        s.r_kpc.toFixed(5),
-        s.z_kpc.toFixed(5),
-        s.phi_rad.toFixed(5),
-        s.v_r_kms.toFixed(3),
-        s.v_phi_kms.toFixed(3),
-        s.v_z_kms.toFixed(3),
-        s.j_r_kpc_kms.toFixed(3),
-        s.j_z_kpc_kms.toFixed(3),
-        s.j_phi_kpc_kms.toFixed(3),
-        s.r_peri_kpc.toFixed(4),
-        s.r_apo_kpc.toFixed(4),
-        s.z_max_kpc.toFixed(4),
-        s.eccentricity.toFixed(4),
-        s.log10_f_j.toFixed(4),
+        escapeCsvCell(s.id),
+        escapeCsvCell(s.component),
+        fmtAgamaCsvNum(s.r_kpc, 5),
+        fmtAgamaCsvNum(s.z_kpc, 5),
+        fmtAgamaCsvNum(s.phi_rad, 5),
+        fmtAgamaCsvNum(s.v_r_kms, 3),
+        fmtAgamaCsvNum(s.v_phi_kms, 3),
+        fmtAgamaCsvNum(s.v_z_kms, 3),
+        fmtAgamaCsvNum(s.j_r_kpc_kms, 3),
+        fmtAgamaCsvNum(s.j_z_kpc_kms, 3),
+        fmtAgamaCsvNum(s.j_phi_kpc_kms, 3),
+        fmtAgamaCsvNum(s.r_peri_kpc, 4),
+        fmtAgamaCsvNum(s.r_apo_kpc, 4),
+        fmtAgamaCsvNum(s.z_max_kpc, 4),
+        fmtAgamaCsvNum(s.eccentricity, 4),
+        fmtAgamaCsvNum(s.log10_f_j, 4),
       ].join(','),
     );
   }
@@ -381,18 +385,18 @@ export function formatAgamaProfileCsv(profile: readonly AgamaRadialPoint[]): str
   for (const p of profile) {
     lines.push(
       [
-        p.r_kpc.toFixed(5),
-        p.v_circ_total_kms.toFixed(3),
-        p.v_circ_bulge_kms.toFixed(3),
-        p.v_circ_disk_kms.toFixed(3),
-        p.v_circ_halo_kms.toFixed(3),
-        p.v_mean_phi_kms.toFixed(3),
-        p.sigma_r_kms.toFixed(3),
-        p.sigma_phi_kms.toFixed(3),
-        p.sigma_z_kms.toFixed(3),
-        p.sigma_z_over_sigma_r.toFixed(4),
-        p.beta_anisotropy.toFixed(4),
-        p.phi_kms2.toFixed(2),
+        fmtAgamaCsvNum(p.r_kpc, 5),
+        fmtAgamaCsvNum(p.v_circ_total_kms, 3),
+        fmtAgamaCsvNum(p.v_circ_bulge_kms, 3),
+        fmtAgamaCsvNum(p.v_circ_disk_kms, 3),
+        fmtAgamaCsvNum(p.v_circ_halo_kms, 3),
+        fmtAgamaCsvNum(p.v_mean_phi_kms, 3),
+        fmtAgamaCsvNum(p.sigma_r_kms, 3),
+        fmtAgamaCsvNum(p.sigma_phi_kms, 3),
+        fmtAgamaCsvNum(p.sigma_z_kms, 3),
+        fmtAgamaCsvNum(p.sigma_z_over_sigma_r, 4),
+        fmtAgamaCsvNum(p.beta_anisotropy, 4),
+        fmtAgamaCsvNum(p.phi_kms2, 2),
       ].join(','),
     );
   }

@@ -228,7 +228,7 @@ impl RadioFitsLayer {
     pub const fn bunit(self) -> &'static str {
         match self {
             Self::StokesI | Self::StokesQ | Self::StokesU | Self::PolarizedP => "Jy beam^-1",
-            Self::PolFrac | Self::SpectralAlpha => "dimensionless",
+            Self::PolFrac | Self::SpectralAlpha => "",
             Self::BrightnessTemp => "K",
         }
     }
@@ -2623,7 +2623,7 @@ mod tests {
             (RadioFitsLayer::StokesI, "Jy beam^-1"),
             (RadioFitsLayer::StokesQ, "Jy beam^-1"),
             (RadioFitsLayer::StokesU, "Jy beam^-1"),
-            (RadioFitsLayer::SpectralAlpha, "dimensionless"),
+            (RadioFitsLayer::SpectralAlpha, ""),
         ] {
             let bytes = export_radio_map_fits(&res, layer);
             assert_eq!(bytes.len() % 2880, 0);

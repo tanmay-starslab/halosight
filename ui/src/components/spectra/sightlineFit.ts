@@ -7,6 +7,7 @@
  * spectrum the pane shows, derives the website's quality flags and writes the CSV export.
  */
 import { API_BASE } from '../../api/coreClient';
+import { escapeCsvCell } from '../../lib/exportUtils';
 import { AOD_CONST, getIonAtomicLine, snrPerPixel } from '../../lib/kinematics';
 import type { IonSpectrum } from '../../types';
 
@@ -327,7 +328,7 @@ export function fitsToCsv(fits: IonFit[], meta: string[]): string {
     f.components.forEach((c, i) => {
       rows.push(
         [
-          f.label.replace(/,/g, ' '),
+          escapeCsvCell(f.label),
           i + 1,
           csvCell(c.v, 2),
           csvCell(c.limit ? null : c.dv, 2),
