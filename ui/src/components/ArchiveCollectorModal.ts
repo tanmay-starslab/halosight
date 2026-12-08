@@ -601,6 +601,9 @@ export class ArchiveCollectorModal {
 
   private async refreshObsCatalog(): Promise<void> {
     const { controller, gen } = this.beginOp('obsCatalog');
+    if (this.obsTargets.length === 0) {
+      this.renderBody();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/obs-archive/catalog`, {
         cache: 'no-store',
@@ -611,13 +614,13 @@ export class ArchiveCollectorModal {
       if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.obsTargets = data.targets ?? [];
       this.obsAllowlistedHosts = data.allowlisted_hosts ?? [];
-      this.renderBody();
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/obs-archive/catalog';
-      this.renderBody();
     } finally {
-      this.finishOp('obsCatalog', controller);
+      if (this.finishOp('obsCatalog', controller, gen)) {
+        this.renderBody();
+      }
     }
   }
 
@@ -661,6 +664,9 @@ export class ArchiveCollectorModal {
 
   private async refreshProviders(): Promise<void> {
     const { controller, gen } = this.beginOp('providers');
+    if (this.presets.length === 0) {
+      this.renderBody();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/archive/providers`, {
         cache: 'no-store',
@@ -677,13 +683,13 @@ export class ArchiveCollectorModal {
       if (!this.adqlText && this.presets.length > 0) {
         this.adqlText = this.presets[0].adql;
       }
-      this.renderBody();
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('providers', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/archive/providers';
-      this.renderBody();
     } finally {
-      this.finishOp('providers', controller);
+      if (this.finishOp('providers', controller, gen)) {
+        this.renderBody();
+      }
     }
   }
 
@@ -984,9 +990,11 @@ export class ArchiveCollectorModal {
         )
         .join('');
 
-      const presetCards = this.presets
-        .map(
-          (p) => `
+      const presetCards =
+        this.presets.length > 0
+          ? this.presets
+              .map(
+                (p) => `
           <button
             type="button"
             class="arch-preset-card ${this.selectedPresetId === p.id ? 'active' : ''}"
@@ -1001,8 +1009,20 @@ export class ArchiveCollectorModal {
             <div class="arch-preset-desc">${escapeHtml(p.description)}</div>
           </button>
         `,
-        )
-        .join('');
+              )
+              .join('')
+          : this.opAborts.has('providers')
+            ? [0, 1, 2]
+                .map(
+                  () => `
+          <div class="cgs-skeleton-card" role="status" aria-busy="true" aria-label="Loading archive preset">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:58%"></div>
+            <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:88%"></div>
+          </div>
+        `,
+                )
+                .join('')
+            : '';
 
       this.bodyEl.innerHTML = `
         ${errHtml}
@@ -1259,7 +1279,22 @@ export class ArchiveCollectorModal {
             `,
               )
               .join('')
-          : `<tr><td colspan="6" style="color:var(--text-muted);">No matching curated targets.</td></tr>`;
+          : this.obsTargets.length === 0 && this.opAborts.has('obsCatalog')
+            ? [72, 64, 78, 60]
+                .map(
+                  (w) => `
+              <tr aria-busy="true">
+                <td><div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:${w}%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:68%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:62%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:74%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:56%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:72px;height:24px"></div></td>
+              </tr>
+            `,
+                )
+                .join('')
+            : `<tr><td colspan="6" style="color:var(--text-muted);">No matching curated targets.</td></tr>`;
 
       const fetched = this.obsFetchedSpectrum;
       const fetchedHtml = fetched

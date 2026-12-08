@@ -21,6 +21,7 @@ import {
 } from './api/coreClient';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
+import { scheduleIdleWarmup } from './lib/idleWarmup';
 import { normalizeToolkitId } from './lib/toolkitIds';
 import { createToolkitPopoutActivator } from './lib/toolkitPopoutActivator';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
@@ -6922,6 +6923,7 @@ function bootstrap(): () => void {
   }
 
   requestAnimationFrame(handleResize);
+  const idleWarmup = scheduleIdleWarmup();
   void checkBackendHealth().then((health) => {
     if (health) {
       store.updateTelemetry({
@@ -6934,6 +6936,7 @@ function bootstrap(): () => void {
   store.setShareableCameraProvider(() => viewport.getCameraPose());
 
   disposers.push(() => {
+    idleWarmup.cancel();
     store.setShareableCameraProvider(null);
     viewport.dispose();
     spectra.destroy();

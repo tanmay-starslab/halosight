@@ -1637,7 +1637,16 @@ export class SettingsModal {
               </div>
 
               <div class="settings-diag-card settings-backends-env-card settings-envs-card" data-slot="managed-envs" data-search-row data-search-keywords="managed environments install update remove repair uv lock pinned disk cache">
-                <div class="settings-backends-empty">Loading environments...</div>
+                <div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Loading managed environments">
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:42%"></div>
+                    <div class="cgs-skeleton-line" style="width:76%"></div>
+                  </div>
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:36%"></div>
+                    <div class="cgs-skeleton-line" style="width:68%"></div>
+                  </div>
+                </div>
               </div>
 
               <div class="settings-group settings-backends-toolbar" data-search-row data-search-keywords="filter search pip mamba upgrade install command upstream preview">
@@ -1678,7 +1687,20 @@ export class SettingsModal {
               </div>
 
               <div class="settings-backends-list" data-slot="backends-list" role="list" aria-label="Upstream astrophysics packages">
-                <div class="settings-backends-empty">Loading scientific backends...</div>
+                <div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Loading scientific backends">
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:34%"></div>
+                    <div class="cgs-skeleton-line" style="width:78%"></div>
+                  </div>
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:28%"></div>
+                    <div class="cgs-skeleton-line" style="width:72%"></div>
+                  </div>
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:40%"></div>
+                    <div class="cgs-skeleton-line" style="width:64%"></div>
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -3524,11 +3546,24 @@ export class SettingsModal {
     }
 
     if (!this.backendsPayload) {
-      listEl.innerHTML = `<div class="settings-backends-empty">${
-        this.backendsLoading
-          ? 'Scanning Python environment...'
-          : 'Unable to load backend package catalog.'
-      }</div>`;
+      if (this.backendsLoading) {
+        listEl.innerHTML = `<div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Scanning Python environment">
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:34%"></div>
+            <div class="cgs-skeleton-line" style="width:78%"></div>
+          </div>
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:28%"></div>
+            <div class="cgs-skeleton-line" style="width:72%"></div>
+          </div>
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:40%"></div>
+            <div class="cgs-skeleton-line" style="width:64%"></div>
+          </div>
+        </div>`;
+      } else {
+        listEl.innerHTML = '<div class="settings-backends-empty">Unable to load backend package catalog.</div>';
+      }
       return;
     }
 
