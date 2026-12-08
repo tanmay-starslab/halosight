@@ -1376,3 +1376,259 @@ fn hosted_raycast_2d_azimuth_radial_grid_sweep_e2e_mock_server_json_csv_and_tabl
 
     assert_eq!(server.join().expect("join mock"), 12);
 }
+
+#[test]
+fn hosted_raycast_3d_inclination_grid_sweep_e2e_mock_server_and_summary_json() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. CLI rejects conflicting flags, invalid --inclination-list values, and missing --summary-json parent dir
+    for bad_args in [
+        vec![
+            "raycast",
+            "hosted",
+            "--inclination-list",
+            "0,30,60,90",
+            "--inclination-deg",
+            "45",
+        ],
+        vec![
+            "raycast",
+            "hosted",
+            "--inclination-list",
+            "0,30,60,90",
+            "--p0",
+            "0,0,-100",
+            "--p1",
+            "0,0,100",
+        ],
+        vec!["raycast", "hosted", "--inclination-list", "0,NaN"],
+        vec!["raycast", "hosted", "--inclination-list", ""],
+    ] {
+        let res = Command::new(cgs_bin())
+            .args(&bad_args)
+            .output()
+            .expect("run invalid inclination-list args");
+        assert!(
+            !res.status.success(),
+            "expected non-zero exit for {bad_args:?}"
+        );
+    }
+
+    let missing_summary = std::env::temp_dir()
+        .join(format!(
+            "cgs-cli-int-no-parent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+        .join("summary.json");
+    let bad_summary_res = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "hosted",
+            "--inclination-list",
+            "30,90",
+            "--summary-json",
+            missing_summary.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run missing summary-json parent");
+    assert!(!bad_summary_res.status.success());
+    let stderr = String::from_utf8_lossy(&bad_summary_res.stderr);
+    assert!(
+        stderr.contains("does not exist"),
+        "expected clear missing parent dir error, got: {stderr}"
+    );
+
+    // 2. End-to-end 2x2x2 = 8-sightline 3D Cartesian grid sweep
+    // Run twice against mock server (16 total requests): once --json + --csv-out + --summary-json, once table + --summary-json
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let base_url = format!("http://{addr}");
+
+    let server = std::thread::spawn(move || {
+        let mut request_count = 0usize;
+        for idx in 0..16 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).expect("read hdr");
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdr_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let content_len: usize = hdr_text
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).expect("read body");
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            request_count += 1;
+
+            let local_idx = idx % 8;
+            let payload = serde_json::json!({
+                "available": true,
+                "source": "hosted_option_b",
+                "object_id": "cgm-488530",
+                "cache_status": "disk_hit",
+                "oracle_proxied": false,
+                "num_cells_intersected": 20 + local_idx,
+                "total_nh_cm2": 1.0e19,
+                "total_ms": 1.9,
+                "spectra": [
+                    {
+                        "label": "HI 1216",
+                        "log10_n_cm2": 17.0 + 0.1 * (local_idx as f64),
+                        "kinematics": { "ew_ma": 220.0 + 10.0 * (local_idx as f64), "v_centroid_kms": 0.0, "dv90_kms": 42.0 }
+                    }
+                ]
+            });
+
+            let raw_json = serde_json::to_vec(&payload).expect("serialize");
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw_json).expect("gzip write");
+            let gz = enc.finish().expect("gzip finish");
+
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nx-cgs-cache: HIT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz.len()
+            );
+            stream.write_all(resp_head.as_bytes()).expect("write hdr");
+            stream.write_all(&gz).expect("write body");
+        }
+        request_count
+    });
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let csv_out = std::env::temp_dir().join(format!(
+        "cgs-cli-int-3d-grid-{}-{nanos}.csv",
+        std::process::id()
+    ));
+    let summary_json_out = std::env::temp_dir().join(format!(
+        "cgs-cli-int-3d-summary-{}-{nanos}.json",
+        std::process::id()
+    ));
+
+    // Run 1: --json + --csv-out + --summary-json
+    let out_json = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--b-list",
+            "15,60",
+            "--azimuth-list",
+            "0,90",
+            "--inclination-list",
+            "30,90",
+            "--csv-out",
+            csv_out.to_str().expect("utf8 path"),
+            "--summary-json",
+            summary_json_out.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run 3D grid sweep --json");
+    assert!(
+        out_json.status.success(),
+        "3D grid sweep --json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+
+    let arr: serde_json::Value =
+        serde_json::from_slice(&out_json.stdout).expect("parse 3D sweep JSON");
+    let rows = arr.as_array().expect("JSON array");
+    assert_eq!(rows.len(), 8);
+    let expected = [
+        (15.0, 0.0, 30.0),
+        (15.0, 0.0, 90.0),
+        (15.0, 90.0, 30.0),
+        (15.0, 90.0, 90.0),
+        (60.0, 0.0, 30.0),
+        (60.0, 0.0, 90.0),
+        (60.0, 90.0, 30.0),
+        (60.0, 90.0, 90.0),
+    ];
+    for (i, &(exp_b, exp_az, exp_inc)) in expected.iter().enumerate() {
+        assert_eq!(rows[i]["b_kpc"], exp_b);
+        assert_eq!(rows[i]["azimuth_deg"], exp_az);
+        assert_eq!(rows[i]["inclination_deg"], exp_inc);
+        assert_eq!(rows[i]["status"], "ok");
+    }
+
+    let disk_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&summary_json_out).expect("read --summary-json"),
+    )
+    .expect("parse --summary-json");
+    assert_eq!(disk_json, arr);
+
+    let csv_body = std::fs::read_to_string(&csv_out).expect("read 3D csv");
+    let csv_lines: Vec<&str> = csv_body.lines().collect();
+    assert_eq!(csv_lines.len(), 9, "header + 8 rows: {csv_body}");
+    assert!(csv_lines[0]
+        .starts_with("b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,"));
+    assert!(csv_lines[1].starts_with("15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit"));
+    assert!(csv_lines[8].starts_with("60.000,90.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit"));
+    let _ = std::fs::remove_file(&csv_out);
+
+    // Run 2: human-readable table + --summary-json
+    let out_table = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "hosted",
+            "--galaxy",
+            "cgm-488530",
+            "--url",
+            &base_url,
+            "--b-list",
+            "15,60",
+            "--azimuth-list",
+            "0,90",
+            "--inclination-list",
+            "30,90",
+            "--summary-json",
+            summary_json_out.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run 3D grid sweep table");
+    assert!(
+        out_table.status.success(),
+        "3D grid sweep table failed: {}",
+        String::from_utf8_lossy(&out_table.stderr)
+    );
+    let table_text = String::from_utf8_lossy(&out_table.stdout);
+    assert!(
+        table_text.contains(
+            "Hosted Option B 3D Sightline Grid Sweep: cgm-488530 (8 sightlines: 8 ok, 0 unavailable)"
+        ),
+        "unexpected 3D table header: {table_text}"
+    );
+    assert!(table_text.contains("inc [deg]"));
+    assert!(table_text.contains("30.0"));
+    assert!(table_text.contains("90.0"));
+    assert!(table_text.contains("Summary JSON written:"));
+    let _ = std::fs::remove_file(&summary_json_out);
+
+    assert_eq!(server.join().expect("join mock"), 16);
+}
