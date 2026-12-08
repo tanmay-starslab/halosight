@@ -3,6 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
@@ -472,6 +473,8 @@ function ensureStyles(): void {
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
+  min-height: 24px;
+  min-width: 24px;
   padding: 6px 11px;
   border-radius: 8px;
   border: 1px solid rgba(148, 163, 184, 0.28);
@@ -538,6 +541,7 @@ function ensureStyles(): void {
 .pd-select {
   font-family: var(--font-sans);
   font-size: 12px;
+  min-height: 24px;
   padding: 6px 8px;
   border-radius: 7px;
   border: 1px solid rgba(148, 163, 184, 0.28);
@@ -591,6 +595,8 @@ function ensureStyles(): void {
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
+  min-height: 24px;
+  min-width: 24px;
   padding: 6px 12px;
   border-radius: 8px;
   border: 1px solid rgba(148, 163, 184, 0.22);
@@ -618,6 +624,31 @@ function ensureStyles(): void {
   display: block;
   width: 100%;
   height: 380px;
+}
+.pd-skeleton-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: #070d18;
+}
+.pd-skeleton-layer[hidden] {
+  display: none;
+}
+.pd-error-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+.pd-error-banner[hidden] {
+  display: none;
 }
 .pd-footer {
   display: flex;
@@ -712,12 +743,20 @@ function ensureStyles(): void {
   background: #ffffff;
   border-color: #cbd5e1;
 }
+[data-theme="light"] .pd-skeleton-layer {
+  background: #ffffff;
+}
+[data-theme="light"] .pd-error-banner {
+  background: #fee2e2;
+  border-color: #f87171;
+  color: #991b1b;
+}
 @media (max-width: 880px) {
   .pd-body { grid-template-columns: 1fr; }
   .pd-sidebar { border-right: none; border-bottom: 1px solid rgba(148, 163, 184, 0.2); max-height: 280px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .pd-btn, .pd-tab { transition: none; }
+  .pd-btn, .pd-tab { transition: none; animation: none; }
 }
 `;
   document.head.appendChild(style);
@@ -727,6 +766,8 @@ export class PowderdayToolkitModal {
   public readonly el: HTMLDivElement;
   private readonly backdrop: HTMLDivElement;
   private readonly canvas: HTMLCanvasElement;
+  private readonly canvasSkeletonEl: HTMLDivElement;
+  private readonly errorBannerEl: HTMLDivElement;
   private readonly kpiContainer: HTMLDivElement;
   private readonly statusText: HTMLDivElement;
   private readonly bridgeBadge: HTMLSpanElement;
@@ -781,17 +822,17 @@ export class PowderdayToolkitModal {
           </div>
           <div class="pd-header-actions">
             <span class="pd-badge" data-pd-bridge data-tooltip="Engine provenance status">Analytical Preview</span>
-            <button type="button" class="pd-btn" data-pd-install style="display:none;" data-tooltip="Install powderday radiative-transfer backend package">Install powderday</button>
-            <button type="button" class="pd-btn" data-pd-run-upstream style="display:none;" data-tooltip="Execute with real upstream powderday radiative transfer">Run Upstream</button>
-            <button type="button" class="pd-btn" data-pd-popout data-tooltip="Open Powderday/Firefly in a standalone workspace window">Pop Out</button>
-            <button type="button" class="pd-btn" data-pd-close data-tooltip="Close Powderday/Firefly Studio">Close</button>
+            <button type="button" class="pd-btn" data-cursor="pointer" data-pd-install style="display:none;" data-tooltip="Install powderday radiative-transfer backend package">Install powderday</button>
+            <button type="button" class="pd-btn" data-cursor="pointer" data-pd-run-upstream style="display:none;" data-tooltip="Execute with real upstream powderday radiative transfer">Run Upstream</button>
+            <button type="button" class="pd-btn" data-cursor="pointer" data-pd-popout data-tooltip="Open Powderday/Firefly in a standalone workspace window">Pop Out</button>
+            <button type="button" class="pd-btn" data-cursor="pointer" data-pd-close data-tooltip="Close Powderday/Firefly Studio">Close</button>
           </div>
         </div>
         <div class="pd-body">
           <aside class="pd-sidebar">
             <div class="pd-field">
               <div class="pd-field-row"><label for="pd-preset-select">Hydro-Snapshot Preset</label></div>
-              <select id="pd-preset-select" class="pd-select" data-pd-preset>
+              <select id="pd-preset-select" class="pd-select" data-cursor="pointer" data-pd-preset>
                 ${Object.entries(POWDERDAY_PRESET_MAP)
                   .map(([id, p]) => `<option value="${id}">${p.label}</option>`)
                   .join('')}
@@ -799,7 +840,7 @@ export class PowderdayToolkitModal {
             </div>
             <div class="pd-field">
               <div class="pd-field-row"><label for="pd-suite-select">Simulation Suite</label></div>
-              <select id="pd-suite-select" class="pd-select" data-pd-suite>
+              <select id="pd-suite-select" class="pd-select" data-cursor="pointer" data-pd-suite>
                 <option value="fire2">FIRE-2 (GIZMO)</option>
                 <option value="illustris_tng">IllustrisTNG (AREPO)</option>
                 <option value="gizmo_simba">GIZMO-SIMBA</option>
@@ -808,7 +849,7 @@ export class PowderdayToolkitModal {
             </div>
             <div class="pd-field">
               <div class="pd-field-row"><label for="pd-dust-law-select">Dust Attenuation Law</label></div>
-              <select id="pd-dust-law-select" class="pd-select" data-pd-dust-law>
+              <select id="pd-dust-law-select" class="pd-select" data-cursor="pointer" data-pd-dust-law>
                 <option value="draine_mw">Draine MW (Rv = 3.1)</option>
                 <option value="calzetti">Calzetti+2000 (Rv = 4.05)</option>
                 <option value="smc">SMC Bar (Rv = 2.74)</option>
@@ -829,43 +870,45 @@ export class PowderdayToolkitModal {
               <div class="pd-field-row"><label for="pd-seed-input">PRNG Seed</label></div>
               <input id="pd-seed-input" class="pd-select" type="number" min="1" max="999999999" step="1" data-pd-seed value="${this.req.seed}" />
             </div>
-            <label class="pd-check-row">
-              <input type="checkbox" data-pd-nebular checked />
+            <label class="pd-check-row" data-cursor="pointer">
+              <input type="checkbox" data-cursor="pointer" data-pd-nebular checked />
               <span>Include FSPS/CLOUDY Nebular Lines</span>
             </label>
-            <label class="pd-check-row">
-              <input type="checkbox" data-pd-pah checked />
+            <label class="pd-check-row" data-cursor="pointer">
+              <input type="checkbox" data-cursor="pointer" data-pd-pah checked />
               <span>Include Draine &amp; Li PAH Bands</span>
             </label>
-            <button type="button" class="pd-btn pd-btn-primary" data-pd-run data-tooltip="Re-run 3D dust radiative transfer and Firefly inversion">Run Powderday / Firefly</button>
+            <button type="button" class="pd-btn pd-btn-primary" data-cursor="pointer" data-pd-run data-tooltip="Re-run 3D dust radiative transfer and Firefly inversion">Run Powderday / Firefly</button>
             <div class="pd-field">
               <div class="pd-field-row"><label for="pd-upload-input">User SED / Snapshot (CSV / FITS / JSON / HDF5)</label></div>
               <input id="pd-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-pd-file style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="pd-btn" data-pd-upload style="flex:1;" data-tooltip="Upload observed SED or hydro snapshot table">Upload Data</button>
-                <button type="button" class="pd-btn" data-pd-clear-upload style="display:none;">Clear</button>
+                <button type="button" class="pd-btn" data-cursor="pointer" data-pd-upload style="flex:1;" data-tooltip="Upload observed SED or hydro snapshot table">Upload Data</button>
+                <button type="button" class="pd-btn" data-cursor="pointer" data-pd-clear-upload style="display:none;">Clear</button>
               </div>
               <div class="pd-status-text" data-pd-upload-status>No user dataset loaded</div>
             </div>
           </aside>
           <section class="pd-main">
+            <div class="pd-error-banner" data-pd-error role="alert" hidden></div>
             <div class="pd-kpi-grid" data-pd-kpis></div>
             <div class="pd-tabs" role="tablist" aria-label="Powderday output views">
-              <button type="button" id="pd-tab-sed" class="pd-tab is-active active" data-pd-tab="sed" role="tab" aria-selected="true" aria-controls="pd-tabpanel" tabindex="0">Panchromatic Dust-RT SED</button>
-              <button type="button" id="pd-tab-images" class="pd-tab" data-pd-tab="images" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Mock Images (UV / Opt / JWST / ALMA)</button>
-              <button type="button" id="pd-tab-dust" class="pd-tab" data-pd-tab="dust" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">3D Dust Temperature T(r)</button>
-              <button type="button" id="pd-tab-firefly" class="pd-tab" data-pd-tab="firefly" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Firefly Full-Spectrum Inversion</button>
+              <button type="button" id="pd-tab-sed" class="pd-tab is-active active" data-cursor="pointer" data-pd-tab="sed" role="tab" aria-selected="true" aria-controls="pd-tabpanel" tabindex="0">Panchromatic Dust-RT SED</button>
+              <button type="button" id="pd-tab-images" class="pd-tab" data-cursor="pointer" data-pd-tab="images" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Mock Images (UV / Opt / JWST / ALMA)</button>
+              <button type="button" id="pd-tab-dust" class="pd-tab" data-cursor="pointer" data-pd-tab="dust" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">3D Dust Temperature T(r)</button>
+              <button type="button" id="pd-tab-firefly" class="pd-tab" data-cursor="pointer" data-pd-tab="firefly" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Firefly Full-Spectrum Inversion</button>
             </div>
             <div id="pd-tabpanel" class="pd-canvas-wrap" role="tabpanel" aria-labelledby="pd-tab-sed">
-              <canvas role="img" class="pd-canvas" data-pd-canvas aria-label="Powderday diagnostic plot"></canvas>
+              <div class="pd-skeleton-layer" data-pd-canvas-skeleton hidden></div>
+              <canvas role="img" class="pd-canvas" data-cursor="crosshair" data-pd-canvas aria-label="Powderday diagnostic plot"></canvas>
             </div>
             <div class="pd-footer">
               <div class="pd-status-text" data-pd-status role="status" aria-live="polite">Ready for 3D dust radiative transfer and Firefly spectral inversion.</div>
               <div class="pd-export-row">
-                <button type="button" class="pd-btn" data-pd-export-csv data-tooltip="Download panchromatic SED table as CSV">Export CSV</button>
-                <button type="button" class="pd-btn" data-pd-export-json data-tooltip="Download full Powderday/Firefly JSON result">Export JSON</button>
-                <button type="button" class="pd-btn" data-pd-export-py data-tooltip="Download canonical run_powderday_firefly.py script">Export Python</button>
-                <button type="button" class="pd-btn" data-pd-export-bib data-tooltip="Copy BibTeX citations for Powderday and Firefly">Copy BibTeX</button>
+                <button type="button" class="pd-btn" data-cursor="pointer" data-pd-export-csv data-tooltip="Download panchromatic SED table as CSV">Export CSV</button>
+                <button type="button" class="pd-btn" data-cursor="pointer" data-pd-export-json data-tooltip="Download full Powderday/Firefly JSON result">Export JSON</button>
+                <button type="button" class="pd-btn" data-cursor="pointer" data-pd-export-py data-tooltip="Download canonical run_powderday_firefly.py script">Export Python</button>
+                <button type="button" class="pd-btn" data-cursor="pointer" data-pd-export-bib data-tooltip="Copy BibTeX citations for Powderday and Firefly">Copy BibTeX</button>
               </div>
             </div>
           </section>
@@ -874,13 +917,51 @@ export class PowderdayToolkitModal {
     `;
 
     this.canvas = this.backdrop.querySelector('[data-pd-canvas]') as HTMLCanvasElement;
+    this.canvasSkeletonEl = this.backdrop.querySelector('[data-pd-canvas-skeleton]') as HTMLDivElement;
+    this.errorBannerEl = this.backdrop.querySelector('[data-pd-error]') as HTMLDivElement;
     this.kpiContainer = this.backdrop.querySelector('[data-pd-kpis]') as HTMLDivElement;
     this.statusText = this.backdrop.querySelector('[data-pd-status]') as HTMLDivElement;
     this.bridgeBadge = this.backdrop.querySelector('[data-pd-bridge]') as HTMLSpanElement;
 
     this.focusTrap = new ModalFocusTrap(this.backdrop, { onEscape: () => this.close() });
     document.body.appendChild(this.backdrop);
+    this.renderColdSkeletons();
     this.bindEvents();
+  }
+
+  private renderColdSkeletons(): void {
+    this.errorBannerEl.textContent = '';
+    this.errorBannerEl.hidden = true;
+    this.kpiContainer.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading Powderday dust radiative transfer and Firefly KPIs',
+      cards: [
+        { titleWidth: 44, lineWidths: [78, 60], compact: true },
+        { titleWidth: 38, lineWidths: [72, 54], compact: true },
+      ],
+    })}</div>`;
+    this.canvasSkeletonEl.innerHTML = renderSkeletonCardStack({
+      label: 'Loading Powderday panchromatic SED and Firefly inversion diagnostics',
+      cards: [
+        { titleWidth: 46, lineWidths: [84, 68], compact: true },
+        { titleWidth: 40, lineWidths: [76, 58], compact: true },
+      ],
+    });
+    this.canvasSkeletonEl.hidden = false;
+  }
+
+  private clearColdSkeletons(errorMessage?: string): void {
+    this.canvasSkeletonEl.innerHTML = '';
+    this.canvasSkeletonEl.hidden = true;
+    if (!this.result) {
+      this.kpiContainer.innerHTML = '';
+    }
+    if (errorMessage) {
+      this.errorBannerEl.textContent = errorMessage;
+      this.errorBannerEl.hidden = false;
+    } else {
+      this.errorBannerEl.textContent = '';
+      this.errorBannerEl.hidden = true;
+    }
   }
 
   private sliderHtml(
@@ -899,7 +980,7 @@ export class PowderdayToolkitModal {
           <label for="${inputId}">${label}</label>
           <span class="pd-field-val" data-pd-val="${key}">${display}</span>
         </div>
-        <input id="${inputId}" class="pd-range" type="range" data-pd-range="${key}" min="${min}" max="${max}" step="${step}" value="${value}" />
+        <input id="${inputId}" class="pd-range" type="range" data-cursor="pointer" data-pd-range="${key}" min="${min}" max="${max}" step="${step}" value="${value}" />
       </div>
     `;
   }
@@ -1481,6 +1562,12 @@ export class PowderdayToolkitModal {
     const reqSeq = ++this.runRequestSeq;
 
     this.statusText.textContent = 'Running 3D dust radiative transfer and Firefly chi-squared inversion...';
+    if (!this.result) {
+      this.renderColdSkeletons();
+    } else {
+      this.errorBannerEl.textContent = '';
+      this.errorBannerEl.hidden = true;
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/powderday/run`, {
         method: 'POST',
@@ -1492,12 +1579,15 @@ export class PowderdayToolkitModal {
       if (!resp.ok) {
         const err = await resp.text();
         if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
-        this.statusText.textContent = `Solver error: ${err}`;
+        const msg = `Solver error: ${err}`;
+        this.statusText.textContent = msg;
+        this.clearColdSkeletons(msg);
         return;
       }
       const payload = (await resp.json()) as PowderdayToolkitResult;
       if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
       this.result = payload;
+      this.clearColdSkeletons();
       this.renderKpis();
       this.renderCanvas();
       const s = this.result.summary;
@@ -1509,7 +1599,9 @@ export class PowderdayToolkitModal {
         `Reduced Chi2 = ${ff.reduced_chi2.toFixed(2)}`;
     } catch (err) {
       if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
-      this.statusText.textContent = `Request failed: ${String(err)}`;
+      const msg = `Request failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.statusText.textContent = msg;
+      this.clearColdSkeletons(msg);
     } finally {
       if (this.runAbortController === controller) {
         this.runAbortController = null;

@@ -10,6 +10,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitJson,
@@ -378,6 +379,7 @@ function ensureStyles(): void {
     .hs-pianistpy-field select,
     .hs-pianistpy-field input[type="number"] {
       width: 100%;
+      min-height: 24px;
       padding: 6px 8px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -404,6 +406,8 @@ function ensureStyles(): void {
       margin-top: 4px;
     }
     .hs-pianistpy-btn {
+      min-height: 24px;
+      min-width: 24px;
       padding: 7px 11px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -460,6 +464,8 @@ function ensureStyles(): void {
       padding-bottom: 8px;
     }
     .hs-pianistpy-tab {
+      min-height: 24px;
+      min-width: 24px;
       padding: 6px 12px;
       border-radius: 8px;
       border: 1px solid transparent;
@@ -487,6 +493,31 @@ function ensureStyles(): void {
       width: 100%;
       height: 100%;
       display: block;
+    }
+    .hs-pianistpy-skeleton-layer {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      background: var(--bg-canvas, #0a1020);
+    }
+    .hs-pianistpy-skeleton-layer[hidden] {
+      display: none;
+    }
+    .hs-pianistpy-error-box {
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      line-height: 1.4;
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+    .hs-pianistpy-error-box[hidden] {
+      display: none;
     }
     .hs-pianistpy-status {
       font-size: 12px;
@@ -542,6 +573,14 @@ function ensureStyles(): void {
     [data-theme="light"] .hs-pianistpy-canvas-wrap {
       background: #ffffff;
       border-color: #cbd5e1;
+    }
+    [data-theme="light"] .hs-pianistpy-skeleton-layer {
+      background: #ffffff;
+    }
+    [data-theme="light"] .hs-pianistpy-error-box {
+      background: #fee2e2;
+      border-color: #f87171;
+      color: #991b1b;
     }
     @media (prefers-reduced-motion: reduce) {
       .hs-pianistpy-backdrop,
@@ -618,6 +657,8 @@ export class PianistpyToolkitModal {
   };
 
   private canvasEl!: HTMLCanvasElement;
+  private canvasSkeletonEl!: HTMLElement;
+  private errorBannerEl!: HTMLElement;
   private statusEl!: HTMLElement;
   private bridgeBadgeEl!: HTMLElement;
   private kpiVirialEl!: HTMLElement;
@@ -656,17 +697,17 @@ export class PianistpyToolkitModal {
           </div>
           <div class="hs-pianistpy-header-actions">
             <span class="hs-pianistpy-badge" data-role="bridge-badge" data-tooltip="HaloSight Analytical Preview Jeans/DF solver; install managed jax env for real upstream pianistpy">Analytical Preview</span>
-            <button type="button" class="hs-pianistpy-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed Python uv environment 'jax' with PIANISTpy and JAX">Install Managed Env (jax)</button>
-            <button type="button" class="hs-pianistpy-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream Python/JAX PIANISTpy via HaloSight upstream runner">Run Upstream</button>
-            <button type="button" class="hs-pianistpy-btn" data-action="popout" data-tooltip="Open PIANISTpy in a dedicated window">Pop Out</button>
-            <button type="button" class="hs-pianistpy-btn" data-action="close" data-tooltip="Close PIANISTpy Studio">Close</button>
+            <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="install-env" style="display:none;" data-tooltip="Install managed Python uv environment 'jax' with PIANISTpy and JAX">Install Managed Env (jax)</button>
+            <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream Python/JAX PIANISTpy via HaloSight upstream runner">Run Upstream</button>
+            <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open PIANISTpy in a dedicated window">Pop Out</button>
+            <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="close" data-tooltip="Close PIANISTpy Studio">Close</button>
           </div>
         </div>
         <div class="hs-pianistpy-body">
           <aside class="hs-pianistpy-controls">
             <div class="hs-pianistpy-field">
               <label for="pianistpy-preset">Halo Preset</label>
-              <select id="pianistpy-preset" data-input="preset_id">
+              <select id="pianistpy-preset" data-cursor="pointer" data-input="preset_id">
                 <option value="mw_nfw_om">Milky Way NFW (Osipkov-Merritt)</option>
                 <option value="dwarf_hernquist_iso">Classical dSph Hernquist (Isotropic)</option>
                 <option value="cuspy_dehnen_cuddeford">Cuspy Dehnen (Cuddeford Radial)</option>
@@ -675,7 +716,7 @@ export class PianistpyToolkitModal {
             </div>
             <div class="hs-pianistpy-field">
               <label for="pianistpy-profile">Density Profile</label>
-              <select id="pianistpy-profile" data-input="profile">
+              <select id="pianistpy-profile" data-cursor="pointer" data-input="profile">
                 <option value="nfw">NFW</option>
                 <option value="hernquist">Hernquist</option>
                 <option value="dehnen">Dehnen (general γ)</option>
@@ -684,7 +725,7 @@ export class PianistpyToolkitModal {
             </div>
             <div class="hs-pianistpy-field">
               <label for="pianistpy-aniso">Velocity Anisotropy β(r)</label>
-              <select id="pianistpy-aniso" data-input="anisotropy">
+              <select id="pianistpy-aniso" data-cursor="pointer" data-input="anisotropy">
                 <option value="osipkov_merritt">Osipkov-Merritt</option>
                 <option value="cuddeford">Cuddeford</option>
                 <option value="isotropic">Isotropic (β = 0)</option>
@@ -692,7 +733,7 @@ export class PianistpyToolkitModal {
             </div>
             <div class="hs-pianistpy-field">
               <label for="pianistpy-logm" data-tooltip="M₀ normalises the untruncated profile (NFW: mass inside 10 rₛ); the delivered mass after the taper is shown as Total Mass"><span>Profile Mass log₁₀(M₀ / M☉)</span><span data-val="logm">12.00</span></label>
-              <input id="pianistpy-logm" type="range" min="4.5" max="15.0" step="0.1" value="12.0" data-input="logm">
+              <input id="pianistpy-logm" type="range" min="4.5" max="15.0" step="0.1" value="12.0" data-cursor="pointer" data-input="logm">
             </div>
             <div class="hs-pianistpy-field">
               <label for="pianistpy-rs"><span>Scale Radius rₛ [kpc]</span><span data-val="r_s_kpc">16.0</span></label>
@@ -700,7 +741,7 @@ export class PianistpyToolkitModal {
             </div>
             <div class="hs-pianistpy-field" data-group="dehnen">
               <label for="pianistpy-gamma"><span>Dehnen Inner Slope γ</span><span data-val="dehnen_gamma">1.00</span></label>
-              <input id="pianistpy-gamma" type="range" min="0.0" max="1.95" step="0.05" value="1.0" data-input="dehnen_gamma">
+              <input id="pianistpy-gamma" type="range" min="0.0" max="1.95" step="0.05" value="1.0" data-cursor="pointer" data-input="dehnen_gamma">
             </div>
             <div class="hs-pianistpy-field" data-group="ra">
               <label for="pianistpy-ra"><span>Anisotropy Radius rₐ [kpc]</span><span data-val="r_a_kpc">25.0</span></label>
@@ -708,19 +749,19 @@ export class PianistpyToolkitModal {
             </div>
             <div class="hs-pianistpy-field" data-group="beta0">
               <label for="pianistpy-beta0"><span>Central Anisotropy β₀</span><span data-val="beta_0">0.00</span></label>
-              <input id="pianistpy-beta0" type="range" min="-0.5" max="0.5" step="0.05" value="0.0" data-input="beta_0">
+              <input id="pianistpy-beta0" type="range" min="-0.5" max="0.5" step="0.05" value="0.0" data-cursor="pointer" data-input="beta_0">
             </div>
             <div class="hs-pianistpy-field">
               <label for="pianistpy-rt"><span>Truncation Radius rₜ [kpc]</span><span data-val="r_t_kpc">220.0</span></label>
               <input id="pianistpy-rt" type="number" min="0.01" max="50000" step="1.0" value="220.0" data-input="r_t_kpc">
             </div>
-            <label class="hs-pianistpy-check">
-              <input type="checkbox" checked data-input="smooth_truncation">
+            <label class="hs-pianistpy-check" data-cursor="pointer">
+              <input type="checkbox" checked data-cursor="pointer" data-input="smooth_truncation">
               <span data-tooltip="HaloSight radial density taper; the Python export uses PIANISTpy phase-space truncation">Smooth density taper at rₜ</span>
             </label>
             <div class="hs-pianistpy-field">
               <label for="pianistpy-npart"><span>N-Body Particles N</span><span data-val="n_particles">600</span></label>
-              <input id="pianistpy-npart" type="range" min="100" max="3000" step="50" value="600" data-input="n_particles">
+              <input id="pianistpy-npart" type="range" min="100" max="3000" step="50" value="600" data-cursor="pointer" data-input="n_particles">
             </div>
             <div class="hs-pianistpy-field">
               <label for="pianistpy-seed"><span>PRNG Seed</span></label>
@@ -730,21 +771,22 @@ export class PianistpyToolkitModal {
               <label for="pianistpy-upload-input"><span>User Halo Profile / ICs</span></label>
               <input id="pianistpy-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" style="display:none;" aria-label="Upload user halo profile or particle IC file">
               <div style="display:flex;gap:6px;">
-                <button type="button" class="hs-pianistpy-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
-                <button type="button" class="hs-pianistpy-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="clear-upload" style="display:none;">Clear</button>
               </div>
               <div data-role="upload-status" style="font-size:11px;opacity:0.85;">No user dataset loaded</div>
             </div>
             <div class="hs-pianistpy-btn-row">
-              <button type="button" class="hs-pianistpy-btn hs-pianistpy-btn-primary" data-action="run" data-tooltip="Solve equilibrium halo and resample N-body ICs">Solve &amp; Sample</button>
-              <button type="button" class="hs-pianistpy-btn" data-action="export-csv" data-tooltip="Download 6D particle ICs as CSV">CSV</button>
-              <button type="button" class="hs-pianistpy-btn" data-action="export-json" data-tooltip="Download full PIANISTpy equilibrium and IC payload with provenance as JSON">JSON</button>
-              <button type="button" class="hs-pianistpy-btn" data-action="export-gadget" data-tooltip="Download particles as an ASCII table (kpc, km/s, 10¹⁰ M☉)">ASCII</button>
-              <button type="button" class="hs-pianistpy-btn" data-action="export-py" data-tooltip="Download canonical run_pianistpy.py script">Python</button>
-              <button type="button" class="hs-pianistpy-btn" data-action="copy-bibtex" data-tooltip="Copy PIANISTpy BibTeX citations">BibTeX</button>
+              <button type="button" class="hs-pianistpy-btn hs-pianistpy-btn-primary" data-cursor="pointer" data-action="run" data-tooltip="Solve equilibrium halo and resample N-body ICs">Solve &amp; Sample</button>
+              <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="export-csv" data-tooltip="Download 6D particle ICs as CSV">CSV</button>
+              <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="export-json" data-tooltip="Download full PIANISTpy equilibrium and IC payload with provenance as JSON">JSON</button>
+              <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="export-gadget" data-tooltip="Download particles as an ASCII table (kpc, km/s, 10¹⁰ M☉)">ASCII</button>
+              <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="export-py" data-tooltip="Download canonical run_pianistpy.py script">Python</button>
+              <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="copy-bibtex" data-tooltip="Copy PIANISTpy BibTeX citations">BibTeX</button>
             </div>
           </aside>
           <section class="hs-pianistpy-main">
+            <div class="hs-pianistpy-error-box" data-role="error-banner" role="alert" hidden></div>
             <div class="hs-pianistpy-kpis">
               <div class="hs-pianistpy-kpi">
                 <div class="hs-pianistpy-kpi-label">Virial Ratio 2T/|W|</div>
@@ -764,13 +806,14 @@ export class PianistpyToolkitModal {
               </div>
             </div>
             <div class="hs-pianistpy-tabs" role="tablist" aria-label="PIANISTpy diagnostics">
-              <button type="button" id="pianistpy-tab-density" class="hs-pianistpy-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="pianistpy-tabpanel" data-tab="density">Density &amp; Anisotropy</button>
-              <button type="button" id="pianistpy-tab-df" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="df">Phase-Space f(E,L)</button>
-              <button type="button" id="pianistpy-tab-los" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="los">LOS Dispersion</button>
-              <button type="button" id="pianistpy-tab-particles" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="particles">3D Particle IC Preview</button>
+              <button type="button" id="pianistpy-tab-density" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="0" aria-selected="true" aria-controls="pianistpy-tabpanel" data-tab="density">Density &amp; Anisotropy</button>
+              <button type="button" id="pianistpy-tab-df" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="df">Phase-Space f(E,L)</button>
+              <button type="button" id="pianistpy-tab-los" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="los">LOS Dispersion</button>
+              <button type="button" id="pianistpy-tab-particles" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="particles">3D Particle IC Preview</button>
             </div>
             <div id="pianistpy-tabpanel" class="hs-pianistpy-canvas-wrap" role="tabpanel" aria-labelledby="pianistpy-tab-density">
-              <canvas role="img" class="hs-pianistpy-canvas" data-role="canvas" aria-label="Pianistpy diagnostic plot"></canvas>
+              <div class="hs-pianistpy-skeleton-layer" data-role="canvas-skeleton" hidden></div>
+              <canvas role="img" class="hs-pianistpy-canvas" data-cursor="crosshair" data-role="canvas" aria-label="Pianistpy diagnostic plot"></canvas>
             </div>
             <div class="hs-pianistpy-status" data-role="status" role="status" aria-live="polite">Ready to solve spherical anisotropic halo equilibrium.</div>
           </section>
@@ -779,12 +822,52 @@ export class PianistpyToolkitModal {
     `;
 
     this.canvasEl = this.el.querySelector('[data-role="canvas"]') as HTMLCanvasElement;
+    this.canvasSkeletonEl = this.el.querySelector('[data-role="canvas-skeleton"]') as HTMLElement;
+    this.errorBannerEl = this.el.querySelector('[data-role="error-banner"]') as HTMLElement;
     this.statusEl = this.el.querySelector('[data-role="status"]') as HTMLElement;
     this.bridgeBadgeEl = this.el.querySelector('[data-role="bridge-badge"]') as HTMLElement;
     this.kpiVirialEl = this.el.querySelector('[data-kpi="virial"]') as HTMLElement;
     this.kpiMassEl = this.el.querySelector('[data-kpi="mass"]') as HTMLElement;
     this.kpiVmaxEl = this.el.querySelector('[data-kpi="vmax"]') as HTMLElement;
     this.kpiDfEl = this.el.querySelector('[data-kpi="df"]') as HTMLElement;
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.errorBannerEl.textContent = '';
+    this.errorBannerEl.hidden = true;
+    for (const el of [this.kpiVirialEl, this.kpiMassEl, this.kpiVmaxEl, this.kpiDfEl]) {
+      el.innerHTML = renderSkeletonLines({
+        label: 'Loading PIANISTpy equilibrium halo KPI',
+        widths: [74],
+        compact: true,
+      });
+    }
+    this.canvasSkeletonEl.innerHTML = renderSkeletonCardStack({
+      label: 'Loading PIANISTpy anisotropic halo profiles and phase-space diagnostics',
+      cards: [
+        { titleWidth: 44, lineWidths: [82, 64], compact: true },
+        { titleWidth: 38, lineWidths: [74, 56], compact: true },
+      ],
+    });
+    this.canvasSkeletonEl.hidden = false;
+  }
+
+  private clearColdSkeletons(errorMessage?: string): void {
+    this.canvasSkeletonEl.innerHTML = '';
+    this.canvasSkeletonEl.hidden = true;
+    if (!this.lastResult) {
+      for (const el of [this.kpiVirialEl, this.kpiMassEl, this.kpiVmaxEl, this.kpiDfEl]) {
+        el.textContent = '--';
+      }
+    }
+    if (errorMessage) {
+      this.errorBannerEl.textContent = errorMessage;
+      this.errorBannerEl.hidden = false;
+    } else {
+      this.errorBannerEl.textContent = '';
+      this.errorBannerEl.hidden = true;
+    }
   }
 
   private bindEvents(): void {
@@ -1205,6 +1288,12 @@ export class PianistpyToolkitModal {
     const payload = { ...this.req };
 
     this.statusEl.textContent = 'Solving spherical Jeans & Eddington/anisotropic DF equilibrium...';
+    if (!this.lastResult) {
+      this.renderColdSkeletons();
+    } else {
+      this.errorBannerEl.textContent = '';
+      this.errorBannerEl.hidden = true;
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pianistpy/run`, {
         method: 'POST',
@@ -1216,16 +1305,18 @@ export class PianistpyToolkitModal {
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
         if (seq !== this.requestSeq) return;
-        this.statusEl.textContent = `Validation error: ${String(err.error ?? resp.statusText)}`;
+        const msg = `Validation error: ${String(err.error ?? resp.statusText)}`;
+        this.statusEl.textContent = msg;
         // A rejected model must not leave the previous model's KPIs, plots and exports on screen.
         this.lastResult = null;
-        for (const el of [this.kpiVirialEl, this.kpiMassEl, this.kpiVmaxEl, this.kpiDfEl]) el.textContent = '--';
+        this.clearColdSkeletons(msg);
         this.drawCanvas();
         return;
       }
       const data = (await resp.json()) as PianistpyToolkitResponse;
       if (seq !== this.requestSeq) return;
       this.lastResult = data;
+      this.clearColdSkeletons();
       this.activeEngineMode = 'analytical_preview';
       this.renderEngineBadge();
       this.updateKpis(data);
@@ -1233,7 +1324,9 @@ export class PianistpyToolkitModal {
       this.statusEl.textContent = `Solved ${data.profile.toUpperCase()} (${data.anisotropy.replace('_', ' ')}) with N = ${data.particles.length} particles in ${data.elapsed_ms.toFixed(1)} ms`;
     } catch (err) {
       if (controller.signal.aborted || seq !== this.requestSeq) return;
-      this.statusEl.textContent = `Solver request failed: ${String(err)}`;
+      const msg = `Solver request failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.statusEl.textContent = msg;
+      this.clearColdSkeletons(msg);
     } finally {
       if (this.activeController === controller) {
         this.activeController = null;
