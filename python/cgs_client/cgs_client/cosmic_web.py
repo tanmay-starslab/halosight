@@ -368,13 +368,14 @@ def sheth_tormen_f_nu(
         raise ValueError(f"p_st must be strictly less than 0.5 for convergence, got {p_st!r}")
 
     # Guard against float64 overflow in a * nu^2 when the exponential vanishes.
-    if nu_val > math.sqrt(1500.0 / a_val):
+    sqrt_a = math.sqrt(a_val)
+    if nu_val > 40.0 / sqrt_a:
         return 0.0
 
-    a_nu2 = a_val * nu_val * nu_val
-    prefactor = a_n * math.sqrt(2.0 * a_val / math.pi)
-    bracket = 1.0 + math.pow(a_nu2, -p_val)
-    return prefactor * bracket * nu_val * math.exp(-0.5 * a_nu2)
+    # Combine s = sqrt(a) * nu with [1 + s^(-2p)] as (s + s^(1 - 2p)) where
+    # 1 - 2p > 0, avoiding 0**(-p) underflow errors for tiny positive nu.
+    s = sqrt_a * nu_val
+    return a_n * _SQRT_TWO_OVER_PI * (s + math.pow(s, 1.0 - 2.0 * p_val)) * math.exp(-0.5 * s * s)
 
 
 def mo_white96_halo_bias(

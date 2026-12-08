@@ -181,9 +181,22 @@ def test_sheth_tormen_f_nu_ps_recovery_normalization_and_high_nu_excess() -> Non
     for nu in (2.5, 3.0, 4.0):
         assert sheth_tormen_f_nu(nu) > press_schechter_f_nu(nu)
 
-    # Overflow/underflow safety at extreme peak heights.
+    # Overflow/underflow safety at extreme peak heights (both huge and tiny positive nu).
     assert sheth_tormen_f_nu(100.0) == 0.0
     assert sheth_tormen_f_nu(1e200) == 0.0
+
+    # Regression test: tiny nu must not underflow a * nu^2 to 0 before negative power.
+    nu_tiny = 1e-200
+    s_tiny = math.sqrt(SHETH_TORMEN99_A) * nu_tiny
+    expected_tiny = (
+        SHETH_TORMEN99_A_NORM
+        * math.sqrt(2.0 / math.pi)
+        * math.pow(s_tiny, 1.0 - 2.0 * SHETH_TORMEN99_P)
+    )
+    f_tiny = sheth_tormen_f_nu(nu_tiny)
+    assert math.isfinite(f_tiny)
+    assert f_tiny == pytest.approx(expected_tiny, rel=1e-14)
+    assert halo_peak_summary(1e12, 1e200).f_st > 0.0
 
 
 def test_mo_white96_halo_bias_identities_and_monotonicity() -> None:
