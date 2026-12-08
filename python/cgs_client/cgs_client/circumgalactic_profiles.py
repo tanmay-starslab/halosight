@@ -95,23 +95,33 @@ DEFAULT_DELTA_VIR: float = 200.0
 #: Pivot impact parameter [kpc] for the Chen et al. (2010) Mg II EW relation.
 CHEN10_PIVOT_B_KPC: float = 25.0
 
-#: Default radial power-law slope alpha_b in Chen et al. (2010, ApJ, 714, 1521).
-CHEN10_DEFAULT_ALPHA_B: float = -1.17
+#: Hubble parameter h = H_0 / (100 km/s/Mpc) adopted by Chen et al. (2010, ApJ, 714, 1521).
+_CHEN10_H: float = 0.7
 
-#: Default log10(W_0 / Angstrom) normalization at b = 25 kpc and L_B = L_B*.
-CHEN10_DEFAULT_LOG10_W0: float = 0.0
+#: Default radial power-law slope alpha_b in Chen et al. (2010, ApJ, 714, 1521, Sec. 5.2) joint fit.
+CHEN10_DEFAULT_ALPHA_B: float = -1.52
 
-#: Default B-band luminosity scaling slope gamma_L in Chen et al. (2010).
-CHEN10_DEFAULT_LUMINOSITY_SLOPE: float = 0.35
+#: Default B-band luminosity scaling slope gamma_L = -2.5 * (-0.20) in Chen et al. (2010, Sec. 5.2).
+CHEN10_DEFAULT_LUMINOSITY_SLOPE: float = 0.50
+
+#: Default log10(W_0 / Angstrom) at b = 25 kpc (rho = 17.5 h^-1 kpc) and L_B = L_B*,
+#: converted from log10(W_r) = -1.52 log10(rho / h^-1 kpc) - 0.20 (M_B - M_B*) + 1.88 (h = 0.7).
+CHEN10_DEFAULT_LOG10_W0: float = 1.88 + CHEN10_DEFAULT_ALPHA_B * math.log10(
+    _CHEN10_H * CHEN10_PIVOT_B_KPC
+)
 
 #: Pivot normalized radius r / R_vir for the Werk et al. (2014) cool CGM profile.
 WERK14_PIVOT_R_OVER_RVIR: float = 0.25
 
-#: Default cool CGM hydrogen number density at 0.25 R_vir [cm^-3] (Werk et al. 2014).
-WERK14_DEFAULT_N0_CM3: float = 1.0e-4
-
 #: Default cool CGM radial density slope beta in Werk et al. (2014, ApJ, 792, 8).
 WERK14_DEFAULT_BETA_SLOPE: float = -0.8
+
+#: Default cool CGM hydrogen number density at 0.25 R_vir [cm^-3], converted from
+#: n_H(r) = 10^(-4.2) * (r / R_vir)^(-0.8) cm^-3 (Werk et al. 2014, ApJ, 792, 8, abstract).
+WERK14_DEFAULT_N0_CM3: float = math.pow(10.0, -4.2) * math.pow(
+    WERK14_PIVOT_R_OVER_RVIR,
+    WERK14_DEFAULT_BETA_SLOPE,
+)
 
 #: Minimum beta (> 1/3) required for convergence of the Abel column-density integral.
 BETA_COLUMN_PROJECTION_MIN: float = 1.0 / 3.0
@@ -455,12 +465,16 @@ def chen10_mgii_ew_angstrom(
         Host-galaxy :math:`B`-band luminosity ratio :math:`L_B / L_B^* > 0`
         (default ``1.0``).
     alpha_b : float, optional
-        Radial power-law slope :math:`\\alpha_b` (default ``-1.17``).
+        Radial power-law slope :math:`\\alpha_b` (default ``-1.52`` from the
+        Chen et al. 2010 §5.2 joint fit).
     log10_w0 : float, optional
         Pivot :math:`\\log_{10}(W_0 / \\mathrm{\\AA})` at :math:`b = 25\\,\\mathrm{kpc}`
-        and :math:`L_B = L_B^*` (default ``0.0``).
+        and :math:`L_B = L_B^*` (default ``-0.009418``, converted from the
+        published intercept ``1.88`` in :math:`h^{-1}\\,\\mathrm{kpc}` with
+        :math:`h = 0.7`).
     luminosity_slope : float, optional
-        Luminosity scaling exponent :math:`\\gamma_L` (default ``0.35``).
+        Luminosity scaling exponent :math:`\\gamma_L` (default ``0.50``,
+        equivalent to :math:`-0.20\\,(M_B - M_B^*)` in Chen et al. 2010 §5.2).
 
     Returns
     -------
@@ -499,7 +513,9 @@ def werk14_cool_cgm_nh_cm3(
         Normalized galactocentric radius :math:`r / R_{\\mathrm{vir}} > 0`.
     n0_cm3 : float, optional
         Hydrogen number density normalization at :math:`r = 0.25\\,R_{\\mathrm{vir}}`
-        [:math:`\\mathrm{cm}^{-3}`] (default ``1.0e-4``).
+        [:math:`\\mathrm{cm}^{-3}`] (default ``1.9127e-4``, matching
+        :math:`10^{-4.2}\\,(r / R_{\\mathrm{vir}})^{-0.8}\\,\\mathrm{cm}^{-3}`
+        from Werk et al. 2014, abstract).
     beta_slope : float, optional
         Power-law radial slope :math:`\\beta` (default ``-0.8``).
 

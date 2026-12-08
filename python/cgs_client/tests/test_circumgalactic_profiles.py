@@ -39,16 +39,28 @@ def _simpson_abel_column_cm2(
 
 
 class TestChen10MgIIEquivalentWidth:
-    def test_pivot_value_lstar(self) -> None:
-        ew = cgp.chen10_mgii_ew_angstrom(25.0)
-        assert ew == pytest.approx(1.0, rel=1.0e-12)
+    def test_matches_published_chen10_section52_joint_fit(self) -> None:
+        # Chen et al. (2010, ApJ 714, 1521, Sec. 5.2, h = 0.7):
+        # log10(W_r) = -1.52 * log10(rho / h^-1 kpc) - 0.20 * (M_B - M_B*) + 1.88
+        for rho_hinv_kpc, delta_mb in [(10.0, 0.0), (17.5, 0.0), (50.0, -1.0), (80.0, 1.5)]:
+            b_kpc = rho_hinv_kpc / 0.7
+            l_ratio = math.pow(10.0, -0.4 * delta_mb)
+            expected_ew = math.pow(
+                10.0,
+                -1.52 * math.log10(rho_hinv_kpc) - 0.20 * delta_mb + 1.88,
+            )
+            assert cgp.chen10_mgii_ew_angstrom(b_kpc, b_lstar_ratio=l_ratio) == pytest.approx(
+                expected_ew,
+                rel=1.0e-12,
+            )
 
     def test_radial_and_luminosity_scaling(self) -> None:
+        ew_25 = cgp.chen10_mgii_ew_angstrom(25.0)
         ew_50 = cgp.chen10_mgii_ew_angstrom(50.0)
-        assert ew_50 == pytest.approx(math.pow(2.0, -1.17), rel=1.0e-12)
+        assert ew_50 / ew_25 == pytest.approx(math.pow(2.0, -1.52), rel=1.0e-12)
 
         ew_bright = cgp.chen10_mgii_ew_angstrom(25.0, b_lstar_ratio=2.0)
-        assert ew_bright == pytest.approx(math.pow(2.0, 0.35), rel=1.0e-12)
+        assert ew_bright / ew_25 == pytest.approx(math.pow(2.0, 0.50), rel=1.0e-12)
 
         ew_combo = cgp.chen10_mgii_ew_angstrom(
             75.0,
@@ -86,12 +98,13 @@ class TestChen10MgIIEquivalentWidth:
 
 
 class TestWerk14CoolCgmDensity:
-    def test_pivot_and_power_law(self) -> None:
-        assert cgp.werk14_cool_cgm_nh_cm3(0.25) == pytest.approx(1.0e-4, rel=1.0e-12)
-        assert cgp.werk14_cool_cgm_nh_cm3(0.50) == pytest.approx(
-            1.0e-4 * math.pow(2.0, -0.8),
-            rel=1.0e-12,
-        )
+    def test_matches_published_werk14_abstract_profile(self) -> None:
+        # Werk et al. (2014, ApJ 792, 8, abstract): n_H = 10^(-4.2) * (R / R_vir)^(-0.8) cm^-3
+        for r_norm in (0.1, 0.25, 0.5, 1.0, 1.5):
+            expected = math.pow(10.0, -4.2) * math.pow(r_norm, -0.8)
+            assert cgp.werk14_cool_cgm_nh_cm3(r_norm) == pytest.approx(expected, rel=1.0e-12)
+
+    def test_custom_normalization_and_slope(self) -> None:
         assert cgp.werk14_cool_cgm_nh_cm3(0.125, n0_cm3=2.5e-4, beta_slope=-1.0) == pytest.approx(
             5.0e-4,
             rel=1.0e-12,
