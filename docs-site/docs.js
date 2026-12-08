@@ -344,6 +344,13 @@
     });
   }
 
+  if (window.location && window.location.hash) {
+    const initialHashId = window.location.hash.slice(1);
+    if (observedTargets.some((t) => t.id === initialHashId)) {
+      setActiveToc(initialHashId);
+    }
+  }
+
   if (typeof window.IntersectionObserver === 'function' && observedTargets.length > 0) {
     const observer = new window.IntersectionObserver(
       (entries) => {
@@ -431,6 +438,7 @@
   const searchIndex = buildSearchIndex();
   let selectedIdx = -1;
   let currentMatches = [];
+  let suppressFocusReopen = false;
 
   function escapeHtml(str) {
     return str
@@ -584,11 +592,17 @@
     });
   }
 
+  function prefersReducedMotion() {
+    return Boolean(
+      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    );
+  }
+
   function jumpToTarget(id, options) {
     const target = document.getElementById(id);
     if (!target) return;
     closeSearchResults(false);
-    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    target.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
     if (typeof target.getAttribute === 'function' && target.getAttribute('tabindex') === null) {
       target.setAttribute('tabindex', '-1');
     }
@@ -618,6 +632,10 @@
   if (searchInput) {
     searchInput.addEventListener('input', () => runSearch(searchInput.value));
     searchInput.addEventListener('focus', () => {
+      if (suppressFocusReopen) {
+        suppressFocusReopen = false;
+        return;
+      }
       if (searchInput.value.trim()) runSearch(searchInput.value);
     });
     searchInput.addEventListener('keydown', (e) => {
@@ -667,15 +685,31 @@
   });
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && resultsEl && !resultsEl.hidden) {
+      const wrap = document.querySelector('.search-wrap');
+      if (wrap && e.target && wrap.contains(e.target) && e.target !== searchInput) {
+        e.preventDefault();
+        closeSearchResults(false);
+        if (searchInput) {
+          suppressFocusReopen = true;
+          searchInput.focus();
+        }
+        return;
+      }
+    }
     const tag = (e.target && e.target.tagName) || '';
-    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable);
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    const typing =
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      (e.target && e.target.isContentEditable);
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (searchInput) {
         searchInput.focus();
         searchInput.select();
       }
-    } else if (e.key === '/' && !typing) {
+    } else if (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       if (searchInput) {
         searchInput.focus();

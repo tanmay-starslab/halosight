@@ -740,3 +740,89 @@ async fn yt_workbench_browse_enforces_execution_policy_for_root_token_on_remote_
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #2139 (Wave 159 Cycle 4 security): Scoped `/auth/embed` session cookies must be rejected
+/// with `403 Forbidden` on newly added `/api/toolkits/*/upstream`, `/api/toolkits/*/upload`,
+/// `/api/mcmc-sim/*`, and `/api/wave3d/*` routes (which spawn host Python workers or accept file
+/// uploads), while pure-Rust analytical toolkit `/status` and `/run` remain accessible.
+#[tokio::test]
+async fn w159_embed_session_cookie_blocks_toolkit_upstream_upload_mcmc_and_wave3d_routes() {
+    let root = unique_tmp_dir("w159-embed-upstream-boundary");
+    let cache_dir = root.join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let state = AppState::new(root.join("no-ui"), &cache_dir)
+        .with_desktop_launch_token("w159-root-secret")
+        .without_http_rate_limit();
+    let app = build_router(state);
+
+    let embed_cookie = mint_embed_session_cookie(&app, "w159-root-secret").await;
+
+    let forbidden_cases: &[(Method, &str)] = &[
+        (Method::POST, "/api/toolkits/bagpipes/upstream"),
+        (Method::POST, "/api/toolkits/prospector/upstream"),
+        (Method::POST, "/api/toolkits/cigale/upstream"),
+        (Method::POST, "/api/toolkits/galfit/upstream"),
+        (Method::POST, "/api/toolkits/swift/upstream"),
+        (Method::POST, "/api/toolkits/pynbody-tangos/upstream"),
+        (Method::POST, "/api/toolkits/trident-yt/upstream"),
+        (Method::POST, "/api/toolkits/athena/upstream"),
+        (Method::POST, "/api/toolkits/colossus/upstream"),
+        (Method::POST, "/api/toolkits/rockstar/upstream"),
+        (Method::POST, "/api/toolkits/halotools/upstream"),
+        (Method::POST, "/api/toolkits/voigtfit/upstream"),
+        (Method::POST, "/api/toolkits/pyigm/upstream"),
+        (Method::POST, "/api/toolkits/camb-class/upstream"),
+        (Method::POST, "/api/toolkits/radex/upload"),
+        (Method::POST, "/api/toolkits/phoebe/upload"),
+        (Method::POST, "/api/toolkits/mesa/upload"),
+        (Method::POST, "/api/toolkits/lenstronomy/upload"),
+        (Method::POST, "/api/mcmc-sim/inspect-upload"),
+        (Method::POST, "/api/mcmc-sim/upstream-run"),
+        (Method::POST, "/api/wave3d/inspect-upload"),
+        (Method::POST, "/api/wave3d/upstream-run"),
+    ];
+
+    for (method, uri) in forbidden_cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(*uri)
+                    .header(header::COOKIE, &embed_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "embed session cookie MUST be rejected with 403 Forbidden on {method} {uri}"
+        );
+    }
+
+    // Pure-Rust analytical preview `/run` remains accessible to embed sessions.
+    let preview_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/toolkits/galfit/run")
+                .header(header::COOKIE, &embed_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"preset":"exp_disk_n1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        preview_resp.status(),
+        StatusCode::OK,
+        "embed session cookie should still access pure-Rust analytical preview POST /api/toolkits/galfit/run"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

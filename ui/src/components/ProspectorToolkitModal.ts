@@ -725,12 +725,12 @@ export class ProspectorToolkitModal {
             <div class="prospector-kpi-strip"></div>
 
             <div class="prospector-tabs" role="tablist" aria-label="Prospector Views">
-              <button type="button" role="tab" tabindex="0" class="prospector-tab active" data-tab="sed" aria-selected="true">SED &amp; Residuals</button>
-              <button type="button" role="tab" tabindex="-1" class="prospector-tab" data-tab="sfh" aria-selected="false">SFH &amp; Posterior</button>
-              <button type="button" role="tab" tabindex="-1" class="prospector-tab" data-tab="script" aria-selected="false">run_prospector.py</button>
+              <button type="button" id="prospector-tab-sed" role="tab" tabindex="0" class="prospector-tab active" data-tab="sed" aria-controls="prospector-panel-sed" aria-selected="true">SED &amp; Residuals</button>
+              <button type="button" id="prospector-tab-sfh" role="tab" tabindex="-1" class="prospector-tab" data-tab="sfh" aria-controls="prospector-panel-sfh" aria-selected="false">SFH &amp; Posterior</button>
+              <button type="button" id="prospector-tab-script" role="tab" tabindex="-1" class="prospector-tab" data-tab="script" aria-controls="prospector-panel-script" aria-selected="false">run_prospector.py</button>
             </div>
 
-            <div class="prospector-panel" data-panel="sed">
+            <div id="prospector-panel-sed" class="prospector-panel" data-panel="sed" role="tabpanel" aria-labelledby="prospector-tab-sed">
               <div class="prospector-canvas-wrap">
                 <canvas role="img" class="prospector-sed-canvas" aria-label="Prospector diagnostic plot"></canvas>
                 <div class="prospector-hover-readout">Hover SED for wavelength and flux</div>
@@ -738,14 +738,14 @@ export class ProspectorToolkitModal {
               <div class="prospector-photometry-wrap"></div>
             </div>
 
-            <div class="prospector-panel" data-panel="sfh" hidden>
+            <div id="prospector-panel-sfh" class="prospector-panel" data-panel="sfh" role="tabpanel" aria-labelledby="prospector-tab-sfh" hidden>
               <div class="prospector-canvas-wrap prospector-sfh-wrap">
                 <canvas role="img" class="prospector-sfh-canvas" aria-label="Prospector diagnostic plot"></canvas>
               </div>
               <div class="prospector-posterior-wrap"></div>
             </div>
 
-            <div class="prospector-panel" data-panel="script" hidden>
+            <div id="prospector-panel-script" class="prospector-panel" data-panel="script" role="tabpanel" aria-labelledby="prospector-tab-script" hidden>
               <div class="prospector-script-toolbar">
                 <span>Canonical Prospector + dynesty Script</span>
                 <div class="prospector-script-btns">

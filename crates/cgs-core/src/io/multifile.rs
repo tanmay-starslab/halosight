@@ -159,7 +159,7 @@ impl FileFormat {
             Some("fits" | "fit" | "fts") => Self::Fits,
             Some("npz") => Self::Npz,
             Some("npy") => Self::Npy,
-            Some("cgs-snap") => Self::CgsSnap,
+            Some("cgs-snap" | "cgs1") => Self::CgsSnap,
             Some("bin") => {
                 if has_cgs1_magic(path) {
                     Self::CgsSnap
@@ -4539,5 +4539,30 @@ mod tests {
             (cropped.meta.view_extent_kpc() - 160.0).abs() < 1e-9,
             "view_extent_kpc must reflect 2 * crop_radius_kpc"
         );
+    }
+
+    #[test]
+    fn test_cgs1_extension_resolves_and_loads_natively() {
+        let dir = make_temp_dir("cgs1_ext_native");
+        let snap = GasSnapshot::generate_synthetic_cgm(32, 42);
+        let cgs1_path = dir.join("halo_488530.cgs1");
+        fs::write(&cgs1_path, snap.to_cgs1_bytes().unwrap()).unwrap();
+
+        assert_eq!(FileFormat::from_path(&cgs1_path), FileFormat::CgsSnap);
+        let shards = resolve_snapshot_shards(&cgs1_path).expect("resolve .cgs1 shard");
+        assert_eq!(shards.format, FileFormat::CgsSnap);
+        assert_eq!(shards.shards.len(), 1);
+
+        let loaded_direct =
+            GasSnapshot::load_from_path(&cgs1_path).expect("load_from_path .cgs1");
+        assert_eq!(loaded_direct.len(), snap.len());
+
+        let (loaded_subvol, stats) =
+            load_multifile_subvolume(&cgs1_path, &SubvolumeFilter::default())
+                .expect("load_multifile_subvolume .cgs1");
+        assert_eq!(loaded_subvol.len(), snap.len());
+        assert_eq!(stats.cells_loaded, snap.len());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

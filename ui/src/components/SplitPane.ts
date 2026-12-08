@@ -1,6 +1,7 @@
 import { store } from '../state/store';
 import { resolveEffectiveSplitLayout, workspaceRouter } from '../state/workspaceRouter';
 import type { StudioState } from '../types';
+import { createRafScheduler } from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
 
 export const SPLIT_RATIO_STORAGE_KEY = 'cgs_split_ratio_v1';
@@ -186,25 +187,35 @@ export class SplitPane {
 
   private bindDrag(): void {
     let dragging = false;
+    let dragRect: DOMRect | null = null;
+    let dragVertical = false;
+
+    const dragFrameScheduler = createRafScheduler(() => {
+      if (!dragging) return;
+      const cur = store.get();
+      const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
+      this.applySizes(effectiveMode, cur.swapPanes);
+      this.onResizeCb?.();
+    });
 
     const onMove = (e: PointerEvent) => {
       if (!dragging) return;
-      const rect = this.el.getBoundingClientRect();
       const cur = store.get();
-      if (this.isVerticalStack()) {
+      const rect = dragRect ?? this.el.getBoundingClientRect();
+      if (dragVertical) {
         if (rect.height <= 0) return;
         this.ratio = computeSplitDragRatio(e.clientY, rect.top, rect.height, cur.swapPanes);
       } else {
         if (rect.width <= 0) return;
         this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
       }
-      const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
-      this.applySizes(effectiveMode, cur.swapPanes);
-      this.onResizeCb?.();
+      dragFrameScheduler.schedule();
     };
 
     const detachDrag = () => {
+      dragFrameScheduler.cancel();
       dragging = false;
+      dragRect = null;
       this.el.classList.remove('is-dragging');
       this.divider.classList.remove('dragging');
       window.removeEventListener('pointermove', onMove);
@@ -215,9 +226,14 @@ export class SplitPane {
 
     const onUp = () => {
       if (!dragging) return;
+      const hadPendingFrame = dragFrameScheduler.isPending();
+      dragFrameScheduler.flush();
+      if (!dragging) return;
       detachDrag();
       persistSplitRatio(this.ratio);
-      this.onResizeCb?.();
+      if (!hadPendingFrame) {
+        this.onResizeCb?.();
+      }
     };
 
     this.abortActiveDrag = () => {
@@ -227,6 +243,8 @@ export class SplitPane {
     this.divider.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       if (dragging) detachDrag();
+      dragRect = this.el.getBoundingClientRect();
+      dragVertical = this.isVerticalStack();
       dragging = true;
       this.el.classList.add('is-dragging');
       this.divider.classList.add('dragging');

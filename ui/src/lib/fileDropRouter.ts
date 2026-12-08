@@ -105,6 +105,7 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
   if (
     ext === '.hdf5' ||
     ext === '.h5' ||
+    ext === '.cgs1' ||
     ext === '.cgs-snap' ||
     /(?:^|[\\/])(?:snapdir[_-][^\\/]*|output_\d+[^\\/]*)$/i.test(filenameOrPath.trim())
   ) {

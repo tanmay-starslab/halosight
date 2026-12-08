@@ -3,6 +3,7 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(
             tauri_build::AppManifest::new().commands(&[
                 "get_embedded_server_config",
+                "take_pending_open_files",
                 "desktop_update_check",
                 "desktop_update_install",
                 "start_openrouter_oauth_listener",

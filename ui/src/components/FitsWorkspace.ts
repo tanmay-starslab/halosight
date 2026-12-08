@@ -88,7 +88,7 @@ import {
 } from '../lib/hostedVizCube';
 import { store } from '../state/store';
 import type { CosmicObject, FieldId, VolumeCube } from '../types';
-import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
+import { getCappedDpr, isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml, formatSciUnicode, measureMathText } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -3351,9 +3351,13 @@ export class FitsWorkspace {
     const rect = this.canvasEl.getBoundingClientRect();
     const cssW = Math.max(1, Math.floor(rect.width));
     const cssH = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    this.canvasEl.width = Math.round(cssW * dpr);
-    this.canvasEl.height = Math.round(cssH * dpr);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (this.canvasEl.width !== targetW || this.canvasEl.height !== targetH) {
+      this.canvasEl.width = targetW;
+      this.canvasEl.height = targetH;
+    }
     const ctx = this.canvasEl.getContext('2d');
     if (!ctx) return;
     const isLight = store.get().theme === 'light';
@@ -3641,10 +3645,12 @@ export class FitsWorkspace {
     const rect = this.canvasEl.getBoundingClientRect();
     const cssW = Math.max(1, Math.floor(rect.width));
     const cssH = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    if (this.canvasEl.width !== Math.round(cssW * dpr) || this.canvasEl.height !== Math.round(cssH * dpr)) {
-      this.canvasEl.width = Math.round(cssW * dpr);
-      this.canvasEl.height = Math.round(cssH * dpr);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (this.canvasEl.width !== targetW || this.canvasEl.height !== targetH) {
+      this.canvasEl.width = targetW;
+      this.canvasEl.height = targetH;
     }
 
     const ctx = this.canvasEl.getContext('2d');

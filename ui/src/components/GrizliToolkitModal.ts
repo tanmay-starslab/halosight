@@ -851,6 +851,7 @@ export class GrizliToolkitModal {
       if (this.activeEngineMode === 'upstream' && this.result.beams.length === 0 && this.activeTab === 'beams') {
         this.activeTab = 'spec_pz';
         syncRovingTablistState(Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []), (b) => b.dataset.tab === this.activeTab);
+        this.backdrop?.querySelector<HTMLElement>('#grizli-tabpanel')?.setAttribute('aria-labelledby', `grizli-tab-${this.activeTab}`);
       }
       if (this.activePaIndex >= this.result.beams.length) {
         this.activePaIndex = 0;
@@ -981,15 +982,15 @@ export class GrizliToolkitModal {
             <div data-role="error-banner" hidden class="hs-grizli-error" role="alert" aria-live="assertive"></div>
             <div class="hs-grizli-kpi-row" data-role="kpi-row"></div>
             <div class="hs-grizli-tabs">
-              <div class="hs-grizli-tab-group" role="tablist">
-                <button type="button" class="hs-grizli-tab" role="tab" tabindex="0" data-tab="beams" aria-selected="true">2D Grism Beams</button>
-                <button type="button" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="spec_pz" aria-selected="false">1D Spectrum & p(z)</button>
-                <button type="button" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="line_maps" aria-selected="false">2D Line Maps</button>
-                <button type="button" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="code" aria-selected="false">Python & BibTeX</button>
+              <div class="hs-grizli-tab-group" role="tablist" aria-label="Grizli grism views">
+                <button type="button" id="grizli-tab-beams" class="hs-grizli-tab" role="tab" tabindex="0" data-tab="beams" aria-controls="grizli-tabpanel" aria-selected="true">2D Grism Beams</button>
+                <button type="button" id="grizli-tab-spec_pz" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="spec_pz" aria-controls="grizli-tabpanel" aria-selected="false">1D Spectrum & p(z)</button>
+                <button type="button" id="grizli-tab-line_maps" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="line_maps" aria-controls="grizli-tabpanel" aria-selected="false">2D Line Maps</button>
+                <button type="button" id="grizli-tab-code" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="code" aria-controls="grizli-tabpanel" aria-selected="false">Python & BibTeX</button>
               </div>
               <div data-role="pa-selector"></div>
             </div>
-            <div class="hs-grizli-panel" data-role="panel"></div>
+            <div id="grizli-tabpanel" class="hs-grizli-panel" data-role="panel" role="tabpanel" aria-labelledby="grizli-tab-beams"></div>
           </section>
         </div>
       </div>
@@ -1146,6 +1147,7 @@ export class GrizliToolkitModal {
         if (next && next !== this.activeTab) {
           this.activeTab = next;
           syncRovingTablistState(Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []), (b) => b.dataset.tab === next);
+          this.backdrop?.querySelector<HTMLElement>('#grizli-tabpanel')?.setAttribute('aria-labelledby', `grizli-tab-${next}`);
           this.renderActivePanel();
         }
       });

@@ -455,7 +455,7 @@ export class CommandPalette {
             <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
             <span>Esc Close</span>
           </span>
-          <span class="mono palette-footer-meta" data-slot="meta"></span>
+          <span class="mono palette-footer-meta" data-slot="meta" role="status" aria-live="polite" aria-atomic="true"></span>
         </div>
       </div>
     `;
@@ -478,6 +478,22 @@ export class CommandPalette {
         uisfx.play('popover-close');
         store.patch({ paletteOpen: false });
         return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (document.activeElement !== this.input && this.filtered.length > 0) {
+          e.preventDefault();
+          const rows = Array.from(this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row'));
+          const focusedIdx =
+            document.activeElement instanceof HTMLButtonElement
+              ? rows.indexOf(document.activeElement)
+              : -1;
+          const baseIdx = focusedIdx >= 0 ? focusedIdx : this.selectedIndex;
+          const delta = e.key === 'ArrowDown' ? 1 : -1;
+          this.selectedIndex = (baseIdx + delta + this.filtered.length) % this.filtered.length;
+          this.syncSelectedRow();
+          rows[this.selectedIndex]?.focus({ preventScroll: true });
+          return;
+        }
       }
       if (e.key !== 'Tab') return;
       const focusables = Array.from(
@@ -2475,7 +2491,7 @@ export class CommandPalette {
         <span class="palette-row-title">${escapeHtml(item.title)}</span>
         <span class="palette-row-sub mono">${escapeHtml(item.subtitle)}</span>
       `;
-      row.addEventListener('mouseenter', () => {
+      const syncHighlight = () => {
         this.selectedIndex = idx;
         this.resultsEl.querySelectorAll('.palette-row').forEach((r, i) => {
           const isSelected = i === idx;
@@ -2483,7 +2499,9 @@ export class CommandPalette {
           r.setAttribute('aria-selected', isSelected ? 'true' : 'false');
         });
         this.input.setAttribute('aria-activedescendant', row.id);
-      });
+      };
+      row.addEventListener('mouseenter', syncHighlight);
+      row.addEventListener('focus', syncHighlight);
       row.addEventListener('click', () => {
         uisfx.play('select');
         store.patch({ paletteOpen: false });

@@ -3833,22 +3833,41 @@ cmpSplitInput?.addEventListener("input", () => {
 });
 if (cmpSwipeHandle) {
   let draggingSwipe = false;
+  let swipeTrackRect = null;
+  let cmpSwipeRaf = 0;
+  const flushCompareSwipeRender = () => {
+    cmpSwipeRaf = 0;
+    if (cmpSplitInput) cmpSplitInput.value = String(cmp3dSplitPct);
+    if (cmpSplitValEl) cmpSplitValEl.textContent = `${cmp3dSplitPct}%`;
+    render3dCompareOverlay();
+  };
+  const endSwipeDrag = () => {
+    draggingSwipe = false;
+    swipeTrackRect = null;
+    if (cmpSwipeRaf) {
+      cancelAnimationFrame(cmpSwipeRaf);
+      flushCompareSwipeRender();
+    }
+  };
   cmpSwipeHandle.addEventListener("pointerdown", (ev) => {
     ev.stopPropagation();
     draggingSwipe = true;
+    swipeTrackRect = cmpOverlayCanvas?.parentElement?.getBoundingClientRect() || null;
     cmpSwipeHandle.setPointerCapture?.(ev.pointerId);
   });
   cmpSwipeHandle.addEventListener("pointermove", (ev) => {
     if (!draggingSwipe) return;
-    const rect = cmpOverlayCanvas?.parentElement?.getBoundingClientRect();
+    const rect = swipeTrackRect || cmpOverlayCanvas?.parentElement?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
-    cmp3dSplitPct = Math.round(Math.max(5, Math.min(95, ((ev.clientX - rect.left) / rect.width) * 100)));
-    if (cmpSplitInput) cmpSplitInput.value = String(cmp3dSplitPct);
-    if (cmpSplitValEl) cmpSplitValEl.textContent = `${cmp3dSplitPct}%`;
-    render3dCompareOverlay();
+    const nextPct = Math.round(Math.max(5, Math.min(95, ((ev.clientX - rect.left) / rect.width) * 100)));
+    if (nextPct === cmp3dSplitPct) return;
+    cmp3dSplitPct = nextPct;
+    if (!cmpSwipeRaf) {
+      cmpSwipeRaf = requestAnimationFrame(flushCompareSwipeRender);
+    }
   });
-  cmpSwipeHandle.addEventListener("pointerup", () => { draggingSwipe = false; });
-  cmpSwipeHandle.addEventListener("pointercancel", () => { draggingSwipe = false; });
+  cmpSwipeHandle.addEventListener("pointerup", endSwipeDrag);
+  cmpSwipeHandle.addEventListener("pointercancel", endSwipeDrag);
   cmpSwipeHandle.addEventListener("keydown", (ev) => {
     if (cmp3dMode !== "swipe") return;
     const step = ev.shiftKey ? 10 : 2;
@@ -10867,7 +10886,9 @@ function watchUnifiedDpr() {
 }
 watchUnifiedDpr();
 
-window.addEventListener("resize", () => {
+let unifiedResizeRaf = 0;
+function applyUnifiedResize() {
+  unifiedResizeRaf = 0;
   invalidateOverlayLayoutCache();
   viewer?.resize?.();
   resizeWebGpuOverlayHook?.();
@@ -10889,6 +10910,12 @@ window.addEventListener("resize", () => {
   if (cmp3dMode !== "off") {
     cmpFrameLru.clear();
     scheduleCompareCapture(CMP_SETTLE_MS);
+  }
+}
+
+window.addEventListener("resize", () => {
+  if (!unifiedResizeRaf) {
+    unifiedResizeRaf = requestAnimationFrame(applyUnifiedResize);
   }
 });
 </script>

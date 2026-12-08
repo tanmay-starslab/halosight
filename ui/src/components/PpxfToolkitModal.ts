@@ -922,10 +922,10 @@ export class PpxfToolkitModal {
         <div class="ppxf-kpis" data-ppxf-kpis></div>
 
         <div class="ppxf-tabs">
-          <div class="ppxf-tablist" role="tablist">
-            <button type="button" class="ppxf-tab" role="tab" tabindex="0" data-ppxf-tab="spectrum" aria-selected="true">Spectrum &amp; Residuals</button>
-            <button type="button" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="losvd-gas" aria-selected="false">LOSVD &amp; Gas Lines</button>
-            <button type="button" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="export" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
+          <div class="ppxf-tablist" role="tablist" aria-label="pPXF analysis views">
+            <button type="button" id="ppxf-tab-spectrum" class="ppxf-tab" role="tab" tabindex="0" data-ppxf-tab="spectrum" aria-controls="ppxf-tabpanel" aria-selected="true">Spectrum &amp; Residuals</button>
+            <button type="button" id="ppxf-tab-losvd-gas" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="losvd-gas" aria-controls="ppxf-tabpanel" aria-selected="false">LOSVD &amp; Gas Lines</button>
+            <button type="button" id="ppxf-tab-export" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="export" aria-controls="ppxf-tabpanel" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
           </div>
           <div class="ppxf-layer-toggles" data-ppxf-layers>
             <label class="ppxf-check"><input type="checkbox" checked data-layer="data" /><span>Data</span></label>
@@ -934,7 +934,7 @@ export class PpxfToolkitModal {
           </div>
         </div>
 
-        <div class="ppxf-body" data-ppxf-body></div>
+        <div id="ppxf-tabpanel" class="ppxf-body" data-ppxf-body role="tabpanel" aria-labelledby="ppxf-tab-spectrum"></div>
       </div>
     `;
 
@@ -1085,6 +1085,7 @@ export class PpxfToolkitModal {
         if (!next || next === this.activeTab) return;
         this.activeTab = next;
         syncRovingTablistState(tabButtons, (b) => b.dataset.ppxfTab === next);
+        this.el.querySelector<HTMLElement>('#ppxf-tabpanel')?.setAttribute('aria-labelledby', `ppxf-tab-${next}`);
         const layers = this.el.querySelector<HTMLElement>('[data-ppxf-layers]');
         if (layers) layers.hidden = next !== 'spectrum';
         this.renderTabBody();
