@@ -93,18 +93,12 @@
           <li><a class="toc-link" href="#offline-packs-lod">Offline-First Packs &amp; Progressive LOD</a></li>
           <li><a class="toc-link toc-sub" href="#lod-tier-architecture">3-Tier Google-Earth LOD</a></li>
           <li><a class="toc-link toc-sub" href="#cgspack1-format">CGSPACK1 Binary Cache</a></li>
-          <li><a class="toc-link" href="#remote-ssh-perf">Remote / SSH Anti-Lag &amp; Option B</a></li>
-          <li><a class="toc-link toc-sub" href="#ssh-anti-lag-benchmarks">208x Cache &amp; 84-89% Gzip</a></li>
-          <li><a class="toc-link toc-sub" href="#hosted-option-b-parity">4-Way Hosted Option B Parity</a></li>
         </ul>
       </div>
 
       <div class="toc-group">
         <div class="toc-group-label">Visualization &amp; Spectra</div>
         <ul class="toc-list">
-          <li><a class="toc-link" href="#pro-studio-workspaces">4-Workspace Pro-Studio UX</a></li>
-          <li><a class="toc-link toc-sub" href="#pro-studio-panes">2D Maps, 3D, Spectra &amp; Analysis</a></li>
-          <li><a class="toc-link toc-sub" href="#pro-studio-shortcuts">Command Palette &amp; Shortcuts</a></li>
           <li><a class="toc-link" href="#render-studio">3D Render Studio &amp; Raymarching</a></li>
           <li><a class="toc-link toc-sub" href="#render-tabs">6-Tab Pro 3D Studio</a></li>
           <li><a class="toc-link toc-sub" href="#render-simulations">Simulation Scales &amp; Codes</a></li>
@@ -154,7 +148,6 @@
           <li><a class="toc-link toc-sub" href="#paper-packages">Paper Packages &amp; .halosight.json</a></li>
           <li><a class="toc-link toc-sub" href="#golden-benchmarks">32 Golden Science Benchmarks</a></li>
           <li><a class="toc-link toc-sub" href="#thor-salsa-validation">THOR and SALSA Validation</a></li>
-          <li><a class="toc-link toc-sub" href="#verified-test-suite">Verified Test Suite &amp; Audits</a></li>
         </ul>
       </div>
     </aside>
@@ -370,6 +363,72 @@ ssh -N -L 41234:127.0.0.1:41234 -J &lt;user&gt;@sol.asu.edu &lt;user&gt;@&lt;com
               </tbody>
             </table>
           </div>
+
+          <h4>Remote / SSH Anti-Lag Architecture (<code>208x</code> Cache Speedup &amp; <code>84-89%</code> Gzip Reduction)</h4>
+          <p>
+            Over high-RTT HPC SSH tunnels (<code>ssh -L 8790:127.0.0.1:8790</code>), HaloSight eliminates subprocess
+            probe stalls and uncompressed JSON overhead across three coordinated layers: <code>CompressionLayer</code>
+            wire gzip (plus lossless <code>CGSBIN01</code> typed arrays), server-side 60 s <code>StatusProbeCache</code>
+            (<code>x-cgs-cache: HIT|MISS</code>, <code>?refresh=true</code> bypass, atomic epoch invalidation), and
+            client-side <code>RequestCoalescer</code> + post-paint <code>scheduleIdleWarmup()</code> + non-blocking
+            shimmer skeletons. Full live <code>sc021:8790</code> measurements are documented in
+            <a href="https://github.com/tanmay-starslab/halosight/blob/main/docs/PRO_STUDIO_AND_REMOTE_PERF.md" target="_blank" rel="noopener noreferrer"><code>docs/PRO_STUDIO_AND_REMOTE_PERF.md</code></a>
+            and
+            <a href="https://github.com/tanmay-starslab/halosight/blob/main/docs/UPSTREAM_BENCHMARK_MATRIX.md" target="_blank" rel="noopener noreferrer"><code>docs/UPSTREAM_BENCHMARK_MATRIX.md</code></a>.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Measured Metric (<code>sc021:8790</code>)</th>
+                  <th scope="col">Uncached / Decoded Baseline</th>
+                  <th scope="col">Warm Cache / Gzip Wire</th>
+                  <th scope="col">Measured Gain</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>46-Toolkit <code>/status</code> Total Sweep</strong></td>
+                  <td><code>9,161.45 ms</code> (uncached)</td>
+                  <td><code>44.06 ms</code> (<code>x-cgs-cache: HIT</code>)</td>
+                  <td><strong><code>207.93x</code> (<code>208x</code>) speedup</strong></td>
+                </tr>
+                <tr>
+                  <td><strong>46-Toolkit <code>/status</code> Median / Max</strong></td>
+                  <td><code>97.90 ms</code> / <code>1,152.44 ms</code></td>
+                  <td><code>0.94 ms</code> / <code>1.21 ms</code></td>
+                  <td><strong><code>104.15x</code> / <code>952.43x</code></strong></td>
+                </tr>
+                <tr>
+                  <td><strong><code>GET /api/backends/status</code></strong></td>
+                  <td><code>127.13 ms</code> (cold <code>MISS</code>) / <code>31,879 B</code></td>
+                  <td><code>1.65 ms</code> (warm <code>HIT</code>) / <code>3,504 B</code></td>
+                  <td><strong><code>77.05x</code> speedup, <code>89.01%</code> gzip</strong></td>
+                </tr>
+                <tr>
+                  <td><strong><code>GET /api/hosted/catalog</code></strong></td>
+                  <td><code>~1.07 MB</code> decoded JSON</td>
+                  <td><code>~168.6 KB</code> gzip wire</td>
+                  <td><strong><code>84.21%-84.23%</code> wire reduction</strong></td>
+                </tr>
+                <tr>
+                  <td><strong><code>GET /api/hosted/spectrum</code></strong></td>
+                  <td><code>~422.2 KB</code> decoded JSON</td>
+                  <td><code>~51.3 KB</code> gzip wire</td>
+                  <td><strong><code>87.61%-87.85%</code> wire reduction</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Verify gzip compression and warm x-cgs-cache: HIT on /api/backends/status
+curl -sI -H "Accept-Encoding: gzip" http://127.0.0.1:8790/api/backends/status \
+  | grep -iE 'content-encoding|x-cgs-cache'
+
+# Force a fresh probe bypassing StatusProbeCache (x-cgs-cache: MISS)
+curl -sI -H "Accept-Encoding: gzip" "http://127.0.0.1:8790/api/backends/status?refresh=true" \
+  | grep -iE 'content-encoding|x-cgs-cache'</code></pre>
+          </div>
         </section>
 
         <!-- SECTION 1B: OFFLINE-FIRST PACKS (CGSPACK1) & GOOGLE-EARTH PROGRESSIVE LOD -->
@@ -445,249 +504,6 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
           </div>
         </section>
 
-        <!-- SECTION 1C: REMOTE / SSH ANTI-LAG & 4-WAY HOSTED OPTION B PARITY -->
-        <section id="remote-ssh-perf" class="doc-section" data-keywords="remote ssh port-forwarding anti-lag benchmark 208x 207.93x statusprobecache x-cgs-cache refresh gzip compressionlayer 84-89% requestcoalescer scheduleidlewarmup shimmer skeleton hosted option b raycast cgs1">
-          <h2>Remote / SSH Anti-Lag Architecture &amp; 4-Way Hosted Option B Parity</h2>
-          <p>
-            Over high-RTT HPC SSH tunnels (<code>ssh -L 8790:127.0.0.1:8790</code> on ASU Sol, Perlmutter, or Frontera),
-            uncached subprocess probes and uncompressed JSON payloads dominate interactive latency. HaloSight eliminates
-            these bottlenecks across three coordinated layers: <strong>wire compression</strong>,
-            <strong>server-side TTL caching</strong>, and <strong>client-side coalescing + idle warm-up + shimmer skeletons</strong>.
-            Full architectural details and raw <code>sc021</code> live-server tables live in
-            <a href="https://github.com/tanmay-starslab/halosight/blob/main/docs/PRO_STUDIO_AND_REMOTE_PERF.md" target="_blank" rel="noopener noreferrer"><code>docs/PRO_STUDIO_AND_REMOTE_PERF.md</code></a>
-            and
-            <a href="https://github.com/tanmay-starslab/halosight/blob/main/docs/UPSTREAM_BENCHMARK_MATRIX.md" target="_blank" rel="noopener noreferrer"><code>docs/UPSTREAM_BENCHMARK_MATRIX.md</code></a>.
-          </p>
-
-          <h3 id="ssh-anti-lag-benchmarks" data-keywords="208x 207.93x statusprobecache 84-89% gzip compressionlayer requestcoalescer scheduleidlewarmup idle warm-up shimmer skeletons x-cgs-cache"><code>208x</code> Status-Probe Speedup, <code>84-89%</code> Gzip Reduction &amp; Idle Warm-Up</h3>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Measured Metric (<code>sc021:8790</code>)</th>
-                  <th scope="col">Uncached / Decoded Baseline</th>
-                  <th scope="col">Warm Cache / Gzip Wire</th>
-                  <th scope="col">Measured Gain</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>46-Toolkit <code>/status</code> Total Sweep</strong></td>
-                  <td><code>9,161.45 ms</code> (uncached)</td>
-                  <td><code>44.06 ms</code> (<code>x-cgs-cache: HIT</code>)</td>
-                  <td><strong><code>207.93x</code> (<code>208x</code>) speedup</strong></td>
-                </tr>
-                <tr>
-                  <td><strong>46-Toolkit <code>/status</code> Median / Max</strong></td>
-                  <td><code>97.90 ms</code> / <code>1,152.44 ms</code></td>
-                  <td><code>0.94 ms</code> / <code>1.21 ms</code></td>
-                  <td><strong><code>104.15x</code> / <code>952.43x</code></strong></td>
-                </tr>
-                <tr>
-                  <td><strong><code>GET /api/backends/status</code></strong></td>
-                  <td><code>127.13 ms</code> (cold <code>MISS</code>) / <code>31,879 B</code></td>
-                  <td><code>1.65 ms</code> (warm <code>HIT</code>) / <code>3,504 B</code></td>
-                  <td><strong><code>77.05x</code> speedup, <code>89.01%</code> gzip</strong></td>
-                </tr>
-                <tr>
-                  <td><strong><code>GET /api/hosted/catalog</code></strong></td>
-                  <td><code>~1.07 MB</code> decoded JSON</td>
-                  <td><code>~168.6 KB</code> gzip wire</td>
-                  <td><strong><code>84.21%-84.23%</code> wire reduction</strong></td>
-                </tr>
-                <tr>
-                  <td><strong><code>GET /api/hosted/spectrum</code></strong></td>
-                  <td><code>~422.2 KB</code> decoded JSON</td>
-                  <td><code>~51.3 KB</code> gzip wire</td>
-                  <td><strong><code>87.61%-87.85%</code> wire reduction</strong></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="card-grid">
-            <div class="info-card">
-              <h4>Server <code>StatusProbeCache</code> &amp; <code>CompressionLayer</code></h4>
-              <p>
-                Bounded <code>60 s</code> TTL cache across <code>/api/backends/status</code> and all 46
-                <code>/api/toolkits/&lt;slug&gt;/status</code> routes with <code>x-cgs-cache: HIT|MISS</code> headers,
-                <code>?refresh=true</code> bypass, and atomic epoch invalidation on environment changes. Transparent
-                <code>CompressionLayer</code> gzip cuts JSON payloads by <code>84-89%</code>, complemented by lossless
-                <code>CGSBIN01</code> typed arrays for numerical endpoints.
-              </p>
-            </div>
-            <div class="info-card">
-              <h4><code>RequestCoalescer</code>, Idle Warm-Up &amp; Shimmer Skeletons</h4>
-              <p>
-                In-flight <code>RequestCoalescer</code> deduplicates concurrent status/env GETs (15 s TTL, max 128
-                entries, per-caller <code>AbortSignal</code>). Post-paint <code>scheduleIdleWarmup()</code> pre-warms
-                <code>/api/backends/status</code> and <code>/api/envs</code> via <code>requestIdleCallback</code>
-                (respecting <code>saveData</code> and <code>document.hidden</code>), while shimmer loading skeletons
-                and non-blocking hairlines prevent blank flashes and layout shift.
-              </p>
-            </div>
-          </div>
-          <div class="code-block" data-lang="bash">
-            <pre><code># Verify gzip compression and warm x-cgs-cache: HIT on /api/backends/status
-curl -sI -H "Accept-Encoding: gzip" http://127.0.0.1:8790/api/backends/status \
-  | grep -iE 'content-encoding|x-cgs-cache'
-
-# Force a fresh probe bypassing StatusProbeCache (x-cgs-cache: MISS)
-curl -sI -H "Accept-Encoding: gzip" "http://127.0.0.1:8790/api/backends/status?refresh=true" \
-  | grep -iE 'content-encoding|x-cgs-cache'</code></pre>
-          </div>
-
-          <h3 id="hosted-option-b-parity" data-keywords="hosted option b parity post api hosted raycast cgs raycast hosted cgsclient hosted_raycast spectra pane ssrf hf_allowed_prefix cgs1">4-Way Hosted Option B Custom Sightline Parity</h3>
-          <p>
-            Cast arbitrary 3D sightlines through hosted Hugging Face Option B <code>.cgs1</code> gas bundles with
-            consistent <code>HOSTED-OPTION-B</code> provenance and structured <code>404</code> fallback across all four
-            HaloSight interfaces:
-          </p>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Interface</th>
-                  <th scope="col">Entry Point</th>
-                  <th scope="col">Capabilities &amp; Provenance</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>Server API</strong></td>
-                  <td><code>POST /api/hosted/raycast</code></td>
-                  <td>Accepts <code>object_id</code>, <code>p0</code>/<code>p1</code> (kpc) or normalized <code>impact_b</code> (<code>0.0..=1.5</code>), <code>ions</code>, <code>instrument</code>, <code>snr</code>, <code>prefer_local</code>; enforces <code>HF_ALLOWED_PREFIX</code> SSRF guard.</td>
-                </tr>
-                <tr>
-                  <td><strong>Desktop / Web GUI</strong></td>
-                  <td>Spectra Pane custom raycast</td>
-                  <td>Interactive custom sightline casting on hosted objects with explicit <code>HOSTED-OPTION-B</code> badge and 50-step Undo/Redo.</td>
-                </tr>
-                <tr>
-                  <td><strong>Headless CLI</strong></td>
-                  <td><code>cgs raycast hosted</code></td>
-                  <td>Scriptable remote or in-process raycasting (<code>--object-id</code>, <code>--b-kpc</code> or <code>--p0</code>/<code>--p1</code>, <code>--prefer-local</code>, <code>--json</code>) plus <code>cgs toolkit &lt;slug&gt; --status --refresh</code>.</td>
-                </tr>
-                <tr>
-                  <td><strong>Python SDK</strong></td>
-                  <td><code>CgsClient.hosted_raycast()</code></td>
-                  <td>Typed client method with automatic gzip decompression (<code>Accept-Encoding: gzip</code>) and <code>toolkit_status(slug, refresh=True)</code>.</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="code-block" data-lang="bash">
-            <pre><code># Cast a custom Hosted Option B sightline at b = 45 kpc via cgs-cli
-cgs raycast hosted --url http://127.0.0.1:8790 --object-id cgm-488530 --b-kpc 45.0 --ions HI,MgII,OVI --json
-
-# Force a fresh server-side toolkit status probe (bypassing StatusProbeCache)
-cgs toolkit trident-yt --status --refresh --json</code></pre>
-          </div>
-        </section>
-
-        <!-- SECTION 2: 4-WORKSPACE PRO-STUDIO UX -->
-        <section id="pro-studio-workspaces" class="doc-section" data-keywords="pro-studio workspaces 2d maps 3d viewport spectra pane analysis workspace undo redo 50-step command palette mod+k keyboard shortcuts ? data-cursor slerp dpr symlog">
-          <h2>4-Workspace Pro-Studio UX, Command Palette &amp; Shortcuts</h2>
-          <p>
-            Every primary visualization pane in HaloSight shares a unified studio interaction model: bounded
-            <strong>50-step Undo/Redo history</strong>, <strong>60 fps client-side visual controls</strong>, semantic
-            <code>data-cursor</code> affordances, and non-blocking loading hairlines. See
-            <a href="https://github.com/tanmay-starslab/halosight/blob/main/docs/PRO_STUDIO_AND_REMOTE_PERF.md" target="_blank" rel="noopener noreferrer"><code>docs/PRO_STUDIO_AND_REMOTE_PERF.md</code></a>
-            for the complete interaction reference.
-          </p>
-
-          <h3 id="pro-studio-panes" data-keywords="2d maps +93.1% 14 colormaps symlog aperture undo redo 3d viewport camerahistory 280 ms slerp adaptive dpr spectra pane spectrahistory zoom-to-cursor shift+drag analysis workspace analysishistory phase-diagram 60 fps">All 4 Pro-Studio Workspaces</h3>
-          <div class="card-grid">
-            <div class="info-card">
-              <h4>2D Maps Workspace</h4>
-              <p>
-                Collapsible desktop inspector rail expands the 1:1 map viewport by <strong><code>+93.1%</code></strong>
-                at <code>1440x900</code>. Includes 14 perceptually uniform colormaps, one-click <code>_r</code>
-                inversion, interactive <code>vmin</code>/<code>vmax</code> + <code>Auto</code> (1st-99th percentile),
-                <code>symlog</code> stretch, and 50-step DS9-compatible aperture Undo/Redo/Clear.
-              </p>
-            </div>
-            <div class="info-card">
-              <h4>3D Viewport</h4>
-              <p>
-                50-step <code>CameraHistory</code> Undo/Redo with WCAG-compliant (<code>&gt;= 24x24 px</code>) controls,
-                <code>280 ms</code> spherical-slerp canonical presets (<code>1</code> Face-on, <code>2</code> Edge-on,
-                <code>3</code> Isometric, <code>0</code> Reset), and interactive adaptive DPR during active pointer
-                drag or wheel zoom.
-              </p>
-            </div>
-            <div class="info-card">
-              <h4>Spectra Pane</h4>
-              <p>
-                50-step <code>SpectraHistory</code> zoom/pan Undo/Redo (<code>Ctrl/Cmd+0</code> reset), scroll-wheel
-                zoom-to-cursor, drag pan, <code>Shift+Drag</code> velocity brushing / EW caliper, and Hosted Option B
-                custom sightline raycasting with <code>HOSTED-OPTION-B</code> provenance badges.
-              </p>
-            </div>
-            <div class="info-card">
-              <h4>Analysis Workspace</h4>
-              <p>
-                60 fps client-side <code>T-rho</code> phase-diagram studio with live colormap switching, <code>_r</code>
-                inversion, <code>vmin</code>/<code>vmax</code> bounds, and <code>Auto</code> dynamic range scaling
-                with zero server round-trips, plus 50-step <code>AnalysisHistory</code> Undo/Redo and non-blocking
-                loading hairlines.
-              </p>
-            </div>
-          </div>
-
-          <h3 id="pro-studio-shortcuts" data-keywords="command palette mod+k keyboard shortcuts modal ? alt+shift+1 alt+shift+4 data-cursor ctrl+z cmd+z">Command Palette (<code>Mod+K</code>), Shortcuts Modal (<code>?</code>) &amp; Semantic Cursors</h3>
-          <p>
-            Press <code>Mod+K</code> anywhere to fuzzy-search and invoke 3D camera presets, 2D Maps aperture/colormap
-            actions, Spectra zoom/brush/reset commands, and Analysis phase-diagram controls. Press <code>?</code> to
-            open the focus-scoped Keyboard Shortcuts Modal, or <code>Alt+Shift+1..4</code> to switch workspaces.
-            Declarative <code>data-cursor</code> tokens (<code>pointer</code>, <code>grab</code>, <code>grabbing</code>,
-            <code>crosshair</code>, <code>not-allowed</code>, resize handles) communicate every interactive affordance
-            before click.
-          </p>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Action</th>
-                  <th scope="col">3D Viewport</th>
-                  <th scope="col">2D Maps</th>
-                  <th scope="col">Spectra Pane</th>
-                  <th scope="col">Analysis Workspace</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>Undo (50-step)</strong></td>
-                  <td><code>Ctrl/Cmd+Z</code></td>
-                  <td><code>Ctrl/Cmd+Z</code></td>
-                  <td><code>Ctrl/Cmd+Z</code></td>
-                  <td><code>Ctrl/Cmd+Z</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Redo (50-step)</strong></td>
-                  <td><code>Ctrl/Cmd+Shift+Z</code> / <code>Mod+Y</code></td>
-                  <td><code>Ctrl/Cmd+Shift+Z</code> / <code>Mod+Y</code></td>
-                  <td><code>Ctrl/Cmd+Shift+Z</code> / <code>Mod+Y</code></td>
-                  <td><code>Ctrl/Cmd+Shift+Z</code> / <code>Mod+Y</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Reset / Clear</strong></td>
-                  <td><code>0</code> (Reset), <code>R</code> (Re-center)</td>
-                  <td><code>Delete</code> / <code>Backspace</code> (Clear aperture)</td>
-                  <td><code>Ctrl/Cmd+0</code> (Reset zoom)</td>
-                  <td>Toolbar <code>Auto</code> (Reset bounds)</td>
-                </tr>
-                <tr>
-                  <td><strong>Primary Direct Action</strong></td>
-                  <td><code>1</code> / <code>2</code> / <code>3</code> (Face / Edge / Iso)</td>
-                  <td>Drag/resize aperture, <code>_r</code> invert, <code>symlog</code></td>
-                  <td>Scroll zoom, Drag pan, <code>Shift+Drag</code> brush</td>
-                  <td>Colormap, <code>_r</code> invert, <code>vmin</code>/<code>vmax</code></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </section>
-
         <!-- SECTION 2: 3D RENDER STUDIO & VOLUMETRIC RAYMARCHING -->
         <section id="render-studio" class="doc-section" data-keywords="3d render studio volumetric raymarching webgl2 webgpu fire-2 tng50 eagle ism cgm icm igm svo clipmap voronoi stars post-fx slice presets">
           <h2>2. 3D Render Studio &amp; Volumetric Raymarching</h2>
@@ -724,6 +540,69 @@ cgs toolkit trident-yt --status --refresh --json</code></pre>
               <h4>Presets</h4>
               <p>One-click curated visual styles for FIRE-2 disks, TNG50 CGM halos, X-ray ICM clusters, and cosmic-web filaments.</p>
             </div>
+          </div>
+
+          <h4>4-Workspace Pro-Studio UX, Command Palette (<code>Mod+K</code>) &amp; Shortcuts (<code>?</code>)</h4>
+          <p>
+            All 4 primary HaloSight workspaces share bounded <strong>50-step Undo/Redo</strong>, <strong>60 fps
+            client-side visual controls</strong>, semantic <code>data-cursor</code> affordances, and non-blocking
+            loading hairlines. Press <code>Mod+K</code> for the unified Command Palette, <code>?</code> for the
+            focus-scoped Keyboard Shortcuts Modal, or <code>Alt+Shift+1..4</code> to switch workspaces. Full guide:
+            <a href="https://github.com/tanmay-starslab/halosight/blob/main/docs/PRO_STUDIO_AND_REMOTE_PERF.md" target="_blank" rel="noopener noreferrer"><code>docs/PRO_STUDIO_AND_REMOTE_PERF.md</code></a>.
+          </p>
+          <div class="card-grid">
+            <div class="info-card">
+              <h4>2D Maps Workspace</h4>
+              <p>Collapsible right-hand inspector rail expands 1:1 map area by <strong><code>+93.1%</code></strong> at <code>1440x900</code>; 14 colormaps, <code>_r</code> invert, <code>vmin</code>/<code>vmax</code> + <code>Auto</code> (1st-99th pct), <code>symlog</code> stretch, and 50-step DS9 aperture Undo/Redo/Clear.</p>
+            </div>
+            <div class="info-card">
+              <h4>3D Viewport</h4>
+              <p>50-step <code>CameraHistory</code> Undo/Redo (<code>&gt;= 24x24 px</code> WCAG controls), <code>280 ms</code> spherical-slerp canonical presets (<code>1</code> Face-on, <code>2</code> Edge-on, <code>3</code> Isometric, <code>0</code> Reset), and interactive adaptive DPR during drag/zoom.</p>
+            </div>
+            <div class="info-card">
+              <h4>Spectra Pane</h4>
+              <p>50-step <code>SpectraHistory</code> zoom/pan Undo/Redo (<code>Ctrl/Cmd+0</code> reset), scroll zoom-to-cursor, drag pan, <code>Shift+Drag</code> EW caliper brushing, and Hosted Option B custom sightlines (<code>HOSTED-OPTION-B</code> badge).</p>
+            </div>
+            <div class="info-card">
+              <h4>Analysis Workspace</h4>
+              <p>60 fps client-side <code>T-rho</code> phase-diagram studio (live colormap, <code>_r</code> invert, <code>vmin</code>/<code>vmax</code>, <code>Auto</code> scaling with zero server round-trips), 50-step <code>AnalysisHistory</code> Undo/Redo, and non-blocking loading hairline.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Action</th>
+                  <th scope="col">3D Viewport</th>
+                  <th scope="col">2D Maps</th>
+                  <th scope="col">Spectra Pane</th>
+                  <th scope="col">Analysis Workspace</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Undo / Redo (50-step)</strong></td>
+                  <td><code>Ctrl/Cmd+Z</code> / <code>Shift+Z</code></td>
+                  <td><code>Ctrl/Cmd+Z</code> / <code>Shift+Z</code></td>
+                  <td><code>Ctrl/Cmd+Z</code> / <code>Shift+Z</code></td>
+                  <td><code>Ctrl/Cmd+Z</code> / <code>Shift+Z</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Reset / Clear</strong></td>
+                  <td><code>0</code> (Reset), <code>R</code> (Re-center)</td>
+                  <td><code>Delete</code> / <code>Backspace</code></td>
+                  <td><code>Ctrl/Cmd+0</code> (Reset zoom)</td>
+                  <td>Toolbar <code>Auto</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Primary Direct Action</strong></td>
+                  <td><code>1</code> / <code>2</code> / <code>3</code> (Face / Edge / Iso)</td>
+                  <td>Aperture drag, <code>_r</code>, <code>symlog</code></td>
+                  <td>Scroll zoom, Drag pan, <code>Shift+Drag</code></td>
+                  <td>Colormap, <code>_r</code>, <code>vmin</code>/<code>vmax</code></td>
+                </tr>
+              </tbody>
+            </table>
           </div>
 
           <h3 id="render-simulations">Supported Simulation Scales &amp; Hydro Codes</h3>
@@ -1176,8 +1055,47 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
             <pre><code># Cast a 3D SALSA Voronoi sightline and emit an ApJ-formatted LaTeX table
 cgs raycast --snapshot demo-cgm --origin 25,0,-200 --direction 0,0,1 --length 400 --latex
 
+# Cast a Hosted Option B custom sightline at b = 45 kpc or force-refresh a toolkit status probe
+cgs raycast hosted --url http://127.0.0.1:8790 --object-id cgm-488530 --b-kpc 45.0 --ions HI,MgII,OVI --json
+cgs toolkit trident-yt --status --refresh --json
+
 # Generate shell completions for bash, zsh, or fish
 cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
+          </div>
+
+          <h4>4-Way Hosted Option B Custom Sightline Parity</h4>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Interface</th>
+                  <th scope="col">Entry Point</th>
+                  <th scope="col">Capabilities &amp; Provenance</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Server API</strong></td>
+                  <td><code>POST /api/hosted/raycast</code></td>
+                  <td><code>object_id</code>, <code>p0</code>/<code>p1</code> (kpc) or normalized <code>impact_b</code> (<code>0.0..=1.5</code>), <code>HF_ALLOWED_PREFIX</code> SSRF guard, <code>HOSTED-OPTION-B</code> provenance or structured HTTP <code>404</code> fallback.</td>
+                </tr>
+                <tr>
+                  <td><strong>Desktop / Web GUI</strong></td>
+                  <td>Spectra Pane custom raycast</td>
+                  <td>Interactive custom sightlines on hosted objects with explicit <code>HOSTED-OPTION-B</code> badge and 50-step Undo/Redo.</td>
+                </tr>
+                <tr>
+                  <td><strong>Headless CLI</strong></td>
+                  <td><code>cgs raycast hosted</code></td>
+                  <td>Remote/in-process raycasting (<code>--object-id</code>, <code>--b-kpc</code>, <code>--p0</code>/<code>--p1</code>, <code>--prefer-local</code>, <code>--json</code>) plus <code>cgs toolkit &lt;slug&gt; --status --refresh</code>.</td>
+                </tr>
+                <tr>
+                  <td><strong>Python SDK</strong></td>
+                  <td><code>CgsClient.hosted_raycast()</code></td>
+                  <td>Typed client method with automatic gzip decompression (<code>Accept-Encoding: gzip</code>) and <code>toolkit_status(slug, refresh=True)</code>.</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
 
           <h3 id="mcp-server">Model Context Protocol (MCP) Server (56 Tools)</h3>
@@ -1414,11 +1332,7 @@ cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
             <pre><code>cargo test -p cgs-core --test thor_salsa_validation</code></pre>
           </div>
 
-          <h3 id="verified-test-suite" data-keywords="verified test suite rust 3960 typescript 2681 python 932 ui invariants audit benchmark matrix pro studio">Verified Test Suite &amp; Audit Coverage</h3>
-          <p>
-            Every HaloSight release is gated by tiered CI across Rust, TypeScript, Python, and static UI/docs audits.
-            Current verified repository test counts:
-          </p>
+          <h4>Verified Test Suite &amp; Audit Coverage</h4>
           <div class="table-wrap">
             <table>
               <thead>
@@ -1437,7 +1351,7 @@ cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
                 <tr>
                   <td><strong>TypeScript Frontend Unit Tests</strong></td>
                   <td><code>2,681</code></td>
-                  <td>Vitest specs in <code>ui/src/**/__tests__/*.test.ts</code> covering all 4 Pro-Studio workspaces and <code>RequestCoalescer</code> / <code>idleWarmup</code></td>
+                  <td>Frontend test specs in <code>ui/src/**/__tests__/*.test.ts</code> covering all 4 Pro-Studio workspaces, <code>RequestCoalescer</code>, and <code>idleWarmup</code></td>
                 </tr>
                 <tr>
                   <td><strong>Python Regression, Docs &amp; SDK Tests</strong></td>
