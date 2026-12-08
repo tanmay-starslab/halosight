@@ -155,6 +155,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 | `/api/hf/{*path}` | `GET` | Disk-cached Hugging Face streaming proxy for `ism/`, `cgm/`, `icm/`, and `igm/` assets. |
 | `/api/hosted/catalog` | `GET` | Cached hosted sightline catalog (`catalog.json`) resolver for any of the 901 objects. |
 | `/api/hosted/spectrum` | `GET` | Real hosted `TNGS` v1/v2 sightline binary (`s/<sid>.bin`) decoder and Voigt component limit annotator (`SAT`, `BOUND`, `MAXCOMP`, `POORFIT`, `EDGE`, `NOERR`, `DAMPED`, `BUDGET`). |
+| `/api/hosted/raycast` | `POST` | Live Rust `cgs-core` (`cast_ray` + CLOUDY + SPICE) sightline synthesis on real Hugging Face Option B (`CGS1`) gas bundles cached via `DiskCache` (with optional `CGS_ORACLE_RAYCAST_URL` upstream proxy and structured `hosted_option_b_unavailable` fallback reason when no Option B bundle is published yet). |
 | `/portals/{*path}` | `GET` | Serves synced web-portal assets and `/portals/unified3d/index.html`. |
 
 ---
