@@ -1103,8 +1103,12 @@ export class CosmicRaysModal {
       this.redrawCanvas();
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.fetchSeq) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
       this.statusPillEl.textContent = 'Server Error';
-      this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${String(err)}`;
+      this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${errMsg}`;
+      if (!this.result && this.sidePaneEl) {
+        this.sidePaneEl.innerHTML = `<div class="cr-section-box" role="alert">Failed to run Cosmic Ray solver: ${escapeHtml(errMsg)}</div>`;
+      }
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }

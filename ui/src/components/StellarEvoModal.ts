@@ -734,6 +734,19 @@ export class StellarEvoModal {
     }
   }
 
+  private renderColdError(message: string): void {
+    const safeMsg = escapeHtml(message);
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div class="stevo-kpi" style="grid-column:1/-1;" role="alert"><span class="stevo-kpi-label">Stellar Evolution API Error</span><span class="stevo-kpi-sub">${safeMsg}</span></div>`;
+    }
+    if (this.clusterTableBodyEl) {
+      this.clusterTableBodyEl.innerHTML = `<tr><td colspan="12" style="text-align:center;color:var(--text-muted);padding:12px;">Unable to load Gaia DR3 cluster benchmarks: ${safeMsg}</td></tr>`;
+    }
+    if (this.budgetTableBodyEl) {
+      this.budgetTableBodyEl.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:12px;">Unable to load asteroseismic calibration budget: ${safeMsg}</td></tr>`;
+    }
+  }
+
   private bindEvents(): void {
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
@@ -949,6 +962,9 @@ export class StellarEvoModal {
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        this.renderColdError(err instanceof Error ? err.message : String(err));
+      }
       this.opts.onNotify?.('Stellar Evolution API Error', String(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;

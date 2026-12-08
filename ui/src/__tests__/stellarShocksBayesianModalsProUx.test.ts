@@ -73,6 +73,70 @@ describe('Wave 174G stellar, cosmic-ray, shocks, and Bayesian modals Pro-Studio 
     assert.match(budgetHtml, /aria-label="Loading asteroseismic calibration budget"/);
   });
 
+  it('StellarEvoModal.refreshAll clears cold shimmer skeletons on terminal fetch failure', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error('offline');
+    }) as typeof fetch;
+
+    try {
+      const modal = Object.create(StellarEvoModal.prototype) as Record<string, unknown>;
+      modal.abortCtrl = null;
+      modal.reqSeq = 0;
+      modal.data = null;
+      modal.benchmarks = null;
+      modal.opts = {};
+      modal.statusEl = { textContent: '' };
+      modal.kpiStripEl = { innerHTML: '' };
+      modal.clusterTableBodyEl = { innerHTML: '' };
+      modal.budgetTableBodyEl = { innerHTML: '' };
+      modal.buildPayload = () => ({});
+
+      await (modal as unknown as { refreshAll: (b: boolean) => Promise<void> }).refreshAll(false);
+
+      assert.equal((modal.statusEl as { textContent: string }).textContent, 'Error');
+      assert.doesNotMatch((modal.kpiStripEl as { innerHTML: string }).innerHTML, /aria-busy="true"/);
+      assert.doesNotMatch((modal.clusterTableBodyEl as { innerHTML: string }).innerHTML, /aria-busy="true"/);
+      assert.doesNotMatch((modal.budgetTableBodyEl as { innerHTML: string }).innerHTML, /aria-busy="true"/);
+      assert.match((modal.kpiStripEl as { innerHTML: string }).innerHTML, /role="alert"/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('CosmicRaysModal.runCompute clears cold sidebar shimmer skeleton on terminal fetch failure', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error('solver unavailable');
+    }) as typeof fetch;
+
+    try {
+      const modal = Object.create(CosmicRaysModal.prototype) as Record<string, unknown>;
+      modal.abortCtrl = null;
+      modal.fetchSeq = 0;
+      modal.result = null;
+      modal.presetId = 'fire2_m12i';
+      modal.transportMode = 'combined';
+      modal.log10Kappa = 29.48;
+      modal.epsilonCr = 0.1;
+      modal.sfrMsunYr = 2.5;
+      modal.statusPillEl = { textContent: '' };
+      modal.captionEl = { textContent: '' };
+      modal.sidePaneEl = { innerHTML: '' };
+
+      (modal as unknown as { renderSidebar: () => void }).renderSidebar();
+      assert.match((modal.sidePaneEl as { innerHTML: string }).innerHTML, /aria-busy="true"/);
+
+      await (modal as unknown as { runCompute: () => Promise<void> }).runCompute();
+      const html = (modal.sidePaneEl as { innerHTML: string }).innerHTML;
+      assert.doesNotMatch(html, /aria-busy="true"/);
+      assert.match(html, /role="alert"/);
+      assert.match(html, /solver unavailable/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   it('CosmicRaysModal wires shared shimmer skeleton, crosshair plot, and pointer controls', () => {
     const src = readUiFile('src/components/CosmicRaysModal.ts');
 
