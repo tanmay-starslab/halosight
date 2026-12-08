@@ -23,6 +23,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type BlindFinderTabId = 'continuum' | 'ranker' | 'deblend' | 'export';
 export type BlindFinderPresetId =
   | 'cos_ovi_civ'
@@ -861,24 +862,24 @@ export class BlindFinderModal {
 
           <div class="bf-header-right">
             <div class="bf-tabs" role="tablist" aria-label="Blind Finder tabs">
-              <button class="bf-tab-btn active" role="tab" tabindex="0" data-tab="continuum" aria-selected="true"
+              <button class="bf-tab-btn active" role="tab" tabindex="0" data-tab="continuum" data-cursor="pointer" aria-selected="true"
                 data-tip-title="Continuum & Matched-Filter Detections"
                 data-tip="Inspect raw flux, iterative sigma-clipped Chebyshev continuum, and multi-scale matched-filter S/N detections."
               >1. Continuum &amp; Detections</button>
-              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="ranker" aria-selected="false"
+              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="ranker" data-cursor="pointer" aria-selected="false"
                 data-tip-title="Doublet Redshift Ranker"
                 data-tip="Ranked candidate absorber redshifts with Mg II, C IV, Si IV, O VI, N V, Fe II & H I doublet EW ratio checks."
               >2. Doublet Ranker</button>
-              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="deblend" aria-selected="false"
+              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="deblend" data-cursor="pointer" aria-selected="false"
                 data-tip-title="BIC Auto-Voigt Deblender"
                 data-tip="Velocity-space multi-component Voigt fit and BIC(k) = chi^2 + 3k ln(N_pix) component selection curve."
               >3. BIC Voigt Deblender</button>
-              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="export" aria-selected="false"
+              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="export" data-cursor="pointer" aria-selected="false"
                 data-tip-title="Publication Line-List Export"
                 data-tip="Complete Voigt line list table with one-click CSV and ApJ deluxetable* LaTeX export."
               >4. Line-List Export</button>
             </div>
-            <button class="icon-btn" data-action="close" aria-label="Close Blind Finder" data-tooltip="Close (Esc)">
+            <button class="icon-btn" data-action="close" data-cursor="pointer" aria-label="Close Blind Finder" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -887,7 +888,7 @@ export class BlindFinderModal {
         <div class="bf-body">
           <aside class="bf-controls" aria-label="Blind Finder Controls">
             <label class="bf-ctrl-head" for="bf-preset-select">Input Spectrum</label>
-            <select id="bf-preset-select" class="bf-select" data-slot="preset" aria-label="Input spectrum preset"
+            <select id="bf-preset-select" class="bf-select" data-slot="preset" data-cursor="pointer" aria-label="Input spectrum preset"
               data-tip-title="Benchmark Spectrum or Sightline"
               data-tip="Choose a calibrated QSO absorption benchmark (HST/COS, Keck/HIRES, VLT/UVES) or stitch the Active CGS 3D Sightline."
             >
@@ -898,7 +899,7 @@ export class BlindFinderModal {
             </select>
 
             <div class="bf-upload-row">
-              <button type="button" class="bf-btn bf-btn-sm" style="flex:1;" data-action="upload-spectrum"
+              <button type="button" class="bf-btn bf-btn-sm" style="flex:1;" data-action="upload-spectrum" data-cursor="pointer"
                 data-tip-title="Upload ASCII / CSV Spectrum"
                 data-tip="Import a 2-column (wave_A, flux) or 3-column (wave_A, flux, err) 1D QSO spectrum."
               >${iconSvg('folder', 12)} <span>Upload ASCII / CSV</span></button>
@@ -959,7 +960,7 @@ export class BlindFinderModal {
               <div class="bf-slider-hint">Stops cleanly when &Delta;BIC &gt; &minus;6</div>
             </div>
 
-            <button type="button" class="bf-btn bf-btn-primary" data-action="run-finder" style="margin-top:2px;">
+            <button type="button" class="bf-btn bf-btn-primary" data-action="run-finder" data-cursor="pointer" style="margin-top:2px;">
               ${iconSvg('search', 13)} <span>Run Blind Finder &amp; BIC Fit</span>
             </button>
 
@@ -1229,7 +1230,14 @@ export class BlindFinderModal {
     if (!this.mainEl) return;
 
     if (this.loading && !this.result) {
-      this.mainEl.innerHTML = `<div class="bf-panel"><div class="bf-panel-note">Running pure-Rust blind finder pipeline…</div></div>`;
+      this.mainEl.innerHTML = `<div class="bf-panel">${renderSkeletonCardStack({
+        label: 'Running blind absorption-line finder pipeline',
+        cards: [
+          { titleWidth: 52, lineWidths: [88, 72] },
+          { titleWidth: 44, lineWidths: [78, 64, 54], compact: true },
+          { titleWidth: 38, lineWidths: [82, 60], compact: true },
+        ],
+      })}</div>`;
       return;
     }
 
@@ -1350,14 +1358,14 @@ export class BlindFinderModal {
           <span class="bf-panel-note">${escapeHtml(res.instrument)} | ${res.wave_a.length} px | Kept ${(res.continuum.kept_fraction * 100).toFixed(1)}% continuum px | ${res.continuum.iterations} clip iters</span>
         </div>
         <div class="bf-canvas-wrap">
-          <canvas role="img" class="bf-canvas" data-canvas="continuum" aria-label="Blind Finder continuum plot"></canvas>
+          <canvas role="img" class="bf-canvas" data-canvas="continuum" data-cursor="crosshair" aria-label="Blind Finder continuum plot"></canvas>
         </div>
       </div>
 
       <div class="bf-panel">
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">Detected Absorption Features (${dets.length} total)</h3>
-          <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-action="go-ranker">View Doublet Redshift Ranker &rarr;</button>
+          <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-action="go-ranker" data-cursor="pointer">View Doublet Redshift Ranker &rarr;</button>
         </div>
         <div class="bf-table-wrap">
           <table class="bf-table">
@@ -1398,9 +1406,9 @@ export class BlindFinderModal {
         const ratioColor = chk?.ratio_consistent ? 'var(--emerald, #10b981)' : 'var(--gold, #d97706)';
         const selected = idx === this.selectedSystemIdx ? 'bf-row-selected' : '';
         return `
-          <tr class="${selected}" data-select-sys="${idx}" style="cursor:pointer;">
+          <tr class="${selected}" data-select-sys="${idx}" data-cursor="pointer">
             <td class="bf-mono">
-              <button type="button" class="bf-row-select-btn" data-select-sys-btn="${idx}" aria-pressed="${idx === this.selectedSystemIdx}" aria-label="Select system #${sys.rank} at redshift ${sys.z_abs.toFixed(5)}">#${sys.rank}</button>
+              <button type="button" class="bf-row-select-btn" data-select-sys-btn="${idx}" aria-pressed="${idx === this.selectedSystemIdx}" aria-label="Select system #${sys.rank} at redshift ${sys.z_abs.toFixed(5)}" data-cursor="pointer">#${sys.rank}</button>
             </td>
             <td class="bf-mono"><strong>${sys.z_abs.toFixed(5)}</strong> &plusmn; ${(sys.z_err * 1e5).toFixed(1)}e-5</td>
             <td><span class="bf-conf-badge ${confClass}">${escapeHtml(sys.confidence)}</span></td>
@@ -1420,7 +1428,7 @@ export class BlindFinderModal {
             </td>
             <td class="bf-mono">${sys.combined_significance.toFixed(1)}&sigma;</td>
             <td>
-              <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-deblend-sys="${idx}">Deblend &rarr;</button>
+              <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-deblend-sys="${idx}" data-cursor="pointer">Deblend &rarr;</button>
             </td>
           </tr>
         `;
@@ -1529,12 +1537,26 @@ export class BlindFinderModal {
           .map((chk) => {
             const ids = `${chk.strong_line_id},${chk.weak_line_id}`;
             const isCur = deb && deb.ion === chk.ion;
-            return `<button type="button" class="bf-chip ${isCur ? 'active' : ''}" data-deblend-pair="${escapeHtml(ids)}">${escapeHtml(chk.doublet_name)}</button>`;
+            return `<button type="button" class="bf-chip ${isCur ? 'active' : ''}" data-deblend-pair="${escapeHtml(ids)}" data-cursor="pointer">${escapeHtml(chk.doublet_name)}</button>`;
           })
           .join('')
       : '';
 
     if (!deb) {
+      if (this.loading) {
+        return `
+          <div class="bf-panel">
+            <h3 class="bf-panel-title">BIC Multi-Component Voigt Deblender</h3>
+            ${renderSkeletonCardStack({
+              label: 'Running BIC multi-component Voigt deblender',
+              cards: [
+                { titleWidth: 48, lineWidths: [86, 66] },
+                { titleWidth: 40, lineWidths: [74, 58], compact: true },
+              ],
+            })}
+          </div>
+        `;
+      }
       return `
         <div class="bf-panel">
           <h3 class="bf-panel-title">BIC Multi-Component Voigt Deblender</h3>
@@ -1569,10 +1591,10 @@ export class BlindFinderModal {
         </div>
         <div class="bf-deblend-grid">
           <div class="bf-canvas-wrap" style="min-height:365px;">
-            <canvas role="img" class="bf-canvas" style="min-height:365px;" data-canvas="voigt-fit" aria-label="Blind Finder voigt fit plot"></canvas>
+            <canvas role="img" class="bf-canvas" style="min-height:365px;" data-canvas="voigt-fit" data-cursor="crosshair" aria-label="Blind Finder voigt fit plot"></canvas>
           </div>
           <div class="bf-canvas-wrap" style="min-height:365px;">
-            <canvas role="img" class="bf-canvas" style="min-height:365px;" data-canvas="bic-curve" aria-label="Blind Finder bic curve plot"></canvas>
+            <canvas role="img" class="bf-canvas" style="min-height:365px;" data-canvas="bic-curve" data-cursor="crosshair" aria-label="Blind Finder bic curve plot"></canvas>
           </div>
         </div>
       </div>
@@ -1580,7 +1602,7 @@ export class BlindFinderModal {
       <div class="bf-panel">
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">${formatMathHtml(`BIC-Selected Voigt Components ($N_{\\rm comp} = ${deb.optimal_n_comp}$, $\\chi^2_\\nu = ${deb.chi2_red.toFixed(2)}$, $\\mathrm{BIC} = ${deb.bic.toFixed(1)}$)`)}</h3>
-          <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-action="go-export">Open Publication Line-List Export &rarr;</button>
+          <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-action="go-export" data-cursor="pointer">Open Publication Line-List Export &rarr;</button>
         </div>
         <div class="bf-table-wrap">
           <table class="bf-table">
@@ -1636,21 +1658,25 @@ export class BlindFinderModal {
       `
         : '';
 
-    const previewText = this.exportBundle
-      ? this.exportPreviewMode === 'latex'
-        ? this.exportBundle.latex
-        : this.exportBundle.csv
-      : 'Generating publication line list…';
+    const previewHtml = this.exportBundle
+      ? `<pre class="bf-code-box">${escapeHtml(
+          this.exportPreviewMode === 'latex' ? this.exportBundle.latex : this.exportBundle.csv,
+        )}</pre>`
+      : `<div class="bf-code-box">${renderSkeletonLines({
+          label: 'Generating publication line list',
+          widths: [68, 92, 84, 62],
+          includeTitle: true,
+        })}</div>`;
 
     return `
       <div class="bf-panel">
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">Publication Voigt Line List (${escapeHtml(res.object_name)})</h3>
           <div class="bf-chip-row">
-            <button type="button" class="bf-btn bf-btn-sm" data-export-action="copy-csv">Copy CSV</button>
-            <button type="button" class="bf-btn bf-btn-sm" data-export-action="dl-csv">${iconSvg('download', 12)} <span>CSV</span></button>
-            <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-export-action="copy-tex">Copy ApJ LaTeX</button>
-            <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-export-action="dl-tex">${iconSvg('download', 12)} <span>ApJ .tex</span></button>
+            <button type="button" class="bf-btn bf-btn-sm" data-export-action="copy-csv" data-cursor="pointer">Copy CSV</button>
+            <button type="button" class="bf-btn bf-btn-sm" data-export-action="dl-csv" data-cursor="pointer">${iconSvg('download', 12)} <span>CSV</span></button>
+            <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-export-action="copy-tex" data-cursor="pointer">Copy ApJ LaTeX</button>
+            <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-export-action="dl-tex" data-cursor="pointer">${iconSvg('download', 12)} <span>ApJ .tex</span></button>
           </div>
         </div>
         <div class="bf-table-wrap">
@@ -1678,11 +1704,11 @@ export class BlindFinderModal {
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">Manuscript Table &amp; CSV Preview</h3>
           <div class="bf-chip-row">
-            <button type="button" class="bf-chip ${this.exportPreviewMode === 'latex' ? 'active' : ''}" data-preview-mode="latex">ApJ deluxetable*</button>
-            <button type="button" class="bf-chip ${this.exportPreviewMode === 'csv' ? 'active' : ''}" data-preview-mode="csv">CSV Line List</button>
+            <button type="button" class="bf-chip ${this.exportPreviewMode === 'latex' ? 'active' : ''}" data-preview-mode="latex" data-cursor="pointer">ApJ deluxetable*</button>
+            <button type="button" class="bf-chip ${this.exportPreviewMode === 'csv' ? 'active' : ''}" data-preview-mode="csv" data-cursor="pointer">CSV Line List</button>
           </div>
         </div>
-        <pre class="bf-code-box">${escapeHtml(previewText)}</pre>
+        ${previewHtml}
       </div>
     `;
   }
