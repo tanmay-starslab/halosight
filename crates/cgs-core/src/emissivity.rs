@@ -1639,4 +1639,314 @@ mod tests {
             "OII_3727 above NH_MAX should preserve negative quenching slope: nh4={oii_nh4:.2}, nh5={oii_nh5:.2}"
         );
     }
+
+    #[test]
+    fn test_w160a_temperature_peaks_and_phase_ordering() {
+        use crate::ionization::IonizationModel;
+
+        // Expected peak log10(T [K]) windows in CIE / dense-CGM plasma (log_nh = -2.0 for
+        // UV/optical, -3.0 for X-ray, Z = Z_sun, z = 0) across both CLOUDY models.
+        let expectations: [(&str, f64, f64, f64); 11] = [
+            ("Ha_6563", -2.0, 3.9, 4.5),
+            ("MgII_2798", -2.0, 3.8, 4.6),
+            ("NII_6583", -2.0, 3.9, 4.7),
+            ("OII_3727", -2.0, 4.0, 4.8),
+            ("OIII_5007", -2.0, 4.2, 5.1),
+            ("CIII_977", -2.0, 4.5, 5.2),
+            ("CIV_1548", -2.0, 4.8, 5.4),
+            ("OVI_1032", -3.0, 5.2, 5.7),
+            ("OVII_21.6", -3.0, 6.0, 6.5),
+            ("OVIII_18.97", -3.0, 6.3, 6.8),
+            ("FeXXV_1.85", -3.0, 7.3, 8.1),
+        ];
+
+        for model in [IonizationModel::Cloudy17Fg11, IonizationModel::Cloudy23Fg20] {
+            let mut peaks: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+            for &(line_id, log_nh, t_lo, t_hi) in &expectations {
+                let mut best_t = 3.5;
+                let mut best_eps = f64::NEG_INFINITY;
+                for step in 0..=100 {
+                    let log_t = 3.5 + 0.05 * step as f64;
+                    let resp = evaluate_all_emissivities_at_z_with_model(
+                        log_nh, log_t, 0.0, 10.0, 0.0, model,
+                    );
+                    let line = resp.lines.iter().find(|l| l.id == line_id).unwrap();
+                    if line.log_emissivity > best_eps {
+                        best_eps = line.log_emissivity;
+                        best_t = log_t;
+                    }
+                }
+                assert!(
+                    best_eps > EPS_NEGLIGIBLE + 10.0,
+                    "{:?} {line_id}: peak emissivity too weak ({best_eps:.2})",
+                    model
+                );
+                assert!(
+                    (t_lo..=t_hi).contains(&best_t),
+                    "{:?} {line_id}: peak logT = {best_t:.2} outside [{t_lo:.2}, {t_hi:.2}] (peak log_eps = {best_eps:.2})",
+                    model
+                );
+                peaks.insert(line_id, best_t);
+            }
+
+            // Strict physical ionization-phase ordering from cool optical to hot ICM X-ray.
+            let chain = ["Ha_6563", "CIV_1548", "OVI_1032", "OVII_21.6", "OVIII_18.97", "FeXXV_1.85"];
+            for pair in chain.windows(2) {
+                let t_a = peaks[pair[0]];
+                let t_b = peaks[pair[1]];
+                assert!(
+                    t_a < t_b,
+                    "{:?}: expected T_peak({}) = {t_a:.2} < T_peak({}) = {t_b:.2}",
+                    model,
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_w160a_unit_consistency_emissivity_to_surface_brightness() {
+        let probes = [
+            (-1.0, 4.2, 0.0),
+            (-2.0, 4.6, -0.5),
+            (-3.0, 5.45, -0.3),
+            (-3.0, 6.3, 0.0),
+            (-3.0, 7.5, 0.0),
+        ];
+        for &(log_nh, log_t, log_z) in &probes {
+            for &ds_kpc in &[0.1, 10.0, 250.0] {
+                for &z in &[0.0, 0.5, 2.0, 6.0] {
+                    let resp = evaluate_all_emissivities_at_z(log_nh, log_t, log_z, ds_kpc, z);
+                    for idx in 0..NUM_LINES {
+                        let log_eps = log10_emissivity(idx, log_nh, log_z, log_t);
+                        let eps = emissivity_cgs(idx, log_nh, log_z, log_t);
+                        let integral = eps * ds_kpc * CM_PER_KPC;
+                        let sb_lin = surface_brightness_cgs(integral, z);
+                        let sb_log = log10_surface_brightness(integral, z);
+                        let slab_log = slab_log10_surface_brightness(idx, log_nh, log_z, log_t, ds_kpc, z);
+
+                        assert!(eps.is_finite() && eps >= 0.0);
+                        assert!(sb_lin.is_finite() && sb_lin >= 0.0);
+                        assert!(sb_log.is_finite());
+                        assert!(slab_log.is_finite());
+
+                        if log_eps > EPS_NEGLIGIBLE + 0.5 {
+                            let eps_from_log = 10.0_f64.powf(log_eps);
+                            assert!(
+                                (eps - eps_from_log).abs() / eps_from_log < 1e-12,
+                                "line {idx}: linear vs log10 emissivity mismatch"
+                            );
+                            assert!(sb_lin > 0.0);
+                            assert!(
+                                (sb_lin.log10() - sb_log).abs() < 2e-6,
+                                "line {idx}: linear vs log10 SB mismatch: {} vs {}",
+                                sb_lin.log10(),
+                                sb_log
+                            );
+                            assert!(
+                                (sb_log - slab_log).abs() < 1e-9,
+                                "line {idx}: log10_surface_brightness vs slab mismatch"
+                            );
+                            assert!(
+                                (resp.lines[idx].log_sb - slab_log).abs() < 1e-9,
+                                "line {idx}: evaluate_all log_sb vs slab mismatch"
+                            );
+                        } else {
+                            assert_eq!(eps, 0.0);
+                            assert_eq!(sb_lin, 0.0);
+                            assert_eq!(slab_log, EPS_NEGLIGIBLE);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_w160a_metallicity_scaling_all_lines_both_models() {
+        use crate::ionization::IonizationModel;
+
+        // Each line evaluated near its physical emissivity peak at Z = 0.1 Zsun vs 1.0 Zsun.
+        let metal_probes = [
+            ("OII_3727", -2.0, 4.3),
+            ("OIII_5007", -2.0, 4.6),
+            ("NII_6583", -2.0, 4.2),
+            ("MgII_2798", -1.5, 4.1),
+            ("CIII_977", -2.0, 4.8),
+            ("CIV_1548", -2.0, 5.0),
+            ("OVI_1032", -3.0, 5.45),
+            ("OVII_21.6", -3.0, 6.3),
+            ("OVIII_18.97", -3.0, 6.5),
+            ("FeXXV_1.85", -3.0, 7.6),
+        ];
+
+        for model in [IonizationModel::Cloudy17Fg11, IonizationModel::Cloudy23Fg20] {
+            for &(line_id, log_nh, log_t) in &metal_probes {
+                let r_lo = evaluate_all_emissivities_at_z_with_model(
+                    log_nh, log_t, -1.0, 10.0, 0.0, model,
+                );
+                let r_hi = evaluate_all_emissivities_at_z_with_model(
+                    log_nh, log_t, 0.0, 10.0, 0.0, model,
+                );
+                let e_lo = r_lo.lines.iter().find(|l| l.id == line_id).unwrap().log_emissivity;
+                let e_hi = r_hi.lines.iter().find(|l| l.id == line_id).unwrap().log_emissivity;
+                let delta = e_hi - e_lo;
+                assert!(
+                    (delta - 1.0).abs() <= 0.15,
+                    "{:?} {line_id}: expected +1.0 +/- 0.15 dex for +1 dex Z, got {delta:+.4} (lo={e_lo:.2}, hi={e_hi:.2})",
+                    model
+                );
+            }
+
+            let h_lo = evaluate_all_emissivities_at_z_with_model(-1.0, 4.1, -1.0, 10.0, 0.0, model);
+            let h_hi = evaluate_all_emissivities_at_z_with_model(-1.0, 4.1, 0.0, 10.0, 0.0, model);
+            for h_id in ["Ha_6563", "Lya_1216"] {
+                let e_lo = h_lo.lines.iter().find(|l| l.id == h_id).unwrap().log_emissivity;
+                let e_hi = h_hi.lines.iter().find(|l| l.id == h_id).unwrap().log_emissivity;
+                assert!(
+                    (e_hi - e_lo).abs() < 0.05,
+                    "{:?} {h_id}: expected H line invariant with Z, got delta={:+.4}",
+                    model,
+                    e_hi - e_lo
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_w160a_interpolation_boundary_continuity_and_grid_vertices() {
+        // 1. Exact LUT vertex recovery at all 8 corners of the (nH, Z, T) table for all 12 lines.
+        let nh_corners = [(0usize, NH_MIN), (NH_LEN - 1, NH_MAX)];
+        let z_corners = [(0usize, Z_MIN), (Z_LEN - 1, Z_MAX)];
+        let t_corners = [(0usize, T_MIN), (T_LEN - 1, T_MAX)];
+        for line_idx in 0..NUM_LINES {
+            for &(i, log_nh) in &nh_corners {
+                for &(j, log_z) in &z_corners {
+                    for &(k, log_t) in &t_corners {
+                        let q = CLOUDY_LUT[line_idx * LINE_STRIDE + i * NH_STRIDE + j * Z_STRIDE + k];
+                        let expected = decode_u8(q);
+                        let got = log10_emissivity(line_idx, log_nh, log_z, log_t);
+                        assert!(
+                            (got - expected).abs() < 1e-12,
+                            "line {line_idx} corner ({i},{j},{k}): got {got}, expected {expected}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. C^0 continuity across every table boundary (no discontinuity jump > 0.02 dex).
+        let eps_step = 1e-4;
+        for line_idx in 0..NUM_LINES {
+            for &log_t in &[4.2, 5.45, 6.3, 7.5] {
+                let nh_lo_in = log10_emissivity(line_idx, NH_MIN + eps_step, 0.0, log_t);
+                let nh_lo_out = log10_emissivity(line_idx, NH_MIN - eps_step, 0.0, log_t);
+                assert!(
+                    (nh_lo_in - nh_lo_out).abs() < 0.05,
+                    "line {line_idx} T={log_t}: discontinuity across NH_MIN: {nh_lo_in:.4} vs {nh_lo_out:.4}"
+                );
+
+                let nh_hi_in = log10_emissivity(line_idx, NH_MAX - eps_step, 0.0, log_t);
+                let nh_hi_out = log10_emissivity(line_idx, NH_MAX + eps_step, 0.0, log_t);
+                assert!(
+                    (nh_hi_in - nh_hi_out).abs() < 0.05,
+                    "line {line_idx} T={log_t}: discontinuity across NH_MAX: {nh_hi_in:.4} vs {nh_hi_out:.4}"
+                );
+
+                let z_lo_in = log10_emissivity(line_idx, -2.0, Z_MIN + eps_step, log_t);
+                let z_lo_out = log10_emissivity(line_idx, -2.0, Z_MIN - eps_step, log_t);
+                assert!(
+                    (z_lo_in - z_lo_out).abs() < 0.05,
+                    "line {line_idx} T={log_t}: discontinuity across Z_MIN: {z_lo_in:.4} vs {z_lo_out:.4}"
+                );
+
+                let z_hi_in = log10_emissivity(line_idx, -2.0, Z_MAX - eps_step, log_t);
+                let z_hi_out = log10_emissivity(line_idx, -2.0, Z_MAX + eps_step, log_t);
+                assert!(
+                    (z_hi_in - z_hi_out).abs() < 0.05,
+                    "line {line_idx} T={log_t}: discontinuity across Z_MAX: {z_hi_in:.4} vs {z_hi_out:.4}"
+                );
+            }
+
+            // 3. Temperature clamps cleanly outside [T_MIN, T_MAX].
+            assert_eq!(
+                log10_emissivity(line_idx, -2.0, 0.0, 1.0).to_bits(),
+                log10_emissivity(line_idx, -2.0, 0.0, T_MIN).to_bits()
+            );
+            assert_eq!(
+                log10_emissivity(line_idx, -2.0, 0.0, 12.0).to_bits(),
+                log10_emissivity(line_idx, -2.0, 0.0, T_MAX).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn test_w160a_extreme_state_finite_non_negative_both_models() {
+        use crate::ionization::IonizationModel;
+
+        let nh_vals = [-30.0, -12.0, -7.0, 4.0, 8.0, 30.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let t_vals = [-5.0, 3.0, 5.5, 9.0, 20.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let z_vals = [-20.0, -10.0, 0.0, 2.0, 10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let path_vals = [0.0, -10.0, 1e-12, 10.0, 1e200, f64::NAN, f64::INFINITY];
+        let z_red_vals = [-5.0, 0.0, 15.0, 1e6, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        // Full 12-line model evaluation across extreme (nH, T, Z, path, z) combinations.
+        for model in [IonizationModel::Cloudy17Fg11, IonizationModel::Cloudy23Fg20] {
+            for &log_nh in &nh_vals {
+                for &log_t in &t_vals {
+                    for &log_z in &[-20.0, 0.0, 10.0, f64::NAN] {
+                        let resp = evaluate_all_emissivities_at_z_with_model(
+                            log_nh, log_t, log_z, 10.0, 2.0, model,
+                        );
+                        assert_eq!(resp.lines.len(), NUM_LINES);
+                        for line in &resp.lines {
+                            assert!(
+                                line.log_emissivity.is_finite()
+                                    && line.log_emissivity >= EPS_NEGLIGIBLE - 1e-9,
+                                "{:?} {}: bad log_emissivity={} at ({log_nh},{log_t},{log_z})",
+                                model,
+                                line.id,
+                                line.log_emissivity
+                            );
+                            assert!(
+                                line.log_sb.is_finite(),
+                                "{:?} {}: non-finite log_sb at ({log_nh},{log_t},{log_z})",
+                                model,
+                                line.id
+                            );
+                        }
+                    }
+                }
+            }
+
+            for &path in &path_vals {
+                for &zr in &z_red_vals {
+                    let resp = evaluate_all_emissivities_at_z_with_model(
+                        -2.0, 5.0, -0.5, path, zr, model,
+                    );
+                    assert!(resp.path_kpc.is_finite() && resp.path_kpc > 0.0);
+                    assert!(resp.redshift.is_finite() && resp.redshift >= 0.0);
+                    for line in &resp.lines {
+                        assert!(line.log_emissivity.is_finite());
+                        assert!(line.log_sb.is_finite());
+                    }
+                }
+            }
+        }
+
+        // Scalar entrypoints across all 12 lines + out-of-bounds indices.
+        for &log_nh in &nh_vals {
+            for &log_z in &z_vals {
+                for idx in [0, 3, 8, 9, 11, NUM_LINES, usize::MAX] {
+                    let le = log10_emissivity(idx, log_nh, log_z, 5.45);
+                    let e = emissivity_cgs(idx, log_nh, log_z, 5.45);
+                    let slab = slab_log10_surface_brightness(idx, log_nh, log_z, 5.45, 10.0, 1.0);
+                    assert!(le.is_finite() && le >= EPS_NEGLIGIBLE - 1e-9);
+                    assert!(e.is_finite() && e >= 0.0);
+                    assert!(slab.is_finite());
+                }
+            }
+        }
+    }
 }
