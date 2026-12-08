@@ -605,7 +605,7 @@ def dl_mpc_from_distance_modulus(mu_mag: float) -> float:
     mu = _require_finite_float(mu_mag, "mu_mag")
     exponent = (mu - 25.0) / 5.0
     try:
-        d_l = 10.0**exponent
+        d_l = math.pow(10.0, exponent)
     except OverflowError as exc:
         raise ValueError(
             f"dl_mpc_from_distance_modulus overflowed for mu_mag={mu!r}"
