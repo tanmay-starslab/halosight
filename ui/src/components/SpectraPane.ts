@@ -221,6 +221,16 @@ import {
   type CustomRayRequest,
 } from '../lib/customRays';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
+import {
+  SpectraHistory,
+  createDefaultSpectraSnapshot,
+  isEditableShortcutTarget,
+  isSpectraViewZoomed,
+  matchSpectraHistoryShortcut,
+  panVelocityWindow,
+  zoomVelocityWindow,
+  type SpectraViewSnapshot,
+} from '../lib/spectraHistory';
 
 const C_KMS = 299792.458;
 
@@ -1206,7 +1216,7 @@ export function resolveSpectraProvenanceDisplay(
           ? 'Live Rust cgs-core cast_ray + CLOUDY + SPICE on real Hugging Face Option B gas cells.'
           : '';
 
-  const rayId = (isHostedActive || hasLocalSurvey) && activeHosted && !awaitingData ? activeHosted.sid : '';
+  const rayId = (isHostedActive || hasLocalSurvey || isHostedOptionB) && activeHosted && !awaitingData ? activeHosted.sid : '';
   const bTxt = formatPhysicalLength(physB, unit, false);
 
   if (awaitingData) {
@@ -1570,6 +1580,22 @@ export class SpectraPane {
   private sfMouseMoveRafId: number | null = null;
   private loadingHairlineEl: HTMLElement | null = null;
   private computingPillEl: HTMLElement | null = null;
+  private computingPillTextEl: HTMLElement | null = null;
+  private viewHistory = new SpectraHistory();
+  private applyingHistory = false;
+  private viewVelRange: [number, number] | null = null;
+  private panDrag: {
+    pointerId: number;
+    startX: number;
+    plotW: number;
+    startMin: number;
+    startMax: number;
+    dragging: boolean;
+  } | null = null;
+  private wheelHistoryTimer: ReturnType<typeof setTimeout> | null = null;
+  private historyUndoBtn!: HTMLButtonElement;
+  private historyRedoBtn!: HTMLButtonElement;
+  private historyResetBtn!: HTMLButtonElement;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
   private unsubComparison!: () => void;
   private unsubObservatory!: () => void;
@@ -1653,6 +1679,7 @@ export class SpectraPane {
     this.isTrustedViewportMessage = opts?.isTrustedViewportMessage;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
+    this.el.tabIndex = -1;
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
     this.onSelectSightlineBound = (ev: Event) => this.handleSelectSightlineEvent(ev);
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
@@ -1686,6 +1713,8 @@ export class SpectraPane {
     this.intuitionCollapsed = readExplainerCollapsed('spectra');
     this.render();
     this.syncControls(store.get());
+    this.viewHistory.reset(this.captureViewSnapshot(store.get()));
+    this.syncHistoryButtons();
     this.syncPhysicalIntuition(store.get().uiMode);
     this.syncObservatoryUi(getObservatoryState());
     this.syncProvenance(store.get());
@@ -1856,6 +1885,10 @@ export class SpectraPane {
         this.setLocalSurveyMenuOpen(false);
         this.finderCatalogEntries = [];
         this.finderCatalogObjectId = state.activeObject.id;
+        this.viewVelRange = null;
+        this.clearWheelHistoryTimer();
+        this.viewHistory.reset(this.captureViewSnapshot(state));
+        this.syncHistoryButtons();
         this.resetSightlineFinderFilter({ silent: true });
         if (this.sightlineFinderOpen) {
           this.closeSightlineFinder({ silent: true });
@@ -2107,6 +2140,7 @@ export class SpectraPane {
     this.hoverReadout?.classList.remove('visible');
     this.syncCaliperBadge();
     this.syncSelectedHighlight();
+    this.recordHistorySnapshot();
     if (this.viewMode === 'spectra') {
       this.draw();
     }
@@ -2222,9 +2256,15 @@ export class SpectraPane {
     }
     if (e.key === 'Escape') {
       if (e.defaultPrevented || hasOpenModalOverlay()) return;
-      if (this.controlsOpen) {
+            if (this.controlsOpen) {
         consumeEscapeEvent(e);
         this.setControlsOpen(false);
+      } else if (this.panDrag) {
+        consumeEscapeEvent(e);
+        this.panDrag = null;
+        lockGlobalCursor(null);
+        setElementCursor(this.canvas, resolveSpectraCursor({ canPan: this.isVelocityZoomed(), inPlot: true }));
+        this.draw();
       } else if (this.xcorrPinned) {
         consumeEscapeEvent(e);
         this.xcorrPinned = false;
@@ -2252,6 +2292,34 @@ export class SpectraPane {
         this.draw();
       }
       return;
+    }
+    const historyAction = matchSpectraHistoryShortcut(e);
+    if (historyAction && !e.defaultPrevented && this.viewMode === 'spectra') {
+      const target = e.target as Node | null;
+      const activeEl = document.activeElement as Node | null;
+      const paneHasFocus =
+        (activeEl !== null && this.el.contains(activeEl)) ||
+        (target !== null && this.el.contains(target));
+      if (
+        paneHasFocus &&
+        !isEditableShortcutTarget(e.target) &&
+        !isEditableShortcutTarget(document.activeElement) &&
+        !hasOpenModalOverlay()
+      ) {
+        let handled = false;
+        if (historyAction === 'undo') {
+          handled = this.undoView();
+        } else if (historyAction === 'redo') {
+          handled = this.redoView();
+        } else if (historyAction === 'reset-zoom') {
+          handled = this.resetZoomView();
+        }
+        if (handled) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
     }
     if (
       e.shiftKey &&
@@ -2295,6 +2363,195 @@ export class SpectraPane {
       }
       return;
     }
+  }
+
+  private getVelocityViewRange(velWindow = store.get().spectraControls.velWindow): [number, number] {
+    const half = Number.isFinite(velWindow) && velWindow > 0 ? velWindow : 600;
+    if (!this.viewVelRange) return [-half, half];
+    const [lo, hi] = this.viewVelRange;
+    const clampedLo = Math.max(-half, Math.min(half, lo));
+    const clampedHi = Math.max(-half, Math.min(half, hi));
+    if (clampedHi - clampedLo >= 2 * half - 1.0 || clampedHi <= clampedLo + 1e-6) {
+      return [-half, half];
+    }
+    return [clampedLo, clampedHi];
+  }
+
+  private isVelocityZoomed(velWindow = store.get().spectraControls.velWindow): boolean {
+    const [velMinKms, velMaxKms] = this.getVelocityViewRange(velWindow);
+    return isSpectraViewZoomed({ velMinKms, velMaxKms, velWindowKms: velWindow });
+  }
+
+  private captureViewSnapshot(st: StudioState = store.get()): SpectraViewSnapshot {
+    const velWindowKms = st.spectraControls.velWindow;
+    const [velMinKms, velMaxKms] = this.getVelocityViewRange(velWindowKms);
+    return createDefaultSpectraSnapshot(velWindowKms, {
+      velMinKms,
+      velMaxKms,
+      velWindowKms,
+      sightlineId: store.getSelectedSightlineId(),
+      selectedIonId: this.selectedIonId,
+      bandFilter: st.spectraControls.bandFilter,
+      layoutMode: this.spectraLayoutMode,
+    });
+  }
+
+  private clearWheelHistoryTimer(): void {
+    if (this.wheelHistoryTimer !== null) {
+      clearTimeout(this.wheelHistoryTimer);
+      this.wheelHistoryTimer = null;
+    }
+  }
+
+  private flushPendingWheelHistory(): void {
+    if (this.wheelHistoryTimer !== null) {
+      this.clearWheelHistoryTimer();
+      this.recordHistorySnapshot();
+    }
+  }
+
+  private scheduleWheelHistoryCommit(): void {
+    this.clearWheelHistoryTimer();
+    this.wheelHistoryTimer = setTimeout(() => {
+      this.wheelHistoryTimer = null;
+      if (this.destroyed) return;
+      this.recordHistorySnapshot();
+    }, 180);
+  }
+
+  private recordHistorySnapshot(st: StudioState = store.get()): void {
+    if (this.applyingHistory) return;
+    this.viewHistory.commit(this.captureViewSnapshot(st));
+    this.syncHistoryButtons();
+  }
+
+  private syncHistoryButtons(): void {
+    const st = store.get();
+    const scaleCfg = SCALE_PHYSICS[st.activeObject.scale];
+    const zoomed =
+      this.isVelocityZoomed(st.spectraControls.velWindow) ||
+      Math.abs(st.spectraControls.velWindow - scaleCfg.defaultVelWindow) > 0.5;
+    if (this.historyUndoBtn) {
+      this.historyUndoBtn.disabled = !this.viewHistory.canUndo;
+    }
+    if (this.historyRedoBtn) {
+      this.historyRedoBtn.disabled = !this.viewHistory.canRedo;
+    }
+    if (this.historyResetBtn) {
+      this.historyResetBtn.disabled = !zoomed;
+      this.historyResetBtn.classList.toggle('is-zoomed', zoomed);
+    }
+  }
+
+  private applyHistorySnapshot(snap: SpectraViewSnapshot): void {
+    this.applyingHistory = true;
+    try {
+      const st = store.get();
+      const patch: Partial<StudioState['spectraControls']> = {};
+      if (st.spectraControls.velWindow !== snap.velWindowKms) {
+        patch.velWindow = snap.velWindowKms;
+      }
+      if (st.spectraControls.bandFilter !== snap.bandFilter) {
+        patch.bandFilter = snap.bandFilter;
+      }
+      if (Object.keys(patch).length > 0) {
+        store.updateSpectraControls(patch);
+      }
+
+      this.viewVelRange = isSpectraViewZoomed(snap)
+        ? [snap.velMinKms, snap.velMaxKms]
+        : null;
+
+      if (this.spectraLayoutMode !== snap.layoutMode) {
+        this.setSpectraViewMode(snap.layoutMode);
+      }
+
+      if (this.selectedIonId !== snap.selectedIonId) {
+        this.setSelectedIonId(snap.selectedIonId);
+      }
+
+      const curSid = store.getSelectedSightlineId();
+      if (snap.sightlineId && snap.sightlineId !== curSid) {
+        this.selectHostedSightline({ sid: snap.sightlineId }, { dispatchEvent: true });
+      }
+
+      this.syncHistoryButtons();
+      this.syncInspector();
+      this.syncDetectabilityIonSelection();
+      this.syncSelectedHighlight();
+      this.draw();
+    } finally {
+      this.applyingHistory = false;
+    }
+  }
+
+  public undoView(): boolean {
+    this.flushPendingWheelHistory();
+    const prev = this.viewHistory.undo();
+    if (!prev) {
+      this.syncHistoryButtons();
+      return false;
+    }
+    uisfx.play('click');
+    this.applyHistorySnapshot(prev);
+    return true;
+  }
+
+  public redoView(): boolean {
+    this.flushPendingWheelHistory();
+    const next = this.viewHistory.redo();
+    if (!next) {
+      this.syncHistoryButtons();
+      return false;
+    }
+    uisfx.play('click');
+    this.applyHistorySnapshot(next);
+    return true;
+  }
+
+  public resetZoomView(): boolean {
+    this.clearWheelHistoryTimer();
+    const st = store.get();
+    const scaleCfg = SCALE_PHYSICS[st.activeObject.scale];
+    const hasSubZoom = this.isVelocityZoomed(st.spectraControls.velWindow);
+    const hasCustomVelWindow =
+      Math.abs(st.spectraControls.velWindow - scaleCfg.defaultVelWindow) > 0.5;
+    if (!hasSubZoom && !hasCustomVelWindow) {
+      this.syncHistoryButtons();
+      return false;
+    }
+    uisfx.play('click');
+    if (hasSubZoom) {
+      this.viewVelRange = null;
+    } else if (hasCustomVelWindow) {
+      this.viewVelRange = null;
+      store.updateSpectraControls({ velWindow: scaleCfg.defaultVelWindow });
+    }
+    this.recordHistorySnapshot();
+    this.draw();
+    return true;
+  }
+
+  public getViewHistoryState(): {
+    canUndo: boolean;
+    canRedo: boolean;
+    undoCount: number;
+    redoCount: number;
+    zoomed: boolean;
+    velMinKms: number;
+    velMaxKms: number;
+  } {
+    const st = store.get();
+    const [velMinKms, velMaxKms] = this.getVelocityViewRange(st.spectraControls.velWindow);
+    return {
+      canUndo: this.viewHistory.canUndo,
+      canRedo: this.viewHistory.canRedo,
+      undoCount: this.viewHistory.undoCount,
+      redoCount: this.viewHistory.redoCount,
+      zoomed: this.isVelocityZoomed(st.spectraControls.velWindow),
+      velMinKms,
+      velMaxKms,
+    };
   }
 
   public setControlsBarCollapsed(collapsed: boolean, persist = true): void {
@@ -3507,10 +3764,10 @@ export class SpectraPane {
               data-action="snap-hosted"
               data-slot="snap-hosted-btn"
               hidden
-              data-tip-title="Return to Hosted Spectrum"
-              data-tip="Return to real hosted THOR sightline spectrum."
+              data-tip-title="Return to Precomputed Catalog"
+              data-tip="Return from custom raycast to the precomputed hosted THOR sightline catalog."
               style="height:24px;font-size:11px;"
-            >↩ Hosted</button>
+            >↩ Catalog</button>
             <button
               type="button"
               class="mini-pill-btn spectra-bar-toggle"
@@ -3700,6 +3957,42 @@ export class SpectraPane {
                 data-tip-physics="Ordered low → high IP  |  Interactive [v(min), v(max)] caliper"
                 data-tip-shortcut="V"
               >Stack</button>
+            </div>
+
+            <div class="segmented spectra-history-group" role="group" aria-label="Spectrum zoom and view history" data-slot="spectra-history-group">
+              <button
+                type="button"
+                class="segmented-btn spectra-history-btn"
+                data-action="spectra-history-undo"
+                data-slot="spectra-history-undo"
+                aria-label="Undo spectrum view"
+                disabled
+                data-tip-title="Undo Spectrum View"
+                data-tip="Restore previous velocity zoom, pan, or sightline view state."
+                data-tip-shortcut="⌘Z"
+              >↩</button>
+              <button
+                type="button"
+                class="segmented-btn spectra-history-btn"
+                data-action="spectra-history-redo"
+                data-slot="spectra-history-redo"
+                aria-label="Redo spectrum view"
+                disabled
+                data-tip-title="Redo Spectrum View"
+                data-tip="Re-apply undone velocity zoom, pan, or sightline view state."
+                data-tip-shortcut="⇧⌘Z"
+              >↪</button>
+              <button
+                type="button"
+                class="segmented-btn spectra-history-btn spectra-reset-zoom-btn"
+                data-action="spectra-reset-zoom"
+                data-slot="spectra-reset-zoom"
+                aria-label="Reset spectrum zoom"
+                disabled
+                data-tip-title="Reset Spectrum Zoom"
+                data-tip="Reset velocity window and pan offset to full sightline range."
+                data-tip-shortcut="⌘0"
+              >1:1</button>
             </div>
 
             <div class="spectra-popover-anchor">
@@ -4254,6 +4547,10 @@ export class SpectraPane {
     this.loadingEl = this.el.querySelector('[data-slot="spectra-loading"]')!;
     this.loadingHairlineEl = this.el.querySelector('[data-slot="spectra-loading-hairline"]');
     this.computingPillEl = this.el.querySelector('[data-slot="spectra-computing-pill"]');
+    this.computingPillTextEl = this.el.querySelector('[data-slot="spectra-computing-text"]');
+    this.historyUndoBtn = this.el.querySelector<HTMLButtonElement>('[data-slot="spectra-history-undo"]')!;
+    this.historyRedoBtn = this.el.querySelector<HTMLButtonElement>('[data-slot="spectra-history-redo"]')!;
+    this.historyResetBtn = this.el.querySelector<HTMLButtonElement>('[data-slot="spectra-reset-zoom"]')!;
     this.rayIdBtn.addEventListener('click', () => {
       const id = this.rayIdBtn.dataset.rayId;
       if (id) void copyTextWithFeedback(id, { button: this.rayIdBtn });
@@ -5849,7 +6146,26 @@ export class SpectraPane {
       store.updateSpectraControls({ snr: Number(this.snrInput.value) });
     });
     this.velInput.addEventListener('input', () => {
+      this.viewVelRange = null;
       store.updateSpectraControls({ velWindow: Number(this.velInput.value) });
+      this.syncHistoryButtons();
+    });
+    this.velInput.addEventListener('change', () => {
+      this.viewVelRange = null;
+      this.recordHistorySnapshot();
+    });
+
+    this.historyUndoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.undoView();
+    });
+    this.historyRedoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.redoView();
+    });
+    this.historyResetBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.resetZoomView();
     });
     this.impactInput.addEventListener('input', () => {
       const bounds = getPhysicalRayBounds(store.get().activeObject);
@@ -6194,6 +6510,7 @@ export class SpectraPane {
       btn.addEventListener('click', () => {
         uisfx.play('select');
         store.updateSpectraControls({ bandFilter: btn.dataset.band as 'ALL' | SpectralBand });
+        this.recordHistorySnapshot();
       });
     });
 
@@ -6235,8 +6552,9 @@ export class SpectraPane {
       void this.copyLatexTable();
     });
 
-    // Interactive Shift+Drag velocity brushing (Grid & Stack) and drag velocity caliper (Stack)
+    // Interactive Shift+Drag velocity brushing (Grid & Stack), drag pan (zoomed Grid), and drag velocity caliper (Stack)
     this.canvas.addEventListener('pointerdown', (e) => {
+      this.el.focus({ preventScroll: true });
       if (e.button !== 0 || this.viewMode !== 'spectra') return;
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -6300,7 +6618,36 @@ export class SpectraPane {
         return;
       }
 
-      if (this.spectraLayoutMode !== 'stack') return;
+      if (this.spectraLayoutMode !== 'stack') {
+        const vWin = store.get().spectraControls.velWindow;
+        if (this.isVelocityZoomed(vWin)) {
+          const visible = this.getVisibleSpectra();
+          const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
+          if (hit) {
+            const { row, layout } = hit;
+            const cellTop = layout.pad.top + row * layout.cellH;
+            if (y - cellTop > 24) {
+              this.flushPendingWheelHistory();
+              const [startMin, startMax] = this.getVelocityViewRange(vWin);
+              const plotW = Math.max(1, layout.cellW - 22);
+              this.panDrag = {
+                pointerId: e.pointerId,
+                startX: e.clientX,
+                plotW,
+                startMin,
+                startMax,
+                dragging: false,
+              };
+              try {
+                this.canvas.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore synthetic environments
+              }
+            }
+          }
+        }
+        return;
+      }
       const sl = this.lastStackLayout;
       if (!sl || sl.strips.length === 0) return;
       if (y < sl.plotY || y > sl.axisY + 4) return;
@@ -6367,6 +6714,38 @@ export class SpectraPane {
       return true;
     };
 
+    const finishPanDrag = (e: PointerEvent, cancelled: boolean): boolean => {
+      const drag = this.panDrag;
+      if (!drag) return false;
+      if (drag.pointerId !== 0 && e.pointerId !== 0 && drag.pointerId !== e.pointerId) return false;
+      try {
+        if (this.canvas.hasPointerCapture(e.pointerId)) {
+          this.canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      this.panDrag = null;
+      lockGlobalCursor(null);
+      if (cancelled) {
+        this.viewVelRange = [drag.startMin, drag.startMax];
+        this.syncHistoryButtons();
+        this.draw();
+        return true;
+      }
+      if (drag.dragging) {
+        this.suppressNextCanvasClick = true;
+        const vWin = store.get().spectraControls.velWindow;
+        setElementCursor(
+          this.canvas,
+          resolveSpectraCursor({ canPan: this.isVelocityZoomed(vWin), inPlot: true }),
+        );
+        this.recordHistorySnapshot();
+        this.draw();
+      }
+      return true;
+    };
+
     const finishCaliperDrag = (e: PointerEvent, cancelled: boolean) => {
       if (cancelled) {
         this.pointerMoveScheduler?.cancel();
@@ -6374,6 +6753,7 @@ export class SpectraPane {
       } else {
         this.pointerMoveScheduler?.flush();
       }
+      if (finishPanDrag(e, cancelled)) return;
       if (finishVelocityBrushDrag(e, cancelled)) return;
       const drag = this.caliperDrag;
       if (!drag) return;
@@ -6468,11 +6848,55 @@ export class SpectraPane {
       const spec = visible[hit.idx];
       uisfx.play('select');
       this.setSelectedIonId(this.selectedIonId === spec.ionId ? null : spec.ionId);
+      this.recordHistorySnapshot();
       this.syncInspector();
       this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
       this.draw();
     });
+
+    // Wheel zoom-to-cursor on Grid spectra panels
+    this.canvas.addEventListener(
+      'wheel',
+      (e) => {
+        if (this.viewMode !== 'spectra' || this.spectraLayoutMode !== 'grid') return;
+        const visible = this.getVisibleSpectra();
+        if (visible.length === 0) return;
+        const rect = this.canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
+        if (!hit) return;
+        const { col, row, layout } = hit;
+        const cellTop = layout.pad.top + row * layout.cellH;
+        if (y - cellTop <= 24) return;
+        e.preventDefault();
+        const plotX = layout.pad.left + col * layout.cellW + 11;
+        const plotW = Math.max(1, layout.cellW - 22);
+        const localFrac = Math.max(0, Math.min(1, (x - plotX) / plotW));
+        const vWin = store.get().spectraControls.velWindow;
+        const [curMin, curMax] = this.getVelocityViewRange(vWin);
+        const anchorVel = curMin + localFrac * (curMax - curMin);
+        const zoomFactor = e.deltaY > 0 ? 1.18 : 1 / 1.18;
+        const [nextMin, nextMax] = zoomVelocityWindow(curMin, curMax, vWin, anchorVel, zoomFactor);
+        this.viewVelRange = isSpectraViewZoomed({
+          velMinKms: nextMin,
+          velMaxKms: nextMax,
+          velWindowKms: vWin,
+        })
+          ? [nextMin, nextMax]
+          : null;
+        this.hoverVel = Math.max(nextMin, Math.min(nextMax, anchorVel));
+        setElementCursor(
+          this.canvas,
+          resolveSpectraCursor({ canPan: this.isVelocityZoomed(vWin), inPlot: true }),
+        );
+        this.syncHistoryButtons();
+        this.scheduleWheelHistoryCommit();
+        this.draw();
+      },
+      { passive: false },
+    );
 
     // Double-click any ion subplot (or clear active caliper in Stack mode)
     this.canvas.addEventListener('dblclick', (e) => {
@@ -6523,6 +6947,36 @@ export class SpectraPane {
       const y = e.clientY - rect.top;
       const visible = this.getVisibleSpectra();
       if (visible.length === 0) return;
+
+      // Active pan drag on zoomed Grid spectrum plots
+      if (
+        this.panDrag &&
+        (this.panDrag.pointerId === e.pointerId ||
+          this.panDrag.pointerId === 0 ||
+          e.pointerId === 0)
+      ) {
+        const dx = e.clientX - this.panDrag.startX;
+        if (!this.panDrag.dragging && Math.abs(dx) >= 3) {
+          this.panDrag.dragging = true;
+        }
+        if (this.panDrag.dragging) {
+          const vWin = store.get().spectraControls.velWindow;
+          const span = this.panDrag.startMax - this.panDrag.startMin;
+          const deltaVel = -(dx / Math.max(1, this.panDrag.plotW)) * span;
+          const [nextMin, nextMax] = panVelocityWindow(
+            this.panDrag.startMin,
+            this.panDrag.startMax,
+            vWin,
+            deltaVel,
+          );
+          this.viewVelRange = [nextMin, nextMax];
+          setElementCursor(this.canvas, resolveSpectraCursor({ panning: true }));
+          lockGlobalCursor('grabbing');
+          this.syncHistoryButtons();
+          this.draw();
+        }
+        return;
+      }
 
       // Active Shift+Drag bidirectional velocity brush
       if (
@@ -6700,13 +7154,18 @@ export class SpectraPane {
         const { idx, col, row, layout } = hit;
         const cellTop = layout.pad.top + row * layout.cellH;
         const inHeader = y - cellTop <= 24;
+        const vWin = store.get().spectraControls.velWindow;
+        const [vMin, vMax] = this.getVelocityViewRange(vWin);
+        const canPan = this.isVelocityZoomed(vWin);
         setElementCursor(
           this.canvas,
-          resolveSpectraCursor({ hoveringMarker: inHeader, inPlot: !inHeader }),
+          resolveSpectraCursor({ hoveringMarker: inHeader, canPan, inPlot: !inHeader }),
         );
-        const localX = (x - layout.pad.left - col * layout.cellW - 8) / Math.max(1, layout.cellW - 16);
-        const vWin = store.get().spectraControls.velWindow;
-        this.hoverVel = Math.max(-vWin, Math.min(vWin, (localX * 2 - 1) * vWin));
+        const localX = Math.max(
+          0,
+          Math.min(1, (x - layout.pad.left - col * layout.cellW - 11) / Math.max(1, layout.cellW - 22)),
+        );
+        this.hoverVel = Math.max(vMin, Math.min(vMax, vMin + localX * (vMax - vMin)));
         this.hoverIonIdx = idx;
 
         const spec = visible[idx];
@@ -6858,10 +7317,24 @@ export class SpectraPane {
 
   private buildLocalSurveyHostedMeta(entry: HostedSightlineEntry, idx: number): HostedSightlineMeta {
     const entries = this.localSurveyEntries;
+    const st = store.get();
+    const isLocal =
+      st.engineMode === 'rust-local' ||
+      Boolean(st.activeObject.hdf5Path) ||
+      st.activeObject.id.startsWith('native-');
     const elapsedTxt =
       this.localSurveyElapsedMs !== null
         ? `${(this.localSurveyElapsedMs / 1000).toFixed(2)}s`
         : 'live';
+    const customCount = entries.filter((e) => e.source === CUSTOM_RAY_SOURCE).length;
+    const provenanceLabel =
+      entry.source === CUSTOM_RAY_SOURCE
+        ? isLocal
+          ? customRayProvenanceLabel(customCount)
+          : customCount > 1
+            ? `${HOSTED_OPTION_B_PROVENANCE} custom ray (${customCount} rays this session)`
+            : `${HOSTED_OPTION_B_PROVENANCE} custom ray`
+        : `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`;
     return {
       sid: entry.id,
       bKpc: Number.isFinite(entry.b_kpc) ? entry.b_kpc : 0,
@@ -6874,11 +7347,8 @@ export class SpectraPane {
       sightlineIndex: Math.max(0, idx),
       entryIds: entries.map((e) => e.id),
       entries,
-      provenanceLabel:
-        entry.source === CUSTOM_RAY_SOURCE
-          ? customRayProvenanceLabel(entries.filter((e) => e.source === CUSTOM_RAY_SOURCE).length)
-          : `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`,
-      cacheStatus: 'LOCAL-SURVEY',
+      provenanceLabel,
+      cacheStatus: !isLocal && entry.source === CUSTOM_RAY_SOURCE ? 'HOSTED-OPTION-B' : 'LOCAL-SURVEY',
       componentsByIonId: {},
     };
   }
@@ -7075,10 +7545,17 @@ export class SpectraPane {
       this.activeHosted !== null;
     const isHostedActive =
       !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
+    const isHostedOptionBActive =
+      !isExternalSalsaOnly &&
+      !isLocal &&
+      this.lastSource === 'rust-local' &&
+      !this.lastServerSynthetic &&
+      this.lastServerSource === 'hosted_option_b';
     const salsaProv =
       isExternalSalsaOnly && this.externalSalsaPayload && this.tngClientMod
         ? this.tngClientMod.buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
         : null;
+    const useActiveHostedB = (hasLocalSurvey || isHostedOptionBActive) && this.activeHosted !== null;
     const display = resolveSpectraProvenanceDisplay({
       salsaProv,
       hasSpectra: this.spectra.length > 0,
@@ -7096,8 +7573,8 @@ export class SpectraPane {
       activeHosted: this.activeHosted,
       localSurveyCount: this.localSurveyEntries.length,
       spectraCount: this.spectra.length,
-      physB: hasLocalSurvey && this.activeHosted ? this.activeHosted.bKpc : physB,
-      unit: hasLocalSurvey ? 'kpc' : bounds.unit,
+      physB: useActiveHostedB && this.activeHosted ? this.activeHosted.bKpc : physB,
+      unit: useActiveHostedB ? 'kpc' : bounds.unit,
     });
     const badgeText = display.badgeText;
 
@@ -7141,7 +7618,10 @@ export class SpectraPane {
       const dAMpc = computeAngularDiameterDistanceMpc(zCosmo, physSettings.cosmologyPreset);
       const kpcPerArcsec = computeKpcPerArcsec(zCosmo, physSettings.cosmologyPreset);
       const rVirScale = computeVirialRadiusScale(physSettings.cosmologyPreset, zCosmo);
-      const bKpcVal = (isHostedActive || hasLocalSurvey) && this.activeHosted ? this.activeHosted.bKpc : physB;
+      const bKpcVal =
+        (isHostedActive || hasLocalSurvey || isHostedOptionBActive) && this.activeHosted
+          ? this.activeHosted.bKpc
+          : physB;
       const thetaArcsec = kpcPerArcsec > 0 ? bKpcVal / kpcPerArcsec : 0;
       this.provenanceDetailEl.dataset.ionizationModel = activeModel;
       this.provenanceDetailEl.dataset.cosmologyPreset = physSettings.cosmologyPreset;
@@ -7160,7 +7640,7 @@ export class SpectraPane {
     }
 
     const activeBText =
-      (isHostedActive || hasLocalSurvey) && this.activeHosted
+      (isHostedActive || hasLocalSurvey || isHostedOptionBActive) && this.activeHosted
         ? this.formatHostedImpact(this.activeHosted.bKpc, state, false)
         : formatPhysicalLength(physB, bounds.unit, false);
 
@@ -7508,6 +7988,7 @@ export class SpectraPane {
       clearTimeout(this.castDebounceTimer);
       this.castDebounceTimer = null;
     }
+    this.clearWheelHistoryTimer();
     if (this.pendingFrame) {
       cancelAnimationFrame(this.pendingFrame);
       this.pendingFrame = 0;
@@ -7829,6 +8310,15 @@ export class SpectraPane {
 
     const st = store.get();
     const sentLsfKey = this.buildLsfKey(st);
+    const isLocalObj =
+      st.engineMode === 'rust-local' ||
+      Boolean(st.activeObject.hdf5Path) ||
+      st.activeObject.id.startsWith('native-');
+    const loadingLabel =
+      !isLocalObj && store.isCustomRayActive() ? 'Raycasting Option B (HF)…' : 'Computing…';
+    if (this.computingPillTextEl) {
+      this.computingPillTextEl.textContent = loadingLabel;
+    }
     // Stale-while-loading zero-flash continuity: keep prior plot visible & interactive with hairline + shimmer pill
     this.setStaleLoadingUi(true);
     if (this.retryBarEl) {
@@ -8195,6 +8685,8 @@ export class SpectraPane {
     if (this.hoverVel === null && this.hoverIonIdx === null) return;
     const { cols, pad, cellW, cellH } = this.computeGridLayout(w, h, visible.length);
     const vWin = st.spectraControls.velWindow;
+    const [vMin, vMax] = this.getVelocityViewRange(vWin);
+    const vSpan = Math.max(1e-6, vMax - vMin);
 
     ctx.save();
     for (let idx = 0; idx < visible.length; idx++) {
@@ -8215,13 +8707,13 @@ export class SpectraPane {
         ctx.stroke();
       }
 
-      if (this.hoverVel !== null) {
+      if (this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
         const plotX = x0 + 7;
         const plotY = y0 + 24;
         const plotW = pw - 14;
         const plotH = ph - 30;
         if (plotW <= 4 || plotH <= 4) continue;
-        const hx = plotX + ((this.hoverVel + vWin) / (2 * vWin)) * plotW;
+        const hx = plotX + ((this.hoverVel - vMin) / vSpan) * plotW;
         ctx.strokeStyle = pal.accentBorder;
         ctx.lineWidth = 1;
         ctx.setLineDash([2, 2]);
@@ -8370,6 +8862,9 @@ export class SpectraPane {
 
     const { cols, rows, pad, cellW, cellH } = this.computeGridLayout(w, h, visible.length);
     const vWin = c.velWindow;
+    const [vMin, vMax] = this.getVelocityViewRange(vWin);
+    const vSpan = Math.max(1e-6, vMax - vMin);
+    const isSubZoomed = this.isVelocityZoomed(vWin);
 
     const bandColor = (band: SpectralBand): string =>
       band === 'UV' ? pal.bandUV : band === 'EUV' ? pal.bandEUV : pal.bandXray;
@@ -8413,7 +8908,7 @@ export class SpectraPane {
       const plotH = ph - 30;
       if (plotW <= 4 || plotH <= 4) continue;
 
-      const mapX = (v: number) => plotX + ((v + vWin) / (2 * vWin)) * plotW;
+      const mapX = (v: number) => plotX + ((v - vMin) / vSpan) * plotW;
       const mapY = (f: number) => plotY + (1 - Math.max(-0.08, Math.min(1.18, f)) / 1.18) * plotH;
 
       // Continuum (F=1.0) & Zero-velocity (v=0) reference lines
@@ -8427,9 +8922,18 @@ export class SpectraPane {
       ctx.lineTo(plotX + plotW, y1);
       ctx.moveTo(plotX, y0Line);
       ctx.lineTo(plotX + plotW, y0Line);
-      ctx.moveTo(xZero, plotY);
-      ctx.lineTo(xZero, plotY + plotH);
+      if (0 >= vMin && 0 <= vMax) {
+        ctx.moveTo(xZero, plotY);
+        ctx.lineTo(xZero, plotY + plotH);
+      }
       ctx.stroke();
+
+      if (isSubZoomed) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(plotX, plotY, plotW, plotH);
+        ctx.clip();
+      }
 
       // Active GlueViz bidirectional velocity-window brush band [v_min, v_max]
       const selState = selectionStore.get();
@@ -8708,7 +9212,7 @@ export class SpectraPane {
         ctx.lineWidth = isSelected ? 1.35 : 1.0;
         for (let ci = 0; ci < spec.components.length; ci++) {
           const comp = spec.components[ci];
-          if (comp.vCenter < -vWin || comp.vCenter > vWin) continue;
+          if (comp.vCenter < vMin || comp.vCenter > vMax) continue;
           const cx = mapX(comp.vCenter);
           const isLim = Boolean(detailComps?.[ci]?.isLowerLimit);
           ctx.beginPath();
@@ -8719,6 +9223,10 @@ export class SpectraPane {
           ctx.stroke();
         }
         ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      if (isSubZoomed) {
         ctx.restore();
       }
 
@@ -8837,15 +9345,19 @@ export class SpectraPane {
       // Bottom row velocity ticks (de-overlapped for narrow cells)
       if (row === rows - 1) {
         const vf = this.getVelocityFrameInfo();
-        const vWinDisp = Math.round(vWin * vf.scale);
+        const vLoDisp = Math.round(vMin * vf.scale);
+        const vMidDisp = Math.round(0.5 * (vMin + vMax) * vf.scale);
+        const vHiDisp = Math.round(vMax * vf.scale);
+        const fmtTick = (val: number) => (val < 0 ? `\u2212${Math.abs(val)}` : val > 0 ? `+${val}` : '0');
         ctx.font = `500 11.5px ${UI_FONT}`;
         ctx.fillStyle = pal.textSecondary;
         const tickY = y0 + ph + 17;
         ctx.textAlign = 'left';
-        ctx.fillText(`\u2212${vWinDisp}`, plotX, tickY);
-        drawMathText(ctx, plotW >= 132 ? '0 km s^-1' : '0', xZero, tickY, { align: 'center' });
+        ctx.fillText(fmtTick(vLoDisp), plotX, tickY);
+        const midLabel = plotW >= 132 ? `${fmtTick(vMidDisp)} km s^-1` : fmtTick(vMidDisp);
+        drawMathText(ctx, midLabel, plotX + plotW * 0.5, tickY, { align: 'center' });
         ctx.textAlign = 'right';
-        ctx.fillText(`+${vWinDisp}`, plotX + plotW, tickY);
+        ctx.fillText(fmtTick(vHiDisp), plotX + plotW, tickY);
       }
     }
   }
@@ -8995,6 +9507,7 @@ export class SpectraPane {
       clearTimeout(this.castDebounceTimer);
       this.castDebounceTimer = null;
     }
+    this.clearWheelHistoryTimer();
     if (this.sfMouseMoveRafId !== null) {
       cancelAnimationFrame(this.sfMouseMoveRafId);
       this.sfMouseMoveRafId = null;
