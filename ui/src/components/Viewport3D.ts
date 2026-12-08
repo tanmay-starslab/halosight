@@ -631,13 +631,14 @@ function ensureCameraPresetStyles(): void {
 }
 .cgs-cam-history-row {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 2px;
   width: 100%;
 }
 .cgs-cam-history-btn {
-  flex: 1 1 0;
-  min-width: 0;
+  width: 100%;
+  min-width: 24px;
   height: 24px;
   font-size: 12px;
   line-height: 1;
