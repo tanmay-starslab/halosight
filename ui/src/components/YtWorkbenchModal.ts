@@ -18,6 +18,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export const YT_PLOT_MODES = [
   'slice',
   'projection',
@@ -561,6 +562,7 @@ function ensureYtWorkbenchStyles(): void {
     .ytwb-header-actions { display: flex; align-items: center; gap: 8px; }
     .ytwb-btn {
       appearance: none; cursor: pointer;
+      min-height: 24px; min-width: 24px;
       padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
       border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.24));
       background: var(--bg-surface, #1e293b); color: var(--text-primary, #f1f5f9);
@@ -581,6 +583,7 @@ function ensureYtWorkbenchStyles(): void {
     }
     .ytwb-tab {
       appearance: none; cursor: pointer;
+      min-height: 24px; min-width: 24px;
       padding: 7px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
       border: 1px solid transparent; background: transparent;
       color: var(--text-secondary, #cbd5e1); white-space: nowrap;
@@ -642,6 +645,7 @@ function ensureYtWorkbenchStyles(): void {
     }
     .ytwb-browser-item {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      min-height: 24px;
       padding: 6px 8px; border-radius: 6px; cursor: pointer;
       border: 1px solid transparent; background: transparent;
       color: var(--text-primary, #f1f5f9); text-align: left; font-size: 12.5px;
@@ -746,6 +750,9 @@ export class YtWorkbenchModal {
   private loadedDataset: YtDatasetMetadata | null = null;
   private requestState: YtExecuteRequest = defaultYtExecuteRequest();
   private lastResult: YtExecuteResponse | null = null;
+  private browseError: string | null = null;
+  private statusError: string | null = null;
+  private loadError: string | null = null;
 
   private statusAbort: AbortController | null = null;
   private browseAbort: AbortController | null = null;
@@ -853,26 +860,26 @@ export class YtWorkbenchModal {
             <span class="ytwb-pill" data-slot="dataset-pill">No dataset loaded</span>
           </div>
           <div class="ytwb-header-actions">
-            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="refresh-status" data-tooltip="Re-probe local Python yt and unyt packages">Refresh Status</button>
-            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="popout" data-tooltip="Open Native yt Workbench in a dedicated pop-out view">Pop Out</button>
-            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="close" aria-label="Close Native yt Workbench" data-tooltip="Close dialog (Esc)">Close</button>
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="refresh-status" data-cursor="pointer" data-tooltip="Re-probe local Python yt and unyt packages">Refresh Status</button>
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="popout" data-cursor="pointer" data-tooltip="Open Native yt Workbench in a dedicated pop-out view">Pop Out</button>
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="close" data-cursor="pointer" aria-label="Close Native yt Workbench" data-tooltip="Close dialog (Esc)">Close</button>
           </div>
         </div>
 
         <div class="ytwb-banner" data-slot="missing-yt-banner" role="status">
           <span data-slot="missing-yt-msg">yt and unyt were not detected in the active Python environment. Install the managed <code class="ytwb-mono">cgm</code> environment or run <code class="ytwb-mono">pip install yt unyt</code>.</span>
           <div class="ytwb-row">
-            <button type="button" class="ytwb-btn ytwb-btn-sm ytwb-btn-primary" data-action="install-cgm-env" data-tooltip="Install the isolated uv-managed cgm toolkit environment (yt + unyt)">Install Managed cgm Env</button>
-            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-install" data-tooltip="Copy pip install command">Copy Install Command</button>
+            <button type="button" class="ytwb-btn ytwb-btn-sm ytwb-btn-primary" data-action="install-cgm-env" data-cursor="pointer" data-tooltip="Install the isolated uv-managed cgm toolkit environment (yt + unyt)">Install Managed cgm Env</button>
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-install" data-cursor="pointer" data-tooltip="Copy pip install command">Copy Install Command</button>
           </div>
         </div>
 
         <div class="ytwb-tabs" role="tablist" aria-label="yt Workbench workflow steps">
-          <button type="button" class="ytwb-tab active" role="tab" id="ytwb-tab-dataset" data-tab="dataset" aria-selected="true" aria-controls="ytwb-panel-dataset" tabindex="0" data-tooltip="Browse local simulation outputs and open with yt.load()">1. Dataset Browser</button>
-          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-container" data-tab="container" aria-selected="false" aria-controls="ytwb-panel-container" tabindex="-1" data-tooltip="Build declarative yt data containers, cut_region filters, and boolean regions">2. Container Builder</button>
-          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-derived" data-tab="derived" aria-selected="false" aria-controls="ytwb-panel-derived" tabindex="-1" data-tooltip="Define AST-whitelisted unyt-validated derived fields">3. Derived Fields</button>
-          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-plot" data-tab="plot" aria-selected="false" aria-controls="ytwb-panel-plot" tabindex="-1" data-tooltip="Render Slice, Projection, 1D Profile, 2D Phase, Particle, or Volume Stats with live hover readout">4. Plot Canvas</button>
-          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-export" data-tab="export" aria-selected="false" aria-controls="ytwb-panel-export" tabindex="-1" data-tooltip="Inspect and export reproducible PEP 8 import yt scripts and Jupyter notebooks">5. Script Export</button>
+          <button type="button" class="ytwb-tab active" role="tab" id="ytwb-tab-dataset" data-tab="dataset" data-cursor="pointer" aria-selected="true" aria-controls="ytwb-panel-dataset" tabindex="0" data-tooltip="Browse local simulation outputs and open with yt.load()">1. Dataset Browser</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-container" data-tab="container" data-cursor="pointer" aria-selected="false" aria-controls="ytwb-panel-container" tabindex="-1" data-tooltip="Build declarative yt data containers, cut_region filters, and boolean regions">2. Container Builder</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-derived" data-tab="derived" data-cursor="pointer" aria-selected="false" aria-controls="ytwb-panel-derived" tabindex="-1" data-tooltip="Define AST-whitelisted unyt-validated derived fields">3. Derived Fields</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-plot" data-tab="plot" data-cursor="pointer" aria-selected="false" aria-controls="ytwb-panel-plot" tabindex="-1" data-tooltip="Render Slice, Projection, 1D Profile, 2D Phase, Particle, or Volume Stats with live hover readout">4. Plot Canvas</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-export" data-tab="export" data-cursor="pointer" aria-selected="false" aria-controls="ytwb-panel-export" tabindex="-1" data-tooltip="Inspect and export reproducible PEP 8 import yt scripts and Jupyter notebooks">5. Script Export</button>
         </div>
 
         <div class="ytwb-body">
@@ -885,10 +892,10 @@ export class YtWorkbenchModal {
                 <h3>Local Simulation Dataset Browser</h3>
                 <div class="ytwb-row">
                   <input type="text" class="ytwb-input ytwb-mono" data-input="dataset-path" placeholder="/path/to/DD0010/DD0010 or snap_099.0.hdf5" aria-label="Local dataset path" />
-                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="load-dataset" data-tooltip="Call yt.load() on the confined local path">Load Dataset</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="load-dataset" data-cursor="pointer" data-tooltip="Call yt.load() on the confined local path">Load Dataset</button>
                 </div>
                 <div class="ytwb-row">
-                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="browse-up" data-tooltip="Navigate to parent directory">Up Directory</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="browse-up" data-cursor="pointer" data-tooltip="Navigate to parent directory">Up Directory</button>
                   <span class="ytwb-mono" data-slot="browse-cwd" style="font-size:11.5px;color:var(--text-muted,#94a3b8);"></span>
                 </div>
                 <div class="ytwb-browser-list" data-slot="browse-list" aria-label="Directory entries"></div>
@@ -917,7 +924,7 @@ export class YtWorkbenchModal {
                 <h3>Declarative Data Container Builder</h3>
                 <div class="ytwb-row">
                   <label class="ytwb-field-label">Container Kind
-                    <select class="ytwb-select" data-input="container-kind">
+                    <select class="ytwb-select" data-input="container-kind" data-cursor="pointer">
                       ${YT_CONTAINER_KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}
                     </select>
                   </label>
@@ -930,7 +937,7 @@ export class YtWorkbenchModal {
                 </div>
                 <div class="ytwb-row" data-slot="center-wrap" style="display:none;">
                   <label class="ytwb-field-label">Center
-                    <select class="ytwb-select" data-input="container-center-mode">
+                    <select class="ytwb-select" data-input="container-center-mode" data-cursor="pointer">
                       <option value="c">Domain Center (c)</option>
                       <option value="max">Density Peak (max)</option>
                       <option value="min">Density Min (min)</option>
@@ -997,7 +1004,7 @@ export class YtWorkbenchModal {
                 </div>
                 <div class="ytwb-row" data-slot="ortho-ray-wrap" style="display:none;">
                   <label class="ytwb-field-label">Ray Axis
-                    <select class="ytwb-select" data-input="ortho-axis">
+                    <select class="ytwb-select" data-input="ortho-axis" data-cursor="pointer">
                       <option value="x">x</option>
                       <option value="y">y</option>
                       <option value="z">z</option>
@@ -1012,14 +1019,14 @@ export class YtWorkbenchModal {
                 </div>
                 <div class="ytwb-row" data-slot="boolean-wrap" style="display:none;">
                   <label class="ytwb-field-label">Boolean Operation
-                    <select class="ytwb-select" data-input="boolean-op">
+                    <select class="ytwb-select" data-input="boolean-op" data-cursor="pointer">
                       <option value="AND">AND (Intersection)</option>
                       <option value="OR">OR (Union)</option>
                       <option value="NOT">NOT (Complement / Difference)</option>
                     </select>
                   </label>
                   <label class="ytwb-field-label">Child A
-                    <select class="ytwb-select" data-input="boolean-child-a">
+                    <select class="ytwb-select" data-input="boolean-child-a" data-cursor="pointer">
                       <option value="sphere" selected>sphere</option>
                       <option value="box">box</option>
                       <option value="disk">disk</option>
@@ -1027,7 +1034,7 @@ export class YtWorkbenchModal {
                     </select>
                   </label>
                   <label class="ytwb-field-label">Child B
-                    <select class="ytwb-select" data-input="boolean-child-b">
+                    <select class="ytwb-select" data-input="boolean-child-b" data-cursor="pointer">
                       <option value="box" selected>box</option>
                       <option value="sphere">sphere</option>
                       <option value="disk">disk</option>
@@ -1039,11 +1046,11 @@ export class YtWorkbenchModal {
                   <div class="ytwb-row" style="justify-content:space-between;">
                     <h3>cut_region Predicates</h3>
                     <div class="ytwb-row">
-                      <select class="ytwb-select" data-input="cut-combinator" aria-label="Cut region predicate combinator" style="width:auto;">
+                      <select class="ytwb-select" data-input="cut-combinator" aria-label="Cut region predicate combinator" data-cursor="pointer" style="width:auto;">
                         <option value="and">Match ALL (AND)</option>
                         <option value="or">Match ANY (OR)</option>
                       </select>
-                      <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="add-condition" data-tooltip="Add a validated cut_region comparison condition">Add Condition</button>
+                      <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="add-condition" data-cursor="pointer" data-tooltip="Add a validated cut_region comparison condition">Add Condition</button>
                     </div>
                   </div>
                   <div data-slot="cut-conditions-list" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -1064,7 +1071,7 @@ export class YtWorkbenchModal {
                 <h3>AST-Whitelisted Derived Field Editor</h3>
                 <div class="ytwb-row">
                   <label class="ytwb-field-label">Astrophysics Preset
-                    <select class="ytwb-select" data-input="df-preset">
+                    <select class="ytwb-select" data-input="df-preset" data-cursor="pointer">
                       <option value="">Custom formula</option>
                       ${YT_DERIVED_FIELD_PRESETS.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join('')}
                     </select>
@@ -1085,7 +1092,7 @@ export class YtWorkbenchModal {
                   <input type="text" class="ytwb-input ytwb-mono" data-input="df-aliases" value='{"rho":["gas","density"],"T":["gas","temperature"]}' />
                 </label>
                 <div class="ytwb-row">
-                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="add-derived-field" data-tooltip="Queue this derived field for unyt validation and yt execution">Add Derived Field</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="add-derived-field" data-cursor="pointer" data-tooltip="Queue this derived field for unyt validation and yt execution">Add Derived Field</button>
                 </div>
               </div>
 
@@ -1103,7 +1110,7 @@ export class YtWorkbenchModal {
             <div class="ytwb-card">
               <div class="ytwb-row">
                 <label class="ytwb-field-label">Plot Mode
-                  <select class="ytwb-select" data-input="plot-mode">
+                  <select class="ytwb-select" data-input="plot-mode" data-cursor="pointer">
                     <option value="slice">Slice Plot</option>
                     <option value="projection">Projection Plot</option>
                     <option value="profile_1d">1D Profile</option>
@@ -1119,21 +1126,21 @@ export class YtWorkbenchModal {
                   <input type="text" class="ytwb-input ytwb-mono" data-input="plot-fname" value="density" />
                 </label>
                 <label class="ytwb-field-label">Axis
-                  <select class="ytwb-select" data-input="plot-axis">
+                  <select class="ytwb-select" data-input="plot-axis" data-cursor="pointer">
                     <option value="z">z</option>
                     <option value="x">x</option>
                     <option value="y">y</option>
                   </select>
                 </label>
                 <label class="ytwb-field-label">Projection Method
-                  <select class="ytwb-select" data-input="plot-method">
+                  <select class="ytwb-select" data-input="plot-method" data-cursor="pointer">
                     <option value="integrate">integrate</option>
                     <option value="mip">mip (Maximum Intensity)</option>
                     <option value="sum">sum</option>
                   </select>
                 </label>
                 <label class="ytwb-field-label">Colormap
-                  <select class="ytwb-select" data-input="plot-cmap">
+                  <select class="ytwb-select" data-input="plot-cmap" data-cursor="pointer">
                     ${YT_COLORMAPS.map((c) => `<option value="${c}">${c}</option>`).join('')}
                   </select>
                 </label>
@@ -1155,12 +1162,12 @@ export class YtWorkbenchModal {
                 <label class="ytwb-field-label">Particle Type
                   <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-ptype" value="all" />
                 </label>
-                <label class="ytwb-field-label" style="flex-direction:row;align-items:center;gap:6px;align-self:flex-end;">
-                  <input type="checkbox" data-input="plot-logscale" checked />
+                <label class="ytwb-field-label" data-cursor="pointer" style="flex-direction:row;align-items:center;gap:6px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-logscale" data-cursor="pointer" checked />
                   <span>Log Scale</span>
                 </label>
                 <div style="align-self:flex-end;">
-                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="execute-yt" data-tooltip="Execute declarative container, derived fields, and plot in persistent yt worker">Execute in yt</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="execute-yt" data-cursor="pointer" data-tooltip="Execute declarative container, derived fields, and plot in persistent yt worker">Execute in yt</button>
                 </div>
               </div>
               <div class="ytwb-row">
@@ -1171,7 +1178,7 @@ export class YtWorkbenchModal {
                   </span>
                 </label>
                 <label class="ytwb-field-label">Plot Center
-                  <select class="ytwb-select" data-input="plot-center-mode">
+                  <select class="ytwb-select" data-input="plot-center-mode" data-cursor="pointer">
                     <option value="domain">Domain Center</option>
                     <option value="max">Density Peak</option>
                     <option value="min">Density Min</option>
@@ -1184,17 +1191,17 @@ export class YtWorkbenchModal {
                   <input type="number" step="any" class="ytwb-input" style="width:65px" data-input="plot-cz" value="0.5" aria-label="Plot center Z" />
                   <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-center-units" value="code_length" aria-label="Plot center units" />
                 </span>
-                <label class="ytwb-row" style="font-size:12px;align-self:flex-end;">
-                  <input type="checkbox" data-input="plot-x-log" checked /> X Log
+                <label class="ytwb-row" data-cursor="pointer" style="font-size:12px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-x-log" data-cursor="pointer" checked /> X Log
                 </label>
-                <label class="ytwb-row" style="font-size:12px;align-self:flex-end;">
-                  <input type="checkbox" data-input="plot-y-log" checked /> Y Log
+                <label class="ytwb-row" data-cursor="pointer" style="font-size:12px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-y-log" data-cursor="pointer" checked /> Y Log
                 </label>
               </div>
             </div>
 
             <div class="ytwb-canvas-wrap" data-slot="canvas-wrap">
-              <canvas role="img" class="ytwb-canvas" data-slot="plot-canvas" width="560" height="460" aria-label="Interactive yt plot canvas"></canvas>
+              <canvas role="img" class="ytwb-canvas" data-slot="plot-canvas" data-cursor="crosshair" width="560" height="460" aria-label="Interactive yt plot canvas"></canvas>
               <div class="ytwb-hud ytwb-mono" data-slot="hover-hud">Load a dataset and click Execute in yt to render</div>
             </div>
 
@@ -1207,10 +1214,10 @@ export class YtWorkbenchModal {
               <div class="ytwb-row" style="justify-content:space-between;">
                 <h3>Reproducible PEP 8 import yt Script</h3>
                 <div class="ytwb-row">
-                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-script" data-tooltip="Copy Python script to clipboard">Copy Script</button>
-                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="download-py" data-tooltip="Download standalone .py script">Download .py</button>
-                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="download-ipynb" data-tooltip="Download Jupyter Notebook (.ipynb)">Download .ipynb</button>
-                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-bibtex" data-tooltip="Copy Turk et al. (2011) BibTeX citation">Copy BibTeX</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-script" data-cursor="pointer" data-tooltip="Copy Python script to clipboard">Copy Script</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="download-py" data-cursor="pointer" data-tooltip="Download standalone .py script">Download .py</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="download-ipynb" data-cursor="pointer" data-tooltip="Download Jupyter Notebook (.ipynb)">Download .ipynb</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-bibtex" data-cursor="pointer" data-tooltip="Copy Turk et al. (2011) BibTeX citation">Copy BibTeX</button>
                 </div>
               </div>
               <pre class="ytwb-code-pre ytwb-mono" data-slot="script-preview"># Execute a yt workbench query to generate the exact reproducible script.</pre>
@@ -1664,12 +1671,12 @@ export class YtWorkbenchModal {
       row.innerHTML = `
         <input type="text" class="ytwb-input ytwb-mono" style="width:80px" value="${escapeHtml(cond.field[0])}" aria-label="Condition field type" />
         <input type="text" class="ytwb-input ytwb-mono" style="width:120px" value="${escapeHtml(cond.field[1])}" aria-label="Condition field" />
-        <select class="ytwb-select" style="width:72px" aria-label="Comparison operator">
+        <select class="ytwb-select" style="width:72px" data-cursor="pointer" aria-label="Comparison operator">
           ${YT_COMPARISON_OPS.map((o) => `<option value="${o}" ${o === cond.op ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}
         </select>
         <input type="number" step="any" class="ytwb-input" style="width:100px" value="${cond.value}" aria-label="Threshold value" />
         <input type="text" class="ytwb-input ytwb-mono" style="width:80px" value="${escapeHtml(cond.units)}" aria-label="Units" />
-        <button type="button" class="ytwb-btn ytwb-btn-sm" data-tooltip="Remove condition">Remove</button>
+        <button type="button" class="ytwb-btn ytwb-btn-sm" data-cursor="pointer" data-tooltip="Remove condition">Remove</button>
       `;
       const [ftypeIn, fieldIn, opSel, valIn, unitIn, remBtn] = Array.from(row.children) as [
         HTMLInputElement,
@@ -1723,7 +1730,7 @@ export class YtWorkbenchModal {
       card.innerHTML = `
         <div class="ytwb-row" style="justify-content:space-between;">
           <strong class="ytwb-mono">(${escapeHtml(df.ftype)}, ${escapeHtml(df.name)}) [${escapeHtml(df.units)}]</strong>
-          <button type="button" class="ytwb-btn ytwb-btn-sm" data-tooltip="Remove derived field">Remove</button>
+          <button type="button" class="ytwb-btn ytwb-btn-sm" data-cursor="pointer" data-tooltip="Remove derived field">Remove</button>
         </div>
         <div class="ytwb-mono" style="margin-top:4px;color:var(--text-secondary,#cbd5e1);">${escapeHtml(df.formula)}</div>
       `;
@@ -1742,11 +1749,79 @@ export class YtWorkbenchModal {
     }
   }
 
+  private renderColdSkeletons(scope: 'status' | 'browse' | 'load'): void {
+    if (scope === 'status') {
+      if (this.statusError) return;
+      const frontendsEl = this.q<HTMLDivElement>('[data-slot="frontends-list"]');
+      if (frontendsEl) {
+        frontendsEl.innerHTML = renderSkeletonLines({
+          label: 'Probing yt and unyt simulation frontends',
+          widths: [74, 56],
+          compact: true,
+        });
+      }
+    } else if (scope === 'browse') {
+      if (this.browseError) return;
+      const listEl = this.q<HTMLDivElement>('[data-slot="browse-list"]');
+      if (listEl) {
+        listEl.innerHTML = renderSkeletonCardStack({
+          label: 'Browsing local simulation datasets',
+          cards: [
+            { titleWidth: 52, lineWidths: [80], compact: true },
+            { titleWidth: 44, lineWidths: [72], compact: true },
+            { titleWidth: 60, lineWidths: [68], compact: true },
+          ],
+        });
+      }
+    } else if (scope === 'load') {
+      if (this.loadError) return;
+      const metaEl = this.q<HTMLDivElement>('[data-slot="dataset-meta"]');
+      if (metaEl) {
+        metaEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+          label: 'Inspecting yt dataset metadata',
+          cards: [
+            { titleWidth: 44, lineWidths: [78, 60], compact: true },
+          ],
+        })}</div>`;
+      }
+    }
+  }
+
+  private clearColdSkeletonsOnError(scope: 'status' | 'browse' | 'load'): void {
+    if (scope === 'status') {
+      const frontendsEl = this.q<HTMLDivElement>('[data-slot="frontends-list"]');
+      if (frontendsEl && frontendsEl.querySelector('.cgs-skeleton-stack')) {
+        frontendsEl.innerHTML = '';
+      }
+    } else if (scope === 'browse') {
+      const listEl = this.q<HTMLDivElement>('[data-slot="browse-list"]');
+      if (listEl && listEl.querySelector('.cgs-skeleton-stack')) {
+        listEl.innerHTML =
+          '<div style="padding:8px;font-size:12px;color:var(--text-muted,#94a3b8);">Directory listing unavailable. Enter a confined dataset path above.</div>';
+      }
+    } else if (scope === 'load') {
+      const metaEl = this.q<HTMLDivElement>('[data-slot="dataset-meta"]');
+      if (metaEl && metaEl.querySelector('.cgs-skeleton-stack')) {
+        metaEl.innerHTML = `
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Frontend</div><div class="ytwb-kv-v">Not loaded</div></div>
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Redshift / Time</div><div class="ytwb-kv-v">Not loaded</div></div>
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Domain Edges</div><div class="ytwb-kv-v">Not loaded</div></div>
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Fields / Particles</div><div class="ytwb-kv-v">Not loaded</div></div>
+        `;
+      }
+    }
+  }
+
   private async refreshStatus(force = false): Promise<void> {
     this.statusAbort?.abort();
     const ac = new AbortController();
     this.statusAbort = ac;
     const gen = ++this.statusRequestGen;
+
+    this.statusError = null;
+    if (!this.status) {
+      this.renderColdSkeletons('status');
+    }
 
     try {
       const url = `${API_BASE}/api/yt-workbench/status${force ? '?refresh=1' : ''}`;
@@ -1756,9 +1831,14 @@ export class YtWorkbenchModal {
       const data = (await resp.json()) as YtStatusResponse;
       if (gen !== this.statusRequestGen) return;
       this.status = data;
+      this.statusError = null;
       this.renderStatus();
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
+      this.statusError = err instanceof Error ? err.message : String(err);
+      if (!this.status) {
+        this.clearColdSkeletonsOnError('status');
+      }
       const pill = this.q<HTMLSpanElement>('[data-slot="status-pill"]');
       if (pill) {
         pill.textContent = 'yt status probe failed';
@@ -1800,17 +1880,32 @@ export class YtWorkbenchModal {
     const ac = new AbortController();
     this.browseAbort = ac;
     const gen = ++this.browseRequestGen;
+    this.browseError = null;
+    if (!this.browseData) {
+      this.renderColdSkeletons('browse');
+    }
     try {
       const qs = path ? `?path=${encodeURIComponent(path)}` : '';
       const resp = await fetch(`${API_BASE}/api/yt-workbench/browse${qs}`, { signal: ac.signal });
       if (gen !== this.browseRequestGen || !this.isOpenFlag) return;
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        this.browseError = `HTTP ${resp.status}`;
+        if (!this.browseData) {
+          this.clearColdSkeletonsOnError('browse');
+        }
+        return;
+      }
       const data = (await resp.json()) as YtBrowseResponse;
       if (gen !== this.browseRequestGen || !this.isOpenFlag) return;
       this.browseData = data;
+      this.browseError = null;
       this.renderBrowser();
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
+      this.browseError = err instanceof Error ? err.message : String(err);
+      if (!this.browseData) {
+        this.clearColdSkeletonsOnError('browse');
+      }
       // Non-fatal; user can still type confined path manually
     }
   }
@@ -1831,6 +1926,7 @@ export class YtWorkbenchModal {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ytwb-browser-item';
+      btn.setAttribute('data-cursor', 'pointer');
       const badgeHtml = entry.yt_dataset_hint
         ? `<span class="ytwb-badge">${escapeHtml(entry.yt_dataset_hint.badge)}</span>`
         : entry.is_dir
@@ -1885,6 +1981,10 @@ export class YtWorkbenchModal {
     this.loadAbort = ac;
     const gen = ++this.loadRequestGen;
     this.setError(null);
+    this.loadError = null;
+    if (!this.loadedDataset) {
+      this.renderColdSkeletons('load');
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/yt-workbench/load`, {
@@ -1896,18 +1996,27 @@ export class YtWorkbenchModal {
       if (gen !== this.loadRequestGen) return;
       const body = (await resp.json()) as YtDatasetMetadata & { error?: string };
       if (!resp.ok) {
-        this.setError(body.error ?? `Failed to load dataset (HTTP ${resp.status})`);
+        this.loadError = body.error ?? `Failed to load dataset (HTTP ${resp.status})`;
+        if (!this.loadedDataset) {
+          this.clearColdSkeletonsOnError('load');
+        }
+        this.setError(this.loadError);
         return;
       }
       this.clearExecuteResultDisplay();
       this.loadedDataset = body;
+      this.loadError = null;
       this.requestState.dataset_id = body.dataset_id;
       this.requestState.path = path;
       this.renderDatasetMeta();
       this.opts.onNotify?.('yt Dataset Loaded', `${body.basename} (${body.sim_code_label})`);
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
-      this.setError(`Dataset load failed: ${(err as Error).message}`);
+      this.loadError = `Dataset load failed: ${(err as Error).message}`;
+      if (!this.loadedDataset) {
+        this.clearColdSkeletonsOnError('load');
+      }
+      this.setError(this.loadError);
     }
   }
 

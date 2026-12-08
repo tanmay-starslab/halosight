@@ -18,6 +18,7 @@ import {
 } from '../lib/toolkitRealTools';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type HaloxMassDef = '200m' | '200c' | '500c' | 'vir';
 export type HaloxHmfModel = 'tinker08' | 'tinker10';
 export type HaloxConcModel = 'diemer19' | 'dutton14';
@@ -349,6 +350,8 @@ function ensureHaloxStyles(): void {
       color: #f1f5f9;
       border-radius: 8px;
       padding: 6px 11px;
+      min-height: 24px;
+      min-width: 24px;
       font-size: 0.78rem;
       font-weight: 600;
       cursor: pointer;
@@ -550,6 +553,7 @@ export class HaloxToolkitModal {
   private isOpen = false;
   private resizeObservers: ResizeObserver[] = [];
   private activeRequestToken = 0;
+  private solverError: string | null = null;
 
   constructor(options: HaloxToolkitModalOptions = {}) {
     this.onPopOut = options.onPopOut;
@@ -583,17 +587,17 @@ export class HaloxToolkitModal {
           </div></div>
           <div class="halox-header-actions">
             <span class="halox-badge" id="halox-bridge-badge" data-tooltip="Analytical Preview active; probes managed jax env and halox package">Analytical Preview</span>
-            <button type="button" class="halox-btn" id="halox-install-env-btn" style="display:none;" data-tooltip="Install managed jax environment with JAX and halox">Install Managed Env (jax)</button>
-            <button type="button" class="halox-btn" id="halox-run-upstream-btn" style="display:none;" data-tooltip="Execute real upstream halox package in managed jax env">Run Upstream</button>
-            <button type="button" class="halox-btn" id="halox-popout-btn" data-tooltip="Open halox in dedicated Studio workspace">Pop Out</button>
-            <button type="button" class="halox-btn" id="halox-close-btn" data-tooltip="Close halox toolkit">Close</button>
+            <button type="button" class="halox-btn" id="halox-install-env-btn" data-cursor="pointer" style="display:none;" data-tooltip="Install managed jax environment with JAX and halox">Install Managed Env (jax)</button>
+            <button type="button" class="halox-btn" id="halox-run-upstream-btn" data-cursor="pointer" style="display:none;" data-tooltip="Execute real upstream halox package in managed jax env">Run Upstream</button>
+            <button type="button" class="halox-btn" id="halox-popout-btn" data-cursor="pointer" data-tooltip="Open halox in dedicated Studio workspace">Pop Out</button>
+            <button type="button" class="halox-btn" id="halox-close-btn" data-cursor="pointer" data-tooltip="Close halox toolkit">Close</button>
           </div>
         </div>
         <div class="halox-body">
           <div class="halox-controls">
             <div class="halox-field">
               <label for="halox-preset">Cosmology Preset</label>
-              <select id="halox-preset">
+              <select id="halox-preset" data-cursor="pointer">
                 <option value="planck18_z0">Planck 2018 (z = 0, Tinker+08)</option>
                 <option value="cluster_survey_z05">SPT / eROSITA Clusters (z = 0.5, 500c)</option>
                 <option value="highz_jwst_z6">High-z JWST Halos (z = 6.0, 200c)</option>
@@ -630,7 +634,7 @@ export class HaloxToolkitModal {
             <div class="halox-grid-2">
               <div class="halox-field">
                 <label for="halox-mdef">Mass Definition</label>
-                <select id="halox-mdef">
+                <select id="halox-mdef" data-cursor="pointer">
                   <option value="200m">200m (Mean)</option>
                   <option value="200c">200c (Critical)</option>
                   <option value="500c">500c (Cluster)</option>
@@ -639,7 +643,7 @@ export class HaloxToolkitModal {
               </div>
               <div class="halox-field">
                 <label for="halox-hmf-model">HMF Formula</label>
-                <select id="halox-hmf-model">
+                <select id="halox-hmf-model" data-cursor="pointer">
                   <option value="tinker08">Tinker+08</option>
                   <option value="tinker10">Tinker+10</option>
                 </select>
@@ -647,7 +651,7 @@ export class HaloxToolkitModal {
             </div>
             <div class="halox-field">
               <label for="halox-conc-model">Concentration c(M, z)</label>
-              <select id="halox-conc-model">
+              <select id="halox-conc-model" data-cursor="pointer">
                 <option value="diemer19">Diemer &amp; Joyce (2019)</option>
                 <option value="dutton14">Dutton &amp; Maccio (2014)</option>
               </select>
@@ -666,29 +670,30 @@ export class HaloxToolkitModal {
               <label for="halox-nbins">Mass Bins (16 to 128)</label>
               <input id="halox-nbins" type="number" min="16" max="128" step="1" value="64" />
             </div>
-            <label class="halox-check-row">
-              <input id="halox-bao" type="checkbox" checked />
+            <label class="halox-check-row" data-cursor="pointer">
+              <input id="halox-bao" type="checkbox" checked data-cursor="pointer" />
               Include Eisenstein-Hu BAO Wiggles
             </label>
             <div class="halox-field">
               <label for="halox-upload-input">User HMF / Power Spectrum Data</label>
               <input id="halox-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="halox-btn" id="halox-upload-btn" style="flex:1;" data-tooltip="Upload CSV, TSV, JSON, FITS, or HDF5 halo mass function or P(k) measurements">Upload CSV / FITS / JSON / HDF5</button>
-                <button type="button" class="halox-btn" id="halox-upload-clear" style="display:none;" data-tooltip="Clear uploaded dataset">Clear</button>
+                <button type="button" class="halox-btn" id="halox-upload-btn" data-cursor="pointer" style="flex:1;" data-tooltip="Upload CSV, TSV, JSON, FITS, or HDF5 halo mass function or P(k) measurements">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="halox-btn" id="halox-upload-clear" data-cursor="pointer" style="display:none;" data-tooltip="Clear uploaded dataset">Clear</button>
               </div>
               <span id="halox-upload-status" style="font-size:0.72rem;color:var(--text-secondary, #cbd5e1);">No user dataset loaded</span>
             </div>
-            <button type="button" class="halox-btn halox-btn-primary" id="halox-run-btn" data-tooltip="Compute HMF, bias, concentration, and autodiff sensitivities">Run halox Solver</button>
+            <button type="button" class="halox-btn halox-btn-primary" id="halox-run-btn" data-cursor="pointer" data-tooltip="Compute HMF, bias, concentration, and autodiff sensitivities">Run halox Solver</button>
             <div class="halox-export-row">
-              <button type="button" class="halox-btn" id="halox-csv-btn" data-tooltip="Download mass table as CSV">CSV</button>
-              <button type="button" class="halox-btn" id="halox-json-btn" data-tooltip="Download full JSON result">JSON</button>
-              <button type="button" class="halox-btn" id="halox-py-btn" data-tooltip="Download reproducible JAX/halox Python script">Python</button>
-              <button type="button" class="halox-btn" id="halox-bib-btn" data-tooltip="Download BibTeX citations">BibTeX</button>
+              <button type="button" class="halox-btn" id="halox-csv-btn" data-cursor="pointer" data-tooltip="Download mass table as CSV">CSV</button>
+              <button type="button" class="halox-btn" id="halox-json-btn" data-cursor="pointer" data-tooltip="Download full JSON result">JSON</button>
+              <button type="button" class="halox-btn" id="halox-py-btn" data-cursor="pointer" data-tooltip="Download reproducible JAX/halox Python script">Python</button>
+              <button type="button" class="halox-btn" id="halox-bib-btn" data-cursor="pointer" data-tooltip="Download BibTeX citations">BibTeX</button>
             </div>
           </div>
 
           <div class="halox-main">
+            <div id="halox-kpis-skeleton" style="display:none;"></div>
             <div class="halox-kpis" id="halox-kpis">
               <div class="halox-kpi"><div class="halox-kpi-label">S<sub>8</sub> = &sigma;<sub>8</sub>(&Omega;<sub>m</sub>/0.3)<sup>1/2</sup></div><div class="halox-kpi-val" id="halox-kpi-s8">--</div></div>
               <div class="halox-kpi"><div class="halox-kpi-label">Growth D(z) / f(z)</div><div class="halox-kpi-val" id="halox-kpi-growth">--</div></div>
@@ -702,17 +707,17 @@ export class HaloxToolkitModal {
               <div class="halox-plot-card">
                 <div class="halox-plot-title">
                   <span id="halox-left-title">Halo Mass Function dn/dlnM</span>
-                  <button type="button" class="halox-btn" id="halox-toggle-pk-btn" aria-pressed="false" data-tooltip="Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)">Show P(k)</button>
+                  <button type="button" class="halox-btn" id="halox-toggle-pk-btn" data-cursor="pointer" aria-pressed="false" data-tooltip="Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)">Show P(k)</button>
                 </div>
-                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-hmf" aria-label="Halox halox diagnostic hmf plot"></canvas></div>
+                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-hmf" data-cursor="crosshair" aria-label="Halox halox diagnostic hmf plot"></canvas></div>
               </div>
               <div class="halox-plot-card">
                 <div class="halox-plot-title"><span>Linear Halo Bias b(M, z) &amp; Concentration c(M, z)</span></div>
-                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-bias" aria-label="Halox halox diagnostic bias plot"></canvas></div>
+                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-bias" data-cursor="crosshair" aria-label="Halox halox diagnostic bias plot"></canvas></div>
               </div>
               <div class="halox-plot-card wide">
                 <div class="halox-plot-title"><span>Analytic Autodiff Sensitivities: &part;ln(dn/dlnM) / &part;&sigma;<sub>8</sub> and &part;&Omega;<sub>m</sub></span></div>
-                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-sens" aria-label="Halox halox diagnostic sens plot"></canvas></div>
+                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-sens" data-cursor="crosshair" aria-label="Halox halox diagnostic sens plot"></canvas></div>
               </div>
             </div>
 
@@ -1248,12 +1253,47 @@ export class HaloxToolkitModal {
     }
   }
 
+  private renderColdSkeletons(): void {
+    if (this.solverError) return;
+    const skel = this.q<HTMLElement>('#halox-kpis-skeleton');
+    const kpis = this.q<HTMLElement>('#halox-kpis');
+    if (skel) {
+      skel.innerHTML = renderSkeletonCardStack({
+        label: 'Solving halox halo mass function and bias metrics',
+        cards: [
+          { titleWidth: 44, lineWidths: [78, 56], compact: true },
+          { titleWidth: 38, lineWidths: [72, 52], compact: true },
+        ],
+      });
+      skel.style.display = 'block';
+    }
+    if (kpis) kpis.style.display = 'none';
+  }
+
+  private clearColdSkeletons(): void {
+    const skel = this.q<HTMLElement>('#halox-kpis-skeleton');
+    const kpis = this.q<HTMLElement>('#halox-kpis');
+    if (skel) {
+      skel.innerHTML = '';
+      skel.style.display = 'none';
+    }
+    if (kpis) kpis.style.display = '';
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    this.clearColdSkeletons();
+  }
+
   private async runSolver(): Promise<void> {
     if (this.destroyed) return;
     this.runAbortController?.abort();
     const controller = new AbortController();
     this.runAbortController = controller;
     const token = ++this.activeRequestToken;
+    this.solverError = null;
+    if (!this.result && !this.getActiveUpstreamHmfRows()) {
+      this.renderColdSkeletons();
+    }
     const statusEl = this.q<HTMLElement>('#halox-status');
     if (statusEl) statusEl.textContent = 'Computing differentiable HMF, bias, concentration, and sensitivities...';
 
@@ -1271,11 +1311,15 @@ export class HaloxToolkitModal {
         this.result = null;
         this.upstreamResult = null;
         this.activeEngineMode = 'analytical_preview';
+        this.solverError = String(data?.error ?? resp.statusText);
+        this.clearColdSkeletonsOnError();
         this.renderBridgeBadge();
         this.clearPlotsAndKpis();
-        if (statusEl) statusEl.textContent = `Validation error: ${String(data?.error ?? resp.statusText)}`;
+        if (statusEl) statusEl.textContent = `Validation error: ${this.solverError}`;
         return;
       }
+      this.solverError = null;
+      this.clearColdSkeletons();
       this.upstreamResult = null;
       this.result = data as HaloxToolkitResult;
       this.activeEngineMode = 'analytical_preview';
@@ -1288,7 +1332,9 @@ export class HaloxToolkitModal {
       }
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || token !== this.activeRequestToken) return;
-      if (statusEl) statusEl.textContent = `Network error running halox solver: ${String(err)}`;
+      this.solverError = err instanceof Error ? err.message : String(err);
+      this.clearColdSkeletonsOnError();
+      if (statusEl) statusEl.textContent = `Network error running halox solver: ${this.solverError}`;
     } finally {
       if (this.runAbortController === controller) {
         this.runAbortController = null;
