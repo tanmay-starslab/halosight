@@ -16,6 +16,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export interface WorkflowWorkbenchModalOptions {
   getContext: () => WorkflowContextSnapshot;
   onLaunchWorkflowStep: (workflow: ScienceWorkflowDef, stepIndex: number) => void;
@@ -102,6 +103,7 @@ export class WorkflowWorkbenchModal {
             type="button"
             class="icon-btn wf-close-btn"
             data-action="close"
+            data-cursor="pointer"
             aria-label="Close Guided Science Workflows"
             data-tooltip="Close (Esc)"
           >
@@ -117,7 +119,13 @@ export class WorkflowWorkbenchModal {
         </div>
 
         <div class="wf-body">
-          <div class="wf-grid" data-slot="grid"></div>
+          <div class="wf-grid" data-slot="grid">${renderSkeletonCardStack({
+            label: 'Loading guided science workflows',
+            cards: [
+              { titleWidth: 48, lineWidths: [84, 62] },
+              { titleWidth: 42, lineWidths: [76, 58] },
+            ],
+          })}</div>
         </div>
 
         <div class="wf-footer">
@@ -314,10 +322,11 @@ export class WorkflowWorkbenchModal {
         <button
           type="button"
           class="wf-filter-pill${active ? ' active' : ''}"
-          role="tab" tabindex="${active ? '0' : '-1'}"
-          aria-selected="${active ? 'true' : 'false'}"
+          role="tab"
           tabindex="${active ? '0' : '-1'}"
+          aria-selected="${active ? 'true' : 'false'}"
           data-wf-cat="${cat.id}"
+          data-cursor="pointer"
         >
           <span>${escapeHtml(cat.label)}</span>
           <span class="wf-filter-count mono">${counts[cat.id]}</span>
@@ -335,7 +344,7 @@ export class WorkflowWorkbenchModal {
     const st = workflowEngine.getState();
     const stepNum = Math.min(activeWf.steps.length, st.currentStepIndex + 1);
     this.activeResumeWrapEl.innerHTML = `
-      <button type="button" class="wf-resume-pill" data-action="resume-active">
+      <button type="button" class="wf-resume-pill" data-action="resume-active" data-cursor="pointer">
         <span class="wf-resume-dot" aria-hidden="true"></span>
         <span>Active: ${escapeHtml(activeWf.title)}</span>
         <span class="wf-resume-step mono">Step ${stepNum}/${activeWf.steps.length}</span>
@@ -399,6 +408,7 @@ export class WorkflowWorkbenchModal {
                   class="${nodeCls}"
                   data-wf-id="${escapeHtml(wf.id)}"
                   data-wf-step-launch="${idx}"
+                  data-cursor="pointer"
                   data-tooltip="Jump to Step ${idx + 1}: ${escapeHtml(step.title.replace(/\$/g, ''))} — ${escapeHtml(step.description.replace(/\$/g, ''))}"
                 >
                   <span class="wf-step-idx mono">${completed ? CHECK_ICON_SVG : idx + 1}</span>
@@ -425,7 +435,7 @@ export class WorkflowWorkbenchModal {
                 <span class="${progressClass} mono">${escapeHtml(progressLabel)}</span>
                 ${
                   doneCount > 0
-                    ? `<button type="button" class="wf-reset-link" data-wf-id="${escapeHtml(wf.id)}" data-wf-action="reset" data-tooltip="Reset completion progress">Reset</button>`
+                    ? `<button type="button" class="wf-reset-link" data-wf-id="${escapeHtml(wf.id)}" data-wf-action="reset" data-cursor="pointer" data-tooltip="Reset completion progress">Reset</button>`
                     : ''
                 }
               </div>
@@ -453,6 +463,7 @@ export class WorkflowWorkbenchModal {
                 class="wf-btn wf-btn-primary"
                 data-wf-id="${escapeHtml(wf.id)}"
                 data-wf-action="launch"
+                data-cursor="pointer"
               >
                 <span>${escapeHtml(primaryLabel)}</span>
               </button>
@@ -461,6 +472,7 @@ export class WorkflowWorkbenchModal {
                 class="wf-btn wf-btn-secondary"
                 data-wf-id="${escapeHtml(wf.id)}"
                 data-wf-action="copy-link"
+                data-cursor="pointer"
                 data-tooltip="Copy shareable deep-link URL (?workflow=${escapeHtml(wf.id)})"
               >
                 ${LINK_ICON_SVG}
@@ -471,6 +483,7 @@ export class WorkflowWorkbenchModal {
                 class="wf-btn wf-btn-secondary"
                 data-wf-id="${escapeHtml(wf.id)}"
                 data-wf-action="copy-python"
+                data-cursor="pointer"
                 data-tooltip="Copy reproducible Python cgs_client pipeline script"
               >
                 ${iconSvg('terminal', 13)}
