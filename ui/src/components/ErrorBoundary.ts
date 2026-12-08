@@ -128,7 +128,7 @@ function ensureErrorBoundaryStyles(): void {
       top: 12px;
       left: 50%;
       transform: translateX(-50%);
-      z-index: 99998;
+      z-index: var(--z-modal-top, 1200);
       width: min(740px, calc(100vw - 24px));
       padding: 10px 14px;
       border-radius: 8px;
