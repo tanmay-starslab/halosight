@@ -625,21 +625,31 @@ use crate::math_util::dot3;
 /// and fully ionized primordial+metal gas ($\approx 0.616$).
 #[inline]
 pub fn mean_molecular_weight(temp_k: f64, x_hi: f64) -> f64 {
-    let x = x_hi.clamp(0.0, 1.0);
-    if temp_k < 8000.0 && x > 0.5 {
+    let x = if x_hi.is_finite() {
+        x_hi.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let t = if temp_k.is_finite() { temp_k } else { 1.0e4 };
+    if t < 8000.0 && x > 0.5 {
         1.22
     } else {
         let mu_ion = 0.616;
         let mu_neu = 1.22;
-        mu_ion + (mu_neu - mu_ion) * x.clamp(0.0, 1.0)
+        mu_ion + (mu_neu - mu_ion) * x
     }
 }
 
 /// Isothermal sound speed squared $c_{s,\mathrm{iso}}^2 = P/\rho = k_B T / (\mu m_p)$ in $(\mathrm{km\,s^{-1}})^2$.
 #[inline]
 pub fn isothermal_cs2_kms2(temp_k: f64, x_hi: f64) -> f64 {
-    let mu = mean_molecular_weight(temp_k, x_hi);
-    (K_BOLTZ_CGS * temp_k.max(10.0) / (mu * M_PROTON_CGS)) * 1.0e-10
+    let t = if temp_k.is_finite() {
+        temp_k.max(10.0)
+    } else {
+        10.0
+    };
+    let mu = mean_molecular_weight(t, x_hi);
+    (K_BOLTZ_CGS * t / (mu * M_PROTON_CGS)) * 1.0e-10
 }
 
 /// Adiabatic sound speed $c_s = \sqrt{\gamma P / \rho}$ [km/s] for monatomic ideal gas ($\gamma = 5/3$).
@@ -658,7 +668,8 @@ pub fn specific_enthalpy_kms2(temp_k: f64, x_hi: f64) -> f64 {
 /// (Kim et al. 2020, Eq. 16). Escape occurs when $v_{B,\mathrm{pos}} > v_{\rm esc}(r)$.
 #[inline]
 pub fn bernoulli_speed_pos_kms(v_tot_kms: f64, temp_k: f64, x_hi: f64) -> f64 {
-    (v_tot_kms * v_tot_kms + 5.0 * isothermal_cs2_kms2(temp_k, x_hi)).sqrt()
+    let v = if v_tot_kms.is_finite() { v_tot_kms } else { 0.0 };
+    (v * v + 5.0 * isothermal_cs2_kms2(temp_k, x_hi)).sqrt()
 }
 
 /// Analytical NFW gravitational potential magnitude $|\Phi_{\rm NFW}(r)|$ in $(\mathrm{km\,s^{-1}})^2$
@@ -689,15 +700,32 @@ struct PrecomputedHaloPotential {
 impl PrecomputedHaloPotential {
     #[inline]
     fn new(m200c_msun: f64, rvir_kpc: f64, c200: f64, m_star_msun: f64) -> Self {
-        let r200 = rvir_kpc.max(0.1);
+        let r200 = if rvir_kpc.is_finite() {
+            rvir_kpc.max(0.1)
+        } else {
+            100.0
+        };
         let r_soft = (0.002 * r200).clamp(1.0e-3, 0.25);
-        let c = c200.clamp(1.5, 30.0);
-        let f_c = (1.0 + c).ln() - c / (1.0 + c);
-        let nfw_prefactor =
-            G_KPC_KMS2_PER_MSUN * m200c_msun.max(1.0e6) / (r200 * f_c.max(1.0e-6));
+        let c = if c200.is_finite() {
+            c200.clamp(1.5, 30.0)
+        } else {
+            10.0
+        };
+        let f_c = c.ln_1p() - c / (1.0 + c);
+        let m200 = if m200c_msun.is_finite() {
+            m200c_msun.max(1.0e6)
+        } else {
+            1.0e6
+        };
+        let nfw_prefactor = G_KPC_KMS2_PER_MSUN * m200 / (r200 * f_c.max(1.0e-6));
         // Compact stellar Hernquist potential with scale radius a_star ~ 0.015 R_vir (~2.5-3.5 kpc for MW)
         let a_star = (0.015 * r200).clamp(0.01, 5.0);
-        let star_prefactor = G_KPC_KMS2_PER_MSUN * m_star_msun.max(0.0);
+        let m_star = if m_star_msun.is_finite() {
+            m_star_msun.max(0.0)
+        } else {
+            0.0
+        };
+        let star_prefactor = G_KPC_KMS2_PER_MSUN * m_star;
         Self {
             inv_r200: 1.0 / r200,
             r_soft,
@@ -710,11 +738,20 @@ impl PrecomputedHaloPotential {
 
     #[inline]
     fn potential_abs_kms2(&self, r_kpc: f64) -> f64 {
+        if !r_kpc.is_finite() {
+            return 0.0;
+        }
         let r = r_kpc.max(self.r_soft);
         let x = (r * self.inv_r200).max(1.0e-4);
-        let phi_nfw = self.nfw_prefactor * ((1.0 + self.c * x).ln() / x);
+        let cx = self.c * x;
+        let phi_nfw = if cx.is_finite() {
+            self.nfw_prefactor * (cx.ln_1p() / x)
+        } else {
+            0.0
+        };
         let phi_star = self.star_prefactor / (r + self.a_star);
-        phi_nfw + phi_star
+        let total = phi_nfw + phi_star;
+        if total.is_finite() { total } else { 0.0 }
     }
 }
 
@@ -741,7 +778,12 @@ pub fn evaluate_bernoulli(
     phi_abs_kms2: f64,
 ) -> (f64, f64, f64, bool) {
     let v_b_pos = bernoulli_speed_pos_kms(v_tot_kms, temp_k, x_hi);
-    let be = 0.5 * v_b_pos * v_b_pos - phi_abs_kms2;
+    let phi_abs = if phi_abs_kms2.is_finite() {
+        phi_abs_kms2.max(0.0)
+    } else {
+        0.0
+    };
+    let be = 0.5 * v_b_pos * v_b_pos - phi_abs;
     let v_b_signed = be.signum() * (2.0 * be.abs()).sqrt();
     (be, v_b_signed, v_b_pos, be > 0.0)
 }
@@ -753,6 +795,9 @@ pub fn evaluate_bernoulli(
 /// where $I_b$ is the stronger (blue, $2\tau$) transition and $I_r$ is the weaker (red, $\tau$) transition.
 #[inline]
 pub fn invert_doublet_covering_fraction(flux_blue: f64, flux_red: f64) -> f64 {
+    if !flux_blue.is_finite() || !flux_red.is_finite() {
+        return 0.0;
+    }
     let ib = flux_blue.clamp(0.0, 1.0);
     let ir = flux_red.clamp(0.0, 1.0);
     // Require measurable absorption in the weaker line to avoid dividing noise by noise

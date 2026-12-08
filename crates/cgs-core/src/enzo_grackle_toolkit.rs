@@ -887,29 +887,39 @@ fn evaluate_grackle_rates_precomputed(
     let ln_t = th.ln_t;
     let log_t = th.log_t;
 
+    let clean_frac = |x: f64| -> f64 { if x.is_finite() { x.clamp(0.0, 2.0) } else { 0.0 } };
+    let x_hi = clean_frac(species.x_hi);
+    let x_hii = clean_frac(species.x_hii);
+    let x_heii = clean_frac(species.x_heii);
+    let x_heiii = clean_frac(species.x_heiii);
+    let x_e = clean_frac(species.x_e);
+    let x_h2 = clean_frac(species.x_h2);
+    let z_sol = if z_solar.is_finite() {
+        z_solar.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
     // 1. Primordial H / He atomic collisional excitation + ionization + recombination + bremsstrahlung
     // Cen (1992) / Black (1981) / Bryan+14 calibrated expressions
     let inv_1p_t5 = 1.0 / (1.0 + sqrt_t * INV_SQRT_1E5);
-    let hi_xe = species.x_hi * species.x_e;
+    let hi_xe = x_hi * x_e;
     let hi_exc = 7.50e-19 * inv_1p_t5 * (-118_348.0 * inv_t).exp() * hi_xe;
     let heii_exc = 5.54e-17
         * (-0.397 * ln_t - 473_638.0 * inv_t).exp()
         * inv_1p_t5
-        * species.x_heii
-        * species.x_e;
+        * x_heii
+        * x_e;
     let hi_ion = 1.27e-21 * sqrt_t * inv_1p_t5 * (-157_809.1 * inv_t).exp() * hi_xe;
     let recomb = 8.70e-27 * sqrt_t * (-0.2 * (ln_t - LN_1E3)).exp()
         / (1.0 + (0.7 * (ln_t - LN_1E6)).exp())
-        * species.x_hii
-        * species.x_e;
-    let bremss = (1.42e-27 * 1.3)
-        * sqrt_t
-        * (species.x_hii + species.x_heii + 4.0 * species.x_heiii)
-        * species.x_e;
+        * x_hii
+        * x_e;
+    let bremss = (1.42e-27 * 1.3) * sqrt_t * (x_hii + x_heii + 4.0 * x_heiii) * x_e;
     let lambda_h_he_atomic = (hi_exc + heii_exc + hi_ion + recomb + bremss).max(0.0);
 
     // 2. H2 rovibrational cooling (Galli & Palla 1998 / Glover & Abel 2008 LTE/low-density blend)
-    let lambda_h2 = if species.x_h2 > 1.0e-12 && t > 20.0 {
+    let lambda_h2 = if x_h2 > 1.0e-12 && t > 20.0 {
         let lt3 = (log_t - 3.0).clamp(-1.7, 2.0);
         // Low-density limit Lambda_{H2,0}(T) via Horner's method
         let log_l0 = -103.0 + log_t * (97.59 + log_t * (-48.05 + log_t * (10.80 - 0.9032 * log_t)));
@@ -929,18 +939,18 @@ fn evaluate_grackle_rates_precomputed(
         let l_eff = (l0 * l_lte_per_nh) / (l0 + l_lte_per_nh).max(1.0e-45);
         // Smooth thermal cutoff above H2 dissociation temperature
         let high_t_cut = sigmoid((1.0 - lt3) * 4.0);
-        (l_eff * species.x_h2 * high_t_cut).max(0.0)
+        (l_eff * x_h2 * high_t_cut).max(0.0)
     } else {
         0.0
     };
 
     // 3. CMB inverse Compton cooling (cooling when T > T_CMB, heating when T < T_CMB)
-    let compton_raw = env.compton_z_pref * (t - env.t_cmb) * species.x_e * dens.inv_nh;
+    let compton_raw = env.compton_z_pref * (t - env.t_cmb) * x_e * dens.inv_nh;
     let lambda_compton = compton_raw.max(0.0);
     let gamma_compton = (-compton_raw).max(0.0);
 
     // 4. Cloudy-tabulated metal-line cooling (Smith+17, Wiersma+09)
-    let lambda_metals = if metal_cooling && z_solar > 1.0e-5 {
+    let lambda_metals = if metal_cooling && z_sol > 1.0e-5 {
         // Fine-structure [C II] 158um & [O I] 63um cooling at T ~ 30 - 8000 K
         let fine_struct = 2.8e-24
             * (-91.2 * inv_t).exp()
@@ -956,19 +966,19 @@ fn evaluate_grackle_rates_precomputed(
         let high_t_metal = 6.0e-24 * (t * 1.0e-7).sqrt().sqrt() * sigmoid((log_t - 6.6) * (1.0 / 0.35));
         // CMB floor suppression
         let cmb_factor = sigmoid((t - env.t_cmb) * env.inv_cmb_scale);
-        z_solar * (fine_struct + cno_peak + fe_peak + high_t_metal) * cmb_factor
+        z_sol * (fine_struct + cno_peak + fe_peak + high_t_metal) * cmb_factor
     } else {
         0.0
     };
 
     // 5. Heating: HM12 UV background photoheating + dust photoelectric heating + CMB Compton heating
     let gamma_uv = if env.uv_active {
-        dens.uv_gamma_pref * (species.x_hi + 0.02)
+        dens.uv_gamma_pref * (x_hi + 0.02)
     } else {
         0.0
     };
-    let gamma_pe = if metal_cooling && z_solar > 1.0e-4 && env.uv_background {
-        3.0e-26 * z_solar * dens.inv_nh_pe / (1.0 + (0.8 * (ln_t - LN_2E4)).exp())
+    let gamma_pe = if metal_cooling && z_sol > 1.0e-4 && env.uv_background {
+        3.0e-26 * z_sol * dens.inv_nh_pe / (1.0 + (0.8 * (ln_t - LN_2E4)).exp())
     } else {
         0.0
     };
@@ -999,7 +1009,12 @@ pub fn jeans_mass_and_length(t_k: f64, nh_cm3: f64, mu: f64) -> (f64, f64) {
 
 /// Free-fall timescale in Myr: `t_ff = sqrt(3 pi / (32 G rho))`.
 pub fn free_fall_time_myr(nh_cm3: f64) -> f64 {
-    let rho = nh_cm3.clamp(1.0e-8, 1.0e14) * M_P_CGS / X_H_PRIMORDIAL;
+    let nh = if nh_cm3.is_finite() {
+        nh_cm3.clamp(1.0e-8, 1.0e14)
+    } else {
+        1.0
+    };
+    let rho = nh * M_P_CGS / X_H_PRIMORDIAL;
     (3.0 * PI / (32.0 * G_CGS * rho)).sqrt() / MYR_S
 }
 
@@ -1008,9 +1023,32 @@ pub fn free_fall_time_myr(nh_cm3: f64) -> f64 {
 fn cooling_time_myr(t_k: f64, nh_cm3: f64, mu: f64, lambda_net_abs: f64) -> f64 {
     // M_P_CGS cancels between rho = n_H * m_p / X_H and n_tot = rho / (mu * m_p)
     const COOL_PREF: f64 = 1.5 * K_B_CGS / (X_H_PRIMORDIAL * MYR_S);
-    let nh_clamped = nh_cm3.clamp(1.0e-8, 1.0e14);
-    let denom = mu * nh_cm3 * nh_cm3 * lambda_net_abs.max(1.0e-45);
-    ((COOL_PREF * nh_clamped * t_k) / denom).clamp(1.0e-9, 1.0e9)
+    let nh_clamped = if nh_cm3.is_finite() {
+        nh_cm3.clamp(1.0e-8, 1.0e14)
+    } else {
+        1.0
+    };
+    let t_safe = if t_k.is_finite() {
+        t_k.clamp(2.7, 1.0e9)
+    } else {
+        1.0e4
+    };
+    let mu_safe = if mu.is_finite() {
+        mu.clamp(0.1, 10.0)
+    } else {
+        1.22
+    };
+    let lam_safe = if lambda_net_abs.is_finite() {
+        lambda_net_abs.abs().max(1.0e-45)
+    } else {
+        1.0e-45
+    };
+    let val = (COOL_PREF * t_safe) / (mu_safe * nh_clamped * lam_safe);
+    if val.is_finite() {
+        val.clamp(1.0e-9, 1.0e9)
+    } else {
+        1.0e9
+    }
 }
 
 /// Integrate the one-zone Pop III / enriched minihalo Jeans collapse track (`T` vs `n_H`)

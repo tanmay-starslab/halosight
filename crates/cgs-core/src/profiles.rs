@@ -287,8 +287,13 @@ pub fn infer_m200c_from_r200c_cosmo(
     redshift: f64,
     cosmo: crate::cosmology::FlatLcdmCosmology,
 ) -> f64 {
+    if !r200c_kpc.is_finite() || !redshift.is_finite() {
+        return 0.0;
+    }
     let r = r200c_kpc.max(0.1);
-    (4.0 * std::f64::consts::PI / 3.0) * 200.0 * cosmo.rho_crit_msun_kpc3(redshift) * r * r * r
+    let val =
+        (4.0 * std::f64::consts::PI / 3.0) * 200.0 * cosmo.rho_crit_msun_kpc3(redshift) * r * r * r;
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$ under
@@ -299,9 +304,16 @@ pub fn infer_r200c_from_m200c_cosmo(
     redshift: f64,
     cosmo: crate::cosmology::FlatLcdmCosmology,
 ) -> f64 {
+    if !m200c_msun.is_finite() || !redshift.is_finite() {
+        return 0.0;
+    }
     let m = m200c_msun.max(1e6);
     let denom = (4.0 * std::f64::consts::PI / 3.0) * 200.0 * cosmo.rho_crit_msun_kpc3(redshift);
-    (m / denom).cbrt()
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    let val = (m / denom).cbrt();
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$ (Planck 2018).
@@ -350,12 +362,18 @@ pub(crate) fn nfw_mass_fn(u: f64) -> f64 {
 /// NFW enclosed mass fraction $M_{\rm NFW}(<r) / M_{\rm NFW}(<R_{200c})$.
 #[inline]
 pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
-    if r_kpc <= 0.0 || r200c_kpc <= 0.0 {
+    if !r_kpc.is_finite()
+        || !r200c_kpc.is_finite()
+        || !c200.is_finite()
+        || r_kpc <= 0.0
+        || r200c_kpc <= 0.0
+    {
         return 0.0;
     }
-    let rs = r200c_kpc / c200.max(1.0);
+    let c = c200.max(1.0);
+    let rs = r200c_kpc / c;
     let x = r_kpc / rs;
-    let fc = nfw_mass_fn(c200.max(1.0)).max(1e-12);
+    let fc = nfw_mass_fn(c).max(1e-12);
     nfw_mass_fn(x) / fc
 }
 
@@ -364,6 +382,9 @@ pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
 #[inline]
 #[allow(dead_code)]
 fn xray_band_lambda_proxy(temp_k: f64, z_zsun: f64) -> f64 {
+    if !temp_k.is_finite() {
+        return 0.0;
+    }
     let kt_kev = temp_k.max(100.0) * K_B_KEV;
     if kt_kev < 0.08 {
         return 0.0;
@@ -371,7 +392,12 @@ fn xray_band_lambda_proxy(temp_k: f64, z_zsun: f64) -> f64 {
     // Bremsstrahlung + soft-X-ray Fe-L/O-K line enhancement around 0.5-2 keV
     let brem = kt_kev.sqrt() * (-0.5 / kt_kev).exp();
     let log_kt = kt_kev.log10();
-    let line_bump = z_zsun.clamp(0.01, 5.0) * 1.6 * (-((log_kt + 0.05) / 0.35).powi(2)).exp();
+    let z_clamped = if z_zsun.is_finite() {
+        z_zsun.clamp(0.01, 5.0)
+    } else {
+        0.01
+    };
+    let line_bump = z_clamped * 1.6 * (-((log_kt + 0.05) / 0.35).powi(2)).exp();
     (brem + line_bump).max(0.0)
 }
 
@@ -433,6 +459,9 @@ fn xray_band_lambda_proxy_with_lut(
     z_zsun: f64,
 ) -> f64 {
     const SQRT_K_B_KEV: f64 = 0.000_293_552_946_876_709_1; // K_B_KEV.sqrt()
+    if !temp_k.is_finite() || !t_sqrt_cached.is_finite() {
+        return 0.0;
+    }
     let kt_kev = temp_k.max(100.0) * K_B_KEV;
     if kt_kev < XRAY_KT_MIN {
         return 0.0;
@@ -456,7 +485,12 @@ fn xray_band_lambda_proxy_with_lut(
     let brem_exp = h00 * k0[0] + h10 * k0[1] + h01 * k1[0] + h11 * k1[1];
     let line_fn = h00 * k0[2] + h10 * k0[3] + h01 * k1[2] + h11 * k1[3];
 
-    (kt_sqrt * brem_exp + z_zsun.clamp(0.01, 5.0) * line_fn).max(0.0)
+    let z_clamped = if z_zsun.is_finite() {
+        z_zsun.clamp(0.01, 5.0)
+    } else {
+        0.01
+    };
+    (kt_sqrt * brem_exp + z_clamped * line_fn).max(0.0)
 }
 
 /// Fast separable evaluation of `xray_band_lambda_proxy(temp_k, z_zsun)` reusing
@@ -471,7 +505,15 @@ fn xray_band_lambda_proxy_fast(temp_k: f64, t_sqrt_cached: f64, z_zsun: f64) -> 
 /// $n_e = n_{\rm H} \cdot \max(1 - x_{\rm HI}, 10^{-4}) \cdot 1.16$.
 #[inline]
 pub fn electron_density_cm3(nh_cm3: f64, x_hi: f64) -> f64 {
-    let ion_frac = (1.0 - x_hi.clamp(0.0, 1.0)).max(1.0e-4);
+    if !nh_cm3.is_finite() {
+        return 0.0;
+    }
+    let x = if x_hi.is_finite() {
+        x_hi.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ion_frac = (1.0 - x).max(1.0e-4);
     nh_cm3.max(1.0e-12) * ion_frac * NE_OVER_NH_IONIZED
 }
 
