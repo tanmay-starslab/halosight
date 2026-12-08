@@ -2,7 +2,9 @@ import '../styles/observatory-2d-inspector.css';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
 import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
+import { setElementCursor } from '../lib/cursorState';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { renderSkeletonLines } from '../lib/skeletonMarkup';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
 import { isTerminalShortcutTarget } from '../lib/shortcutKeys';
@@ -549,6 +551,7 @@ export class Observatory2DInspector {
   private histCanvas!: HTMLCanvasElement;
   private pvCanvas!: HTMLCanvasElement;
   private pvMetaEl!: HTMLElement;
+  private pvSkeletonEl?: HTMLElement;
   private ds9Textarea!: HTMLTextAreaElement;
   private ds9StatusEl!: HTMLElement;
   private ds9FrameSelectEl!: HTMLSelectElement;
@@ -1052,14 +1055,17 @@ export class Observatory2DInspector {
     if (this.undoBtnEl) {
       this.undoBtnEl.disabled = !canUndo;
       this.undoBtnEl.setAttribute('aria-disabled', String(!canUndo));
+      setElementCursor(this.undoBtnEl, canUndo ? 'pointer' : 'not-allowed');
     }
     if (this.redoBtnEl) {
       this.redoBtnEl.disabled = !canRedo;
       this.redoBtnEl.setAttribute('aria-disabled', String(!canRedo));
+      setElementCursor(this.redoBtnEl, canRedo ? 'pointer' : 'not-allowed');
     }
     if (this.clearBtnEl) {
       this.clearBtnEl.disabled = count === 0;
       this.clearBtnEl.setAttribute('aria-disabled', String(count === 0));
+      setElementCursor(this.clearBtnEl, count > 0 ? 'pointer' : 'not-allowed');
       this.clearBtnEl.setAttribute('aria-label', count > 0 ? `Clear ${count} drawn 2D regions` : 'Clear drawn 2D regions');
     }
     if (this.clearCountEl) {
@@ -1214,6 +1220,7 @@ export class Observatory2DInspector {
     this.lastPv = null;
     this.lastPvCubeName = '';
     this.lastPvUnit = '';
+    this.setPvSkeletonVisible(false);
     this.clearPvCanvas();
     if (opts?.hidePanel !== false) {
       this.pvPanelEl?.classList?.remove('visible');
@@ -1329,6 +1336,7 @@ export class Observatory2DInspector {
       moved: boolean;
     } | null = null;
     this.attachedCanvasEl = canvas;
+    setElementCursor(canvas, 'crosshair');
 
     const toNormAndPix = (
       ev: MouseEvent,
@@ -1386,7 +1394,7 @@ export class Observatory2DInspector {
           };
           this.interactingWithRegion = true;
           canvas.setPointerCapture?.(ev.pointerId);
-          canvas.style.cursor = hit.mode === 'move' ? 'grabbing' : 'ew-resize';
+          setElementCursor(canvas, hit.mode === 'move' ? 'grabbing' : 'ew-resize');
           const map = this.opts.getActiveMap();
           this.lastPhotometry = this.computeActivePhotometry(map, this.regions[hit.index]);
           this.opts.onRedraw();
@@ -1445,9 +1453,9 @@ export class Observatory2DInspector {
         this.opts.onRedraw();
       } else if (this.tool === 'cursor' && pt && this.regions.length > 0) {
         const hoverHit = hitTestApertureRegions(this.regions, pt.px, pt.py, pt.hitTolPx, this.activeRegionIdx);
-        if (hoverHit) {
-          canvas.style.cursor = hoverHit.mode === 'move' ? 'grab' : 'ew-resize';
-        }
+        setElementCursor(canvas, hoverHit ? (hoverHit.mode === 'move' ? 'grab' : 'ew-resize') : 'crosshair');
+      } else {
+        setElementCursor(canvas, 'crosshair');
       }
     });
 
@@ -1463,7 +1471,7 @@ export class Observatory2DInspector {
       dragging = false;
       startPix = null;
       this.interactingWithRegion = false;
-      canvas.style.cursor = '';
+      setElementCursor(canvas, 'crosshair');
     };
     this.cancelActivePointerEdit = cancelEditSession;
 
@@ -1474,7 +1482,7 @@ export class Observatory2DInspector {
         const drag = editDrag;
         editDrag = null;
         this.interactingWithRegion = false;
-        canvas.style.cursor = '';
+        setElementCursor(canvas, 'crosshair');
         const map = this.opts.getActiveMap();
         const pt = toNormAndPix(ev, true);
         if (ev.type === 'pointerup' && pt && map) {
@@ -2198,44 +2206,44 @@ export class Observatory2DInspector {
     bar.innerHTML = `
       <div class="obs2d-group">
         <div class="obs2d-seg" role="group" aria-label="2D region drawing tool">
-          <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" aria-pressed="true">Cursor</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="circle" aria-pressed="false">Circle</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="annulus" aria-pressed="false">Annulus</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="box" aria-pressed="false">Box</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="polygon" aria-pressed="false">Polygon</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="slit" aria-pressed="false">${slitLabel}</button>
+          <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" data-cursor="pointer" aria-pressed="true">Cursor</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="circle" data-cursor="pointer" aria-pressed="false">Circle</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="annulus" data-cursor="pointer" aria-pressed="false">Annulus</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="box" data-cursor="pointer" aria-pressed="false">Box</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="polygon" data-cursor="pointer" aria-pressed="false">Polygon</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="slit" data-cursor="pointer" aria-pressed="false">${slitLabel}</button>
         </div>
 
-        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" data-tip-title="WCS Grid" data-tip="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass.">WCS Grid</button>
-        <select class="obs2d-select" data-obs2d-wcs-proj aria-label="WCS sky projection" style="display:none">
+        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs data-cursor="pointer" aria-pressed="false" data-tip-title="WCS Grid" data-tip="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass.">WCS Grid</button>
+        <select class="obs2d-select" data-obs2d-wcs-proj data-cursor="pointer" aria-label="WCS sky projection" style="display:none">
           <option value="TAN">TAN</option>
           <option value="SIN">SIN</option>
           <option value="CAR">CAR</option>
         </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-contours aria-pressed="false" data-tip-title="Iso-Contours" data-tip="Toggle Marching-Squares iso-contour overlay.">Contours</button>
-        <select class="obs2d-select" data-obs2d-contour-mode aria-label="Iso-contour level preset" style="display:none">
+        <button type="button" class="obs2d-chip-btn" data-obs2d-contours data-cursor="pointer" aria-pressed="false" data-tip-title="Iso-Contours" data-tip="Toggle Marching-Squares iso-contour overlay.">Contours</button>
+        <select class="obs2d-select" data-obs2d-contour-mode data-cursor="pointer" aria-label="Iso-contour level preset" style="display:none">
           <option value="sigma">3/5/10σ</option>
           <option value="linear">Linear</option>
           <option value="log">Log</option>
         </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-blink aria-pressed="false" data-tooltip="Toggle DS9 frame blink between current and reference frames">Blink</button>
-        <select class="obs2d-select" data-obs2d-blink-rate aria-label="DS9 frame blink cadence" data-tooltip="DS9 frame blink interval" style="display:none">
+        <button type="button" class="obs2d-chip-btn" data-obs2d-freeze data-cursor="pointer" aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-blink data-cursor="pointer" aria-pressed="false" data-tooltip="Toggle DS9 frame blink between current and reference frames">Blink</button>
+        <select class="obs2d-select" data-obs2d-blink-rate data-cursor="pointer" aria-label="DS9 frame blink cadence" data-tooltip="DS9 frame blink interval" style="display:none">
           <option value="500">500 ms</option>
           <option value="800" selected>800 ms</option>
           <option value="1500">1.5 s</option>
           <option value="2500">2.5 s</option>
         </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-blink-match aria-pressed="true" aria-label="Match scale limits across blink frames" data-tooltip="DS9 frame match: show every blink frame with frame A scale limits" style="display:none">Match</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
-        ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
-        <button type="button" class="obs2d-chip-btn" data-obs2d-undo disabled aria-disabled="true" data-tip-title="Undo Aperture" data-tip="Undo the last aperture or region edit." data-tip-shortcut="Mod+Z">Undo</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-redo disabled aria-disabled="true" data-tip-title="Redo Aperture" data-tip="Redo the last undone aperture or region edit." data-tip-shortcut="Mod+Shift+Z">Redo</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-clear disabled aria-disabled="true" data-tip-title="Clear Regions" data-tip="Clear all drawn 2D apertures and regions."><span data-obs2d-clear-label>Clear</span><span class="obs2d-clear-count" data-obs2d-clear-count aria-hidden="true"></span></button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-blink-match data-cursor="pointer" aria-pressed="true" aria-label="Match scale limits across blink frames" data-tooltip="DS9 frame match: show every blink frame with frame A scale limits" style="display:none">Match</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-cursor="pointer" data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
+        ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-cursor="pointer" data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
+        <button type="button" class="obs2d-chip-btn" data-obs2d-undo data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Undo Aperture" data-tip="Undo the last aperture or region edit." data-tip-shortcut="Mod+Z">Undo</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-redo data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Redo Aperture" data-tip="Redo the last undone aperture or region edit." data-tip-shortcut="Mod+Shift+Z">Redo</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Clear Regions" data-tip="Clear all drawn 2D apertures and regions."><span data-obs2d-clear-label>Clear</span><span class="obs2d-clear-count" data-obs2d-clear-count aria-hidden="true"></span></button>
       </div>
 
       <div class="obs2d-group">
-        <select class="obs2d-select" data-obs2d-stretch aria-label="2D intensity stretch transfer curve">
+        <select class="obs2d-select" data-obs2d-stretch data-cursor="pointer" aria-label="2D intensity stretch transfer curve">
           <option value="linear">Linear</option>
           <option value="log">Log</option>
           <option value="sqrt">Sqrt</option>
@@ -2247,17 +2255,17 @@ export class Observatory2DInspector {
 
         <label class="obs2d-slider-wrap" data-tip-title="DS9 Contrast" data-tip="Transfer slope (double-click to reset).">
           <span>Contrast</span>
-          <input type="range" class="obs2d-slider" data-obs2d-contrast min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
+          <input type="range" class="obs2d-slider" data-obs2d-contrast data-cursor="pointer" min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
           <span class="mono" data-obs2d-contrast-val>1.00</span>
         </label>
 
         <label class="obs2d-slider-wrap" data-tip-title="DS9 Bias" data-tip="Midpoint shift (double-click to reset).">
           <span>Bias</span>
-          <input type="range" class="obs2d-slider" data-obs2d-bias min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
+          <input type="range" class="obs2d-slider" data-obs2d-bias data-cursor="pointer" min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
           <span class="mono" data-obs2d-bias-val>0.50</span>
         </label>
 
-        <button type="button" class="obs2d-chip-btn active" data-obs2d-toggle-drawer aria-pressed="true" data-tip-title="Cursor Profiler" data-tip="Show or hide CARTA X/Y cursor profiler and region stats drawer.">Profiler</button>
+        <button type="button" class="obs2d-chip-btn active" data-obs2d-toggle-drawer data-cursor="pointer" aria-pressed="true" data-tip-title="Cursor Profiler" data-tip="Show or hide CARTA X/Y cursor profiler and region stats drawer.">Profiler</button>
       </div>
     `;
 
@@ -2296,8 +2304,8 @@ export class Observatory2DInspector {
           <span class="obs2d-card-meta" data-obs2d-prof-meta>Hover map | Press F to freeze</span>
         </div>
         <div class="obs2d-profiler-body">
-          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark aria-label="Horizontal X cross-section intensity profile"></canvas>
-          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark aria-label="Vertical Y cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark data-cursor="crosshair" aria-label="Horizontal X cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark data-cursor="crosshair" aria-label="Vertical Y cross-section intensity profile"></canvas>
         </div>
       </div>
 
@@ -2315,7 +2323,7 @@ export class Observatory2DInspector {
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">MAD RMS</span><span class="obs2d-kpi-val">--</span></div>
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Peak / SNR</span><span class="obs2d-kpi-val">--</span></div>
           </div>
-          <canvas role="img" class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist aria-label="Region 64-bin intensity histogram"></canvas>
+          <canvas role="img" class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist data-cursor="crosshair" aria-label="Region 64-bin intensity histogram"></canvas>
         </div>
       </div>
     `;
@@ -2338,15 +2346,17 @@ export class Observatory2DInspector {
         <span class="obs2d-card-title">Position-Velocity (PV) Diagram</span>
         <div style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
           <span class="obs2d-card-meta" data-obs2d-pv-meta>Draw PV Slit across rotating disk</span>
-          <button type="button" class="obs2d-btn" data-obs2d-pv-close data-tip-title="Close PV Diagram" data-tip="Hide the position-velocity diagram panel.">Close</button>
+          <button type="button" class="obs2d-btn" data-obs2d-pv-close data-cursor="pointer" data-tip-title="Close PV Diagram" data-tip="Hide the position-velocity diagram panel.">Close</button>
         </div>
       </div>
-      <div class="obs2d-pv-canvas-wrap">
-        <canvas role="img" class="obs2d-pv-canvas" data-obs2d-pv-canvas aria-label="Position-Velocity slit diagram"></canvas>
+      <div class="obs2d-pv-canvas-wrap" style="position:relative;">
+        <canvas role="img" class="obs2d-pv-canvas" data-obs2d-pv-canvas data-cursor="crosshair" aria-label="Position-Velocity slit diagram"></canvas>
+        <div class="obs2d-pv-skeleton" data-obs2d-pv-skeleton hidden style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;padding:8px;background:var(--canvas-bg,var(--bg-chrome));z-index:2;"></div>
       </div>
     `;
     this.pvCanvas = panel.querySelector('[data-obs2d-pv-canvas]')!;
     this.pvMetaEl = panel.querySelector('[data-obs2d-pv-meta]')!;
+    this.pvSkeletonEl = panel.querySelector<HTMLElement>('[data-obs2d-pv-skeleton]') ?? undefined;
     panel.querySelector('[data-obs2d-pv-close]')?.addEventListener('click', () => {
       this.clearPvState({ hidePanel: true });
     });
@@ -2361,12 +2371,12 @@ export class Observatory2DInspector {
       <div class="obs2d-ds9-dialog" role="dialog" aria-modal="true" aria-label="DS9 Region File Import and Export">
         <div class="obs2d-card-head" style="padding:8px 12px;">
           <span class="obs2d-card-title" style="font-size:12px;">DS9 v4.1 Region File (.reg) Import / Export</span>
-          <button type="button" class="obs2d-btn" data-obs2d-ds9-close>Close</button>
+          <button type="button" class="obs2d-btn" data-obs2d-ds9-close data-cursor="pointer">Close</button>
         </div>
         <textarea class="obs2d-ds9-textarea" data-obs2d-ds9-text spellcheck="false" aria-label="DS9 region file text"></textarea>
         <div class="obs2d-ds9-footer">
           <div class="obs2d-group">
-            <select class="obs2d-select" data-obs2d-ds9-frame aria-label="DS9 coordinate frame">
+            <select class="obs2d-select" data-obs2d-ds9-frame data-cursor="pointer" aria-label="DS9 coordinate frame">
               <option value="image">image</option>
               <option value="physical">physical</option>
               <option value="fk5">fk5</option>
@@ -2376,10 +2386,10 @@ export class Observatory2DInspector {
           </div>
           <div class="obs2d-group">
             <input type="file" accept=".reg,.txt,text/plain" data-obs2d-ds9-file style="display:none" aria-label="Load DS9 region file from disk" />
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-upload data-tooltip="Load a DS9 .reg file from disk">Load .reg</button>
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy data-tooltip="Copy DS9 .reg text to clipboard">Copy</button>
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download data-tooltip="Download DS9 v4.1 .reg file">Download .reg</button>
-            <button type="button" class="obs2d-chip-btn active" data-obs2d-ds9-import data-tooltip="Parse and apply DS9 .reg regions onto the 2D map">Import .reg</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-upload data-cursor="pointer" data-tooltip="Load a DS9 .reg file from disk">Load .reg</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy data-cursor="pointer" data-tooltip="Copy DS9 .reg text to clipboard">Copy</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download data-cursor="pointer" data-tooltip="Download DS9 v4.1 .reg file">Download .reg</button>
+            <button type="button" class="obs2d-chip-btn active" data-obs2d-ds9-import data-cursor="pointer" data-tooltip="Parse and apply DS9 .reg regions onto the 2D map">Import .reg</button>
           </div>
         </div>
       </div>
@@ -2811,7 +2821,15 @@ export class Observatory2DInspector {
     const controller = new AbortController();
     this.statsAbort = controller;
 
-    this.statsMetaEl.textContent = `Computing ${region.kind} stats...`;
+    this.statsMetaEl.textContent = `Computing ${region.kind} stats…`;
+    if (!this.lastPhotometry && this.statsKpiEl) {
+      this.statsKpiEl.innerHTML = `<div style="grid-column:1 / -1;">${renderSkeletonLines({
+        label: `Computing ${region.kind} region statistics`,
+        widths: [46, 84, 66],
+        includeTitle: true,
+        compact: true,
+      })}</div>`;
+    }
     try {
       const payloadData = new Array<number | null>(map.values.length);
       for (let i = 0; i < map.values.length; i++) {
@@ -2841,6 +2859,7 @@ export class Observatory2DInspector {
       if (controller.signal.aborted || seq !== this.statsReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statsMetaEl.textContent = `Stats error: ${msg}`;
+      this.renderStatsPanel();
     }
   }
 
@@ -2943,6 +2962,24 @@ export class Observatory2DInspector {
     ctx.fillText(`${fmtCompact(st.hist_edges[0], 1)}..${fmtCompact(st.hist_edges[1], 1)}`, w - 4, 2);
   }
 
+  private setPvSkeletonVisible(visible: boolean, label = 'Extracting Position-Velocity slit'): void {
+    if (!this.pvSkeletonEl) return;
+    if (visible) {
+      this.pvSkeletonEl.innerHTML = renderSkeletonLines({
+        label,
+        widths: [44, 86, 68],
+        includeTitle: true,
+        compact: true,
+      });
+      this.pvSkeletonEl.hidden = false;
+      this.pvSkeletonEl.style.display = 'flex';
+    } else {
+      this.pvSkeletonEl.hidden = true;
+      this.pvSkeletonEl.style.display = 'none';
+      this.pvSkeletonEl.innerHTML = '';
+    }
+  }
+
   private async fetchPvSlice(slit: Extract<Region2D, { kind: 'slit' }>): Promise<void> {
     const map = this.opts.getActiveMap();
     if (!map) {
@@ -2968,7 +3005,10 @@ export class Observatory2DInspector {
 
     this.pvPanelEl?.classList?.add('visible');
     if (this.pvMetaEl) {
-      this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
+      this.pvMetaEl.textContent = 'Extracting Position-Velocity slit…';
+    }
+    if (!this.lastPv) {
+      this.setPvSkeletonVisible(true, 'Extracting Position-Velocity slit');
     }
 
     const isHostedCube = map.pvSource === 'hosted-cube' && typeof map.computeHostedPv === 'function';
@@ -3049,6 +3089,7 @@ export class Observatory2DInspector {
       this.lastPv = json.pv;
       this.lastPvCubeName = json.cube_name;
       this.lastPvUnit = json.flux_unit;
+      this.setPvSkeletonVisible(false);
       const wStr = Number.isInteger(json.pv.width_px) ? json.pv.width_px.toFixed(0) : json.pv.width_px.toFixed(2);
       if (this.pvMetaEl) {
         this.pvMetaEl.textContent = `L = ${json.pv.slit_length_kpc.toFixed(1)} kpc | PA ${json.pv.slit_pa_deg.toFixed(0)}° | w = ${wStr} px | ${json.elapsed_ms.toFixed(1)} ms`;
@@ -3071,6 +3112,7 @@ export class Observatory2DInspector {
       this.lastPv = null;
       this.lastPvCubeName = '';
       this.lastPvUnit = '';
+      this.setPvSkeletonVisible(false);
       if (this.pvRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(this.pvRafId);
       }
