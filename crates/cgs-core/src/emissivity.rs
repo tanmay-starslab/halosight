@@ -1718,7 +1718,8 @@ mod tests {
             for &ds_kpc in &[0.1, 10.0, 250.0] {
                 for &z in &[0.0, 0.5, 2.0, 6.0] {
                     let resp = evaluate_all_emissivities_at_z(log_nh, log_t, log_z, ds_kpc, z);
-                    for idx in 0..NUM_LINES {
+                    assert_eq!(resp.lines.len(), NUM_LINES);
+                    for (idx, line) in resp.lines.iter().enumerate() {
                         let log_eps = log10_emissivity(idx, log_nh, log_z, log_t);
                         let eps = emissivity_cgs(idx, log_nh, log_z, log_t);
                         let integral = eps * ds_kpc * CM_PER_KPC;
@@ -1749,7 +1750,7 @@ mod tests {
                                 "line {idx}: log10_surface_brightness vs slab mismatch"
                             );
                             assert!(
-                                (resp.lines[idx].log_sb - slab_log).abs() < 1e-9,
+                                (line.log_sb - slab_log).abs() < 1e-9,
                                 "line {idx}: evaluate_all log_sb vs slab mismatch"
                             );
                         } else {
