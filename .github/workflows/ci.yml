@@ -30,6 +30,7 @@ jobs:
       python: ${{ steps.filter.outputs.python }}
       tauri: ${{ steps.filter.outputs.tauri }}
       grizli: ${{ steps.filter.outputs.grizli }}
+      security: ${{ steps.filter.outputs.security }}
     steps:
       - name: Checkout repository
         if: github.event_name == 'pull_request'
@@ -58,7 +59,15 @@ jobs:
                   for k, v in flags.items():
                       fh.write(f"{k}={'true' if v else 'false'}\n")
 
-          all_true = {"full": True, "rust": True, "ui": True, "python": True, "tauri": True, "grizli": True}
+          all_true = {
+              "full": True,
+              "rust": True,
+              "ui": True,
+              "python": True,
+              "tauri": True,
+              "grizli": True,
+              "security": True,
+          }
 
           if event != "pull_request":
               emit(all_true, f"event={event}")
@@ -95,10 +104,11 @@ jobs:
               "python": False,
               "tauri": False,
               "grizli": False,
+              "security": False,
           }
 
           full_re = re.compile(
-              r"^(\.github/workflows/ci\.yml|\.github/requirements/|deny\.toml|Makefile)$"
+              r"^(\.github/workflows/ci\.yml$|\.github/requirements/|deny\.toml$|Makefile$)"
           )
           rust_re = re.compile(
               r"^(crates/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|assets/)"
@@ -112,6 +122,9 @@ jobs:
           )
           grizli_re = re.compile(
               r"^(scripts/.*(grizli|sed)|\.github/requirements/grizli\.txt$)"
+          )
+          security_re = re.compile(
+              r"^(ui/package-lock\.json$|ui/package\.json$|python/cgs_client/pyproject\.toml$|Cargo\.lock$|src-tauri/Cargo\.lock$|deny\.toml$|\.github/requirements/)"
           )
 
           for f in files:
@@ -127,6 +140,8 @@ jobs:
                   flags["python"] = True
               if grizli_re.search(f):
                   flags["grizli"] = True
+              if security_re.search(f):
+                  flags["security"] = True
 
           if not files:
               flags["full"] = True
@@ -606,10 +621,11 @@ jobs:
       - name: Run cargo clippy on src-tauri
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
-      - name: Run cargo tests on workspace (nextest + doctests)
-        run: |
-          cargo nextest run --locked --workspace --no-fail-fast
-          cargo test --locked --workspace --doc
+      - name: Run cargo nextest on workspace
+        run: cargo nextest run --locked --workspace --no-fail-fast
+
+      - name: Run cargo doctests on workspace
+        run: cargo test --locked --workspace --doc
 
       - name: Run cargo test on src-tauri
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -617,7 +633,7 @@ jobs:
   security-audit:
     name: Supply-Chain & Security Audit
     needs: [changes]
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.tauri == 'true'
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.tauri == 'true' || needs.changes.outputs.security == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
