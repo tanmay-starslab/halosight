@@ -11,6 +11,7 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap, getModalFocusableElements } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -670,13 +671,13 @@ export class CigaleToolkitModal {
           </div>
           <div class="cigale-header-actions">
             <span class="cigale-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical UV-to-radio SED preview; switches to Real Upstream when pcigale executes">Analytical Preview</span>
-            <button type="button" class="cigale-btn" data-action="install-env" style="display:none;">Install pcigale</button>
-            <button type="button" class="cigale-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
-            <button type="button" class="cigale-btn cigale-btn-primary" data-action="download-ini">Export pcigale.ini</button>
-            <button type="button" class="cigale-btn" data-action="export-json">Export JSON</button>
-            <button type="button" class="cigale-btn" data-action="export-csv">Export CSV</button>
-            <button type="button" class="cigale-btn" data-action="copy-bibtex">Copy BibTeX</button>
-            <button type="button" class="cigale-close" data-action="close" aria-label="Close CIGALE Studio">&times;</button>
+            <button type="button" class="cigale-btn" data-action="install-env" data-cursor="pointer" style="display:none;">Install pcigale</button>
+            <button type="button" class="cigale-btn" data-action="run-upstream" data-cursor="pointer" style="display:none;">Run Upstream</button>
+            <button type="button" class="cigale-btn cigale-btn-primary" data-action="download-ini" data-cursor="pointer">Export pcigale.ini</button>
+            <button type="button" class="cigale-btn" data-action="export-json" data-cursor="pointer">Export JSON</button>
+            <button type="button" class="cigale-btn" data-action="export-csv" data-cursor="pointer">Export CSV</button>
+            <button type="button" class="cigale-btn" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
+            <button type="button" class="cigale-close" data-action="close" data-cursor="pointer" aria-label="Close CIGALE Studio">&times;</button>
           </div>
         </header>
 
@@ -684,7 +685,7 @@ export class CigaleToolkitModal {
           <aside class="cigale-controls" aria-label="SED Parameters">
             <div class="cigale-field">
               <label for="cigale-preset">Galaxy Preset</label>
-              <select id="cigale-preset" data-param="preset">
+              <select id="cigale-preset" data-param="preset" data-cursor="pointer">
                 <option value="star_forming_spiral">Main-Sequence Spiral</option>
                 <option value="ulirg_starburst">Dusty ULIRG Starburst</option>
                 <option value="type1_quasar_host">Type 1 Quasar Host</option>
@@ -697,14 +698,14 @@ export class CigaleToolkitModal {
             <div class="cigale-row-2">
               <div class="cigale-field">
                 <label for="cigale-dust-model">Dust Template</label>
-                <select id="cigale-dust-model" data-param="dustModel">
+                <select id="cigale-dust-model" data-param="dustModel" data-cursor="pointer">
                   <option value="draine_li2014">Draine &amp; Li (dl2014)</option>
                   <option value="dale2014">Dale+14 (dale2014)</option>
                 </select>
               </div>
               <div class="cigale-field">
                 <label for="cigale-agn-model">AGN Torus</label>
-                <select id="cigale-agn-model" data-param="agnModel">
+                <select id="cigale-agn-model" data-param="agnModel" data-cursor="pointer">
                   <option value="skirtor2016">SKIRTOR (2016)</option>
                   <option value="fritz2006">Fritz (2006)</option>
                 </select>
@@ -717,7 +718,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-z">Redshift <em>z</em></label>
                   <span data-val="redshift">0.05</span>
                 </div>
-                <input id="cigale-z" type="range" min="0.01" max="5.0" step="0.01" value="0.05" data-param="redshift" />
+                <input id="cigale-z" type="range" min="0.01" max="5.0" step="0.01" value="0.05" data-param="redshift" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider">
@@ -725,7 +726,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-mstar">log<sub>10</sub>(<em>M</em><sub>★</sub> / M<sub>☉</sub>)</label>
                   <span data-val="log10Mstar">10.60</span>
                 </div>
-                <input id="cigale-mstar" type="range" min="8.0" max="12.0" step="0.05" value="10.6" data-param="log10Mstar" />
+                <input id="cigale-mstar" type="range" min="8.0" max="12.0" step="0.05" value="10.6" data-param="log10Mstar" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider">
@@ -733,7 +734,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-sfr">SFR (M<sub>☉</sub> yr<sup>&minus;1</sup>)</label>
                   <span data-val="sfr">8.5</span>
                 </div>
-                <input id="cigale-sfr" type="range" min="0.0" max="500" step="0.5" value="8.5" data-param="sfr" />
+                <input id="cigale-sfr" type="range" min="0.0" max="500" step="0.5" value="8.5" data-param="sfr" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider">
@@ -741,7 +742,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-av">Attenuation <em>A</em><sub>V</sub> (mag)</label>
                   <span data-val="avMag">1.15</span>
                 </div>
-                <input id="cigale-av" type="range" min="0.0" max="5.0" step="0.05" value="1.15" data-param="avMag" />
+                <input id="cigale-av" type="range" min="0.0" max="5.0" step="0.05" value="1.15" data-param="avMag" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider" data-dust-control="dl2014">
@@ -749,7 +750,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-umin">Radiation Field <em>U</em><sub>min</sub></label>
                   <span data-val="uMin">4.0</span>
                 </div>
-                <input id="cigale-umin" type="range" min="0.5" max="50" step="0.5" value="4.0" data-param="uMin" />
+                <input id="cigale-umin" type="range" min="0.5" max="50" step="0.5" value="4.0" data-param="uMin" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider" data-dust-control="dale2014" hidden>
@@ -757,7 +758,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-alpha-dale">Dale+14 Slope <em>&alpha;</em></label>
                   <span data-val="alphaDale">2.00</span>
                 </div>
-                <input id="cigale-alpha-dale" type="range" min="0.5" max="4.0" step="0.05" value="2.0" data-param="alphaDale" />
+                <input id="cigale-alpha-dale" type="range" min="0.5" max="4.0" step="0.05" value="2.0" data-param="alphaDale" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider">
@@ -765,7 +766,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-fagn">AGN Fraction <em>f</em><sub>AGN</sub></label>
                   <span data-val="fracAgn">0.05</span>
                 </div>
-                <input id="cigale-fagn" type="range" min="0.0" max="0.90" step="0.01" value="0.05" data-param="fracAgn" />
+                <input id="cigale-fagn" type="range" min="0.0" max="0.90" step="0.01" value="0.05" data-param="fracAgn" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider">
@@ -773,7 +774,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-angle">Viewing Angle <em>&theta;</em> (&deg;)</label>
                   <span data-val="viewingAngle">65&deg;</span>
                 </div>
-                <input id="cigale-angle" type="range" min="0" max="90" step="5" value="65" data-param="viewingAngle" />
+                <input id="cigale-angle" type="range" min="0" max="90" step="5" value="65" data-param="viewingAngle" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider">
@@ -781,7 +782,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-qir">FIR-Radio <em>q</em><sub>IR</sub></label>
                   <span data-val="qIr">2.58</span>
                 </div>
-                <input id="cigale-qir" type="range" min="1.5" max="3.4" step="0.02" value="2.58" data-param="qIr" />
+                <input id="cigale-qir" type="range" min="1.5" max="3.4" step="0.02" value="2.58" data-param="qIr" data-cursor="pointer" />
               </div>
 
               <div class="cigale-slider">
@@ -789,25 +790,25 @@ export class CigaleToolkitModal {
                   <label for="cigale-ragn">Radio-Loud <em>R</em><sub>AGN</sub></label>
                   <span data-val="rAgnRadio">0</span>
                 </div>
-                <input id="cigale-ragn" type="range" min="0" max="100" step="1" value="0" data-param="rAgnRadio" />
+                <input id="cigale-ragn" type="range" min="0" max="100" step="1" value="0" data-param="rAgnRadio" data-cursor="pointer" />
               </div>
             </div>
 
             <div class="cigale-layers" aria-label="SED Component Overlays">
-              <label><input type="checkbox" data-layer="total" checked /> Total SED</label>
-              <label><input type="checkbox" data-layer="stellarInt" checked /> Intrinsic Stellar</label>
-              <label><input type="checkbox" data-layer="stellarAtt" checked /> Attenuated Stellar</label>
-              <label><input type="checkbox" data-layer="dust" checked /> Dust IR</label>
-              <label><input type="checkbox" data-layer="agn" checked /> AGN Torus</label>
-              <label><input type="checkbox" data-layer="radio" checked /> Radio</label>
+              <label><input type="checkbox" data-layer="total" data-cursor="pointer" checked /> Total SED</label>
+              <label><input type="checkbox" data-layer="stellarInt" data-cursor="pointer" checked /> Intrinsic Stellar</label>
+              <label><input type="checkbox" data-layer="stellarAtt" data-cursor="pointer" checked /> Attenuated Stellar</label>
+              <label><input type="checkbox" data-layer="dust" data-cursor="pointer" checked /> Dust IR</label>
+              <label><input type="checkbox" data-layer="agn" data-cursor="pointer" checked /> AGN Torus</label>
+              <label><input type="checkbox" data-layer="radio" data-cursor="pointer" checked /> Radio</label>
             </div>
 
             <div class="cigale-field">
               <label for="cigale-upload-input">User Photometry / SED (CSV / FITS / JSON)</label>
               <input id="cigale-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="cigale-btn" data-action="upload-file" style="flex:1;">Upload File</button>
-                <button type="button" class="cigale-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="cigale-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;">Upload File</button>
+                <button type="button" class="cigale-btn" data-action="clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <span class="cigale-subtitle" data-role="upload-status">No user photometry loaded</span>
             </div>
@@ -817,7 +818,7 @@ export class CigaleToolkitModal {
             <div class="cigale-kpi-strip" data-role="kpi"></div>
 
             <div class="cigale-plot-wrap">
-              <canvas role="img" class="cigale-canvas" aria-label="Decomposed UV-to-Radio SED"></canvas>
+              <canvas role="img" class="cigale-canvas" data-cursor="crosshair" aria-label="Decomposed UV-to-Radio SED"></canvas>
             </div>
 
             <div class="cigale-lower-grid">
@@ -842,7 +843,7 @@ export class CigaleToolkitModal {
               <section class="cigale-panel">
                 <div class="cigale-panel-head">
                   <h3>pcigale.ini Preview</h3>
-                  <button type="button" class="cigale-btn cigale-btn-sm" data-action="copy-ini">Copy</button>
+                  <button type="button" class="cigale-btn cigale-btn-sm" data-action="copy-ini" data-cursor="pointer">Copy</button>
                 </div>
                 <pre class="cigale-ini-pre" data-role="ini-preview"></pre>
               </section>
@@ -1299,6 +1300,23 @@ export class CigaleToolkitModal {
     this.opts.onNotify?.('Exported CIGALE SED CSV', `${this.data.sed.length} wavelength points`);
   }
 
+  private renderColdSkeletons(): void {
+    this.kpiEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+      label: 'Synthesizing CIGALE UV-to-radio energy-balance diagnostics',
+      cards: [{ titleWidth: 44, lineWidths: [76, 58], compact: true }],
+    })}</div>`;
+    this.photBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonLines({
+      label: 'Synthesizing CIGALE panchromatic photometry table',
+      widths: [62, 86, 74, 80],
+      includeTitle: true,
+    })}</td></tr>`;
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    this.kpiEl.innerHTML = '';
+    this.photBodyEl.innerHTML = '';
+  }
+
   private async runModel(): Promise<void> {
     this.runAbort?.abort();
     this.upstreamAbort?.abort();
@@ -1307,6 +1325,9 @@ export class CigaleToolkitModal {
     const ctrl = new AbortController();
     this.runAbort = ctrl;
     const seq = ++this.reqSeq;
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     this.statusEl.textContent = 'Synthesizing panchromatic SED...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/cigale/run`, {
@@ -1358,6 +1379,9 @@ export class CigaleToolkitModal {
         return;
       }
       const msg = err instanceof Error ? err.message : 'Request failed';
+      if (!this.data) {
+        this.clearColdSkeletonsOnError();
+      }
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.runAbort === ctrl) {

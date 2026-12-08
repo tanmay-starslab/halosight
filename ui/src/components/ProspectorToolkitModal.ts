@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitCsv,
@@ -533,6 +534,39 @@ export class ProspectorToolkitModal {
     }, 160);
   }
 
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Computing Prospector Bayesian SED diagnostics',
+        cards: [{ titleWidth: 42, lineWidths: [74, 56], compact: true }],
+      })}</div>`;
+    }
+    if (this.photometryTableEl) {
+      this.photometryTableEl.innerHTML = renderSkeletonCardStack({
+        label: 'Synthesizing Prospector broadband photometry table',
+        cards: [
+          { titleWidth: 46, lineWidths: [86, 72] },
+          { titleWidth: 38, lineWidths: [80, 64], compact: true },
+        ],
+      });
+    }
+    if (this.posteriorTableEl) {
+      this.posteriorTableEl.innerHTML = renderSkeletonCardStack({
+        label: 'Computing Prospector Laplace posterior summary',
+        cards: [
+          { titleWidth: 44, lineWidths: [82, 68] },
+          { titleWidth: 36, lineWidths: [76, 60], compact: true },
+        ],
+      });
+    }
+  }
+
+  private clearColdSkeletonsOnError(): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.photometryTableEl) this.photometryTableEl.innerHTML = '';
+    if (this.posteriorTableEl) this.posteriorTableEl.innerHTML = '';
+  }
+
   private async runModel(): Promise<void> {
     this.runAbortController?.abort();
     const controller = new AbortController();
@@ -541,6 +575,9 @@ export class ProspectorToolkitModal {
 
     this.loading = true;
     this.errorMsg = null;
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
     this.updateStatus();
 
     try {
@@ -583,6 +620,9 @@ export class ProspectorToolkitModal {
     } catch (err) {
       if (controller.signal.aborted || reqGen !== this.runRequestGen) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
+      if (!this.result) {
+        this.clearColdSkeletonsOnError();
+      }
     } finally {
       if (reqGen === this.runRequestGen) {
         this.runAbortController = null;
@@ -618,15 +658,15 @@ export class ProspectorToolkitModal {
             <span class="prospector-subtitle prospector-bridge-badge">Analytical Preview</span>
           </div>
           <div class="prospector-header-actions">
-            <button type="button" class="btn-secondary prospector-btn-install-env" style="display:none;" data-tooltip="Install managed Python uv environment 'sed' with Prospector and FSPS">Install Managed Env (sed)</button>
-            <button type="button" class="btn-secondary prospector-btn-run-upstream" style="display:none;" data-tooltip="Execute real upstream Prospector Bayesian SED inference in the managed sed env">Run Upstream</button>
-            ${this.opts.onRunUpstream ? '<button type="button" class="btn-secondary prospector-btn-sed-lab" data-tooltip="Hand off photometry and redshift to the Upstream SED Workbench">SED Lab</button>' : ''}
-            <button type="button" class="btn-secondary prospector-btn-export-csv" data-tooltip="Download photometry &amp; residuals as CSV">Export CSV</button>
-            <button type="button" class="btn-secondary prospector-btn-export-json" data-tooltip="Download full Prospector SED payload with provenance as JSON">Export JSON</button>
-            <button type="button" class="btn-secondary prospector-btn-copy-py" data-tooltip="Copy canonical run_prospector.py">Copy run_prospector.py</button>
-            <button type="button" class="btn-secondary prospector-btn-dl-py" data-tooltip="Download canonical run_prospector.py">Download .py</button>
-            <button type="button" class="btn-secondary prospector-btn-popout" data-tooltip="Open in full-window tab">Pop Out</button>
-            <button type="button" class="modal-close prospector-btn-close" aria-label="Close Prospector Studio">&times;</button>
+            <button type="button" class="btn-secondary prospector-btn-install-env" data-cursor="pointer" style="display:none;" data-tooltip="Install managed Python uv environment 'sed' with Prospector and FSPS">Install Managed Env (sed)</button>
+            <button type="button" class="btn-secondary prospector-btn-run-upstream" data-cursor="pointer" style="display:none;" data-tooltip="Execute real upstream Prospector Bayesian SED inference in the managed sed env">Run Upstream</button>
+            ${this.opts.onRunUpstream ? '<button type="button" class="btn-secondary prospector-btn-sed-lab" data-cursor="pointer" data-tooltip="Hand off photometry and redshift to the Upstream SED Workbench">SED Lab</button>' : ''}
+            <button type="button" class="btn-secondary prospector-btn-export-csv" data-cursor="pointer" data-tooltip="Download photometry &amp; residuals as CSV">Export CSV</button>
+            <button type="button" class="btn-secondary prospector-btn-export-json" data-cursor="pointer" data-tooltip="Download full Prospector SED payload with provenance as JSON">Export JSON</button>
+            <button type="button" class="btn-secondary prospector-btn-copy-py" data-cursor="pointer" data-tooltip="Copy canonical run_prospector.py">Copy run_prospector.py</button>
+            <button type="button" class="btn-secondary prospector-btn-dl-py" data-cursor="pointer" data-tooltip="Download canonical run_prospector.py">Download .py</button>
+            <button type="button" class="btn-secondary prospector-btn-popout" data-cursor="pointer" data-tooltip="Open in full-window tab">Pop Out</button>
+            <button type="button" class="modal-close prospector-btn-close" data-cursor="pointer" aria-label="Close Prospector Studio">&times;</button>
           </div>
         </div>
 
@@ -634,7 +674,7 @@ export class ProspectorToolkitModal {
           <aside class="prospector-sidebar" aria-label="Prospector Model Controls">
             <div class="prospector-control-group">
               <label class="prospector-label" for="prospector-preset">Galaxy Preset</label>
-              <select id="prospector-preset" class="prospector-select">
+              <select id="prospector-preset" class="prospector-select" data-cursor="pointer">
                 <option value="star_forming_disk">Star-Forming Disk</option>
                 <option value="quiescent_elliptical">Quiescent Elliptical</option>
                 <option value="dusty_agn_host">Dusty AGN Host</option>
@@ -644,7 +684,7 @@ export class ProspectorToolkitModal {
 
             <div class="prospector-control-group">
               <label class="prospector-label" for="prospector-sfh">SFH Model</label>
-              <select id="prospector-sfh" class="prospector-select">
+              <select id="prospector-sfh" class="prospector-select" data-cursor="pointer">
                 <option value="continuity_leja19">Continuity (Leja+19 5-bin)</option>
                 <option value="delayed_tau">Parametric Delayed-&tau;</option>
               </select>
@@ -653,58 +693,58 @@ export class ProspectorToolkitModal {
             <div class="prospector-slider-grid">
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>Redshift z</span><output data-out="redshift">0.15</output></span>
-                <input type="range" data-field="redshift" min="0.01" max="10.0" step="0.01" value="0.15" />
+                <input type="range" data-field="redshift" data-cursor="pointer" min="0.01" max="10.0" step="0.01" value="0.15" />
               </label>
 
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>log<sub>10</sub>(M<sub>*</sub> / M<sub>&#9737;</sub>)</span><output data-out="log_mass">10.40</output></span>
-                <input type="range" data-field="log_mass" min="7.0" max="12.2" step="0.05" value="10.4" />
+                <input type="range" data-field="log_mass" data-cursor="pointer" min="7.0" max="12.2" step="0.05" value="10.4" />
               </label>
 
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>log<sub>10</sub>(Z / Z<sub>&#9737;</sub>)</span><output data-out="logzsol">-0.15</output></span>
-                <input type="range" data-field="logzsol" min="-1.8" max="0.25" step="0.05" value="-0.15" />
+                <input type="range" data-field="logzsol" data-cursor="pointer" min="-1.8" max="0.25" step="0.05" value="-0.15" />
               </label>
 
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>Dust &tau;<sub>V</sub> (dust2)</span><output data-out="dust2">0.45</output></span>
-                <input type="range" data-field="dust2" min="0.0" max="3.0" step="0.05" value="0.45" />
+                <input type="range" data-field="dust2" data-cursor="pointer" min="0.0" max="3.0" step="0.05" value="0.45" />
               </label>
 
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>KC13 Slope &delta;</span><output data-out="dust_index">-0.10</output></span>
-                <input type="range" data-field="dust_index" min="-1.2" max="0.4" step="0.05" value="-0.1" />
+                <input type="range" data-field="dust_index" data-cursor="pointer" min="-1.2" max="0.4" step="0.05" value="-0.1" />
               </label>
 
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>AGN Torus f<sub>AGN</sub></span><output data-out="fagn">0.04</output></span>
-                <input type="range" data-field="fagn" min="0.0" max="1.0" step="0.02" value="0.04" />
+                <input type="range" data-field="fagn" data-cursor="pointer" min="0.0" max="1.0" step="0.02" value="0.04" />
               </label>
 
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>Torus &tau;<sub>AGN</sub></span><output data-out="agn_tau">20</output></span>
-                <input type="range" data-field="agn_tau" min="5" max="120" step="5" value="20" />
+                <input type="range" data-field="agn_tau" data-cursor="pointer" min="5" max="120" step="5" value="20" />
               </label>
 
               <div class="prospector-delayed-only" hidden>
                 <label class="prospector-slider-row">
                   <span class="prospector-slider-head"><span>Age t<sub>age</sub> (Gyr)</span><output data-out="tage_gyr">5.0</output></span>
-                  <input type="range" data-field="tage_gyr" min="0.1" max="12.5" step="0.1" value="5.0" />
+                  <input type="range" data-field="tage_gyr" data-cursor="pointer" min="0.1" max="12.5" step="0.1" value="5.0" />
                 </label>
                 <label class="prospector-slider-row">
                   <span class="prospector-slider-head"><span>Timescale &tau; (Gyr)</span><output data-out="tau_gyr">1.8</output></span>
-                  <input type="range" data-field="tau_gyr" min="0.1" max="10.0" step="0.1" value="1.8" />
+                  <input type="range" data-field="tau_gyr" data-cursor="pointer" min="0.1" max="10.0" step="0.1" value="1.8" />
                 </label>
               </div>
 
               <label class="prospector-checkbox-row">
-                <input type="checkbox" data-field="add_neb_emission" checked />
+                <input type="checkbox" data-field="add_neb_emission" data-cursor="pointer" checked />
                 <span>Nebular Emission Lines</span>
               </label>
 
               <label class="prospector-slider-row">
                 <span class="prospector-slider-head"><span>Ionization log U</span><output data-out="gas_logu">-2.5</output></span>
-                <input type="range" data-field="gas_logu" min="-4.0" max="-1.2" step="0.1" value="-2.5" />
+                <input type="range" data-field="gas_logu" data-cursor="pointer" min="-4.0" max="-1.2" step="0.1" value="-2.5" />
               </label>
             </div>
 
@@ -712,8 +752,8 @@ export class ProspectorToolkitModal {
               <label class="prospector-label" for="prospector-upload-input">User Photometry / Spectrum</label>
               <input id="prospector-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" class="prospector-upload-input" style="display:none;" aria-label="Upload user photometry or spectrum file" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="btn-secondary prospector-btn-upload" style="flex:1;">Upload CSV / FITS / HDF5</button>
-                <button type="button" class="btn-secondary prospector-btn-clear-upload" style="display:none;">Clear</button>
+                <button type="button" class="btn-secondary prospector-btn-upload" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="btn-secondary prospector-btn-clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
               </div>
               <div class="prospector-upload-status" style="font-size:11px;margin-top:4px;opacity:0.85;">No user dataset loaded</div>
             </div>
@@ -725,14 +765,14 @@ export class ProspectorToolkitModal {
             <div class="prospector-kpi-strip"></div>
 
             <div class="prospector-tabs" role="tablist" aria-label="Prospector Views">
-              <button type="button" id="prospector-tab-sed" role="tab" tabindex="0" class="prospector-tab active" data-tab="sed" aria-controls="prospector-panel-sed" aria-selected="true">SED &amp; Residuals</button>
-              <button type="button" id="prospector-tab-sfh" role="tab" tabindex="-1" class="prospector-tab" data-tab="sfh" aria-controls="prospector-panel-sfh" aria-selected="false">SFH &amp; Posterior</button>
-              <button type="button" id="prospector-tab-script" role="tab" tabindex="-1" class="prospector-tab" data-tab="script" aria-controls="prospector-panel-script" aria-selected="false">run_prospector.py</button>
+              <button type="button" id="prospector-tab-sed" role="tab" tabindex="0" class="prospector-tab active" data-tab="sed" data-cursor="pointer" aria-controls="prospector-panel-sed" aria-selected="true">SED &amp; Residuals</button>
+              <button type="button" id="prospector-tab-sfh" role="tab" tabindex="-1" class="prospector-tab" data-tab="sfh" data-cursor="pointer" aria-controls="prospector-panel-sfh" aria-selected="false">SFH &amp; Posterior</button>
+              <button type="button" id="prospector-tab-script" role="tab" tabindex="-1" class="prospector-tab" data-tab="script" data-cursor="pointer" aria-controls="prospector-panel-script" aria-selected="false">run_prospector.py</button>
             </div>
 
             <div id="prospector-panel-sed" class="prospector-panel" data-panel="sed" role="tabpanel" aria-labelledby="prospector-tab-sed">
               <div class="prospector-canvas-wrap">
-                <canvas role="img" class="prospector-sed-canvas" aria-label="Prospector diagnostic plot"></canvas>
+                <canvas role="img" class="prospector-sed-canvas" data-cursor="crosshair" aria-label="Prospector diagnostic plot"></canvas>
                 <div class="prospector-hover-readout">Hover SED for wavelength and flux</div>
               </div>
               <div class="prospector-photometry-wrap"></div>
@@ -740,7 +780,7 @@ export class ProspectorToolkitModal {
 
             <div id="prospector-panel-sfh" class="prospector-panel" data-panel="sfh" role="tabpanel" aria-labelledby="prospector-tab-sfh" hidden>
               <div class="prospector-canvas-wrap prospector-sfh-wrap">
-                <canvas role="img" class="prospector-sfh-canvas" aria-label="Prospector diagnostic plot"></canvas>
+                <canvas role="img" class="prospector-sfh-canvas" data-cursor="crosshair" aria-label="Prospector diagnostic plot"></canvas>
               </div>
               <div class="prospector-posterior-wrap"></div>
             </div>
@@ -749,9 +789,9 @@ export class ProspectorToolkitModal {
               <div class="prospector-script-toolbar">
                 <span>Canonical Prospector + dynesty Script</span>
                 <div class="prospector-script-btns">
-                  <button type="button" class="btn-secondary prospector-btn-copy-bib">Copy BibTeX</button>
-                  <button type="button" class="btn-secondary prospector-btn-copy-py-inline">Copy Script</button>
-                  <button type="button" class="btn-secondary prospector-btn-dl-py-inline">Download .py</button>
+                  <button type="button" class="btn-secondary prospector-btn-copy-bib" data-cursor="pointer">Copy BibTeX</button>
+                  <button type="button" class="btn-secondary prospector-btn-copy-py-inline" data-cursor="pointer">Copy Script</button>
+                  <button type="button" class="btn-secondary prospector-btn-dl-py-inline" data-cursor="pointer">Download .py</button>
                 </div>
               </div>
               <pre class="prospector-code-block"><code class="prospector-script-code"></code></pre>
