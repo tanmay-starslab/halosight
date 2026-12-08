@@ -3993,6 +3993,61 @@ pub(crate) fn not_modified_response(
     (StatusCode::NOT_MODIFIED, headers).into_response()
 }
 
+/// Build an RFC 9110 JSON response from pre-serialized bytes and a precomputed SHA-256 `ETag`,
+/// returning `304 Not Modified` with empty body when `If-None-Match` matches.
+pub(crate) fn bytes_sha256_etag_response(
+    req_headers: &axum::http::HeaderMap,
+    bytes: axum::body::Bytes,
+    etag: &str,
+    cache_control: &'static str,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+
+    if if_none_match_matches(req_headers, etag) {
+        return not_modified_response(etag, cache_control);
+    }
+    let mut headers = HeaderMap::with_capacity(4);
+    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Ok(etag_val) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, etag_val);
+    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+/// Serialize `payload` to JSON and return an RFC 9110 response with a deterministic strong
+/// SHA-256 `ETag`, `Cache-Control`, `x-cgs-cache`, and `304 Not Modified` handling.
+pub(crate) fn json_sha256_etag_response<T: Serialize>(
+    req_headers: &axum::http::HeaderMap,
+    payload: &T,
+    cache_control: &'static str,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    match serde_json::to_vec(payload) {
+        Ok(bytes) => {
+            let etag = compute_sha256_etag(&bytes);
+            bytes_sha256_etag_response(
+                req_headers,
+                axum::body::Bytes::from(bytes),
+                &etag,
+                cache_control,
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("JSON serialization failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 /// Build an HTTP response for static/immutable bytes with `Cache-Control`, `ETag`, and
 /// `304 Not Modified` handling when `If-None-Match` matches.
 pub(crate) fn bytes_cached_with_etag(

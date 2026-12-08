@@ -1029,7 +1029,12 @@ struct CatalogsResponseRef<'a> {
     demo_presets: &'static [DemoPresetInfo],
 }
 
-pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Response {
+const CATALOGS_CACHE_CONTROL: &str = "private, no-cache";
+
+pub(crate) async fn catalogs_handler(
+    State(state): State<AppState>,
+    req_headers: axum::http::HeaderMap,
+) -> Response {
     let active_snapshot = state
         .loaded
         .read()
@@ -1041,22 +1046,7 @@ pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Response 
         active_snapshot,
         demo_presets: DEMO_PRESETS,
     };
-    match serde_json::to_vec(&payload) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static("application/json"),
-            )],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Failed to serialize catalogs: {e}") })),
-        )
-            .into_response(),
-    }
+    crate::json_sha256_etag_response(&req_headers, &payload, CATALOGS_CACHE_CONTROL)
 }
 
 pub(crate) async fn ions_handler(req_headers: axum::http::HeaderMap) -> Response {
@@ -2292,6 +2282,133 @@ mod bounded_http_tests {
             uptime_secs <= 60,
             "fresh server uptime_secs should be small, got {uptime_secs}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn catalogs_handler_supports_rfc9110_etag_and_304() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("routes-system-catalogs-etag");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = crate::build_router(state);
+
+        // 1. Initial GET -> 200 OK with deterministic quoted strong ETag and non-empty JSON body
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/catalogs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/catalogs must emit ETag")
+            .to_string();
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"') && etag.len() == 34,
+            "expected quoted 32-hex SHA-256 ETag, got {etag}"
+        );
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert!(v1["atlases"].is_array());
+        assert!(v1["demo_presets"].is_array());
+
+        // 2. Conditional GET with exact If-None-Match -> 304 Not Modified with empty body
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/catalogs")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r2.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert!(b2.is_empty(), "304 Not Modified must have empty body");
+
+        // 3. Conditional GET with weak/comma-list and wildcard If-None-Match -> 304 Not Modified
+        for inm in [format!("\"other\", W/{etag}"), "*".to_string()] {
+            let r_weak = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/catalogs")
+                        .header(header::IF_NONE_MATCH, inm)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_weak.status(), StatusCode::NOT_MODIFIED);
+            assert!(r_weak
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+
+        // 4. Conditional GET with non-matching If-None-Match -> 200 OK with full JSON body
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/catalogs")
+                    .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(
+            r4.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let b4 = r4.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b4, b1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
