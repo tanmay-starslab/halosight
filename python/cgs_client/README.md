@@ -53,6 +53,29 @@ python3 python/cgs_client/examples/wave157_sdk_tour.py --dry-run
 python3 python/cgs_client/examples/wave157_sdk_tour.py --url http://127.0.0.1:8790 --hi-model cloudy
 ```
 
+## Science Workflow Examples
+
+Runnable, stdlib-only scripts under `python/cgs_client/examples/`:
+
+- **[`examples/hosted_option_b_sightline_workflow.py`](examples/hosted_option_b_sightline_workflow.py):** Traces multi-impact-parameter CGM sightlines via `hosted_raycast(...)` with automatic gzip compression, falls back honestly to catalog spectra on `HostedRayCastUnavailableError`, and exports a CSV summary with provenance metadata.
+- **[`examples/upstream_toolkit_provenance_workflow.py`](examples/upstream_toolkit_provenance_workflow.py):** Queries `backends_status(refresh=True)` and `toolkit_status(..., refresh=True)`, classifies `real_upstream` vs `analytical_preview` provenance across toolkits, executes a toolkit run with `prefer_upstream=True`, and exports a reproducible JSON provenance report.
+- **[`examples/wave157_sdk_tour.py`](examples/wave157_sdk_tour.py):** Walkthrough of `tng50-viz/2` manifests, `hi_model`, `salsa_compat`, and real-upstream toolkit dispatch (`--dry-run` supported).
+
+```bash
+python3 python/cgs_client/examples/hosted_option_b_sightline_workflow.py \
+  --url http://127.0.0.1:8790 \
+  --object-id cgm-tng50_halo_342447 \
+  --impact-b-kpc 25 50 100 150 \
+  --output-csv sightlines.csv
+
+python3 python/cgs_client/examples/upstream_toolkit_provenance_workflow.py \
+  --url http://127.0.0.1:8790 \
+  --toolkits colossus pyigm cloudy \
+  --run-toolkit colossus \
+  --refresh \
+  --output-json provenance_report.json
+```
+
 ## Dual-Engine Toolkit Helpers
 
 - **Generic API (all 46 slugs):** `cgs.toolkit_status(slug)` and `cgs.toolkit_run(slug, payload)` work for every slug in `CANONICAL_TOOLKIT_SLUGS`.
