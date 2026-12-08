@@ -149,6 +149,19 @@ fn is_supported_athena_dataset_ext(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.as_str(), "athdf" | "hdf5" | "h5"))
 }
 
+fn is_valid_upload_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+        && !seg.starts_with('-')
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn resolve_confined_athena_dataset(
     state: &AppState,
     upload_ref: Option<&str>,
@@ -164,13 +177,9 @@ fn resolve_confined_athena_dataset(
         let mut parts = rest.split('/');
         let upload_id = parts.next().unwrap_or("");
         let filename = parts.next().unwrap_or("");
-        if upload_id.is_empty()
-            || filename.is_empty()
-            || parts.next().is_some()
-            || upload_id.contains("..")
-            || filename.contains("..")
-            || upload_id.contains('\\')
-            || filename.contains('\\')
+        if parts.next().is_some()
+            || !is_valid_upload_segment(upload_id)
+            || !is_valid_upload_segment(filename)
         {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -209,19 +218,19 @@ fn resolve_confined_athena_dataset(
                 Json(json!({ "error": "Missing dataset_path or upload_ref" })),
             )
         })?;
-    let canon = std::fs::canonicalize(raw_path).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Dataset path not found" })),
-        )
-    })?;
     let roots = allowed_upstream_data_roots(Some(state.cache.root()));
-    if !roots.iter().any(|r| canon.starts_with(r)) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Dataset path is outside allowed data roots" })),
-        ));
-    }
+    let canon = crate::security::validate_confined_local_path(raw_path, &roots, true).map_err(
+        |msg| {
+            let code = if msg.contains("outside allowed data roots") {
+                StatusCode::FORBIDDEN
+            } else if msg.contains("not found or inaccessible") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (code, Json(json!({ "error": msg })))
+        },
+    )?;
     if !canon.is_file() || !is_supported_athena_dataset_ext(&canon) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -617,6 +626,72 @@ async fn run_python_athdf_reader(
     Ok(payload)
 }
 
+/// Execute the first valid local Athena++ or PLUTO binary candidate on `deck_filename`
+/// inside `run_dir`, concurrently draining stdout/stderr to prevent pipe deadlocks and
+/// enforcing `UPSTREAM_EXEC_TIMEOUT` with process-group cleanup.
+async fn run_confined_mhd_binary(
+    candidates: &[String],
+    run_dir: &Path,
+    deck_filename: &str,
+    label: &str,
+) -> Result<(bool, Option<i32>), (StatusCode, Json<Value>)> {
+    for cand in candidates {
+        let Some(resolved) = cgs_core::athena_toolkit::resolve_verified_external_binary(cand)
+        else {
+            continue;
+        };
+        let mut cmd = Command::new(&resolved);
+        cmd.current_dir(run_dir)
+            .arg("-i")
+            .arg(deck_filename)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let io_fut = async {
+            let out_fut = async {
+                if let Some(s) = stdout_pipe {
+                    let _ = read_bounded_and_drain(s, 64 * 1024).await;
+                }
+            };
+            let err_fut = async {
+                if let Some(s) = stderr_pipe {
+                    let _ = read_bounded_and_drain(s, 16 * 1024).await;
+                }
+            };
+            let (_, _, status) = tokio::join!(out_fut, err_fut, child.wait());
+            status
+        };
+        match tokio::time::timeout(UPSTREAM_EXEC_TIMEOUT, io_fut).await {
+            Ok(Ok(st)) => {
+                pg_guard.disarm();
+                return Ok((st.success(), st.code()));
+            }
+            Ok(Err(_)) => {
+                pg_guard.disarm();
+            }
+            Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({ "error": format!("{label} binary timed out after 15s") })),
+                ));
+            }
+        }
+    }
+    Ok((false, None))
+}
+
 /// Run real upstream `.athdf` reader (`athena_read` / `yt`) or local Athena++/PLUTO binary
 /// (`POST /api/toolkits/athena/upstream`).
 pub async fn athena_upstream_handler(
@@ -698,6 +773,13 @@ pub async fn athena_upstream_handler(
                 .to_string();
             obj.insert("toolkit_id".to_string(), json!("athena"));
             obj.insert("engine_mode".to_string(), json!("upstream"));
+            obj.insert("compiled_binary_used".to_string(), json!(false));
+            obj.insert(
+                "provenance_note".to_string(),
+                json!(format!(
+                    "Executed real upstream Python .athdf reader ({used}); compiled Athena++/PLUTO binary was not executed."
+                )),
+            );
             obj.insert(
                 "env_group".to_string(),
                 if used == "yt" {
@@ -761,55 +843,26 @@ pub async fn athena_upstream_handler(
             )
         })?;
 
-        let mut executed = false;
-        let mut exit_code: Option<i32> = None;
-        for cand in resolve_athena_exe_candidates() {
-            let mut cmd = Command::new(&cand);
-            cmd.current_dir(&run_dir)
-                .arg("-i")
-                .arg("athinput.mhd")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            crate::security::prepare_isolated_subprocess(&mut cmd);
-            if let Ok(mut child) = cmd.spawn() {
-                let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
-                let res = tokio::time::timeout(UPSTREAM_EXEC_TIMEOUT, child.wait()).await;
-                match res {
-                    Ok(Ok(st)) => {
-                        pg_guard.disarm();
-                        exit_code = st.code();
-                        executed = st.success();
-                        break;
-                    }
-                    Ok(Err(_)) => {
-                        pg_guard.disarm();
-                    }
-                    Err(_) => {
-                        pg_guard.kill_now();
-                        let _ = child.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
-                        pg_guard.disarm();
-                        let _ = std::fs::remove_dir_all(&run_dir);
-                        return Err((
-                            StatusCode::GATEWAY_TIMEOUT,
-                            Json(json!({ "error": "Athena++ binary timed out after 15s" })),
-                        ));
-                    }
-                }
-            }
-        }
+        let exec_res = run_confined_mhd_binary(
+            &resolve_athena_exe_candidates(),
+            &run_dir,
+            "athinput.mhd",
+            "Athena++",
+        )
+        .await;
         let _ = std::fs::remove_dir_all(&run_dir);
+        let (executed, exit_code) = exec_res?;
         if executed {
             return Ok(Json(json!({
                 "ok": true,
                 "toolkit_id": "athena",
                 "engine_mode": "upstream",
                 "engine_used": "athena",
+                "compiled_binary_used": true,
                 "upstream_version": status.athena_version,
                 "env_group": null,
                 "exit_code": exit_code,
+                "provenance_note": "Executed real compiled local Athena++ binary on generated athinput.mhd.",
                 "summary": "Executed local Athena++ binary on generated athinput.mhd"
             })));
         }
@@ -818,6 +871,7 @@ pub async fn athena_upstream_handler(
             Json(json!({
                 "ok": false,
                 "engine_mode": "analytical_preview",
+                "compiled_binary_used": false,
                 "exit_code": exit_code,
                 "error": "Local Athena++ binary exited non-zero on generated athinput.mhd"
             })),
@@ -853,55 +907,26 @@ pub async fn athena_upstream_handler(
             )
         })?;
 
-        let mut executed = false;
-        let mut exit_code: Option<i32> = None;
-        for cand in resolve_pluto_exe_candidates() {
-            let mut cmd = Command::new(&cand);
-            cmd.current_dir(&run_dir)
-                .arg("-i")
-                .arg("pluto.ini")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            crate::security::prepare_isolated_subprocess(&mut cmd);
-            if let Ok(mut child) = cmd.spawn() {
-                let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
-                let res = tokio::time::timeout(UPSTREAM_EXEC_TIMEOUT, child.wait()).await;
-                match res {
-                    Ok(Ok(st)) => {
-                        pg_guard.disarm();
-                        exit_code = st.code();
-                        executed = st.success();
-                        break;
-                    }
-                    Ok(Err(_)) => {
-                        pg_guard.disarm();
-                    }
-                    Err(_) => {
-                        pg_guard.kill_now();
-                        let _ = child.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
-                        pg_guard.disarm();
-                        let _ = std::fs::remove_dir_all(&run_dir);
-                        return Err((
-                            StatusCode::GATEWAY_TIMEOUT,
-                            Json(json!({ "error": "PLUTO binary timed out after 15s" })),
-                        ));
-                    }
-                }
-            }
-        }
+        let exec_res = run_confined_mhd_binary(
+            &resolve_pluto_exe_candidates(),
+            &run_dir,
+            "pluto.ini",
+            "PLUTO",
+        )
+        .await;
         let _ = std::fs::remove_dir_all(&run_dir);
+        let (executed, exit_code) = exec_res?;
         if executed {
             return Ok(Json(json!({
                 "ok": true,
                 "toolkit_id": "athena",
                 "engine_mode": "upstream",
                 "engine_used": "pluto",
+                "compiled_binary_used": true,
                 "upstream_version": status.pluto_version,
                 "env_group": null,
                 "exit_code": exit_code,
+                "provenance_note": "Executed real compiled local PLUTO binary on generated pluto.ini.",
                 "summary": "Executed local PLUTO binary on generated pluto.ini"
             })));
         }
@@ -910,6 +935,7 @@ pub async fn athena_upstream_handler(
             Json(json!({
                 "ok": false,
                 "engine_mode": "analytical_preview",
+                "compiled_binary_used": false,
                 "exit_code": exit_code,
                 "error": "Local PLUTO binary exited non-zero on generated pluto.ini"
             })),
@@ -919,6 +945,7 @@ pub async fn athena_upstream_handler(
     Ok(Json(json!({
         "ok": false,
         "upstream_executed": false,
+        "compiled_binary_used": false,
         "toolkit_id": "athena",
         "engine_mode": "analytical_preview",
         "athena_available": status.athena_available,
@@ -1178,9 +1205,59 @@ mod tests {
         let val: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(val["toolkit_id"], "athena");
+        assert_eq!(val["compiled_binary_used"], false);
         assert!(matches!(
             val["engine_mode"].as_str(),
             Some("analytical_preview" | "upstream")
         ));
+
+        // 4. Leading-dash dataset_path and leading-dash upload_ref segment -> 400
+        let app2 = test_router();
+        for bad in [
+            json!({ "dataset_path": "-evil.athdf" }),
+            json!({ "upload_ref": "upload://athena/-bad/snap.athdf" }),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/athena/upstream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad.to_string()))
+                .unwrap();
+            assert_eq!(
+                app2.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn athena_confined_binary_runner_drains_large_stdout_without_pipe_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = crate::test_temp::unique_test_dir("athena-bin-drain");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_bin = tmp.join("fake_athena");
+        // Emit >128 KiB to stdout (exceeding the 64 KiB Linux pipe buffer) and exit 0
+        std::fs::write(
+            &fake_bin,
+            "#!/bin/sh\npython3 -c \"import sys; sys.stdout.write('X' * 131072); sys.stderr.write('Y' * 32768)\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (executed, code) = run_confined_mhd_binary(
+            &[fake_bin.to_string_lossy().into_owned()],
+            &tmp,
+            "athinput.mhd",
+            "Athena++",
+        )
+        .await
+        .expect("large stdout binary must not deadlock or time out");
+        assert!(executed);
+        assert_eq!(code, Some(0));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

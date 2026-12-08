@@ -62,6 +62,8 @@ pub struct GizmoFireApiRunRequest {
     pub prefer_upstream: Option<bool>,
     pub engine_mode: Option<String>,
     pub upload_ref: Option<String>,
+    pub dataset_path: Option<String>,
+    pub snapshot_path: Option<String>,
 }
 
 fn is_valid_upload_segment(seg: &str) -> bool {
@@ -71,9 +73,17 @@ fn is_valid_upload_segment(seg: &str) -> bool {
         && !seg.contains('/')
         && !seg.contains('\\')
         && !seg.contains('\0')
+        && !seg.starts_with('-')
         && seg
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn is_supported_gizmo_hdf5(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "hdf5" | "h5"))
 }
 
 fn resolve_gizmo_upload_path(
@@ -99,10 +109,47 @@ fn resolve_gizmo_upload_path(
         .map_err(|_| "Upload storage root unavailable.".to_string())?;
     let canon_file = std::fs::canonicalize(&candidate)
         .map_err(|_| "Referenced uploaded dataset is unreadable.".to_string())?;
-    if !canon_file.starts_with(&canon_root) {
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
         return Err("upload_ref escapes confined upload storage.".to_string());
     }
+    if !is_supported_gizmo_hdf5(&canon_file) {
+        return Err(
+            "Uploaded GIZMO/FIRE-2 dataset must be an HDF5 snapshot (.hdf5/.h5).".to_string(),
+        );
+    }
     Ok((canon_file, filename.to_string()))
+}
+
+fn resolve_confined_gizmo_dataset(
+    state: &AppState,
+    upload_ref: Option<&str>,
+    dataset_path: Option<&str>,
+    snapshot_path: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    if let Some(uref) = upload_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_gizmo_upload_path(state.cache.root(), uref).map(Some);
+    }
+    let Some(raw_path) = dataset_path
+        .or(snapshot_path)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let roots = crate::upstream_runner::allowed_upstream_data_roots(Some(state.cache.root()));
+    let canon = crate::security::validate_confined_local_path(raw_path, &roots, true)?;
+    if !canon.is_file() || !is_supported_gizmo_hdf5(&canon) {
+        let label = crate::security::sanitized_path_label(&canon);
+        return Err(format!(
+            "'{label}' must be a regular GIZMO/FIRE-2 HDF5 snapshot (.hdf5/.h5)."
+        ));
+    }
+    let fname = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snapshot_000.hdf5")
+        .to_string();
+    Ok(Some((canon, fname)))
 }
 
 async fn run_gizmo_upstream_worker(
@@ -248,17 +295,14 @@ pub async fn gizmo_fire_run_handler(
     State(state): State<AppState>,
     Json(req): Json<GizmoFireApiRunRequest>,
 ) -> Response {
-    let upload_resolved = match req
-        .upload_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(uref) => match resolve_gizmo_upload_path(state.cache.root(), uref) {
-            Ok(pair) => Some(pair),
-            Err(msg) => return bad_request(msg),
-        },
-        None => None,
+    let upload_resolved = match resolve_confined_gizmo_dataset(
+        &state,
+        req.upload_ref.as_deref(),
+        req.dataset_path.as_deref(),
+        req.snapshot_path.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err(msg) => return bad_request(msg),
     };
 
     let backend_pref = match state.backends.mode_for("gizmo-fire") {
@@ -376,7 +420,155 @@ pub async fn gizmo_fire_run_handler(
         }
     }
 
-    (StatusCode::OK, Json(payload)).into_response()
+    match serde_json::to_value(&payload) {
+        Ok(mut out_val) => {
+            if let Some(obj) = out_val.as_object_mut() {
+                obj.insert("compiled_gizmo_binary_used".to_string(), json!(false));
+                let note = if payload.upstream_executed {
+                    let ver = payload.upstream_version.as_deref().unwrap_or("installed");
+                    format!(
+                        "Executed real upstream Python gizmo_analysis ({ver}) HDF5 reader in managed 'cgm' environment; compiled GIZMO C/MPI binary is external/user-installed only (not executed)."
+                    )
+                } else {
+                    "Analytical Preview (native Rust GIZMO/FIRE-2 feedback & outflow model; compiled GIZMO C/MPI binary not executed).".to_string()
+                };
+                obj.insert("provenance_note".to_string(), json!(note));
+            }
+            (StatusCode::OK, Json(out_val)).into_response()
+        }
+        Err(_) => (StatusCode::OK, Json(payload)).into_response(),
+    }
+}
+
+/// `POST /api/toolkits/gizmo-fire/upstream` — Direct real upstream `gizmo_analysis` HDF5
+/// snapshot reader in the managed `cgm` environment (supports `upload_ref` or confined `dataset_path` / `snapshot_path`).
+pub async fn gizmo_fire_upstream_handler(
+    State(state): State<AppState>,
+    Json(req): Json<GizmoFireApiRunRequest>,
+) -> Response {
+    let resolved = match resolve_confined_gizmo_dataset(
+        &state,
+        req.upload_ref.as_deref(),
+        req.dataset_path.as_deref(),
+        req.snapshot_path.as_deref(),
+    ) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_gizmo_binary_used": false,
+                    "error": "Missing upload_ref, dataset_path, or snapshot_path (.hdf5/.h5) for upstream GIZMO/FIRE-2 execution."
+                })),
+            )
+                .into_response();
+        }
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_gizmo_binary_used": false,
+                    "error": msg
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let core_req = req.core;
+    let payload = match tokio::task::spawn_blocking(move || run_gizmo_fire_toolkit(&core_req)).await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_gizmo_binary_used": false,
+                    "error": msg
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return internal_error(format!("GIZMO/FIRE-2 toolkit worker failed: {e}"));
+        }
+    };
+
+    match run_gizmo_upstream_worker(
+        &state,
+        Some(resolved.0.as_path()),
+        Some(resolved.1.as_str()),
+        payload.summary.r_vir_kpc,
+    )
+    .await
+    {
+        Ok(worker_val)
+            if worker_val.get("engine_mode").and_then(Value::as_str) == Some("upstream") =>
+        {
+            let res_obj = worker_val
+                .get("result")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let ver = res_obj
+                .get("gizmo_analysis_version")
+                .and_then(Value::as_str)
+                .or_else(|| worker_val.get("upstream_version").and_then(Value::as_str))
+                .unwrap_or("installed")
+                .to_string();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "toolkit_id": "gizmo-fire",
+                    "engine_mode": "upstream",
+                    "engine_used": format!("upstream_gizmo_analysis ({ver})"),
+                    "upstream_executed": true,
+                    "compiled_gizmo_binary_used": false,
+                    "upstream_version": ver,
+                    "env_group": worker_val.get("env_group").cloned().unwrap_or_else(|| json!("cgm")),
+                    "provenance_note": format!("Executed real upstream Python gizmo_analysis ({ver}) HDF5 reader in managed 'cgm' environment; compiled GIZMO C/MPI binary is external/user-installed only (not executed)."),
+                    "upstream_result": res_obj,
+                })),
+            )
+                .into_response()
+        }
+        Ok(worker_val) => {
+            let reason = worker_val
+                .get("warnings")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .or_else(|| worker_val.get("error").and_then(Value::as_str))
+                .unwrap_or("gizmo_analysis upstream execution unavailable in managed 'cgm' environment.");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_gizmo_binary_used": false,
+                    "upstream_available": worker_val.get("upstream_available").and_then(Value::as_bool).unwrap_or(false),
+                    "error": format!("Upstream GIZMO/FIRE-2 execution unavailable: {reason}"),
+                })),
+            )
+                .into_response()
+        }
+        Err(msg) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "engine_mode": "analytical_preview",
+                "compiled_gizmo_binary_used": false,
+                "error": msg,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -759,5 +951,57 @@ printf '{{"engine_mode":"upstream","upstream_available":true,"env_group":"cgm","
             .unwrap();
         let resp_upstream = app.oneshot(run_upstream).await.unwrap();
         assert_eq!(resp_upstream.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_gizmo_fire_upstream_confines_paths_and_reports_honest_provenance() {
+        let app = test_app();
+
+        // /run includes compiled_gizmo_binary_used: false
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/gizmo-fire/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_val: serde_json::Value = serde_json::from_slice(
+            &run_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(run_val["compiled_gizmo_binary_used"], false);
+        assert!(run_val["provenance_note"].as_str().unwrap_or("").contains("GIZMO"));
+
+        // /upstream rejects missing path, traversal upload_ref, leading-dash, and outside-root path
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "upload_ref": "upload://gizmo-fire/../secret/snap.hdf5" }),
+            serde_json::json!({ "dataset_path": "-snap.hdf5" }),
+            serde_json::json!({ "dataset_path": "/etc/hosts" }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/gizmo-fire/upstream")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for invalid gizmo-fire upstream payload {bad}"
+            );
+        }
     }
 }

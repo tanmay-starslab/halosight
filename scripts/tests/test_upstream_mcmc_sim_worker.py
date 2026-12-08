@@ -1055,6 +1055,42 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
         self.assertIsNone(out_csv["result"])
         self.assertTrue(any("HDF5" in w for w in out_csv["warnings"]))
 
+    def test_grackle_data_file_resolver_blocks_path_traversal(self) -> None:
+        """Verify grackle_data_file from untrusted .param inputs cannot escape allowed data dirs."""
+        import os
+
+        worker = _load_worker_module()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            data_dir = td_path / "grackle_input"
+            data_dir.mkdir()
+            valid_table = data_dir / "CloudyData_UVB=HM2012.h5"
+            valid_table.write_bytes(b"\x89HDF\r\n\x1a\n")
+            secret = td_path / "secret.h5"
+            secret.write_bytes(b"\x89HDF\r\n\x1a\n")
+
+            fake_mod = types.SimpleNamespace(__file__=str(td_path / "fake_pkg" / "__init__.py"))
+            with mock.patch.dict(os.environ, {"GRACKLE_INPUT_DATA_DIR": str(data_dir)}, clear=False):
+                # Valid bare filename resolves inside GRACKLE_INPUT_DATA_DIR
+                resolved = worker._resolve_grackle_data_file(
+                    {"grackle_data_file": "CloudyData_UVB=HM2012.h5"}, fake_mod
+                )
+                self.assertEqual(resolved, valid_table.resolve())
+
+                # Traversal, absolute path from .param card, leading-dash, and non-HDF5 directives are rejected
+                for bad in (
+                    "../secret.h5",
+                    str(secret),
+                    "/etc/passwd",
+                    "-evil.h5",
+                    "table.txt",
+                ):
+                    merged = worker._merge_enzo_param_cards({}, {"grackle_data_file": bad})
+                    self.assertIsNone(
+                        worker._resolve_grackle_data_file(merged, fake_mod),
+                        f"expected None for unsafe .param grackle_data_file={bad!r}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

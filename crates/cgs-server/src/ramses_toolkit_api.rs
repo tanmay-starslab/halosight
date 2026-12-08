@@ -49,6 +49,7 @@ struct RamsesPatchFields {
     rt_enabled: Option<bool>,
     mhd_enabled: Option<bool>,
     upload_ref: Option<String>,
+    dataset_path: Option<String>,
 }
 
 fn is_valid_upload_segment(seg: &str) -> bool {
@@ -58,9 +59,57 @@ fn is_valid_upload_segment(seg: &str) -> bool {
         && !seg.contains('/')
         && !seg.contains('\\')
         && !seg.contains('\0')
+        && !seg.starts_with('-')
         && seg
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn is_supported_ramses_local_target(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if path.is_dir() {
+        return lower.starts_with("output_")
+            && lower[7..].chars().all(|c| c.is_ascii_digit())
+            && !lower[7..].is_empty();
+    }
+    if path.is_file() {
+        let is_info = lower.starts_with("info_")
+            && lower.ends_with(".txt")
+            && lower.len() > 9
+            && lower[5..lower.len() - 4].chars().all(|c| c.is_ascii_digit());
+        return is_info || lower.ends_with(".hdf5") || lower.ends_with(".h5");
+    }
+    false
+}
+
+fn resolve_ramses_dataset_path(
+    state: &AppState,
+    upload_ref: Option<&str>,
+    dataset_path: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    if let Some(uref) = upload_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_ramses_upload_path(state.cache.root(), uref).map(Some);
+    }
+    let Some(raw_path) = dataset_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let roots = crate::upstream_runner::allowed_upstream_data_roots(Some(state.cache.root()));
+    let canon = crate::security::validate_confined_local_path(raw_path, &roots, true)?;
+    if !is_supported_ramses_local_target(&canon) {
+        let label = crate::security::sanitized_path_label(&canon);
+        return Err(format!(
+            "'{label}' must be a RAMSES output_XXXXX directory, info_XXXXX.txt file, or HDF5 AMR dataset (.hdf5/.h5)."
+        ));
+    }
+    let fname = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output_00001")
+        .to_string();
+    Ok(Some((canon, fname)))
 }
 
 fn resolve_ramses_upload_path(
@@ -219,17 +268,13 @@ pub async fn ramses_toolkit_run_handler(
         req.mhd_enabled = v;
     }
 
-    let upload_resolved = match patch
-        .upload_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(uref) => match resolve_ramses_upload_path(state.cache.root(), uref) {
-            Ok(pair) => Some(pair),
-            Err(msg) => return bad_request(msg),
-        },
-        None => None,
+    let upload_resolved = match resolve_ramses_dataset_path(
+        &state,
+        patch.upload_ref.as_deref(),
+        patch.dataset_path.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err(msg) => return bad_request(msg),
     };
     let want_upstream = match backend_pref {
         BackendExecutionMode::Preview => false,
@@ -251,13 +296,14 @@ pub async fn ramses_toolkit_run_handler(
         out_obj.insert("engine_mode".to_string(), json!("analytical_preview"));
         out_obj.insert("engine_used".to_string(), json!("builtin_rust"));
         out_obj.insert("upstream_executed".to_string(), json!(false));
+        out_obj.insert("compiled_ramses_binary_used".to_string(), json!(false));
         out_obj.insert(
             "env_group".to_string(),
             json!(crate::envs::group_for_toolkit("ramses")),
         );
         out_obj.insert(
             "provenance_note".to_string(),
-            json!("Analytical Preview (native Rust RAMSES AMR octree model)"),
+            json!("Analytical Preview (native Rust RAMSES AMR octree model; compiled RAMSES Fortran binary not executed)."),
         );
     }
 
@@ -300,10 +346,11 @@ pub async fn ramses_toolkit_run_handler(
                         json!(format!("upstream_{pkg} ({ver})")),
                     );
                     out_obj.insert("upstream_executed".to_string(), json!(true));
+                    out_obj.insert("compiled_ramses_binary_used".to_string(), json!(false));
                     out_obj.insert("upstream_version".to_string(), json!(ver));
                     out_obj.insert(
                         "provenance_note".to_string(),
-                        json!(format!("Executed upstream {pkg} ({ver}) in managed cgm environment.")),
+                        json!(format!("Executed real upstream Python {pkg} ({ver}) AMR reader in managed 'cgm' environment; compiled RAMSES Fortran binary is external/user-installed only (not executed).")),
                     );
                     out_obj.insert("upstream_result".to_string(), Value::Object(res_obj.clone()));
                 }
@@ -316,11 +363,15 @@ pub async fn ramses_toolkit_run_handler(
                 .and_then(Value::as_str)
                 .or_else(|| worker_val.get("error").and_then(Value::as_str))
                 .unwrap_or(
-                    "Backend execution mode for ramses is set to 'upstream', but osyris/yt is unavailable or requires an uploaded RAMSES/AMR dataset.",
+                    "Backend execution mode for ramses is set to 'upstream', but osyris/yt is unavailable or requires an uploaded/confined RAMSES/AMR dataset.",
                 );
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": reason })),
+                Json(json!({
+                    "error": reason,
+                    "engine_mode": "analytical_preview",
+                    "compiled_ramses_binary_used": false,
+                })),
             )
                 .into_response();
         } else if let Some(warns) = worker_val.get("warnings").and_then(Value::as_array) {
@@ -331,6 +382,110 @@ pub async fn ramses_toolkit_run_handler(
     }
 
     (StatusCode::OK, Json(out_val)).into_response()
+}
+
+/// Handler for `POST /api/toolkits/ramses/upstream` — Direct real upstream `osyris` / `yt`
+/// reader execution on a confined `output_XXXXX` directory, `info_XXXXX.txt`, or HDF5 AMR file.
+pub async fn ramses_toolkit_upstream_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<Value>,
+) -> Response {
+    let Some(obj) = raw.as_object() else {
+        return bad_request("Request body must be a JSON object.");
+    };
+    let upload_ref = obj.get("upload_ref").and_then(Value::as_str);
+    let dataset_path = obj.get("dataset_path").and_then(Value::as_str);
+    let resolved = match resolve_ramses_dataset_path(&state, upload_ref, dataset_path) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_ramses_binary_used": false,
+                    "error": "Missing upload_ref or confined dataset_path for upstream RAMSES execution."
+                })),
+            )
+                .into_response();
+        }
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "engine_mode": "analytical_preview",
+                    "compiled_ramses_binary_used": false,
+                    "error": msg
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let worker_payload = json!({
+        "file_path": resolved.0.to_string_lossy(),
+        "filename": resolved.1,
+        "params": {},
+    });
+    let (status, worker_val) = run_managed_python_worker_value(
+        &state,
+        "ramses",
+        "upstream_mcmc_sim_worker.py",
+        &["--mode", "run", "--toolkit", "ramses"],
+        worker_payload,
+    )
+    .await;
+    if status == StatusCode::OK
+        && worker_val.get("engine_mode").and_then(Value::as_str) == Some("upstream")
+    {
+        if let Some(res_obj) = worker_val.get("result").and_then(Value::as_object) {
+            let pkg = res_obj
+                .get("engine_package")
+                .and_then(Value::as_str)
+                .unwrap_or("osyris");
+            let ver = res_obj
+                .get("version")
+                .and_then(Value::as_str)
+                .or_else(|| worker_val.get("upstream_version").and_then(Value::as_str))
+                .unwrap_or("installed")
+                .to_string();
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "toolkit_id": "ramses",
+                    "engine_mode": "upstream",
+                    "engine_used": format!("upstream_{pkg} ({ver})"),
+                    "upstream_executed": true,
+                    "compiled_ramses_binary_used": false,
+                    "upstream_version": ver,
+                    "env_group": worker_val.get("env_group").cloned().unwrap_or_else(|| json!("cgm")),
+                    "provenance_note": format!("Executed real upstream Python {pkg} ({ver}) AMR reader in managed 'cgm' environment; compiled RAMSES Fortran binary is external/user-installed only (not executed)."),
+                    "upstream_result": Value::Object(res_obj.clone()),
+                })),
+            )
+                .into_response();
+        }
+    }
+    let reason = worker_val
+        .get("warnings")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .or_else(|| worker_val.get("error").and_then(Value::as_str))
+        .unwrap_or("osyris / yt upstream execution unavailable in managed 'cgm' environment.");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "ok": false,
+            "engine_mode": "analytical_preview",
+            "compiled_ramses_binary_used": false,
+            "upstream_available": worker_val.get("upstream_available").and_then(Value::as_bool).unwrap_or(false),
+            "error": format!("Upstream RAMSES execution unavailable: {reason}"),
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -683,6 +838,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_up.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ramses_upstream_endpoint_confines_paths_and_reports_honest_provenance() {
+        let tmp = crate::test_temp::unique_test_dir("ramses-upstream");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // /run includes compiled_ramses_binary_used: false
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/ramses/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_val: Value = serde_json::from_slice(
+            &run_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(run_val["compiled_ramses_binary_used"], false);
+
+        // /upstream rejects missing path, traversal upload_ref, leading-dash, and outside-root path
+        for bad in [
+            json!({}),
+            json!({ "upload_ref": "upload://ramses/../secret/info_00001.txt" }),
+            json!({ "dataset_path": "-output_00001" }),
+            json!({ "dataset_path": "/etc/hosts" }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/ramses/upstream")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for invalid ramses upstream payload {bad}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
