@@ -184,8 +184,12 @@ function tabKey(tab: HTMLElement): string {
 /** Click through every tab (including tabs revealed by other tabs) and collect what each view renders. */
 async function walkTabs(c: ToolkitModalProUxCase, body: HTMLElement): Promise<{ canvases: Map<string, Element>; tabs: Map<string, HTMLElement> }> {
   const canvases = new Map<string, Element>();
+  // Check cursors on every collect, so modals without tabs (no loop iteration) are covered too.
   const addCanvases = (): void => {
-    for (const cv of Array.from(body.querySelectorAll('canvas'))) canvases.set(canvasKey(cv), cv);
+    for (const cv of Array.from(body.querySelectorAll('canvas'))) {
+      canvases.set(canvasKey(cv), cv);
+      assert.equal(getComputedStyle(cv).cursor, 'crosshair', `${c.name}: canvas cursor`);
+    }
   };
   addCanvases();
   const tabs = new Map<string, HTMLElement>();
@@ -202,9 +206,6 @@ async function walkTabs(c: ToolkitModalProUxCase, body: HTMLElement): Promise<{ 
     const now = Array.from(body.querySelectorAll<HTMLElement>('[role="tab"]')).find((t) => tabKey(t) === tabKey(next));
     if (now) assert.equal(now.getAttribute('aria-selected'), 'true', `${c.name}: clicking tab "${next.textContent?.trim()}" must select it`);
     addCanvases();
-    for (const cv of canvases.values()) {
-      if (cv.isConnected) assert.equal(getComputedStyle(cv).cursor, 'crosshair', `${c.name}: canvas cursor`);
-    }
   }
   return { canvases, tabs };
 }
