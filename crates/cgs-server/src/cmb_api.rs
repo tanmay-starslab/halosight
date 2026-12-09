@@ -12,10 +12,11 @@
 //!   ADS BibTeX.
 
 use axum::{
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use std::sync::OnceLock;
 use cgs_core::cmb_spectra::{
     analyze_cmb_spectra, format_cmb_apj_latex, format_cmb_bibtex, format_cmb_csv,
     get_cmb_benchmarks, CmbPreset, CmbSpectraRequest,
@@ -112,17 +113,23 @@ pub async fn cmb_analyze_handler(Json(req): Json<CmbAnalyzeApiRequest>) -> Respo
     }
 }
 
+const CMB_BENCHMARKS_CACHE_CONTROL: &str = "private, no-cache";
+
 /// `GET /api/cmb/benchmarks`
-pub async fn cmb_benchmarks_handler() -> Response {
-    let res = tokio::task::spawn_blocking(get_cmb_benchmarks).await;
-    match res {
-        Ok(bundle) => Json(bundle).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("CMB benchmarks failed: {e}") })),
-        )
-            .into_response(),
-    }
+pub async fn cmb_benchmarks_handler(req_headers: HeaderMap) -> Response {
+    static CACHED: OnceLock<(axum::body::Bytes, String)> = OnceLock::new();
+    let (bytes, etag) = CACHED.get_or_init(|| {
+        let bundle = get_cmb_benchmarks();
+        let raw = serde_json::to_vec(&bundle).unwrap_or_else(|_| b"{}".to_vec());
+        let etag = crate::compute_sha256_etag(&raw);
+        (axum::body::Bytes::from(raw), etag)
+    });
+    crate::bytes_sha256_etag_response(
+        &req_headers,
+        bytes.clone(),
+        etag,
+        CMB_BENCHMARKS_CACHE_CONTROL,
+    )
 }
 
 /// `POST /api/cmb/export`
@@ -284,5 +291,129 @@ mod tests {
             assert!(!content.is_empty());
             assert!(!content.contains("NaN") && !content.contains("Infinity"));
         }
+    }
+
+    #[tokio::test]
+    async fn cmb_benchmarks_handler_supports_rfc9110_etag_and_304() {
+        use axum::http::header;
+
+        let state = AppState::new(
+            crate::test_temp::unique_test_dir("cgs-cmb-etag-ui"),
+            crate::test_temp::unique_test_dir("cgs-cmb-etag-cache"),
+        );
+        let app = build_router(state);
+
+        // 1. Initial GET -> 200 OK with quoted strong SHA-256 ETag and MISS
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/cmb/benchmarks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/cmb/benchmarks must emit ETag")
+            .to_string();
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"') && etag.len() == 34,
+            "expected quoted 32-hex SHA-256 ETag, got {etag}"
+        );
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let j1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["presets"].as_array().unwrap().len(), 5);
+
+        // 2. Conditional GET with exact If-None-Match -> 304 Not Modified with empty body
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/cmb/benchmarks")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r2.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        assert!(r2.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 3. Weak If-None-Match -> 304 Not Modified per RFC 9110 §13.1.2
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/cmb/benchmarks")
+                    .header(header::IF_NONE_MATCH, format!("W/{etag}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+        assert!(r3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 4. Non-matching If-None-Match -> 200 OK with MISS and identical ETag
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/cmb/benchmarks")
+                    .header(header::IF_NONE_MATCH, "\"00000000000000000000000000000000\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(
+            r4.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        assert_eq!(
+            r4.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let b4 = r4.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b4, b1);
     }
 }

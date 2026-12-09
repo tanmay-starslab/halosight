@@ -10,10 +10,11 @@
 use crate::AppState;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use std::sync::OnceLock;
 use cgs_core::frb_tomography::{
     builtin_frb_catalog, compute_halo_profile_analysis, compute_macquart_analysis,
     format_frb_apj_latex, format_frb_csv, frb_bibtex_entries, HaloProfileRequest,
@@ -80,9 +81,12 @@ pub struct FrbCatalogResponse {
     pub bibtex: String,
 }
 
+const FRB_CATALOG_CACHE_CONTROL: &str = "private, no-cache";
+
 /// `GET /api/frb/catalog`
-pub async fn frb_catalog_handler() -> Response {
-    let res = tokio::task::spawn_blocking(move || {
+pub async fn frb_catalog_handler(req_headers: HeaderMap) -> Response {
+    static CACHED: OnceLock<(axum::body::Bytes, String)> = OnceLock::new();
+    let (bytes, etag) = CACHED.get_or_init(|| {
         let catalog = builtin_frb_catalog();
         let mut surveys: Vec<String> = Vec::new();
         for entry in &catalog {
@@ -90,23 +94,22 @@ pub async fn frb_catalog_handler() -> Response {
                 surveys.push(entry.survey.clone());
             }
         }
-        FrbCatalogResponse {
+        let payload = FrbCatalogResponse {
             count: catalog.len(),
             surveys,
             catalog,
             bibtex: frb_bibtex_entries(),
-        }
-    })
-    .await;
-
-    match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("FRB catalog task failed: {e}") })),
-        )
-            .into_response(),
-    }
+        };
+        let raw = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        let etag = crate::compute_sha256_etag(&raw);
+        (axum::body::Bytes::from(raw), etag)
+    });
+    crate::bytes_sha256_etag_response(
+        &req_headers,
+        bytes.clone(),
+        etag,
+        FRB_CATALOG_CACHE_CONTROL,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -319,5 +322,128 @@ mod tests {
         assert!(j4["csv"].as_str().unwrap().contains("FRB 20181112A"));
         assert!(j4["latex"].as_str().unwrap().contains("\\begin{deluxetable*}"));
         assert!(j4["bibtex"].as_str().unwrap().contains("Khrykin2024FLIMFLAM"));
+    }
+
+    #[tokio::test]
+    async fn frb_catalog_handler_supports_rfc9110_etag_and_304() {
+        let state = AppState::new(
+            crate::test_temp::unique_test_dir("cgs-frb-etag-ui"),
+            crate::test_temp::unique_test_dir("cgs-frb-etag-cache"),
+        );
+        let app = build_router(state);
+
+        // 1. Initial GET -> 200 OK with quoted strong SHA-256 ETag and MISS
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/frb/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/frb/catalog must emit ETag")
+            .to_string();
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"') && etag.len() == 34,
+            "expected quoted 32-hex SHA-256 ETag, got {etag}"
+        );
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let j1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert!(j1["count"].as_u64().unwrap() >= 25);
+
+        // 2. Conditional GET with exact If-None-Match -> 304 Not Modified with empty body
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/frb/catalog")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r2.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert!(b2.is_empty(), "304 response must have empty body");
+
+        // 3. Weak If-None-Match -> 304 Not Modified per RFC 9110 §13.1.2
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/frb/catalog")
+                    .header(header::IF_NONE_MATCH, format!("W/{etag}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+        assert!(r3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 4. Non-matching If-None-Match -> 200 OK with MISS and identical ETag
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/frb/catalog")
+                    .header(header::IF_NONE_MATCH, "\"00000000000000000000000000000000\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(
+            r4.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        assert_eq!(
+            r4.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let b4 = r4.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b4, b1);
     }
 }
