@@ -5635,6 +5635,7 @@ with h5py.File(path, "w") as f:
         assert_eq!(spec_json["synthetic"], true);
         assert_eq!(spec_json["remote_hf_fallback"], true);
         assert_eq!(spec_json["provenance"]["snapshot_format"], "Synthetic");
+        assert_eq!(spec_json["data_provenance"], "procedural_stand_in");
 
         // 2. /api/ray/cast with object_id -> also synthetic: true and rust-object-local
         let ray_body = serde_json::json!({
@@ -5668,6 +5669,7 @@ with h5py.File(path, "w") as f:
         assert_eq!(rjson["snapshot_source"], "rust-object:cgm-488530");
         assert_eq!(rjson["synthetic"], true);
         assert_eq!(rjson["provenance"]["snapshot_format"], "Synthetic");
+        assert_eq!(rjson["data_provenance"], "procedural_stand_in");
 
         // 3. /api/ray/cast on loaded demo-cgm vs loaded real simulation format
         let local_ray_body = serde_json::json!({
@@ -5708,6 +5710,8 @@ with h5py.File(path, "w") as f:
             assert_eq!(j["snapshot_source"], source_label);
             assert_eq!(j["synthetic"], expect_synth);
             assert_eq!(j["provenance"]["snapshot_format"], expect_fmt);
+            let expect_dp = if expect_synth { "procedural_stand_in" } else { "simulation_cells" };
+            assert_eq!(j["data_provenance"], expect_dp);
         }
         let _ = std::fs::remove_dir_all(&tmp_cache);
     }

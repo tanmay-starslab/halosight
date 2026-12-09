@@ -4756,8 +4756,9 @@ function bootstrap(): () => void {
     void spectra
       .castCustomRay(ray, (entries, activeId) => viewport.setLocalSurvey(entries, activeId))
       .then((r) => {
-        viewport.postCustomRayResult(ray.id, r.ok, r.message);
+        viewport.postCustomRayResult(ray.id, r.ok, r.message, r.cells);
         if (r.ok) showToast(`Cast custom ray ${ray.id}`, `${r.message}; spectra are in the Spectra view`);
+        else if (r.cells === 'procedural') showToast(`Custom ray ${ray.id}: procedural stand-in`, r.message);
         else showToast(`Custom ray ${ray.id} not cast`, r.message);
       })
       .catch((err: unknown) => {
