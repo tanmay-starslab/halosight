@@ -3818,9 +3818,10 @@ function parseRustRayCastResponse(
       : null;
   const serverSource = typeof json.source === 'string' ? json.source : undefined;
   const dataProvenance = typeof json.data_provenance === 'string' ? json.data_provenance : undefined;
-  // The explicit field wins when it says procedural; if it disagrees with `synthetic`, procedural wins.
+  // The explicit field wins: any value other than `simulation_cells` is not a cast on real cells.
+  // shortcut: `hosted_precomputed_spectra` (remote_hf, never sent by this UI) also lands on the procedural badge; give it its own badge if the UI starts requesting it.
   const serverSynthetic =
-    dataProvenance === 'procedural_stand_in' ||
+    (dataProvenance !== undefined && dataProvenance !== 'simulation_cells') ||
     (typeof json.synthetic === 'boolean'
       ? json.synthetic
       : isProceduralServerSnapshot({

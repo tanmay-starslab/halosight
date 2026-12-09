@@ -136,7 +136,7 @@ export const localSurveyOwnsImpact = (entries: HostedSightlineEntry[]): boolean 
 export const customRayProvenanceLabel = (n: number): string =>
   n > 1 ? `Custom two-point ray on local cells (${n} rays this session)` : 'Custom two-point ray on local cells';
 
-/** Label and cache status for a hosted object's custom ray, from what its cast was on (unset: not cast yet). */
+/** Label and cache status for a hosted object's custom ray, from what its cast was on (`undefined`: not cast yet, `null`: cast but unconfirmed). */
 export function hostedCustomRayMeta(
   cells: CustomRayCells | null | undefined,
   n: number,
@@ -150,6 +150,9 @@ export function hostedCustomRayMeta(
       provenanceLabel: `Procedural stand-in custom ray, not simulation data${count}`,
       cacheStatus: 'PROCEDURAL-STAND-IN',
     };
+  }
+  if (cells === null) {
+    return { provenanceLabel: `Custom two-point ray, cells unconfirmed${count}`, cacheStatus: 'UNCONFIRMED' };
   }
   return { provenanceLabel: `Custom two-point ray, casting${count}`, cacheStatus: 'PENDING' };
 }

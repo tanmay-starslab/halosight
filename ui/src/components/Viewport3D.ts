@@ -3618,7 +3618,7 @@ export class Viewport3D {
    * cast was actually on, from the response) the card's status line is re-worded to match.
    */
   postCustomRayResult(id: string, ok: boolean, message: string, cells?: CustomRayCells): void {
-    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message });
+    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message, ...(cells ? { cells } : {}) });
     if (cells) this.postRaw({ type: 'cgs:custom-ray-source', ...customRaySupport(store.get().activeObject, cells) });
   }
 

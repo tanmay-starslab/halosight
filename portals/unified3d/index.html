@@ -7639,6 +7639,9 @@ function settleTwoPoint(res) {
   twoPointState.waiting = null;
   const detail = { id: w.id, message: String(res.message || "") };
   window.dispatchEvent(new CustomEvent(res.ok ? "tng:done" : "tng:error", { detail }));
+  // A procedural stand-in was cast and is shown, so "Generation failed" would be wrong; say what it is.
+  const m = document.querySelector(".pk-two-point #pk-msg");
+  if (!res.ok && res.cells === "procedural" && m) m.textContent = `${w.id}: ${detail.message}`;
 }
 
 let drawerOpen = false;
@@ -10287,7 +10290,7 @@ window.addEventListener("message", (ev) => {
   } else if (msg.type === "cgs:custom-ray-source") {
     setTwoPointSource(msg);
   } else if (msg.type === "cgs:custom-ray-result") {
-    settleTwoPoint({ id: String(msg.id || ""), ok: msg.ok === true, message: msg.message });
+    settleTwoPoint({ id: String(msg.id || ""), ok: msg.ok === true, message: msg.message, cells: msg.cells });
   } else if (msg.type === "cgs-local-survey") {
     const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
     const r200 = app.halfKpc || 246.4;

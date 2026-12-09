@@ -298,6 +298,7 @@ describe('two-point custom rays', () => {
       assert.equal(meta.cacheStatus, 'HOSTED-OPTION-B');
       // before the response arrives nothing is claimed
       assert.equal(hostedCustomRayMeta(undefined, 1).cacheStatus, 'PENDING');
+      assert.equal(hostedCustomRayMeta(null, 1).cacheStatus, 'UNCONFIRMED');
     });
 
     test('a hosted response flagged procedural is not accepted as real cells', async () => {

@@ -8334,7 +8334,7 @@ export class SpectraPane {
       Boolean(st.activeObject.hdf5Path) ||
       st.activeObject.id.startsWith('native-');
     const loadingLabel =
-      !isLocalObj && store.isCustomRayActive() ? 'Raycasting Option B (HF)…' : 'Computing…';
+      !isLocalObj && store.isCustomRayActive() ? 'Casting custom ray…' : 'Computing…';
     if (this.computingPillTextEl) {
       this.computingPillTextEl.textContent = loadingLabel;
     }
@@ -8416,7 +8416,7 @@ export class SpectraPane {
         const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
         const activeEntry = this.localSurveyEntries[activeIdx];
         this.activeHosted = activeEntry
-          ? this.buildLocalSurveyHostedMeta(activeEntry, activeIdx, customRayOutcome(res).cells)
+          ? this.buildLocalSurveyHostedMeta(activeEntry, activeIdx, customRayOutcome(res).cells ?? null)
           : null;
       } else {
         this.activeHosted = null;
