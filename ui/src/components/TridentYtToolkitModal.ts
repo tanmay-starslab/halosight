@@ -11,6 +11,7 @@ import { UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   Wave3dRealToolsBar,
   type UploadedDatasetInspection,
@@ -394,6 +395,7 @@ function injectStyles(): void {
   background: var(--bg-surface-2);
   color: var(--text-secondary);
   border-radius: 5px;
+  min-height: 24px;
   padding: 3px 8px;
   font-size: var(--fs-xs);
   cursor: pointer;
@@ -1021,16 +1023,16 @@ export class TridentYtToolkitModal {
           </div>
           <div class="tyt-header-actions">
             <span class="tyt-engine-badge" data-role="engine-badge">Analytical Preview</span>
-            <button type="button" class="tyt-btn tyt-btn-primary" data-act="run">Run Preview</button>
+            <button type="button" class="tyt-btn tyt-btn-primary" data-act="run" data-cursor="pointer">Run Preview</button>
             ${
               this.popoutMode
                 ? ''
-                : '<button type="button" class="tyt-btn" data-act="popout" data-tooltip="Open in full window">Pop Out</button>'
+                : '<button type="button" class="tyt-btn" data-act="popout" data-cursor="pointer" data-tooltip="Open in full window">Pop Out</button>'
             }
             ${
               this.popoutMode
                 ? ''
-                : '<button type="button" class="tyt-btn" data-act="close" aria-label="Close">Close</button>'
+                : '<button type="button" class="tyt-btn" data-act="close" data-cursor="pointer" aria-label="Close">Close</button>'
             }
           </div>
         </div>
@@ -1039,10 +1041,10 @@ export class TridentYtToolkitModal {
           <aside class="tyt-sidebar" data-role="sidebar"></aside>
           <section class="tyt-main">
             <div class="tyt-tabs" role="tablist" aria-label="Toolkit views">
-              <button type="button" id="tyt-tab-preview" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'preview'}" tabindex="${this.activeTab === 'preview' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'preview' ? 'active' : ''}" data-tab="preview">Ray &amp; Spectrum</button>
-              <button type="button" id="tyt-tab-yt_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'yt_script'}" tabindex="${this.activeTab === 'yt_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script">run_yt_trident.py</button>
-              <button type="button" id="tyt-tab-salsa_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'salsa_script'}" tabindex="${this.activeTab === 'salsa_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script">run_salsa_catalog.py</button>
-              <button type="button" id="tyt-tab-bibtex" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'bibtex'}" tabindex="${this.activeTab === 'bibtex' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex">BibTeX</button>
+              <button type="button" id="tyt-tab-preview" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'preview'}" tabindex="${this.activeTab === 'preview' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'preview' ? 'active' : ''}" data-tab="preview" data-cursor="pointer">Ray &amp; Spectrum</button>
+              <button type="button" id="tyt-tab-yt_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'yt_script'}" tabindex="${this.activeTab === 'yt_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script" data-cursor="pointer">run_yt_trident.py</button>
+              <button type="button" id="tyt-tab-salsa_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'salsa_script'}" tabindex="${this.activeTab === 'salsa_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script" data-cursor="pointer">run_salsa_catalog.py</button>
+              <button type="button" id="tyt-tab-bibtex" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'bibtex'}" tabindex="${this.activeTab === 'bibtex' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex" data-cursor="pointer">BibTeX</button>
             </div>
             <div class="tyt-panel" id="tyt-panel" role="tabpanel" aria-labelledby="tyt-tab-${this.activeTab}" tabindex="0" data-role="panel"></div>
           </section>
@@ -1106,7 +1108,7 @@ export class TridentYtToolkitModal {
 
     const ionChips = ALL_IONS.map((ion) => {
       const active = this.req.ions.includes(ion);
-      return `<button type="button" class="tyt-chip ${active ? 'active' : ''}" aria-pressed="${active}" data-ion="${escapeHtml(ion)}">${escapeHtml(ion)}</button>`;
+      return `<button type="button" class="tyt-chip ${active ? 'active' : ''}" aria-pressed="${active}" data-ion="${escapeHtml(ion)}" data-cursor="pointer">${escapeHtml(ion)}</button>`;
     }).join('');
 
     sidebar.innerHTML = `
@@ -1114,7 +1116,7 @@ export class TridentYtToolkitModal {
         <div class="tyt-section-title">Simulation Code</div>
         <div class="tyt-field">
           <label for="tyt-sim-code">Code / yt Frontend</label>
-          <select id="tyt-sim-code" class="tyt-select">${simOptions}</select>
+          <select id="tyt-sim-code" class="tyt-select" data-cursor="pointer">${simOptions}</select>
         </div>
         <div class="tyt-field">
           <label for="tyt-snap-path">Snapshot Path (optional)</label>
@@ -1167,7 +1169,7 @@ export class TridentYtToolkitModal {
         <div class="tyt-grid-2">
           <div class="tyt-field">
             <label for="tyt-inst">Instrument</label>
-            <select id="tyt-inst" class="tyt-select">${instOptions}</select>
+            <select id="tyt-inst" class="tyt-select" data-cursor="pointer">${instOptions}</select>
           </div>
           <div class="tyt-field">
             <label for="tyt-snr">Target S/N</label>
@@ -1185,7 +1187,7 @@ export class TridentYtToolkitModal {
         <div class="tyt-grid-2">
           <div class="tyt-field">
             <label for="tyt-plot-type">Plot Type</label>
-            <select id="tyt-plot-type" class="tyt-select">
+            <select id="tyt-plot-type" class="tyt-select" data-cursor="pointer">
               <option value="projection" ${this.req.plot.plot_type === 'projection' ? 'selected' : ''}>ProjectionPlot</option>
               <option value="slice" ${this.req.plot.plot_type === 'slice' ? 'selected' : ''}>SlicePlot</option>
               <option value="phase_plot" ${this.req.plot.plot_type === 'phase_plot' ? 'selected' : ''}>PhasePlot</option>
@@ -1193,7 +1195,7 @@ export class TridentYtToolkitModal {
           </div>
           <div class="tyt-field">
             <label for="tyt-plot-field">Field</label>
-            <select id="tyt-plot-field" class="tyt-select">
+            <select id="tyt-plot-field" class="tyt-select" data-cursor="pointer">
               <option value="density" ${this.req.plot.field === 'density' ? 'selected' : ''}>density</option>
               <option value="temperature" ${this.req.plot.field === 'temperature' ? 'selected' : ''}>temperature</option>
               <option value="metallicity" ${this.req.plot.field === 'metallicity' ? 'selected' : ''}>metallicity</option>
@@ -1207,7 +1209,7 @@ export class TridentYtToolkitModal {
           </div>
           <div class="tyt-field">
             <label for="tyt-salsa-method">Extractor</label>
-            <select id="tyt-salsa-method" class="tyt-select">
+            <select id="tyt-salsa-method" class="tyt-select" data-cursor="pointer">
               <option value="spice" ${this.req.salsa.absorber_method === 'spice' ? 'selected' : ''}>SPICE</option>
               <option value="simple" ${this.req.salsa.absorber_method === 'simple' ? 'selected' : ''}>Simple</option>
             </select>
@@ -1326,7 +1328,16 @@ export class TridentYtToolkitModal {
     }
 
     if (!this.result) {
-      panel.innerHTML = `<div class="tyt-subtitle">${this.loading ? 'Synthesizing light ray and scripts...' : 'Click Run Preview to generate.'}</div>`;
+      panel.innerHTML = this.loading
+        ? renderSkeletonCardStack({
+            label: 'Loading yt, Trident, and SALSA synthetic sightline telemetry',
+            cards: [
+              { titleWidth: 44, lineWidths: [82, 60], compact: true },
+              { titleWidth: 38, lineWidths: [76, 54], compact: true },
+              { titleWidth: 50, lineWidths: [70], compact: true },
+            ],
+          })
+        : '<div class="tyt-subtitle">Click Run Preview to generate.</div>';
       return;
     }
 
@@ -1422,7 +1433,7 @@ export class TridentYtToolkitModal {
           <span>${specSourceTag}: ${escapeHtml(specLineLabel)} (&#955;<sub>obs</sub> = ${specObsWave.toFixed(2)} &#8491;)</span>
           <span>S/N = ${specSnr.toFixed(0)} | FWHM = ${specFwhm.toFixed(1)} km s<sup>&#8722;1</sup></span>
         </div>
-        <canvas role="img" class="tyt-canvas" data-canvas="spectrum" width="880" height="195" aria-label="Trident Yt spectrum plot"></canvas>
+        <canvas role="img" class="tyt-canvas" data-canvas="spectrum" data-cursor="crosshair" width="880" height="195" aria-label="Trident Yt spectrum plot"></canvas>
       </div>
 
       <div class="tyt-split-row">
@@ -1431,14 +1442,14 @@ export class TridentYtToolkitModal {
             <span>Light-Ray Thermodynamic Profile</span>
             <span>log<sub>10</sub>(n<sub>H</sub> / cm<sup>&#8722;3</sup>) &amp; log<sub>10</sub>(T / K)</span>
           </div>
-          <canvas role="img" class="tyt-canvas" data-canvas="ray" width="480" height="190" aria-label="Trident Yt ray plot"></canvas>
+          <canvas role="img" class="tyt-canvas" data-canvas="ray" data-cursor="crosshair" width="480" height="190" aria-label="Trident Yt ray plot"></canvas>
         </div>
         <div class="tyt-canvas-card">
           <div class="tyt-canvas-head">
             <span>yt ${escapeHtml(r.preview_map.plot_type)} (${escapeHtml(r.preview_map.field)})</span>
             <span>${escapeHtml(r.preview_map.colorbar_label)}</span>
           </div>
-          <canvas role="img" class="tyt-canvas" data-canvas="map" width="320" height="190" aria-label="Trident Yt 2D spatial map plot"></canvas>
+          <canvas role="img" class="tyt-canvas" data-canvas="map" data-cursor="crosshair" width="320" height="190" aria-label="Trident Yt 2D spatial map plot"></canvas>
         </div>
       </div>
 
@@ -1468,8 +1479,8 @@ export class TridentYtToolkitModal {
       <div class="tyt-code-toolbar">
         <span class="tyt-subtitle">${escapeHtml(filename)}</span>
         <div class="tyt-header-actions">
-          <button type="button" class="tyt-btn" data-act="copy-code">Copy</button>
-          <button type="button" class="tyt-btn tyt-btn-primary" data-act="dl-code">Download ${escapeHtml(filename)}</button>
+          <button type="button" class="tyt-btn" data-act="copy-code" data-cursor="pointer">Copy</button>
+          <button type="button" class="tyt-btn tyt-btn-primary" data-act="dl-code" data-cursor="pointer">Download ${escapeHtml(filename)}</button>
         </div>
       </div>
       <pre class="tyt-code-pre" tabindex="0"><code>${escapeHtml(content)}</code></pre>
