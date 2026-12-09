@@ -34,7 +34,8 @@ is at q = 0 (O VIII 708, Ne VIII 462, O VI 6) are trim edges, not physics.
   (at z = 1.46; up to 0.056 dex at z = 0.22, 0.039 dex at z = 0.74, and 0.012 dex at z = 2.44)
   because ``log10 Gamma_HI^FG20(z)`` is concave between nodes;
 * ``save last ionization means`` and ``save last lines, emissivity`` (4 pi j, erg s^-1 cm^-3).
-  The HDF5 keeps both; ``pack`` embeds only the 16-ion fractions (``cloudy_ions_16_c23_fg20.bin``).
+  The HDF5 keeps both; ``pack`` embeds the 16-ion fractions (``cloudy_ions_16_c23_fg20.bin``) and
+  O II, O III, N II (``cloudy_ions_extra_c23_fg20.bin``), not the emissivities.
 
 Grid (identical to the embedded c17.03 LUT so both share one decoder):
 log nH = -7.0..4.0 step 0.2 (56), [Z/Zsun] = -3.0..1.0 step 0.8 (6),
@@ -98,6 +99,11 @@ IONS_16 = [
     ("SiIV", "Silicon", 3), ("CIV", "Carbon", 3), ("NV", "Nitrogen", 4), ("OVI", "Oxygen", 5),
     ("NeVIII", "Neon", 7), ("OVII", "Oxygen", 6), ("OVIII", "Oxygen", 7), ("FeXVII", "Iron", 16),
 ]
+
+# Extra stages outside the 16 IonId rows, packed to their own LUT with the same layout
+# (cloudy_ions_extra_c23_fg20.bin): exact CLOUDY fractions for the [O II] 3727, [O III] 5007
+# and [N II] 6583 emitters, which the 16-ion table does not carry.
+IONS_EXTRA = [("OII", "Oxygen", 1), ("OIII", "Oxygen", 2), ("NII", "Nitrogen", 1)]
 
 # CLOUDY c23.01 line labels saved per model (exact c23 labels, so CLOUDY never substitutes a
 # "best match"; O  8 18.9689A is the c23 Lyman-alpha doublet blend).
@@ -411,21 +417,27 @@ def cmd_pack(a: argparse.Namespace) -> None:
     import h5py
 
     dest = Path(a.dest)
-    with h5py.File(a.h5, "r") as f:
+    def quantize(f, rows):
         ion_q = []
-        for _, el, st in IONS_16:
+        for _, el, st in rows:
             logf = f[el][st].astype(np.float64)  # (z, nH, Z, T)
             if np.isnan(logf).any():
                 sys.exit(f"{el} stage {st + 1}: {int(np.isnan(logf).sum())} missing models; re-run them first")
             norm = np.clip((logf - LOGF_MIN) / (LOGF_MAX - LOGF_MIN), 0.0, 1.0)
             ion_q.append(np.round(norm * 255.0).astype(np.uint8))
-        ion_lut = np.stack(ion_q, axis=0)  # (16, 5, 56, 6, 61), same order as IonId::index()
+        return np.stack(ion_q, axis=0)
+
+    with h5py.File(a.h5, "r") as f:
+        ion_lut = quantize(f, IONS_16)  # (16, 5, 56, 6, 61), same order as IonId::index()
+        extra_lut = quantize(f, IONS_EXTRA)  # (3, 5, 56, 6, 61), same per-ion layout
         cpu_h = float(f.attrs.get("cpu_hours", 0.0))
         exe_sha = str(f.attrs.get("cloudy_exe_sha256", ""))
         trim = str(f.attrs.get("cloudy_trim", TRIM_DEFAULT_NOTE))
         shielding = str(f.attrs.get("self_shielding", DEFAULT_SHIELDING))
     ion_bytes = ion_lut.tobytes()
     (dest / "cloudy_ions_16_c23_fg20.bin").write_bytes(ion_bytes)
+    extra_bytes = extra_lut.tobytes()
+    (dest / "cloudy_ions_extra_c23_fg20.bin").write_bytes(extra_bytes)
     shielding_label = (
         "Rahmati+13 self-shielding (FG20-derived Gamma_HI and sigma_bar_HI)"
         if shielding == "fg20-derived"
@@ -442,6 +454,12 @@ def cmd_pack(a: argparse.Namespace) -> None:
         "T_min": float(TEMPS[0]), "T_max": float(TEMPS[-1]), "T_len": int(TEMPS.size),
         "ions": [x[0] for x in IONS_16],
         "raw_sha256": hashlib.sha256(ion_bytes).hexdigest(),
+        "extra": {
+            "file": "cloudy_ions_extra_c23_fg20.bin",
+            "shape": list(extra_lut.shape),
+            "ions": [x[0] for x in IONS_EXTRA],
+            "raw_sha256": hashlib.sha256(extra_bytes).hexdigest(),
+        },
         "provenance": {
             "cloudy_version": "c23.01", "cloudy_exe_sha256": exe_sha,
             "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)", "uvb_sha256": FG20_SHA256,
@@ -453,6 +471,7 @@ def cmd_pack(a: argparse.Namespace) -> None:
     }
     (dest / "cloudy_ions_c23_fg20_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     print("packed", dest / "cloudy_ions_16_c23_fg20.bin", len(ion_bytes), "bytes")
+    print("packed", dest / "cloudy_ions_extra_c23_fg20.bin", len(extra_bytes), "bytes")
 
 
 def main() -> None:

@@ -792,7 +792,6 @@ pub fn evaluate_all_emissivities_at_z_with_model(
                 }
             };
 
-            // Pre-evaluate O II so [N II] 6583 can share its charge-exchange-locked low-ion fraction.
             let oii_eval = evaluate_line_emissivity(
                 AtomicEmissionLine::Oii3727,
                 n_h,
@@ -857,9 +856,14 @@ pub fn evaluate_all_emissivities_at_z_with_model(
                         .emissivity_erg_s_cm3,
                     ),
                     4 => {
-                        // [N II] 6583.45 A (IP 14.53-29.60 eV closely tracks O II 13.62-35.12 eV;
-                        // CHIANTI v10 ^3P -> ^1D2: Upsilon = 2.64, g_l = 9, branching = 0.748, n_crit = 6.6e4).
-                        let f_nii = oii_eval.ion_fraction;
+                        // [N II] 6583.45 A from the exact CLOUDY c23.01 f(N II)
+                        // (CHIANTI v10 ^3P -> ^1D2: Upsilon = 2.64, g_l = 9, branching = 0.748, n_crit = 6.6e4).
+                        let f_nii = crate::ionization::oii_oiii_nii_fractions_c23(
+                            n_h,
+                            temp_k,
+                            z_sun,
+                            redshift_eff,
+                        )[2];
                         let n_nii = n_h * SOLAR_N_ABUND * z_sun * f_nii;
                         let upsilon = 2.64 * (temp_k / 1.0e4).clamp(0.05, 50.0).powf(0.04);
                         let h_nu = H_C_ERG_ANG / 6583.45;
@@ -1538,6 +1542,23 @@ mod tests {
     }
 
     #[test]
+    fn c23_nii_6583_matches_cloudy_emissivity_at_ionized_nodes() {
+        // (z, log n_H, [Z], log T, CLOUDY c23.01 log10(4 pi j) of "N  2 6583.45A"), grid_c23_fg20.hdf5.
+        let nodes = [
+            (0.0, -4.0, 0.2, 4.0, -33.479),
+            (0.0, -3.0, 0.2, 4.5, -30.020),
+            (0.0, -2.0, 0.2, 4.8, -28.283),
+            (1.0, -3.0, -0.6, 4.2, -32.829),
+            (2.0, -1.0, 1.0, 5.0, -26.409),
+        ];
+        for (z, lnh, lzs, lt, cloudy) in nodes {
+            let r = evaluate_all_emissivities_at_z_with_model(lnh, lt, lzs, 1.0, z, crate::ionization::IonizationModel::Cloudy23Fg20);
+            let got = r.lines.iter().find(|l| l.id == "NII_6583").unwrap().log_emissivity;
+            assert!((got - cloudy).abs() < 0.15, "[N II] 6583 at {:?}: {got:.3} vs CLOUDY {cloudy:.3}", (z, lnh, lzs, lt));
+        }
+    }
+
+    #[test]
     fn test_r19_c23_fg20_oii_oiii_ovii_accuracy_and_12_line_schema() {
         use crate::ionization::IonizationModel;
 
@@ -1549,10 +1570,13 @@ mod tests {
             assert_eq!(a.id, b.id, "line ID mismatch between c17-fg11 and c23-fg20");
             assert_eq!(a.short, b.short, "short label mismatch between c17-fg11 and c23-fg20");
         }
-        let ism_oiii_c23 = ism_c23.lines.iter().find(|l| l.id == "OIII_5007").unwrap();
+        // CLOUDY c23.01 itself keeps f(O III) = 10^-7.06 here, with [O III] 5007
+        // log10(4 pi j) = -30.53 at the [Z] = 0.2 grid node (grid_c23_fg20.hdf5), not zero.
+        let ism_node = evaluate_all_emissivities_at_z_with_model(0.0, 4.2, 0.2, 1.0, 0.0, IonizationModel::Cloudy23Fg20);
+        let ism_oiii_c23 = ism_node.lines.iter().find(|l| l.id == "OIII_5007").unwrap();
         assert!(
-            ism_oiii_c23.log_emissivity <= -59.5,
-            "Neutral ISM OIII_5007 should be negligible, got {:.2}",
+            (ism_oiii_c23.log_emissivity - (-30.53)).abs() < 0.15,
+            "Neutral ISM OIII_5007 should match CLOUDY c23.01 (-30.53), got {:.2}",
             ism_oiii_c23.log_emissivity
         );
 

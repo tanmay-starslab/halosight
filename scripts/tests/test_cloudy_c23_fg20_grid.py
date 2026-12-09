@@ -106,6 +106,9 @@ def test_pack_rejects_missing_models_and_records_trim(tmp_path):
     g.cmd_pack(type("A", (), {"h5": str(h5), "dest": str(tmp_path)})())
     meta = json.loads((tmp_path / "cloudy_ions_c23_fg20_meta.json").read_text())
     assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # HDF5 predates the trim line
+    # Extra stages: Oxygen stage 2 (O III) packed from its own row, -3 dex -> q = round(255 * 9 / 12).
+    extra = np.frombuffer((tmp_path / "cloudy_ions_extra_c23_fg20.bin").read_bytes(), np.uint8)
+    assert extra.size == 3 * 2 and (extra == 191).all()
 
     with h5py.File(h5, "a") as f:
         f.attrs["cloudy_trim"] = g.TRIM
@@ -133,6 +136,11 @@ def test_shipped_lut_matches_meta_and_generator():
     assert meta["ions"] == [x[0] for x in g.IONS_16]
     assert meta["provenance"]["uvb_sha256"] == g.FG20_SHA256
     assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # built before 'set trim -20'
+    extra = (data / meta["extra"]["file"]).read_bytes()
+    assert hashlib.sha256(extra).hexdigest() == meta["extra"]["raw_sha256"]
+    assert meta["extra"]["shape"] == [len(g.IONS_EXTRA)] + meta["shape"][1:]
+    assert len(extra) == int(np.prod(meta["extra"]["shape"]))
+    assert meta["extra"]["ions"] == [x[0] for x in g.IONS_EXTRA] == ["OII", "OIII", "NII"]
 
 
 def test_gather_and_resume_reject_shards_run_without_trim(tmp_path, monkeypatch):
