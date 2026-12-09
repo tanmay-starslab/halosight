@@ -2718,7 +2718,8 @@ def _galapy_upstream_script(best_theta: Sequence[float], priors: Dict[str, List[
         "gxy = GXY(age=age_yr, redshift=z)\n"
         "gxy.set_parameters(sfh={'psi_max': 1.0})\n"
         "t = np.linspace(0.0, age_yr, 400)\n"
-        "formed = np.trapezoid(gxy.sfh(t), t)\n"
+        "formed = getattr(np, \"trapezoid\", None) or np.trapz\n"
+        "formed = formed(gxy.sfh(t), t)\n"
         "gxy.set_parameters(sfh={'psi_max': 10.0 ** log_mstar / formed})\n"
         "wl_um = gxy.wl(obs=True) / 1e4\n"
         "fnu_ujy = gxy.get_SED() * 1e3\n"
@@ -2788,7 +2789,7 @@ def run_galapy_upstream(
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             gxy.set_parameters(age=age_yr, redshift=max(z_v, 1e-4), sfh={"psi_max": 1.0})
             t_grid = np.linspace(0.0, age_yr, 400)
-            formed_per_unit = float(np.trapezoid(np.asarray(gxy.sfh(t_grid), dtype=float), t_grid))
+            formed_per_unit = float((getattr(np, "trapezoid", None) or np.trapz)(np.asarray(gxy.sfh(t_grid), dtype=float), t_grid))
             psi_max = (10.0 ** lm_v) / max(formed_per_unit, 1.0)
             gxy.set_parameters(sfh={"psi_max": psi_max})
             wl_obs_a = np.asarray(gxy.wl(obs=True), dtype=float)
