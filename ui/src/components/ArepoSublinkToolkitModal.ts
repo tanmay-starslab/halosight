@@ -2,6 +2,7 @@ import '../styles/arepo-sublink-toolkit-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -389,6 +390,7 @@ export class ArepoSublinkToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-arepo-responsive-styles';
       style.textContent = `
+        .arepo-mini-tab { min-height: 24px; }
         @media (max-width: 1024px) {
           .arepo-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .arepo-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -410,10 +412,10 @@ export class ArepoSublinkToolkitModal {
           </div>
           <div class="arepo-header-actions">
             <span class="arepo-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical Voronoi and merger-tree preview; switches to Real Upstream when illustris_python executes">Analytical Preview</span>
-            <button type="button" class="arepo-btn arepo-btn-primary" data-action="download-param">Export param_arepo.txt</button>
-            <button type="button" class="arepo-btn" data-action="download-sublink">Export run_sublink.py</button>
-            <button type="button" class="arepo-btn" data-action="copy-bibtex">Copy BibTeX</button>
-            <button type="button" class="arepo-close" data-action="close" aria-label="Close AREPO / SubLink">&times;</button>
+            <button type="button" class="arepo-btn arepo-btn-primary" data-action="download-param" data-cursor="pointer">Export param_arepo.txt</button>
+            <button type="button" class="arepo-btn" data-action="download-sublink" data-cursor="pointer">Export run_sublink.py</button>
+            <button type="button" class="arepo-btn" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
+            <button type="button" class="arepo-close" data-action="close" data-cursor="pointer" aria-label="Close AREPO / SubLink">&times;</button>
           </div>
         </header>
 
@@ -421,7 +423,7 @@ export class ArepoSublinkToolkitModal {
           <aside class="arepo-controls" aria-label="AREPO and SubLink Parameters">
             <div class="arepo-field">
               <label for="arepo-preset">IllustrisTNG Preset</label>
-              <select id="arepo-preset" data-param="preset">
+              <select id="arepo-preset" data-param="preset" data-cursor="pointer">
                 <option value="tng50_mw_analog">TNG50-1 Milky Way Analog</option>
                 <option value="tng100_quenched_elliptical">TNG100-1 Quenched Elliptical</option>
                 <option value="tng300_bcg_cluster">TNG300-1 Cluster BCG</option>
@@ -442,7 +444,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-zfinal">Target Redshift <em>z</em><sub>final</sub></label>
                   <span data-val="zFinal">0.00</span>
                 </div>
-                <input id="arepo-zfinal" type="range" min="0.0" max="5.0" step="0.1" value="0.0" data-param="zFinal" />
+                <input id="arepo-zfinal" type="range" min="0.0" max="5.0" step="0.1" value="0.0" data-param="zFinal" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -450,7 +452,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-zstart">Tree Start Redshift <em>z</em><sub>start</sub></label>
                   <span data-val="zStart">4.00</span>
                 </div>
-                <input id="arepo-zstart" type="range" min="0.5" max="10.0" step="0.25" value="4.0" data-param="zStart" />
+                <input id="arepo-zstart" type="range" min="0.5" max="10.0" step="0.25" value="4.0" data-param="zStart" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -458,7 +460,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-m200">log<sub>10</sub>(<em>M</em><sub>200c</sub> / M<sub>☉</sub>)</label>
                   <span data-val="log10M200">12.10</span>
                 </div>
-                <input id="arepo-m200" type="range" min="10.0" max="15.0" step="0.05" value="12.1" data-param="log10M200" />
+                <input id="arepo-m200" type="range" min="10.0" max="15.0" step="0.05" value="12.1" data-param="log10M200" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -466,7 +468,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-mstar">log<sub>10</sub>(<em>M</em><sub>★</sub> / M<sub>☉</sub>)</label>
                   <span data-val="log10Mstar">10.65</span>
                 </div>
-                <input id="arepo-mstar" type="range" min="8.0" max="12.2" step="0.05" value="10.65" data-param="log10Mstar" />
+                <input id="arepo-mstar" type="range" min="8.0" max="12.2" step="0.05" value="10.65" data-param="log10Mstar" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -474,7 +476,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-mbh">log<sub>10</sub>(<em>M</em><sub>BH</sub> / M<sub>☉</sub>)</label>
                   <span data-val="log10Mbh">7.45</span>
                 </div>
-                <input id="arepo-mbh" type="range" min="5.5" max="10.2" step="0.05" value="7.45" data-param="log10Mbh" />
+                <input id="arepo-mbh" type="range" min="5.5" max="10.2" step="0.05" value="7.45" data-param="log10Mbh" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -482,7 +484,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-mtarget">log<sub>10</sub>(<em>m</em><sub>target</sub> / M<sub>☉</sub>)</label>
                   <span data-val="targetGasMassLog10">4.93</span>
                 </div>
-                <input id="arepo-mtarget" type="range" min="3.5" max="7.5" step="0.05" value="4.93" data-param="targetGasMassLog10" />
+                <input id="arepo-mtarget" type="range" min="3.5" max="7.5" step="0.05" value="4.93" data-param="targetGasMassLog10" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -490,7 +492,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-cfl">Courant Factor <em>C</em><sub>CFL</sub></label>
                   <span data-val="courantFac">0.30</span>
                 </div>
-                <input id="arepo-cfl" type="range" min="0.10" max="0.60" step="0.02" value="0.30" data-param="courantFac" />
+                <input id="arepo-cfl" type="range" min="0.10" max="0.60" step="0.02" value="0.30" data-param="courantFac" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -498,7 +500,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-reg">Lloyd Regularization</label>
                   <span data-val="meshReg">0.25</span>
                 </div>
-                <input id="arepo-reg" type="range" min="0.0" max="1.0" step="0.05" value="0.25" data-param="meshReg" />
+                <input id="arepo-reg" type="range" min="0.0" max="1.0" step="0.05" value="0.25" data-param="meshReg" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -506,7 +508,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-fedd">log<sub>10</sub>(<em>f</em><sub>Edd</sub>)</label>
                   <span data-val="log10FEdd">-1.92</span>
                 </div>
-                <input id="arepo-fedd" type="range" min="-4.5" max="0.0" step="0.05" value="-1.92" data-param="log10FEdd" />
+                <input id="arepo-fedd" type="range" min="-4.5" max="0.0" step="0.05" value="-1.92" data-param="log10FEdd" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -514,7 +516,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-epskin">Kinetic Coupling <em>&epsilon;</em><sub>f,kin</sub></label>
                   <span data-val="epsKinMax">0.20</span>
                 </div>
-                <input id="arepo-epskin" type="range" min="0.05" max="0.40" step="0.01" value="0.20" data-param="epsKinMax" />
+                <input id="arepo-epskin" type="range" min="0.05" max="0.40" step="0.01" value="0.20" data-param="epsKinMax" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -522,7 +524,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-chi0">Weinberger Threshold <em>&chi;</em><sub>0</sub></label>
                   <span data-val="chi0">0.0020</span>
                 </div>
-                <input id="arepo-chi0" type="range" min="0.0005" max="0.0200" step="0.0005" value="0.002" data-param="chi0" />
+                <input id="arepo-chi0" type="range" min="0.0005" max="0.0200" step="0.0005" value="0.002" data-param="chi0" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -530,7 +532,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-chibeta">Weinberger Slope <em>&beta;</em></label>
                   <span data-val="chiBeta">2.00</span>
                 </div>
-                <input id="arepo-chibeta" type="range" min="0.5" max="3.5" step="0.1" value="2.0" data-param="chiBeta" />
+                <input id="arepo-chibeta" type="range" min="0.5" max="3.5" step="0.1" value="2.0" data-param="chiBeta" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -538,7 +540,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-major">Major Mergers (&mu; &ge; 1/4)</label>
                   <span data-val="majorMergers">1</span>
                 </div>
-                <input id="arepo-major" type="range" min="0" max="6" step="1" value="1" data-param="majorMergers" />
+                <input id="arepo-major" type="range" min="0" max="6" step="1" value="1" data-param="majorMergers" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -546,7 +548,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-minor">Minor Mergers (1/10 &le; &mu; &lt; 1/4)</label>
                   <span data-val="minorMergers">3</span>
                 </div>
-                <input id="arepo-minor" type="range" min="0" max="10" step="1" value="3" data-param="minorMergers" />
+                <input id="arepo-minor" type="range" min="0" max="10" step="1" value="3" data-param="minorMergers" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -554,7 +556,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-nsnap">MPB Snapshots</label>
                   <span data-val="numSnapshots">40</span>
                 </div>
-                <input id="arepo-nsnap" type="range" min="16" max="100" step="4" value="40" data-param="numSnapshots" />
+                <input id="arepo-nsnap" type="range" min="16" max="100" step="4" value="40" data-param="numSnapshots" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -562,7 +564,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-nbins">Voronoi Density Bins</label>
                   <span data-val="numDensityBins">36</span>
                 </div>
-                <input id="arepo-nbins" type="range" min="16" max="80" step="4" value="36" data-param="numDensityBins" />
+                <input id="arepo-nbins" type="range" min="16" max="80" step="4" value="36" data-param="numDensityBins" data-cursor="pointer" />
               </div>
             </div>
 
@@ -582,7 +584,7 @@ export class ArepoSublinkToolkitModal {
                   <input id="arepo-upstream-subhalo" type="number" min="0" step="1" placeholder="header" data-role="upstream-subhaloid" />
                 </div>
               </div>
-              <button type="button" class="arepo-btn" data-action="run-upstream-illustris">Run Upstream illustris_python</button>
+              <button type="button" class="arepo-btn" data-action="run-upstream-illustris" data-cursor="pointer">Run Upstream illustris_python</button>
               <div class="arepo-upstream-result" data-role="upstream-result" aria-live="polite"></div>
             </div>
           </aside>
@@ -591,13 +593,13 @@ export class ArepoSublinkToolkitModal {
             <div class="arepo-kpi-strip" data-role="kpi"></div>
 
             <div class="arepo-tablist" role="tablist" aria-label="AREPO and SubLink Diagnostic Views" data-role="main-tablist">
-              <button type="button" role="tab" id="arepo-tab-voronoi" aria-controls="arepo-plot-panel" aria-selected="true" tabindex="0" class="arepo-tab active" data-tab="voronoi">Voronoi Mesh &amp; CFL</button>
-              <button type="button" role="tab" id="arepo-tab-smbh" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="smbh">SMBH Feedback &amp; Quenching</button>
-              <button type="button" role="tab" id="arepo-tab-merger" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="merger">SubLink Tree &amp; Ex-Situ</button>
+              <button type="button" role="tab" id="arepo-tab-voronoi" aria-controls="arepo-plot-panel" aria-selected="true" tabindex="0" class="arepo-tab active" data-tab="voronoi" data-cursor="pointer">Voronoi Mesh &amp; CFL</button>
+              <button type="button" role="tab" id="arepo-tab-smbh" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="smbh" data-cursor="pointer">SMBH Feedback &amp; Quenching</button>
+              <button type="button" role="tab" id="arepo-tab-merger" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="merger" data-cursor="pointer">SubLink Tree &amp; Ex-Situ</button>
             </div>
 
             <div class="arepo-plot-wrap" id="arepo-plot-panel" role="tabpanel" aria-labelledby="arepo-tab-voronoi" data-role="plot-panel">
-              <canvas role="img" class="arepo-canvas" aria-label="AREPO and SubLink Diagnostic Plot"></canvas>
+              <canvas role="img" class="arepo-canvas" data-cursor="crosshair" aria-label="AREPO and SubLink Diagnostic Plot"></canvas>
             </div>
 
             <div class="arepo-lower-grid">
@@ -623,8 +625,8 @@ export class ArepoSublinkToolkitModal {
                 <div class="arepo-export-head">
                   <h3>Reproducible Export</h3>
                   <div class="arepo-export-tabs" role="tablist" aria-label="Export Script Format" data-role="export-tablist">
-                    <button type="button" role="tab" id="arepo-export-tab-param" aria-controls="arepo-export-panel" aria-selected="true" tabindex="0" class="arepo-mini-tab active" data-export-tab="param">param_arepo.txt</button>
-                    <button type="button" role="tab" id="arepo-export-tab-sublink" aria-controls="arepo-export-panel" aria-selected="false" tabindex="-1" class="arepo-mini-tab" data-export-tab="sublink">run_sublink.py</button>
+                    <button type="button" role="tab" id="arepo-export-tab-param" aria-controls="arepo-export-panel" aria-selected="true" tabindex="0" class="arepo-mini-tab active" data-export-tab="param" data-cursor="pointer">param_arepo.txt</button>
+                    <button type="button" role="tab" id="arepo-export-tab-sublink" aria-controls="arepo-export-panel" aria-selected="false" tabindex="-1" class="arepo-mini-tab" data-export-tab="sublink" data-cursor="pointer">run_sublink.py</button>
                   </div>
                 </div>
                 <pre class="arepo-code-pre" id="arepo-export-panel" role="tabpanel" aria-labelledby="arepo-export-tab-param" data-role="code-preview"></pre>
@@ -731,6 +733,7 @@ export class ArepoSublinkToolkitModal {
       });
       card.insertBefore(this.realBridge.element, bodyEl);
     }
+    this.renderColdSkeletons();
   }
 
   private bindEvents(): void {
@@ -1075,6 +1078,7 @@ export class ArepoSublinkToolkitModal {
       num_density_bins: Math.round(this.params.numDensityBins),
     };
 
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/toolkits/arepo-sublink/run`, {
         method: 'POST',
@@ -1131,9 +1135,53 @@ export class ArepoSublinkToolkitModal {
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       if (this.openFlag && seq === this.reqSeq) {
+        this.clearColdSkeletons();
         this.opts.onNotify?.('AREPO / SubLink solver error', (err as Error).message);
       }
+    } finally {
+      if (this.runAbort === ac) {
+        this.runAbort = null;
+      }
     }
+  }
+
+  private renderColdSkeletons(): void {
+    if (this.lastResponse) return;
+    const kpiEl = this.el.querySelector<HTMLElement>('[data-role="kpi"]');
+    if (kpiEl) {
+      kpiEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading AREPO Voronoi mesh and SubLink merger-tree telemetry',
+        cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+    }
+    const mergersBody = this.el.querySelector<HTMLElement>('[data-role="mergers-body"]');
+    if (mergersBody) {
+      mergersBody.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
+        label: 'Loading SubLink main-progenitor merger catalog',
+        cards: [
+          { titleWidth: 46, lineWidths: [82], compact: true },
+          { titleWidth: 38, lineWidths: [72], compact: true },
+        ],
+      })}</td></tr>`;
+    }
+    const codePre = this.el.querySelector<HTMLElement>('[data-role="code-preview"]');
+    if (codePre) {
+      codePre.innerHTML = renderSkeletonLines({
+        label: 'Generating AREPO and SubLink export scripts',
+        widths: [56, 86, 74, 62],
+        includeTitle: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (this.lastResponse) return;
+    const kpiEl = this.el.querySelector<HTMLElement>('[data-role="kpi"]');
+    if (kpiEl) kpiEl.innerHTML = '';
+    const mergersBody = this.el.querySelector<HTMLElement>('[data-role="mergers-body"]');
+    if (mergersBody) mergersBody.innerHTML = '';
+    const codePre = this.el.querySelector<HTMLElement>('[data-role="code-preview"]');
+    if (codePre) codePre.textContent = '';
   }
 
   private renderKpis(data: ArepoSublinkResponse): void {
