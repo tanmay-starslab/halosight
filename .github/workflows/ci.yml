@@ -12,10 +12,10 @@ on:
 permissions:
   contents: read
 
-# A newer PR push supersedes the older PR run. Every main push, nightly and release run gets its own
-# group: a shared group keeps one pending run, so each merge cancelled the previous main run.
+# Fast-CI design (owner request): a newer PR push cancels the older PR run; on main a newer push supersedes the
+# still-pending run, so the full suite always tests the newest main instead of queueing one 110-min run per merge.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
