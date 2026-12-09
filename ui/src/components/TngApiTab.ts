@@ -2319,11 +2319,17 @@ export class TngApiTab {
         () => {
           uisfx.play('select');
           this.subhaloIdInput.value = String(row.id);
-          // Since #1628 a cached Standard cutout no longer satisfies CGM Minimal; open it instead of
-          // replacing its stars and BHs with a gas-only download
-          const keepStandard =
-            row.cached_preset === 'standard' && this.fieldsPresetSelect.value === 'cgm_minimal';
-          void this.fetchAndOpenSubhalo(row.sim, row.snap, row.id, keepStandard ? 'standard' : undefined);
+          // Since #1628 cached Standard and Gas Only cutouts no longer satisfy CGM Minimal; open them
+          // instead of overwriting their stars, BHs or MagneticField with a smaller download
+          const keepCached =
+            (row.cached_preset === 'standard' || row.cached_preset === 'gas_only') &&
+            this.fieldsPresetSelect.value === 'cgm_minimal';
+          void this.fetchAndOpenSubhalo(
+            row.sim,
+            row.snap,
+            row.id,
+            keepCached ? (row.cached_preset as TngCutoutProfile) : undefined,
+          );
         },
       );
 
