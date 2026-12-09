@@ -655,6 +655,10 @@ fn morton_2003_table2_exact_pins_for_dec_5_to_7_changes() {
             t.gamma_s_inv, gamma,
             "{id} Gamma; Morton (2003) Table 2: {row}"
         );
+        assert_eq!(
+            t.source, "Morton2003",
+            "{id} source label must name Morton (2003)"
+        );
     }
 
     // outflows.rs C IV red line moved to Morton's 1550.781 A; the stored separation must
