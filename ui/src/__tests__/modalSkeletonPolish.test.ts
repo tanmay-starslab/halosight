@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { AgentDashboardModal } from '../components/AgentDashboardModal';
 import { Hdf5Modal } from '../components/Hdf5Modal';
@@ -187,6 +189,10 @@ describe('Wave 170A modal shimmer skeletons (mounted)', () => {
         for (const url of net.urls) {
           assert.doesNotMatch(url, /\/api\/backends\/status|\/api\/envs\b/, `raw status fetch: ${url}`);
         }
+        // Residual source check: later (non-cold) refreshes are not exercised here.
+        const src = readFileSync(resolve(process.cwd(), 'src/components/AgentDashboardModal.ts'), 'utf8');
+        assert.doesNotMatch(src, /\/api\/backends\/status/);
+        assert.doesNotMatch(src, /\/api\/envs\b/);
         modal.close?.();
       } finally {
         net.restore();

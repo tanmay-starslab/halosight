@@ -218,7 +218,8 @@ function minPx(el: HTMLElement, prop: 'minHeight' | 'minWidth' | 'height'): numb
 export function itToolkitModalProUx(c: ToolkitModalProUxCase): void {
   it(`${c.name}: cold run shows labelled shimmer skeletons, no raw Loading text, aria-busy only on skeleton leaves`, async () => {
     await mounted(c, 'pending', async (body) => {
-      await waitFor(() => busySkeletons(body).length > 0, 'cold skeletons');
+      // A visible skeleton must exist, or the failure tests' "cleared" checks would pass vacuously.
+      await waitFor(() => visibleSkeletons(body).length > 0, `${c.name} visible cold skeleton`);
       const skels = busySkeletons(body);
       const labels = new Set(skels.map((s) => s.getAttribute('aria-label')));
       for (const label of c.skeletonLabels) {
