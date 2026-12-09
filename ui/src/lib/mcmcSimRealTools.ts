@@ -495,23 +495,30 @@ export class McmcSimRealToolsBar {
 
   public async refreshEnvStatus(): Promise<void> {
     this.abortController?.abort();
-    this.abortController = new AbortController();
+    const controller = new AbortController();
+    this.abortController = controller;
     try {
-      const status = await fetchEnvs(false, { signal: this.abortController.signal });
+      const status = await fetchEnvs(false, { signal: controller.signal });
       this.uvAvailable = envsUvAvailable(status);
       this.envGroupState = status.groups.find((g) => g.id === this.cfg.envGroup) ?? null;
       if (this.envGroupState?.op && !this.activeOpId) {
         this.activeOpId = this.envGroupState.op.id;
       }
     } catch {
-      if (this.disposed) return;
+      if (this.disposed || controller.signal.aborted) return;
       // Server offline or static build; stay honestly in Analytical Preview
       this.envGroupState = null;
       this.uvAvailable = false;
     }
-    if (!this.disposed) {
+    if (!this.disposed && !controller.signal.aborted) {
       this.renderState();
     }
+  }
+
+  /** Abort the in-flight env status probe (a host modal closed); a later refreshEnvStatus() retries. */
+  public cancelEnvRefresh(): void {
+    this.abortController?.abort();
+    this.abortController = null;
   }
 
   public setAnalyticalPreviewMode(): void {
