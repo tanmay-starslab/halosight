@@ -44,6 +44,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from .units import (
+    C_CM_S as C_LIGHT_CM_S,
+    KB_ERG_K as K_BOLTZMANN_ERG_K,
+)
 
 __all__ = [
     "ALPHA_2S_EFF_10K_CM3_S",
@@ -72,14 +76,10 @@ __all__ = [
     "two_photon_spectrum_a_y",
 ]
 
-#: Speed of light in vacuum [cm s^-1] (SI exact).
-C_LIGHT_CM_S: float = 2.99792458e10
 
 #: Planck constant [erg s] (SI 2019 exact).
 H_PLANCK_ERG_S: float = 6.62607015e-27
 
-#: Boltzmann constant [erg K^-1] (SI 2019 exact).
-K_BOLTZMANN_ERG_K: float = 1.380649e-16
 
 #: Rydberg constant for infinite nuclear mass [cm^-1] (CODATA 2018).
 RYDBERG_INF_CM_INV: float = 109737.31568160

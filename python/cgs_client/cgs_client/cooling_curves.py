@@ -27,6 +27,9 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    KPC_CM as CM_PER_KPC,
+)
 
 __all__ = [
     "BREMSSTRAHLUNG_PREFACTOR_ERG_CM3_S",
@@ -57,8 +60,6 @@ SPITZER_PREFACTOR_CGS: float = 1.84e-5
 #: Default Coulomb logarithm ln(Lambda) for hot, diffuse CGM/ICM plasmas.
 DEFAULT_COULOMB_LN: float = 30.0
 
-#: Centimeters per kiloparsec (IAU 2012 exact astronomical unit & parsec definition).
-CM_PER_KPC: float = 3.085_677_581_491_367_3e21
 
 #: Lower temperature bound [K] of the analytical CIE cooling approximation.
 MIN_CIE_TEMP_K: float = 1.0e4

@@ -26,6 +26,11 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    JULIAN_YEAR_S,
+    KM_CM,
+    MSUN_G,
+)
 
 __all__ = [
     "DEFAULT_E_SN_ERG",
@@ -110,15 +115,6 @@ _IONIZING_PHOTON_RATE_BY_IMF: dict[str, float] = {
     "chabrier": IONIZING_PHOTON_RATE_CHABRIER,
     "salpeter": IONIZING_PHOTON_RATE_SALPETER,
 }
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
-
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G (CODATA 2018).
-MSUN_G: float = 1.327_124_4e26 / 6.674_30e-8
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 
 def _is_bool_like(value: Any) -> bool:

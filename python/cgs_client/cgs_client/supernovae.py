@@ -38,6 +38,12 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    C_CM_S,
+    KM_CM,
+    MSUN_G,
+)
 
 __all__ = [
     "AU_CM",
@@ -64,20 +70,10 @@ __all__ = [
     "phillips93_snia_peak_mb",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 #: Exact solar day [s].
 DAY_S: float = 86_400.0
 
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G (CODATA 2018).
-MSUN_G: float = 1.327_124_4e26 / 6.674_30e-8
 
 #: Mean e-folding lifetime of 56Ni [days] (Nadyozhin 1994).
 TAU_NI56_DAYS: float = 8.77

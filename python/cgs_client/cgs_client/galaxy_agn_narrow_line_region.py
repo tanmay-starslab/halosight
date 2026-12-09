@@ -53,6 +53,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S as SPEED_OF_LIGHT_CM_S,
+    JULIAN_YEAR_S,
+    MP_G as PROTON_MASS_G,
+    MSUN_G as SOLAR_MASS_G,
+    PC_CM as PARSEC_CM,
+)
 
 __all__ = [
     "CARNIANI15_REF_LOIII_ERG_S",
@@ -97,20 +104,6 @@ __all__ = [
 #: Planck constant in CGS [erg s] (CODATA 2018 exact).
 PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Speed of light in vacuum in CGS [cm s^-1] (exact).
-SPEED_OF_LIGHT_CM_S: float = 2.997_924_58e10
-
-#: Proton mass in CGS [g] (CODATA 2018).
-PROTON_MASS_G: float = 1.672_621_923_69e-24
-
-#: Nominal solar mass in CGS [g] (IAU 2015 Resolution B3).
-SOLAR_MASS_G: float = 1.988_409_870_698_051e33
-
-#: Parsec in CGS [cm] (IAU 2012 exact).
-PARSEC_CM: float = 3.085_677_581_491_367_3e18
-
-#: Julian year in seconds [s] (365.25 days exact).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Optical H-beta 4861.33 Å wavelength in CGS [cm].
 HBETA_WAVELENGTH_CM: float = 4861.33e-8

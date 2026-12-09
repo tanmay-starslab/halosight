@@ -25,6 +25,11 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    MPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -46,14 +51,6 @@ __all__ = [
 #: Photon energy-wavelength conversion constant hc [keV Angstrom] (CODATA 2018).
 HC_KEV_ANGSTROM: float = 12.3984198433
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec [cm] (10^6 pc).
-MPC_CM: float = 1.0e6 * PC_CM
 
 #: Minimum valid photon energy [keV] for Morrison & McCammon (1983) Table 2.
 MM83_ENERGY_MIN_KEV: float = 0.030

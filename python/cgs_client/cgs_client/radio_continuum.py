@@ -43,6 +43,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S,
+)
 
 __all__ = [
     "ALPHA_FREE_FREE_THIN",
@@ -76,8 +79,6 @@ __all__ = [
 #: Exact speed of light in vacuum [m s^-1] (SI 2019 / CODATA 2018).
 C_M_S: float = 299_792_458.0
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact Boltzmann constant [J K^-1] (SI 2019 / CODATA 2018).
 KB_J_K: float = 1.380_649e-23

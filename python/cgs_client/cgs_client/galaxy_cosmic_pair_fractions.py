@@ -63,6 +63,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Callable
+from .units import (
+    GYR_S,
+    JULIAN_YEAR_S,
+)
 
 __all__ = [
     "DEFAULT_MEAN_MASS_RATIO_MU",
@@ -99,11 +103,6 @@ MPC_M: float = 3.085_677_581_491_367_3e22
 #: Exact megaparsec [km] (IAU 2012 Resolution B2).
 MPC_KM: float = MPC_M * 1.0e-3
 
-#: Exact Julian year [s] (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 365.25 * 86_400.0
-
-#: Exact gigayear [s] (10^9 Julian years).
-GYR_S: float = 1.0e9 * JULIAN_YEAR_S
 
 #: Planck Collaboration (2020) TT,TE,EE+lowE+lensing+BAO Hubble constant
 #: :math:`H_0` [km s^-1 Mpc^-1].

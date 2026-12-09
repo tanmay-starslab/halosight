@@ -61,6 +61,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S as C_LIGHT_CM_S,
+    JULIAN_YEAR_S,
+    KB_ERG_K as K_BOLTZMANN_ERG_K,
+    KM_CM,
+    KPC_CM,
+    MP_G as M_PROTON_G,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "C_LIGHT_CM_S",
@@ -92,32 +102,10 @@ __all__ = [
     "superbubble_luminosity_erg_s",
 ]
 
-#: Exact SI speed of light in :math:`\mathrm{cm\,s^{-1}}`.
-C_LIGHT_CM_S: float = 2.99792458e10
-
-#: Exact SI Boltzmann constant :math:`k_{\mathrm{B}}` in :math:`\mathrm{erg\,K^{-1}}`.
-K_BOLTZMANN_ERG_K: float = 1.380649e-16
-
-#: CODATA proton mass :math:`m_p` in :math:`\mathrm{g}`.
-M_PROTON_G: float = 1.67262192369e-24
-
-#: IAU 2015 nominal solar mass :math:`M_\odot` in :math:`\mathrm{g}`.
-MSUN_G: float = 1.988409870698051e33
-
-#: IAU 2012 exact parsec in :math:`\mathrm{cm}`.
-PC_CM: float = 3.0856775814913673e18
-
-#: Kiloparsec in :math:`\mathrm{cm}`.
-KPC_CM: float = 1.0e3 * PC_CM
-
-#: Exact Julian year (:math:`365.25 \times 86400\,\mathrm{s}`) in :math:`\mathrm{s}`.
-JULIAN_YEAR_S: float = 31557600.0
 
 #: Megayear (:math:`10^6` Julian years) in :math:`\mathrm{s}`.
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
 
-#: Centimeters per kilometer.
-KM_CM: float = 1.0e5
 
 #: Canonical core-collapse supernova mechanical energy :math:`E_{\mathrm{SN}}`
 #: in :math:`\mathrm{erg}` (:math:`10^{51}\,\mathrm{erg}`).

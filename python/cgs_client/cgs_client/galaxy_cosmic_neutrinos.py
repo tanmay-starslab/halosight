@@ -46,6 +46,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    EV_ERG as EV_TO_ERG,
+    MPC_CM as MPC_TO_CM,
+)
 
 __all__ = [
     "DiffuseNeutrinoSpectrumSummary",
@@ -86,14 +90,10 @@ M_E_GEV: float = 0.00051099895
 #: Conversion factor from GeV to PeV [PeV GeV^-1].
 GEV_TO_PEV: float = 1.0e-6
 
-#: Exact SI 2019 electronvolt-to-erg conversion [erg eV^-1].
-EV_TO_ERG: float = 1.602_176_634e-12
 
 #: Exact SI 2019 GeV-to-erg conversion [erg GeV^-1].
 GEV_TO_ERG: float = 1.0e9 * EV_TO_ERG
 
-#: Megaparsec in centimeters [cm Mpc^-1] (IAU 2012 exact parsec definition).
-MPC_TO_CM: float = 3.085_677_581_491_367e24
 
 #: IceCube canonical diffuse-flux pivot energy :math:`E_0 = 100\\,\\mathrm{TeV}` [GeV].
 ICECUBE_PIVOT_ENERGY_GEV: float = 1.0e5
