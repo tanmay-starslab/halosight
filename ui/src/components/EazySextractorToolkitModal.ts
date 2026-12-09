@@ -965,6 +965,7 @@ export class EazySextractorToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     this.abortPendingRun();
+    this.realToolsBar?.cancelEnvRefresh();
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.el.classList.remove('open');

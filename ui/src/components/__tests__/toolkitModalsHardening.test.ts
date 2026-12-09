@@ -253,7 +253,7 @@ describe('Wave 48E Toolkit Modals: race guards, leak cleanup and WCAG 2.2 keyboa
     });
   });
 
-  for (const name of ['TimeSeriesStudioModal', 'GalfitToolkitModal', 'ColossusToolkitModal', 'PpxfToolkitModal', 'ProspectorToolkitModal']) {
+  for (const name of ['TimeSeriesStudioModal', 'GalfitToolkitModal', 'ColossusToolkitModal', 'PpxfToolkitModal', 'ProspectorToolkitModal', 'EazySextractorToolkitModal']) {
     it(`${name}: closing aborts every in-flight request`, async () => {
       await withModal(name, async (h) => {
         h.modal.open();
