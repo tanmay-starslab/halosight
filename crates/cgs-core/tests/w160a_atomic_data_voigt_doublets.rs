@@ -202,7 +202,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         ion_id: None,
         lambda_rest_a: 1193.2897,
         f_osc: 0.582,
-        gamma_s: 4.08e9,
+        gamma_s: 4.07e9,
         gl_over_gu: 1.0, // g_l = 2, g_u = 2
         single_branch: false,
     },
@@ -212,7 +212,7 @@ const AUDITED_RESONANCE_LINES: &[AtomicRef] = &[
         ion_id: None,
         lambda_rest_a: 1190.4158,
         f_osc: 0.292,
-        gamma_s: 4.10e9,
+        gamma_s: 4.08e9,
         gl_over_gu: 2.0 / 4.0,
         single_branch: false,
     },
@@ -590,4 +590,85 @@ fn doublet_curve_of_growth_saturation_and_damping_regimes() {
             "{name}: damping-wing doublet ratio {dr_damp:.4} should approach sqrt(2)={expected_damp:.4}"
         );
     }
+}
+
+/// Exact pins for every atomic value changed in commits 2ef1266ff (2026-12-05) and ad943c192
+/// (Wave 160A, 2026-12-07), checked against Morton (2003, ApJS 149, 205) Table 2. Each row
+/// quotes the Morton row verbatim (vacuum lambda [A], E_low, E_up [cm^-1], g_l, g_u, A, Gamma
+/// [s^-1], f). Gamma is Morton's tabulated total for the upper level, not a sum of rounded A values.
+///
+/// Source used: the CDS machine-readable Table 2 as mirrored by linetools
+/// (`linetools/data/lines/morton03_table2.dat`, last changed in commit 95c48be9e09a,
+/// sha256 5cac1008c2b2694a4279e31272619fe607e323a8a5e61ea4985a8a6b0d6b127c).
+/// Columns: (LINE_ID_CATALOG id, lambda_vac, f, Gamma, Morton Table 2 row).
+#[rustfmt::skip]
+const MORTON_2003_LINE_ID_PINS: &[(&str, f64, f64, f64, &str)] = &[
+    ("CIV_1548", 1548.2040, 0.1899, 2.643e8, "C IV 1548.204 0. 64590.99 2 4 2.642E+08 2.643E+08 1.899E-01"),
+    ("CIV_1551", 1550.7810, 0.09475, 2.628e8, "C IV 1550.781 0. 64483.65 2 2 2.628E+08 2.628E+08 9.475E-02"),
+    ("OVI_1032", 1031.9261, 0.1325, 4.149e8, "O VI 1031.9261 0. 96906.164 2 4 4.149E+08 4.149E+08 1.325E-01"),
+    ("OVI_1038", 1037.6167, 0.0658, 4.076e8, "O VI 1037.6167 0. 96374.702 2 2 4.076E+08 4.076E+08 6.580E-02"),
+    ("SiIV_1403", 1402.7729, 0.254, 8.62e8, "Si IV 1402.7729 0. 71287.376 2 2 8.61E+08 8.62E+08 2.54E-01"),
+    ("SiII_1260", 1260.4221, 1.18, 2.95e9, "Si II 1260.4221 0. 79338.50 2 4 2.47E+09 2.95E+09 1.18E+00"),
+    ("SiII_1193", 1193.2897, 0.582, 4.07e9, "Si II 1193.2897 0. 83801.95 2 2 2.73E+09 4.07E+09 5.82E-01"),
+    ("SiII_1190", 1190.4158, 0.292, 4.08e9, "Si II 1190.4158 0. 84004.26 2 4 6.86E+08 4.08E+09 2.92E-01"),
+    ("SiII_1527", 1526.7070, 0.133, 1.13e9, "Si II 1526.7070 0. 65500.4538 2 2 3.80E+08 1.13E+09 1.33E-01"),
+    ("SiII_1808", 1808.0129, 0.00208, 2.38e6, "Si II 1808.0129 0. 55309.3404 2 4 2.12E+06 2.38E+06 2.08E-03"),
+    ("CII_1036", 1036.3367, 0.1180, 2.20e9, "C II 1036.3367 0. 96493.74 2 2 7.34E+08 2.20E+09 1.18E-01"),
+    ("FeII_1608", 1608.4511, 0.0577, 2.74e8, "Fe II 1608.4511 62171.615 10 8 1.86E+08 2.74E+08 5.77E-02"),
+    ("ZnII_2026", 2026.1370, 0.501, 4.07e8, "Zn II 2026.1370 49355.003 2 4 4.07E+08 4.07E+08 5.01E-01"),
+    // Gamma equals Zn II 2026's by coincidence; the old 2.68e8 was Fe II 2344's Gamma.
+    ("CrII_2056", 2056.2569, 0.103, 4.07e8, "Cr II 2056.2569 0. 48632.055 6 8 1.22E+08 4.07E+08 1.03E-01"),
+];
+
+/// Same check for `linetools_toolkit` rows whose Gamma changed in ad943c192.
+/// Columns: (linetools id, lambda_vac, f, Gamma, Morton Table 2 row).
+#[rustfmt::skip]
+const MORTON_2003_LINETOOLS_PINS: &[(&str, f64, f64, f64, &str)] = &[
+    ("CII 1036", 1036.3367, 0.1180, 2.200e9, "C II 1036.3367 0. 96493.74 2 2 7.34E+08 2.20E+09 1.18E-01"),
+    ("SiII 1260", 1260.4221, 1.1800, 2.950e9, "Si II 1260.4221 0. 79338.50 2 4 2.47E+09 2.95E+09 1.18E+00"),
+    ("SiII 1193", 1193.2897, 0.5820, 4.070e9, "Si II 1193.2897 0. 83801.95 2 2 2.73E+09 4.07E+09 5.82E-01"),
+    ("SiII 1190", 1190.4158, 0.2920, 4.080e9, "Si II 1190.4158 0. 84004.26 2 4 6.86E+08 4.08E+09 2.92E-01"),
+    ("SiII 1526", 1526.7070, 0.1330, 1.130e9, "Si II 1526.7070 0. 65500.4538 2 2 3.80E+08 1.13E+09 1.33E-01"),
+    ("SiII 1304", 1304.3702, 0.0863, 1.010e9, "Si II 1304.3702 0. 76665.35 2 2 3.39E+08 1.01E+09 8.63E-02"),
+    ("SiIII 1206", 1206.5000, 1.6300, 2.480e9, "Si III 1206.500 0. 82884.41 1 3 2.48E+09 2.48E+09 1.63E+00"),
+];
+
+#[test]
+fn morton_2003_table2_exact_pins_for_dec_5_to_7_changes() {
+    for &(id, lam, f, gamma, row) in MORTON_2003_LINE_ID_PINS {
+        let e = find_catalog_entry(id);
+        assert_eq!(
+            e.lambda_rest_a, lam,
+            "{id} lambda; Morton (2003) Table 2: {row}"
+        );
+        assert_eq!(e.f_osc, f, "{id} f; Morton (2003) Table 2: {row}");
+        assert_eq!(e.gamma_s, gamma, "{id} Gamma; Morton (2003) Table 2: {row}");
+    }
+    for &(id, lam, f, gamma, row) in MORTON_2003_LINETOOLS_PINS {
+        let t = find_transition_by_id(id).unwrap_or_else(|| panic!("{id} missing from linetools"));
+        assert_eq!(
+            t.lambda_rest_a, lam,
+            "{id} lambda; Morton (2003) Table 2: {row}"
+        );
+        assert_eq!(t.f_osc, f, "{id} f; Morton (2003) Table 2: {row}");
+        assert_eq!(
+            t.gamma_s_inv, gamma,
+            "{id} Gamma; Morton (2003) Table 2: {row}"
+        );
+    }
+
+    // outflows.rs C IV red line moved to Morton's 1550.781 A; the stored separation must
+    // follow dv = c (lambda_red - lambda_blue) / lambda_blue (outflows.rs field doc).
+    let civ = cgs_core::outflows::DtbIonId::CIV.spec();
+    assert_eq!(
+        civ.lambda_red_ang, 1550.7810,
+        "C IV 1550.781 0. 64483.65 2 2 2.628E+08 2.628E+08 9.475E-02"
+    );
+    assert_eq!(civ.lambda_blue_ang, 1548.2040);
+    let dv = 299_792.458 * (civ.lambda_red_ang - civ.lambda_blue_ang) / civ.lambda_blue_ang;
+    assert!(
+        (dv - civ.doublet_sep_kms).abs() < 0.005,
+        "C IV doublet dv={dv:.4} vs stored {}",
+        civ.doublet_sep_kms
+    );
 }
