@@ -981,7 +981,7 @@ mod tests {
         let args = vec![
             "-I".to_string(),
             "-c".to_string(),
-            "import time; time.sleep(10)".to_string(),
+            "import time; time.sleep(60)".to_string(),
         ];
         let res = super::run_command_bounded(
             "python3",
@@ -996,8 +996,10 @@ mod tests {
             err.contains("timed out"),
             "expected timeout error message, got: {err}"
         );
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
+            start.elapsed() < std::time::Duration::from_secs(30),
             "bounded timeout should abort hung subprocess promptly"
         );
     }

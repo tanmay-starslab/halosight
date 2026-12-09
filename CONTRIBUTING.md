@@ -52,6 +52,9 @@ Every pull request must preserve these six repository invariants:
 | Core local checks | `make check` | Workspace and `src-tauri` clippy + tests, `tsc --noEmit` + `vite build` + UI unit tests, UI/README invariant audit, pytest, `verify_release_readiness.py`, Astro-3DGS gate. Not included (run in `.github/workflows/ci.yml`): `CGS_REQUIRE_H5=1` on `cargo test`, `build-flag-parity`, `python-sdk` (`mypy --strict` + wheel smoke tests across Python 3.9/3.12/3.13), `grizli-signatures`, the inline `docs-site` zero-CDN check, and `ui-e2e` headless Playwright checks |
 | 69-step Playwright QA | `make qa` | All 4 scales, Dark/Light contrast, `0` middle dots, `0` overlaps down to `1024 × 700`, `< 10 ms` SSD cache, `/ws/live`, Native Voronoi Super-Res, Ask Chat & 5-Case Explainer |
 | Core engine benchmark | `make bench` | Release-mode KD-tree, SALSA raycast, 16-ion Voigt, and $N^3$ voxelization throughput |
+| Wall-clock test budgets | `CGS_PERF_ASSERTS=1 cargo test --release --workspace` | Route latency ceilings, cache-hit medians and throughput budgets in the Rust tests. These are off by default because they fail on loaded machines; run them on a quiet machine. Without the variable, an exceeded budget is only printed |
+
+Timeout tests do not time the host. They let a child process hang for 60 s and check the call returns in well under that, or they check the returned status. A wall-clock bound only goes through `cgs_core::perf_budget`.
 
 ---
 

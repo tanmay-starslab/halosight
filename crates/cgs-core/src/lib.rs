@@ -108,6 +108,7 @@ pub mod outflows;
 pub mod packfile;
 pub mod pdr_astrochem;
 pub mod perf_accel;
+pub mod perf_budget;
 pub mod phase_space;
 pub mod phoebe_toolkit;
 pub mod pianistpy_toolkit;

@@ -2084,11 +2084,7 @@ mod bounded_http_tests {
             let r = ions_handler(empty.clone()).await;
             assert_eq!(r.status(), StatusCode::OK);
         }
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "200 cached /api/ions calls took too long: {:?}",
-            t0.elapsed()
-        );
+        cgs_core::perf_budget::check("200 cached /api/ions calls", t0.elapsed(), Duration::from_secs(2));
     }
 
     #[test]

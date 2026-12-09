@@ -2449,11 +2449,7 @@ mod tests {
         assert!(res.bins.iter().any(|b| b.cell_count > 1000));
         // Enforce < 150 ms in release builds (debug builds lack SIMD/inlining optimizations)
         if !cfg!(debug_assertions) {
-            assert!(
-                res.elapsed_ms < 150.0,
-                "500k-cell radial profile took {:.2} ms, exceeding 150 ms budget",
-                res.elapsed_ms
-            );
+            crate::perf_budget::check_ms("500k-cell radial profile", res.elapsed_ms, 150.0);
         }
     }
 

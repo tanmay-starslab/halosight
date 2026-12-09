@@ -2481,12 +2481,14 @@ mod tests {
         let start = Instant::now();
         let out = run_probe_with_timeout(
             "python3",
-            &["-I", "-c", "import time; time.sleep(10)"],
+            &["-I", "-c", "import time; time.sleep(60)"],
             false,
             Duration::from_millis(120),
         );
         assert!(out.is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

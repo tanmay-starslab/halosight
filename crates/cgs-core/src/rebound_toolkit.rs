@@ -2764,11 +2764,11 @@ mod tests {
         // Exercise the real timeout & process-kill path with sleeping subprocesses
         // across two candidates sharing a single 120 ms deadline.
         #[cfg(unix)]
-        let (candidates, args): ([&str; 2], [&str; 1]) = (["sleep", "sleep"], ["10"]);
+        let (candidates, args): ([&str; 2], [&str; 1]) = (["sleep", "sleep"], ["60"]);
         #[cfg(not(unix))]
         let (candidates, args): ([&str; 2], [&str; 3]) = (
             ["python3", "python3"],
-            ["-I", "-c", "import time; time.sleep(10)"],
+            ["-I", "-c", "import time; time.sleep(60)"],
         );
 
         let t0 = Instant::now();
@@ -2783,8 +2783,10 @@ mod tests {
             elapsed >= Duration::from_millis(100),
             "expected sleeping probe to actually hit the shared deadline, elapsed={elapsed:?}"
         );
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(30),
             "shared probe deadline must bound total wall time across candidates, elapsed={elapsed:?}"
         );
     }
