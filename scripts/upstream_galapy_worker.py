@@ -69,7 +69,6 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
     age_gyr = _clamp_finite(payload.get("age_gyr", 0.5), 0.5, 0.01, 13.5)
     tau_star_gyr = _clamp_finite(payload.get("tau_star_gyr", 0.3), 0.3, 0.01, 10.0)
     psi_max = _clamp_finite(payload.get("psi_max_msun_yr", 50.0), 50.0, 1e-3, 1e5)
-    tau_v_ism = _clamp_finite(payload.get("tau_v_ism", 0.5), 0.5, 0.0, 20.0)
     sfh_kind = str(payload.get("sfh_kind", "in_situ"))
     sfh_model = _map_sfh_model(sfh_kind)
     age_yr = age_gyr * 1.0e9
