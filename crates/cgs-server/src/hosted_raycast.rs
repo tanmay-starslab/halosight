@@ -148,6 +148,9 @@ pub struct HostedRayCastResponse {
     pub noise_seed: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub absorbers: Option<Vec<Absorber>>,
+    /// Present when the cells came from a bricked pack: bricks and bytes this sightline needed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bricked: Option<crate::bricked_cells::BrickedStats>,
 }
 
 /// Structured fallback response when no Option B gas bundle exists for an object yet.
@@ -163,7 +166,7 @@ pub struct HostedRayCastUnavailable {
     pub error: String,
 }
 
-fn allowed_hf_prefix(state: &AppState) -> &str {
+pub(crate) fn allowed_hf_prefix(state: &AppState) -> &str {
     #[cfg(test)]
     if let Some(ref p) = state.hosted_raycast_prefix_override {
         return p.as_str();
@@ -316,7 +319,7 @@ fn apply_instrument_shorthand(
     }
 }
 
-fn build_hosted_ray_spec(
+pub(crate) fn build_hosted_ray_spec(
     req: &HostedRayCastRequest,
     snap: &GasSnapshot,
 ) -> Result<RaySpec, String> {
@@ -815,10 +818,29 @@ pub(crate) async fn hosted_raycast_handler(
 
     // 2. Download / cache / load real HF Option B CGS1 gas bundle
     let prefer_local = req.prefer_local.unwrap_or(false);
-    let (loaded, bundle_url, cache_status) =
+    let (loaded, bundle_url, cache_status, bricked_stats) =
         match load_or_fetch_hosted_bundle(&state, &candidates, prefer_local).await {
-            Ok(v) => v,
+            Ok((l, u, c)) => (l, u, c, None),
             Err((status, checked_urls, detail)) => {
+                // No usable single-file bundle (missing, or over the size/memory budget): a
+                // bricked real-cell pack in the same folder serves the sightline by range reads.
+                let bricked = if !prefer_local
+                    && matches!(status, StatusCode::NOT_FOUND | StatusCode::PAYLOAD_TOO_LARGE)
+                {
+                    crate::bricked_cells::try_load(&state, &req, &candidates, hi_model).await
+                } else {
+                    Ok(None)
+                };
+                match bricked {
+                    Ok(Some(b)) => (b.loaded, b.url, "BRICKED".to_string(), Some(b.stats)),
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({ "error": format!("bricked real-cell read failed: {e}") })),
+                        )
+                            .into_response();
+                    }
+                    Ok(None) => {
                 let fallback_reason = if status == StatusCode::PAYLOAD_TOO_LARGE {
                     format!(
                         "The Option B bundle for {object_id} is larger than this server's size or memory budget ({detail})."
@@ -845,9 +867,10 @@ pub(crate) async fn hosted_raycast_handler(
                     }),
                 )
                     .into_response();
+                    }
+                }
             }
         };
-
     let ray_spec = match build_hosted_ray_spec(&req, &loaded.snapshot) {
         Ok(r) => r,
         Err(msg) => return bad(msg),
@@ -961,6 +984,7 @@ pub(crate) async fn hosted_raycast_handler(
             attribution,
             noise_seed: synthesis.noise_seed.to_string(),
             absorbers,
+            bricked: bricked_stats,
         }
     })
     .await;
@@ -1361,6 +1385,100 @@ mod tests {
         assert_eq!(body["cache_status"], "ORACLE");
         assert_eq!(body["data_provenance"], "simulation_cells");
 
+        srv.abort();
+    }
+
+    /// The same cells served as a CGS1 bundle (object 222) and as a bricked pack (object 111, no
+    /// `gas.cgs1`, ranges only) give the same sightline, and the pack download is a fraction.
+    #[tokio::test]
+    async fn bricked_pack_matches_full_bundle_over_http_ranges() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(60_000, 11);
+        snap.meta.format = SimFormat::ArepoTng;
+        snap.meta.name = "bricked_fixture".to_string();
+        snap.meta.redshift = 0.0;
+        let tmp = crate::test_temp::unique_test_dir("cgs-bricked-http");
+        let packdir = tmp.join("pack");
+        cgs_core::bricked::write_pack(&snap, &packdir, 1024).unwrap();
+        let mut files: std::collections::HashMap<String, Arc<Vec<u8>>> = Default::default();
+        for f in [
+            cgs_core::bricked::DATA_FILE,
+            cgs_core::bricked::INDEX_FILE,
+            cgs_core::bricked::META_FILE,
+        ] {
+            files.insert(
+                format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/111/{f}"),
+                Arc::new(std::fs::read(packdir.join(f)).unwrap()),
+            );
+        }
+        files.insert(
+            "/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/222/gas.cgs1".into(),
+            Arc::new(snap.to_cgs1_bytes().unwrap()),
+        );
+        let files = Arc::new(files);
+        let range_bytes = Arc::new(AtomicUsize::new(0));
+        let (f2, rb2) = (Arc::clone(&files), Arc::clone(&range_bytes));
+        let mock = Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+            let (files, rb) = (Arc::clone(&f2), Arc::clone(&rb2));
+            async move {
+                let Some(b) = files.get(uri.path()) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                let Some(r) = h.get("range").and_then(|v| v.to_str().ok()) else {
+                    return (StatusCode::OK, (**b).clone()).into_response();
+                };
+                let (a, e) = r.trim_start_matches("bytes=").split_once('-').unwrap();
+                let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse().unwrap());
+                rb.fetch_add(e + 1 - a, Ordering::SeqCst);
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [("content-range", format!("bytes {a}-{e}/{}", b.len()))],
+                    b[a..=e].to_vec(),
+                )
+                    .into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&prefix);
+        state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(state);
+        let base = |id: &str| format!("{prefix}tng50-mwm31-web-3/resolve/main/{id}/");
+        let ask = |id: &str| {
+            serde_json::json!({
+                "object_id": format!("cgm-{id}"), "base_url": base(id),
+                "p0": [30.0, -150.0, 5.0], "p1": [30.0, 150.0, 5.0], "include_samples": true,
+                "ions": ["HI", "OVI"]
+            })
+        };
+        let (s_full, full) = post_json(&app, "/api/hosted/raycast", ask("222")).await;
+        let (s_pack, pack) = post_json(&app, "/api/hosted/raycast", ask("111")).await;
+        assert_eq!(s_full, StatusCode::OK, "{full}");
+        assert_eq!(s_pack, StatusCode::OK, "{pack}");
+        assert_eq!(pack["cache_status"], "BRICKED");
+        assert_eq!(pack["data_provenance"], "simulation_cells");
+        assert_eq!(full["column_densities_cm2"], pack["column_densities_cm2"]);
+        assert_eq!(full["total_nh_cm2"], pack["total_nh_cm2"]);
+        assert_eq!(full["num_cells_intersected"], pack["num_cells_intersected"]);
+        assert!(full["num_cells_intersected"].as_u64().unwrap() > 10);
+        for (a, b) in full["samples"].as_array().unwrap().iter().zip(pack["samples"].as_array().unwrap()) {
+            for k in ["s_kpc", "dl_kpc", "v_los_kms", "nh_cm3", "ion_densities"] {
+                assert_eq!(a[k], b[k], "sample field {k}");
+            }
+        }
+        assert_eq!(full["spectra"], pack["spectra"]);
+        let st = &pack["bricked"];
+        let total = files.values().map(|v| v.len()).max().unwrap();
+        assert!(st["bytes_downloaded"].as_u64().unwrap() < total as u64 / 2, "{st}");
+        assert_eq!(st["bytes_downloaded"].as_u64().unwrap() as usize, range_bytes.load(Ordering::SeqCst));
+        // a second ray over the same bricks is served from the brick cache
+        let before = range_bytes.load(Ordering::SeqCst);
+        let (_, again) = post_json(&app, "/api/hosted/raycast", ask("111")).await;
+        assert_eq!(again["bricked"]["bytes_downloaded"], 0);
+        assert_eq!(range_bytes.load(Ordering::SeqCst), before);
         srv.abort();
     }
 }

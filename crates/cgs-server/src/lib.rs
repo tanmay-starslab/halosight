@@ -51,6 +51,7 @@ pub mod habitability_api;
 pub mod halox_toolkit_api;
 pub mod powderday_toolkit_api;
 pub mod history_api;
+pub mod bricked_cells;
 pub mod hosted_raycast;
 pub mod hybrid_zoom;
 pub mod igm_eor_api;

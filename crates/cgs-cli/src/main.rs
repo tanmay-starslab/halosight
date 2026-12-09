@@ -169,6 +169,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Write a bricked real-cell pack (`gas.cgsb`, `gas.cgsb-idx`, `gas.cgsb.json`) from a CGS1 gas file.
+    BrickPack {
+        /// Input CGS1 file (e.g. built by `hdf5_mmap_bridge.py`).
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Output folder (created).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Gas cells per brick.
+        #[arg(long, default_value_t = cgs_core::bricked::DEFAULT_BRICK_CELLS)]
+        brick_cells: usize,
+    },
     /// Run performance benchmarks for KD-tree build, native raycast + 16-ion Voigt, N^3 M4 voxelization, and derived cache.
     Bench {
         /// Number of unstructured gas cells in synthetic CGM halo.
@@ -2541,7 +2553,7 @@ fn run_radial_stats_on_snapshot_with_model(
 impl Cli {
     fn wants_json(&self) -> bool {
         match &self.command {
-            Commands::Serve { .. } | Commands::Completions { .. } => false,
+            Commands::Serve { .. } | Commands::Completions { .. } | Commands::BrickPack { .. } => false,
             Commands::Bench { json, .. }
             | Commands::BuildIndex { json, .. }
             | Commands::RadialStats { json, .. }
@@ -3811,6 +3823,28 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
+        Commands::BrickPack {
+            input,
+            out,
+            brick_cells,
+        } => {
+            let t0 = Instant::now();
+            let snap = cgs_core::GasSnapshot::load_cgs1_file(&input)
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let meta = cgs_core::bricked::write_pack(&snap, &out, brick_cells)
+                .map_err(CliError::Runtime)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "out": out,
+                    "cells": meta.n_cells,
+                    "bricks": meta.brick_max_size_kpc.len(),
+                    "columns": meta.columns,
+                    "seconds": t0.elapsed().as_secs_f64(),
+                })
+            );
+            return Ok(());
+        }
         Commands::BuildIndex {
             snapshot,
             brick_cells,
