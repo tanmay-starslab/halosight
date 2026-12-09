@@ -931,7 +931,7 @@ export class ReboundToolkitModal {
       <div class="rebound-tk-card" role="dialog" aria-modal="true" aria-labelledby="rebound-tk-heading">
         <header class="rebound-tk-header">
           <div class="rebound-tk-header-left">
-            <h2 id="rebound-tk-heading" class="rebound-tk-title">REBOUND Symplectic N-Body Studio</h2>
+            <h2 id="rebound-tk-heading" class="rebound-tk-title">REBOUND Symplectic N-Body</h2>
             <span class="rebound-tk-badge" data-slot="engine">Analytical Preview</span>
             <button type="button" class="rebound-tk-btn install" data-cursor="pointer" data-action="install-env" hidden>Install Managed Env (dyn)</button>
             <span class="rebound-tk-status" data-slot="status" aria-live="polite">Ready</span>
@@ -942,7 +942,7 @@ export class ReboundToolkitModal {
             <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="export-py">Export run_rebound.py</button>
             <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="copy-bibtex">Copy BibTeX</button>
             <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="popout">Pop Out</button>
-            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="close" aria-label="Close REBOUND Studio">${iconSvg('close', 14)} Close</button>
+            <button type="button" class="rebound-tk-btn" data-cursor="pointer" data-action="close" aria-label="Close REBOUND">${iconSvg('close', 14)} Close</button>
           </div>
         </header>
 

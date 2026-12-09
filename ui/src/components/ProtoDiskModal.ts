@@ -440,7 +440,7 @@ export class ProtoDiskModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="pdisk-card" role="dialog" aria-modal="true" aria-label="Protoplanetary Disks, Snowlines and ALMA DSHARP MAPS Planet-Gap Kinematics Studio" tabindex="-1">
+      <div class="pdisk-card" role="dialog" aria-modal="true" aria-label="Protoplanetary Disks, Snowlines and ALMA DSHARP MAPS Planet-Gap Kinematics" tabindex="-1">
         <header class="pdisk-header">
           <div class="pdisk-header-left">
             <span class="pdisk-header-icon" aria-hidden="true">${iconSvg('radio-dish', 14)}</span>
@@ -468,7 +468,7 @@ export class ProtoDiskModal {
             <button type="button" class="pdisk-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Radial Disk CSV" data-tip="Download RFC-4180 CSV table of 0.1-300 AU disk structure, snowline C/O, Stokes numbers, drift, and ALMA intensity.">CSV</button>
             <button type="button" class="pdisk-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of planet gaps, Kanagawa+15 depths, snowlines, and Pinte+18 kinks.">ApJ TeX</button>
             <button type="button" class="pdisk-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Lynden-Bell & Pringle 1974, Chiang & Goldreich 1997, Oberg+11, Kanagawa+15, DSHARP, Pinte+18, MAPS).">BibTeX</button>
-            <button type="button" class="pdisk-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Protoplanetary Disk Studio">
+            <button type="button" class="pdisk-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Protoplanetary Disk">
               ${iconSvg('close', 14)}
             </button>
           </div>

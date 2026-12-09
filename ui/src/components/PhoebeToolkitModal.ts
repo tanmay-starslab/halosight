@@ -756,14 +756,14 @@ export class PhoebeToolkitModal {
       <div class="modal-card phoebe-modal-card" style="width:min(1180px,96vw);max-height:92vh;display:flex;flex-direction:column;overflow:hidden;">
         <header class="modal-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border-subtle,rgba(255,255,255,0.12));">
           <div>
-            <h2 id="phoebe-modal-title" style="margin:0;font-size:1.08rem;">PHOEBE Eclipsing Binary Studio</h2>
+            <h2 id="phoebe-modal-title" style="margin:0;font-size:1.08rem;">PHOEBE Eclipsing Binary</h2>
             <p style="margin:2px 0 0;font-size:0.78rem;opacity:0.78;">Roche-potential binary geometry, quadratic limb-darkened light curves, and Keplerian RVs</p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span id="phoebe-bridge-badge" aria-live="polite" style="font-size:0.74rem;padding:4px 8px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);">Analytical Preview (Native Rust)</span>
             <button type="button" id="phoebe-install-env-btn" class="btn-secondary" data-cursor="pointer" hidden aria-label="Install upstream PHOEBE via managed uv environment" style="min-height:24px;font-size:0.74rem;padding:4px 8px;">Install PHOEBE (uv)</button>
             <button type="button" id="phoebe-popout-btn" class="btn-secondary" data-cursor="pointer" aria-label="Open PHOEBE Studio in a new tab" style="font-size:0.76rem;padding:5px 10px;">Pop Out</button>
-            <button type="button" id="phoebe-close-btn" class="modal-close-btn" data-cursor="pointer" aria-label="Close PHOEBE Studio">&times;</button>
+            <button type="button" id="phoebe-close-btn" class="modal-close-btn" data-cursor="pointer" aria-label="Close PHOEBE">&times;</button>
           </div>
         </header>
 

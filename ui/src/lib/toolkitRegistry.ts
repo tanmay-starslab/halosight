@@ -108,7 +108,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {22},
   doi     = {10.3847/1538-4365/abef67}
 }`,
-    nativeEngineLabel: 'Instant Rust SPS Engine',
+    nativeEngineLabel: 'Rust SPS Engine',
     externalCodeName: 'Prospector + FSPS',
     upstreamPackage: 'astro-prospector',
     upstreamImportProbe: 'prospect',
@@ -136,7 +136,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {327--343},
   doi     = {10.22201/ia.01851101p.2023.59.02.12}
 }`,
-    nativeEngineLabel: 'Instant Rust CLOUDY Grid',
+    nativeEngineLabel: 'Rust CLOUDY Grid',
     externalCodeName: 'CLOUDY C23',
     upstreamPackage: 'cloudy',
     upstreamImportProbe: 'cloudy',
@@ -165,7 +165,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {59},
   doi     = {10.3847/1538-4357/aa7e2d}
 }`,
-    nativeEngineLabel: 'Instant Rust Raycaster',
+    nativeEngineLabel: 'Rust Raycaster',
     externalCodeName: 'Trident + yt',
     upstreamPackage: 'trident',
     upstreamImportProbe: 'trident',
@@ -223,7 +223,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {2097--2129},
   doi     = {10.1088/0004-6256/139/6/2097}
 }`,
-    nativeEngineLabel: 'Instant Rust Sérsic Profiler',
+    nativeEngineLabel: 'Rust Sérsic Profiler',
     externalCodeName: 'GALFIT 3',
     upstreamPackage: 'galfit',
     upstreamImportProbe: 'galfit',
@@ -281,7 +281,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     id: 'vpfit',
     name: 'VPFIT',
     domain: 'absorption-lines',
-    domainLabel: 'Voigt Profile Studio',
+    domainLabel: 'Voigt Profile',
     summary:
       'Multi-component Voigt absorber forward evaluator with thermal/turbulent tying and vpfit.f26 / run_voigtfit.py export.',
     citation: 'Carswell & Webb (2014), ASCL, 1408.015',
@@ -321,7 +321,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {3273--3300},
   doi     = {10.1093/mnras/stad2597}
 }`,
-    nativeEngineLabel: 'Instant Rust LOSVD Solver',
+    nativeEngineLabel: 'Rust LOSVD Solver',
     externalCodeName: 'pPXF',
     upstreamPackage: 'ppxf',
     upstreamImportProbe: 'ppxf',
@@ -378,7 +378,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {1503--1513},
   doi     = {10.1086/591786}
 }`,
-    nativeEngineLabel: 'Instant Rust EAZY + SEP Engine',
+    nativeEngineLabel: 'Rust EAZY + SEP Engine',
     externalCodeName: 'EAZY + SExtractor / SEP',
     upstreamPackage: 'eazy',
     upstreamImportProbe: 'eazy',
@@ -406,7 +406,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A42},
   doi     = {10.1051/0004-6361/201323152}
 }`,
-    nativeEngineLabel: 'Instant Rust 5-Level Solver',
+    nativeEngineLabel: 'Rust 5-Level Solver',
     externalCodeName: 'PyNeb',
     upstreamPackage: 'PyNeb',
     upstreamImportProbe: 'pyneb',
@@ -434,7 +434,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A103},
   doi     = {10.1051/0004-6361/201834156}
 }`,
-    nativeEngineLabel: 'Instant Rust Energy-Balance SED',
+    nativeEngineLabel: 'Rust Energy-Balance SED',
     externalCodeName: 'CIGALE (pcigale)',
     upstreamPackage: 'pcigale',
     upstreamImportProbe: 'pcigale',
@@ -462,7 +462,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {19},
   doi     = {10.1088/0067-0049/211/2/19}
 }`,
-    nativeEngineLabel: 'Instant Rust Grackle & AMR Engine',
+    nativeEngineLabel: 'Rust Grackle & AMR Engine',
     externalCodeName: 'Enzo + PyGrackle + yt',
     upstreamPackage: 'pygrackle',
     upstreamImportProbe: 'pygrackle',
@@ -490,7 +490,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {337--364},
   doi     = {10.1051/0004-6361:20011817}
 }`,
-    nativeEngineLabel: 'Instant Rust AMR Octree Solver',
+    nativeEngineLabel: 'Rust AMR Octree Solver',
     externalCodeName: 'RAMSES / Osyris / yt / Pymses',
     upstreamPackage: 'osyris',
     upstreamImportProbe: 'osyris',
@@ -518,7 +518,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {473--476},
   doi     = {10.1086/309179}
 }`,
-    nativeEngineLabel: 'Instant Rust Boltzmann Solver',
+    nativeEngineLabel: 'Rust Boltzmann Solver',
     externalCodeName: 'CAMB / CLASS (camb, classy)',
     upstreamPackage: 'camb',
     upstreamImportProbe: 'camb',
@@ -546,7 +546,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {189-201},
   doi     = {10.1016/j.dark.2018.11.002}
 }`,
-    nativeEngineLabel: 'Instant Rust SIE + Shear + NFW Lensing',
+    nativeEngineLabel: 'Rust SIE + Shear + NFW Lensing',
     externalCodeName: 'lenstronomy (Python)',
     upstreamPackage: 'lenstronomy',
     upstreamImportProbe: 'lenstronomy',
@@ -574,7 +574,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   volume    = {101},
   pages     = {17}
 }`,
-    nativeEngineLabel: 'Instant Rust XSPEC / Sherpa Engine',
+    nativeEngineLabel: 'Rust XSPEC / Sherpa Engine',
     externalCodeName: 'HEASoft XSPEC v12 + CIAO Sherpa',
     upstreamPackage: 'pyxspec',
     upstreamImportProbe: 'xspec',
@@ -602,7 +602,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {100381},
   doi     = {10.1016/j.ascom.2020.100381}
 }`,
-    nativeEngineLabel: 'Instant Rust 3D Dust RT Engine',
+    nativeEngineLabel: 'Rust 3D Dust RT Engine',
     externalCodeName: 'SKIRT 9 / RADMC-3D',
     upstreamPackage: 'skirt-pts',
     upstreamImportProbe: 'pts',
@@ -631,7 +631,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {306},
   doi     = {10.1086/670067}
 }`,
-    nativeEngineLabel: 'Instant Rust MCMC + Nested Sampler',
+    nativeEngineLabel: 'Rust MCMC + Nested Sampler',
     externalCodeName: 'emcee / dynesty',
     upstreamPackage: 'emcee',
     upstreamImportProbe: 'emcee',
@@ -659,7 +659,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {791},
   doi     = {10.1111/j.1365-2966.2009.15715.x}
 }`,
-    nativeEngineLabel: 'Instant Rust Voronoi & SubLink Solver',
+    nativeEngineLabel: 'Rust Voronoi & SubLink Solver',
     externalCodeName: 'AREPO + illustris_python',
     upstreamPackage: 'illustris_python',
     upstreamImportProbe: 'illustris_python',
@@ -691,7 +691,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {4379--4401},
   doi     = {10.1093/mnras/sty2169}
 }`,
-    nativeEngineLabel: 'Instant Rust Bagpipes Engine',
+    nativeEngineLabel: 'Rust Bagpipes Engine',
     externalCodeName: 'Bagpipes',
     upstreamPackage: 'bagpipes',
     upstreamImportProbe: 'bagpipes',
@@ -720,7 +720,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {109},
   doi     = {10.1088/0004-637X/762/2/109}
 }`,
-    nativeEngineLabel: 'Instant Rust 6D Phase-Space FOF',
+    nativeEngineLabel: 'Rust 6D Phase-Space FOF',
     externalCodeName: 'ROCKSTAR + Consistent-Trees',
     upstreamPackage: 'ytree',
     upstreamImportProbe: 'ytree',
@@ -756,7 +756,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {23},
   doi     = {10.3847/1538-4365/aac832}
 }`,
-    nativeEngineLabel: 'Instant Rust Halo & Disk Profiler',
+    nativeEngineLabel: 'Rust Halo & Disk Profiler',
     externalCodeName: 'pynbody + Tangos',
     upstreamPackage: 'pynbody',
     upstreamImportProbe: 'pynbody',
@@ -797,7 +797,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {388},
   doi     = {10.21105/joss.00388}
 }`,
-    nativeEngineLabel: 'Instant Rust Symplectic Integrator',
+    nativeEngineLabel: 'Rust Symplectic Integrator',
     externalCodeName: 'galpy + gala',
     upstreamPackage: 'galpy',
     upstreamImportProbe: 'galpy',
@@ -838,7 +838,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.11553485}
 }`,
-    nativeEngineLabel: 'Instant Rust Symplectic Dual-Number Engine',
+    nativeEngineLabel: 'Rust Symplectic Dual-Number Engine',
     externalCodeName: 'galax + JAX',
     upstreamPackage: 'galax',
     upstreamImportProbe: 'galax',
@@ -881,7 +881,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {35},
   doi     = {10.3847/1538-4365/aaee8c}
 }`,
-    nativeEngineLabel: 'Instant Rust COLOSSUS Engine',
+    nativeEngineLabel: 'Rust COLOSSUS Engine',
     externalCodeName: 'COLOSSUS',
     upstreamPackage: 'colossus',
     upstreamImportProbe: 'colossus',
@@ -910,7 +910,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {190},
   doi     = {10.3847/1538-3881/aa859f}
 }`,
-    nativeEngineLabel: 'Instant Rust Halo Model Engine',
+    nativeEngineLabel: 'Rust Halo Model Engine',
     externalCodeName: 'halotools + halomod',
     upstreamPackage: 'halotools',
     upstreamImportProbe: 'halotools',
@@ -990,7 +990,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {709--728},
   doi     = {10.1086/591439}
 }`,
-    nativeEngineLabel: 'Instant Rust Forward-Mode Autodiff',
+    nativeEngineLabel: 'Rust Forward-Mode Autodiff',
     externalCodeName: 'halox + JAX',
     upstreamPackage: 'halox',
     upstreamImportProbe: 'halox',
@@ -1019,7 +1019,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {1741-1756},
   doi     = {10.1093/mnras/stad456}
 }`,
-    nativeEngineLabel: 'Instant Rust DSPS/Diffstar Autodiff Engine',
+    nativeEngineLabel: 'Rust DSPS/Diffstar Autodiff Engine',
     externalCodeName: 'DSPS / Diffstar (JAX)',
     upstreamPackage: 'dsps',
     upstreamImportProbe: 'dsps',
@@ -1048,7 +1048,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A128},
   doi     = {10.1051/0004-6361/201118085}
 }`,
-    nativeEngineLabel: 'Instant Rust WHFast & Verlet',
+    nativeEngineLabel: 'Rust WHFast & Verlet',
     externalCodeName: 'REBOUND (C99 / Python)',
     upstreamPackage: 'rebound',
     upstreamImportProbe: 'rebound',
@@ -1090,7 +1090,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {4},
   doi     = {10.3847/1538-4365/ab929b}
 }`,
-    nativeEngineLabel: 'Instant Rust FV-MHD Solver',
+    nativeEngineLabel: 'Rust FV-MHD Solver',
     externalCodeName: 'Athena++ / PLUTO',
     upstreamPackage: 'athena-read',
     upstreamImportProbe: 'athena_read',
@@ -1119,7 +1119,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {29},
   doi     = {10.3847/1538-4365/227/2/29}
 }`,
-    nativeEngineLabel: 'Instant Rust Roche & LC/RV Engine',
+    nativeEngineLabel: 'Rust Roche & LC/RV Engine',
     externalCodeName: 'PHOEBE 2',
     upstreamPackage: 'phoebe',
     upstreamImportProbe: 'phoebe',
@@ -1135,7 +1135,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     id: 'gizmo-fire',
     name: 'GIZMO / FIRE-2',
     domain: 'dynamics',
-    domainLabel: 'Feedback & Outflow Studio',
+    domainLabel: 'Feedback & Outflow',
     summary: 'Bursty SFH, feedback loading, multiphase CGM outflow profiles, and KS depletion diagnostics.',
     citation: 'Hopkins (2015), MNRAS, 450, 53; Wetzel et al. (2023), ApJS, 265, 44',
     bibtex: `@article{Wetzel2023FIRE2DR1,
@@ -1148,7 +1148,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {44},
   doi     = {10.3847/1538-4365/acb99a}
 }`,
-    nativeEngineLabel: 'Instant Rust FIRE-2 Engine',
+    nativeEngineLabel: 'Rust FIRE-2 Engine',
     externalCodeName: 'gizmo_analysis + fire_studio',
     upstreamPackage: 'gizmo_analysis',
     upstreamImportProbe: 'gizmo_analysis',
@@ -1177,7 +1177,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {3},
   doi     = {10.1088/0067-0049/192/1/3}
 }`,
-    nativeEngineLabel: 'Instant Rust Stellar Track Solver',
+    nativeEngineLabel: 'Rust Stellar Track Solver',
     externalCodeName: 'MESA r24.08 + py_mesa_reader',
     upstreamPackage: 'mesa_reader',
     upstreamImportProbe: 'mesa_reader',
@@ -1207,7 +1207,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {2378--2419},
   doi     = {10.1093/mnras/stae922}
 }`,
-    nativeEngineLabel: 'Instant Rust SWIFT SPH Core',
+    nativeEngineLabel: 'Rust SWIFT SPH Core',
     externalCodeName: 'SWIFT + swiftsimio',
     upstreamPackage: 'swiftsimio',
     upstreamImportProbe: 'swiftsimio',
@@ -1248,7 +1248,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   eid       = {ascl:1905.001},
   url       = {https://github.com/gbrammer/grizli}
 }`,
-    nativeEngineLabel: 'Instant Rust JWST/HST Grism Core',
+    nativeEngineLabel: 'Rust JWST/HST Grism Core',
     externalCodeName: 'grizli (gbrammer/grizli)',
     upstreamPackage: 'grizli',
     upstreamImportProbe: 'grizli',
@@ -1292,7 +1292,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   howpublished = {GitHub Repository, \\url{https://github.com/rongmon/rbcodes}},
   year         = {2022}
 }`,
-    nativeEngineLabel: 'Instant Rust rbcodes Engine',
+    nativeEngineLabel: 'Rust rbcodes Engine',
     externalCodeName: 'rongmon/rbcodes',
     upstreamPackage: 'rbcodes',
     upstreamImportProbe: 'rbcodes',
@@ -1336,7 +1336,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   doi       = {10.5281/zenodo.7299500},
   url       = {https://github.com/gbrammer/msaexp}
 }`,
-    nativeEngineLabel: 'Instant Rust JWST NIRSpec MSA Core',
+    nativeEngineLabel: 'Rust JWST NIRSpec MSA Core',
     externalCodeName: 'msaexp (gbrammer/msaexp)',
     upstreamPackage: 'msaexp',
     upstreamImportProbe: 'msaexp',
@@ -1377,7 +1377,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   year    = {2017},
   doi     = {10.5281/zenodo.1045480}
 }`,
-    nativeEngineLabel: 'Instant Rust IGM/CGM CDDF & Covering Engine',
+    nativeEngineLabel: 'Rust IGM/CGM CDDF & Covering Engine',
     externalCodeName: 'pyigm (IGM / CGM)',
     upstreamPackage: 'pyigm',
     upstreamImportProbe: 'pyigm',
@@ -1407,7 +1407,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   doi           = {10.48550/arXiv.2610.28758},
   url           = {https://github.com/barrytchiang/PIANISTpy}
 }`,
-    nativeEngineLabel: 'Instant Rust Anisotropic DF & IC Solver',
+    nativeEngineLabel: 'Rust Anisotropic DF & IC Solver',
     externalCodeName: 'PIANISTpy + JAX',
     upstreamPackage: 'pianistpy',
     upstreamImportProbe: 'pianistpy',
@@ -1452,7 +1452,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {1525--1544},
   doi     = {10.1093/mnras/sty2672}
 }`,
-    nativeEngineLabel: 'Instant Rust Staeckel-Fudge & f(J) Solver',
+    nativeEngineLabel: 'Rust Staeckel-Fudge & f(J) Solver',
     externalCodeName: 'Agama (Oxford Galactic Dynamics)',
     upstreamPackage: 'agama',
     upstreamImportProbe: 'agama',
@@ -1495,7 +1495,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.1036773}
 }`,
-    nativeEngineLabel: 'Instant Rust AODM & LineList Core',
+    nativeEngineLabel: 'Rust AODM & LineList Core',
     externalCodeName: 'pypeit/linetools + Astropy',
     upstreamPackage: 'linetools',
     upstreamImportProbe: 'linetools',
@@ -1536,7 +1536,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A154},
   doi     = {10.1051/0004-6361/201834961}
 }`,
-    nativeEngineLabel: 'Instant Rust Resonant MCRT & IFU Core',
+    nativeEngineLabel: 'Rust Resonant MCRT & IFU Core',
     externalCodeName: 'RASCAS / COLT + MPDAF',
     upstreamPackage: 'rascas',
     upstreamImportProbe: 'rascas',
@@ -1578,7 +1578,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {2304--2329},
   doi     = {10.1093/mnras/stae1141}
 }`,
-    nativeEngineLabel: 'Instant Rust RT-SED + Ensemble MCMC Core',
+    nativeEngineLabel: 'Rust RT-SED + Ensemble MCMC Core',
     externalCodeName: 'ch-var/SMART + emcee',
     upstreamPackage: 'smart',
     upstreamImportProbe: 'smart',
@@ -1621,7 +1621,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A161},
   doi     = {10.1051/0004-6361/202346978}
 }`,
-    nativeEngineLabel: 'Instant Rust Panchromatic SED & Dust Core',
+    nativeEngineLabel: 'Rust Panchromatic SED & Dust Core',
     externalCodeName: 'TommasoRonconi/galapy + Astropy',
     upstreamPackage: 'galapy-fit',
     upstreamImportProbe: 'galapy',
@@ -1664,7 +1664,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   doi     = {10.1051/0004-6361/202556517},
   eprint  = {2507.11603}
 }`,
-    nativeEngineLabel: 'Instant Rust Voronoi MCRT Core',
+    nativeEngineLabel: 'Rust Voronoi MCRT Core',
     externalCodeName: 'THOR (Byrohl & Nelson) GPU/MPI MCRT',
     upstreamPackage: 'thor',
     upstreamImportProbe: 'thor',

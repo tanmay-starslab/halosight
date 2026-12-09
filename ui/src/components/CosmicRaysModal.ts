@@ -785,12 +785,12 @@ export class CosmicRaysModal {
     ).join('');
 
     this.el.innerHTML = `
-      <div class="cr-card" role="dialog" aria-modal="true" aria-label="Cosmic Ray Transport and Non-Thermal Feedback Studio">
+      <div class="cr-card" role="dialog" aria-modal="true" aria-label="Cosmic Ray Transport and Non-Thermal Feedback">
         <div class="cr-header">
           <div class="cr-header-left">
             <span class="cr-badge">${iconSvg('shockwave', 12)}<span>Wave 49A</span></span>
             <div class="cr-title-wrap">
-              <h2 class="cr-title">Cosmic Ray Transport &amp; Non-Thermal Feedback Studio</h2>
+              <h2 class="cr-title">Cosmic Ray Transport &amp; Non-Thermal Feedback</h2>
               <div class="cr-subtitle">${formatMathHtml('Spherical Diffusion, Alfvén Streaming, Fermi-LAT $L_\\gamma$ Calorimetry & CR-Supported CGM (Ji+20 | Hopkins+21 | Butsky+23)')}</div>
             </div>
           </div>
@@ -801,9 +801,9 @@ export class CosmicRaysModal {
               class="icon-btn"
               data-action="close"
               data-cursor="pointer"
-              aria-label="Close Cosmic Ray Studio"
-              data-tip-title="Close Studio"
-              data-tip="Close the Cosmic Ray Transport Studio (Esc)."
+              aria-label="Close Cosmic Ray Transport"
+              data-tip-title="Close"
+              data-tip="Close Cosmic Ray Transport (Esc)."
             >${iconSvg('close', 14)}</button>
           </div>
         </div>

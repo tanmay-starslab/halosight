@@ -349,7 +349,7 @@ export class AthenaToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'Athena++ / PLUTO Grid MHD Simulation Studio');
+    this.el.setAttribute('aria-label', 'Athena++ / PLUTO Grid MHD Simulation');
     document.body.appendChild(this.el);
   }
 
@@ -599,7 +599,7 @@ export class AthenaToolkitModal {
       <div class="modal-card athena-modal-card">
         <header class="modal-header athena-header">
           <div class="athena-title-group">
-            <h2 class="modal-title">Athena++ / PLUTO Grid MHD Studio</h2>
+            <h2 class="modal-title">Athena++ / PLUTO Grid MHD</h2>
             <span class="athena-subtitle">Stone et al. (2020) and Mignone et al. (2007)</span>
           </div>
           <div class="athena-header-actions">
@@ -609,7 +609,7 @@ export class AthenaToolkitModal {
             <button type="button" class="btn-secondary" data-cursor="pointer" data-action="export-csv" data-tooltip="Export MHD profile or 2D grid as CSV">Export CSV</button>
             <button type="button" class="btn-secondary" data-cursor="pointer" data-action="export-json" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
             <button type="button" class="btn-secondary athena-popout-btn" data-cursor="pointer" data-action="popout" aria-label="Open in pop-out window">Pop Out</button>
-            <button type="button" class="modal-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Athena++ / PLUTO Studio">&times;</button>
+            <button type="button" class="modal-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Athena++ / PLUTO">&times;</button>
           </div>
         </header>
 

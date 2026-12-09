@@ -1322,7 +1322,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from GalaPy Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from GalaPy (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },
@@ -1380,7 +1380,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from DSPS Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from DSPS (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },
@@ -1623,7 +1623,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from Bagpipes Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from Bagpipes (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },
@@ -1650,7 +1650,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from Prospector Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from Prospector (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },

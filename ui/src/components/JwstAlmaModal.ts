@@ -495,7 +495,7 @@ export class JwstAlmaModal {
           </section>
 
           <!-- Panel 4: Panchromatic UV-Submm Broadband SED -->
-          <section class="ja-panel" data-ja-panel="sed" aria-label="Panchromatic UV to Submm Broadband SED Studio">
+          <section class="ja-panel" data-ja-panel="sed" aria-label="Panchromatic UV to Submm Broadband SED">
             <div class="ja-panel-head">
               <div class="ja-panel-head-left">
                 <span class="ja-panel-title">UV–Submm SED (JWST &amp; ALMA)</span>

@@ -377,7 +377,7 @@ export class PpxfToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'pPXF Full-Spectrum Stellar Kinematics & Gas Studio');
+    this.el.setAttribute('aria-label', 'pPXF Full-Spectrum Stellar Kinematics & Gas');
     this.el.hidden = true;
 
     this.el.addEventListener('click', (ev) => {
@@ -852,7 +852,7 @@ export class PpxfToolkitModal {
       <div class="ppxf-dialog">
         <div class="ppxf-header">
           <div class="ppxf-title-group">
-            <h2 class="ppxf-title">pPXF Full-Spectrum Kinematics Studio</h2>
+            <h2 class="ppxf-title">pPXF Full-Spectrum Kinematics</h2>
             <span class="ppxf-ref">Cappellari (2017, 2023)</span>
             <span class="ppxf-engine-badge" data-ppxf-bridge>Analytical Preview (Rust VarPro-LM)</span>
             <span class="ppxf-status" data-ppxf-status></span>

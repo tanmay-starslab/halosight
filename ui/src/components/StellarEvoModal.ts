@@ -462,7 +462,7 @@ export class StellarEvoModal {
             <button type="button" class="stevo-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Isochrone CSV" data-tip="Download RFC-4180 CSV of the single-age isochrone with Gaia DR3 photometry and Kepler/TESS asteroseismic parameters.">CSV</button>
             <button type="button" class="stevo-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing all 5 Gaia DR3 cluster benchmarks and active asteroseismic diagnostics.">ApJ TeX</button>
             <button type="button" class="stevo-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download 9 verified ADS BibTeX references (Hurley+00, Dotter 2016, Choi+16, Gaia DR2/DR3, Kjeldsen &amp; Bedding 1995, Bedding+11, Mosser+14, Chaplin &amp; Miglio 2013).">BibTeX</button>
-            <button type="button" class="stevo-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Stellar Evolution and Asteroseismology Studio">
+            <button type="button" class="stevo-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Stellar Evolution and Asteroseismology">
               ${iconSvg('close', 14)}
             </button>
           </div>

@@ -476,7 +476,7 @@ export class ExoplanetSpecModal {
             <button type="button" class="exospec-btn" data-cursor="pointer" data-action="export-csv" data-tip-title="Export Spectrum CSV" data-tip="Download RFC-4180 CSV of 0.5-12 um transmission depth, secondary eclipse depth, brightness temperature, and photosphere pressure.">CSV</button>
             <button type="button" class="exospec-btn" data-cursor="pointer" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* of per-species mixing ratios, feature amplitudes, and JWST detection significance.">ApJ TeX</button>
             <button type="button" class="exospec-btn" data-cursor="pointer" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX references (Guillot 2010, Seager & Sasselov 2000, JWST ERS Team 2023, Rustamkulov+23, Alderson+23, Madhusudhan+23).">BibTeX</button>
-            <button type="button" class="exospec-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Exoplanet Spectroscopy Studio">
+            <button type="button" class="exospec-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Exoplanet Spectroscopy">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -562,7 +562,7 @@ export class ExoplanetSpecModal {
 
             <div class="exospec-slider-row">
               <div class="exospec-slider-head">
-                <span>CO<sub>2</sub> (4.3 μm Flagship)</span>
+                <span>CO<sub>2</sub> (4.3 μm)</span>
                 <span class="mono" data-val="co2">-3.85</span>
               </div>
               <input type="range" data-cursor="pointer" data-slider="co2" min="-9.0" max="-1.0" step="0.05" value="-3.85" aria-label="Log10 CO2 volume mixing ratio" />
@@ -661,7 +661,7 @@ export class ExoplanetSpecModal {
                       <tr>
                         <th>Species</th>
                         <th>${formatMathHtml('$\\log_{10} X_i$')}</th>
-                        <th>Flagship Band</th>
+                        <th>Key Band</th>
                         <th>${formatMathHtml('Peak $\\Delta D$ (ppm)')}</th>
                         <th>${formatMathHtml('Current $N_\\sigma$')}</th>
                         <th>${formatMathHtml('1-Transit $N_\\sigma$')}</th>
@@ -1077,10 +1077,10 @@ export class ExoplanetSpecModal {
       const payload = (await resp.json()) as { filename: string; content: string };
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
       downloadTextFile(payload.content, payload.filename, mime);
-      this.opts.onNotify?.(`Exported ${payload.filename}`, 'Exoplanet Spectroscopy Studio');
+      this.opts.onNotify?.(`Exported ${payload.filename}`, 'Exoplanet Spectroscopy');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.opts.onNotify?.(`Export failed: ${msg}`, 'Exoplanet Spectroscopy Studio');
+      this.opts.onNotify?.(`Export failed: ${msg}`, 'Exoplanet Spectroscopy');
     }
   }
 

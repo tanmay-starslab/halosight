@@ -748,7 +748,7 @@ export class AgamaToolkitModal {
     this.el.className = 'hs-agama-backdrop';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
-    this.el.setAttribute('aria-label', 'Agama Action-Angle Galactic Dynamics Studio');
+    this.el.setAttribute('aria-label', 'Agama Action-Angle Galactic Dynamics');
     this.el.setAttribute('aria-hidden', 'true');
     this.el.hidden = true;
 
@@ -855,7 +855,7 @@ export class AgamaToolkitModal {
           <div class="hs-agama-title-wrap">
             ${iconSvg}
             <div>
-              <h2 class="hs-agama-title">Agama Action-Angle Galaxy Studio</h2>
+              <h2 class="hs-agama-title">Agama Action-Angle Dynamics</h2>
               <p class="hs-agama-subtitle">Staeckel-fudge actions (Jᵣ, Jz, Jφ) | DoublePowerLaw &amp; QuasiIsothermal f(J) | Self-consistent bulge + disk + halo</p>
             </div>
           </div>
@@ -864,7 +864,7 @@ export class AgamaToolkitModal {
             <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="install-env" style="display:none;">Install agama</button>
             <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="run-upstream" style="display:none;">Run Upstream</button>
             <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open Agama Studio in a dedicated browser window">Pop Out</button>
-            <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="close" aria-label="Close Agama Studio">Close</button>
+            <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="close" aria-label="Close Agama">Close</button>
           </div>
         </header>
         <div class="hs-agama-body">

@@ -339,7 +339,7 @@ export class ArchiveCollectorModal {
         <div class="arch-header">
           <div class="arch-title-wrap">
             <div class="arch-title-row">
-              <h2 id="cgs-arch-title" class="arch-title">IVOA TAP Observational Archive Collector &amp; Galaxy–QSO Studio</h2>
+              <h2 id="cgs-arch-title" class="arch-title">IVOA TAP Observational Archive Collector &amp; Galaxy–QSO</h2>
               <span
                 class="arch-badge ok"
                 data-tip-title="C5 Archive Security Policy"
@@ -377,9 +377,9 @@ export class ArchiveCollectorModal {
             role="tab" tabindex="-1"
             data-arch-tab="adql"
             aria-selected="false"
-            data-tip-title="ADQL Query Studio"
+            data-tip-title="ADQL Query"
             data-tip="Write and execute read-only IVOA ADQL SELECT queries with automatic SQL injection protection."
-          >2. ADQL Query Studio</button>
+          >2. ADQL Query</button>
           <button
             type="button"
             class="arch-tab"

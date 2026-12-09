@@ -661,7 +661,7 @@ export class TridentYtToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'yt / Trident / SALSA Multi-Code Simulation Studio');
+    this.el.setAttribute('aria-label', 'yt / Trident / SALSA Multi-Code Simulation');
 
     this.el.addEventListener('click', (ev) => {
       if (ev.target === this.el && !this.popoutMode) {
@@ -1018,7 +1018,7 @@ export class TridentYtToolkitModal {
       <div class="tyt-dialog">
         <div class="tyt-header">
           <div class="tyt-title-group">
-            <h2 class="tyt-title">yt / Trident / SALSA Multi-Code Studio</h2>
+            <h2 class="tyt-title">yt / Trident / SALSA Multi-Code</h2>
             <div class="tyt-subtitle">Turk+11 | Hummels+17 | Boyd+20</div>
           </div>
           <div class="tyt-header-actions">

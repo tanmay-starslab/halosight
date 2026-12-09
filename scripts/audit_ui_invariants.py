@@ -17,6 +17,9 @@ Pure-stdlib Python 3 static quality guard verifying five repository invariants:
      white text on a hardcoded hex background >= 4.5:1 (WCAG AA).
   7. One tooltip system: no CSS attr() pseudo-tooltips, SVG <title>, or raw native title=
      (iframe titles and document.title excepted).
+  8. Plain names (owner rule, no buzzwords): no 'Instant', 'Flagship', 'Pro', 'Turbo' or
+     'zero-friction' in ui/src string literals, and no title or label ending in 'Studio'
+     ('Render Studio' and the Studio tab excepted).
 
 Exits 0 when all checks pass, 1 on any violation.
 """
@@ -310,6 +313,15 @@ COUNT_BADGE_RES = (
     re.compile(r"""class=["'][^"']*badge[^"']*["'][^>]*>\s*\$\{[^}]*(?:[Cc]ount|\.length)\b"""),
     # badgeEl.textContent = String(count)
     re.compile(r"[Bb]adge\w*\.textContent\s*=\s*String\("),
+    # tab or pill count: <span class="labs-hub-tab-count">${count}</span> or a "0" placeholder.
+    # shortcut: skips `hidden` until-nonzero status counts (StatusBar activity, TopHeader macros);
+    # drop the lookahead once those are redesigned.
+    re.compile(r"""class=["'][^"']*-count["'](?![^>]*\bhidden\b)[^>]*>\s*(?:\$\{|\d+\s*<)"""),
+    # count inside a button label: <button ...>Toolkits (${n})</button>, btn.textContent = `Toolkits (${n})`
+    re.compile(
+        r"""(?:<button\b[^>]*>[^<]*|(?:Btn|Button)\.textContent\s*=\s*`[^`]*)"""
+        r"""\(\$\{[^}]*(?:\.length|\.size|[Cc]ount|[Tt]otal)[^}]*\}\)"""
+    ),
 )
 
 
@@ -322,6 +334,40 @@ def check_no_count_badges(root: Path) -> Tuple[int, List[str]]:
         for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if any(r.search(line) for r in COUNT_BADGE_RES):
                 violations.append(f"{rel}:{lineno}: count badge in: {line.strip()[:100]}")
+    return len(files), violations
+
+
+# 'SF Pro' is Apple's system font; 'Turbo' alone is the Turbo colormap (Mikhailov 2019).
+BUZZWORD_RE = re.compile(r"\b(?:Instant|Flagship|Pro|Turbo|[Zz]ero-[Ff]riction)\b(?<!SF Pro)")
+BUZZWORD_ALLOWED_LITERALS = {"'Turbo'"}
+# A label ending in "Studio": the word before a closing quote, tag, '(', '…' or ')}'.
+# Excepted: the owner's "Render Studio" and the third-party FIRE Studio (firestudio) package name.
+TRAILING_STUDIO_RE = re.compile(r"(?<!Render)(?<!Render&nbsp;)(?<!FIRE) Studio(?=\s*(?:['\"`<(…]|\)\}|$))")
+
+
+def check_plain_names(root: Path) -> Tuple[int, List[str]]:
+    """No marketing words or '... Studio' titles in ui/src string literals (comments and tests skipped)."""
+    ui_src = root / "ui" / "src"
+    files = [
+        p
+        for p in (_walk(ui_src, (".ts", ".tsx", ".js", ".html")) if ui_src.is_dir() else [])
+        if "__tests__" not in p.parts and ".test." not in p.name
+    ]
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        text = _strip_js_comments(path.read_text(encoding="utf-8", errors="replace"))
+        for lit in JS_STRING_RE.finditer(text):
+            # Blank HTML comments inside template literals, keeping offsets.
+            s = re.sub(r"<!--.*?-->", lambda c: " " * len(c.group(0)), lit.group(0), flags=re.DOTALL)
+            if s in BUZZWORD_ALLOWED_LITERALS:
+                continue
+            for rx, what in ((BUZZWORD_RE, "buzzword"), (TRAILING_STUDIO_RE, "'Studio' suffix")):
+                m = rx.search(s)
+                if m:
+                    line = text.count("\n", 0, lit.start() + m.start()) + 1
+                    snippet = s[max(0, m.start() - 50) : m.end() + 10].replace("\n", " ").strip()
+                    violations.append(f"{rel}:{line}: {what} '{m.group(0).strip()}' in: {snippet}")
     return len(files), violations
 
 
@@ -1015,6 +1061,7 @@ def main() -> int:
         ("No emoji in UI sources", check_no_emoji),
         ("No gradient text", check_no_gradient_text),
         ("No count badges", check_no_count_badges),
+        ("Plain names: no Instant/Flagship/Pro/Turbo/zero-friction or '... Studio' titles", check_plain_names),
         ("Button targets >= 24 px (WCAG 2.2 SC 2.5.8)", check_target_size),
         ("Canvas role/name and section aria-live invariants", check_canvas_and_aria_live_invariants),
         ("Hardcoded hex text contrast >= 4.5:1 (WCAG AA)", check_hex_text_contrast),

@@ -988,7 +988,7 @@ export class RockstarToolkitModal {
       <div class="rockstar-tk-modal">
         <header class="rockstar-tk-header">
           <div class="rockstar-tk-title-wrap">
-            <h2 class="rockstar-tk-title" id="rockstar-tk-title">ROCKSTAR / Consistent-Trees 6D Halo Finder Studio</h2>
+            <h2 class="rockstar-tk-title" id="rockstar-tk-title">ROCKSTAR / Consistent-Trees 6D Halo Finder</h2>
             <div class="rockstar-tk-sub">6D Phase-Space FOF Subhalo Finding, Spherical Overdensities, SHMF, and Merger-Tree MAH (Behroozi+13a,b)</div>
           </div>
           <div class="rockstar-tk-actions">
@@ -1000,7 +1000,7 @@ export class RockstarToolkitModal {
             <button type="button" class="rockstar-tk-btn" data-action="popout" data-cursor="pointer" aria-label="Pop out ROCKSTAR Studio in a new window">
               ${iconSvg('hex', 13)} Pop Out
             </button>
-            <button type="button" class="rockstar-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close ROCKSTAR Studio">Close</button>
+            <button type="button" class="rockstar-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close ROCKSTAR">Close</button>
           </div>
         </header>
         <div class="rockstar-tk-body">

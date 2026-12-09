@@ -560,7 +560,7 @@ export class PynebToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'PyNeb Nebular Diagnostics Studio');
+    this.el.setAttribute('aria-label', 'PyNeb Nebular Diagnostics');
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) this.close();
@@ -652,7 +652,7 @@ export class PynebToolkitModal {
         <div class="modal-header">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             ${iconSvg('jwst-prism', 18)}
-            <h2 style="margin:0;font-size:15px;font-weight:700;">PyNeb Nebular Diagnostics Studio</h2>
+            <h2 style="margin:0;font-size:15px;font-weight:700;">PyNeb Nebular Diagnostics</h2>
             <span style="font-size:11px;color:var(--text-secondary,#94a3b8);">Luridiana et al. 2015</span>
             <span class="pyneb-engine-badge" data-pyneb-engine-badge aria-live="polite">Analytical Preview</span>
           </div>

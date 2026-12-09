@@ -636,10 +636,10 @@ export class LenstronomyToolkitModal {
       document.head.appendChild(style);
     }
     this.el.innerHTML = `
-      <div class="studio-modal lenstronomy-modal" role="dialog" aria-modal="true" aria-label="lenstronomy Strong Gravitational Lensing Studio">
+      <div class="studio-modal lenstronomy-modal" role="dialog" aria-modal="true" aria-label="lenstronomy Strong Gravitational Lensing">
         <header class="lenstronomy-header">
           <div class="lenstronomy-title-block">
-            <span class="lenstronomy-kicker">Strong Gravitational Lensing Studio</span>
+            <span class="lenstronomy-kicker">Strong Gravitational Lensing</span>
             <h2>lenstronomy Gravitational Lensing</h2>
           </div>
           <div class="lenstronomy-header-meta">

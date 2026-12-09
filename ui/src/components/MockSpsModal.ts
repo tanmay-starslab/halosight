@@ -385,11 +385,11 @@ export class MockSpsModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Spatially Resolved SPS, Lick Indices and Mock JWST HST Rubin Roman Imaging Studio" tabindex="-1">
+      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Spatially Resolved SPS, Lick Indices and Mock JWST HST Rubin Roman Imaging" tabindex="-1">
         <header class="sps-header">
           <div class="sps-header-left">
             <span class="sps-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
-            <h2 class="sps-title">${formatMathHtml('SPS, Lick Indices & Mock JWST / HST / Rubin / Roman Studio')}</h2>
+            <h2 class="sps-title">${formatMathHtml('SPS, Lick Indices & Mock JWST / HST / Rubin / Roman')}</h2>
             <span class="sps-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="sps-header-controls">
@@ -415,7 +415,7 @@ export class MockSpsModal {
             <button type="button" class="sps-btn" data-action="export-csv" data-tip-title="Export Radial SPS CSV" data-tip="Download RFC-4180 CSV table of radial age, [Fe/H], Dn(4000), H-delta_A, Mg b, and [MgFe]'.">CSV</button>
             <button type="button" class="sps-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of Lick indices and mock AB photometry.">ApJ TeX</button>
             <button type="button" class="sps-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download ADS BibTeX references (Charlot & Fall 2000, BC03, Balogh+99, Worthey+97, Kauffmann+03, Lupton+04).">BibTeX</button>
-            <button type="button" class="sps-close-btn" data-action="close" aria-label="Close Mock SPS Studio">
+            <button type="button" class="sps-close-btn" data-action="close" aria-label="Close Mock SPS">
               ${iconSvg('close', 14)}
             </button>
           </div>

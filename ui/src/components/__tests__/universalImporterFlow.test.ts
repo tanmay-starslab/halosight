@@ -64,7 +64,7 @@ function makeModal(): { modal: Modal; status: Array<{ msg: string; isError: bool
   modal.loadReqSeq = 0;
   modal.loadAbortCtrl = null;
   modal.openState = true;
-  modal.loadBtnEl = { disabled: false, textContent: 'Load into 3D Studio' };
+  modal.loadBtnEl = { disabled: false, textContent: 'Load into 3D' };
   modal.el = { setAttribute: () => {}, classList: { remove: () => {} } };
   modal._focusTrap = null;
   modal.pathInputEl = { focus: () => {} };

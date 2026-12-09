@@ -850,7 +850,7 @@ export class GalfitToolkitModal {
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-hidden', 'true');
-    backdrop.setAttribute('aria-label', 'GALFIT / statmorph 2D Morphology Studio');
+    backdrop.setAttribute('aria-label', 'GALFIT / statmorph 2D Morphology');
 
     backdrop.addEventListener('click', (ev) => {
       if (ev.target === backdrop && !this.fullWindowMode) {
@@ -867,7 +867,7 @@ export class GalfitToolkitModal {
         <div class="gf-header">
           <div class="gf-title-wrap">
             <span class="gf-icon-badge" aria-hidden="true">${iconSvg('scatter', 15)}</span>
-            <h2 class="gf-title">GALFIT / statmorph 2D Morphology Studio</h2>
+            <h2 class="gf-title">GALFIT / statmorph 2D Morphology</h2>
             <span class="gf-engine-pill" data-gf-engine>Analytical Preview</span>
             <span class="gf-status" data-gf-status role="status" aria-live="polite">Ready</span>
           </div>

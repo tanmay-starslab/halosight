@@ -685,7 +685,7 @@ fn probe_local_ramses_bridge_uncached(py_bin: Option<&str>, isolate_managed: boo
 
     RamsesBridgeStatus {
         toolkit: "ramses".to_string(),
-        native_engine: "Instant Rust AMR Octree Solver".to_string(),
+        native_engine: "Rust AMR Octree Solver".to_string(),
         native_available: true,
         external_engine: "RAMSES / Osyris / yt / Pymses".to_string(),
         external_available,

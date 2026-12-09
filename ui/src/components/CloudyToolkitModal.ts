@@ -601,11 +601,11 @@ export class CloudyToolkitModal {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="cloudy-tk-card" role="dialog" aria-modal="true" aria-label="CLOUDY Photoionization and Cooling Studio">
+      <div class="cloudy-tk-card" role="dialog" aria-modal="true" aria-label="CLOUDY Photoionization and Cooling">
         <div class="cloudy-tk-header">
           <div class="cloudy-tk-header-left">
             <span class="cloudy-tk-icon">${iconSvg('scatter', 14)}</span>
-            <h2 class="cloudy-tk-title">CLOUDY Photoionization &amp; Cooling Studio</h2>
+            <h2 class="cloudy-tk-title">CLOUDY Photoionization &amp; Cooling</h2>
             <span class="cloudy-tk-engine-badge" data-slot="engine">Analytical Preview</span>
             <span class="cloudy-tk-status" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
@@ -795,7 +795,7 @@ export class CloudyToolkitModal {
       this.realBridge?.destroy();
       this.realBridge = createRealDataBridgeBar({
         toolkit: 'cloudy',
-        toolkitName: 'CLOUDY Photoionization & Cooling Studio',
+        toolkitName: 'CLOUDY Photoionization & Cooling',
         upstreamLabel: 'CLOUDY c23/c25',
         envGroup: null,
         externalInstallHint: 'Install CLOUDY binary: mamba install -c conda-forge cloudy',
@@ -817,7 +817,7 @@ export class CloudyToolkitModal {
           if (!this.data) return null;
           return {
             toolkit: 'cloudy',
-            toolkitName: 'CLOUDY Photoionization & Cooling Studio',
+            toolkitName: 'CLOUDY Photoionization & Cooling',
             provenance: this.realBridge!.getProvenance(),
             envGroup: null,
             params: { ...this.params },

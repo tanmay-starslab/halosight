@@ -1202,7 +1202,7 @@ export class ExportModal {
           <div class="export-header-left">
             <span class="export-header-icon" aria-hidden="true">${renderShellGlassIcon('status-png', 22)}</span>
             <div class="export-title-wrap">
-              <div id="cgs-export-modal-title" class="export-title">Export Studio</div>
+              <div id="cgs-export-modal-title" class="export-title">Export</div>
               <div class="export-subtitle mono" data-slot="subtitle">Publication Figure &amp; Research Session</div>
             </div>
           </div>
@@ -1264,7 +1264,7 @@ export class ExportModal {
               class="icon-btn"
               data-export-close
               data-cursor="pointer"
-              aria-label="Close Export Studio"
+              aria-label="Close Export"
               data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
