@@ -7611,12 +7611,7 @@ function attachTwoPointPicker(host) {
         timer: setTimeout(() => settleTwoPoint({ id, ok: false, message: "no answer from the app after 330 s" }), 330_000),
       };
       postToParent({ type: "cgs:custom-ray", id, p0_kpc: worldToCells(p0_kpc), p1_kpc: worldToCells(p1_kpc) });
-      // The picker words a queued job for the website's job server; say what happens here instead.
-      setTimeout(() => {
-        const m = box.querySelector("#pk-msg");
-        if (m && m.dataset.kind === "job" && twoPointState.waiting?.id === id) m.textContent = `Casting ${id}…`;
-      }, 0);
-      return { status: "queued", id };
+      return { status: "queued", id, casting: true, hosted: twoPointState.source?.hosted === true };
     },
   };
   twoPoint = attachTwoPointPickerUi(viewer, box, bridge);
@@ -7624,7 +7619,7 @@ function attachTwoPointPicker(host) {
   postToParent({ type: "cgs:custom-ray-hello" });
 }
 function setTwoPointSource(src) {
-  twoPointState.source = src && typeof src.text === "string" ? { ok: Boolean(src.ok), text: src.text } : null;
+  twoPointState.source = src && typeof src.text === "string" ? { ok: Boolean(src.ok), text: src.text, hosted: src.hosted === true } : null;
   const el = document.getElementById("pk-source");
   if (el && twoPointState.source) {
     el.textContent = twoPointState.source.text;
@@ -7637,11 +7632,8 @@ function settleTwoPoint(res) {
   if (!w || res.id !== w.id) return;
   clearTimeout(w.timer);
   twoPointState.waiting = null;
-  const detail = { id: w.id, message: String(res.message || "") };
+  const detail = { id: w.id, message: String(res.message || ""), cells: res.cells, retry: res.retry };
   window.dispatchEvent(new CustomEvent(res.ok ? "tng:done" : "tng:error", { detail }));
-  // A procedural stand-in was cast and is shown, so "Generation failed" would be wrong; say what it is.
-  const m = document.querySelector(".pk-two-point #pk-msg");
-  if (!res.ok && res.cells === "procedural" && m) m.textContent = `${w.id}: ${detail.message}`;
 }
 
 let drawerOpen = false;
@@ -10290,7 +10282,7 @@ window.addEventListener("message", (ev) => {
   } else if (msg.type === "cgs:custom-ray-source") {
     setTwoPointSource(msg);
   } else if (msg.type === "cgs:custom-ray-result") {
-    settleTwoPoint({ id: String(msg.id || ""), ok: msg.ok === true, message: msg.message, cells: msg.cells });
+    settleTwoPoint({ id: String(msg.id || ""), ok: msg.ok === true, message: msg.message, cells: msg.cells, retry: msg.retry === true });
   } else if (msg.type === "cgs-local-survey") {
     const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
     const r200 = app.halfKpc || 246.4;

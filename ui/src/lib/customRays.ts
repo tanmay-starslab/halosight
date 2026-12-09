@@ -31,6 +31,8 @@ export interface CustomRayRequest {
 export interface CustomRaySupport {
   ok: boolean;
   text: string;
+  /** Not a local snapshot: a cold cast may fetch the hosted gas cells first. */
+  hosted?: boolean;
 }
 
 /** What the last custom-ray cast was actually on, read from the server response. */
@@ -41,6 +43,8 @@ export interface CustomRayResult {
   message: string;
   /** Unset when nothing was cast or the response could not say. */
   cells?: CustomRayCells;
+  /** The server did not cast (error or unreachable), so a retry can reach real cells; unset when no bundle exists. */
+  retry?: boolean;
 }
 
 const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
@@ -61,6 +65,7 @@ export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells |
   if (lastCells === 'procedural') {
     return {
       ok: true,
+      hosted,
       text: hosted
         ? `Last ray on ${obj.name}: procedural stand-in, not simulation cells (no Hosted Option B (HF) gas cells were available).`
         : `Last ray on ${obj.name}: procedural stand-in, not simulation cells.`,
@@ -69,6 +74,7 @@ export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells |
   if (hosted) {
     return {
       ok: true,
+      hosted,
       text:
         lastCells === 'simulation'
           ? `Last ray on ${obj.name}: cast on Hosted Option B (HF) gas cells.`
@@ -177,6 +183,7 @@ export function customRayOutcome(res: {
       ? `No Hosted Option B (HF) gas cells (${res.fallbackReason}); ${message}`
       : message,
     cells: 'procedural',
+    ...(res.source === 'synthetic' ? { retry: true } : {}),
   });
   if (res.source === 'synthetic') {
     return procedural(
