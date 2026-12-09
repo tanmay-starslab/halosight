@@ -15,6 +15,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   augmentScriptWithUpload,
   createRealDataBridgeBar,
@@ -820,19 +821,19 @@ export class RascasToolkitModal {
           </div>
           <div class="rascas-tk-header-actions">
             <span class="rascas-tk-badge" data-role="bridge-badge" data-tooltip="Built-in Rust Analytical Preview readiness and optional local RASCAS/COLT bridge">Analytical Preview</span>
-            <button type="button" class="rascas-tk-btn" data-action="popout" data-tooltip="Open RASCAS/COLT Studio in a detached window">Pop Out</button>
-            <button type="button" class="rascas-tk-btn" data-action="close" aria-label="Close RASCAS/COLT Studio" data-tooltip="Close modal (Esc)">Close</button>
+            <button type="button" class="rascas-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open RASCAS/COLT Studio in a detached window">Pop Out</button>
+            <button type="button" class="rascas-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close RASCAS/COLT Studio" data-tooltip="Close modal (Esc)">Close</button>
           </div>
         </div>
         <div class="rascas-tk-body">
           <aside class="rascas-tk-controls" aria-label="RASCAS/COLT physical parameters">
             <div class="rascas-tk-field">
               <label for="rascas-preset">Astrophysical Preset</label>
-              <select id="rascas-preset" data-field="preset_id">${presetOptions}</select>
+              <select id="rascas-preset" data-field="preset_id" data-cursor="pointer">${presetOptions}</select>
             </div>
             <div class="rascas-tk-field">
               <label for="rascas-line">Resonant Transition</label>
-              <select id="rascas-line" data-field="line">
+              <select id="rascas-line" data-field="line" data-cursor="pointer">
                 <option value="lya">H I Lyα 1215.67 Å</option>
                 <option value="mgii">Mg II 2796 / 2803 Å</option>
                 <option value="civ">C IV 1548 / 1550 Å</option>
@@ -840,7 +841,7 @@ export class RascasToolkitModal {
             </div>
             <div class="rascas-tk-field">
               <label for="rascas-inst">IFU Instrument (PSF / LSF)</label>
-              <select id="rascas-inst" data-field="instrument">
+              <select id="rascas-inst" data-field="instrument" data-cursor="pointer">
                 <option value="muse_wide">VLT/MUSE WFM-AO (0.65", 115 km/s)</option>
                 <option value="muse_deep">VLT/MUSE MXDF Deep (0.55", 105 km/s)</option>
                 <option value="kcwi_medium">Keck/KCWI Medium BM (0.80", 75 km/s)</option>
@@ -895,51 +896,51 @@ export class RascasToolkitModal {
               <label for="rascas-nphot">Photon Packets <span data-val="n_photons">4000</span></label>
               <input id="rascas-nphot" type="number" step="200" min="200" max="50000" data-field="n_photons" value="4000" />
             </div>
-            <button type="button" class="rascas-tk-btn rascas-tk-btn-primary" data-action="run" data-tooltip="Synthesize 3D mock IFU cube and resonant-line MCRT diagnostics">Run MCRT Synthesis</button>
+            <button type="button" class="rascas-tk-btn rascas-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Synthesize 3D mock IFU cube and resonant-line MCRT diagnostics">Run MCRT Synthesis</button>
           </aside>
           <section class="rascas-tk-main">
             <div class="rascas-tk-error" data-role="error" role="alert" hidden></div>
             <div class="rascas-tk-kpis" data-role="kpis"></div>
             <div class="rascas-tk-tabs" role="tablist" aria-label="RASCAS/COLT views">
-              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-maps" aria-controls="rascas-panel-maps" aria-selected="true" tabindex="0" data-tab="maps">2D IFU Maps</button>
-              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-spectrum" aria-controls="rascas-panel-spectrum" aria-selected="false" tabindex="-1" data-tab="spectrum">Integrated Spectrum</button>
-              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-radial" aria-controls="rascas-panel-radial" aria-selected="false" tabindex="-1" data-tab="radial">Radial SB Profile</button>
-              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-export" aria-controls="rascas-panel-export" aria-selected="false" tabindex="-1" data-tab="export">Export &amp; Code</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-maps" aria-controls="rascas-panel-maps" aria-selected="true" tabindex="0" data-tab="maps" data-cursor="pointer">2D IFU Maps</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-spectrum" aria-controls="rascas-panel-spectrum" aria-selected="false" tabindex="-1" data-tab="spectrum" data-cursor="pointer">Integrated Spectrum</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-radial" aria-controls="rascas-panel-radial" aria-selected="false" tabindex="-1" data-tab="radial" data-cursor="pointer">Radial SB Profile</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-export" aria-controls="rascas-panel-export" aria-selected="false" tabindex="-1" data-tab="export" data-cursor="pointer">Export &amp; Code</button>
             </div>
             <div role="tabpanel" id="rascas-panel-maps" aria-labelledby="rascas-tab-maps" tabindex="0" data-tabpanel="maps">
               <div class="rascas-tk-canvas-grid">
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Narrowband Surface Brightness</div>
-                  <canvas role="img" class="rascas-tk-canvas" data-canvas="sb" aria-label="Narrowband Surface Brightness plot"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="sb" data-cursor="crosshair" aria-label="Narrowband Surface Brightness plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-1 Velocity (km/s)</div>
-                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m1" aria-label="Rascas m1 plot"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m1" data-cursor="crosshair" aria-label="Rascas m1 plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-2 Dispersion (km/s)</div>
-                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m2" aria-label="Rascas m2 plot"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m2" data-cursor="crosshair" aria-label="Rascas m2 plot"></canvas>
                 </div>
               </div>
             </div>
             <div role="tabpanel" id="rascas-panel-spectrum" aria-labelledby="rascas-tab-spectrum" tabindex="0" data-tabpanel="spectrum" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Spatially Integrated Resonant-Line Profile (Observed LSF vs Intrinsic MCRT)</div>
-                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="spectrum" aria-label="Rascas spectrum plot"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="spectrum" data-cursor="crosshair" aria-label="Rascas spectrum plot"></canvas>
               </div>
             </div>
             <div role="tabpanel" id="rascas-panel-radial" aria-labelledby="rascas-tab-radial" tabindex="0" data-tabpanel="radial" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Azimuthally Averaged Radial Surface Brightness Profile</div>
-                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="radial" aria-label="Azimuthally Averaged Radial Surface Brightness Profile plot"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="radial" data-cursor="crosshair" aria-label="Azimuthally Averaged Radial Surface Brightness Profile plot"></canvas>
               </div>
             </div>
             <div role="tabpanel" id="rascas-panel-export" aria-labelledby="rascas-tab-export" tabindex="0" data-tabpanel="export" hidden>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-                <button type="button" class="rascas-tk-btn" data-export="csv" data-tooltip="Download integrated spectrum and radial profile as CSV">Download CSV</button>
-                <button type="button" class="rascas-tk-btn" data-export="json" data-tooltip="Download full 2D maps, spectrum, and diagnostics JSON">Download JSON</button>
-                <button type="button" class="rascas-tk-btn" data-export="python" data-tooltip="Download reproducible Python RASCAS/COLT script">Download Python</button>
-                <button type="button" class="rascas-tk-btn" data-export="cfg" data-tooltip="Download RASCAS params_RASCAS.cfg namelist">Download RASCAS .cfg</button>
+                <button type="button" class="rascas-tk-btn" data-export="csv" data-cursor="pointer" data-tooltip="Download integrated spectrum and radial profile as CSV">Download CSV</button>
+                <button type="button" class="rascas-tk-btn" data-export="json" data-cursor="pointer" data-tooltip="Download full 2D maps, spectrum, and diagnostics JSON">Download JSON</button>
+                <button type="button" class="rascas-tk-btn" data-export="python" data-cursor="pointer" data-tooltip="Download reproducible Python RASCAS/COLT script">Download Python</button>
+                <button type="button" class="rascas-tk-btn" data-export="cfg" data-cursor="pointer" data-tooltip="Download RASCAS params_RASCAS.cfg namelist">Download RASCAS .cfg</button>
               </div>
               <div class="rascas-tk-panel" style="margin-bottom:10px;">
                 <div class="rascas-tk-panel-title">Reproducible Python Script (run_rascas_colt.py)</div>
@@ -1110,6 +1111,7 @@ export class RascasToolkitModal {
       dialogEl.insertBefore(this.realBridge.element, bodyEl);
     }
     this.syncControlsFromRequest();
+    this.renderColdSkeletons();
   }
 
   private syncControlsFromRequest(): void {
@@ -1199,6 +1201,7 @@ export class RascasToolkitModal {
     const ctrl = new AbortController();
     this.runController = ctrl;
     this.setError(null);
+    this.renderColdSkeletons();
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/rascas/run`, {
         method: 'POST',
@@ -1209,6 +1212,7 @@ export class RascasToolkitModal {
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
         const errPayload = (await resp.json().catch(() => ({}))) as { error?: string };
+        this.clearColdSkeletons();
         this.setError(errPayload.error ?? `Request failed with HTTP ${resp.status}`);
         return;
       }
@@ -1219,8 +1223,50 @@ export class RascasToolkitModal {
       this.renderVisuals();
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || gen !== this.runRequestGen) return;
+      this.clearColdSkeletons();
       this.setError(err instanceof Error ? err.message : 'Failed to run RASCAS/COLT synthesis');
+    } finally {
+      if (this.runController === ctrl) {
+        this.runController = null;
+      }
     }
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.backdrop || this.result) return;
+    const kpisEl = this.backdrop.querySelector<HTMLElement>('[data-role="kpis"]');
+    if (kpisEl) {
+      kpisEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading RASCAS/COLT resonant-line MCRT telemetry',
+        cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+    }
+    const pyEl = this.backdrop.querySelector<HTMLElement>('[data-code="python"]');
+    if (pyEl) {
+      pyEl.innerHTML = renderSkeletonLines({
+        label: 'Generating run_rascas_colt.py script',
+        widths: [56, 86, 74, 62],
+        includeTitle: true,
+      });
+    }
+    const cfgEl = this.backdrop.querySelector<HTMLElement>('[data-code="cfg"]');
+    if (cfgEl) {
+      cfgEl.innerHTML = renderSkeletonLines({
+        label: 'Generating params_RASCAS.cfg namelist',
+        widths: [52, 82, 68, 58],
+        includeTitle: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (!this.backdrop || this.result) return;
+    const kpisEl = this.backdrop.querySelector<HTMLElement>('[data-role="kpis"]');
+    if (kpisEl) kpisEl.innerHTML = '';
+    const pyEl = this.backdrop.querySelector<HTMLElement>('[data-code="python"]');
+    if (pyEl) pyEl.textContent = '';
+    const cfgEl = this.backdrop.querySelector<HTMLElement>('[data-code="cfg"]');
+    if (cfgEl) cfgEl.textContent = '';
   }
 
   private setError(msg: string | null): void {
