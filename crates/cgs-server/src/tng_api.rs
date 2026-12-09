@@ -44,15 +44,20 @@ const TNG_API_KEY_HEADER: &str = "x-tng-api-key";
 
 static TNG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Smart minimal CGM gas-field cutout query string (default in Wave 53B; `NeutralHydrogenAbundance`
-/// added in #1628 so default cutouts carry native H I at ~+6.7% size overhead).
-/// Requests the 9 core hydro/chemistry fields needed for CGM/ICM ionization,
-/// temperature, native H I, and sightline spectroscopy — cutting TNG50-1 cutout sizes ~3-4x
-/// and eliminating upstream `504 Gateway Timeout` failures.
-pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance";
+/// Smart minimal CGM gas-field cutout query string (default in Wave 53B). Carries native H I
+/// (`NeutralHydrogenAbundance`, #2104) and tracked element abundances (`GFM_Metals`, #1628) so default
+/// spectra use the snapshot's own H I and metals. Measured on the TNG50-1 snap 99 subhalo 488530
+/// `gas=all` cutout: 104 B per gas cell (64 B before `GFM_Metals`, +62.5%), about 2x smaller than
+/// `gas=all` (212 B per cell) and about 3x smaller than the whole `full` cutout.
+pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance,GFM_Metals";
 
-/// Extended MHD + multi-element chemistry gas cutout query string (`cgm_minimal` + `MagneticField,GFM_Metals`,
-/// carrying both `GFM_Metals` and `NeutralHydrogenAbundance` since #1628).
+/// `cgm_minimal` retry for TNG mini snapshots (80 of 100 snapshots), which have neither `GFM_Metals`
+/// nor `NeutralHydrogenAbundance`: the API answers HTTP 400 "Invalid input." when either is requested
+/// (checked live on TNG100-3 snap 98, 2026-12-08). Spectra from these cutouts report the solar x Z and
+/// CLOUDY H I fallbacks (`abundance_source`, `hi_source`).
+pub const CUTOUT_QUERY_CGM_MINI_SNAPSHOT: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate";
+
+/// Extended MHD + multi-element chemistry gas cutout query string (`cgm_minimal` + `MagneticField`).
 pub const CUTOUT_QUERY_MHD_METALS: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance,MagneticField,GFM_Metals";
 
 /// Standard IllustrisTNG physical cutout query string (Gas + Stars + BHs).
@@ -1870,7 +1875,7 @@ pub fn validate_order_by(raw: Option<&str>) -> Result<String, String> {
 }
 
 /// Validate cutout `cutout_profile` / `fields_preset` and map it to the safe TNG query string.
-/// Defaults to `"cgm_minimal"` (9 core gas fields including `NeutralHydrogenAbundance`, ~3-4x smaller cutouts to avoid upstream 504s).
+/// Defaults to `"cgm_minimal"` (10 gas fields including `NeutralHydrogenAbundance` and `GFM_Metals`, ~3x smaller than `full`).
 pub fn resolve_cutout_query(preset: Option<&str>) -> Result<(&'static str, &'static str), String> {
     let clean = preset
         .map(str::trim)
@@ -1963,6 +1968,9 @@ pub struct TngSubhaloMeta {
     pub has_dm: Option<bool>,
     #[serde(default)]
     pub sha256_short: Option<String>,
+    /// Query string the cached cutout was actually downloaded with (`None` for caches written before #1628).
+    #[serde(default)]
+    pub cutout_query: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2390,7 +2398,7 @@ impl UpstreamFailure {
             UpstreamFailure::UpstreamStatus(code, _) => match code.as_u16() {
                 400 => "Invalid or unavailable cutout field in query; switch to 'CGM Minimal' or 'Standard'.",
                 429 | 500 | 502 | 503 | 504 => {
-                    "Upstream EU mirror (data-eu.tng-project.org) timed out or is overloaded; switch to 'CGM Minimal' (~4x smaller cutout) and retry."
+                    "Upstream EU mirror (data-eu.tng-project.org) timed out or is overloaded; switch to 'CGM Minimal' (~3x smaller than Full) and retry."
                 }
                 _ => "IllustrisTNG upstream service returned an unexpected status.",
             },
@@ -2915,7 +2923,7 @@ pub fn classify_tng_http_status(
             retryable: true,
             user_message: "IllustrisTNG upstream service is temporarily unavailable (HTTP 503).",
             diagnostic_hint: if is_cutout {
-                "Retry shortly, switch to 'CGM Minimal' (~4x smaller cutout), or reopen a cached cutout from local SSD."
+                "Retry shortly, switch to 'CGM Minimal' (~3x smaller than Full), or reopen a cached cutout from local SSD."
             } else {
                 "IllustrisTNG Web API is temporarily overloaded or under maintenance; retry shortly."
             },
@@ -2926,7 +2934,7 @@ pub fn classify_tng_http_status(
             retryable: true,
             user_message: "IllustrisTNG upstream gateway timed out (HTTP 504).",
             diagnostic_hint: if is_cutout {
-                "Upstream EU mirror (data-eu.tng-project.org) timed out; switch to 'CGM Minimal' (~4x smaller cutout) and retry."
+                "Upstream EU mirror (data-eu.tng-project.org) timed out; switch to 'CGM Minimal' (~3x smaller than Full) and retry."
             } else {
                 "Upstream TNG API gateway timed out; narrow your search filters or retry shortly."
             },
@@ -3301,17 +3309,14 @@ pub fn inspect_hdf5_part_types(path: &Path) -> Option<Hdf5PartTypes> {
 /// - `fallback`: `gas=Coordinates,Masses,Density,InternalEnergy,Velocities` (+ basic stars) —
 ///   omits `ElectronAbundance`, `GFM_Metallicity`, `StarFormationRate`, `MagneticField`,
 ///   `NeutralHydrogenAbundance`, `GFM_Metals`, and `bhs`; never satisfies any named preset.
-/// - `cgm_minimal`: 9 core hydro/chemistry gas fields (including `NeutralHydrogenAbundance`).
-/// - `gas_only`: `cgm_minimal` + `MagneticField`.
-/// - `mhd_metals`: `cgm_minimal` + `MagneticField`, `GFM_Metals` (legacy cached `mhd_metals` cutouts lacked `NeutralHydrogenAbundance`, so `mhd_metals` conservatively does not satisfy `gas_only`).
+/// - `cgm_minimal`: 10 hydro/chemistry gas fields (including `NeutralHydrogenAbundance` and `GFM_Metals`).
+/// - `gas_only`: 9 `cgm_minimal` fields without `GFM_Metals`, + `MagneticField`.
+/// - `mhd_metals`: `cgm_minimal` + `MagneticField` (legacy cached `mhd_metals` cutouts lacked `NeutralHydrogenAbundance`, so `mhd_metals` conservatively does not satisfy `gas_only`).
 /// - `standard`: `gas_only` + stars + BHs (lacks `GFM_Metals`).
 /// - `full`: `gas=all`, `stars=all`, `bhs=all`, `dm=Coordinates,Velocities`.
 fn hydro_preset_satisfies(cached_preset: &str, requested_preset: &str) -> bool {
     match requested_preset {
-        "cgm_minimal" => matches!(
-            cached_preset,
-            "cgm_minimal" | "mhd_metals" | "gas_only" | "standard" | "full"
-        ),
+        "cgm_minimal" => matches!(cached_preset, "cgm_minimal" | "mhd_metals" | "full"),
         "gas_only" => matches!(cached_preset, "gas_only" | "standard" | "full"),
         "mhd_metals" => matches!(cached_preset, "mhd_metals" | "full"),
         "standard" => matches!(cached_preset, "standard" | "full"),
@@ -3362,6 +3367,10 @@ pub fn cache_satisfies_preset(
         if !hydro_preset_satisfies(cached, requested_preset) {
             return false;
         }
+        // `cgm_minimal` caches written before #1628 (no recorded query) lack `GFM_Metals`.
+        if cached == "cgm_minimal" && meta.is_some_and(|m| m.cutout_query.is_none()) {
+            return false;
+        }
         if matches!(requested_preset, "standard" | "full")
             && !subhalo_has_zero_stars
             && cached_has_stars == Some(false)
@@ -3373,9 +3382,9 @@ pub fn cache_satisfies_preset(
 
     // Legacy cache entries without `fields_preset` recorded in `meta.json`.
     match requested_preset {
-        "cgm_minimal" | "gas_only" => true,
+        "gas_only" => true,
         // Legacy `gas_only`/`standard` cutouts lacked `GFM_Metals`; only `full` (`has_dm`) had `gas=all`.
-        "mhd_metals" => cached_has_dm == Some(true),
+        "cgm_minimal" | "mhd_metals" => cached_has_dm == Some(true),
         "standard" => !(!subhalo_has_zero_stars && cached_has_stars == Some(false)),
         "full" => {
             if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
@@ -3446,6 +3455,7 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
             has_bhs: None,
             has_dm: None,
             sha256_short: None,
+            cutout_query: None,
         };
     };
 
@@ -3497,6 +3507,7 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
         has_bhs: None,
         has_dm: None,
         sha256_short: None,
+        cutout_query: None,
     }
 }
 
@@ -4638,6 +4649,7 @@ async fn fetch_single_cutout_inner(
     );
 
     let mut used_fallback = false;
+    let mut used_query = effective_query.clone();
     let resp = match tng_get_with_retry(
         client,
         &cutout_url,
@@ -4651,6 +4663,37 @@ async fn fetch_single_cutout_inner(
     .await
     {
         Ok(r) => r,
+        Err(ref fail)
+            if !sim_info.is_dark
+                && preset_name == "cgm_minimal"
+                && fail.is_retryable_cutout_field_error() =>
+        {
+            tracing::warn!(
+                sim = sim_info.name,
+                snap,
+                subhalo_id,
+                status = fail.status_code(),
+                "cgm_minimal fields unavailable (mini snapshot); retrying without GFM_Metals/NeutralHydrogenAbundance"
+            );
+            let mini_url = format!(
+                "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/cutout.hdf5?{CUTOUT_QUERY_CGM_MINI_SNAPSHOT}",
+                sim_info.name
+            );
+            let r = tng_get_with_retry(
+                client,
+                &mini_url,
+                base,
+                api_key,
+                state.tng_api.download_timeout,
+                retry_delays,
+                meta_succeeded,
+                true,
+            )
+            .await
+            .map_err(CutoutFetchFailure::from_upstream)?;
+            used_query = CUTOUT_QUERY_CGM_MINI_SNAPSHOT.to_string();
+            r
+        }
         Err(ref fail)
             if !sim_info.is_dark
                 && matches!(preset_name, "standard" | "mhd_metals")
@@ -4684,6 +4727,7 @@ async fn fetch_single_cutout_inner(
             {
                 Ok(r) => {
                     used_fallback = true;
+                    used_query = fallback_query;
                     r
                 }
                 Err(UpstreamFailure::AuthError {
@@ -4696,7 +4740,7 @@ async fn fetch_single_cutout_inner(
                         status: StatusCode::BAD_GATEWAY,
                         message: format_cutout_worker_forbidden_error(&host, &detail),
                         category: "cutout_worker_forbidden",
-                        hint: "Switch cutout profile to 'CGM Minimal' (~4x smaller) or retry shortly.",
+                        hint: "Switch cutout profile to 'CGM Minimal' (~3x smaller than Full) or retry shortly.",
                     });
                 }
                 Err(fallback_fail) => return Err(CutoutFetchFailure::from_upstream(fallback_fail)),
@@ -4712,7 +4756,7 @@ async fn fetch_single_cutout_inner(
                 status: StatusCode::BAD_GATEWAY,
                 message: format_cutout_worker_forbidden_error(&host, &detail),
                 category: "cutout_worker_forbidden",
-                hint: "Switch cutout profile to 'CGM Minimal' (~4x smaller) or retry shortly.",
+                hint: "Switch cutout profile to 'CGM Minimal' (~3x smaller than Full) or retry shortly.",
             });
         }
         Err(fail) => return Err(CutoutFetchFailure::from_upstream(fail)),
@@ -4744,6 +4788,7 @@ async fn fetch_single_cutout_inner(
         preset_name
     };
     meta.fields_preset = Some(persisted_preset.to_string());
+    meta.cutout_query = Some(used_query);
     meta.sha256_short = sha256_short;
     if let Some(pt) = hdf5_pt {
         meta.has_stars = Some(pt.has_stars);
@@ -5731,6 +5776,7 @@ mod tests {
             .is_file());
 
         // 5. Repeat POST /api/tng/fetch-cutout WITHOUT any API key -> instant SSD cache hit!
+        // (same preset: since #1628 a cached `standard` no longer satisfies the default, which needs GFM_Metals)
         let resp = router
             .clone()
             .oneshot(
@@ -5742,7 +5788,8 @@ mod tests {
                         serde_json::json!({
                             "sim": "TNG50-1",
                             "snap": 99,
-                            "subhalo_id": 488530
+                            "subhalo_id": 488530,
+                            "fields_preset": "standard"
                         })
                         .to_string(),
                     ))
@@ -6984,10 +7031,16 @@ mod tests {
         assert!(def_q.contains("GFM_Metallicity"));
         assert!(def_q.contains("StarFormationRate"));
         assert!(def_q.contains("NeutralHydrogenAbundance"));
+        assert!(def_q.contains("GFM_Metals"));
         assert!(!def_q.contains("MagneticField"));
-        assert!(!def_q.contains("GFM_Metals"));
 
-        // mhd_metals adds MagneticField, GFM_Metals, and NeutralHydrogenAbundance
+        // Mini-snapshot retry drops exactly the two full-snapshot-only fields
+        assert_eq!(
+            CUTOUT_QUERY_CGM_MINIMAL,
+            format!("{CUTOUT_QUERY_CGM_MINI_SNAPSHOT},NeutralHydrogenAbundance,GFM_Metals")
+        );
+
+        // mhd_metals adds MagneticField
         let (mhd_name, mhd_q) = resolve_cutout_query(Some("mhd_metals")).unwrap();
         assert_eq!(mhd_name, "mhd_metals");
         assert!(mhd_q.contains("MagneticField"));
@@ -7050,7 +7103,7 @@ mod tests {
                         return (StatusCode::FORBIDDEN, "hop0 requires key").into_response();
                     }
                     assert!(
-                        q.get("gas").is_some_and(|g| g.contains("ElectronAbundance") && !g.contains("MagneticField")),
+                        q.get("gas").is_some_and(|g| g.contains("ElectronAbundance") && g.contains("GFM_Metals") && !g.contains("MagneticField")),
                         "Expected cgm_minimal gas fields in cutout query, got: {q:?}"
                     );
                     // Redirect WITHOUT any `?token=` query parameter!
@@ -7287,6 +7340,9 @@ mod tests {
             m.len_stars = len_stars;
             m.has_stars = has_stars;
             m.has_dm = has_dm;
+            m.cutout_query = preset
+                .and_then(|p| resolve_cutout_query(Some(p)).ok())
+                .map(|(_, q)| q.to_string());
             m
         };
 
@@ -7296,9 +7352,9 @@ mod tests {
             //                 cgm_min, gas_only, mhd_met, standard, full
             ("fallback",      [false,   false,    false,   false,    false]),
             ("cgm_minimal",   [true,    false,    false,   false,    false]),
-            ("gas_only",      [true,    true,     false,   false,    false]),
+            ("gas_only",      [false,   true,     false,   false,    false]),
             ("mhd_metals",    [true,    false,    true,    false,    false]),
-            ("standard",      [true,    true,     false,   true,     false]),
+            ("standard",      [false,   true,     false,   true,     false]),
             ("full",          [true,    true,     true,    true,     true]),
         ];
 
@@ -7321,9 +7377,22 @@ mod tests {
         let std_zero_stars = make_meta(Some("standard"), Some(0), Some(false), Some(false));
         assert!(cache_satisfies_preset(hydro, "standard", Some(&std_zero_stars), None));
 
+        // `cgm_minimal` caches from before #1628 (no recorded query) lack GFM_Metals; a mini-snapshot retry does not
+        let mut stale_min = make_meta(Some("cgm_minimal"), Some(500), Some(false), Some(false));
+        stale_min.cutout_query = None;
+        assert!(
+            !cache_satisfies_preset(hydro, "cgm_minimal", Some(&stale_min), None),
+            "Pre-#1628 cgm_minimal cache without GFM_Metals must not satisfy the new default"
+        );
+        stale_min.cutout_query = Some(CUTOUT_QUERY_CGM_MINI_SNAPSHOT.to_string());
+        assert!(cache_satisfies_preset(hydro, "cgm_minimal", Some(&stale_min), None));
+
         // Legacy entries with fields_preset == None
         let legacy_no_dm = make_meta(None, Some(100), Some(true), Some(false));
-        assert!(cache_satisfies_preset(hydro, "cgm_minimal", Some(&legacy_no_dm), None));
+        assert!(
+            !cache_satisfies_preset(hydro, "cgm_minimal", Some(&legacy_no_dm), None),
+            "Legacy non-full cache without GFM_Metals must not satisfy cgm_minimal"
+        );
         assert!(cache_satisfies_preset(hydro, "gas_only", Some(&legacy_no_dm), None));
         assert!(
             !cache_satisfies_preset(hydro, "mhd_metals", Some(&legacy_no_dm), None),
@@ -7333,6 +7402,7 @@ mod tests {
         assert!(!cache_satisfies_preset(hydro, "full", Some(&legacy_no_dm), None));
 
         let legacy_full = make_meta(None, Some(100), Some(true), Some(true));
+        assert!(cache_satisfies_preset(hydro, "cgm_minimal", Some(&legacy_full), None));
         assert!(cache_satisfies_preset(hydro, "mhd_metals", Some(&legacy_full), None));
         assert!(cache_satisfies_preset(hydro, "full", Some(&legacy_full), None));
 
@@ -7504,7 +7574,7 @@ mod tests {
         assert_eq!(r2.meta.fields_preset.as_deref(), Some("cgm_minimal"));
         assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 2);
 
-        // 3. Cached cgm_minimal MUST NOT satisfy gas_only (missing MagneticField, NeutralHydrogenAbundance)
+        // 3. Cached cgm_minimal MUST NOT satisfy gas_only (missing MagneticField)
         let r3 = fetch("TNG50-1", "gas_only").await;
         assert!(!r3.cached, "cgm_minimal cutout must NOT satisfy gas_only");
         assert_eq!(r3.meta.fields_preset.as_deref(), Some("gas_only"));
@@ -7553,6 +7623,93 @@ mod tests {
         let d4 = fetch("TNG50-1-Dark", "full").await;
         assert!(d4.cached);
         assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 8);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn cgm_minimal_retries_without_full_snapshot_fields_on_mini_snapshot_400() {
+        let valid_key = "issue1628_mini_snapshot_key";
+        let queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let q_clone = Arc::clone(&queries);
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(|| async {
+                    Json(serde_json::json!({"id": 7, "len_gas": 100, "len_stars": 10, "len_bhs": 0}))
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let seen = Arc::clone(&q_clone);
+                    async move {
+                        let gas = q.get("gas").cloned().unwrap_or_default();
+                        seen.lock().unwrap().push(gas.clone());
+                        // Live TNG answer for full-snapshot-only fields at a mini snapshot
+                        if gas.contains("GFM_Metals") || gas.contains("NeutralHydrogenAbundance") {
+                            return (StatusCode::BAD_REQUEST, Json(serde_json::json!(["Invalid input."])))
+                                .into_response();
+                        }
+                        let mut payload = b"\x89HDF\r\n\x1a\n\x02________Header__PartType0__".to_vec();
+                        payload.resize(128, b'_');
+                        (StatusCode::OK, payload).into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+        let cache_dir = temp_test_dir("issue1628-mini-snapshot");
+        let app = crate::build_router(AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        ));
+        let fetch = || {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/tng/fetch-cutout")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({"sim": "TNG50-1", "snap": 98, "subhalo_id": 7}).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_slice::<TngFetchCutoutResponse>(
+                    &resp.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+
+        let r1 = fetch().await;
+        assert!(!r1.cached);
+        assert_eq!(r1.fields_preset, "cgm_minimal");
+        assert_eq!(r1.meta.cutout_query.as_deref(), Some(CUTOUT_QUERY_CGM_MINI_SNAPSHOT));
+        {
+            let seen = queries.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one rejected default request, one mini-snapshot retry: {seen:?}");
+            assert_eq!(format!("gas={}", seen[0]), CUTOUT_QUERY_CGM_MINIMAL);
+            assert_eq!(format!("gas={}", seen[1]), CUTOUT_QUERY_CGM_MINI_SNAPSHOT);
+        }
+
+        // The mini-snapshot cutout is the most this snapshot offers, so it is a cache hit
+        let r2 = fetch().await;
+        assert!(r2.cached);
+        assert_eq!(queries.lock().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
