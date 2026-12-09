@@ -1,4 +1,4 @@
-"""CI gate, main-push concurrency and path-filter coverage of .github/workflows/ci.yml."""
+"""CI gate, concurrency and path-filter coverage of .github/workflows/ci.yml."""
 
 from __future__ import annotations
 
@@ -63,11 +63,10 @@ def test_python_job_runs_on_ui_and_tauri_only_changes() -> None:
     assert {"ui", "tauri"} <= set(ci_gate.JOB_FLAGS["python"])
 
 
-def test_main_pushes_do_not_share_a_concurrency_group() -> None:
+def test_fast_ci_concurrency_only_cancels_in_progress_pr_runs() -> None:
+    # Owner's fast-CI design: per-ref group; a newer main push only supersedes the still-pending run.
     conc = _ci()["concurrency"]
-    group = str(conc["group"])
-    assert "github.run_id" in group
-    assert "github.event_name == 'pull_request' && github.ref" in group
+    assert str(conc["group"]) == "ci-${{ github.workflow }}-${{ github.ref }}"
     assert str(conc["cancel-in-progress"]) == "${{ github.event_name == 'pull_request' }}"
 
 
