@@ -227,8 +227,13 @@ pub async fn try_load(
         }
         // A folder without a readable pack (404, 401 for a missing repo, network error) is
         // simply not bricked; only a pack that exists but cannot be read is an error.
-        let Ok(Some(pack)) = load_pack(&base).await else {
-            continue;
+        let pack = match load_pack(&base).await {
+            Ok(Some(p)) => p,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!("bricked pack at {base} unreadable: {e}");
+                continue;
+            }
         };
         let empty = pack.assemble(&BTreeMap::new())?;
         let spec = build_hosted_ray_spec(req, &empty)?;

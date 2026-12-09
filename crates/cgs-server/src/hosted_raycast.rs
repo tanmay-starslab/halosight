@@ -1482,6 +1482,113 @@ mod tests {
         srv.abort();
     }
 
+    /// Mimics Hugging Face's serving of a pack: small files answer 307 to a relative
+    /// `/api/resolve-cache/...` URL, the big file answers 302 to an absolute CDN URL on another
+    /// path, and only the CDN hop honours `Range` (206 + `Content-Range`). The redirects must be
+    /// followed with the `Range` header kept.
+    #[tokio::test]
+    async fn bricked_pack_served_through_hf_style_redirects() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(30_000, 5);
+        snap.meta.format = SimFormat::ArepoTng;
+        snap.meta.name = "bricked_redirects".to_string();
+        let tmp = crate::test_temp::unique_test_dir("cgs-bricked-redirect");
+        let packdir = tmp.join("pack");
+        cgs_core::bricked::write_pack(&snap, &packdir, 1024).unwrap();
+        let mut files: std::collections::HashMap<String, Arc<Vec<u8>>> = Default::default();
+        for f in [cgs_core::bricked::DATA_FILE, cgs_core::bricked::INDEX_FILE, cgs_core::bricked::META_FILE] {
+            files.insert(f.to_string(), Arc::new(std::fs::read(packdir.join(f)).unwrap()));
+        }
+        let files = Arc::new(files);
+        let f2 = Arc::clone(&files);
+        let mock = Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+            let files = Arc::clone(&f2);
+            async move {
+                let path = uri.path().to_string();
+                let loc = |l: String| (StatusCode::TEMPORARY_REDIRECT, [("location", l)]).into_response();
+                if let Some(name) = path.strip_prefix("/datasets/tanmay-starslab/r/resolve/main/p/") {
+                    if name.ends_with(".json") {
+                        return loc(format!("/api/resolve-cache/{name}?etag=%22x%22"));
+                    }
+                    let host = h.get("host").and_then(|v| v.to_str().ok()).unwrap().to_string();
+                    return (StatusCode::FOUND, [("location", format!("http://{host}/cdn/{name}?sig=abc"))]).into_response();
+                }
+                let name = path.strip_prefix("/api/resolve-cache/").or_else(|| path.strip_prefix("/cdn/"));
+                let Some(b) = name.and_then(|n| files.get(n)) else { return StatusCode::NOT_FOUND.into_response() };
+                let Some(r) = h.get("range").and_then(|v| v.to_str().ok()) else {
+                    return (StatusCode::OK, (**b).clone()).into_response();
+                };
+                let (a, e) = r.trim_start_matches("bytes=").split_once('-').unwrap();
+                let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse().unwrap());
+                (StatusCode::PARTIAL_CONTENT, [("content-range", format!("bytes {a}-{e}/{}", b.len()))], b[a..=e].to_vec()).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&prefix);
+        state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(state);
+        let (s, body) = post_json(&app, "/api/hosted/raycast", serde_json::json!({
+            "object_id": "icm-p", "base_url": format!("{prefix}r/resolve/main/p"),
+            "p0": [30.0, -150.0, 5.0], "p1": [30.0, 150.0, 5.0], "ions": ["HI", "OVI"]
+        })).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body["available"], true, "{body}");
+        assert_eq!(body["cache_status"], "BRICKED", "{body}");
+        assert_eq!(body["synthetic"], false);
+        assert!(body["bricked"]["bytes_downloaded"].as_u64().unwrap() > 0, "{body}");
+        srv.abort();
+    }
+
+    /// Bricked columns fetched from real Hugging Face (`CGS_BRICKED_HF_JSON`, a saved response body)
+    /// must equal the same ray through the full bundle (`CGS_BRICKED_FULL`, CGS1 of the same cells).
+    /// `CGS_BRICKED_RAY` = `x0,y0,z0,x1,y1,z1`. Skipped when unset.
+    #[tokio::test]
+    async fn bricked_hf_response_equals_full_bundle() {
+        let (Ok(hf), Ok(full), Ok(ray)) = (
+            std::env::var("CGS_BRICKED_HF_JSON"), std::env::var("CGS_BRICKED_FULL"), std::env::var("CGS_BRICKED_RAY"),
+        ) else {
+            return;
+        };
+        let hf: serde_json::Value = serde_json::from_slice(&std::fs::read(hf).unwrap()).unwrap();
+        let r: Vec<f64> = ray.split(',').map(|v| v.parse().unwrap()).collect();
+        let bytes = Arc::new(std::fs::read(&full).unwrap());
+        let mock = Router::new().fallback(move |uri: axum::http::Uri| {
+            let b = Arc::clone(&bytes);
+            async move {
+                if uri.path().ends_with("/222/gas.cgs1") { (StatusCode::OK, (*b).clone()).into_response() } else { StatusCode::NOT_FOUND.into_response() }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let tmp = crate::test_temp::unique_test_dir("cgs-bricked-hfcmp");
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&prefix);
+        state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(state);
+        let (s, f) = post_json(&app, "/api/hosted/raycast", serde_json::json!({
+            "object_id": "cgm-222", "base_url": format!("{prefix}r/resolve/main/222"),
+            "p0": [r[0], r[1], r[2]], "p1": [r[3], r[4], r[5]], "ions": ["HI", "OVI"]
+        })).await;
+        assert_eq!(s, StatusCode::OK, "{f}");
+        assert_eq!(f["cache_status"], "MISS", "{f}");
+        assert_eq!(hf["cache_status"], "BRICKED");
+        let (a, b) = (f["column_densities_cm2"].as_array().unwrap(), hf["column_densities_cm2"].as_array().unwrap());
+        let mut max_rel = 0.0f64;
+        for (x, y) in a.iter().zip(b) {
+            let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+            max_rel = max_rel.max((x - y).abs() / x.abs().max(1e-300));
+        }
+        eprintln!("COMPARE cells {} vs {}; total_nh {} vs {}; max rel diff of 16 columns {max_rel:e}; identical={}",
+            f["num_cells_intersected"], hf["num_cells_intersected"], f["total_nh_cm2"], hf["total_nh_cm2"], f["column_densities_cm2"] == hf["column_densities_cm2"]);
+        assert_eq!(f["column_densities_cm2"], hf["column_densities_cm2"]);
+        assert_eq!(f["total_nh_cm2"], hf["total_nh_cm2"]);
+        assert_eq!(f["num_cells_intersected"], hf["num_cells_intersected"]);
+        srv.abort();
+    }
+
     /// Real object over HTTP ranges: `CGS_BRICKED_PACK_DIR` (pack folder) and `CGS_BRICKED_FULL`
     /// (the same cells as CGS1). Prints latency and bytes per ray; skipped when unset.
     #[tokio::test]
