@@ -4178,6 +4178,8 @@ def load_parttype0_multifile(
         "cosmology": cosmology,
         "vsys_kms": (0.0, 0.0, 0.0),
         "file_to_local_basis": file_to_local_basis,
+        # Box-frame systemic velocity already subtracted from the cells; not written to CGS1.
+        "v_sys_box_kms": (float(v_sys[0]), float(v_sys[1]), float(v_sys[2])),
     }
     arrays = {
         "x_kpc": np.ascontiguousarray(coords[:, 0], dtype="<f4"),
