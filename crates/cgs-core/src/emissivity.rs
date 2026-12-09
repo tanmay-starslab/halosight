@@ -780,7 +780,8 @@ pub fn evaluate_all_emissivities_at_z_with_model(
                 IonizationModel::Cloudy23Fg20,
             )
             .clamp(0.0, 1.0);
-            let n_e = n_h * (1.16 * (1.0 - f_hi) + 1.0e-4 * f_hi);
+            let f_hii = crate::ionization::hii_fraction_c23(n_h, temp_k, z_sun, redshift_eff);
+            let n_e = n_h * (1.16 * f_hii + 1.0e-4 * f_hi);
             let coord_cie = EmissivityGridCoord::new(log_nh_eff, log_z_eff, log_t_eff);
 
             // Helper: map positive finite emissivity to log10 clamped at EPS_NEGLIGIBLE.
@@ -1973,5 +1974,49 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod oii_emissivity_golden {
+    use super::*;
+
+    /// [O II] 3727+3729 volume emissivity (4 pi j, erg s^-1 cm^-3) pinned to CLOUDY c23.01
+    /// (`grid_c23_fg20.hdf5`, `O  2 3726.03A` + `O  2 3728.81A`; z = 0, [Z] = 0.2), which an
+    /// independent five-level atom reproduces: Kisielius et al. (2009, MNRAS 397, 903)
+    /// Upsilon(T) and Froese Fischer & Tachiev (2004, ADNDT 87, 1) A-values (CLOUDY Stout
+    /// `o_2.coll`, `o_2.tp`), q_ul = 8.629e-6 Upsilon / (g_u sqrt T) (Osterbrock & Ferland 2006,
+    /// eq. 3.20), CLOUDY f(O II) and n_e. That model gives -30.53, -29.90, -29.80, -29.61 at
+    /// T = 10^3.8 and -28.82, -28.72, -28.46 at 10^4 for log n_H = -3, -2, -1, 0 (within 0.03 dex
+    /// of CLOUDY for n_H <= 1). Before #2783 the code returned -32.19 at (log n_H, log T) =
+    /// (-1, 3.8): f(H I) = 0.98 quantizes to 1 in the u8 LUT, so 1 - f(H I) = 0 and n_e fell to
+    /// its 1e-4 n_H floor. Tolerance 0.1 dex (u8 quantization 0.047 dex, quadrilinear LUT).
+    #[test]
+    fn oii_3727_matches_cloudy_c23_in_cool_gas() {
+        let nodes = [
+            (-3.0, 3.8, -30.53),
+            (-2.0, 3.8, -29.89),
+            (-1.0, 3.8, -29.79),
+            (0.0, 3.8, -29.51),
+            (-2.0, 4.0, -28.82),
+            (-1.0, 4.0, -28.71),
+            (0.0, 4.0, -28.38),
+            (-1.0, 5.0, -25.88),
+        ];
+        for (lnh, lt, cloudy) in nodes {
+            let r = evaluate_all_emissivities_at_z_with_model(lnh, lt, 0.2, 1.0, 0.0, crate::ionization::IonizationModel::Cloudy23Fg20);
+            let got = r.lines.iter().find(|l| l.id == "OII_3727").unwrap().log_emissivity;
+            assert!((got - cloudy).abs() < 0.1, "[O II] at {:?}: {got:.2} vs CLOUDY {cloudy:.2}", (lnh, lt));
+        }
+    }
+
+    /// Dense, cool gas keeps a known residual: CLOUDY n_e includes electrons from C, Mg, Si, S, Fe
+    /// (n_e/n_H = 2.6e-4 at log n_H = 3, log T = 3.8) while the code uses an n_H-scaled floor
+    /// (1e-4). CLOUDY -27.03, five-level with the full CLOUDY n_e -27.26, code about -27.6 (#2783).
+    #[test]
+    fn oii_3727_dense_cool_gas_residual_is_bounded() {
+        let r = evaluate_all_emissivities_at_z_with_model(3.0, 3.8, 0.2, 1.0, 0.0, crate::ionization::IonizationModel::Cloudy23Fg20);
+        let got = r.lines.iter().find(|l| l.id == "OII_3727").unwrap().log_emissivity;
+        assert!((got - (-27.03)).abs() < 0.7, "dense cool [O II] {got:.2}");
     }
 }

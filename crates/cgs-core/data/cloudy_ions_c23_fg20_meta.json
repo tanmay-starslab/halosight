@@ -49,7 +49,7 @@
   "extra": {
     "file": "cloudy_ions_extra_c23_fg20.bin",
     "shape": [
-      3,
+      4,
       5,
       56,
       6,
@@ -58,9 +58,10 @@
     "ions": [
       "OII",
       "OIII",
-      "NII"
+      "NII",
+      "HII"
     ],
-    "raw_sha256": "5f890e3583b8ca3a89b55f79969a4dbf74335e4932daf5a1e05e75ac58112f9e"
+    "raw_sha256": "1befb6aad04e9af25e3172c04472b33cd38b6a01a1efa6443add322195289e03"
   },
   "provenance": {
     "cloudy_version": "c23.01",
