@@ -41,7 +41,7 @@ def test_galapy_worker_executes_gxy_upstream_path(monkeypatch: pytest.MonkeyPatc
     fake_galaxy = types.ModuleType("galapy.Galaxy")
 
     class _FakeGXY:
-        def __init__(self, age: float, redshift: float) -> None:
+        def __init__(self, age: float, redshift: float, **_kw: object) -> None:
             self.age = age
             self.redshift = redshift
 
@@ -52,7 +52,7 @@ def test_galapy_worker_executes_gxy_upstream_path(monkeypatch: pytest.MonkeyPatc
             assert obs is True
             return [1000.0 * (i + 1) for i in range(16)]
 
-        def sed(self) -> list[float]:
+        def get_SED(self) -> list[float]:
             return [0.25 * (i + 1) for i in range(16)]
 
     fake_galaxy.GXY = _FakeGXY  # type: ignore[attr-defined]
@@ -60,7 +60,10 @@ def test_galapy_worker_executes_gxy_upstream_path(monkeypatch: pytest.MonkeyPatc
     fake_cosmo = types.ModuleType("galapy.Cosmology")
 
     class _FakeCSM:
-        def luminosity_distance(self, z: float) -> float:
+        def __init__(self, name: str = "Planck18") -> None:
+            pass
+
+        def DL(self, z: float) -> float:
             return 15800.0 + z
 
     fake_cosmo.CSM = _FakeCSM  # type: ignore[attr-defined]
@@ -96,7 +99,10 @@ def test_galapy_worker_falls_back_to_csm_sfh_when_ssp_tables_missing(monkeypatch
     fake_cosmo = types.ModuleType("galapy.Cosmology")
 
     class _FakeCSM:
-        def luminosity_distance(self, z: float) -> float:
+        def __init__(self, name: str = "Planck18") -> None:
+            pass
+
+        def DL(self, z: float) -> float:
             return 10000.0 * z
 
     fake_cosmo.CSM = _FakeCSM  # type: ignore[attr-defined]
