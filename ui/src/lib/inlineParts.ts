@@ -10,13 +10,16 @@ export function setInlineParts(el: HTMLElement, parts: readonly (string | null |
     el.textContent = joinInlineParts(items);
     return;
   }
-  el.replaceChildren(
-    ...items.map((p) => {
-      const span = document.createElement('span');
-      span.textContent = p;
-      return span;
-    }),
-  );
+  // A plain space between spans keeps textContent readable for screen readers and copy;
+  // flex layout drops whitespace-only runs, so only the CSS gap shows.
+  const nodes: Node[] = [];
+  items.forEach((p, i) => {
+    if (i > 0) nodes.push(document.createTextNode(' '));
+    const span = document.createElement('span');
+    span.textContent = p;
+    nodes.push(span);
+  });
+  el.replaceChildren(...nodes);
 }
 
 /** Plain-text form of the same parts for aria-labels, exports and canvas strings. */
