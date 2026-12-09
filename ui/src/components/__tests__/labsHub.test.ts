@@ -7,7 +7,7 @@ import {
   toggleShowExplanationsPreference,
   writeShowExplanationsPreference,
 } from '../../lib/scienceExplainer';
-import { resetBackendsStatusCacheForTests } from '../../lib/backendProvenance';
+import { resetBackendsStatusCacheForTests, setCachedBackendsStatus } from '../../lib/backendProvenance';
 import {
   LAB_FAVORITES_STORAGE_KEY,
   clearLabFavorites,
@@ -549,6 +549,22 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         const first = cards[0].querySelector<HTMLButtonElement>('.labs-hub-provenance-pill')!;
         first.click();
         assert.equal(openedBackendSettings, cards[0].dataset.toolkitId, 'engine label still opens Scientific Backends');
+
+        // Honest provenance: an installed upstream package in auto mode reads "Real upstream", a missing one "Preview".
+        hub.open(); // the label click above closes the hub to open Settings
+        const pkg = (id: string, installed: boolean) => ({
+          id, toolkit_id: id, name: id, category: 'test', kind: 'python', import_name: id, pip_package: id,
+          installed, version: installed ? '23.01' : null, mode: 'auto', install_cmd: `pip install ${id}`,
+        });
+        setCachedBackendsStatus({
+          ok: true, python_version: '3.11.9', python_executable: '/usr/bin/python3', env_type: 'venv', env_name: 'test',
+          total_packages: 2, installed_packages: 1, modes: {}, packages: [pkg('cloudy', true), pkg('prospector', false)],
+        } as unknown as Parameters<typeof setCachedBackendsStatus>[0]);
+        const engineText = (id: string) =>
+          hub.el.querySelector(`.labs-hub-toolkit-card[data-toolkit-id="${id}"] .labs-hub-provenance-pill`)?.textContent?.trim();
+        assert.equal(engineText('cloudy'), 'Real upstream');
+        assert.equal(engineText('prospector'), 'Preview');
+        resetBackendsStatusCacheForTests();
 
         // Upstream code names stay searchable after the bridge badge is gone.
         hub.open();

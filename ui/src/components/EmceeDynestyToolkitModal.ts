@@ -510,7 +510,7 @@ export class EmceeDynestyToolkitModal {
         <div class="modal-title-group">
           <span class="modal-icon">${iconSvg('scatter', 18)}</span>
           <div>
-            <h2>emcee / dynesty Bayesian</h2>
+            <h2>emcee / dynesty Bayesian Sampling</h2>
             <p class="modal-subtitle">Affine-invariant ensemble MCMC and dynamic nested sampling evidence</p>
           </div>
         </div>

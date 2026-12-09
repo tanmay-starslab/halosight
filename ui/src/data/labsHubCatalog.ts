@@ -465,7 +465,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'agama',
     actionKey: 'onOpenAgamaToolkit',
-    title: 'Agama Action-Angle Galaxy',
+    title: 'Agama Action-Angle Dynamics',
     description: 'Staeckel-fudge actions (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J), self-consistent bulge+disk+halo models, and mock stars.',
     category: 'galaxy-ism',
     icon: 'compare',
@@ -638,7 +638,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'bagpipes-toolkit',
     actionKey: 'onOpenBagpipesToolkit',
-    title: 'Bagpipes Galaxy',
+    title: 'Bagpipes SED Fitting',
     description: 'Model spectro-photometric SEDs, SFHs, dust, and export run_bagpipes.py.',
     category: 'galaxy-ism',
     icon: 'jwst-prism',
@@ -737,7 +737,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'emcee-dynesty-toolkit',
     actionKey: 'onOpenEmceeDynestyToolkit',
-    title: 'emcee / dynesty Bayesian',
+    title: 'emcee / dynesty Bayesian Sampling',
     description: 'Affine-invariant ensemble MCMC, dynamic nested sampling log-evidence, and corner posteriors.',
     category: 'data-compute',
     icon: 'scatter',
@@ -764,7 +764,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'time-series',
     actionKey: 'onOpenTimeSeries',
-    title: 'Time-Series',
+    title: 'Halo Time Series',
     description: 'Scrub halo evolution across snapshots and star-formation bursts.',
     category: 'galaxy-ism',
     icon: 'timeseries',
@@ -928,7 +928,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'xspec-toolkit',
     actionKey: 'onOpenXspecToolkit',
-    title: 'XSPEC / Sherpa Spectral',
+    title: 'XSPEC / Sherpa Spectral Fitting',
     description: 'Fit 0.3-10 keV X-ray spectra with phabs, apec, powerlaw, and diskbb.',
     category: 'high-energy',
     icon: 'explainer',

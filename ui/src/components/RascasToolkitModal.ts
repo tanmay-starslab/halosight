@@ -821,7 +821,7 @@ export class RascasToolkitModal {
           </div>
           <div class="rascas-tk-header-actions">
             <span class="rascas-tk-badge" data-role="bridge-badge" data-tooltip="Built-in Rust Analytical Preview readiness and optional local RASCAS/COLT bridge">Analytical Preview</span>
-            <button type="button" class="rascas-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open RASCAS/COLT Studio in a detached window">Pop Out</button>
+            <button type="button" class="rascas-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open RASCAS/COLT in a detached window">Pop Out</button>
             <button type="button" class="rascas-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close RASCAS/COLT" data-tooltip="Close modal (Esc)">Close</button>
           </div>
         </div>

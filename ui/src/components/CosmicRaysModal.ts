@@ -801,9 +801,9 @@ export class CosmicRaysModal {
               class="icon-btn"
               data-action="close"
               data-cursor="pointer"
-              aria-label="Close Cosmic Ray"
+              aria-label="Close Cosmic Ray Transport"
               data-tip-title="Close"
-              data-tip="Close the Cosmic Ray Transport (Esc)."
+              data-tip="Close Cosmic Ray Transport (Esc)."
             >${iconSvg('close', 14)}</button>
           </div>
         </div>

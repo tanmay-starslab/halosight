@@ -855,7 +855,7 @@ export class AgamaToolkitModal {
           <div class="hs-agama-title-wrap">
             ${iconSvg}
             <div>
-              <h2 class="hs-agama-title">Agama Action-Angle Galaxy</h2>
+              <h2 class="hs-agama-title">Agama Action-Angle Dynamics</h2>
               <p class="hs-agama-subtitle">Staeckel-fudge actions (Jᵣ, Jz, Jφ) | DoublePowerLaw &amp; QuasiIsothermal f(J) | Self-consistent bulge + disk + halo</p>
             </div>
           </div>
