@@ -61,7 +61,7 @@ describe('CigaleToolkitModal presets, formatting, and registration', () => {
     const modalSrc = src('components/CigaleToolkitModal.ts');
     assert.match(modalSrc, /role="dialog"/);
     assert.match(modalSrc, /aria-modal="true"/);
-    assert.match(modalSrc, /aria-label="CIGALE UV-to-Radio Energy-Balance SED Studio"/);
+    assert.match(modalSrc, /aria-label="CIGALE UV-to-Radio Energy-Balance SED"/);
     assert.match(modalSrc, /\/api\/toolkits\/cigale\/run/);
     assert.match(modalSrc, /\/api\/toolkits\/cigale\/status/);
     assert.match(modalSrc, /new AbortController\(\)/);

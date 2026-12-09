@@ -404,7 +404,7 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
       document.body.appendChild(hub.el);
 
       try {
-        const studioLabel = studio.el.querySelector('[data-action="toggle-starred-filter"] span:not(.cgs-starred-count)');
+        const studioLabel = studio.el.querySelector('[data-action="toggle-starred-filter"] span');
         assert.equal(studioLabel?.textContent?.trim(), 'Starred Labs');
 
         const labKey = favoriteKeyForLab(LABS_HUB_CATALOG[0].id);
@@ -424,8 +424,9 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
         assert.equal(favs.has(labKey), true);
         assert.equal(favs.has(tkKey), true);
 
-        const studioCount = studio.el.querySelector('[data-slot="studio-starred-count"]')?.textContent;
-        const hubCount = hub.el.querySelector('[data-slot="starred-count"]')?.textContent;
+        // Starred totals live in the filter tooltips (owner rule: no count badges).
+        const studioCount = starredInTooltip(studio.el);
+        const hubCount = starredInTooltip(hub.el);
         assert.equal(studioCount, '2', 'StudioWorkspace and LabsHubModal share canonical toolkit favorite keys');
         assert.equal(hubCount, '2', 'LabsHubModal counts starred labs + toolkits without double-counting');
       } finally {
@@ -437,6 +438,11 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
     });
   });
 });
+
+function starredInTooltip(root: HTMLElement): string | undefined {
+  const tip = root.querySelector<HTMLElement>('[data-action="toggle-starred-filter"]')?.dataset.tooltip ?? '';
+  return /\((\d+) starred/.exec(tip)?.[1];
+}
 
 function createStubActions(overrides: Partial<LabsHubActions> = {}): LabsHubActions {
   const actions: Record<string, () => void> = {};
@@ -474,8 +480,7 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         assert.ok(tkStarBtn, 'Dual-Engine Toolkits card star button for cloudy must exist');
         tkStarBtn.click();
 
-        const starredCountEl = hub.el.querySelector<HTMLElement>('[data-slot="starred-count"]')!;
-        assert.equal(starredCountEl.textContent, '1', 'starred-count must not double-count toolkit + catalog');
+        assert.equal(starredInTooltip(hub.el), '1', 'starred total must not double-count toolkit + catalog');
 
         const catalogStarBtn = hub.el.querySelector<HTMLButtonElement>(
           '[data-slot="grid"] [data-lab-id="cloudy-toolkit"] [data-action="toggle-star"]',
@@ -484,8 +489,7 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         assert.equal(catalogStarBtn.getAttribute('aria-pressed'), 'true');
         assert.equal(catalogStarBtn.dataset.favoriteId, 'toolkit:cloudy');
 
-        const studioStarredCount = studio.el.querySelector<HTMLElement>('[data-slot="studio-starred-count"]')!;
-        assert.equal(studioStarredCount.textContent, '1');
+        assert.equal(starredInTooltip(studio.el), '1');
         const studioCardStar = studio.el.querySelector<HTMLButtonElement>(
           '[data-lab-id="cloudy-toolkit"] [data-action="toggle-star"]',
         );
@@ -501,13 +505,59 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
 
         // Unstar from StudioWorkspace and confirm LabsHubModal updates immediately
         studioCardStar!.click();
-        assert.equal(starredCountEl.textContent, '0');
+        assert.equal(starredInTooltip(hub.el), '0');
         assert.equal(countEl.textContent, '0 starred');
       } finally {
         hub.destroy();
         studio.destroy();
         clearLabFavorites();
         resetLabFavoritesCacheForTests();
+      }
+    });
+  });
+
+  it('renders a calm hub: one neutral engine label per toolkit, no count badges or coloured pills', async () => {
+    await withDom(async ({ window, document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+      let openedBackendSettings: string | undefined;
+      const hub = new LabsHubModal({
+        ...createStubActions(),
+        onOpenBackendSettings: (id) => {
+          openedBackendSettings = id;
+        },
+      });
+      document.body.appendChild(hub.el);
+      try {
+        hub.open();
+        const win = hub.el.querySelector<HTMLElement>('.labs-hub-window')!;
+        for (const sel of ['.labs-hub-tab-count', '.cgs-starred-count', '.labs-hub-toolkit-badge', '.cgs-cat-pill']) {
+          assert.equal(win.querySelectorAll(sel).length, 0, `${sel} must not render`);
+        }
+        const toolkitsBtn = win.querySelector<HTMLButtonElement>('[data-action="toggle-toolkits-filter"]')!;
+        assert.equal(toolkitsBtn.textContent?.trim(), 'Toolkits');
+        assert.doesNotMatch(win.textContent ?? '', /Instant|Dual-Engine|First 60 Seconds|Native Upstream|Built-in Preview/);
+
+        const cards = win.querySelectorAll<HTMLElement>('.labs-hub-toolkit-card');
+        assert.ok(cards.length > 0);
+        for (const card of cards) {
+          const labels = card.querySelectorAll<HTMLButtonElement>('.labs-hub-provenance-pill');
+          assert.equal(labels.length, 1, 'exactly one engine label per toolkit card');
+          assert.match(labels[0].textContent ?? '', /^(Real upstream|Preview)$/);
+        }
+        const first = cards[0].querySelector<HTMLButtonElement>('.labs-hub-provenance-pill')!;
+        first.click();
+        assert.equal(openedBackendSettings, cards[0].dataset.toolkitId, 'engine label still opens Scientific Backends');
+
+        // Upstream code names stay searchable after the bridge badge is gone.
+        hub.open();
+        const search = hub.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
+        search.value = 'FSPS';
+        search.dispatchEvent(new window.Event('input') as unknown as Event);
+        assert.ok(hub.el.querySelector('[data-slot="toolkits-grid"] [data-toolkit-id="prospector"]'));
+      } finally {
+        hub.destroy();
       }
     });
   });

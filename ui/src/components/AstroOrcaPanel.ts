@@ -1214,7 +1214,7 @@ export class AstroOrcaPanel {
 
     const handle = this.windowManager.openWindow({
       id: FLOATING_DAG_WINDOW_ID,
-      title: 'Visual Science DAG Studio',
+      title: 'Visual Science DAG',
       badge: 'Astro-Orca',
       content: host,
       width: 920,
@@ -1887,7 +1887,7 @@ export class AstroOrcaPanel {
     titleWrap.className = 'astro-orca-dag-header-left';
 
     const h4 = document.createElement('h4');
-    h4.textContent = 'Visual Science DAG Studio';
+    h4.textContent = 'Visual Science DAG';
     const badge = document.createElement('span');
     badge.className = 'astro-orca-pill is-neutral';
     badge.textContent = `${this.templates.length} Starter Pipelines`;
@@ -1915,7 +1915,7 @@ export class AstroOrcaPanel {
       const dockBtn = document.createElement('button');
       dockBtn.type = 'button';
       dockBtn.className = 'agent-ws-btn';
-      dockBtn.textContent = 'Dock Studio';
+      dockBtn.textContent = 'Dock';
       dockBtn.setAttribute('data-orca-dock-studio', '');
       dockBtn.setAttribute(
         'data-tooltip',
@@ -1929,7 +1929,7 @@ export class AstroOrcaPanel {
       const floatBtn = document.createElement('button');
       floatBtn.type = 'button';
       floatBtn.className = 'agent-ws-btn astro-orca-float-btn';
-      floatBtn.textContent = 'Float DAG Studio';
+      floatBtn.textContent = 'Float DAG';
       floatBtn.setAttribute('data-orca-float-studio', '');
       floatBtn.setAttribute(
         'data-tooltip',

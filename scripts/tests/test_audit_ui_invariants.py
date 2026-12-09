@@ -34,6 +34,7 @@ BAD = {
         '<button type="button" class="x-close" title="Close (Esc)">x</button>\n'
         "this.closeBtnEl.title = 'Close (Esc)';\n"
         "el.setAttribute('title', label);\n"
+        "const engine = 'Instant Rust Engine';\n"
         "els[i].title = label;\n"
         "(btn as HTMLElement).title = label;\n"
         "el['title'] = label;\n"
@@ -80,6 +81,7 @@ CHECKS = [
     audit.check_hex_text_contrast,
     audit.check_no_middle_dots,
     audit.check_no_raw_title,
+    audit.check_plain_names,
 ]
 
 
@@ -108,6 +110,66 @@ def test_target_size_flags_css_embedded_and_inline(tmp_path: Path) -> None:
 def test_raw_title_flags_attribute_property_and_setattribute(tmp_path: Path) -> None:
     _, violations = audit.check_no_raw_title(_tree(tmp_path, BAD))
     assert len(violations) == 7, violations
+
+
+def test_count_badges_flag_tab_counts_and_button_counts(tmp_path: Path) -> None:
+    bad = {
+        "ui/src/components/H.ts": (
+            '<span class="labs-hub-tab-count">${count}</span>\n'
+            '<span class="cgs-starred-count" data-slot="starred-count">0</span>\n'
+            "<button type=\"button\">Toolkits (${getToolkitRegistry().length})</button>\n"
+            "this.toolkitsFilterBtn.textContent = `Toolkits (${total})`;\n"
+        )
+    }
+    _, violations = audit.check_no_count_badges(_tree(tmp_path, bad))
+    assert len(violations) == 4, violations
+
+
+def test_count_badges_allow_hidden_status_and_non_count_buttons(tmp_path: Path) -> None:
+    good = {
+        "ui/src/components/H.ts": (
+            '<span class="sb-activity-count" data-slot="activity-count" hidden>0</span>\n'
+            '<button type="button">Upload Data (${escapeHtml(this.cfg.uploadHint)})</button>\n'
+            "btn.dataset.tooltip = `Show only toolkits (${total})`;\n"
+        )
+    }
+    assert audit.check_no_count_badges(_tree(tmp_path, good))[1] == []
+
+
+def test_plain_names_flags_buzzwords_and_studio_titles(tmp_path: Path) -> None:
+    bad = {
+        "ui/src/components/P.ts": (
+            "const a = 'Instant Rust SPS Engine';\n"
+            'const k = `<div class="sl-kicker">Flagship Telescopes</div>`;\n'
+            "const b = `<span>Pro Looks</span>`;\n"
+            "const c = '1 zero-friction AI provider ready';\n"
+            "const d = 'Turbo mode';\n"
+            'const h = `<h2 class="cloudy-tk-title">CLOUDY Photoionization &amp; Cooling Studio</h2>`;\n'
+            "const m = `<h2>${formatMathHtml('AGN Scaling Studio')}</h2>`;\n"
+            "title: 'Prospector SED Studio',\n"
+            "label: 'Adaptive LOD Studio (SVO)',\n"
+        )
+    }
+    _, violations = audit.check_plain_names(_tree(tmp_path, bad))
+    assert len(violations) == 9, violations
+
+
+def test_plain_names_allows_owner_words_and_identifiers(tmp_path: Path) -> None:
+    good = {
+        "ui/src/components/P.ts": (
+            "export type FlagshipToolkitId = 'prospector';\n"
+            "// Pro-Studio comment: Instant Rust\n"
+            "const tab = 'Studio';\n"
+            "const h = '<h1>Studio Workspace</h1>';\n"
+            "const r = 'Open Render Studio';\n"
+            "const f = '600 11px -apple-system, \"SF Pro Text\", sans-serif';\n"
+            "const cmap = { id: 'turbo', label: 'Turbo' };\n"
+            "const btn = 'Instantiate Pipeline';\n"
+            "const x = `<!-- 5.0 Zero-Friction Authentication -->`;\n"
+        ),
+        "ui/src/components/__tests__/p.test.ts": "expect(t).toBe('CLOUDY Studio');\n",
+    }
+    assert audit.check_plain_names(_tree(tmp_path, good))[1] == []
 
 
 def test_contrast_ratio_matches_wcag_reference() -> None:

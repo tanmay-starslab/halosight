@@ -760,7 +760,7 @@ export class DspsToolkitModal {
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-hidden', 'true');
-    overlay.setAttribute('aria-label', 'DSPS Diffstar Differentiable SPS Studio');
+    overlay.setAttribute('aria-label', 'DSPS Diffstar Differentiable SPS');
 
     const iconSvg = getToolkitGlassIcon('dsps', 30);
     overlay.innerHTML = `
@@ -769,7 +769,7 @@ export class DspsToolkitModal {
           <div class="dsps-title-wrap">
             ${iconSvg}
             <div>
-              <h2 class="dsps-title">DSPS / Diffstar Differentiable SPS Studio</h2>
+              <h2 class="dsps-title">DSPS / Diffstar Differentiable SPS</h2>
               <p class="dsps-subtitle">Native analytical preview: Diffstar SFH(t), two-blackbody SSP convolution, Calzetti / Charlot-Fall dust, AB photometry, and analytic gradients</p>
             </div>
           </div>

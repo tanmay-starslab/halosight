@@ -660,12 +660,12 @@ export class CigaleToolkitModal {
       document.head.appendChild(style);
     }
     this.el.innerHTML = `
-      <div class="cigale-card" role="dialog" aria-modal="true" aria-label="CIGALE UV-to-Radio Energy-Balance SED Studio" tabindex="-1">
+      <div class="cigale-card" role="dialog" aria-modal="true" aria-label="CIGALE UV-to-Radio Energy-Balance SED" tabindex="-1">
         <header class="cigale-header">
           <div class="cigale-title-group">
             <span class="cigale-icon">${iconSvg('jwst-prism')}</span>
             <div>
-              <h2>CIGALE UV-to-Radio SED Studio</h2>
+              <h2>CIGALE UV-to-Radio SED</h2>
               <span class="cigale-subtitle">Boquien et al. (2019), Yang et al. (2022) — 0.1 μm to 1 m Energy Balance</span>
             </div>
           </div>
@@ -677,7 +677,7 @@ export class CigaleToolkitModal {
             <button type="button" class="cigale-btn" data-action="export-json" data-cursor="pointer">Export JSON</button>
             <button type="button" class="cigale-btn" data-action="export-csv" data-cursor="pointer">Export CSV</button>
             <button type="button" class="cigale-btn" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
-            <button type="button" class="cigale-close" data-action="close" data-cursor="pointer" aria-label="Close CIGALE Studio">&times;</button>
+            <button type="button" class="cigale-close" data-action="close" data-cursor="pointer" aria-label="Close CIGALE">&times;</button>
           </div>
         </header>
 

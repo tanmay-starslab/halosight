@@ -814,14 +814,14 @@ export class RascasToolkitModal {
           <div class="rascas-tk-title-wrap">
             <div>${iconHtml}</div>
             <div>
-              <h2 class="rascas-tk-title" id="rascas-tk-title">RASCAS / COLT Resonant-Line MCRT &amp; Mock IFU Studio</h2>
+              <h2 class="rascas-tk-title" id="rascas-tk-title">RASCAS / COLT Resonant-Line MCRT &amp; Mock IFU</h2>
               <p class="rascas-tk-subtitle">Michel-Dansac+20 / Smith+15 CGM emission halos and mock VLT/MUSE &amp; Keck/KCWI 3D cubes</p>
             </div>
           </div>
           <div class="rascas-tk-header-actions">
             <span class="rascas-tk-badge" data-role="bridge-badge" data-tooltip="Built-in Rust Analytical Preview readiness and optional local RASCAS/COLT bridge">Analytical Preview</span>
             <button type="button" class="rascas-tk-btn" data-action="popout" data-tooltip="Open RASCAS/COLT Studio in a detached window">Pop Out</button>
-            <button type="button" class="rascas-tk-btn" data-action="close" aria-label="Close RASCAS/COLT Studio" data-tooltip="Close modal (Esc)">Close</button>
+            <button type="button" class="rascas-tk-btn" data-action="close" aria-label="Close RASCAS/COLT" data-tooltip="Close modal (Esc)">Close</button>
           </div>
         </div>
         <div class="rascas-tk-body">
@@ -1036,7 +1036,7 @@ export class RascasToolkitModal {
       this.realBridge?.destroy();
       this.realBridge = createRealDataBridgeBar({
         toolkit: 'rascas',
-        toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
+        toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
         upstreamLabel: 'RASCAS / COLT',
         envGroup: null,
         externalInstallHint: 'External binaries: RASCAS (Fortran/MPI) or COLT (C++/MPI)',
@@ -1091,7 +1091,7 @@ export class RascasToolkitModal {
           if (!this.result) return null;
           return {
             toolkit: 'rascas',
-            toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
+            toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
             provenance: this.realBridge!.getProvenance(),
             envGroup: null,
             params: { ...this.req },

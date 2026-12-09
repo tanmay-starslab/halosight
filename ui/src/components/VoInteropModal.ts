@@ -780,7 +780,7 @@ export class VoInteropModal {
               <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="session" data-cursor="pointer">Session Bundle (.cgs.json)</button>
               <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="bibtex" data-cursor="pointer">Auto-BibTeX &amp; Methods</button>
             </div>
-            <button type="button" class="icon-btn" data-vo-close data-cursor="pointer" aria-label="Close Virtual Observatory Studio" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn" data-vo-close data-cursor="pointer" aria-label="Close Virtual Observatory" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

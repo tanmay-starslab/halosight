@@ -790,10 +790,10 @@ export class RamsesToolkitModal {
   private mount(): void {
     const backdrop = this.el as HTMLDivElement;
     backdrop.innerHTML = `
-      <div class="ramses-dialog" role="dialog" aria-modal="true" aria-label="RAMSES / Pymses AMR Octree Hydrodynamics Studio">
+      <div class="ramses-dialog" role="dialog" aria-modal="true" aria-label="RAMSES / Pymses AMR Octree Hydrodynamics">
         <header class="ramses-header">
           <div class="ramses-title-wrap">
-            <h2 class="ramses-title">${iconSvg('sliders')} RAMSES / Pymses AMR Octree Studio</h2>
+            <h2 class="ramses-title">${iconSvg('sliders')} RAMSES / Pymses AMR Octree</h2>
             <p class="ramses-sub">Adaptive octree refinement, Truelove Jeans floor, and RT/MHD turbulent star formation (Teyssier 2002)</p>
           </div>
           <div class="ramses-header-actions">
@@ -802,7 +802,7 @@ export class RamsesToolkitModal {
             <button type="button" class="ramses-btn" data-action="run-upstream" data-cursor="pointer" style="display:none;" data-tooltip="Verify local pymses / osyris / yt upstream reader readiness">Run Upstream</button>
             <button type="button" class="ramses-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Export AMR octree levels as CSV">Export CSV</button>
             <button type="button" class="ramses-btn" data-action="export-json" data-cursor="pointer" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
-            <button type="button" class="ramses-close" data-action="close" data-cursor="pointer" aria-label="Close RAMSES Studio">&times;</button>
+            <button type="button" class="ramses-close" data-action="close" data-cursor="pointer" aria-label="Close RAMSES">&times;</button>
           </div>
         </header>
 

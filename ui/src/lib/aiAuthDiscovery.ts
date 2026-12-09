@@ -338,8 +338,8 @@ export function buildAiAuthDiscoverySummary(
   } else if (readyCount > 0) {
     headline =
       readyCount === 1
-        ? '1 zero-friction AI provider ready'
-        : `${readyCount} zero-friction AI providers ready`;
+        ? '1 AI provider ready'
+        : `${readyCount} AI providers ready`;
     const parts: string[] = [];
     if (oauthStatus.connected) parts.push(`OpenRouter: ${oauthStatus.label}`);
     if (envReadyProviders.length > 0) {
@@ -366,7 +366,7 @@ export function buildAiAuthDiscoverySummary(
     headline = 'Provider discovery not run yet';
     subline = 'Click Detect Local Providers or sign in with OpenRouter OAuth PKCE to connect without raw API keys.';
   } else {
-    headline = 'No ready zero-friction credentials detected';
+    headline = 'No ready AI credentials detected';
     subline =
       'Sign in with OpenRouter OAuth PKCE, start local Ollama or vLLM, or configure a server env key.';
   }
@@ -441,7 +441,7 @@ export function renderDetectedAuthSummaryHtml(summary: AiAuthDiscoverySummary): 
 
   const listSectionHtml =
     summary.candidates.length > 0
-      ? `<div class="settings-auth-discovery-list" role="list" aria-label="Ready zero-friction AI providers">
+      ? `<div class="settings-auth-discovery-list" role="list" aria-label="Ready AI providers">
         ${summary.candidates
           .map((cand) => {
             const statusPillClass = cand.ready ? 'is-on' : 'is-off';

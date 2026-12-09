@@ -751,7 +751,7 @@ const TAB_DEFS: ReadonlyArray<{ id: RenderStudioTabId; label: string; tip: strin
   {
     id: 'presets',
     label: 'Presets',
-    tip: 'Pro visual presets and starred custom 3D look bookmarks',
+    tip: 'Visual presets and starred custom 3D look bookmarks',
     iconName: 'ctrl-presets',
   },
 ];
@@ -3835,7 +3835,7 @@ export class RenderStudioPanel {
 
     const proSec = document.createElement('div');
     proSec.className = 'cgs-rs-section';
-    proSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Pro Looks</span></div>';
+    proSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Looks</span></div>';
     for (const preset of PRO_LOOK_PRESETS) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -3926,7 +3926,7 @@ export class RenderStudioPanel {
     pngBtn.className = 'cgs-rs-chip-btn';
     pngBtn.setAttribute('data-rs-export-png', '');
     pngBtn.setAttribute('data-cursor', 'pointer');
-    pngBtn.setAttribute('data-tooltip', 'Publication figure at 300 or 450 DPI in Export Studio');
+    pngBtn.setAttribute('data-tooltip', 'Publication figure at 300 or 450 DPI in Export');
     pngBtn.innerHTML = `${renderControlGlassIcon('export-png', 20)}<span>Figure PNG</span>`;
     pngBtn.addEventListener('click', () => {
       window.dispatchEvent(new CustomEvent('cgs:open-export-studio', { detail: { mode: 'figure' } }));

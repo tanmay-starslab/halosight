@@ -1153,12 +1153,12 @@ export class LinetoolsToolkitModal {
     const singleTransition = this.request.transitions.length <= 1;
 
     this.el.innerHTML = `
-      <div class="lt-tk-dialog" role="dialog" aria-modal="true" aria-label="linetools UV and Optical CGM Absorption Line Studio">
+      <div class="lt-tk-dialog" role="dialog" aria-modal="true" aria-label="linetools UV and Optical CGM Absorption Line">
         <header class="lt-tk-header">
           <div class="lt-tk-title-wrap">
             ${iconSvg}
             <div>
-              <h2 class="lt-tk-title">linetools CGM Absorption Line Studio</h2>
+              <h2 class="lt-tk-title">linetools CGM Absorption Line</h2>
               <p class="lt-tk-subtitle">Morton 2003 / Cashman+17 Atomic Catalog, Velocity Slicing, AODM N<sub>a</sub>(v) &amp; Multi-Ion AbsSystem</p>
             </div>
           </div>

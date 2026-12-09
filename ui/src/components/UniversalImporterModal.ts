@@ -449,7 +449,7 @@ export class UniversalImporterModal {
     this.loadingSnapshot = false;
     if (this.loadBtnEl) {
       this.loadBtnEl.disabled = !this.hasValidReportForActiveSource();
-      this.loadBtnEl.textContent = 'Load into 3D Studio';
+      this.loadBtnEl.textContent = 'Load into 3D';
     }
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
@@ -467,7 +467,7 @@ export class UniversalImporterModal {
             <span class="uimp-icon">${iconSvg('folder-layers', 16)}</span>
             <div>
               <h2 id="uimp-title" class="uimp-title">Universal Multi-Code Simulation Importer</h2>
-              <p class="uimp-subtitle">Pure-Rust format fingerprinting, unit conversion &amp; live schema mapping into 3D Studio</p>
+              <p class="uimp-subtitle">Pure-Rust format fingerprinting, unit conversion &amp; live schema mapping into 3D</p>
             </div>
           </div>
           <div class="uimp-header-right">
@@ -642,7 +642,7 @@ export class UniversalImporterModal {
           <div class="uimp-footer-actions">
             <button type="button" class="uimp-btn uimp-btn-secondary" data-action="export-columnar" data-tooltip="Export active loaded snapshot as CGSARROW Arrow IPC stream">Export Arrow IPC</button>
             <button type="button" class="uimp-btn uimp-btn-secondary" data-action="reset-map">Reset Auto-Map</button>
-            <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D Studio</button>
+            <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D</button>
           </div>
         </div>
       </div>
@@ -1399,7 +1399,7 @@ export class UniversalImporterModal {
 
       uisfx.play('select');
       this.callbacks.onNotify?.(
-        `Loaded ${obj.name} into 3D Studio`,
+        `Loaded ${obj.name} into 3D`,
         `${obj.cells.toLocaleString()} cells | ${loaded.diagnostics.format_label} | KD-tree ${loaded.kdtree_build_ms.toFixed(1)} ms`,
       );
       this.close({ silent: true });
@@ -1411,7 +1411,7 @@ export class UniversalImporterModal {
         if (this.loadAbortCtrl === ctrl) this.loadAbortCtrl = null;
         this.loadingSnapshot = false;
         this.loadBtnEl.disabled = !this.hasValidReportForActiveSource() || this.busy;
-        this.loadBtnEl.textContent = 'Load into 3D Studio';
+        this.loadBtnEl.textContent = 'Load into 3D';
       }
     }
   }

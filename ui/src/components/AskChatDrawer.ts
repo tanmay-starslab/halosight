@@ -1001,7 +1001,7 @@ function describeToolAction(name: string, input: Record<string, unknown>): strin
         ifu: '3D FITS IFU Viewer',
         shocks_cavities: 'Shocks & AGN Cavities Lab',
         radio: 'Radio / HI 21cm Observatory',
-        timeseries: 'Time-Series Evolution Studio',
+        timeseries: 'Time-Series Evolution',
         composer: 'Publication Figure Composer',
         lensing: 'Gravitational Lensing & Infall Lab',
         voigt_lab: 'Interactive Voigt Lab',
@@ -2521,7 +2521,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         {
           label: 'Five Dust Radiative-Transfer Laws',
           detail:
-            'Supports SKIRT (THEMIS + Henyey-Greenstein forward scattering), Temet MW (Cardelli+89), Calzetti+00 starburst, Milky Way (CCM89), and FIRE Studio (Pei+92) extinction vectors.',
+            'Supports SKIRT (THEMIS + Henyey-Greenstein forward scattering), Temet MW (Cardelli+89), Calzetti+00 starburst, Milky Way (CCM89), and FIRE (Pei+92) extinction vectors.',
         },
         {
           label: 'CLOUDY c17.03 3D Surface Brightness Emission',

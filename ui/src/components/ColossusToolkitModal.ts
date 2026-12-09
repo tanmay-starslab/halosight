@@ -661,7 +661,7 @@ export class ColossusToolkitModal {
         <header class="colossus-tk-header">
           <div class="colossus-tk-header-left">
             <span aria-hidden="true">${iconSvg('scatter', 14)}</span>
-            <h2 class="colossus-tk-title" id="colossus-tk-heading">COLOSSUS Cosmology, Concentration &amp; Splashback Studio</h2>
+            <h2 class="colossus-tk-title" id="colossus-tk-heading">COLOSSUS Cosmology, Concentration &amp; Splashback</h2>
             <span class="colossus-tk-badge" data-slot="engine" role="status" aria-live="polite">Analytical Preview</span>
             <span class="colossus-tk-val" data-slot="run-status" role="status" aria-live="polite" style="display:none;color:#f87171;"></span>
             <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="install-env" style="display:none;">Install Managed Env (cgm)</button>
@@ -681,8 +681,8 @@ export class ColossusToolkitModal {
             <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="export-json">Export JSON</button>
             <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="export-csv">Export CSV</button>
             <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="copy-bib">Copy BibTeX</button>
-            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="popout" aria-label="Pop out COLOSSUS Studio">Pop Out</button>
-            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="close" aria-label="Close COLOSSUS Studio">Close</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="popout" aria-label="Pop out COLOSSUS">Pop Out</button>
+            <button type="button" class="colossus-tk-btn" data-cursor="pointer" data-action="close" aria-label="Close COLOSSUS">Close</button>
           </div>
         </header>
         <div class="colossus-tk-body">

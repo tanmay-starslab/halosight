@@ -95,7 +95,7 @@ const FALLBACK_SIMULATIONS: TngSimulationInfo[] = [
     m_dm_msun: 7.5e6,
     is_dark: false,
     scale: 'CGM',
-    description: 'Flagship 110.7 Mpc galaxy population box',
+    description: '110.7 Mpc galaxy population box',
   },
   {
     name: 'TNG300-1',

@@ -430,11 +430,11 @@ export class GwSmbhModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="gw-card" role="dialog" aria-modal="true" aria-label="Gravitational-Wave SMBH Binary Merger and Multi-Messenger Host-Galaxy Studio" tabindex="-1">
+      <div class="gw-card" role="dialog" aria-modal="true" aria-label="Gravitational-Wave SMBH Binary Merger and Multi-Messenger Host-Galaxy" tabindex="-1">
         <header class="gw-header">
           <div class="gw-header-left">
             <span class="gw-header-icon" aria-hidden="true">${iconSvg('shockwave', 14)}</span>
-            <h2 class="gw-title">${formatMathHtml('GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio')}</h2>
+            <h2 class="gw-title">${formatMathHtml('GW SMBH Binary Merger & Multi-Messenger Host-Galaxy')}</h2>
             <span class="gw-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="gw-header-controls">
@@ -451,7 +451,7 @@ export class GwSmbhModal {
             <button type="button" class="gw-btn" data-action="export-csv" data-tip-title="Export Strain CSV" data-tip="Download multi-decade h_c(f), LISA, PTA, LVK, and SGWB strain table as CSV.">CSV</button>
             <button type="button" class="gw-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of binary parameters, SNR, hardening, and recoil.">ApJ TeX</button>
             <button type="button" class="gw-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download ADS BibTeX citations (Peters 1964, Robson+19, Agazie+23, Campanelli+07, Lousto+12).">BibTeX</button>
-            <button type="button" class="gw-close-btn" data-action="close" aria-label="Close GW SMBH Studio">
+            <button type="button" class="gw-close-btn" data-action="close" aria-label="Close GW SMBH">
               ${iconSvg('close', 14)}
             </button>
           </div>

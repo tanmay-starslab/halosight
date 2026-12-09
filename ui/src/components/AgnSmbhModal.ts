@@ -546,11 +546,11 @@ export class AgnSmbhModal {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="agn-card" role="dialog" aria-modal="true" aria-label="AGN Accretion Disk, Reverberation Mapping and SMBH Scaling Studio" tabindex="-1">
+      <div class="agn-card" role="dialog" aria-modal="true" aria-label="AGN Accretion Disk, Reverberation Mapping and SMBH Scaling" tabindex="-1">
         <div class="agn-header">
           <div class="agn-header-left">
             <span class="agn-header-icon">${iconSvg('morph-web', 14)}</span>
-            <h2 class="agn-title">${formatMathHtml('AGN Accretion Disk, Reverberation & SMBH Scaling Studio')}</h2>
+            <h2 class="agn-title">${formatMathHtml('AGN Accretion Disk, Reverberation & SMBH Scaling')}</h2>
             <span class="agn-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="agn-header-controls">
@@ -565,7 +565,7 @@ export class AgnSmbhModal {
               ${iconSvg('file', 12)}
               <span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="agn-close-btn" data-action="close" data-cursor="pointer" aria-label="Close AGN and SMBH Studio">
+            <button type="button" class="agn-close-btn" data-action="close" data-cursor="pointer" aria-label="Close AGN and SMBH">
               ${iconSvg('close', 14)}
             </button>
           </div>

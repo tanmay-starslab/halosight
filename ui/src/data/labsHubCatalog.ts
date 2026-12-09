@@ -249,7 +249,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'vpfit-toolkit',
     actionKey: 'onOpenVpfitToolkit',
-    title: 'VPFIT / VoigtFit Studio',
+    title: 'VPFIT / VoigtFit',
     description: 'Tied thermal and turbulent multi-ion Voigt modeling with .f26 and VoigtFit export.',
     category: 'cgm-spectroscopy',
     icon: 'explainer',
@@ -276,7 +276,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'cloudy-toolkit',
     actionKey: 'onOpenCloudyToolkit',
-    title: 'CLOUDY Photoionization Studio',
+    title: 'CLOUDY Photoionization',
     description: 'Build .in decks and evaluate 10-ion fractions and cooling curves.',
     category: 'cgm-spectroscopy',
     icon: 'scatter',
@@ -285,7 +285,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'rebound-toolkit',
     actionKey: 'onOpenReboundToolkit',
-    title: 'REBOUND N-Body Dynamics Studio',
+    title: 'REBOUND N-Body Dynamics',
     description: 'Integrate exoplanets, Kozai-Lidov triples, and binary SMBHs with WHFast and MEGNO.',
     category: 'cosmology-exoplanets',
     icon: 'scatter',
@@ -294,7 +294,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'colossus-toolkit',
     actionKey: 'onOpenColossusToolkit',
-    title: 'COLOSSUS Cosmology & Splashback Studio',
+    title: 'COLOSSUS Cosmology & Splashback',
     description: 'Compute P(k), Tinker+08/Despali+16 HMF, DJ19 c(M, z), and DK14 splashback profiles.',
     category: 'cosmology-exoplanets',
     icon: 'scatter',
@@ -339,7 +339,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'trident-yt',
     actionKey: 'onOpenTridentYtToolkit',
-    title: 'yt / Trident / SALSA Studio',
+    title: 'yt / Trident / SALSA',
     description: 'Multi-code light-ray preview, LSF mock spectra, and Python script export.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
@@ -357,7 +357,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'pyigm',
     actionKey: 'onOpenPyigmToolkit',
-    title: 'pyigm IGM & CGM Statistics Studio',
+    title: 'pyigm IGM & CGM Statistics',
     description: 'H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path, and CGM covering fraction.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
@@ -366,7 +366,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'swift',
     actionKey: 'onOpenSwiftToolkit',
-    title: 'SWIFT / swiftsimio SPH Studio',
+    title: 'SWIFT / swiftsimio SPH',
     description: 'EAGLE-XL, COLIBRE, and FLAMINGO baryon fractions, GSMF, SFRD(z), and phase diagrams.',
     category: 'cosmology-exoplanets',
     icon: 'compare',
@@ -375,7 +375,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'galpy-gala',
     actionKey: 'onOpenGalpyToolkit',
-    title: 'galpy / gala Dynamics Studio',
+    title: 'galpy / gala Dynamics',
     description: 'MWPotential2014 + rotating bar orbits, Staeckel actions, and Fardal+15 tidal streams.',
     category: 'galaxy-ism',
     icon: 'compare',
@@ -384,7 +384,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'galapy',
     actionKey: 'onOpenGalapyToolkit',
-    title: 'GalaPy Panchromatic SED Studio',
+    title: 'GalaPy Panchromatic SED',
     description: 'UV-to-radio SED synthesis with Charlot & Fall dust attenuation, energy-balanced MBB + PAH re-emission, and radio continuum.',
     category: 'galaxy-ism',
     icon: 'compare',
@@ -402,7 +402,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'galax',
     actionKey: 'onOpenGalaxToolkit',
-    title: 'galax Differentiable Dynamics Studio',
+    title: 'galax Differentiable Dynamics',
     description: 'Symplectic Yoshida4/Leapfrog Milky Way orbits, Chen+25/Fardal+15 streams, and forward-mode gradients.',
     category: 'galaxy-ism',
     icon: 'compare',
@@ -411,7 +411,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'halox',
     actionKey: 'onOpenHaloxToolkit',
-    title: 'halox Differentiable HMF Studio',
+    title: 'halox Differentiable HMF',
     description: 'Differentiable Tinker+08/10 HMF, linear bias b(M, z), c(M, z), and autodiff sigma8/Omega_m sensitivities.',
     category: 'cosmology-exoplanets',
     icon: 'compare',
@@ -429,7 +429,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'powderday',
     actionKey: 'onOpenPowderdayToolkit',
-    title: 'Powderday / Firefly Dust-RT Studio',
+    title: 'Powderday / Firefly Dust-RT',
     description: 'Hydro-snapshot FSPS SEDs, 3D dust radiative equilibrium T_dust(r), UV/Optical/JWST/ALMA mock images, and Firefly full-spectrum inversion.',
     category: 'galaxy-ism',
     icon: 'compare',
@@ -438,7 +438,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'msaexp',
     actionKey: 'onOpenMsaexpToolkit',
-    title: 'msaexp JWST NIRSpec MSA Studio',
+    title: 'msaexp JWST NIRSpec MSA',
     description: 'PRISM/G140M/G235M/G395M 1D optimal extraction, wavelength-dependent LSF, z = 0 to 15 template fitting, and Balmer E(B-V).',
     category: 'cgm-spectroscopy',
     icon: 'compare',
@@ -447,7 +447,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'grizli',
     actionKey: 'onOpenGrizliToolkit',
-    title: 'grizli JWST & HST Slitless Grism Studio',
+    title: 'grizli JWST & HST Slitless Grism',
     description: 'Synthetic forward model (not upstream grizli): NIRISS GR150R/C, NIRCam WFSS and HST WFC3 G102/G141 multi-PA 2D beams, contamination subtraction, template p(z) and measured line fluxes.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
@@ -456,7 +456,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'pianistpy',
     actionKey: 'onOpenPianistpyToolkit',
-    title: 'PIANISTpy Anisotropic Halo IC Studio',
+    title: 'PIANISTpy Anisotropic Halo IC',
     description: 'Osipkov-Merritt & Cuddeford equilibrium halos, Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
     category: 'galaxy-ism',
     icon: 'compare',
@@ -465,7 +465,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'agama',
     actionKey: 'onOpenAgamaToolkit',
-    title: 'Agama Action-Angle Galaxy Studio',
+    title: 'Agama Action-Angle Galaxy',
     description: 'Staeckel-fudge actions (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J), self-consistent bulge+disk+halo models, and mock stars.',
     category: 'galaxy-ism',
     icon: 'compare',
@@ -474,7 +474,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'linetools',
     actionKey: 'onOpenLinetoolsToolkit',
-    title: 'linetools CGM Absorption Studio',
+    title: 'linetools CGM Absorption',
     description: 'Morton 2003 / Cashman+17 UV & optical line catalog, velocity slicing, AODM, W_r, and multi-ion CGM AbsSystem builder.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
@@ -501,7 +501,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'thor',
     actionKey: 'onOpenThorToolkit',
-    title: 'THOR Voronoi MCRT Studio',
+    title: 'THOR Voronoi MCRT',
     description: 'Byrohl & Nelson (2026) Voronoi Monte Carlo radiative transfer for Ly-α, Mg II, and C IV halos with core-skipping and SB(r) profiles.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
@@ -638,7 +638,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'bagpipes-toolkit',
     actionKey: 'onOpenBagpipesToolkit',
-    title: 'Bagpipes Galaxy Studio',
+    title: 'Bagpipes Galaxy',
     description: 'Model spectro-photometric SEDs, SFHs, dust, and export run_bagpipes.py.',
     category: 'galaxy-ism',
     icon: 'jwst-prism',
@@ -647,7 +647,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'ppxf-toolkit',
     actionKey: 'onOpenPpxfToolkit',
-    title: 'pPXF Kinematics Studio',
+    title: 'pPXF Kinematics',
     description: 'Fit Gauss-Hermite stellar LOSVD and nebular emission lines.',
     category: 'cgm-spectroscopy',
     icon: 'jwst-prism',
@@ -656,7 +656,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'prospector-toolkit',
     actionKey: 'onOpenProspectorToolkit',
-    title: 'Prospector SED Studio',
+    title: 'Prospector SED',
     description: 'Dual-engine FSPS SED modeling, continuity SFH, and dynesty script export.',
     category: 'galaxy-ism',
     icon: 'jwst-prism',
@@ -665,7 +665,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'radex-toolkit',
     actionKey: 'onOpenRadexToolkit',
-    title: 'RADEX / DESPOTIC RT Studio',
+    title: 'RADEX / DESPOTIC RT',
     description: 'Non-LTE molecular line radiative transfer, CO SLED, T_ex, and optical depth diagnostics.',
     category: 'galaxy-ism',
     icon: 'jwst-prism',
@@ -674,7 +674,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'mesa-toolkit',
     actionKey: 'onOpenMesaToolkit',
-    title: 'MESA Stellar Evolution Studio',
+    title: 'MESA Stellar Evolution',
     description: '1D stellar evolution tracks, HR diagram, Kippenhahn interior zones, and MESA inlist export.',
     category: 'galaxy-ism',
     icon: 'timeseries',
@@ -692,7 +692,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'ramses-toolkit',
     actionKey: 'onOpenRamsesToolkit',
-    title: 'RAMSES / Pymses AMR Studio',
+    title: 'RAMSES / Pymses AMR',
     description: 'Adaptive octree refinement, Truelove Jeans floor, RT/MHD turbulent SFE, and ramses.nml export.',
     category: 'galaxy-ism',
     icon: 'sliders',
@@ -710,7 +710,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'arepo-sublink-toolkit',
     actionKey: 'onOpenArepoSublinkToolkit',
-    title: 'AREPO / SubLink Studio',
+    title: 'AREPO / SubLink',
     description: 'Moving-mesh Voronoi cells, TNG SMBH kinetic vs thermal quenching, and SubLink merger trees.',
     category: 'galaxy-ism',
     icon: 'history-tree',
@@ -719,7 +719,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'phoebe-toolkit',
     actionKey: 'onOpenPhoebeToolkit',
-    title: 'PHOEBE Eclipsing Binary Studio',
+    title: 'PHOEBE Eclipsing Binary',
     description: 'Roche-potential binary geometry, limb-darkened light curves, and Keplerian RVs.',
     category: 'galaxy-ism',
     icon: 'jwst-prism',
@@ -728,7 +728,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'gizmo-fire-toolkit',
     actionKey: 'onOpenGizmoFireToolkit',
-    title: 'GIZMO / FIRE-2 Outflow Studio',
+    title: 'GIZMO / FIRE-2 Outflow',
     description: 'Dual-engine bursty SFH, feedback loading, multiphase CGM outflows, and KS depletion.',
     category: 'galaxy-ism',
     icon: 'morph-web',
@@ -737,7 +737,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'emcee-dynesty-toolkit',
     actionKey: 'onOpenEmceeDynestyToolkit',
-    title: 'emcee / dynesty Bayesian Studio',
+    title: 'emcee / dynesty Bayesian',
     description: 'Affine-invariant ensemble MCMC, dynamic nested sampling log-evidence, and corner posteriors.',
     category: 'data-compute',
     icon: 'scatter',
@@ -764,7 +764,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'time-series',
     actionKey: 'onOpenTimeSeries',
-    title: 'Time-Series Studio',
+    title: 'Time-Series',
     description: 'Scrub halo evolution across snapshots and star-formation bursts.',
     category: 'galaxy-ism',
     icon: 'timeseries',
@@ -800,7 +800,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'galfit-toolkit',
     actionKey: 'onOpenGalfitToolkit',
-    title: 'GALFIT / statmorph Studio',
+    title: 'GALFIT / statmorph',
     description: '2D Sersic and disk fitting, PSF convolution, CAS, Gini-M20, and galfit.feedme export.',
     category: 'galaxy-ism',
     icon: 'morph-web',
@@ -818,7 +818,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'athena-toolkit',
     actionKey: 'onOpenAthenaToolkit',
-    title: 'Athena++ / PLUTO MHD Studio',
+    title: 'Athena++ / PLUTO MHD',
     description: '1D/2D HLL and HLLD grid MHD shocks, Sedov-Taylor blast, and Kelvin-Helmholtz.',
     category: 'galaxy-ism',
     icon: 'mhd-field',
@@ -836,7 +836,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'skirt-radmc3d-toolkit',
     actionKey: 'onOpenSkirtToolkit',
-    title: 'SKIRT / RADMC-3D Studio',
+    title: 'SKIRT / RADMC-3D',
     description: '3D dust radiative transfer, UV-to-mm SED, mock ALMA maps, and .ski export.',
     category: 'galaxy-ism',
     icon: 'jwst-prism',
@@ -928,7 +928,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'xspec-toolkit',
     actionKey: 'onOpenXspecToolkit',
-    title: 'XSPEC / Sherpa Spectral Studio',
+    title: 'XSPEC / Sherpa Spectral',
     description: 'Fit 0.3-10 keV X-ray spectra with phabs, apec, powerlaw, and diskbb.',
     category: 'high-energy',
     icon: 'explainer',
@@ -1029,7 +1029,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'camb-class-toolkit',
     actionKey: 'onOpenCambClassToolkit',
-    title: 'CAMB / CLASS Boltzmann Studio',
+    title: 'CAMB / CLASS Boltzmann',
     description: 'Compute CMB TT/TE/EE/BB, lensing, and matter P(k,z) with massive neutrinos and w0-wa.',
     category: 'cosmology-exoplanets',
     icon: 'morph-web',
@@ -1038,7 +1038,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
   {
     id: 'halotools',
     actionKey: 'onOpenHalotoolsToolkit',
-    title: 'halotools / halomod HOD Studio',
+    title: 'halotools / halomod HOD',
     description: 'Model Zheng+07 HOD, 1h+2h galaxy P(k), projected w_p(r_p), and galaxy bias.',
     category: 'cosmology-exoplanets',
     icon: 'morph-web',

@@ -582,7 +582,7 @@ export class HaloxToolkitModal {
       <div class="halox-dialog">
         <div class="halox-header">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('halox', 30)}</span><div class="halox-title-block">
-            <h2>halox Differentiable Halo Mass Function &amp; Bias Studio</h2>
+            <h2>halox Differentiable Halo Mass Function &amp; Bias</h2>
             <p class="halox-subtitle">Tinker+08/10 HMF, linear bias b(M, z), Eisenstein-Hu P(k), Diemer-Joyce / Dutton-Maccio c(M, z), and analytic autodiff sensitivities</p>
           </div></div>
           <div class="halox-header-actions">
