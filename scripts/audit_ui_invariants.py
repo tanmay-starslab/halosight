@@ -341,7 +341,8 @@ def check_no_count_badges(root: Path) -> Tuple[int, List[str]]:
 BUZZWORD_RE = re.compile(r"\b(?:Instant|Flagship|Pro|Turbo|[Zz]ero-[Ff]riction)\b(?<!SF Pro)")
 BUZZWORD_ALLOWED_LITERALS = {"'Turbo'"}
 # A label ending in "Studio": the word before a closing quote, tag, '(', '…' or ')}'.
-TRAILING_STUDIO_RE = re.compile(r"(?<!Render)(?<!Render&nbsp;) Studio(?=\s*(?:['\"`<(…]|\)\}|$))")
+# Excepted: the owner's "Render Studio" and the third-party FIRE Studio (firestudio) package name.
+TRAILING_STUDIO_RE = re.compile(r"(?<!Render)(?<!Render&nbsp;)(?<!FIRE) Studio(?=\s*(?:['\"`<(…]|\)\}|$))")
 
 
 def check_plain_names(root: Path) -> Tuple[int, List[str]]:

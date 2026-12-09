@@ -2521,7 +2521,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         {
           label: 'Five Dust Radiative-Transfer Laws',
           detail:
-            'Supports SKIRT (THEMIS + Henyey-Greenstein forward scattering), Temet MW (Cardelli+89), Calzetti+00 starburst, Milky Way (CCM89), and FIRE (Pei+92) extinction vectors.',
+            'Supports SKIRT (THEMIS + Henyey-Greenstein forward scattering), Temet MW (Cardelli+89), Calzetti+00 starburst, Milky Way (CCM89), and FIRE Studio (Pei+92) extinction vectors.',
         },
         {
           label: 'CLOUDY c17.03 3D Surface Brightness Emission',

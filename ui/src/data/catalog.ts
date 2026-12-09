@@ -89,7 +89,7 @@ export const DUST_LAWS: DustLawSpec[] = [
   },
   {
     id: 'pei',
-    label: 'FIRE (Pei+92)',
+    label: 'FIRE Studio (Pei+92)',
     shortLabel: 'Pei+92',
     vec: [0.658, 0.863, 1.202],
     scat: 0.0,

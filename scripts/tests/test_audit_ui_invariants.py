@@ -162,6 +162,7 @@ def test_plain_names_allows_owner_words_and_identifiers(tmp_path: Path) -> None:
             "const tab = 'Studio';\n"
             "const h = '<h1>Studio Workspace</h1>';\n"
             "const r = 'Open Render Studio';\n"
+            "const dust = { label: 'FIRE Studio (Pei+92)' };\n"
             "const f = '600 11px -apple-system, \"SF Pro Text\", sans-serif';\n"
             "const cmap = { id: 'turbo', label: 'Turbo' };\n"
             "const btn = 'Instantiate Pipeline';\n"
