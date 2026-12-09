@@ -194,6 +194,15 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     }
   };
 
+  // One failing entry must not abort the rest of a multi-file drop or surface as an unhandled rejection.
+  const guardRoute = async (label: string, fn: () => Promise<unknown> | unknown): Promise<void> => {
+    try {
+      await fn();
+    } catch (err) {
+      showToast(`Could not open ${label}`, err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleNativePaths = async (paths: string[]): Promise<void> => {
     const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
     if (cleaned.length === 0) return;
@@ -226,6 +235,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     for (const entry of plan.routes) {
       const targetPath = entry.item;
       const route: DroppedFileRoute = entry.route;
+      await guardRoute(basenameOf(targetPath), async () => {
       if (route.category === 'fits') {
         playSound('select');
         handlers.onActivateWorkspace('fits');
@@ -245,6 +255,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
         handlers.onActivateWorkspace('fits');
         await routeNativeDs9Path(targetPath, route.filename);
       }
+      });
     }
   };
 
@@ -289,6 +300,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     for (const entry of plan.routes) {
       const targetFile = entry.item;
       const route = entry.route;
+      await guardRoute(targetFile.name, async () => {
       if (route.category === 'fits') {
         playSound('select');
         handlers.onActivateWorkspace('fits');
@@ -314,6 +326,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
           `Select ${targetFile.name} in Browse Local Files or enter its folder path`,
         );
       }
+      });
     }
   };
 
@@ -404,17 +417,18 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
 
     if (files.length === 0) {
       if (dtNativePath) {
-        return handleNativePaths([dtNativePath]);
+        return guardRoute(basenameOf(dtNativePath), () => handleNativePaths([dtNativePath]));
       }
       return;
     }
 
-    return resolveNativePaths(files, dt, dtNativePath).then((nativePaths) => {
-      if (nativePaths && nativePaths.length > 0) {
-        return handleNativePaths(nativePaths);
-      }
-      return routeBrowserFiles(files, dtItems);
-    });
+    return guardRoute(files[0]?.name ?? 'dropped files', () =>
+      resolveNativePaths(files, dt, dtNativePath).then((nativePaths) =>
+        nativePaths && nativePaths.length > 0
+          ? handleNativePaths(nativePaths)
+          : routeBrowserFiles(files, dtItems),
+      ),
+    );
   };
 
   const onKeyDown = (e: KeyboardEvent): void => {
@@ -436,7 +450,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     onDragLeave,
     onDrop,
     onKeyDown,
-    handleNativePaths,
+    handleNativePaths: (paths: string[]) => guardRoute(paths[0] ? basenameOf(paths[0]) : 'dropped files', () => handleNativePaths(paths)),
     resetOverlay,
     setVisible,
     isVisible: () => visible,

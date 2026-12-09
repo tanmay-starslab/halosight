@@ -500,3 +500,30 @@ describe('windowDndController P1/P2 fixes', () => {
     assert.deepEqual(calls.nativeImporter, ['/tmp/cgm_multiphase_clouds.ecsv', '/tmp/clouds.csv']);
   });
 });
+
+describe('drop failure isolation', () => {
+  it('keeps routing later files in a multi-file native drop when one entry throws', async () => {
+    const { controller, calls } = makeDeps({
+      loadNativeSimulationPath: async () => {
+        throw new Error('disk gone');
+      },
+    });
+    await controller.handleNativePaths(['/data/snap_001.hdf5', '/data/cutout.fits']);
+    assert.deepEqual(calls.nativeFits, ['/data/cutout.fits']);
+    assert.ok(calls.toasts.some((t) => t.message === 'Could not open snap_001.hdf5' && t.sub === 'disk gone'));
+  });
+
+  it('reports a failing browser drop as a toast instead of an unhandled rejection', async () => {
+    const { controller, calls } = makeDeps({
+      resolveBrowserNativePaths: async () => {
+        throw new Error('router chunk failed');
+      },
+    });
+    await controller.onDrop(
+      new StubEvent({
+        dataTransfer: { types: ['Files'], files: [{ name: 'a.fits', size: 10, type: '' }], getData: () => '' },
+      }) as unknown as DragEvent,
+    );
+    assert.ok(calls.toasts.some((t) => t.message === 'Could not open a.fits' && t.sub === 'router chunk failed'));
+  });
+});
