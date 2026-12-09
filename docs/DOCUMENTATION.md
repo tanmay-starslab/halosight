@@ -11,6 +11,8 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** — Live execution matrix for all 46 Dual-Engine Toolkits &amp; upstream workbenches
 - **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** — Live-server latency, gzip compression &amp; `#2172` hosted raycast verification matrix (`sc021`)
 - **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** — Fast vs. mass-conservative `exact_cubic` / `exact_wendland` 2D/3D SPH kernel deposition
+- **[docs/hybrid-zoom.md](hybrid-zoom.md)** — Native-resolution detail on zoom (pilot, one TNG50 subhalo)
+- **[docs/bricked-cells.md](bricked-cells.md)** — Real cells for objects too big for one bundle (bricked packs)
 - **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** — Live SALSA almanac catalog parity &amp; IllustrisTNG Web API subhalo search fields
 - **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** — Closed-form THOR/SALSA absorption, Voigt &amp; curve-of-growth validation
 - **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** — Sightline-by-sightline comparison against published SALSA TNG50-1 spectra

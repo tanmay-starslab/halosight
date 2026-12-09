@@ -161,6 +161,18 @@ pub struct SpatialIndex {
     support_radius: f64,
 }
 
+/// The data-dependent extents of a [`SpatialIndex`] (see [`SpatialIndex::support`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexSupport {
+    pub support_min: [f64; 3],
+    pub support_max: [f64; 3],
+    pub support_center: [f64; 3],
+    pub support_radius: f64,
+    pub center_kpc: [f64; 3],
+    pub max_hsml_kpc: f32,
+    pub max_kernel_kpc: f64,
+}
+
 /// Cell half-size used to pad the data support past the outermost seeds.
 /// Includes the Voronoi equivalent sphere radius `r_eq = 0.5 * gas_kernel_kpc(vol)` so
 /// diffuse outer cells whose `r_eq >> hsml_kpc` are not clipped prematurely, capped at
@@ -379,6 +391,31 @@ impl SpatialIndex {
         }
     }
 
+    /// Data-dependent extents (ray clipping support, halo centre, size bounds) of this index.
+    pub fn support(&self) -> IndexSupport {
+        IndexSupport {
+            support_min: self.support_min,
+            support_max: self.support_max,
+            support_center: self.support_center,
+            support_radius: self.support_radius,
+            center_kpc: self.center_kpc,
+            max_hsml_kpc: self.max_hsml_kpc,
+            max_kernel_kpc: self.max_kernel_kpc,
+        }
+    }
+
+    /// Replace the data-dependent extents. A bricked subset index uses this to inherit the
+    /// support of the full snapshot, so ray clipping is identical to the full-bundle trace.
+    pub fn set_support(&mut self, s: &IndexSupport) {
+        self.support_min = s.support_min;
+        self.support_max = s.support_max;
+        self.support_center = s.support_center;
+        self.support_radius = s.support_radius;
+        self.center_kpc = s.center_kpc;
+        self.max_hsml_kpc = s.max_hsml_kpc;
+        self.max_kernel_kpc = s.max_kernel_kpc;
+    }
+
     /// Number of spatial KD shards in this index (1 for single-tree builds).
     #[inline]
     pub fn shard_count(&self) -> usize {
@@ -391,7 +428,7 @@ impl SpatialIndex {
     /// Clip the ray interval `[0, length_kpc]` to the loaded data support. Returns `None` when
     /// the ray misses the data, so path outside the cutout is never booked to its boundary cells.
     /// `dir` must be unit length (the ray-sphere quadratic and `length_kpc` assume it).
-    fn clip_to_support(
+    pub(crate) fn clip_to_support(
         &self,
         origin: [f64; 3],
         dir: [f64; 3],
