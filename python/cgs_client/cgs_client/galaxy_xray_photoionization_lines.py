@@ -47,6 +47,10 @@ from dataclasses import dataclass
 import math
 from types import MappingProxyType
 from typing import Any, Final, Mapping
+from .units import (
+    AU_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -67,11 +71,6 @@ __all__ = [
     "xray_ionization_parameter_xi",
 ]
 
-#: Exact astronomical unit in cm (IAU 2012 Resolution B2).
-AU_CM: Final[float] = 1.495_978_707e13
-
-#: Parsec in cm defined as ``(648000 / pi) * AU_CM`` (IAU 2015 Resolution B2).
-PC_CM: Final[float] = (648_000.0 / math.pi) * AU_CM
 
 #: Default O VII low-density limit :math:`R_0` (Porquet & Dubau 2000, Table 8).
 DEFAULT_OVII_R0: Final[float] = 3.95

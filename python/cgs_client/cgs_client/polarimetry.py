@@ -31,6 +31,9 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    KM_CM,
+)
 
 __all__ = [
     "DCF_Q_OSTRIKER_2001",
@@ -45,8 +48,6 @@ __all__ = [
     "stokes_linear_intensity",
 ]
 
-#: Exact kilometer in centimeters [:math:`\\mathrm{cm\\,km^{-1}}`].
-KM_CM: float = 1.0e5
 
 #: Exact Gauss to microgauss conversion [:math:`\\mu\\mathrm{G\\,G^{-1}}`].
 GAUSS_TO_UG: float = 1.0e6

@@ -47,6 +47,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S,
+    EV_ERG as ERG_PER_EV,
+    JULIAN_YEAR_S,
+    KEV_ERG as ERG_PER_KEV,
+    KM_CM as CM_PER_KM,
+    MP_G as M_PROTON_G,
+    SIGMA_T_CM2 as SIGMA_THOMSON_CM2,
+)
 
 __all__ = [
     "CM_PER_KM",
@@ -86,8 +95,6 @@ __all__ = [
     "synchrotron_loss_limited_electron_emax_tev",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Elementary charge in Gaussian CGS [esu = statC] (exact from SI 2019:
 #: :math:`e_{\\rm esu} = 10^{-1} c_{\\rm cgs} e_{\\rm C}`).
@@ -96,11 +103,6 @@ E_CHARGE_ESU: float = 1.602_176_634e-19 * C_CM_S * 0.1
 #: Electron rest mass [g] (CODATA 2018).
 M_ELECTRON_G: float = 9.109_383_701_5e-28
 
-#: Proton rest mass [g] (CODATA 2018).
-M_PROTON_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross-section [cm^2] (CODATA 2018).
-SIGMA_THOMSON_CM2: float = 6.652_458_732_1e-25
 
 #: Planck constant [erg s] (SI 2019 exact).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
@@ -108,11 +110,6 @@ H_PLANCK_ERG_S: float = 6.626_070_15e-27
 #: Reduced Planck constant :math:`\\hbar = h / (2\\pi)` [erg s].
 HBAR_ERG_S: float = H_PLANCK_ERG_S / (2.0 * math.pi)
 
-#: Electron-volt in erg [erg eV^-1] (SI 2019 exact).
-ERG_PER_EV: float = 1.602_176_634e-12
-
-#: Kiloelectron-volt in erg [erg keV^-1].
-ERG_PER_KEV: float = 1.0e3 * ERG_PER_EV
 
 #: Gigaelectron-volt in erg [erg GeV^-1].
 ERG_PER_GEV: float = 1.0e9 * ERG_PER_EV
@@ -123,8 +120,6 @@ ERG_PER_TEV: float = 1.0e12 * ERG_PER_EV
 #: Gigaelectron-volts per teraelectron-volt [GeV TeV^-1].
 GEV_PER_TEV: float = 1.0e3
 
-#: Centimeters per kilometer [cm km^-1].
-CM_PER_KM: float = 1.0e5
 
 #: Gauss per microgauss [G uG^-1].
 GAUSS_PER_UG: float = 1.0e-6
@@ -135,8 +130,6 @@ DAY_S: float = 86_400.0
 #: Days per Julian year [d yr^-1].
 DAYS_PER_JULIAN_YEAR: float = 365.25
 
-#: Exact Julian year [s].
-JULIAN_YEAR_S: float = DAYS_PER_JULIAN_YEAR * DAY_S
 
 #: Canonical strong monatomic adiabatic shock compression ratio (:math:`\\gamma = 5/3`).
 DEFAULT_COMPRESSION_RATIO: float = 4.0

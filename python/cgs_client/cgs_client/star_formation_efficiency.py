@@ -38,6 +38,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    KB_ERG_K as K_B_CGS,
+    KM_CM as CM_PER_KM,
+    MP_G as M_PROTON_G,
+)
 
 __all__ = [
     "CM_PER_KM",
@@ -76,14 +81,6 @@ __all__ = [
 #: derived from IAU 2015 Resolution B3 nominal :math:`G M_\\odot`.
 G_PC_KMS2_MSUN: float = 4.300_917_270_036_28e-3
 
-#: Boltzmann constant in :math:`\\mathrm{erg\\,K^{-1}}` (CODATA 2018 exact).
-K_B_CGS: float = 1.380_649e-16
-
-#: Proton mass in :math:`\\mathrm{g}` (CODATA 2018).
-M_PROTON_G: float = 1.672_621_923_69e-24
-
-#: Centimeters per kilometer.
-CM_PER_KM: float = 1.0e5
 
 #: Years per megayear.
 YR_PER_MYR: float = 1.0e6

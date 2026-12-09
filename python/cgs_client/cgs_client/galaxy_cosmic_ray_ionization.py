@@ -51,6 +51,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    EV_ERG as EV_TO_ERG,
+)
 
 __all__ = [
     "DEFAULT_AMBIPOLAR_COEFF_MYR",
@@ -73,8 +76,6 @@ __all__ = [
     "primary_hi_zeta_from_h2_s",
 ]
 
-#: Exact SI 2019 CODATA conversion factor from eV to erg [erg eV^-1].
-EV_TO_ERG: float = 1.602_176_634e-12
 
 #: Canonical cosmic-ray heating energy deposited per H2 ionization [eV]
 #: (Goldsmith & Langer 1978, ApJ, 222, 881).

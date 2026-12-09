@@ -37,6 +37,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Callable
+from .units import (
+    PC_CM as PARSEC_CM,
+)
 
 __all__ = [
     "AB_ZERO_POINT_JY",
@@ -70,8 +73,6 @@ __all__ = [
     "uv_to_sfr",
 ]
 
-#: One parsec in centimeters (IAU 2012 exact definition).
-PARSEC_CM: float = 3.0856775814913673e18
 
 #: Conversion factor from Jansky to erg s^-1 cm^-2 Hz^-1.
 JY_TO_ERG_S_CM2_HZ: float = 1.0e-23

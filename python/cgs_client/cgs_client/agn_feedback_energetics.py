@@ -35,6 +35,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    AU_CM,
+    EV_ERG,
+    JULIAN_YEAR_S,
+    KEV_ERG,
+    KPC_CM,
+    MP_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -66,29 +75,10 @@ __all__ = [
     "summarize_cavity_energetics",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
 
-#: Exact electron-volt [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Exact kiloelectron-volt [erg] (10^3 eV).
-KEV_ERG: float = 1.0e3 * EV_ERG
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
 
 #: Canonical relativistic plasma adiabatic index (4/3), giving E_cav = 4 P V.
 DEFAULT_CAVITY_GAMMA_AD: float = 4.0 / 3.0

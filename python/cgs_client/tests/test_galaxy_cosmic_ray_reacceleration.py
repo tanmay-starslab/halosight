@@ -51,7 +51,7 @@ class TestModulePurity:
                     imported_roots.add(alias.name.split(".")[0])
             elif isinstance(node, ast.ImportFrom) and node.module is not None:
                 imported_roots.add(node.module.split(".")[0])
-        assert imported_roots <= {"__future__", "dataclasses", "math", "typing"}
+        assert imported_roots <= {"__future__", "dataclasses", "math", "typing", "units"}
 
     def test_all_exports_exist(self) -> None:
         for name in reaccel.__all__:

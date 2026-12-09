@@ -49,6 +49,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    G_CGS,
+    KB_ERG_K as KB_CGS,
+)
 
 __all__ = [
     "AMU_G",
@@ -82,14 +87,10 @@ __all__ = [
     "transmission_signal_ppm",
 ]
 
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
 
 #: Newtonian gravitational constant [m^3 kg^-1 s^-2] (CODATA 2018).
 G_SI: float = 6.674_30e-11
 
-#: Boltzmann constant [erg K^-1] (SI 2019 exact).
-KB_CGS: float = 1.380_649e-16
 
 #: Boltzmann constant [J K^-1] (SI 2019 exact).
 KB_SI: float = 1.380_649e-23
@@ -124,8 +125,6 @@ GM_EARTH_SI: float = 3.986_004e14
 #: Nominal Earth mass [g] derived from (GM)_earth^N / G.
 MEARTH_G: float = GM_EARTH_CGS / G_CGS
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
 
 #: Seconds per day [s].
 DAY_S: float = 86_400.0

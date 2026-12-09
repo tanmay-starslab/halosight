@@ -33,6 +33,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    C_CM_S,
+    EV_ERG,
+    JULIAN_YEAR_S,
+    KM_CM,
+    MP_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -63,29 +72,10 @@ __all__ = [
     "spitzer78_hii_velocity_kms",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Exact electron-volt [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
 
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 #: Default ionized gas isothermal sound speed [km s^-1] (T_i ~ 10^4 K).
 DEFAULT_C_IONIZED_KMS: float = 11.4

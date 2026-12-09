@@ -42,6 +42,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S,
+    G_CGS,
+    MPC_CM,
+    MP_G as M_PROTON_G,
+    PC_CM,
+)
 
 __all__ = [
     "C_CM_S",
@@ -71,20 +78,6 @@ __all__ = [
 #: (Lorimer & Kramer 2004, Eq. 4.7; 4.148808e3 s MHz^2 (pc cm^-3)^-1).
 DISPERSION_CONSTANT_MS_GHZ2: float = 4.148_808
 
-#: Exact IAU 2012 parsec in cm [cm pc^-1].
-PC_CM: float = 3.085_677_581_491_367_3e18
-
-#: Exact IAU 2012 megaparsec in cm [cm Mpc^-1].
-MPC_CM: float = PC_CM * 1.0e6
-
-#: Exact speed of light in vacuum [cm s^-1].
-C_CM_S: float = 2.997_924_58e10
-
-#: CODATA 2018 Newtonian gravitational constant [cm^3 g^-1 s^-2].
-G_CGS: float = 6.674_30e-8
-
-#: CODATA 2018 proton mass [g].
-M_PROTON_G: float = 1.672_621_923_69e-24
 
 #: Planck 2018 / Macquart et al. (2020) default baryon density parameter Omega_b.
 DEFAULT_OMEGA_B: float = 0.04897
