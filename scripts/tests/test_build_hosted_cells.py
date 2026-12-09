@@ -69,3 +69,16 @@ def test_centre_mismatch_is_refused(bhc):
     meta, arrays, r, _, _ = _case(center)
     with pytest.raises(ValueError, match="centre"):
         bhc.to_viz_frame(meta, arrays, r.tolist(), (center + 1.0).tolist(), 246.35, 400.0)
+
+
+def test_velocities_relative_to_subhalo_vel(bhc):
+    center = np.array([41686.4, 29121.3, 6969.3])
+    meta, arrays, r, want_x, _ = _case(center)
+    b = np.asarray(meta["file_to_local_basis"])
+    v_sys, v_sub = np.array([10.0, -20.0, 30.0]), np.array([85.6, -84.1, 45.0])
+    # _case stores v_local = B v_box, i.e. v_box = v_local rotated back, with v_sys already removed.
+    v_box = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1) @ b + v_sys
+    meta["v_sys_box_kms"] = tuple(v_sys)
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35, 400.0, subhalo_vel_kms=v_sub)
+    got = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1)
+    np.testing.assert_allclose(got, (v_box - v_sub) @ r.T, atol=1e-3)
