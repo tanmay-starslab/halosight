@@ -34,8 +34,11 @@ def load_bridge():
     return mod
 
 
-def to_viz_frame(meta: dict, arrays: dict, rows, center, r200c_kpc: float) -> None:
-    """Rotate bridge-frame cells into the viz frame `rows` (in place) and record it."""
+def to_viz_frame(meta: dict, arrays: dict, rows, center, r200c_kpc: float, half_kpc: float) -> None:
+    """Rotate bridge-frame cells into the viz frame `rows` (in place) and record it.
+
+    `rvir_kpc` becomes the catalog R200c (default ray length) and `box_size_kpc` the viz pack's L0
+    width 2 * half_kpc (`impact_b` is a fraction of half of it), replacing the bridge's estimates."""
     rows = np.asarray(rows, dtype=np.float64)
     if not np.allclose(rows @ rows.T, np.eye(3), atol=1e-6):
         raise ValueError("viz frame rows are not orthonormal")
@@ -50,6 +53,7 @@ def to_viz_frame(meta: dict, arrays: dict, rows, center, r200c_kpc: float) -> No
             arrays[k] = np.ascontiguousarray(v[:, i], dtype="<f4")
     meta["file_to_local_basis"] = tuple(tuple(float(x) for x in r) for r in rows)
     meta["rvir_kpc"] = float(r200c_kpc)
+    meta["box_size_kpc"] = 2.0 * float(half_kpc)
 
 
 def build(cutout: str, manifest: str, out: str) -> dict:
@@ -60,7 +64,9 @@ def build(cutout: str, manifest: str, out: str) -> dict:
         raise ValueError(f"{cutout} lacks GFM_Metals-derived blocks {missing}; refusing a solar-scaled bundle")
     man = json.loads(Path(manifest).read_text())
     gal = man["galaxy"]
-    to_viz_frame(meta, arrays, man["frame"]["rows"], gal["center_kpc"], gal["R200c_kpc"])
+    to_viz_frame(
+        meta, arrays, man["frame"]["rows"], gal["center_kpc"], gal["R200c_kpc"], man["levels"]["L0"]["half_kpc"]
+    )
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     with open(out, "wb") as f:
         br.write_cgs1(f, meta, arrays, stars)

@@ -33,24 +33,25 @@ def _case(center):
     loc, vloc = (x_box - center) @ b.T, v_box @ b.T
     arrays = {k: loc[:, i].astype("<f4") for i, k in enumerate(("x_kpc", "y_kpc", "z_kpc"))}
     arrays |= {k: vloc[:, i].astype("<f4") for i, k in enumerate(("vx_kms", "vy_kms", "vz_kms"))}
-    meta = {"center_kpc": tuple(center), "file_to_local_basis": b.tolist(), "rvir_kpc": 999.0}
+    meta = {"center_kpc": tuple(center), "file_to_local_basis": b.tolist(), "rvir_kpc": 999.0, "box_size_kpc": 1199.7}
     return meta, arrays, r, (x_box - center) @ r.T, v_box @ r.T
 
 
 def test_cells_land_in_viz_frame(bhc):
     center = np.array([41686.4, 29121.3, 6969.3])
     meta, arrays, r, want_x, want_v = _case(center)
-    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35)
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35, 400.0)
     got_x = np.stack([arrays[k] for k in ("x_kpc", "y_kpc", "z_kpc")], axis=1)
     got_v = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1)
     np.testing.assert_allclose(got_x, want_x, atol=1e-3)
     np.testing.assert_allclose(got_v, want_v, atol=1e-3)
     np.testing.assert_allclose(np.asarray(meta["file_to_local_basis"]), r)
     assert meta["rvir_kpc"] == 246.35
+    assert meta["box_size_kpc"] == 800.0
 
 
 def test_centre_mismatch_is_refused(bhc):
     center = np.array([100.0, 200.0, 300.0])
     meta, arrays, r, _, _ = _case(center)
     with pytest.raises(ValueError, match="centre"):
-        bhc.to_viz_frame(meta, arrays, r.tolist(), (center + 1.0).tolist(), 246.35)
+        bhc.to_viz_frame(meta, arrays, r.tolist(), (center + 1.0).tolist(), 246.35, 400.0)
