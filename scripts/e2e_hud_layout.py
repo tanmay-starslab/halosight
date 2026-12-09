@@ -24,8 +24,10 @@ from typing import Dict, List, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _cgs_http_common import validate_base_url  # noqa: E402
 
-# Sibling overlays of the 3D stage: toolbar rails, scale bar, legend, status
-# pills, badges and the spectra panel. Hidden or zero-size elements are skipped.
+# Sibling overlays of the standalone 3D stage: toolbar rails, scale bar, legend,
+# status pills and badges. Hidden or zero-size elements are skipped. The spectra
+# panel and the tooltip host (#cgs-unified-tooltip) live in the main app shell,
+# not on this page, so they are NOT measured here (follow-up for #2791).
 HUD_SELECTORS: Sequence[str] = (
     ".v3d-left-rail",
     ".cgs-cam-preset-pill",
@@ -41,8 +43,6 @@ HUD_SELECTORS: Sequence[str] = (
     "#v3d-superres-badge",
     "#v3d-compare-badge",
     ".cgs-hud-status-lane",
-    ".v3d-spectra-panel",
-    "[data-tooltip-host]",
 )
 VIEWPORTS = ({"width": 1440, "height": 900}, {"width": 1280, "height": 720})
 THEMES = ("dark", "light")
@@ -123,9 +123,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     m = page.evaluate(MEASURE_JS, list(HUD_SELECTORS))
                     label = f"{vp['width']}x{vp['height']}:{theme}"
                     probs = find_problems(m["vw"], m["vh"], m["rects"])
-                    print(f"[{'FAIL' if probs else 'PASS'}] {label} (hud elements={len(m['rects'])})", flush=True)
                     if len(m["rects"]) < 3:
                         probs.append(f"only {len(m['rects'])} HUD elements found; selectors are stale")
+                    print(f"[{'FAIL' if probs else 'PASS'}] {label} (hud elements={len(m['rects'])})", flush=True)
                     failures += [f"[{label}] {p}" for p in probs]
                     if args.shot_dir:
                         args.shot_dir.mkdir(parents=True, exist_ok=True)
