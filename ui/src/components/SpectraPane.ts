@@ -6025,7 +6025,7 @@ export class SpectraPane {
         ? `Fit: ${fit.nComp} ${fit.nComp === 1 ? 'comp' : 'comps'}, χ²<sub>ν</sub> ${fit.chi2nu.toFixed(2)}`
         : 'Fit:';
       fitHtml = `
-        <div class="mono" data-slot="fit-readout" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;width:100%;font-size:9.5px;color:var(--text-secondary);padding-top:3px;border-top:1px solid var(--border-hairline);">
+        <div class="mono" data-slot="fit-readout" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;width:100%;min-height:28px;box-sizing:border-box;font-size:9.5px;color:var(--text-secondary);padding-top:3px;border-top:1px solid var(--border-hairline);">
           <span style="color:var(--text-primary);font-weight:600;">${head}</span>
           ${body}
           ${this.fitShown.size > 0 ? '<button type="button" class="icon-btn-flat" data-action="fit-csv" data-tip-title="Export fits" data-tip="CSV of every fitted component on this sightline (v, log N, b with 1σ errors and flags)." style="height:24px;padding:0 8px;font-size:10px;">CSV</button>' : ''}
