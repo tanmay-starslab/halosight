@@ -48,7 +48,7 @@ static TNG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// (`NeutralHydrogenAbundance`, #2104) and tracked element abundances (`GFM_Metals`, #1628) so default
 /// spectra use the snapshot's own H I and metals. Measured on the TNG50-1 snap 99 subhalo 488530
 /// `gas=all` cutout: 104 B per gas cell (64 B before `GFM_Metals`, +62.5%), about 2x smaller than
-/// `gas=all` (212 B per cell) and about 3x smaller than the whole `full` cutout.
+/// `gas=all` (212 B per cell) and 2.8x smaller than the `full` field set on the same file (4.5x before).
 pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance,GFM_Metals";
 
 /// `cgm_minimal` retry for TNG mini snapshots (80 of 100 snapshots), which have neither `GFM_Metals`
