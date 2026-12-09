@@ -86,7 +86,7 @@
   "ui/src/components/ShocksCavitiesModal.ts": 6,
   "ui/src/components/SkirtToolkitModal.ts": 7,
   "ui/src/components/SmartToolkitModal.ts": 7,
-  "ui/src/components/SpectraPane.ts": 5,
+  "ui/src/components/SpectraPane.ts": 3,
   "ui/src/components/StarforgeGmcModal.ts": 12,
   "ui/src/components/StellarEvoModal.ts": 16,
   "ui/src/components/StellarWindModal.ts": 6,

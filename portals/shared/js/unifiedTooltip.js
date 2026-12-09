@@ -1007,7 +1007,15 @@ function extractLegacyShortcut(raw) {
   return { text: stripped, shortcut: candidate };
 }
 function tipLinesHtml(text) {
-  return text.split(/\s+\|\s+/).map((part) => formatMathHtml(part)).join("<br>");
+  const open = (s) => (s.match(/[([{]/g) ?? []).length - (s.match(/[)\]}]/g) ?? []).length;
+  const pieces = text.split(/(\s+\|\s+)/);
+  const lines = [pieces[0]];
+  for (let i = 1; i < pieces.length; i += 2) {
+    const last = lines.length - 1;
+    if (open(lines[last]) > 0) lines[last] += pieces[i] + pieces[i + 1];
+    else lines.push(pieces[i + 1]);
+  }
+  return lines.map((line) => formatMathHtml(line)).join("<br>");
 }
 function parseSingleLineOrMultiline(raw, explicitPhysics, explicitShortcut, placement) {
   const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);

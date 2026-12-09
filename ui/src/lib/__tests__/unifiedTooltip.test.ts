@@ -1498,3 +1498,13 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     }
   });
 });
+
+describe('tipLinesHtml', () => {
+  it('puts each `a | b` item on its own line but keeps pipes inside brackets', async () => {
+    const { tipLinesHtml } = await import('../unifiedTooltip');
+    assert.equal(tipLinesHtml('Max time: 1-00:00:00 | GRES: gpu:2').split('<br>').length, 2);
+    assert.equal(tipLinesHtml('HIT (c17-fg11 | Planck 18) | rest frame').split('<br>').length, 2);
+    assert.ok(tipLinesHtml('P(k | z) given').includes('|'));
+    assert.equal(tipLinesHtml('no list here'), tipLinesHtml('no list here').replace('<br>', ''));
+  });
+});

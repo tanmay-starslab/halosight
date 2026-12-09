@@ -7652,11 +7652,9 @@ export class SpectraPane {
         dAMpc > 0 ? `D_A=${dAMpc.toFixed(1)} Mpc, θ_b=${thetaArcsec.toFixed(1)}″` : `R_vir×${rVirScale.toFixed(3)}`,
       ];
       const existingTip = this.provenanceDetailEl.getAttribute('data-tip') ?? '';
-      const physSummary = `${activeModel} | ${cosmoParts.join(', ')} | ${frameTag} frame`;
-      this.provenanceDetailEl.setAttribute(
-        'data-tip',
-        existingTip ? `${existingTip} (${physSummary})` : physSummary,
-      );
+      // One item per tooltip line (no separator glyphs).
+      const physSummary = [activeModel, cosmoParts.join(', '), `${frameTag} frame`].join('\n');
+      this.provenanceDetailEl.setAttribute('data-tip', existingTip ? `${existingTip}\n${physSummary}` : physSummary);
     }
 
     const activeBText =
