@@ -4152,10 +4152,12 @@ input[type='range']::-webkit-slider-thumb:hover {
   overflow: hidden;
 }
 .cgs-parts > span {
-  min-width: 0;
+  flex: 0 0 auto;
   white-space: nowrap;
 }
 .cgs-parts > span:last-child {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
