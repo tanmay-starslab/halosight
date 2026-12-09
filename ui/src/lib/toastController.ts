@@ -1,3 +1,4 @@
+import { setInlineParts } from './inlineParts';
 export interface ToastControllerOptions {
   /** Dynamic CSS loader; must resolve when toast stylesheet is active. */
   loadCss?: () => Promise<unknown>;
@@ -21,10 +22,13 @@ const TOAST_STACK_STEP_PX = 44;
  * Defers visibility until `loadCss` resolves (preventing unstyled in-flow layout shifts
  * if lazy CSS fails to load) and stacks concurrent notifications up to `maxVisible`.
  */
+/** Sub-line: plain text, or separate items laid out with spacing. */
+export type ToastSub = string | readonly string[];
+
 export function createToastController(
   root: HTMLElement,
   options: ToastControllerOptions = {},
-): (message: string, sub?: string) => void {
+): (message: string, sub?: ToastSub) => void {
   const durationMs = Math.max(100, options.durationMs ?? DEFAULT_TOAST_DURATION_MS);
   const maxVisible = Math.max(1, Math.floor(options.maxVisible ?? DEFAULT_MAX_VISIBLE_TOASTS));
   const loadCss = options.loadCss ?? (() => Promise.resolve());
@@ -54,7 +58,7 @@ export function createToastController(
     syncOffsets();
   };
 
-  const showNow = (message: string, sub?: string) => {
+  const showNow = (message: string, sub?: ToastSub) => {
     while (activeToasts.length >= maxVisible) {
       const oldest = activeToasts[0];
       if (!oldest) break;
@@ -77,7 +81,8 @@ export function createToastController(
     if (sub) {
       const subSpan = document.createElement('span');
       subSpan.className = 'cgs-toast-sub mono';
-      subSpan.textContent = sub;
+      if (typeof sub === 'string') subSpan.textContent = sub;
+      else setInlineParts(subSpan, sub);
       toastEl.appendChild(subSpan);
     }
 
@@ -92,7 +97,7 @@ export function createToastController(
     }, durationMs);
   };
 
-  return (message: string, sub?: string) => {
+  return (message: string, sub?: ToastSub) => {
     if (toastCssLoaded) {
       showNow(message, sub);
       return;

@@ -7,6 +7,7 @@ import {
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
+import { setInlineParts } from '../lib/inlineParts';
 import { lockGlobalCursor, resolve3DCursor, setElementCursor } from '../lib/cursorState';
 import {
   CAMERA_FLY_TO_DURATION_MS,
@@ -1914,19 +1915,19 @@ export class Viewport3D {
       return;
     }
 
-    let label = '';
+    let label: string[] = [];
     let tooltip = '';
     let gridId = 'c17-fg11';
     let sourceTag: 'hosted' | 'local' = isLocal ? 'local' : 'hosted';
     if (!isLocal) {
-      label = 'Hosted cube | c17.03 FG11';
+      label = ['Hosted cube', 'c17.03 FG11'];
       tooltip =
         state.cloudyModel === 'c23-fg20'
           ? 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11 (sightlines use c23.01 / FG20).'
           : 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11.';
     } else if (state.cloudyModel === 'c23-fg20') {
       gridId = 'c23-fg20';
-      label = 'CLOUDY c23.01 FG20';
+      label = ['CLOUDY c23.01 FG20'];
       tooltip = 'Local 3D ion volume voxelized with CLOUDY c23.01 / FG20.';
     } else {
       if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
@@ -1942,7 +1943,7 @@ export class Viewport3D {
       this.cloudyGridBadgeEl = badge;
     }
     this.cloudyGridBadgeEl.hidden = false;
-    this.cloudyGridBadgeEl.textContent = label;
+    setInlineParts(this.cloudyGridBadgeEl, label);
     this.cloudyGridBadgeEl.setAttribute('data-cloudy-grid', gridId);
     this.cloudyGridBadgeEl.setAttribute('data-cube-source', sourceTag);
     this.cloudyGridBadgeEl.setAttribute('data-tooltip', tooltip);

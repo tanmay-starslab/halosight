@@ -1008,6 +1008,17 @@ function extractLegacyShortcut(raw) {
   if (!stripped) return { text: raw, shortcut: "" };
   return { text: stripped, shortcut: candidate };
 }
+function tipLinesHtml(text) {
+  const open = (s) => (s.match(/[([{]/g) ?? []).length - (s.match(/[)\]}]/g) ?? []).length;
+  const pieces = text.split(/(\s+\|\s+)/);
+  const lines = [pieces[0]];
+  for (let i = 1; i < pieces.length; i += 2) {
+    const last = lines.length - 1;
+    if (open(lines[last]) > 0) lines[last] += pieces[i] + pieces[i + 1];
+    else lines.push(pieces[i + 1]);
+  }
+  return lines.map((line) => formatMathHtml(line)).join("<br>");
+}
 function parseSingleLineOrMultiline(raw, explicitPhysics, explicitShortcut, placement) {
   const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
   if (lines.length === 0) return null;
@@ -1635,14 +1646,14 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
       this.hide();
       return;
     }
-    this.titleEl.innerHTML = showTitle ? formatMathHtml(payload.title) : "";
+    this.titleEl.innerHTML = showTitle ? tipLinesHtml(payload.title) : "";
     this.titleEl.hidden = !showTitle;
     this.shortcutEl.textContent = formatShortcutLabel(payload.shortcut);
     this.shortcutEl.hidden = !showShortcut;
     this.headEl.hidden = !showTitle && !showShortcut;
-    this.bodyEl.innerHTML = showBody ? formatMathHtml(payload.body) : "";
+    this.bodyEl.innerHTML = showBody ? tipLinesHtml(payload.body) : "";
     this.bodyEl.hidden = !showBody;
-    this.physicsEl.innerHTML = showPhysics ? formatMathHtml(payload.physics) : "";
+    this.physicsEl.innerHTML = showPhysics ? tipLinesHtml(payload.physics) : "";
     this.physicsEl.hidden = !showPhysics;
     const rawZoom = typeof window !== "undefined" && typeof window.getComputedStyle === "function" && typeof document !== "undefined" && document.documentElement ? parseFloat(window.getComputedStyle(document.documentElement).zoom || "1") : 1;
     const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
@@ -1792,6 +1803,7 @@ export {
   promoteSubtreeTitles,
   standaloneTooltipSettings,
   syncTooltipAriaLabel,
+  tipLinesHtml,
   tooltipManager,
   tooltipSlots,
   unifiedTooltip

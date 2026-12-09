@@ -13,8 +13,10 @@ Pure-stdlib Python 3 static quality guard verifying five repository invariants:
   5. `git ls-files ui/node_modules` is strictly empty.
   6. Owner UI rules (ui/src, ui/index.html, portals/unified3d/index.html, portals/shared):
      no raw ASCII math (log10, T_dust, Lsun) in canvas fillText(), no emoji, no gradient
-     text, no count badges, interactive controls >= 24x24 px (WCAG 2.2 SC 2.5.8), and
-     white text on a hardcoded hex background >= 4.5:1 (WCAG AA).
+     text, no count badges, no ' | ' separators in UI string literals (shrink-only
+     per-file baseline in scripts/ui_pipe_separator_baseline.json), interactive controls
+     >= 24x24 px (WCAG 2.2 SC 2.5.8), and white text on a hardcoded hex background
+     >= 4.5:1 (WCAG AA).
   7. One tooltip system: no CSS attr() pseudo-tooltips, SVG <title>, or raw native title=
      (iframe titles and document.title excepted).
   8. Plain names (owner rule, no buzzwords): no 'Instant', 'Flagship', 'Pro', 'Turbo' or
@@ -984,6 +986,173 @@ def check_no_raw_title(root: Path) -> Tuple[int, List[str]]:
     return checked, violations
 
 
+# A `/` after one of these (or a keyword) starts a regex literal, otherwise it is division.
+_REGEX_PREV_CHARS = set("(,=:[!&|?{};+-*%<>~^")
+# Markdown table row: text opens with `|`, directly or on a new line (a bare ' | ' join is not one).
+_TABLE_ROW_RE = re.compile(r"\||[ \t]*\n\s*\|")
+_REGEX_PREV_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw"}
+
+
+def _js_string_parts(text: str):
+    """Yield (line, text, is_table) for every string literal and template-literal text chunk.
+
+    is_table marks a literal whose text starts with `|` (a Markdown table row).
+
+    Comments, regex literals and `${...}` expressions are skipped, so a type union
+    (`'a' | 'b'`) or bitwise `${x | y}` never counts as string content.
+    """
+    i, n, line = 0, len(text), 1
+    stack: List[Tuple[int, bool]] = []  # (brace depth, is-table) of each open `${`
+    depth = 0
+    prev = ""  # last significant token kind: a char, or "w" for word/number/closing bracket
+
+    def template(start: int, start_line: int):
+        nonlocal i, line
+        buf, buf_line = [], start_line
+        while i < n:
+            c = text[i]
+            if c == "\\":
+                buf.append(text[i : i + 2])
+                i += 2
+                continue
+            if c == "`":
+                i += 1
+                return "".join(buf), buf_line, False
+            if c == "$" and text.startswith("${", i):
+                i += 2
+                return "".join(buf), buf_line, True
+            if c == "\n":
+                line += 1
+            buf.append(c)
+            i += 1
+        return "".join(buf), buf_line, False
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line += 1
+            i += 1
+            continue
+        if c in " \t\r":
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            line += text.count("\n", i, j)
+            i = j
+            continue
+        if c in "'\"":
+            j, start_line = i + 1, line
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            body = text[i + 1 : j]
+            yield start_line, body, bool(_TABLE_ROW_RE.match(body))
+            i = j + 1
+            prev = "w"
+            continue
+        if c == "`" or (c == "}" and stack and depth == stack[-1][0]):
+            table = None
+            if c == "}":
+                table = stack.pop()[1]
+                depth -= 1
+            i += 1
+            chunk, chunk_line, opened = template(i, line)
+            if table is None:
+                table = bool(_TABLE_ROW_RE.match(chunk))
+            yield chunk_line, chunk, table
+            if opened:
+                depth += 1
+                stack.append((depth, table))
+                prev = "{"
+            else:
+                prev = "w"
+            continue
+        if c == "/" and (prev in _REGEX_PREV_CHARS or prev == "" or prev in _REGEX_PREV_WORDS):
+            j, in_class = i + 1, False
+            while j < n and text[j] != "\n":
+                ch = text[j]
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == "[":
+                    in_class = True
+                elif ch == "]":
+                    in_class = False
+                elif ch == "/" and not in_class:
+                    break
+                j += 1
+            i = j + 1
+            prev = "w"
+            continue
+        if c.isalnum() or c in "_$":
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in "_$"):
+                j += 1
+            word = text[i:j]
+            prev = word if word in _REGEX_PREV_WORDS else "w"
+            i = j
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        prev = "w" if c in ")]}" else c
+        i += 1
+
+
+PIPE_SEPARATOR = " | "
+# The tooltip card (ui/src/lib/unifiedTooltip.ts tipLinesHtml) renders `a | b` as two lines.
+TOOLTIP_ATTR_RE = re.compile(r"""data-(?:tip|tooltip)[\w-]*\s*=\s*(?:"[^"]*"|'[^']*')""")
+PIPE_BASELINE_FILE = Path(__file__).resolve().parent / "ui_pipe_separator_baseline.json"
+
+
+def count_pipe_separators(text: str) -> List[Tuple[int, str]]:
+    """Return (line, snippet) for each ` | ` inside a UI string literal.
+
+    Markdown table rows (content starting with `|`) are data, not separators, and
+    tooltip attribute values are rendered one item per line by the tooltip card.
+    """
+    hits: List[Tuple[int, str]] = []
+    for line, part, is_table in _js_string_parts(text):
+        if is_table or PIPE_SEPARATOR not in part:
+            continue
+        part = TOOLTIP_ATTR_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), part)
+        for m in re.finditer(re.escape(PIPE_SEPARATOR), part):
+            hits.append((line + part.count("\n", 0, m.start()), " ".join(part[max(0, m.start() - 40) : m.end() + 40].split())))
+    return hits
+
+
+def check_no_pipe_separators(root: Path, baseline: dict | None = None) -> Tuple[int, List[str]]:
+    """` | ` used as a visual separator between UI items (owner rule: no dot separators).
+
+    Files listed in scripts/ui_pipe_separator_baseline.json may keep at most their
+    recorded count (shrink-only); every other UI source must have none.
+    """
+    import json
+
+    if baseline is None:
+        baseline = json.loads(PIPE_BASELINE_FILE.read_text(encoding="utf-8")) if PIPE_BASELINE_FILE.is_file() else {}
+    ui_src = root / "ui" / "src"
+    files = [p for p in _walk(ui_src, (".ts", ".tsx", ".js", ".jsx")) if ".test." not in p.name] if ui_src.is_dir() else []
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        hits = count_pipe_separators(path.read_text(encoding="utf-8", errors="replace"))
+        allowed = int(baseline.get(rel, 0))
+        if len(hits) > allowed:
+            line, snippet = hits[0] if not allowed else hits[-1]
+            violations.append(
+                f"{rel}:{line}: {len(hits)} ' | ' separator(s) in UI strings (baseline {allowed}); "
+                f"use separate elements with spacing: {snippet}"
+            )
+    return len(files), violations
+
+
 def check_git_node_modules_untracked(root: Path) -> Tuple[int, List[str]]:
     try:
         proc = subprocess.run(
@@ -1061,6 +1230,7 @@ def main() -> int:
         ("No emoji in UI sources", check_no_emoji),
         ("No gradient text", check_no_gradient_text),
         ("No count badges", check_no_count_badges),
+        ("No ' | ' separators in UI strings (shrink-only baseline)", check_no_pipe_separators),
         ("Plain names: no Instant/Flagship/Pro/Turbo/zero-friction or '... Studio' titles", check_plain_names),
         ("Button targets >= 24 px (WCAG 2.2 SC 2.5.8)", check_target_size),
         ("Canvas role/name and section aria-live invariants", check_canvas_and_aria_live_invariants),

@@ -298,6 +298,22 @@ function extractLegacyShortcut(raw: string): { text: string; shortcut: string } 
   return { text: stripped, shortcut: candidate };
 }
 
+/**
+ * Source strings may list items as `a | b`; render each item on its own line, never a visible
+ * pipe. A pipe inside open brackets (math such as `P(k | z)`) is content and is kept.
+ */
+export function tipLinesHtml(text: string): string {
+  const open = (s: string) => (s.match(/[([{]/g) ?? []).length - (s.match(/[)\]}]/g) ?? []).length;
+  const pieces = text.split(/(\s+\|\s+)/); // [item, sep, item, sep, item, ...]
+  const lines = [pieces[0]];
+  for (let i = 1; i < pieces.length; i += 2) {
+    const last = lines.length - 1;
+    if (open(lines[last]) > 0) lines[last] += pieces[i] + pieces[i + 1];
+    else lines.push(pieces[i + 1]);
+  }
+  return lines.map((line) => formatMathHtml(line)).join('<br>');
+}
+
 function parseSingleLineOrMultiline(
   raw: string,
   explicitPhysics: string,
@@ -1183,7 +1199,7 @@ export class UnifiedTooltipController {
       return;
     }
 
-    this.titleEl.innerHTML = showTitle ? formatMathHtml(payload.title) : '';
+    this.titleEl.innerHTML = showTitle ? tipLinesHtml(payload.title) : '';
     this.titleEl.hidden = !showTitle;
 
     this.shortcutEl.textContent = formatShortcutLabel(payload.shortcut);
@@ -1191,10 +1207,10 @@ export class UnifiedTooltipController {
 
     this.headEl.hidden = !showTitle && !showShortcut;
 
-    this.bodyEl.innerHTML = showBody ? formatMathHtml(payload.body) : '';
+    this.bodyEl.innerHTML = showBody ? tipLinesHtml(payload.body) : '';
     this.bodyEl.hidden = !showBody;
 
-    this.physicsEl.innerHTML = showPhysics ? formatMathHtml(payload.physics) : '';
+    this.physicsEl.innerHTML = showPhysics ? tipLinesHtml(payload.physics) : '';
     this.physicsEl.hidden = !showPhysics;
 
     // Account for CSS zoom on <html> (standalone portal pages scale by 1.12 at >= 1400 px)

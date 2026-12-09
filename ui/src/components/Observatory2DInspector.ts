@@ -65,6 +65,7 @@ import {
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { gateControl } from '../lib/controlGate';
+import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
 
 export type ContourAutoMode = 'sigma' | 'linear' | 'log';
 
@@ -491,7 +492,12 @@ export class Observatory2DInspector {
   private contourMapShape: [number, number] = [0, 0];
   private contourReqSeq = 0;
   private contourAbort: AbortController | null = null;
-  private drawerCollapsed = false;
+  // Drawer stays hidden until it has data (a region or a frozen cut); null = no explicit user choice.
+  private drawerCollapsed = true;
+  private drawerUserOpen: boolean | null = null;
+  private moreMenuEl!: HTMLElement;
+  private moreTriggerEl!: HTMLButtonElement;
+  private moreOutsideHandler: ((e: PointerEvent) => void) | null = null;
 
   private regions: Region2D[] = [];
   private activeRegionIdx = -1;
@@ -955,13 +961,13 @@ export class Observatory2DInspector {
     });
   }
 
-  private clearRegionStats(metaText?: string): void {
+  private clearRegionStats(metaText?: string | string[]): void {
     this.statsReqSeq++;
     this.statsAbort?.abort();
     this.statsAbort = null;
     this.lastStats = null;
     if (metaText !== undefined && this.statsMetaEl) {
-      this.statsMetaEl.textContent = metaText;
+      setInlineParts(this.statsMetaEl, typeof metaText === 'string' ? [metaText] : metaText);
     }
   }
 
@@ -1019,6 +1025,7 @@ export class Observatory2DInspector {
       uisfx.play('toggle-on');
     }
     this.syncToolbarButtons();
+    this.syncDrawerAuto();
     this.redrawProfiler();
     this.opts.onRedraw();
   }
@@ -1071,6 +1078,7 @@ export class Observatory2DInspector {
     if (this.clearCountEl) {
       this.clearCountEl.textContent = count > 0 ? `(${count})` : '';
     }
+    this.syncDrawerAuto();
   }
 
   private applyHistorySnapshot(snap: ApertureSnapshot): void {
@@ -1084,7 +1092,7 @@ export class Observatory2DInspector {
     if (active) {
       this.lastPhotometry = this.computeActivePhotometry(activeMap, active);
       if (active.kind === 'ellipse') {
-        this.clearRegionStats('ELLIPSE | Region stats unavailable');
+        this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
       } else {
         this.clearRegionStats();
       }
@@ -1169,7 +1177,7 @@ export class Observatory2DInspector {
     this.ensureHistory().commit(this.regions, this.activeRegionIdx);
     this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), region);
     if (region.kind === 'ellipse') {
-      this.clearRegionStats('ELLIPSE | Region stats unavailable');
+      this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
     } else {
       this.clearRegionStats();
     }
@@ -1268,7 +1276,7 @@ export class Observatory2DInspector {
       const active = this.regions[this.activeRegionIdx];
       this.lastPhotometry = this.computeActivePhotometry(activeMap, active);
       if (active.kind === 'ellipse') {
-        this.clearRegionStats('ELLIPSE | Region stats unavailable');
+        this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
       } else {
         this.clearRegionStats();
       }
@@ -1527,7 +1535,7 @@ export class Observatory2DInspector {
         }
         this.lastPhotometry = this.computeActivePhotometry(map, active);
         if (active && active.kind === 'ellipse') {
-          this.clearRegionStats('ELLIPSE | Region stats unavailable');
+          this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
         } else {
           this.clearRegionStats();
         }
@@ -1733,7 +1741,7 @@ export class Observatory2DInspector {
     }
 
     const snrStr = Number.isFinite(phot.snr) ? `${phot.snr.toFixed(1)}σ` : '∞';
-    const label = `Net ${fmtCompact(phot.netFlux, 2)} | Sky ${fmtCompact(phot.skyMedian, 2)} | SNR ${snrStr}`;
+    const label = joinInlineParts([`Net ${fmtCompact(phot.netFlux, 2)}`, `Sky ${fmtCompact(phot.skyMedian, 2)}`, `SNR ${snrStr}`]);
     ctx.font = `600 8.5px ${UI_MONO}`;
     const tw = ctx.measureText(label).width;
     const padX = 5;
@@ -1893,7 +1901,7 @@ export class Observatory2DInspector {
     const maxWcsBoxW = Math.max(64, Math.floor(w * 0.42));
     const barPx = Math.max(24, Math.min(maxWcsBoxW - 12, (niceStep / fovKpc) * w));
     const barArcsec = niceStep / Math.max(1e-6, kpcPerArcsec);
-    const label = `${niceStep >= 1 ? niceStep.toFixed(0) : niceStep.toFixed(1)} kpc | ${formatAngularSpan(barArcsec)}`;
+    const label = joinInlineParts([`${niceStep >= 1 ? niceStep.toFixed(0) : niceStep.toFixed(1)} kpc`, formatAngularSpan(barArcsec)]);
     const zTag = map.redshift > 1e-4 ? `z=${map.redshift.toFixed(2)}` : `D=${(map.distanceMpc ?? 20).toFixed(0)}Mpc`;
 
     ctx.font = `600 8.5px ${UI_MONO}`;
@@ -2229,7 +2237,7 @@ export class Observatory2DInspector {
     bar.className = 'obs2d-toolbar';
     bar.dataset.obs2dToolbar = s;
     bar.innerHTML = `
-      <div class="obs2d-group">
+      <div class="obs2d-group" data-obs2d-main>
         <div class="obs2d-seg" role="group" aria-label="2D region drawing tool">
           <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" data-cursor="pointer" aria-pressed="true">Cursor</button>
           <button type="button" class="obs2d-btn" data-obs2d-tool="circle" data-cursor="pointer" aria-pressed="false">Circle</button>
@@ -2239,35 +2247,9 @@ export class Observatory2DInspector {
           <button type="button" class="obs2d-btn" data-obs2d-tool="slit" data-cursor="pointer" aria-pressed="false">${slitLabel}</button>
         </div>
 
-        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs data-cursor="pointer" aria-pressed="false" data-tip-title="WCS Grid" data-tip="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass.">WCS Grid</button>
-        <select class="obs2d-select" data-obs2d-wcs-proj data-cursor="pointer" aria-label="WCS sky projection" style="display:none">
-          <option value="TAN">TAN</option>
-          <option value="SIN">SIN</option>
-          <option value="CAR">CAR</option>
-        </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-contours data-cursor="pointer" aria-pressed="false" data-tip-title="Iso-Contours" data-tip="Toggle Marching-Squares iso-contour overlay.">Contours</button>
-        <select class="obs2d-select" data-obs2d-contour-mode data-cursor="pointer" aria-label="Iso-contour level preset" style="display:none">
-          <option value="sigma">3/5/10σ</option>
-          <option value="linear">Linear</option>
-          <option value="log">Log</option>
-        </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-freeze data-cursor="pointer" aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-blink data-cursor="pointer" aria-pressed="false" data-tooltip="Toggle DS9 frame blink between current and reference frames">Blink</button>
-        <select class="obs2d-select" data-obs2d-blink-rate data-cursor="pointer" aria-label="DS9 frame blink cadence" data-tooltip="DS9 frame blink interval" style="display:none">
-          <option value="500">500 ms</option>
-          <option value="800" selected>800 ms</option>
-          <option value="1500">1.5 s</option>
-          <option value="2500">2.5 s</option>
-        </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-blink-match data-cursor="pointer" aria-pressed="true" aria-label="Match scale limits across blink frames" data-tooltip="DS9 frame match: show every blink frame with frame A scale limits" style="display:none">Match</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-cursor="pointer" data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
-        ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-cursor="pointer" data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
         <button type="button" class="obs2d-chip-btn" data-obs2d-undo data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Undo Aperture" data-tip="Undo the last aperture or region edit." data-tip-shortcut="Mod+Z">Undo</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-redo data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Redo Aperture" data-tip="Redo the last undone aperture or region edit." data-tip-shortcut="Mod+Shift+Z">Redo</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Clear Regions" data-tip="Clear all drawn 2D apertures and regions."><span data-obs2d-clear-label>Clear</span><span class="obs2d-clear-count" data-obs2d-clear-count aria-hidden="true"></span></button>
-      </div>
-
-      <div class="obs2d-group">
         <select class="obs2d-select" data-obs2d-stretch data-cursor="pointer" aria-label="2D intensity stretch transfer curve">
           <option value="linear">Linear</option>
           <option value="log">Log</option>
@@ -2277,20 +2259,53 @@ export class Observatory2DInspector {
           <option value="zscale">ZScale</option>
           <option value="hist_eq">Hist-Eq</option>
         </select>
-
-        <label class="obs2d-slider-wrap" data-tip-title="DS9 Contrast" data-tip="Transfer slope (double-click to reset).">
-          <span>Contrast</span>
-          <input type="range" class="obs2d-slider" data-obs2d-contrast data-cursor="pointer" min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
-          <span class="mono" data-obs2d-contrast-val>1.00</span>
-        </label>
-
-        <label class="obs2d-slider-wrap" data-tip-title="DS9 Bias" data-tip="Midpoint shift (double-click to reset).">
-          <span>Bias</span>
-          <input type="range" class="obs2d-slider" data-obs2d-bias data-cursor="pointer" min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
-          <span class="mono" data-obs2d-bias-val>0.50</span>
-        </label>
-
-        <button type="button" class="obs2d-chip-btn active" data-obs2d-toggle-drawer data-cursor="pointer" aria-pressed="true" data-tip-title="Cursor Profiler" data-tip="Show or hide CARTA X/Y cursor profiler and region stats drawer.">Profiler</button>
+        <div class="obs2d-more" data-obs2d-more>
+          <button type="button" class="obs2d-chip-btn" data-obs2d-more-trigger data-cursor="pointer" aria-haspopup="true" aria-expanded="false" data-tooltip="Overlays, blink, DS9 regions, export, stretch and profiler">More</button>
+          <div class="obs2d-more-menu" data-obs2d-more-menu role="group" aria-label="More 2D map tools" hidden>
+            <div class="obs2d-more-row">
+            <button type="button" class="obs2d-chip-btn" data-obs2d-wcs data-cursor="pointer" aria-pressed="false" data-tip-title="WCS Grid" data-tip="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass.">WCS Grid</button>
+            <select class="obs2d-select" data-obs2d-wcs-proj data-cursor="pointer" aria-label="WCS sky projection" style="display:none">
+              <option value="TAN">TAN</option>
+              <option value="SIN">SIN</option>
+              <option value="CAR">CAR</option>
+            </select>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-contours data-cursor="pointer" aria-pressed="false" data-tip-title="Iso-Contours" data-tip="Toggle Marching-Squares iso-contour overlay.">Contours</button>
+            <select class="obs2d-select" data-obs2d-contour-mode data-cursor="pointer" aria-label="Iso-contour level preset" style="display:none">
+              <option value="sigma">3/5/10σ</option>
+              <option value="linear">Linear</option>
+              <option value="log">Log</option>
+            </select>
+            </div>
+            <div class="obs2d-more-row">
+            <button type="button" class="obs2d-chip-btn" data-obs2d-freeze data-cursor="pointer" aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-blink data-cursor="pointer" aria-pressed="false" data-tooltip="Toggle DS9 frame blink between current and reference frames">Blink</button>
+            <select class="obs2d-select" data-obs2d-blink-rate data-cursor="pointer" aria-label="DS9 frame blink cadence" data-tooltip="DS9 frame blink interval" style="display:none">
+              <option value="500">500 ms</option>
+              <option value="800" selected>800 ms</option>
+              <option value="1500">1.5 s</option>
+              <option value="2500">2.5 s</option>
+            </select>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-blink-match data-cursor="pointer" aria-pressed="true" aria-label="Match scale limits across blink frames" data-tooltip="DS9 frame match: show every blink frame with frame A scale limits" style="display:none">Match</button>
+            </div>
+            <div class="obs2d-more-row">
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-cursor="pointer" data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
+            ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-cursor="pointer" data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
+            <button type="button" class="obs2d-chip-btn" data-obs2d-toggle-drawer data-cursor="pointer" aria-pressed="false" data-tip-title="Cursor Profiler" data-tip="Show or hide CARTA X/Y cursor profiler and region stats drawer.">Profiler</button>
+            </div>
+            <div class="obs2d-more-row">
+            <label class="obs2d-slider-wrap" data-tip-title="DS9 Contrast" data-tip="Transfer slope (double-click to reset).">
+              <span>Contrast</span>
+              <input type="range" class="obs2d-slider" data-obs2d-contrast data-cursor="pointer" min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
+              <span class="mono" data-obs2d-contrast-val>1.00</span>
+            </label>
+            <label class="obs2d-slider-wrap" data-tip-title="DS9 Bias" data-tip="Midpoint shift (double-click to reset).">
+              <span>Bias</span>
+              <input type="range" class="obs2d-slider" data-obs2d-bias data-cursor="pointer" min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
+              <span class="mono" data-obs2d-bias-val>0.50</span>
+            </label>
+            </div>
+          </div>
+        </div>
       </div>
     `;
 
@@ -2314,19 +2329,21 @@ export class Observatory2DInspector {
     this.redoBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-redo]') ?? undefined;
     this.clearBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-clear]') ?? undefined;
     this.clearCountEl = bar.querySelector<HTMLElement>('[data-obs2d-clear-count]') ?? undefined;
+    this.moreMenuEl = bar.querySelector<HTMLElement>('[data-obs2d-more-menu]')!;
+    this.moreTriggerEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-more-trigger]')!;
     return bar;
   }
 
   private buildDrawer(): HTMLElement {
     const s = this.opts.scopeId;
     const drawer = document.createElement('div');
-    drawer.className = 'obs2d-drawer';
+    drawer.className = 'obs2d-drawer collapsed';
     drawer.dataset.obs2dDrawer = s;
     drawer.innerHTML = `
       <div class="obs2d-card">
         <div class="obs2d-card-head">
           <span class="obs2d-card-title">CARTA X/Y Cursor Profiler</span>
-          <span class="obs2d-card-meta" data-obs2d-prof-meta>Hover map | Press F to freeze</span>
+          <span class="obs2d-card-meta cgs-parts" data-obs2d-prof-meta><span>Hover map</span><span>Press F to freeze</span></span>
         </div>
         <div class="obs2d-profiler-body">
           <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark data-cursor="crosshair" aria-label="Horizontal X cross-section intensity profile"></canvas>
@@ -2334,7 +2351,7 @@ export class Observatory2DInspector {
         </div>
       </div>
 
-      <div class="obs2d-card">
+      <div class="obs2d-card" data-obs2d-stats-card hidden>
         <div class="obs2d-card-head">
           <span class="obs2d-card-title">Region Stats &amp; 64-Bin Histogram</span>
           <span class="obs2d-card-meta" data-obs2d-stats-meta>Select Circle / Box / Annulus / Poly</span>
@@ -2606,24 +2623,82 @@ export class Observatory2DInspector {
 
     const drawerToggle = this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-toggle-drawer]');
     drawerToggle?.addEventListener('click', () => {
-      this.drawerCollapsed = !this.drawerCollapsed;
-      this.drawerEl.classList.toggle('collapsed', this.drawerCollapsed);
-      drawerToggle.classList.toggle('active', !this.drawerCollapsed);
-      drawerToggle.setAttribute('aria-pressed', String(!this.drawerCollapsed));
+      // An explicit Profiler choice always wins over the data-driven default.
+      this.drawerUserOpen = this.drawerCollapsed;
       uisfx.play('click');
-      this.opts.onRedraw();
-      if (!this.drawerCollapsed && !this.destroyed) {
-        if (this.drawerRafId !== null) {
-          cancelAnimationFrame(this.drawerRafId);
-          this.drawerRafId = null;
-        }
-        this.drawerRafId = requestAnimationFrame(() => {
-          this.drawerRafId = null;
-          if (this.destroyed) return;
-          this.redrawInspectorCanvases();
-        });
-      }
+      this.setDrawerCollapsed(!this.drawerUserOpen, true);
     });
+
+    this.moreTriggerEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setMoreMenuOpen(this.moreMenuEl.hidden);
+    });
+    // Escape closes from the trigger or from inside the menu.
+    this.moreTriggerEl.parentElement?.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || this.moreMenuEl.hidden) return;
+      e.stopPropagation();
+      this.setMoreMenuOpen(false);
+      this.moreTriggerEl.focus();
+    });
+  }
+
+  /** Overflow menu for rarely used controls; hosts may append their own rare controls. */
+  get overflowMenuEl(): HTMLElement {
+    return this.moreMenuEl;
+  }
+
+  /** The always-visible toolbar row; hosts may append frequently used controls. */
+  get toolbarMainEl(): HTMLElement {
+    return this.toolbarEl.querySelector<HTMLElement>('[data-obs2d-main]')!;
+  }
+
+  private setMoreMenuOpen(open: boolean): void {
+    if (!this.moreMenuEl || open === !this.moreMenuEl.hidden) return;
+    this.moreMenuEl.hidden = !open;
+    this.moreTriggerEl.setAttribute('aria-expanded', String(open));
+    this.moreTriggerEl.classList.toggle('active', open);
+    if (this.moreOutsideHandler) {
+      document.removeEventListener('pointerdown', this.moreOutsideHandler, true);
+      this.moreOutsideHandler = null;
+    }
+    if (open) {
+      this.moreOutsideHandler = (e: PointerEvent) => {
+        const t = e.target as Node | null;
+        if (t && (this.moreMenuEl.contains(t) || this.moreTriggerEl.contains(t))) return;
+        this.setMoreMenuOpen(false);
+      };
+      document.addEventListener('pointerdown', this.moreOutsideHandler, true);
+    }
+  }
+
+  /** redraw: true for the explicit toggle; data-driven callers already redraw after their change. */
+  private setDrawerCollapsed(collapsed: boolean, redraw = false): void {
+    const statsCard = this.drawerEl?.querySelector<HTMLElement>('[data-obs2d-stats-card]');
+    if (statsCard) statsCard.hidden = this.regions.length === 0;
+    if (collapsed === this.drawerCollapsed) return;
+    this.drawerCollapsed = collapsed;
+    this.drawerEl?.classList.toggle('collapsed', collapsed);
+    const drawerToggle = this.toolbarEl?.querySelector<HTMLButtonElement>('[data-obs2d-toggle-drawer]');
+    drawerToggle?.classList.toggle('active', !collapsed);
+    drawerToggle?.setAttribute('aria-pressed', String(!collapsed));
+    if (redraw) this.opts.onRedraw();
+    if (!collapsed && !this.destroyed) {
+      if (this.drawerRafId !== null) {
+        cancelAnimationFrame(this.drawerRafId);
+        this.drawerRafId = null;
+      }
+      this.drawerRafId = requestAnimationFrame(() => {
+        this.drawerRafId = null;
+        if (this.destroyed) return;
+        this.redrawInspectorCanvases();
+      });
+    }
+  }
+
+  /** Show the drawer once it has data (a drawn region or a frozen cut), unless the user chose. */
+  private syncDrawerAuto(): void {
+    const hasData = this.regions.length > 0 || this.frozen;
+    this.setDrawerCollapsed(this.drawerUserOpen === null ? !hasData : !this.drawerUserOpen);
   }
 
   private syncToolbarButtons(): void {
@@ -2689,11 +2764,8 @@ export class Observatory2DInspector {
     const valStr = curVal !== null && Number.isFinite(curVal) ? fmtCompact(curVal, 2) : 'masked';
     const wcs = this.resolveMapWcs(map);
     const sky = pixelToSky(wcs, target.ix, target.iy);
-    const skyStr = sky
-      ? `RA ${formatRaSexagesimal(sky.raDeg, 2)} Dec ${formatDecSexagesimal(sky.decDeg, 1)} | `
-      : '';
-    const freezeTag = this.frozen ? ' | Frozen' : '';
-    this.profMetaEl.textContent = `${skyStr}(${target.ix}, ${target.iy}) = ${valStr}${freezeTag}`;
+    const skyStr = sky ? `RA ${formatRaSexagesimal(sky.raDeg, 2)} Dec ${formatDecSexagesimal(sky.decDeg, 1)}` : '';
+    setInlineParts(this.profMetaEl, [skyStr, `(${target.ix}, ${target.iy}) = ${valStr}`, this.frozen && 'Frozen']);
 
     this.drawSparkline(this.xSparkCanvas, xProf, this.frozen ? this.frozenXProfile : null, target.ix, 'X Cut');
     this.drawSparkline(this.ySparkCanvas, yProf, this.frozen ? this.frozenYProfile : null, target.iy, 'Y Cut');
@@ -2878,7 +2950,7 @@ export class Observatory2DInspector {
       const json = (await res.json()) as { stats: RegionStatsPayload; elapsed_ms: number };
       if (seq !== this.statsReqSeq) return;
       this.lastStats = json.stats;
-      this.statsMetaEl.textContent = `${region.kind.toUpperCase()} | ${json.stats.finite_count} px | ${json.elapsed_ms.toFixed(1)} ms`;
+      setInlineParts(this.statsMetaEl, [region.kind.toUpperCase(), `${json.stats.finite_count} px`, `${json.elapsed_ms.toFixed(1)} ms`]);
       this.renderStatsPanel();
     } catch (err) {
       if (controller.signal.aborted || seq !== this.statsReqSeq) return;
@@ -2893,7 +2965,7 @@ export class Observatory2DInspector {
     const phot = this.lastPhotometry;
     if (phot) {
       const snrStr = Number.isFinite(phot.snr) ? `${phot.snr.toFixed(1)}σ` : '∞';
-      this.statsMetaEl.textContent = `PHOTOMETRY | Ap ${phot.aperturePixels} px | Sky ${phot.skyPixels} px`;
+      setInlineParts(this.statsMetaEl, ['PHOTOMETRY', `Ap ${phot.aperturePixels} px`, `Sky ${phot.skyPixels} px`]);
       this.statsKpiEl.innerHTML = `
         <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Net Flux</span><span class="obs2d-kpi-val">${fmtCompact(phot.netFlux, 2)}</span></div>
         <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Raw Sum</span><span class="obs2d-kpi-val">${fmtCompact(phot.rawFlux, 2)}</span></div>
@@ -3117,7 +3189,7 @@ export class Observatory2DInspector {
       this.setPvSkeletonVisible(false);
       const wStr = Number.isInteger(json.pv.width_px) ? json.pv.width_px.toFixed(0) : json.pv.width_px.toFixed(2);
       if (this.pvMetaEl) {
-        this.pvMetaEl.textContent = `L = ${json.pv.slit_length_kpc.toFixed(1)} kpc | PA ${json.pv.slit_pa_deg.toFixed(0)}° | w = ${wStr} px | ${json.elapsed_ms.toFixed(1)} ms`;
+        setInlineParts(this.pvMetaEl, [`L = ${json.pv.slit_length_kpc.toFixed(1)} kpc`, `PA ${json.pv.slit_pa_deg.toFixed(0)}°`, `w = ${wStr} px`, `${json.elapsed_ms.toFixed(1)} ms`]);
       }
       this.opts.onPvChange?.(json.pv, json.cube_name, json.flux_unit);
       if (this.pvRafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -3850,7 +3922,7 @@ export class Observatory2DInspector {
     const active = this.regions[this.activeRegionIdx];
     this.lastPhotometry = this.computeActivePhotometry(map, active);
     if (active && active.kind === 'ellipse') {
-      this.clearRegionStats('ELLIPSE | Region stats unavailable');
+      this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
     } else {
       this.clearRegionStats();
     }
@@ -3923,6 +3995,7 @@ export class Observatory2DInspector {
 
   destroy(): void {
     this.destroyed = true;
+    this.setMoreMenuOpen(false);
     this.blinkPausedByDeactivation = false;
     this.blinkCtrl?.dispose();
     this.redrawScheduler.cancel();
