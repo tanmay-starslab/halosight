@@ -28,6 +28,11 @@ import math
 import numbers
 from collections.abc import Sequence
 from typing import Any
+from .units import (
+    C_CM_S as C_CGS,
+    G_CGS,
+    MPC_CM,
+)
 
 __all__ = [
     "AMU_G",
@@ -44,17 +49,10 @@ __all__ = [
     "omega_ion_mass_density",
 ]
 
-#: Exact speed of light in vacuum [cm / s].
-C_CGS: float = 2.997_924_58e10
-
-#: Gravitational constant G [cm^3 / (g s^2)] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
 
 #: Unified atomic mass unit [g] (CODATA 2018).
 AMU_G: float = 1.660_539_066_60e-24
 
-#: Megaparsec in centimeters (IAU 2012 exact parsec definition).
-MPC_CM: float = 3.085_677_581_491_367_3e24
 
 #: Default Planck 2018 Hubble constant [km / s / Mpc] (TT,TE,EE+lowE+lensing+BAO).
 DEFAULT_H0_KMS_MPC: float = 67.66

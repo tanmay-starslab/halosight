@@ -45,6 +45,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any, Literal
+from .units import (
+    AU_CM,
+    EV_ERG,
+    KB_ERG_K,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -84,20 +90,10 @@ RECOMBINATION_CASES: tuple[RecombinationCase, RecombinationCase] = ("A", "B")
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
 
 #: Electron rest mass [g] (CODATA 2018).
 M_E_G: float = 9.109_383_701_5e-28
 
-#: Exact electron-volt [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
 
 #: Ground-state neutral hydrogen (H I) ionization potential [eV] (NIST / CODATA 2018).
 HYDROGEN_IONIZATION_ENERGY_EV: float = 13.598_434_49

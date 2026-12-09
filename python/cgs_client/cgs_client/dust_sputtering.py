@@ -32,6 +32,14 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    C_CM_S,
+    G_CGS,
+    KB_ERG_K,
+    MPC_CM,
+    MSUN_G,
+)
 
 __all__ = [
     "AU_CM",
@@ -61,23 +69,6 @@ __all__ = [
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Megaparsec [cm] defined as 10^6 * (648000 / pi) au (IAU 2015 Resolution B2).
-MPC_CM: float = 1.0e6 * (648_000.0 / math.pi) * AU_CM
-
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G.
-MSUN_G: float = 1.327_124_4e26 / G_CGS
 
 #: Millijansky to CGS specific flux density [erg s^-1 cm^-2 Hz^-1 mJy^-1].
 MJY_TO_CGS: float = 1.0e-26

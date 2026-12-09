@@ -34,6 +34,14 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    C_CM_S,
+    G_CGS,
+    KB_ERG_K,
+    KPC_CM,
+    MP_G,
+    MSUN_G,
+)
 
 __all__ = [
     "C_CM_S",
@@ -67,23 +75,6 @@ __all__ = [
     "stromgren_radius_kpc",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Kiloparsec [cm] from exact IAU 2012 au and IAU 2015 pc = (648000 / pi) au.
-KPC_CM: float = 1.0e3 * (648_000.0 / math.pi) * 1.495_978_707e13
-
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G.
-MSUN_G: float = 1.327_124_4e26 / G_CGS
 
 #: H I photoionization cross-section at the Lyman limit (911.8 A / 13.6 eV) [cm^2].
 LYMAN_LIMIT_CROSS_SECTION_CM2: float = 6.304e-18

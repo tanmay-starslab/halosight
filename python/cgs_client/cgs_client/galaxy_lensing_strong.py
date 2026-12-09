@@ -31,6 +31,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    GM_SUN_CGS,
+    PC_CM,
+)
 
 __all__ = [
     "ARCSEC_PER_RAD",
@@ -58,14 +63,6 @@ __all__ = [
 #: Exact speed of light in vacuum [km s^-1] (SI 2019 / CODATA 2018).
 C_KMS: float = 299_792.458
 
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
 
 #: Gravitational constant G in pc (km s^-1)^2 Msun^-1 (IAU 2015 / CODATA 2018).
 G_PC_KMS2_MSUN: float = GM_SUN_CGS / (PC_CM * 1.0e10)

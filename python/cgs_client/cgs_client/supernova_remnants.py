@@ -45,6 +45,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any, Literal
+from .units import (
+    AU_CM,
+    JULIAN_YEAR_S,
+    KB_ERG_K,
+    KM_CM,
+    MP_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -75,23 +83,6 @@ __all__ = [
     "snowplow_radius_pc",
 ]
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact kiloyear [s] (10^3 Julian years).
 KYR_S: float = 1.0e3 * JULIAN_YEAR_S

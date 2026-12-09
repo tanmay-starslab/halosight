@@ -43,6 +43,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Dict, Optional, Union
+from .units import (
+    C_CM_S,
+    GM_SUN_CGS,
+    GYR_S,
+    G_CGS,
+    KB_ERG_K as K_B_CGS,
+    KM_CM,
+    MSUN_G,
+)
 
 __all__ = [
     "C_CM_S",
@@ -80,17 +89,10 @@ __all__ = [
     "white_dwarf_radius_rsun",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
 
 #: Reduced Planck constant [erg s] (SI 2019 / CODATA 2018).
 HBAR_CGS: float = 1.054_571_817e-27
 
-#: Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-K_B_CGS: float = 1.380_649e-16
 
 #: Elementary charge in Gaussian CGS [statC / esu] (CODATA 2018).
 E_ESU: float = 4.803_204_712_570_263e-10
@@ -98,11 +100,6 @@ E_ESU: float = 4.803_204_712_570_263e-10
 #: Unified atomic mass unit [g] (CODATA 2018).
 M_U_G: float = 1.660_539_066_60e-24
 
-#: Nominal solar mass parameter G * M_sun [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Solar mass [g] consistent with GM_SUN_CGS / G_CGS (IAU 2015 / CODATA 2018).
-MSUN_G: float = GM_SUN_CGS / G_CGS
 
 #: Nominal solar radius [cm] (IAU 2015 Resolution B3).
 RSUN_CM: float = 6.957e10
@@ -110,11 +107,6 @@ RSUN_CM: float = 6.957e10
 #: Nominal solar luminosity [erg s^-1] (IAU 2015 Resolution B3).
 LSUN_ERG_S: float = 3.828e33
 
-#: One gigayear in seconds (10^9 Julian years of 365.25 days).
-GYR_S: float = 3.155_76e16
-
-#: Centimeters per kilometer [cm km^-1].
-KM_CM: float = 1.0e5
 
 #: Canonical Chandrasekhar limiting mass for mu_e = 2.0 [M_sun] (Chandrasekhar 1931).
 CHANDRASEKHAR_MASS_MU2_MSUN: float = 1.44

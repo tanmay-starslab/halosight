@@ -36,6 +36,9 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    GYR_S as _GYR_S,
+)
 
 __all__ = [
     "DEFAULT_GAMMA_COULOMB",
@@ -66,8 +69,6 @@ _PC_KM: float = (648_000.0 / math.pi) * _AU_KM
 #: Exact megayear [s] (10^6 Julian years of 365.25 * 86400 s, IAU).
 _MYR_S: float = 3.155_76e13
 
-#: Exact gigayear [s] (10^9 Julian years of 365.25 * 86400 s, IAU).
-_GYR_S: float = 3.155_76e16
 
 #: Conversion factor from pc / (km s^-1) to Myr (~0.97779222168 Myr).
 PC_PER_KMS_TO_MYR: float = _PC_KM / _MYR_S

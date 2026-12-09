@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ast
+import importlib
 import math
+import pathlib
 from typing import Any
 
 import pytest
 
+import cgs_client.units as units_mod
 from cgs_client.units import (
     AU_CM,
     C_CM_S,
@@ -16,6 +20,7 @@ from cgs_client.units import (
     DEFAULT_Y_HE,
     EV_ERG,
     G_CGS,
+    GM_SUN_CGS,
     GYR_S,
     JULIAN_YEAR_S,
     KB_ERG_K,
@@ -27,9 +32,11 @@ from cgs_client.units import (
     MPC_CM,
     MSUN_G,
     PC_CM,
+    SIGMA_T_CM2,
     cm_to_kpc,
     cm_to_mpc,
     cooling_time_gyr,
+    eddington_luminosity_erg_s,
     electron_density_cm3,
     freefall_time_gyr,
     g_to_msun,
@@ -82,6 +89,11 @@ def test_codata_and_iau2015_constants() -> None:
     assert KPC_CM == pytest.approx(1.0e3 * PC_CM, rel=1e-15)
     assert MPC_CM == pytest.approx(1.0e6 * PC_CM, rel=1e-15)
     assert MSUN_G == pytest.approx(1.988409870698051e33, rel=1e-12)
+    # IAU 2015 Resolution B3: (GM)_sun^N = 1.3271244e20 m^3 s^-2, exact.
+    assert GM_SUN_CGS == 1.3271244e26
+    assert MSUN_G == GM_SUN_CGS / G_CGS
+    # CODATA 2018: sigma_T = 6.6524587321e-29 m^2.
+    assert SIGMA_T_CM2 == pytest.approx(6.6524587321e-25, rel=1e-15)
     assert JULIAN_YEAR_S == pytest.approx(365.25 * 86400.0, rel=1e-15)
     assert GYR_S == pytest.approx(3.15576e16, rel=1e-15)
     assert KM_CM == 1.0e5
@@ -373,3 +385,88 @@ def test_negative_and_domain_boundary_guards() -> None:
         freefall_time_gyr(0.0)
     with pytest.raises(ValueError):
         freefall_time_gyr(-1.0e-24)
+
+
+def test_eddington_luminosity_single_implementation() -> None:
+    # Pure-hydrogen anchor: 4 pi G Msun m_p c / sigma_T = 1.257e38 erg/s with CODATA 2018 / IAU 2015 values.
+    l_h = eddington_luminosity_erg_s(1.0, mu_e=1.0)
+    assert l_h == pytest.approx(
+        4.0 * math.pi * 1.3271244e26 * 1.67262192369e-24 * 2.99792458e10 / 6.6524587321e-25, rel=1e-15
+    )
+    assert l_h == pytest.approx(1.257e38, rel=1e-3)
+    assert eddington_luminosity_erg_s(1.0e8, mu_e=1.0) == pytest.approx(1.257e46, rel=1e-3)
+    assert eddington_luminosity_erg_s(1.0e8, mu_e=1.17) == pytest.approx(1.471e46, rel=1e-3)
+    with pytest.raises(TypeError):
+        eddington_luminosity_erg_s(1.0)  # type: ignore[call-arg]  # mu_e must be explicit
+    with pytest.raises(ValueError):
+        eddington_luminosity_erg_s(0.0, mu_e=1.0)
+    with pytest.raises(ValueError):
+        eddington_luminosity_erg_s(1.0, mu_e=0.0)
+
+    # Every module-level eddington_luminosity_erg_s delegates here with its documented mu_e.
+    from cgs_client import agn_broad_line_region, agn_feedback, galaxy_cosmic_xray_binaries_ulx, stellar_remnants
+
+    for m in (3.0, 1.0e8):
+        assert agn_feedback.eddington_luminosity_erg_s(m) == eddington_luminosity_erg_s(m, mu_e=1.0)
+        assert agn_broad_line_region.eddington_luminosity_erg_s(m) == eddington_luminosity_erg_s(m, mu_e=1.0)
+        assert stellar_remnants.eddington_luminosity_erg_s(m) == eddington_luminosity_erg_s(m, mu_e=1.17)
+        assert galaxy_cosmic_xray_binaries_ulx.eddington_luminosity_erg_s(m) == eddington_luminosity_erg_s(
+            m, mu_e=1.17
+        )
+        for mu_e in (1.0, 1.17, 2.0):
+            assert stellar_remnants.eddington_luminosity_erg_s(m, mu_e=mu_e) == eddington_luminosity_erg_s(m, mu_e)
+            assert galaxy_cosmic_xray_binaries_ulx.eddington_luminosity_erg_s(
+                m, mu_e=mu_e
+            ) == eddington_luminosity_erg_s(m, mu_e)
+
+
+# Modules that are SDK plumbing rather than the astrophysics library.
+_NON_LIBRARY_MODULES = frozenset({"__init__", "client", "jupyter", "mcp", "tools", "units"})
+# Same value as a units constant by coincidence, not the same physical quantity.
+_COINCIDENT_CONSTANTS = frozenset({"ICECUBE_PIVOT_ENERGY_GEV"})
+
+
+def find_local_unit_constant_copies(package_dir: pathlib.Path) -> list[str]:
+    """Return ``module.NAME`` for every top-level constant that copies a ``units`` constant.
+
+    A copy is a module-level upper-case assignment whose name is a ``units`` constant name,
+    or whose value equals a ``units`` constant to 1 part in 10^6. Such constants must be
+    imported (``from .units import X`` or ``X as LOCAL_NAME``) instead.
+    """
+    unit_consts = {
+        name: float(getattr(units_mod, name))
+        for name in units_mod.__all__
+        if name.isupper() and not name.startswith("DEFAULT_") and isinstance(getattr(units_mod, name), float)
+    }
+    found: list[str] = []
+    for path in sorted(package_dir.glob("*.py")):
+        if path.stem in _NON_LIBRARY_MODULES:
+            continue
+        module = importlib.import_module(f"{package_dir.name}.{path.stem}")
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                name = node.target.id
+            else:
+                continue
+            bare = name.lstrip("_")
+            if not bare.isupper() or bare.startswith("DEFAULT_") or bare in _COINCIDENT_CONSTANTS:
+                continue
+            value = getattr(module, name, None)
+            same_value = (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value != 0
+                and any(math.isclose(value, u, rel_tol=1e-6) for u in unit_consts.values())
+            )
+            if bare in unit_consts or same_value:
+                found.append(f"{path.stem}.{name}")
+    return found
+
+
+def test_no_module_redefines_a_units_constant() -> None:
+    package_dir = pathlib.Path(units_mod.__file__).resolve().parent
+    copies = find_local_unit_constant_copies(package_dir)
+    assert copies == [], f"import these from cgs_client.units instead of redefining them: {copies}"
+

@@ -410,7 +410,7 @@ const ATOMIC_CATALOG: &[StaticTransition] = &[
         gamma_s_inv: 2.950e9,
         ip_ev: 8.15,
         phase: IonPhase::Low,
-        source: "Cashman+2017",
+        source: "Morton2003",
         doublet_partner: None,
     },
     StaticTransition {
@@ -419,10 +419,10 @@ const ATOMIC_CATALOG: &[StaticTransition] = &[
         ion_key: "SiII",
         lambda_rest_a: 1193.2897,
         f_osc: 0.5820,
-        gamma_s_inv: 4.080e9,
+        gamma_s_inv: 4.070e9,
         ip_ev: 8.15,
         phase: IonPhase::Low,
-        source: "Cashman+2017",
+        source: "Morton2003",
         doublet_partner: None,
     },
     StaticTransition {
@@ -431,10 +431,10 @@ const ATOMIC_CATALOG: &[StaticTransition] = &[
         ion_key: "SiII",
         lambda_rest_a: 1190.4158,
         f_osc: 0.2920,
-        gamma_s_inv: 4.100e9,
+        gamma_s_inv: 4.080e9,
         ip_ev: 8.15,
         phase: IonPhase::Low,
-        source: "Cashman+2017",
+        source: "Morton2003",
         doublet_partner: None,
     },
     StaticTransition {
@@ -2728,7 +2728,7 @@ mod tests {
         assert_eq!(ovi.len(), 2);
         assert!((ovi[0].lambda_rest_a - 1031.9261).abs() < 1e-3);
         let cashman = lookup_atomic_transitions(Some("Cashman"), None, None);
-        assert!(cashman.len() >= 4);
+        assert!(cashman.len() >= 3);
         let optical = lookup_atomic_transitions(None, Some(3000.0), Some(6000.0));
         assert!(optical.iter().any(|t| t.id == "CaII 3934"));
         assert!(optical.iter().any(|t| t.id == "NaI 5891"));
