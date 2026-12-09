@@ -80,6 +80,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    JULIAN_YEAR_S,
+    KB_ERG_K as K_B_ERG_PER_K,
+    KEV_ERG as KEV_TO_ERG,
+    KEV_TO_K,
+    KM_CM as KM_TO_CM,
+    MP_G as PROTON_MASS_G,
+    MSUN_G as SOLAR_MASS_G,
+)
 
 __all__ = [
     "BIRNBOIM_DEKEL03_STABILITY_THRESHOLD",
@@ -105,26 +114,6 @@ __all__ = [
     "virial_temperature_k",
 ]
 
-#: Proton mass in CGS units [g] (CODATA 2018).
-PROTON_MASS_G: float = 1.67262192369e-24
-
-#: Boltzmann constant in CGS units [erg K^-1] (CODATA 2018 exact).
-K_B_ERG_PER_K: float = 1.380649e-16
-
-#: Energy conversion factor from keV to erg [erg keV^-1] (CODATA 2018 exact).
-KEV_TO_ERG: float = 1.602176634e-9
-
-#: Temperature equivalent of 1 keV [K keV^-1] (k_B T = 1 keV).
-KEV_TO_K: float = KEV_TO_ERG / K_B_ERG_PER_K
-
-#: Kilometer to centimeter conversion factor [cm km^-1].
-KM_TO_CM: float = 1.0e5
-
-#: Nominal solar mass in CGS units [g] (IAU 2015 / CODATA 2018).
-SOLAR_MASS_G: float = 1.988409870698051e33
-
-#: Julian year in seconds [s yr^-1] (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 31557600.0
 
 #: Fiducial mean molecular weight for a fully ionized primordial/solar plasma.
 DEFAULT_MU: float = 0.59

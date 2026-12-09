@@ -31,6 +31,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Final, Literal, Sequence
+from .units import (
+    C_CM_S as SPEED_OF_LIGHT_CMS,
+    KM_CM,
+)
 
 __all__ = [
     "ANGSTROM_CM",
@@ -56,8 +60,6 @@ __all__ = [
 #: Electron rest mass :math:`m_e` [g] (CODATA 2018).
 ELECTRON_MASS_G: Final[float] = 9.109_383_7015e-28
 
-#: Exact speed of light in vacuum :math:`c` [cm s^-1] (SI 2019).
-SPEED_OF_LIGHT_CMS: Final[float] = 2.997_924_58e10
 
 #: Elementary charge :math:`e` in CGS electrostatic units [statC] (SI 2019 exact
 #: :math:`e_{\\rm SI} \\cdot c_{\\rm SI} \\cdot 10`).
@@ -66,8 +68,6 @@ ELEMENTARY_CHARGE_ESU: Final[float] = 4.803_204_712_570_263e-10
 #: Exact Angstrom in centimeters [cm].
 ANGSTROM_CM: Final[float] = 1.0e-8
 
-#: Exact kilometer in centimeters [cm].
-KM_CM: Final[float] = 1.0e5
 
 #: Fundamental CGS absorption constant :math:`m_e c / (\\pi e^2)` [cm^-2 s].
 MEC_OVER_PI_E2_CGS: Final[float] = (ELECTRON_MASS_G * SPEED_OF_LIGHT_CMS) / (

@@ -42,6 +42,12 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    G_CGS,
+    MPC_CM,
+    MP_G as M_P_G,
+    PC_CM,
+)
 
 __all__ = [
     "AB_ZERO_POINT_CGS",
@@ -77,20 +83,6 @@ __all__ = [
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_ERG_S: float = 6.626_070_15e-27
 
-#: Proton mass [g] (CODATA 2018).
-M_P_G: float = 1.672_621_923_69e-24
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-_AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * _AU_CM
-
-#: Megaparsec [cm] (10^6 pc).
-MPC_CM: float = 1.0e6 * PC_CM
 
 #: Surface area of a 10 pc sphere [cm^2], 4 * pi * (10 pc)^2.
 FOUR_PI_TEN_PC_CM2: float = 4.0 * math.pi * (10.0 * PC_CM) * (10.0 * PC_CM)

@@ -32,6 +32,11 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    MPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -84,14 +89,6 @@ ICECUBE_2022_PHI0_GEV_CM2_S_SR: float = 1.44e-8
 #: IceCube Collaboration (2022) astrophysical diffuse power-law spectral index.
 ICECUBE_2022_SPECTRAL_INDEX: float = 2.37
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec [cm] (10^6 pc).
-MPC_CM: float = 1.0e6 * PC_CM
 
 #: Optical depth above which exp(-tau) underflows cleanly to 0.0 in IEEE-754 float64.
 TAU_UNDERFLOW_LIMIT: float = 745.0

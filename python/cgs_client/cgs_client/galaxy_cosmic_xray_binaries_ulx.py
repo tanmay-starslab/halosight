@@ -52,6 +52,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    eddington_luminosity_erg_s as _units_eddington_luminosity_erg_s,
+    C_CM_S,
+    GM_SUN_CGS,
+    G_CGS,
+    MP_G,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "C_CM_S",
@@ -80,24 +88,10 @@ __all__ = [
     "ulx_apparent_luminosity_erg_s",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
 
 #: Pure-hydrogen (:math:`\mu_e = 1`) Eddington luminosity per solar mass
 #: :math:`4\pi (GM)_\odot m_p c / \sigma_T` in :math:`\mathrm{erg\,s^{-1}\,M_\odot^{-1}}`.
-L_EDD_HYDROGEN_PER_MSUN_ERG_S: float = 4.0 * math.pi * GM_SUN_CGS * MP_G * C_CM_S / SIGMA_T_CM2
+L_EDD_HYDROGEN_PER_MSUN_ERG_S: float = _units_eddington_luminosity_erg_s(1.0, mu_e=1.0)
 
 #: Mean molecular weight per free electron for fully ionized solar-metallicity gas.
 DEFAULT_MU_E: float = 1.17
@@ -190,7 +184,7 @@ def eddington_luminosity_erg_s(
     """
     mass = _validate_positive(m_compact_msun, "m_compact_msun")
     mu_e_val = _validate_positive(mu_e, "mu_e")
-    return mass * mu_e_val * L_EDD_HYDROGEN_PER_MSUN_ERG_S
+    return _units_eddington_luminosity_erg_s(mass, mu_e=mu_e_val)
 
 
 def slim_disk_eddington_luminosity_ratio(

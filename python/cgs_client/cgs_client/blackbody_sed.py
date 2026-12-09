@@ -25,6 +25,12 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    C_CM_S,
+    JULIAN_YEAR_S,
+    KB_ERG_K,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "ANGSTROM_CM",
@@ -48,8 +54,6 @@ __all__ = [
     "wien_peak_wavelength_a",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact Angstrom in centimeters [cm A^-1].
 ANGSTROM_CM: float = 1.0e-8
@@ -60,14 +64,10 @@ C_ANGSTROM_S: float = C_CM_S / ANGSTROM_CM
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
 
 #: Electron mass [g] (CODATA 2018).
 M_E_G: float = 9.109_383_701_5e-28
 
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
 
 #: Stefan-Boltzmann constant [erg s^-1 cm^-2 K^-4] derived from exact SI 2019 constants.
 SIGMA_SB_CGS: float = (
@@ -89,8 +89,6 @@ DEFAULT_DUST_BETA: float = 1.8
 #: Conversion factor from microgauss to gauss [G uG^-1].
 UG_TO_G: float = 1.0e-6
 
-#: Exact IAU Julian year in seconds [s yr^-1].
-JULIAN_YEAR_S: float = 365.25 * 86_400.0
 
 #: Megayear in seconds [s Myr^-1].
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S

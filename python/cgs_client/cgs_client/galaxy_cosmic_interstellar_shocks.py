@@ -35,6 +35,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    KM_CM,
+    MP_G as PROTON_MASS_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -67,17 +73,6 @@ __all__ = [
     "shock_kinetic_energy_flux_cgs",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
-
-#: Proton mass in CGS [g] (CODATA 2018).
-PROTON_MASS_G: float = 1.672_621_923_69e-24
 
 #: Default mean gas mass per hydrogen nucleus (solar/cosmic ISM, n_He/n_H ~ 0.1).
 DEFAULT_MU_H: float = 1.4

@@ -47,6 +47,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Sequence
+from .units import (
+    GYR_S as _GYR_S,
+)
 
 __all__ = [
     "ABELL_RICHNESS_THRESHOLDS",
@@ -76,8 +79,6 @@ _PC_KM: float = (648_000.0 / math.pi) * _AU_KM
 #: Megaparsec [km] (10^6 pc).
 _MPC_KM: float = 1.0e6 * _PC_KM
 
-#: Exact gigayear [s] (10^9 Julian years of 365.25 * 86400 s, IAU).
-_GYR_S: float = 3.155_76e16
 
 #: Conversion factor from Mpc / (km s^-1) to Gyr (~977.79222168 Gyr).
 MPC_PER_KMS_TO_GYR: float = _MPC_KM / _GYR_S

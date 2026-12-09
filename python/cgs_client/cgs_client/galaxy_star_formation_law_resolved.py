@@ -80,6 +80,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    GYR_S as _GYR_S,
+)
 
 __all__ = [
     "BIGIEL08_DEFAULT_T_DEP_H2_GYR",
@@ -111,8 +114,6 @@ _AU_M: float = 149_597_870_700.0
 #: Exact IAU 2012 parsec in kilometers: ``(648_000 / pi) * au / 1000`` [km].
 _PC_KM: float = (648_000.0 / math.pi) * (_AU_M * 1.0e-3)
 
-#: Exact Julian gigayear in seconds: ``365.25 * 86400 * 1e9`` [s].
-_GYR_S: float = 365.25 * 86_400.0 * 1.0e9
 
 #: Exact conversion factor ``(1 kpc) / (1 km s^-1)`` in Gyr (~0.97779222 Gyr).
 KPC_PER_KMS_IN_GYR: float = (1.0e3 * _PC_KM) / _GYR_S

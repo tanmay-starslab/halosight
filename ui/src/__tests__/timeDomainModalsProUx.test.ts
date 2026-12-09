@@ -2,172 +2,164 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { ExoplanetSpecModal } from '../components/ExoplanetSpecModal';
+import { HabitabilityEbmModal } from '../components/HabitabilityEbmModal';
+import { TimeSeriesStudioModal } from '../components/TimeSeriesStudioModal';
+import { TransientsModal } from '../components/TransientsModal';
+import { itSharedSkeletonCss, itToolkitModalProUx, mounted, visibleSkeletons, waitFor } from '../test/toolkitModalProUx';
 
-function readUiFile(relPath: string): string {
-  return readFileSync(resolve(process.cwd(), relPath), 'utf8');
-}
+const epoch = (i: number) => ({
+  epoch_idx: i,
+  snap_num: 90 + i,
+  redshift: 0.5 - 0.5 * i,
+  scale_factor: 1 / (1.5 - 0.5 * i),
+  lookback_gyr: 5 - 5 * i,
+  label: `snap ${90 + i}`,
+  applied_center_kpc: [0, 0, 0] as [number, number, number],
+  num_cells: 1000,
+});
 
-describe('Wave 172E Time-Domain & Exoplanet Modals Pro-Studio UX', () => {
-  it('wires shimmer skeletons, semantic cursors, and >=24px touch targets in TimeSeriesStudioModal', () => {
-    const src = readUiFile('src/components/TimeSeriesStudioModal.ts');
+/** Minimal /api/timeseries/open manifest: two epochs, so epoch ticks render before the frame request. */
+const TS_MANIFEST = {
+  sequence: {
+    sequence_id: 'demo-seq',
+    title: 'Demo sequence',
+    source_kind: 'demo',
+    grid_size: 8,
+    half_extent_kpc: 100,
+    scale_bar_kpc: 50,
+    recenter_mpb: true,
+    epochs: [epoch(0), epoch(1)],
+    metric_track: { epochs: [] },
+  },
+  active_field: 'density',
+  active_field_label: 'Gas density',
+  active_field_units: 'g cm^-3',
+  active_view: 'projection',
+  locked_joint_bounds: [0, 1],
+  cached_frames: 0,
+  max_cached_frames: 8,
+  cache_hits: 0,
+  cache_misses: 0,
+  cache_evictions: 0,
+  elapsed_ms: 1,
+};
 
-    assert.match(
-      src,
-      /import \{ renderSkeletonCardStack, renderSkeletonLines \} from '\.\.\/lib\/skeletonMarkup';/,
+describe('Wave 172E Time-Domain & Exoplanet Modals Pro-Studio UX (mounted)', () => {
+  itToolkitModalProUx({
+    name: 'TimeSeriesStudioModal',
+    create: () => new TimeSeriesStudioModal(),
+    runPath: '/api/timeseries/open',
+    skeletonLabels: [
+      'Loading time-series evolution sequence',
+      'Loading epoch telemetry metrics',
+      'Loading evolution epoch timeline',
+    ],
+    canvases: 4,
+    tabs: 0,
+    pointerSelectors: ['.ts-btn', '.ts-seg-btn', '.ts-select'],
+    lightSelector: '.ts-viewport-skeleton',
+    errorTexts: ['Sequence telemetry unavailable.'],
+  });
+
+  it('TimeSeriesStudioModal: a failed epoch frame after a good manifest renders pointer epoch ticks and clears skeletons', async () => {
+    await mounted(
+      {
+        name: 'TimeSeriesStudioModal',
+        create: () => new TimeSeriesStudioModal(),
+        runPath: '/api/timeseries/frame',
+        routes: { '/api/timeseries/open': () => TS_MANIFEST },
+        skeletonLabels: [],
+        canvases: 0,
+        tabs: 0,
+        pointerSelectors: [],
+      },
+      'error500',
+      async (body) => {
+        await waitFor(() => (body.textContent ?? '').includes('Epoch telemetry unavailable.'), 'epoch failure copy');
+        const ticks = Array.from(body.querySelectorAll<HTMLElement>('.ts-epoch-tick'));
+        assert.equal(ticks.length, 2, 'one epoch tick per manifest epoch');
+        for (const tick of ticks) assert.equal(getComputedStyle(tick).cursor, 'pointer');
+        assert.equal(visibleSkeletons(body).length, 0, 'no shimmer skeleton left after the frame failure');
+      },
     );
-    assert.match(src, /label: 'Loading time-series evolution sequence'/);
-    assert.match(src, /label: 'Loading epoch telemetry metrics'/);
-    assert.match(src, /label: 'Loading evolution epoch timeline'/);
-    assert.doesNotMatch(src, />Loading sequence\.\.\.</);
-    assert.doesNotMatch(src, />Loading…<|>Loading\.\.\.</);
-
-    // Every canvas in TimeSeriesStudioModal must carry semantic crosshair cursor
-    const canvasTags = src.match(/<canvas\b[^>]*>/g) ?? [];
-    assert.equal(canvasTags.length, 4, 'TimeSeriesStudioModal should have 1 main + 3 sparkline canvases');
-    for (const tag of canvasTags) {
-      assert.match(tag, /data-cursor="crosshair"/, `Canvas missing crosshair cursor: ${tag}`);
-    }
-
-    // Interactive controls & dynamic epoch ticks carry pointer cursor
-    assert.match(src, /class="ts-btn" data-cursor="pointer"/);
-    assert.match(src, /class="ts-seg-btn active" data-cursor="pointer"/);
-    assert.match(src, /class="ts-select" data-cursor="pointer"/);
-    assert.match(src, /class="ts-epoch-tick" data-cursor="pointer"/);
-
-    // WCAG >= 24px touch targets + dark/light + reduced motion
-    assert.match(src, /min-height:\s*24px;/);
-    assert.match(src, /min-width:\s*24px;/);
-    assert.match(src, /\[data-theme='light'\] \.ts-viewport-skeleton/);
-    assert.match(src, /@media \(prefers-reduced-motion: reduce\)/);
-
-    // Terminal failure paths clear readout & epoch skeletons instead of leaving aria-busy stuck
-    assert.match(src, /Sequence telemetry unavailable\./);
-    assert.match(src, /Epoch telemetry unavailable\./);
   });
 
-  it('wires cold shimmer skeletons and semantic cursors in TransientsModal', () => {
-    const src = readUiFile('src/components/TransientsModal.ts');
-
-    assert.match(
-      src,
-      /import \{ renderSkeletonCardStack, renderSkeletonLines \} from '\.\.\/lib\/skeletonMarkup';/,
-    );
-    assert.match(src, /private renderColdSkeletons\(\): void/);
-    assert.match(src, /label: 'Loading transient KPI diagnostics'/);
-    assert.match(src, /label: 'Loading survey detectability diagnostics'/);
-    assert.match(src, /label: 'Loading AT2017gfo kilonova ejecta diagnostics'/);
-    assert.match(src, /label: 'Loading TDE observational benchmarks'/);
-    assert.match(src, /label: 'Loading Sedov-Taylor SNR feedback diagnostics'/);
-    assert.doesNotMatch(src, />Loading…<|>Loading\.\.\.</);
-
-    // All 8 plot canvases carry semantic crosshair cursor
-    const canvasTags = src.match(/<canvas\b[^>]*>/g) ?? [];
-    assert.equal(canvasTags.length, 8, 'TransientsModal should have 8 plot canvases');
-    for (const tag of canvasTags) {
-      assert.match(tag, /data-cursor="crosshair"/, `Canvas missing crosshair cursor: ${tag}`);
-    }
-
-    // Tabs, buttons, selects, sliders carry semantic pointer cursor
-    const tabTags = src.match(/class="trn-tab-btn[^"]*"[^>]*>/g) ?? [];
-    assert.equal(tabTags.length, 4, 'TransientsModal should have 4 tabs');
-    for (const tag of tabTags) {
-      assert.match(tag, /data-cursor="pointer"/, `Tab missing pointer cursor: ${tag}`);
-    }
-    assert.match(src, /class="trn-select" data-cursor="pointer"/);
-    assert.match(src, /class="trn-btn" data-cursor="pointer"/);
-    assert.match(src, /class="trn-close-btn" data-cursor="pointer"/);
+  itToolkitModalProUx({
+    name: 'TransientsModal',
+    create: () => new TransientsModal(),
+    runPath: '/api/transients/lightcurve',
+    skeletonLabels: [
+      'Loading transient KPI diagnostics',
+      'Loading survey detectability diagnostics',
+      'Loading AT2017gfo kilonova ejecta diagnostics',
+      'Loading TDE observational benchmarks',
+      'Loading Sedov-Taylor SNR feedback diagnostics',
+    ],
+    canvases: 8,
+    tabs: 4,
+    pointerSelectors: ['.trn-select', '.trn-btn', '.trn-close-btn'],
+    targets24: false,
   });
 
-  it('wires cold shimmer skeletons and semantic cursors in ExoplanetSpecModal', () => {
-    const src = readUiFile('src/components/ExoplanetSpecModal.ts');
-
-    assert.match(
-      src,
-      /import \{ renderSkeletonCardStack, renderSkeletonLines \} from '\.\.\/lib\/skeletonMarkup';/,
-    );
-    assert.match(src, /private renderColdSkeletons\(\): void/);
-    assert.match(src, /label: 'Loading JWST exoplanet spectroscopy KPIs'/);
-    assert.match(src, /label: 'Loading molecular species detection budget'/);
-    assert.match(src, /label: 'Loading molecular opacity toggles'/);
-    assert.match(src, /label: 'Loading JWST exoplanet benchmarks'/);
-    assert.doesNotMatch(src, />Loading…<|>Loading\.\.\.</);
-
-    // All 7 plot canvases carry semantic crosshair cursor
-    const canvasTags = src.match(/<canvas\b[^>]*>/g) ?? [];
-    assert.equal(canvasTags.length, 7, 'ExoplanetSpecModal should have 7 plot canvases');
-    for (const tag of canvasTags) {
-      assert.match(tag, /data-cursor="crosshair"/, `Canvas missing crosshair cursor: ${tag}`);
-    }
-
-    // Tabs, controls, species chips, and clickable benchmark rows carry pointer cursor
-    const tabTags = src.match(/class="exospec-tab-btn[^"]*"[^>]*>/g) ?? [];
-    assert.equal(tabTags.length, 4, 'ExoplanetSpecModal should have 4 tabs');
-    for (const tag of tabTags) {
-      assert.match(tag, /data-cursor="pointer"/, `Tab missing pointer cursor: ${tag}`);
-    }
-    assert.match(src, /class="exospec-chip [^"]*" data-cursor="pointer"/);
-    assert.match(src, /class="exospec-bench-click [^"]*" data-cursor="pointer"/);
-
-    // Independent settlement prevents partial failures from stranding skeletons
-    assert.match(src, /Promise\.allSettled\(\[analyzePromise, benchPromise\]\)/);
+  itToolkitModalProUx({
+    name: 'ExoplanetSpecModal',
+    create: () => new ExoplanetSpecModal(),
+    runPath: '/api/exoplanet/analyze',
+    routes: {
+      '/api/exoplanet/benchmarks': () => ({
+        presets: [{ id: 'wasp39b', name: 'WASP-39 b' }],
+        benchmarks: [
+          {
+            planet_name: 'WASP-39 b',
+            preset_id: 'wasp39b',
+            instrument: 'NIRSpec PRISM',
+            r_p_label: '1.27 R_J',
+            t_eq_k: 1166,
+            scale_height_km: 1000,
+            key_detections: 'CO2, SO2',
+            flagship_sigma: '26',
+            citation: 'JWST ERS 2023',
+          },
+        ],
+      }),
+    },
+    skeletonLabels: [
+      'Loading JWST exoplanet spectroscopy KPIs',
+      'Loading molecular species detection budget',
+      'Loading molecular opacity toggles',
+      'Loading JWST exoplanet benchmarks',
+    ],
+    canvases: 7,
+    tabs: 4,
+    // Benchmark rows render once both requests settle (Promise.allSettled), so check them after a failed analyze.
+    cursorRun: 'error500',
+    pointerSelectors: ['.exospec-bench-click'],
+    targets24: false,
   });
 
-  it('wires cold shimmer skeletons, replaces raw Loading citations text, and adds semantic cursors in HabitabilityEbmModal', () => {
-    const src = readUiFile('src/components/HabitabilityEbmModal.ts');
-
-    assert.match(
-      src,
-      /import \{ renderSkeletonCardStack, renderSkeletonLines \} from '\.\.\/lib\/skeletonMarkup';/,
-    );
-    assert.match(src, /private renderColdSkeletons\(\): void/);
-    assert.match(src, /label: 'Loading 1D climate EBM KPI metrics'/);
-    assert.match(src, /label: 'Loading habitable-zone exoplanet benchmarks'/);
-    assert.match(src, /label: 'Loading Earth Similarity Index breakdown'/);
-    assert.match(src, /label: 'Loading astrophysical habitability literature citations'/);
-    assert.doesNotMatch(src, /Loading Kopparapu\+13\/14/);
-    assert.doesNotMatch(src, />Loading…<|>Loading\.\.\.</);
-
-    // All 6 plot canvases carry semantic crosshair cursor
-    const canvasTags = src.match(/<canvas\b[^>]*>/g) ?? [];
-    assert.equal(canvasTags.length, 6, 'HabitabilityEbmModal should have 6 plot canvases');
-    for (const tag of canvasTags) {
-      assert.match(tag, /data-cursor="crosshair"/, `Canvas missing crosshair cursor: ${tag}`);
-    }
-
-    // Tabs, controls, and clickable benchmark rows carry pointer cursor
-    const tabTags = src.match(/class="hab-tab-btn[^"]*"[^>]*>/g) ?? [];
-    assert.equal(tabTags.length, 4, 'HabitabilityEbmModal should have 4 tabs');
-    for (const tag of tabTags) {
-      assert.match(tag, /data-cursor="pointer"/, `Tab missing pointer cursor: ${tag}`);
-    }
-    assert.match(src, /class="hab-row-click [^"]*" data-cursor="pointer"/);
+  itToolkitModalProUx({
+    name: 'HabitabilityEbmModal',
+    create: () => new HabitabilityEbmModal(),
+    runPath: '/api/habitability/analyze',
+    skeletonLabels: [
+      'Loading 1D climate EBM KPI metrics',
+      'Loading habitable-zone exoplanet benchmarks',
+      'Loading Earth Similarity Index breakdown',
+      'Loading astrophysical habitability literature citations',
+    ],
+    canvases: 6,
+    tabs: 4,
+    pointerSelectors: [],
+    targets24: false,
   });
 
-  it('verifies generated skeleton markup and shared CSS accessibility invariants', () => {
-    const cardHtml = renderSkeletonCardStack({
-      label: 'Loading transient KPI diagnostics',
-      cards: [{ titleWidth: 42, lineWidths: [82, 60], compact: true }],
-    });
-    assert.match(cardHtml, /role="status"/);
-    assert.match(cardHtml, /aria-busy="true"/);
-    assert.match(cardHtml, /aria-label="Loading transient KPI diagnostics"/);
-
-    const linesHtml = renderSkeletonLines({
-      label: 'Loading astrophysical habitability literature citations',
-      widths: [64, 88, 72],
-      compact: true,
-    });
-    assert.match(linesHtml, /role="status"/);
-    assert.match(linesHtml, /aria-busy="true"/);
-
-    const loadingCss = readUiFile('src/styles/nonblocking-loading.css');
-    assert.match(loadingCss, /\[data-theme='light'\] \.cgs-skeleton-card/);
-    assert.match(loadingCss, /@media \(prefers-reduced-motion: reduce\)/);
-
-    const cursorCss = readUiFile('src/styles/contextual-cursors.css');
-    assert.match(cursorCss, /\[data-cursor="crosshair"\]/);
-    assert.match(cursorCss, /\[data-cursor="pointer"\]/);
-    assert.match(cursorCss, /\[data-cursor="ew-resize"\]/);
+  it('result-only species chips and scorecard rows keep the pointer cursor hook (residual source check)', () => {
+    // Both render only from a full /analyze result; there is no fixture for those payloads yet.
+    const read = (rel: string) => readFileSync(resolve(process.cwd(), rel), 'utf8');
+    assert.match(read('src/components/ExoplanetSpecModal.ts'), /class="exospec-chip [^"]*" data-cursor="pointer"/);
+    assert.match(read('src/components/HabitabilityEbmModal.ts'), /class="hab-row-click [^"]*" data-cursor="pointer"/);
   });
+
+  itSharedSkeletonCss('Loading transient KPI diagnostics');
 });

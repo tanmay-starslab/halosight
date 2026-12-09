@@ -31,6 +31,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S,
+    KB_ERG_K,
+    MP_G,
+    MSUN_G,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "C_CM_S",
@@ -63,29 +73,10 @@ __all__ = [
     "viscous_timescale_yr",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Nominal solar mass [g] derived from (GM)_sun^N / G.
-MSUN_G: float = GM_SUN_CGS / G_CGS
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
 
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
 
 #: Stefan-Boltzmann constant [erg s^-1 cm^-2 K^-4] derived from exact SI 2019 constants.
 SIGMA_SB_CGS: float = (
@@ -95,8 +86,6 @@ SIGMA_SB_CGS: float = (
     / (15.0 * math.pow(H_PLANCK_ERG_S, 3.0) * C_CM_S * C_CM_S)
 )
 
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Default inner disk edge in gravitational radii (Schwarzschild ISCO = 6 r_g).
 DEFAULT_DISK_R_IN_RG: float = 6.0

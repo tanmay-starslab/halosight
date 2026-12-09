@@ -72,6 +72,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    GYR_S as GYR_TO_S,
+    KB_ERG_K as K_B_ERG_PER_K,
+    KEV_ERG as KEV_TO_ERG,
+    KEV_TO_K,
+)
 
 __all__ = [
     "BETA_MODEL_MIN_BETA",
@@ -101,20 +107,10 @@ __all__ = [
     "voit15_precipitation_ratio",
 ]
 
-#: Boltzmann constant in CGS units [erg K^-1] (CODATA 2018 exact).
-K_B_ERG_PER_K: float = 1.380649e-16
-
-#: Energy conversion factor from keV to erg [erg keV^-1] (CODATA 2018 exact).
-KEV_TO_ERG: float = 1.602176634e-9
-
-#: Temperature equivalent of 1 keV [K keV^-1] (k_B T = 1 keV).
-KEV_TO_K: float = KEV_TO_ERG / K_B_ERG_PER_K
 
 #: Kiloparsec to kilometer conversion factor [km kpc^-1] (IAU 2012 exact).
 KPC_TO_KM: float = 3.0856775814913673e16
 
-#: Julian gigayear in seconds [s Gyr^-1] (365.25 * 86400 * 1e9 s).
-GYR_TO_S: float = 3.15576e16
 
 #: Fiducial total-particle-to-electron number ratio for a fully ionized solar plasma.
 DEFAULT_N_TOTAL_OVER_NE: float = 1.92

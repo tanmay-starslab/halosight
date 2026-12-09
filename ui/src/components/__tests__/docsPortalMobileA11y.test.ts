@@ -1,13 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
-const REPO_ROOT = resolve(process.cwd(), '..');
-
-function readRepoFile(rel: string): string {
-  return readFileSync(resolve(REPO_ROOT, rel), 'utf8');
-}
+import { key, withDocsSite, type MountedDocs } from '../../test/docsSite';
 
 interface RGB {
   r: number;
@@ -56,589 +50,216 @@ function contrastRatio(a: RGB, b: RGB): number {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-function extractCssVar(block: string, varName: string): string {
-  const re = new RegExp(`${varName}\\s*:\\s*([^;]+);`);
-  const match = block.match(re);
-  assert.ok(match, `Missing CSS variable ${varName}`);
-  return match[1].trim();
+function cssVar(d: MountedDocs, name: string): string {
+  return d.win.getComputedStyle(d.doc.documentElement as never).getPropertyValue(name).trim();
 }
 
-describe('Issue #1741: /docs portal mobile layout, off-screen sidebar inertness, WCAG AA contrast & target sizes', () => {
-  const html = readRepoFile('docs-site/index.html');
-  const css = readRepoFile('docs-site/styles.css');
-  const js = readRepoFile('docs-site/docs.js');
+/** Switch theme through the page's own toggle until `data-theme` matches. */
+function setTheme(d: MountedDocs, theme: 'dark' | 'light'): void {
+  const btn = d.doc.getElementById('theme-toggle') as HTMLButtonElement;
+  for (let i = 0; i < 2 && d.doc.documentElement.getAttribute('data-theme') !== theme; i++) btn.click();
+  assert.equal(d.doc.documentElement.getAttribute('data-theme'), theme, `theme toggle must reach ${theme}`);
+}
 
-  it('prevents 390px brand/search overlap and enforces >=24px touch targets in CSS and HTML', () => {
-    assert.match(
-      html,
-      /<a\s+class="brand-link"\s+href="#overview"\s+aria-label="HaloSight Docs"/,
-      'brand-link must include aria-label so mobile icon-only view keeps accessible name',
-    );
-    assert.match(
-      html,
-      /id="menu-toggle"[^>]*aria-controls="docs-sidebar"/,
-      'menu-toggle must reference docs-sidebar via aria-controls',
-    );
+describe('Issue #1741: /docs portal mobile layout, off-screen sidebar inertness, WCAG AA contrast & target sizes (mounted)', () => {
+  it('prevents 390px brand/search overlap and enforces >=24px touch targets', async () => {
+    await withDocsSite(
+      (d) => {
+        const brand = d.doc.querySelector('a.brand-link')!;
+        assert.equal(brand.getAttribute('href'), '#overview');
+        assert.equal(brand.getAttribute('aria-label'), 'HaloSight Docs', 'icon-only brand keeps an accessible name');
+        assert.equal(d.doc.getElementById('menu-toggle')!.getAttribute('aria-controls'), 'docs-sidebar');
 
-    const topbarLeft = css.match(/\.topbar-left\s*\{([^}]*)\}/);
-    assert.ok(topbarLeft && topbarLeft[1].includes('flex-shrink: 0'), '.topbar-left must set flex-shrink: 0');
+        assert.equal(d.css('.topbar-left').flexShrink, '0');
+        assert.equal(d.css('.topbar-actions').flexShrink, '0');
+        assert.equal(parseFloat(d.css('.search-wrap').minWidth), 0, '.search-wrap must be allowed to shrink');
+        assert.equal(d.css('.menu-btn').minWidth, '34px');
+        assert.equal(d.css('.menu-btn').flexShrink, '0');
 
-    const topbarActions = css.match(/\.topbar-actions\s*\{([^}]*)\}/);
-    assert.ok(topbarActions && topbarActions[1].includes('flex-shrink: 0'), '.topbar-actions must set flex-shrink: 0');
-
-    const searchWrap = css.match(/\.search-wrap\s*\{([^}]*)\}/);
-    assert.ok(searchWrap && searchWrap[1].includes('min-width: 0'), '.search-wrap must allow shrinking with min-width: 0');
-
-    const menuBtn = css.match(/\n\.menu-btn\s*\{([^}]*)\}/);
-    assert.ok(menuBtn, 'Expected standalone .menu-btn rule');
-    assert.ok(menuBtn[1].includes('min-width: 34px'), '.menu-btn must enforce min-width: 34px');
-    assert.ok(menuBtn[1].includes('flex-shrink: 0'), '.menu-btn must set flex-shrink: 0');
-
-    const copyBtn = css.match(/\.copy-btn\s*\{([^}]*)\}/);
-    assert.ok(copyBtn, 'Expected .copy-btn rule');
-    assert.ok(copyBtn[1].includes('min-height: 24px'), '.copy-btn must enforce min-height: 24px');
-    assert.ok(copyBtn[1].includes('min-width: 24px'), '.copy-btn must enforce min-width: 24px');
-
-    const mobile520Idx = css.indexOf('@media (max-width: 520px)');
-    assert.ok(mobile520Idx !== -1, 'Expected @media (max-width: 520px) responsive rule');
-    const mobile520Block = css.slice(mobile520Idx);
-    assert.match(mobile520Block, /\.brand-link span\s*\{[^}]*display:\s*none;/, 'Must hide .brand-link text label <= 520px');
-    assert.match(mobile520Block, /\.brand-link\s*\{[^}]*min-width:\s*(?:2[4-9]|[3-9]\d)px;/, 'Icon-only .brand-link must stay >= 24px wide');
-  });
-
-  it('hides closed off-screen sidebar from visibility and pointer events below 900px', () => {
-    const mobile900Idx = css.indexOf('@media (max-width: 900px)');
-    assert.ok(mobile900Idx !== -1, 'Expected @media (max-width: 900px) responsive rule');
-    const mobile900Block = css.slice(mobile900Idx);
-    assert.match(
-      mobile900Block,
-      /\.docs-sidebar\s*\{[^}]*transform:\s*translateX\(-100%\);[^}]*visibility:\s*hidden;/,
-      'Mobile .docs-sidebar must default to visibility: hidden when off-screen',
-    );
-    assert.match(
-      mobile900Block,
-      /\.docs-sidebar:not\(\.is-open\)\s*\{[^}]*visibility:\s*hidden;[^}]*pointer-events:\s*none;/,
-      'Closed mobile .docs-sidebar:not(.is-open) must set visibility: hidden and pointer-events: none',
-    );
-    assert.match(
-      mobile900Block,
-      /\.docs-sidebar\.is-open\s*\{[^}]*transform:\s*translateX\(0\);[^}]*visibility:\s*visible;/,
-      'Open mobile .docs-sidebar.is-open must restore visibility: visible',
-    );
-  });
-
-  it('meets WCAG 1.4.3 AA (>= 4.5:1) contrast across Dark and Light themes', () => {
-    const darkRootMatch = css.match(/:root\s*\{([^}]*)\}/);
-    const lightRootMatch = css.match(/:root\[data-theme="light"\]\s*\{([^}]*)\}/);
-    assert.ok(darkRootMatch && lightRootMatch, 'Expected both :root and :root[data-theme="light"] blocks');
-
-    const darkBlock = darkRootMatch[1];
-    const lightBlock = lightRootMatch[1];
-
-    const darkMuted = parseHexColor(extractCssVar(darkBlock, '--text-muted'));
-    const darkElevated = parseHexColor(extractCssVar(darkBlock, '--bg-elevated'));
-    const darkHover = parseHexColor(extractCssVar(darkBlock, '--bg-hover'));
-    assert.ok(
-      contrastRatio(darkMuted, darkElevated) >= 4.5,
-      `Dark --text-muted on --bg-elevated must be >= 4.5:1 (got ${contrastRatio(darkMuted, darkElevated).toFixed(2)})`,
-    );
-    assert.ok(
-      contrastRatio(darkMuted, darkHover) >= 4.5,
-      `Dark --text-muted on --bg-hover must be >= 4.5:1 (got ${contrastRatio(darkMuted, darkHover).toFixed(2)})`,
-    );
-
-    const lightAccent = parseHexColor(extractCssVar(lightBlock, '--accent'));
-    const lightAccentSoft = parseRgbaColor(extractCssVar(lightBlock, '--accent-soft'));
-    const lightSidebarBg = parseHexColor(extractCssVar(lightBlock, '--bg-sidebar'));
-    const lightMainBg = parseHexColor(extractCssVar(lightBlock, '--bg-main'));
-    const lightMuted = parseHexColor(extractCssVar(lightBlock, '--text-muted'));
-    const lightElevated = parseHexColor(extractCssVar(lightBlock, '--bg-elevated'));
-    const lightHover = parseHexColor(extractCssVar(lightBlock, '--bg-hover'));
-    const lightSuccess = parseHexColor(extractCssVar(lightBlock, '--success'));
-
-    const activeTocBg = blendOver(lightAccentSoft.rgb, lightAccentSoft.alpha, lightSidebarBg);
-    const activeTocRatio = contrastRatio(lightAccent, activeTocBg);
-    assert.ok(
-      activeTocRatio >= 4.5,
-      `Light active TOC link on blended --accent-soft/--bg-sidebar must be >= 4.5:1 (got ${activeTocRatio.toFixed(2)})`,
-    );
-
-    const calloutBg = blendOver(lightAccentSoft.rgb, lightAccentSoft.alpha, lightMainBg);
-    assert.ok(
-      contrastRatio(lightAccent, calloutBg) >= 4.5,
-      `Light accent link inside callout must be >= 4.5:1 (got ${contrastRatio(lightAccent, calloutBg).toFixed(2)})`,
-    );
-    assert.ok(
-      contrastRatio(lightMuted, lightElevated) >= 4.5 && contrastRatio(lightMuted, lightHover) >= 4.5,
-      'Light --text-muted must be >= 4.5:1 on --bg-elevated and --bg-hover',
-    );
-    assert.ok(
-      contrastRatio(lightSuccess, lightElevated) >= 4.5,
-      'Light --success must be >= 4.5:1 on --bg-elevated for .copy-btn.is-copied',
-    );
-  });
-
-  it('syncs inert, aria-hidden, and aria-expanded on #docs-sidebar across toggle, Escape, TOC click, and resize', () => {
-    class FakeClassList {
-      private set = new Set<string>();
-      add(...tokens: string[]) {
-        tokens.forEach((t) => this.set.add(t));
-      }
-      remove(...tokens: string[]) {
-        tokens.forEach((t) => this.set.delete(t));
-      }
-      contains(token: string) {
-        return this.set.has(token);
-      }
-      toggle(token: string, force?: boolean) {
-        if (force === undefined) {
-          if (this.set.has(token)) {
-            this.set.delete(token);
-            return false;
-          }
-          this.set.add(token);
-          return true;
+        const copyBtns = Array.from(d.doc.querySelectorAll('.copy-btn'));
+        assert.ok(copyBtns.length > 0, 'docs.js must attach copy buttons');
+        for (const b of copyBtns) {
+          const cs = d.win.getComputedStyle(b as never);
+          assert.ok(parseFloat(cs.minHeight) >= 24 && parseFloat(cs.minWidth) >= 24, '.copy-btn must be >= 24px');
         }
-        if (force) {
-          this.set.add(token);
-          return true;
-        }
-        this.set.delete(token);
-        return false;
-      }
-    }
 
-    type Listener = (ev?: Record<string, unknown>) => void;
-
-    class FakeEl {
-      tagName: string;
-      id = '';
-      inert = false;
-      hidden = false;
-      textContent = '';
-      value = '';
-      innerHTML = '';
-      classList = new FakeClassList();
-      style: Record<string, string> = {};
-      attrs = new Map<string, string>();
-      listeners = new Map<string, Listener[]>();
-      focused = false;
-      constructor(tag: string, id = '') {
-        this.tagName = tag.toUpperCase();
-        this.id = id;
-      }
-      setAttribute(k: string, v: string) {
-        this.attrs.set(k, String(v));
-      }
-      getAttribute(k: string) {
-        return this.attrs.get(k) ?? null;
-      }
-      removeAttribute(k: string) {
-        this.attrs.delete(k);
-      }
-      addEventListener(type: string, fn: Listener) {
-        const list = this.listeners.get(type) ?? [];
-        list.push(fn);
-        this.listeners.set(type, list);
-      }
-      dispatch(type: string, ev: Record<string, unknown> = {}) {
-        for (const fn of this.listeners.get(type) ?? []) {
-          fn(ev);
-        }
-      }
-      focus() {
-        this.focused = true;
-      }
-      select() {}
-      querySelector() {
-        return null;
-      }
-      querySelectorAll() {
-        return [];
-      }
-      contains() {
-        return false;
-      }
-      scrollIntoView() {}
-    }
-
-    const sidebar = new FakeEl('aside', 'docs-sidebar');
-    const backdrop = new FakeEl('div', 'sidebar-backdrop');
-    const menuBtn = new FakeEl('button', 'menu-toggle');
-    const themeBtn = new FakeEl('button', 'theme-toggle');
-    const themeLabel = new FakeEl('span', 'theme-toggle-label');
-    const searchInput = new FakeEl('input', 'docs-search');
-    const resultsEl = new FakeEl('div', 'search-results');
-    const tocLink = new FakeEl('a');
-    tocLink.classList.add('toc-link');
-    tocLink.setAttribute('href', '#overview');
-    const skipLink = new FakeEl('a');
-    skipLink.classList.add('skip-link');
-    skipLink.setAttribute('href', '#main-content');
-    const mainContent = new FakeEl('main', 'main-content');
-    mainContent.setAttribute('tabindex', '-1');
-    const overviewSec = new FakeEl('section', 'overview');
-
-    const byId = new Map<string, FakeEl>([
-      ['docs-sidebar', sidebar],
-      ['sidebar-backdrop', backdrop],
-      ['menu-toggle', menuBtn],
-      ['theme-toggle', themeBtn],
-      ['theme-toggle-label', themeLabel],
-      ['docs-search', searchInput],
-      ['search-results', resultsEl],
-      ['main-content', mainContent],
-      ['overview', overviewSec],
-    ]);
-
-    const docListeners = new Map<string, Listener[]>();
-    const mqListeners: Listener[] = [];
-    let isMobile = true;
-
-    const fakeDocument = {
-      documentElement: new FakeEl('html'),
-      body: new FakeEl('body'),
-      getElementById: (id: string) => byId.get(id) ?? null,
-      querySelector: () => null,
-      querySelectorAll: (sel: string) => (sel === 'a[href^="#"]' ? [skipLink, tocLink] : []),
-      createElement: (tag: string) => new FakeEl(tag),
-      addEventListener: (type: string, fn: Listener) => {
-        const list = docListeners.get(type) ?? [];
-        list.push(fn);
-        docListeners.set(type, list);
+        // <= 520px: brand collapses to its icon but keeps a >= 24px target.
+        assert.equal(d.css('.brand-link span').display, 'none');
+        assert.ok(parseFloat(d.css('.brand-link').minWidth) >= 24);
       },
-    };
-
-    const fakeWindow: Record<string, unknown> = {
-      innerWidth: 390,
-      location: { search: '', pathname: '/docs' },
-      matchMedia: (q: string) => {
-        if (q === '(max-width: 900px)') {
-          return {
-            get matches() {
-              return isMobile;
-            },
-            addEventListener: (_: string, fn: Listener) => mqListeners.push(fn),
-          };
-        }
-        return { matches: false, addEventListener: () => {} };
-      },
-      addEventListener: () => {},
-      setTimeout: () => 0,
-      history: { replaceState: () => {} },
-    };
-    fakeWindow.window = fakeWindow;
-
-    const runDocsJs = new Function('window', 'document', 'URLSearchParams', 'navigator', js) as (
-      w: Record<string, unknown>,
-      d: unknown,
-      u: typeof URLSearchParams,
-      n: Record<string, unknown>,
-    ) => void;
-    runDocsJs(fakeWindow, fakeDocument, URLSearchParams, {});
-
-    // 1. Initial mobile load: sidebar closed -> inert & aria-hidden="true"
-    assert.equal(sidebar.inert, true);
-    assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
-    assert.equal(menuBtn.getAttribute('aria-expanded'), 'false');
-
-    // 2. Click menu toggle -> sidebar opens, inert cleared, aria-hidden removed
-    menuBtn.dispatch('click');
-    assert.equal(sidebar.classList.contains('is-open'), true);
-    assert.equal(sidebar.inert, false);
-    assert.equal(sidebar.getAttribute('aria-hidden'), null);
-    assert.equal(menuBtn.getAttribute('aria-expanded'), 'true');
-
-    // 3. Escape closes sidebar and returns focus to menu toggle
-    for (const fn of docListeners.get('keydown') ?? []) {
-      fn({ key: 'Escape' });
-    }
-    assert.equal(sidebar.classList.contains('is-open'), false);
-    assert.equal(sidebar.inert, true);
-    assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
-    assert.equal(menuBtn.getAttribute('aria-expanded'), 'false');
-    assert.equal(menuBtn.focused, true);
-
-    // 4. Open again, then click TOC link -> closes, restores inert, and transfers focus to #overview
-    menuBtn.dispatch('click');
-    assert.equal(sidebar.inert, false);
-    tocLink.dispatch('click', { preventDefault: () => {} });
-    assert.equal(sidebar.classList.contains('is-open'), false);
-    assert.equal(sidebar.inert, true);
-    assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
-    assert.equal(overviewSec.getAttribute('tabindex'), '-1');
-    assert.equal(overviewSec.focused, true);
-
-    // 4b. Clicking #main-content skip link transfers focus to #main-content
-    skipLink.dispatch('click', { preventDefault: () => {} });
-    assert.equal(mainContent.focused, true);
-
-    // 5. Resize to desktop (> 900px) -> inert cleared, aria-hidden removed
-    isMobile = false;
-    fakeWindow.innerWidth = 1280;
-    mqListeners.forEach((fn) => fn({ matches: false }));
-    assert.equal(sidebar.inert, false);
-    assert.equal(sidebar.getAttribute('aria-hidden'), null);
-
-    // 6. Resize back to mobile -> closed sidebar becomes inert again
-    isMobile = true;
-    fakeWindow.innerWidth = 390;
-    mqListeners.forEach((fn) => fn({ matches: true }));
-    assert.equal(sidebar.inert, true);
-    assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
-  });
-
-  it('provides WCAG 2.1 AA skip link, combobox/listbox search ARIA, table scopes, svg aria-hidden, and focus-visible rings', () => {
-    // 1. Skip-to-content link and #main-content target
-    assert.match(
-      html,
-      /<a\s+class="skip-link"\s+href="#main-content">Skip to main content<\/a>/,
-      'docs-site/index.html must include a skip-to-main-content link',
-    );
-    assert.match(
-      html,
-      /<main\s+id="main-content"\s+class="docs-main"/,
-      '<main class="docs-main"> must have id="main-content" for skip link target',
-    );
-
-    // 2. Combobox / listbox / live status markup in index.html
-    assert.match(
-      html,
-      /id="docs-search"[\s\S]*?role="combobox"[\s\S]*?aria-autocomplete="list"[\s\S]*?aria-controls="search-results"[\s\S]*?aria-expanded="false"/,
-      '#docs-search must expose combobox ARIA attributes',
-    );
-    assert.match(
-      html,
-      /id="search-results"[^>]*role="listbox"/,
-      '#search-results must declare role="listbox"',
-    );
-    assert.match(
-      html,
-      /id="search-status"[^>]*role="status"[^>]*aria-live="polite"/,
-      '#search-status must provide an aria-live="polite" status region',
-    );
-
-    // 3. Every <th> has scope="col" and every <svg> has aria-hidden="true"
-    const thTags = html.match(/<th\b[^>]*>/g) ?? [];
-    assert.ok(thTags.length >= 25, `Expected >= 25 <th> headers, found ${thTags.length}`);
-    for (const th of thTags) {
-      assert.match(th, /\bscope="col"/, `Table header missing scope="col": ${th}`);
-    }
-
-    const svgTags = html.match(/<svg\b[^>]*>/g) ?? [];
-    assert.ok(svgTags.length >= 4, `Expected >= 4 <svg> elements, found ${svgTags.length}`);
-    for (const svg of svgTags) {
-      assert.match(svg, /\baria-hidden="true"/, `Decorative <svg> missing aria-hidden="true": ${svg}`);
-    }
-
-    // 4. CSS :focus-visible rings on interactive controls and unclipped .code-block
-    for (const selector of [
-      '.skip-link:focus-visible',
-      '.toc-link:focus-visible',
-      '.menu-btn:focus-visible',
-      '.icon-btn:focus-visible',
-      '.copy-btn:focus-visible',
-      '.search-result-item:focus-visible',
-    ]) {
-      assert.ok(css.includes(selector), `Missing ${selector} rule in docs-site/styles.css`);
-    }
-    const codeBlockMatch = css.match(/\.code-block\s*\{([^}]*)\}/);
-    assert.ok(codeBlockMatch, 'Expected .code-block rule');
-    assert.ok(
-      !codeBlockMatch[1].includes('overflow: hidden'),
-      '.code-block must not set overflow: hidden (clips .copy-btn focus outline)',
+      { width: 390 },
     );
   });
 
-  it('updates combobox aria-expanded, aria-activedescendant, option aria-selected, and live status during keyboard search', () => {
-    type Listener = (ev?: Record<string, unknown>) => void;
+  it('hides the closed off-screen sidebar from visibility and pointer events below 900px', async () => {
+    await withDocsSite(
+      (d) => {
+        const sb = d.css('#docs-sidebar');
+        assert.equal(sb.transform, 'translateX(-100%)');
+        assert.equal(sb.visibility, 'hidden');
+        assert.equal(sb.pointerEvents, 'none');
 
-    class FakeClassList {
-      private set = new Set<string>();
-      add(...tokens: string[]) {
-        tokens.forEach((t) => this.set.add(t));
-      }
-      remove(...tokens: string[]) {
-        tokens.forEach((t) => this.set.delete(t));
-      }
-      contains(token: string) {
-        return this.set.has(token);
-      }
-      toggle(token: string, force?: boolean) {
-        if (force === undefined) {
-          if (this.set.has(token)) {
-            this.set.delete(token);
-            return false;
-          }
-          this.set.add(token);
-          return true;
-        }
-        if (force) {
-          this.set.add(token);
-          return true;
-        }
-        this.set.delete(token);
-        return false;
-      }
-    }
-
-    class SearchFakeEl {
-      tagName: string;
-      id = '';
-      hidden = false;
-      textContent = '';
-      value = '';
-      _innerHTML = '';
-      classList = new FakeClassList();
-      attrs = new Map<string, string>();
-      listeners = new Map<string, Listener[]>();
-      children: SearchFakeEl[] = [];
-      optionItems: SearchFakeEl[] = [];
-      constructor(tag: string, id = '') {
-        this.tagName = tag.toUpperCase();
-        this.id = id;
-      }
-      set innerHTML(val: string) {
-        this._innerHTML = val;
-        this.optionItems = [];
-        const optRe = /<button[^>]*id="([^"]+)"[^>]*role="option"[^>]*aria-selected="(true|false)"[^>]*data-target-id="([^"]+)"/g;
-        let m: RegExpExecArray | null;
-        while ((m = optRe.exec(val)) !== null) {
-          const item = new SearchFakeEl('button', m[1]);
-          item.setAttribute('role', 'option');
-          item.setAttribute('aria-selected', m[2]);
-          item.setAttribute('data-target-id', m[3]);
-          this.optionItems.push(item);
-        }
-      }
-      get innerHTML() {
-        return this._innerHTML;
-      }
-      setAttribute(k: string, v: string) {
-        this.attrs.set(k, String(v));
-      }
-      getAttribute(k: string) {
-        return this.attrs.get(k) ?? null;
-      }
-      removeAttribute(k: string) {
-        this.attrs.delete(k);
-      }
-      addEventListener(type: string, fn: Listener) {
-        const list = this.listeners.get(type) ?? [];
-        list.push(fn);
-        this.listeners.set(type, list);
-      }
-      dispatch(type: string, ev: Record<string, unknown> = {}) {
-        for (const fn of this.listeners.get(type) ?? []) {
-          fn(ev);
-        }
-      }
-      focus() {}
-      blur() {}
-      select() {}
-      querySelector() {
-        return null;
-      }
-      querySelectorAll(sel: string) {
-        if (sel === '.search-result-item') return this.optionItems;
-        return [];
-      }
-      contains() {
-        return false;
-      }
-      scrollIntoView() {}
-      get nextElementSibling() {
-        return null;
-      }
-      get offsetWidth() {
-        return 0;
-      }
-    }
-
-    const searchInput = new SearchFakeEl('input', 'docs-search');
-    searchInput.setAttribute('aria-expanded', 'false');
-    const resultsEl = new SearchFakeEl('div', 'search-results');
-    resultsEl.hidden = true;
-    const searchStatus = new SearchFakeEl('div', 'search-status');
-
-    const sec1 = new SearchFakeEl('section', 'cgs-cli');
-    sec1.setAttribute('data-keywords', 'cgs-cli');
-    const sec1H2 = new SearchFakeEl('h2');
-    sec1H2.textContent = 'cgs-cli';
-    sec1.children = [sec1H2];
-
-    const sec2 = new SearchFakeEl('section', 'mcp-server');
-    sec2.setAttribute('data-keywords', 'cgs-cli mcp');
-    const sec2H2 = new SearchFakeEl('h2');
-    sec2H2.textContent = 'MCP Server';
-    sec2.children = [sec2H2];
-
-    const byId = new Map<string, SearchFakeEl>([
-      ['docs-search', searchInput],
-      ['search-results', resultsEl],
-      ['search-status', searchStatus],
-      ['cgs-cli', sec1],
-      ['mcp-server', sec2],
-    ]);
-
-    const fakeDocument = {
-      documentElement: new SearchFakeEl('html'),
-      body: new SearchFakeEl('body'),
-      getElementById: (id: string) => byId.get(id) ?? null,
-      querySelector: () => null,
-      querySelectorAll: (sel: string) => {
-        if (sel === 'section.doc-section[id]') return [sec1, sec2];
-        return [];
+        (d.doc.getElementById('menu-toggle') as HTMLButtonElement).click();
+        const open = d.css('#docs-sidebar');
+        assert.equal(open.transform, 'translateX(0)');
+        assert.equal(open.visibility, 'visible');
       },
-      createElement: (tag: string) => new SearchFakeEl(tag),
-      addEventListener: () => {},
-    };
+      { width: 390 },
+    );
+  });
 
-    const fakeWindow: Record<string, unknown> = {
-      innerWidth: 1280,
-      location: { search: '', pathname: '/docs' },
-      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
-      addEventListener: () => {},
-      setTimeout: () => 0,
-      history: { replaceState: () => {} },
-    };
-    fakeWindow.window = fakeWindow;
+  it('meets WCAG 1.4.3 AA (>= 4.5:1) contrast across Dark and Light themes', async () => {
+    await withDocsSite((d) => {
+      setTheme(d, 'dark');
+      const darkMuted = parseHexColor(cssVar(d, '--text-muted'));
+      for (const bg of ['--bg-elevated', '--bg-hover']) {
+        const r = contrastRatio(darkMuted, parseHexColor(cssVar(d, bg)));
+        assert.ok(r >= 4.5, `Dark --text-muted on ${bg} must be >= 4.5:1 (got ${r.toFixed(2)})`);
+      }
 
-    const runDocsJs = new Function('window', 'document', 'URLSearchParams', 'navigator', js) as (
-      w: Record<string, unknown>,
-      d: unknown,
-      u: typeof URLSearchParams,
-      n: Record<string, unknown>,
-    ) => void;
-    runDocsJs(fakeWindow, fakeDocument, URLSearchParams, {});
+      setTheme(d, 'light');
+      const accent = parseHexColor(cssVar(d, '--accent'));
+      const accentSoft = parseRgbaColor(cssVar(d, '--accent-soft'));
+      const sidebarBg = parseHexColor(cssVar(d, '--bg-sidebar'));
+      const mainBg = parseHexColor(cssVar(d, '--bg-main'));
+      const muted = parseHexColor(cssVar(d, '--text-muted'));
+      const elevated = parseHexColor(cssVar(d, '--bg-elevated'));
+      const hover = parseHexColor(cssVar(d, '--bg-hover'));
+      const success = parseHexColor(cssVar(d, '--success'));
 
-    searchInput.value = 'cgs-cli';
-    searchInput.dispatch('input');
-    assert.equal(resultsEl.hidden, false);
-    assert.equal(searchInput.getAttribute('aria-expanded'), 'true');
-    assert.equal(searchInput.getAttribute('aria-activedescendant'), 'search-result-0');
-    assert.equal(resultsEl.optionItems.length, 2);
-    assert.equal(resultsEl.optionItems[0].getAttribute('aria-selected'), 'true');
-    assert.equal(resultsEl.optionItems[1].getAttribute('aria-selected'), 'false');
-    assert.equal(searchStatus.textContent, '2 results available');
+      const toc = contrastRatio(accent, blendOver(accentSoft.rgb, accentSoft.alpha, sidebarBg));
+      assert.ok(toc >= 4.5, `Light active TOC link must be >= 4.5:1 (got ${toc.toFixed(2)})`);
+      const callout = contrastRatio(accent, blendOver(accentSoft.rgb, accentSoft.alpha, mainBg));
+      assert.ok(callout >= 4.5, `Light accent link inside callout must be >= 4.5:1 (got ${callout.toFixed(2)})`);
+      assert.ok(contrastRatio(muted, elevated) >= 4.5 && contrastRatio(muted, hover) >= 4.5);
+      assert.ok(contrastRatio(success, elevated) >= 4.5, 'Light --success must be >= 4.5:1 for .copy-btn.is-copied');
+    });
+  });
 
-    searchInput.dispatch('keydown', { key: 'ArrowDown', preventDefault: () => {} });
-    assert.equal(searchInput.getAttribute('aria-activedescendant'), 'search-result-1');
-    assert.equal(resultsEl.optionItems[0].getAttribute('aria-selected'), 'false');
-    assert.equal(resultsEl.optionItems[1].getAttribute('aria-selected'), 'true');
+  it('syncs inert, aria-hidden, and aria-expanded on #docs-sidebar across toggle, Escape, TOC click, skip link and resize', async () => {
+    await withDocsSite(
+      (d) => {
+        const sidebar = d.doc.getElementById('docs-sidebar') as HTMLElement & { inert: boolean };
+        const menuBtn = d.doc.getElementById('menu-toggle') as HTMLButtonElement;
 
-    searchInput.dispatch('keydown', { key: 'Enter', preventDefault: () => {} });
-    assert.equal(resultsEl.hidden, true);
-    assert.equal(searchInput.getAttribute('aria-expanded'), 'false');
-    assert.equal(searchInput.getAttribute('aria-activedescendant'), null);
+        assert.equal(sidebar.inert, true);
+        assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
+        assert.equal(menuBtn.getAttribute('aria-expanded'), 'false');
 
-    searchInput.value = 'cgs-cli';
-    searchInput.dispatch('input');
-    assert.equal(searchInput.getAttribute('aria-expanded'), 'true');
-    searchInput.dispatch('keydown', { key: 'Escape', preventDefault: () => {} });
-    assert.equal(resultsEl.hidden, true);
-    assert.equal(searchInput.getAttribute('aria-expanded'), 'false');
-    assert.equal(searchInput.getAttribute('aria-activedescendant'), null);
-    assert.equal(searchStatus.textContent, '');
+        menuBtn.click();
+        assert.ok(sidebar.classList.contains('is-open'));
+        assert.equal(sidebar.inert, false);
+        assert.equal(sidebar.getAttribute('aria-hidden'), null);
+        assert.equal(menuBtn.getAttribute('aria-expanded'), 'true');
+
+        key(d, d.doc.body, 'Escape');
+        assert.ok(!sidebar.classList.contains('is-open'));
+        assert.equal(sidebar.inert, true);
+        assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
+        assert.equal(menuBtn.getAttribute('aria-expanded'), 'false');
+        assert.equal(d.doc.activeElement, menuBtn, 'Escape returns focus to the menu toggle');
+
+        menuBtn.click();
+        const toc = d.doc.querySelector<HTMLAnchorElement>('#docs-sidebar a.toc-link[href="#overview"]')!;
+        toc.click();
+        assert.ok(!sidebar.classList.contains('is-open'));
+        assert.equal(sidebar.inert, true);
+        const overview = d.doc.getElementById('overview')!;
+        assert.equal(overview.getAttribute('tabindex'), '-1');
+        assert.equal(d.doc.activeElement, overview, 'TOC click moves focus to the section');
+
+        d.doc.querySelector<HTMLAnchorElement>('a.skip-link')!.click();
+        assert.equal(d.doc.activeElement, d.doc.getElementById('main-content'));
+
+        d.resize(1280);
+        assert.equal(sidebar.inert, false);
+        assert.equal(sidebar.getAttribute('aria-hidden'), null);
+
+        d.resize(390);
+        assert.equal(sidebar.inert, true);
+        assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
+      },
+      { width: 390 },
+    );
+  });
+
+  it('provides a skip link, combobox/listbox search ARIA, table scopes, svg aria-hidden, and focus-visible rings', async () => {
+    await withDocsSite((d) => {
+      const skip = d.doc.querySelector<HTMLAnchorElement>('a.skip-link')!;
+      assert.equal(skip.getAttribute('href'), '#main-content');
+      assert.equal(skip.textContent?.trim(), 'Skip to main content');
+      const main = d.doc.getElementById('main-content')!;
+      assert.equal(main.tagName, 'MAIN');
+      assert.ok(main.classList.contains('docs-main'));
+
+      const search = d.doc.getElementById('docs-search')!;
+      assert.equal(search.getAttribute('role'), 'combobox');
+      assert.equal(search.getAttribute('aria-autocomplete'), 'list');
+      assert.equal(search.getAttribute('aria-controls'), 'search-results');
+      assert.equal(search.getAttribute('aria-expanded'), 'false');
+      assert.equal(d.doc.getElementById('search-results')!.getAttribute('role'), 'listbox');
+      const status = d.doc.getElementById('search-status')!;
+      assert.equal(status.getAttribute('role'), 'status');
+      assert.equal(status.getAttribute('aria-live'), 'polite');
+
+      const ths = Array.from(d.doc.querySelectorAll('th'));
+      assert.ok(ths.length >= 25, `Expected >= 25 <th> headers, found ${ths.length}`);
+      for (const th of ths) assert.equal(th.getAttribute('scope'), 'col', `<th> "${th.textContent}" needs scope="col"`);
+      const svgs = Array.from(d.doc.querySelectorAll('svg'));
+      assert.ok(svgs.length >= 4, `Expected >= 4 <svg> elements, found ${svgs.length}`);
+      for (const svg of svgs) assert.equal(svg.getAttribute('aria-hidden'), 'true', 'decorative <svg> must be aria-hidden');
+
+      const selectors = Array.from(d.doc.styleSheets)
+        .flatMap((sh) => Array.from(sh.cssRules))
+        .map((r) => (r as CSSStyleRule).selectorText ?? '');
+      for (const sel of ['.skip-link', '.toc-link', '.menu-btn', '.icon-btn', '.copy-btn', '.search-result-item']) {
+        assert.ok(
+          selectors.some((s) => s.split(',').some((part) => part.trim() === `${sel}:focus-visible`)),
+          `Missing ${sel}:focus-visible ring`,
+        );
+      }
+      assert.notEqual(d.css('.code-block').overflow, 'hidden', '.code-block must not clip the .copy-btn focus ring');
+    });
+  });
+
+  it('updates combobox aria-expanded, aria-activedescendant, option aria-selected, and live status during keyboard search', async () => {
+    await withDocsSite((d) => {
+      const input = d.doc.getElementById('docs-search') as HTMLInputElement;
+      const results = d.doc.getElementById('search-results')!;
+      const status = d.doc.getElementById('search-status')!;
+      const options = () => Array.from(results.querySelectorAll<HTMLElement>('[role="option"]'));
+      const type = (q: string) => {
+        input.value = q;
+        input.dispatchEvent(new d.win.Event('input', { bubbles: true }) as unknown as Event);
+      };
+
+      type('cgs-cli');
+      assert.equal(results.hidden, false);
+      assert.equal(input.getAttribute('aria-expanded'), 'true');
+      const opts = options();
+      assert.ok(opts.length >= 2, `expected >= 2 results for "cgs-cli", got ${opts.length}`);
+      assert.equal(input.getAttribute('aria-activedescendant'), opts[0].id);
+      assert.deepEqual(opts.slice(0, 2).map((o) => o.getAttribute('aria-selected')), ['true', 'false']);
+      assert.equal(status.textContent, `${opts.length} results available`);
+
+      key(d, input, 'ArrowDown');
+      assert.equal(input.getAttribute('aria-activedescendant'), options()[1].id);
+      assert.deepEqual(options().slice(0, 2).map((o) => o.getAttribute('aria-selected')), ['false', 'true']);
+
+      const target = options()[1].getAttribute('data-target-id')!;
+      key(d, input, 'Enter');
+      assert.equal(results.hidden, true);
+      assert.equal(input.getAttribute('aria-expanded'), 'false');
+      assert.equal(input.getAttribute('aria-activedescendant'), null);
+      assert.ok(d.doc.getElementById(target), 'Enter must navigate to an existing section');
+
+      type('cgs-cli');
+      assert.equal(input.getAttribute('aria-expanded'), 'true');
+      key(d, input, 'Escape');
+      assert.equal(results.hidden, true);
+      assert.equal(input.getAttribute('aria-expanded'), 'false');
+      assert.equal(input.getAttribute('aria-activedescendant'), null);
+      assert.equal(status.textContent, '');
+    });
   });
 });
