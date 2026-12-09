@@ -198,6 +198,7 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("statmorph", "sed"),
     ("galfit", "sed"),
     ("sep", "sed"),
+    ("galapy", "sed"),
     ("galpy", "dyn"),
     ("gala", "dyn"),
     ("galpy-gala", "dyn"),

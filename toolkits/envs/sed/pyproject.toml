@@ -15,8 +15,10 @@ dependencies = [
     "photutils",
     "statmorph",
     "sep",
+    "galapy-fit",
 ]
 
 [tool.halosight]
+# galapy-fit needs its model database (galapy-download-database) before a run; the env alone does not ship it.
 # fsps is checked by version only: importing it needs the FSPS data files (SPS_HOME), installed by a later data-asset step.
-selftest-imports = ["sedpy", "prospect", "bagpipes", "nautilus", "eazy", "photutils", "statmorph", "sep"]
+selftest-imports = ["sedpy", "prospect", "bagpipes", "nautilus", "eazy", "photutils", "statmorph", "sep", "galapy"]

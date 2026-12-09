@@ -90,6 +90,9 @@ pub async fn dsps_run_handler(
             "redshift": req.redshift,
             "a_v": req.a_v,
             "dust_law": format!("{:?}", req.dust_law).to_ascii_lowercase(),
+            "lg_z_solar": req.lg_z_solar,
+            "sfh_t_gyr": payload.sfh_profile.iter().map(|p| p.t_gyr).collect::<Vec<_>>(),
+            "sfh_sfr_msun_yr": payload.sfh_profile.iter().map(|p| p.sfr_msun_yr).collect::<Vec<_>>(),
         });
         let (status, val) = run_managed_python_worker_value(
             &state,
@@ -110,7 +113,11 @@ pub async fn dsps_run_handler(
             if let Some(t_obs) = val.get("t_obs_gyr").and_then(|v| v.as_f64()) {
                 payload.summary.t_obs_gyr = t_obs;
             }
-            payload.engine_mode = "upstream".to_string();
+            // Headline label is "upstream" only when dsps synthesised the SED; with just
+            // the cosmology and dust curve upstream, the result stays a preview.
+            if val.get("upstream_scope").and_then(|v| v.as_str()) == Some("sps") {
+                payload.engine_mode = "upstream".to_string();
+            }
             if let Ok(mut out_val) = serde_json::to_value(&payload) {
                 if let Some(obj) = out_val.as_object_mut() {
                     obj.insert(
@@ -122,6 +129,15 @@ pub async fn dsps_run_handler(
                     }
                     if let Some(curve) = val.get("dust_attenuation_curve") {
                         obj.insert("upstream_dust_attenuation".to_string(), curve.clone());
+                    }
+                    // "sps" only when dsps itself synthesised the SED; else just cosmology + dust.
+                    for key in ["upstream_scope", "ssp_file"] {
+                        if let Some(v) = val.get(key) {
+                            obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    if let Some(sed) = val.get("sed_samples") {
+                        obj.insert("upstream_sed_samples".to_string(), sed.clone());
                     }
                     if let Some(eg) = val.get("env_group") {
                         obj.insert("env_group".to_string(), eg.clone());

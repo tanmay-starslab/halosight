@@ -958,6 +958,7 @@ def test_galapy_runs_real_upstream_gxy_and_falls_back_without_db(monkeypatch: py
         def __init__(self, age=1e9, redshift=2.0):
             calls["init"] += 1
             self._z = redshift
+            self.sfh = lambda t: np.ones_like(np.asarray(t, dtype=float))
 
         def set_parameters(self, **kwargs):
             calls["set_params"] += 1
@@ -968,7 +969,7 @@ def test_galapy_runs_real_upstream_gxy_and_falls_back_without_db(monkeypatch: py
             base = np.geomspace(1000.0, 1e6, 90)
             return base * (1.0 + self._z) if obs else base
 
-        def sed(self):
+        def get_SED(self):
             calls["sed"] += 1
             return np.full(90, 5e-4)  # mJy -> 0.5 uJy
 
