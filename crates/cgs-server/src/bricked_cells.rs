@@ -144,9 +144,9 @@ async fn fetch_bricks(
     pack: &BrickedPack,
     ids: &[usize],
     st: &Mutex<BrickedStats>,
-) -> Result<Vec<(usize, Arc<Vec<u8>>)>, String> {
+) -> Result<cgs_core::bricked::Fetched, String> {
     let t0 = Instant::now();
-    let mut out: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
+    let mut out: cgs_core::bricked::Fetched = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
     {
         let c = brick_cache().read().unwrap();

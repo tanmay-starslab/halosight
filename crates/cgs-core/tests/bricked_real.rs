@@ -62,7 +62,7 @@ fn bricked_equals_full_on_real_objects() {
                 hubble_flow: false,
             };
             let want = full_index.cast_ray_with_hi_model(&full, &spec, HiModel::Snapshot);
-            let mut fetch = |ids: &[usize]| -> Result<Vec<(usize, Arc<Vec<u8>>)>, String> {
+            let mut fetch = |ids: &[usize]| -> Result<cgs_core::bricked::Fetched, String> {
                 Ok(ids
                     .iter()
                     .map(|&i| {

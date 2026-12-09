@@ -18,7 +18,7 @@ Columns: `x y z vx vy vz nh temp met hsml mass xhi` always (CGS1 units and frame
 source had. Stars and black holes are not packed (the ray caster does not use them). Record size
 is 4 x columns bytes (84 B for the CGS1 v4 gas set with `ne`; 80 B without).
 
-Write one from a CGS1 file: `cgs brick-pack -i gas.cgs1 -o out_dir [--brick-cells 256]`.
+Write one from a CGS1 file: `cargo run --release -p cgs-core --example brick_pack -- gas.cgs1 out_dir [256]`.
 The writer holds the file in RAM and needs at most 2^32 cells. Brick size sets the bytes a ray reads:
 on real 400 kpc cutouts (2.0M and 2.2M cells, 40 random chords each) the mean share of the file read was
 36% / 28% with 16384 cells per brick, 20% / 13% with 4096, 12% / 7% with 1024, 8.6% / 4.0% with 256 (default).

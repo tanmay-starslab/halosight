@@ -214,7 +214,8 @@ pub struct Resolved {
 }
 
 /// Fetches whole bricks by index; returns `(brick, record bytes)` for each requested brick.
-pub type Fetch<'a> = dyn FnMut(&[usize]) -> Result<Vec<(usize, Arc<Vec<u8>>)>, String> + 'a;
+pub type Fetched = Vec<(usize, Arc<Vec<u8>>)>;
+pub type Fetch<'a> = dyn FnMut(&[usize]) -> Result<Fetched, String> + 'a;
 
 pub struct BrickedPack {
     pub meta: BrickedMeta,
@@ -337,7 +338,7 @@ impl BrickedPack {
     /// Fetch the bricks `ray` needs and return the certified corridor snapshot and index.
     pub fn resolve_ray(&self, spec: &RaySpec, hi: HiModel, fetch: &mut Fetch) -> Result<Resolved, String> {
         let nrm = spec.direction.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if !(nrm > 0.0) || !nrm.is_finite() || !(spec.length_kpc > 0.0) {
+        if nrm <= 0.0 || !nrm.is_finite() || spec.length_kpc <= 0.0 || spec.length_kpc.is_nan() {
             return Err("invalid ray".into());
         }
         let dir = spec.direction.map(|v| v / nrm);
@@ -555,7 +556,7 @@ mod tests {
                 hubble_flow: false,
             };
             let want = full_index.cast_ray_with_hi_model(&full, &spec, HiModel::Snapshot);
-            let mut fetch = |ids: &[usize]| -> Result<Vec<(usize, Arc<Vec<u8>>)>, String> {
+            let mut fetch = |ids: &[usize]| -> Result<Fetched, String> {
                 Ok(ids
                     .iter()
                     .map(|&i| {
