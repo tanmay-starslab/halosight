@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
+import { assertModalShell } from '../../test/modalShell';
+import { VpfitToolkitModal } from '../VpfitToolkitModal';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -50,19 +52,13 @@ describe('VpfitToolkitModal registration, Dual-Engine wiring, and UI invariants'
     assert.ok(modalSrc.includes('aria-pressed='), 'missing aria-pressed on Fix toggle buttons');
   });
 
-  it('satisfies WCAG 2.2 AA dialog/tablist semantics and typography invariants', () => {
+  it('opens as a labelled dialog with three selectable tabs, live regions, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'VpfitToolkitModal', create: () => new VpfitToolkitModal(), tabs: 3, panels: 1, liveRegion: true, canvases: true });
+  });
+
+  // Residual source check: canvas draw calls cannot be observed under the stub 2D context.
+  it('keeps raw LaTeX out of canvas fillText', () => {
     const modalSrc = src('components/VpfitToolkitModal.ts');
-    assert.ok(modalSrc.includes('role="dialog"'));
-    assert.ok(modalSrc.includes('aria-modal="true"'));
-    assert.ok(modalSrc.includes('aria-labelledby="vpfit-modal-title"'));
-    assert.ok(modalSrc.includes('role="tablist"'));
-    assert.ok(modalSrc.includes('role="tab"'));
-
-    // Zero dot separators (U+00B7, U+2022)
-    assert.ok(!modalSrc.includes('\u00b7'), 'Forbidden middle dot U+00B7 in VpfitToolkitModal.ts');
-    assert.ok(!modalSrc.includes('\u2022'), 'Forbidden bullet U+2022 in VpfitToolkitModal.ts');
-
-    // Zero raw LaTeX $...$ inside canvas fillText() (ignoring JS template interpolations ${...})
     const fillTextCalls = modalSrc.match(/fillText\([^)]*\)/g) ?? [];
     assert.ok(fillTextCalls.length > 0, 'Expected canvas fillText calls');
     for (const call of fillTextCalls) {

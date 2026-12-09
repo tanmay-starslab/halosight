@@ -14,8 +14,9 @@ import {
   ASK_DRAWER_MIN_WIDTH_PX,
   clampAskDrawerWidthPx,
 } from '../components/AskChatDrawer';
-import { formatInFlightStatus } from '../components/StatusBar';
-import { createInFlightTracker } from '../api/requestScheduler';
+import { StatusBar, formatInFlightStatus } from '../components/StatusBar';
+import { createInFlightTracker, inFlightTracker } from '../api/requestScheduler';
+import { withDom } from '../test/domHarness';
 
 const UI_SRC_ROOT = path.resolve(process.cwd(), 'src');
 
@@ -204,40 +205,60 @@ describe('Wave 171C: StatusBar non-jittering in-flight indicator, cursors & WCAG
     assert.equal(after.countText, '');
   });
 
-  it('enforces aria-live polite, tabular-nums non-jittering layout, pointer cursors, and >=24px targets', () => {
-    const src = readUiSource('components/StatusBar.ts');
+  it('mounts a polite, atomic status pill that follows the tracker, with pointer controls and 24px targets', async () => {
+    await withDom(async ({ document }) => {
+      const bar = new StatusBar({});
+      document.body.appendChild(bar.el);
+      try {
+        const pill = bar.el.querySelector<HTMLElement>('[data-slot="sb-computing-pill"]');
+        assert.ok(pill, 'computing pill missing');
+        assert.equal(pill.getAttribute('role'), 'status');
+        assert.equal(pill.getAttribute('aria-live'), 'polite');
+        assert.equal(pill.getAttribute('aria-atomic'), 'true');
+        assert.equal(pill.getAttribute('data-inflight-count'), '0');
+        assert.equal(pill.getAttribute('data-inflight-state'), 'idle');
+        const count = bar.el.querySelector<HTMLElement>('[data-slot="sb-computing-count"]');
+        assert.ok(count, 'count slot missing');
+        assert.equal(count.hidden, true, 'count hidden while idle');
 
-    // Non-jittering live in-flight status pill & counter
-    assert.match(src, /data-slot="sb-computing-pill"/);
-    assert.match(src, /role="status"/);
-    assert.match(src, /aria-live="polite"/);
-    assert.match(src, /aria-atomic="true"/);
-    assert.match(src, /data-slot="sb-computing-count"/);
-    assert.match(src, /data-inflight-count="0"/);
-    assert.match(src, /data-inflight-state="idle"/);
-    assert.match(
-      src,
-      /\.status-bar \.cgs-computing-pill--inline\s*\{[\s\S]*?min-width:\s*136px;[\s\S]*?contain:\s*layout style;[\s\S]*?font-variant-numeric:\s*tabular-nums;/,
-    );
-    assert.match(
-      src,
-      /\.status-bar \.sb-inflight-count\s*\{[\s\S]*?font-variant-numeric:\s*tabular-nums;/,
-    );
-
-    // Semantic cursors on interactive buttons and rule-disabled states
-    assert.match(src, /data-action="toggle-bg-activity"[\s\S]*?data-cursor="pointer"/);
-    assert.match(src, /data-action="open-credits"[\s\S]*?data-cursor="pointer"/);
-    assert.match(src, /data-toggle-perf-hud=""[\s\S]*?data-cursor="pointer"/);
-    assert.match(src, /setElementCursor\(btn,\s*'not-allowed'\)/);
-    assert.match(src, /setElementCursor\(btn,\s*'pointer'\)/);
-
-    // WCAG 2.2 AA >= 24x24px touch targets
-    assert.match(src, /\.status-bar \.status-link-btn\s*\{[\s\S]*?min-height:\s*24px;[\s\S]*?min-width:\s*24px;/);
-    assert.match(src, /\.status-bar \.sb-readout-btn\s*\{[\s\S]*?min-height:\s*24px;[\s\S]*?min-width:\s*24px;/);
-    assert.match(src, /\.status-bar \.sb-activity-btn,[\s\S]*?min-height:\s*24px;[\s\S]*?min-width:\s*24px;/);
-
-    // Zero Calm Graphite regressions
-    assert.ok(!src.includes('sb-pill'), 'StatusBar must not reintroduce sb-pill');
-    assert.ok(!src.includes('border-radius: 999px'), 'StatusBar must not use 999px border-radius');
+        const done1 = inFlightTracker.begin({ key: 'sb-test-a', label: 'Computing 2D map…', workspace: 'fits' });
+        const done2 = inFlightTracker.begin({ key: 'sb-test-b', label: 'Updating spectrum…', workspace: 'spectra' });
+        try {
+          assert.equal(pill.getAttribute('data-inflight-count'), '2');
+          assert.notEqual(pill.getAttribute('data-inflight-state'), 'idle');
+          assert.equal(count.hidden, false);
+          assert.equal(count.textContent, '2');
+          assert.match(pill.getAttribute('aria-label') ?? pill.textContent ?? '', /Updating spectrum/);
+        } finally {
+          done1();
+          done2();
+        }
+        assert.equal(pill.getAttribute('data-inflight-count'), '0');
+        assert.equal(pill.getAttribute('data-inflight-state'), 'idle');
+        assert.equal(count.hidden, true);
+        // Same mounted bar: module styles are only injected into the first document.
+        const buttons = [
+          '[data-action="toggle-bg-activity"]',
+          '[data-action="open-credits"]',
+          '[data-toggle-perf-hud]',
+        ].map((sel) => bar.el.querySelector<HTMLElement>(sel));
+        for (const btn of buttons) {
+          assert.ok(btn, 'status bar button missing');
+          assert.equal(btn.getAttribute('data-cursor'), 'pointer');
+          assert.ok(parseFloat(getComputedStyle(btn).minHeight) >= 24, 'min-height >= 24px');
+          assert.ok(parseFloat(getComputedStyle(btn).minWidth) >= 24, 'min-width >= 24px');
+        }
+        const pillStyle = getComputedStyle(pill);
+        assert.ok(parseFloat(pillStyle.minWidth) >= 136, 'pill keeps a fixed minimum width');
+        assert.equal(pillStyle.fontVariantNumeric, 'tabular-nums');
+        // Calm Graphite: no pill chips and no fully-rounded 999px shapes.
+        assert.equal(bar.el.querySelector('.sb-pill'), null);
+        for (const el of Array.from(bar.el.querySelectorAll<HTMLElement>('*'))) {
+          assert.notEqual(getComputedStyle(el).borderRadius, '999px');
+        }
+      } finally {
+        bar.destroy();
+      }
+    });
   });
 });

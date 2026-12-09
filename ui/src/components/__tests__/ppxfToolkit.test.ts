@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertModalShell } from '../../test/modalShell';
+import { mounted } from '../../test/toolkitModalProUx';
+import { PpxfToolkitModal } from '../PpxfToolkitModal';
 import {
   PPXF_PRESETS,
   computeWavelengthTicks,
@@ -35,16 +38,29 @@ describe('PpxfToolkitModal presets, accessibility, and Dual-Engine invariants', 
     assert.ok(seyfert && seyfert.gas_v_kms !== seyfert.v_kms, 'seyfert_agn should have decoupled gas kinematics');
   });
 
-  it('enforces WCAG 2.2 AA semantics, zero dot separators, and zero raw LaTeX in canvas fillText', () => {
+  it('opens as an accessible dialog with three selectable tabs, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'PpxfToolkitModal', create: () => new PpxfToolkitModal(), tabs: 3, panels: 1, liveRegion: true, canvases: true });
+  });
+
+  it('moves tab selection with the arrow keys (roving tablist)', async () => {
+    await mounted(
+      { name: 'PpxfToolkitModal', create: () => new PpxfToolkitModal(), runPath: '/api/__shell__/run', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+      'pending',
+      async (body) => {
+        await new Promise((r) => setTimeout(r, 20));
+        const selected = () => Array.from(body.querySelectorAll<HTMLElement>('[role="tab"]')).findIndex((t) => t.getAttribute('aria-selected') === 'true');
+        const first = selected();
+        const tab = body.querySelectorAll<HTMLElement>('[role="tab"]')[first];
+        tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(selected(), first + 1, 'ArrowRight must select the next tab');
+      },
+    );
+  });
+
+  // Residual source check: canvas draw calls cannot be observed under the stub 2D context.
+  it('keeps raw LaTeX out of canvas fillText', () => {
     const src = uiSrc('components/PpxfToolkitModal.ts');
-    assert.ok(!src.includes('\u00b7'), 'Must not contain middle dot U+00B7');
-    assert.ok(!src.includes('\u2022'), 'Must not contain bullet U+2022');
-    assert.match(src, /setAttribute\('role',\s*'dialog'\)/);
-    assert.match(src, /setAttribute\('aria-modal',\s*'true'\)/);
-    assert.match(src, /role="tablist"/);
-    assert.match(src, /handleRovingTablistKeydown/);
-    assert.match(src, /syncRovingTablistState/);
-    assert.match(src, /:focus-visible/);
     assert.doesNotMatch(src, /fillText\(\s*['"`][^'"`\n]*\$(?!\{)[^$\n]+\$/);
   });
 

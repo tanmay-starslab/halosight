@@ -117,7 +117,7 @@ jobs:
           )
           tauri_re = re.compile(r"^(src-tauri/|packaging/)")
           ui_re = re.compile(
-              r"^(ui/|docs-site/|portals/|scripts/(audit_ui_invariants\.py|ci_e2e_with_server\.sh|verify_live_e2e\.py|e2e_smoke_qa\.py|e2e_a11y_smoke\.py|tooltip_sweep\.py)$)"
+              r"^(ui/|docs-site/|portals/|scripts/(audit_ui_invariants\.py|ci_e2e_with_server\.sh|verify_live_e2e\.py|e2e_smoke_qa\.py|e2e_a11y_smoke\.py|e2e_hud_layout\.py|tooltip_sweep\.py)$)"
           )
           python_re = re.compile(
               r"^(python/|scripts/|toolkits/|paper/|docs/|\.github/|ruff\.toml$|pyproject\.toml$|\.zenodo\.json$|CITATION\.cff$|Dockerfile$|packaging/|\.gitattributes$|LICENSE$|[^/]+\.md$)"
@@ -510,7 +510,7 @@ jobs:
           echo "AXE_JS_PATH=${RUNNER_TEMP}/axe/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
 
       - name: Run Playwright script unit tests
-        run: python -m pytest -q scripts/tests/test_tooltip_sweep.py scripts/tests/test_e2e_a11y_smoke.py
+        run: python -m pytest -q scripts/tests/test_tooltip_sweep.py scripts/tests/test_e2e_a11y_smoke.py scripts/tests/test_e2e_hud_layout.py
 
       - name: Run headless Playwright E2E, a11y/contrast & expanded tooltip smoke
         run: |
@@ -518,6 +518,7 @@ jobs:
             python3 scripts/verify_live_e2e.py --url http://127.0.0.1:8790 &&
             python3 scripts/e2e_smoke_qa.py --url http://127.0.0.1:8790 --offline &&
             python3 scripts/e2e_a11y_smoke.py --url http://127.0.0.1:8790 &&
+            python3 scripts/e2e_hud_layout.py --url http://127.0.0.1:8790 &&
             python3 scripts/tooltip_sweep.py --url http://127.0.0.1:8790 --only "^(tab:(cgm|spectra|studio)|split-view|page:/portals/unified3d/index\.html|menu:(file|help)|settings:(appearance|data_hpc)|explorer-mode)$"
           '
 

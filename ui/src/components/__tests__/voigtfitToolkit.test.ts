@@ -13,6 +13,8 @@ import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../../icons/toolkitGlassIcons';
 import { parseToolkitFromSearch } from '../../state/workspaceRouter';
+import { assertModalShell } from '../../test/modalShell';
+import { VoigtfitToolkitModal } from '../VoigtfitToolkitModal';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -118,18 +120,13 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.equal(fmtFinite(Number.POSITIVE_INFINITY, 2), '--');
   });
 
-  it('satisfies WCAG 2.2 AA modal semantics, AbortController lifecycle, and clean typography', () => {
+  it('opens as an accessible dialog with four selectable tabs, data-tooltip hints, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'VoigtfitToolkitModal', create: () => new VoigtfitToolkitModal(), tabs: 4, panels: 1, tooltips: true, canvases: true });
+  });
+
+  // Residual source checks: request lifecycle and engine provenance wiring need a full run payload.
+  it('keeps AbortController lifecycle, light-theme badge rules and honest engine labels', () => {
     const modalSrc = src('components/VoigtfitToolkitModal.ts');
-    assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
-    assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
-    assert.ok(!modalSrc.includes('title="'), 'Must use data-tooltip, never native title');
-    assert.match(modalSrc, /role="dialog"/);
-    assert.match(modalSrc, /aria-modal="true"/);
-    assert.match(modalSrc, /role="tablist"/);
-    assert.match(modalSrc, /role="tab"/);
-    assert.match(modalSrc, /aria-selected=/);
-    assert.match(modalSrc, /:focus-visible/);
-    assert.match(modalSrc, /prefers-reduced-motion:\s*reduce/);
     assert.match(modalSrc, /\/api\/toolkits\/voigtfit\/status/);
     assert.match(modalSrc, /\/api\/toolkits\/voigtfit\/run/);
     assert.match(modalSrc, /new AbortController\(\)/);

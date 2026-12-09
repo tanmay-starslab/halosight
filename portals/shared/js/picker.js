@@ -77,7 +77,8 @@ export function attachPicker(viewer, root, app) {
   const bUse = h("button", {type: "button", class: "btn", id: "pk-use", text: "Use selected sightline", "data-tip": "Copy the current sightline's endpoints into the form"});
   const bClear = h("button", {type: "button", class: "btn", id: "pk-clear", text: "Clear", "data-tip": "Clear both endpoints"});
   const SUB_TIP = "Cast this ray on the sightline server and compute its spectra";
-  const bSub = h("button", {type: "submit", class: "btn primary", id: "pk-submit", text: "Generate this ray", "data-tip": SUB_TIP});
+  const SUB_LABEL = "Generate this ray";
+  const bSub = h("button", {type: "submit", class: "btn primary", id: "pk-submit", text: SUB_LABEL, "data-tip": SUB_TIP});
   const read = h("div", {class: "readouts pk-read", id: "pk-read"});
   const live = h("p", {class: "msg", id: "pk-live", "aria-live": "polite"});
   const msg = h("p", {class: "msg", id: "pk-msg", "aria-live": "polite"});
@@ -217,20 +218,28 @@ export function attachPicker(viewer, root, app) {
     el.addEventListener("input", () => { if (msg.dataset.kind === "use") setMsg("", ""); readInputs(); refresh(false); }); el.addEventListener("change", () => refresh(true)); }
   form.addEventListener("submit", async ev => { ev.preventDefault(); readInputs(); const v = await refresh(false);
     if (!v || !v.ok || bSub.disabled) return;
-    bSub.disabled = true; setMsg("Submitting…", "", "job");
+    bSub.disabled = true; bSub.textContent = SUB_LABEL; setMsg("Submitting…", "", "job");
     const r = await app.submitCustom({p0_kpc: v.p0, p1_kpc: v.p1});
     if (r.status === "ready") setMsg(`Loaded ${r.id} (already computed); its spectra are in the Spectra tab.`, "good", "job");
+    else if (r.status === "queued" && r.casting) { myJob = r.id; startCasting(r.id, r.hosted); }
     else if (r.status === "queued") { myJob = r.id; setMsg(`Queued ${r.id}${r.position ? " at position " + r.position : ""}; progress is shown under New sightline and the spectra open when ready.`, "", "job"); }
     else setMsg(r.message || "submission failed", "bad", "job");
     refresh(false); });
-  const onDone = ev => { const d = ev.detail || {}; if (!myJob || d.id !== myJob) { refresh(false); return; } myJob = null;
-    setMsg(`Generated ${d.id}.`, "good", "job"); app.select(d.id, {source: "job"}); app.showTab("spectra"); refresh(false); };
-  const onErr = ev => { const d = ev.detail || {}; if (myJob && d.id === myJob) { myJob = null; setMsg("Generation failed: " + (d.message || "unknown error"), "bad", "job"); } refresh(false); };
+  /* In-app cast: no job server, so show elapsed seconds (a cold hosted cast fetches the gas cells first) instead of a made-up percentage. */
+  let tick = null;
+  const stopCasting = () => { clearInterval(tick); tick = null; };
+  function startCasting(id, hosted) { stopCasting(); const t0 = Date.now(), pre = hosted ? "Fetching gas cells and casting" : "Casting";
+    const say = () => setMsg(`${pre} ${id}, ${Math.floor((Date.now() - t0) / 1000)} s`, "", "job"); say(); tick = setInterval(say, 1000); }
+  const onDone = ev => { const d = ev.detail || {}; if (!myJob || d.id !== myJob) { refresh(false); return; } myJob = null; stopCasting();
+    setMsg(`Generated ${d.id}${d.message ? ", " + d.message : ""}.`, "good", "job"); app.select(d.id, {source: "job"}); app.showTab("spectra"); refresh(false); };
+  const onErr = ev => { const d = ev.detail || {}; if (myJob && d.id === myJob) { myJob = null; stopCasting();
+    if (d.cells === "procedural") { setMsg(`${d.id}: ${d.message}`, "", "job"); if (d.retry) bSub.textContent = "Retry this ray"; } /* shown, but not simulation data: not a failure */
+    else { setMsg("Generation failed: " + (d.message || "unknown error"), "bad", "job"); bSub.textContent = "Retry this ray"; } } refresh(false); };
   const onAny = () => refresh(false);
   addEventListener("tng:done", onDone); addEventListener("tng:error", onErr); addEventListener("tng:catalog", onAny); addEventListener("tng:backend", onAny);
   refresh(false);
   return {enter, exit, setEndpoints: (a, b) => setEndpoints(a, b), getEndpoints: () => ({p0: P.p0 && [...P.p0], p1: P.p1 && [...P.p1], id: lastId}),
-    destroy() { exit(); removeEventListener("keydown", onKey); removeEventListener("tng:done", onDone); removeEventListener("tng:error", onErr); removeEventListener("tng:catalog", onAny);
+    destroy() { exit(); stopCasting(); removeEventListener("keydown", onKey); removeEventListener("tng:done", onDone); removeEventListener("tng:error", onErr); removeEventListener("tng:catalog", onAny);
       removeEventListener("tng:backend", onAny); if (T) { viewer.el.removeEventListener("pointerdown", onDown, true); removeEventListener("pointermove", onMove);
         removeEventListener("pointerup", onUp, true);
         for (const o of [G.disc, G.ring, G.h0, G.h1, G.line, G.cone]) {

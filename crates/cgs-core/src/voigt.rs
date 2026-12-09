@@ -18,7 +18,10 @@ const K_B_ERG: f64 = 1.380649e-16;
 pub const AMU_G: f64 = 1.66053906660e-24;
 /// Classical absorption prefactor sqrt(pi) e^2 / (m_e c) [cm^2 s^-1]; the single definition
 /// shared by synthesis, fitting, kinematics and the line finder.
-pub const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_585_06;
+/// Derived from CODATA 2018 (Tiesinga et al. 2021, Rev. Mod. Phys. 93, 025010): e = 1.602176634e-19 C,
+/// eps0 = 8.8541878128e-12 F/m, m_e = 9.1093837015e-31 kg, c = 299792458 m/s; value 0.01497364151 cm^2 s^-1
+/// (CODATA 2022 gives 0.01497364148, 2e-9 lower). The earlier 0.01497358506 was 3.8e-6 too low.
+pub const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_641_512;
 
 const WEIDEMAN_N: usize = 40;
 
@@ -2437,9 +2440,10 @@ mod tests {
     fn test_voigt_prefactor_tau0() {
         let tau0 = SQRT_PI_E2_OVER_MEC * 1.0 * 1000.0e-8 * 1.0e14 / 10.0e5;
         assert!((tau0 / 14.974 - 1.0).abs() < 1e-4, "tau0 = {tau0}");
-        // CODATA 2018: e = 4.803204713e-10 statC, m_e = 9.1093837015e-28 g, c = 2.99792458e10 cm/s.
-        let exact = PI.sqrt() * 4.803_204_713e-10_f64.powi(2) / (9.109_383_701_5e-28 * 2.997_924_58e10);
-        assert!((SQRT_PI_E2_OVER_MEC / exact - 1.0).abs() < 1e-5);
+        // CODATA 2018 in SI: e^2_cgs = e^2 / (4 pi eps0) [J m]; x1e4 converts m^2 s^-1 to cm^2 s^-1.
+        let (e, eps0, m_e, c) = (1.602_176_634e-19_f64, 8.854_187_812_8e-12_f64, 9.109_383_701_5e-31_f64, 299_792_458.0_f64);
+        let exact = PI.sqrt() * e * e / (4.0 * PI * eps0) / (m_e * c) * 1.0e4;
+        assert!((SQRT_PI_E2_OVER_MEC / exact - 1.0).abs() < 1e-9, "{SQRT_PI_E2_OVER_MEC} vs {exact}");
     }
 
     /// Direct high-accuracy numerical quadrature of the exact Voigt integral:

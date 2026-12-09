@@ -443,7 +443,12 @@ export class PpxfToolkitModal {
     } else {
       requestAnimationFrame(() => this.drawActiveCanvas());
     }
-      this._bindRovingTablists();
+    // The shell is rendered while hidden, which leaves every tab unselected; re-sync now it is visible.
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-ppxf-tab]')),
+      (b) => b.dataset.ppxfTab === this.activeTab,
+    );
+    this._bindRovingTablists();
   }
 
   private cancelInFlightFit(): void {
