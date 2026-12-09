@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { parseAndValidateFluxInputs } from '../JwstNebularModal';
+import { mounted } from '../../test/toolkitModalProUx';
+import { JwstNebularModal } from '../JwstNebularModal';
 
 describe('JwstNebularModal flux validation & WCAG invariants', () => {
   const validRequired = {
@@ -78,33 +78,32 @@ describe('JwstNebularModal flux validation & WCAG invariants', () => {
     }
   });
 
-  it('associates every flux input with a label, provides tablist/alert/img ARIA, and avoids HTML inside <option>', () => {
-    const src = readFileSync(
-      resolve(process.cwd(), 'src/components/JwstNebularModal.ts'),
-      'utf8',
-    );
+  it('associates every flux input with a label, provides tablist/alert/img ARIA, and avoids HTML inside <option> (mounted)', async () => {
     const fluxKeys = [
-      'oii_3726',
-      'oii_3729',
-      'oiii_4363',
-      'hbeta_4861',
-      'oiii_5007',
-      'oi_6300',
-      'halpha_6563',
-      'nii_6584',
-      'sii_6716',
-      'sii_6731',
-      'ew_halpha_angstrom',
+      'oii_3726', 'oii_3729', 'oiii_4363', 'hbeta_4861', 'oiii_5007', 'oi_6300',
+      'halpha_6563', 'nii_6584', 'sii_6716', 'sii_6731', 'ew_halpha_angstrom',
     ];
-    for (const key of fluxKeys) {
-      assert.ok(
-        src.includes(`for="jwst-neb-flux-${key}"`) && src.includes(`id="jwst-neb-flux-${key}"`),
-        `Flux input ${key} must have matching <label for> and id`,
-      );
-    }
-    assert.ok(src.includes('id="jwst-neb-error" role="alert"'), 'Error container needs role="alert"');
-    assert.ok(src.includes('role="tab" aria-selected="true"'), 'Tabs need role="tab" and aria-selected');
-    assert.ok(src.includes('<canvas class="jwst-neb-canvas" role="img"'), 'Canvas needs role="img"');
-    assert.equal(/<option[^>]*>[^<]*<sub>/.test(src), false, '<option> elements must not contain HTML tags');
+    await mounted(
+      { name: 'JwstNebularModal', create: () => new JwstNebularModal(), runPath: '/api/__shell__/run', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+      'pending',
+      async (body) => {
+        await new Promise((r) => setTimeout(r, 20));
+        for (const key of fluxKeys) {
+          const input = body.querySelector(`#jwst-neb-flux-${key}`);
+          assert.ok(input, `Flux input ${key} missing`);
+          assert.ok(body.querySelector(`label[for="jwst-neb-flux-${key}"]`), `Flux input ${key} needs a matching <label for>`);
+        }
+        assert.equal(body.querySelector('#jwst-neb-error')?.getAttribute('role'), 'alert', 'Error container needs role="alert"');
+        const tabs = Array.from(body.querySelectorAll('[role="tab"]'));
+        assert.ok(tabs.length > 0);
+        assert.equal(tabs.filter((t) => t.getAttribute('aria-selected') === 'true').length, 1, 'exactly one selected tab');
+        const canvas = body.querySelector('canvas.jwst-neb-canvas');
+        assert.equal(canvas?.getAttribute('role'), 'img', 'Canvas needs role="img"');
+        for (const opt of Array.from(body.querySelectorAll('option'))) {
+          assert.equal(opt.children.length, 0, '<option> elements must not contain HTML tags');
+        }
+      },
+    );
   });
+
 });

@@ -16,6 +16,8 @@ import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
 import { normalizeDeepLinkLabId } from '../../lib/deepLinks';
 import { normalizeToolkitId } from '../../lib/toolkitIds';
 import { generateCanonicalDeckPreview, getToolkitRegistry } from '../../lib/toolkitRegistry';
+import { assertModalShell } from '../../test/modalShell';
+import { GrizliToolkitModal } from '../GrizliToolkitModal';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -89,14 +91,14 @@ describe('grizli Toolkit UI & wiring', () => {
     assert.ok(csv.includes('1.250000,3.450000,0.210000,3.400000,0.420000,0.92000'));
   });
 
-  it('enforces HaloSight UI invariants in GrizliToolkitModal.ts', () => {
+  it('opens as an accessible dialog with four selectable tabs, with no dot separators, native titles, and ships light-theme and reduced-motion rules', async () => {
+    await assertModalShell({ name: 'GrizliToolkitModal', create: () => new GrizliToolkitModal(), tabs: 4, panels: 1, themeRules: true });
+  });
+
+  // Residual source check: font tokens, the WCAG colour and the stale-response guard are not observable without a full solver run.
+  it('keeps font tokens, WCAG primary contrast and the stale-response guard in GrizliToolkitModal.ts', () => {
     const src = readSrc('components/GrizliToolkitModal.ts');
-    assert.equal(src.includes('\u00b7'), false, 'No middle-dot separators');
-    assert.equal(src.includes('\u2022'), false, 'No bullet separators');
     assert.equal(src.includes('ui-monospace'), false, 'Use var(--font-mono) instead of ui-monospace');
-    assert.equal(/\stitle="/.test(src), false, 'Never use native HTML title attribute');
-    assert.ok(src.includes('prefers-reduced-motion'), 'Must respect prefers-reduced-motion');
-    assert.ok(src.includes('[data-theme="light"]'), 'Must support Light theme WCAG AA');
     assert.ok(src.includes('#0369a1'), 'Must use WCAG AA #0369a1 primary button/tab contrast');
     assert.ok(src.includes('AbortController') && src.includes('this.runSeq'), 'Must guard against stale async solver responses');
     assert.ok(src.includes('[data-input="pa"]') && src.includes('position_angles_deg.map'), 'Must synchronize PA selector when presets change');

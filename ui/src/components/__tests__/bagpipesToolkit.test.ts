@@ -10,6 +10,8 @@ import {
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { generateCanonicalDeckPreview, getToolkitById } from '../../lib/toolkitRegistry';
 import { parseToolkitFromSearch } from '../../state/workspaceRouter';
+import { assertModalShell } from '../../test/modalShell';
+import { BagpipesToolkitModal } from '../BagpipesToolkitModal';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -55,17 +57,13 @@ describe('BagpipesToolkitModal presets, formatting, and WCAG/registration invari
     assert.ok(formatBagpipesParamLabelHtml('unknown', '<img onerror=1>').includes('&lt;img'));
   });
 
-  it('satisfies WCAG 2.2 AA ARIA roles, zero dot separators, and zero raw LaTeX in canvas fillText', () => {
-    const modalSrc = src('components/BagpipesToolkitModal.ts');
-    assert.ok(modalSrc.includes('role="dialog"'), 'Missing role="dialog"');
-    assert.ok(modalSrc.includes('aria-modal="true"'), 'Missing aria-modal="true"');
-    assert.ok(modalSrc.includes('role="tablist"'), 'Missing role="tablist"');
-    assert.ok(modalSrc.includes('role="tab"'), 'Missing role="tab"');
-    assert.ok(modalSrc.includes('role="tabpanel"'), 'Missing role="tabpanel"');
-    assert.ok(modalSrc.includes('aria-live="polite"'), 'Missing aria-live="polite"');
-    assert.ok(!modalSrc.includes('\u00b7'), 'Forbidden middle dot U+00B7 found');
-    assert.ok(!modalSrc.includes('\u2022'), 'Forbidden bullet U+2022 found');
+  it('opens as an accessible dialog with three selectable tabs, a live region, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'BagpipesToolkitModal', create: () => new BagpipesToolkitModal(), tabs: 3, panels: 3, liveRegion: true, canvases: true });
+  });
 
+  // Residual source check: canvas draw calls cannot be observed under the stub 2D context.
+  it('keeps raw LaTeX out of canvas fillText', () => {
+    const modalSrc = src('components/BagpipesToolkitModal.ts');
     const fillTextCalls = Array.from(modalSrc.matchAll(/fillText\(([^)]+)\)/g), (m) => m[1]);
     assert.ok(fillTextCalls.length > 0, 'Expected canvas fillText calls');
     for (const call of fillTextCalls) {
