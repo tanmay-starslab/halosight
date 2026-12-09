@@ -1481,4 +1481,78 @@ mod tests {
         assert_eq!(range_bytes.load(Ordering::SeqCst), before);
         srv.abort();
     }
+
+    /// Real object over HTTP ranges: `CGS_BRICKED_PACK_DIR` (pack folder) and `CGS_BRICKED_FULL`
+    /// (the same cells as CGS1). Prints latency and bytes per ray; skipped when unset.
+    #[tokio::test]
+    async fn bricked_real_object_matches_bundle_and_reports_latency() {
+        let (Ok(pd), Ok(full)) = (std::env::var("CGS_BRICKED_PACK_DIR"), std::env::var("CGS_BRICKED_FULL")) else {
+            return;
+        };
+        let mut files: std::collections::HashMap<String, Arc<Vec<u8>>> = Default::default();
+        for f in [cgs_core::bricked::DATA_FILE, cgs_core::bricked::INDEX_FILE, cgs_core::bricked::META_FILE] {
+            files.insert(format!("/datasets/tanmay-starslab/r/resolve/main/111/{f}"), Arc::new(std::fs::read(format!("{pd}/{f}")).unwrap()));
+        }
+        files.insert("/datasets/tanmay-starslab/r/resolve/main/222/gas.cgs1".into(), Arc::new(std::fs::read(&full).unwrap()));
+        let files = Arc::new(files);
+        let f2 = Arc::clone(&files);
+        let mock = Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+            let files = Arc::clone(&f2);
+            async move {
+                let Some(b) = files.get(uri.path()) else { return StatusCode::NOT_FOUND.into_response() };
+                let Some(r) = h.get("range").and_then(|v| v.to_str().ok()) else {
+                    return (StatusCode::OK, (**b).clone()).into_response();
+                };
+                let (a, e) = r.trim_start_matches("bytes=").split_once('-').unwrap();
+                let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse().unwrap());
+                (StatusCode::PARTIAL_CONTENT, [("content-range", format!("bytes {a}-{e}/{}", b.len()))], b[a..=e].to_vec()).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let tmp = crate::test_temp::unique_test_dir("cgs-bricked-real");
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&prefix);
+        state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(state);
+        let base = |id: &str| format!("{prefix}r/resolve/main/{id}/");
+        let pack_total = files.iter().find(|(k, _)| k.ends_with("gas.cgsb")).map(|(_, v)| v.len()).unwrap();
+        let mut warm = false;
+        for (p0, p1) in [
+            ([-300.0, 40.0, 0.0], [300.0, 40.0, 0.0]),
+            ([0.0, -250.0, 120.0], [0.0, 250.0, -60.0]),
+            ([150.0, 150.0, -300.0], [-100.0, 90.0, 300.0]),
+            ([20.0, -10.0, -30.0], [20.0, -10.0, 10.0]),
+            ([-300.0, 40.0, 0.0], [300.0, 40.0, 0.0]),
+        ] {
+            let ask = |id: &str| serde_json::json!({"object_id": format!("cgm-{id}"), "base_url": base(id), "p0": p0, "p1": p1, "include_samples": true});
+            let t = std::time::Instant::now();
+            let (sf, f) = post_json(&app, "/api/hosted/raycast", ask("222")).await;
+            let t_full = t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            let (sp, p) = post_json(&app, "/api/hosted/raycast", ask("111")).await;
+            let t_pack = t.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!((sf, sp), (StatusCode::OK, StatusCode::OK), "{f} {p}");
+            for k in ["column_densities_cm2", "num_cells_intersected", "spectra"] {
+                if k == "column_densities_cm2" {
+                    for (a, b) in f[k].as_array().unwrap().iter().zip(p[k].as_array().unwrap()) {
+                        let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                        assert!((a - b).abs() <= 1e-12 * a.abs().max(1e-300), "column {a} vs {b}");
+                    }
+                } else if k == "num_cells_intersected" {
+                    assert_eq!(f[k], p[k]);
+                }
+            }
+            let st = &p["bricked"];
+            eprintln!(
+                "ray {p0:?}->{p1:?} warm={warm}: cells {} | bricked {t_pack:.0} ms (raycast {:.0}, fetch {:.0}), {} bricks of {}, {:.2} MB in {} ranges ({:.1}% of pack), passes {} | full-bundle route {t_full:.0} ms (cached)",
+                f["num_cells_intersected"], p["total_ms"].as_f64().unwrap(), st["fetch_ms"].as_f64().unwrap(),
+                st["bricks_used"], st["bricks_total"], st["bytes_downloaded"].as_f64().unwrap() / 1e6, st["range_requests"],
+                100.0 * st["bytes_downloaded"].as_f64().unwrap() / pack_total as f64, st["passes"]
+            );
+            warm = true;
+        }
+        srv.abort();
+    }
 }

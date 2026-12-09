@@ -18,7 +18,7 @@ Columns: `x y z vx vy vz nh temp met hsml mass xhi` always (CGS1 units and frame
 source had. Stars and black holes are not packed (the ray caster does not use them). Record size
 is 4 x columns bytes (84 B for the CGS1 v4 gas set with `ne`; 80 B without).
 
-Write one from a CGS1 file: `cgs-cli brick-pack -i gas.cgs1 -o out_dir [--brick-cells 256]`.
+Write one from a CGS1 file: `cgs brick-pack -i gas.cgs1 -o out_dir [--brick-cells 256]`.
 The writer holds the file in RAM and needs at most 2^32 cells. Brick size sets the bytes a ray reads:
 on real 400 kpc cutouts (2.0M and 2.2M cells, 40 random chords each) the mean share of the file read was
 36% / 28% with 16384 cells per brick, 20% / 13% with 4096, 12% / 7% with 1024, 8.6% / 4.0% with 256 (default).
@@ -53,6 +53,23 @@ indexes the loaded corridor cells, not the whole object.
 - `cgs-core/tests/bricked_real.rs` (`CGS_BRICKED_REAL=a.cgs1:b.cgs1`): 40 random chords per real object.
 - `cgs-server` `bricked_pack_matches_full_bundle_over_http_ranges`: the same cells as a bundle and
   as a pack through the HTTP route, spectra and samples equal, bytes and cache hits checked.
+
+## Measured (Sol sc103, loopback range server, release build)
+
+TNG-Cluster `tngc_h0` 400 kpc cutout (2.2M cells, 8611 bricks, 185 MB pack), `POST /api/hosted/raycast`
+with two-point rays, through the real route and a mock HF that answers `Range` with 206:
+
+| ray | bricks read | bytes | range requests | total ms |
+|---|---|---|---|---|
+| 600 kpc chord, b = 40 | 365 / 8611 | 10.2 MB (5.5%) | 38 | 43 |
+| 500 kpc oblique | 487 | 10.4 MB (5.6%) | 77 | 42 |
+| 600 kpc oblique | 330 | 7.1 MB (3.9%) | 49 | 46 |
+| 40 kpc short ray near the centre | 147 | 2.3 MB (1.3%) | 13 | 16 |
+| first chord again (brick cache) | 365 | 0 | 0 | 37 |
+
+The bundle route answered the same rays with identical column densities (<= 1e-12 relative) and cell
+counts. This is loopback: over huggingface.co add the transfer (about 0.2 s for 10 MB at the 47 MB/s
+measured from Sol) and the range round trips (8 in flight). A WAN run on huggingface.co was not done.
 
 ## Not done
 
