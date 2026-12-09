@@ -2199,7 +2199,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp4.status(), StatusCode::OK);
-        cgs_core::perf_budget::check("unclosed <PARAM> parsing", t0.elapsed(), Duration::from_secs(2));
+        cgs_core::perf_accel::budget::check("unclosed <PARAM> parsing", t0.elapsed(), Duration::from_secs(2));
 
         // 5. Non-TABLEDATA VOTable encodings (BINARY / BINARY2 / FITS) are rejected instead of silently dropping rows
         let app5 = build_router(test_state());

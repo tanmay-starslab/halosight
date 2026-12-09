@@ -2229,8 +2229,8 @@ mod tests {
 
         assert_eq!(decoded.total_rows(), n);
         assert_eq!(decoded.num_cols(), 7);
-        crate::perf_budget::check_ms("50k columnar encode", encode_ms, 2_500.0);
-        crate::perf_budget::check_ms("50k columnar decode", decode_ms, 2_500.0);
+        crate::perf_accel::budget::check_ms("50k columnar encode", encode_ms, 2_500.0);
+        crate::perf_accel::budget::check_ms("50k columnar decode", decode_ms, 2_500.0);
 
         let report = inspect_columnar_bytes(&encoded, 5).expect("inspect 50k");
         assert_eq!(report.row_count, n);

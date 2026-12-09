@@ -209,7 +209,7 @@ async fn full_observatory_get_routes_contract() {
             "GET {uri} expected JSON object/array, got {val}"
         );
         assert_json_no_nan_or_inf(&format!("GET {uri}"), &val, "$");
-        cgs_core::perf_budget::check_ms(&format!("GET {uri}"), elapsed_ms, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms(&format!("GET {uri}"), elapsed_ms, MAX_ROUTE_LATENCY_MS);
     }
 
     // Verify rolling latency tracker recorded our requests on /api/perf/telemetry
@@ -482,7 +482,7 @@ async fn full_observatory_post_routes_contract() {
             "POST {uri} expected JSON object, got {val}"
         );
         assert_json_no_nan_or_inf(&format!("POST {uri}"), &val, "$");
-        cgs_core::perf_budget::check_ms(&format!("POST {uri}"), elapsed_ms, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms(&format!("POST {uri}"), elapsed_ms, MAX_ROUTE_LATENCY_MS);
     }
 
     // Wave 58C: Pure-Rust Arrow IPC Columnar export -> inspect binary round-trip contract
@@ -522,7 +522,7 @@ async fn full_observatory_post_routes_contract() {
     assert!(cols_hdr >= 14);
     let arrow_bytes = exp_resp.into_body().collect().await.unwrap().to_bytes();
     assert!(arrow_bytes.starts_with(b"CGSARROW"));
-    cgs_core::perf_budget::check_ms("columnar export", t_exp.elapsed().as_secs_f64() * 1000.0, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("columnar export", t_exp.elapsed().as_secs_f64() * 1000.0, MAX_ROUTE_LATENCY_MS);
 
     let t_insp = Instant::now();
     let insp_req = Request::builder()
@@ -540,7 +540,7 @@ async fn full_observatory_post_routes_contract() {
     assert_eq!(insp_val["col_count"].as_u64(), Some(cols_hdr));
     assert!(insp_val["compression_ratio_vs_csv"].as_f64().unwrap_or(0.0) > 1.2);
     assert!(!insp_val["sample_rows"].as_array().unwrap().is_empty());
-    cgs_core::perf_budget::check_ms("columnar inspect", t_insp.elapsed().as_secs_f64() * 1000.0, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("columnar inspect", t_insp.elapsed().as_secs_f64() * 1000.0, MAX_ROUTE_LATENCY_MS);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
@@ -630,7 +630,7 @@ async fn wave58a_lss_bao_rsd_full_contract() {
         send_json_request(&app, Method::GET, "/api/lss/benchmarks", None).await;
     assert_eq!(status_bm, StatusCode::OK, "GET /api/lss/benchmarks failed: {bm_val}");
     assert_json_no_nan_or_inf("GET /api/lss/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
 
     let presets = bm_val["presets"]
         .as_array()
@@ -672,7 +672,7 @@ async fn wave58a_lss_bao_rsd_full_contract() {
     .await;
     assert_eq!(status_an, StatusCode::OK, "POST /api/lss/analyze failed: {an_val}");
     assert_json_no_nan_or_inf("POST /api/lss/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let r_d_mpc = an_val["r_d_mpc"]
         .as_f64()
@@ -751,7 +751,7 @@ async fn wave58a_lss_bao_rsd_full_contract() {
             "POST /api/lss/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/lss/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("lss export missing content string");
@@ -785,7 +785,7 @@ async fn wave58b_exoplanet_jwst_spectroscopy_full_contract() {
         "GET /api/exoplanet/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/exoplanet/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
 
     let presets = bm_val["presets"]
         .as_array()
@@ -824,7 +824,7 @@ async fn wave58b_exoplanet_jwst_spectroscopy_full_contract() {
         "POST /api/exoplanet/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/exoplanet/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let scale_height_km = an_val["scale_height_km"]
         .as_f64()
@@ -899,7 +899,7 @@ async fn wave58b_exoplanet_jwst_spectroscopy_full_contract() {
             "POST /api/exoplanet/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/exoplanet/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("exoplanet export missing content string");
@@ -936,7 +936,7 @@ async fn wave59b_reionization_cosmic_dawn_full_contract() {
         "GET /api/reionization/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/reionization/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"].as_array().expect("missing presets").len(),
         5
@@ -970,7 +970,7 @@ async fn wave59b_reionization_cosmic_dawn_full_contract() {
         "POST /api/reionization/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/reionization/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let tau_e = an_val["tau_e"].as_f64().expect("missing tau_e");
     assert!(
@@ -1014,7 +1014,7 @@ async fn wave59b_reionization_cosmic_dawn_full_contract() {
             "POST /api/reionization/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/reionization/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("reionization export missing content string");
@@ -1044,7 +1044,7 @@ async fn wave60c_project_bundler_full_contract() {
         "GET /api/project/templates failed: {tpl_val}"
     );
     assert_json_no_nan_or_inf("GET /api/project/templates", &tpl_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_tpl", elapsed_tpl, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_tpl", elapsed_tpl, MAX_ROUTE_LATENCY_MS);
     assert_eq!(tpl_val["count"].as_u64(), Some(5));
     let templates = tpl_val["templates"]
         .as_array()
@@ -1063,7 +1063,7 @@ async fn wave60c_project_bundler_full_contract() {
         .await;
         assert_eq!(status_val, StatusCode::OK);
         assert_json_no_nan_or_inf("POST /api/project/validate", &val_json, "$");
-        cgs_core::perf_budget::check_ms("elapsed_val", elapsed_val, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_val", elapsed_val, MAX_ROUTE_LATENCY_MS);
         assert_eq!(val_json["valid"].as_bool(), Some(true));
         assert_eq!(val_json["fingerprint_verified"].as_bool(), Some(true));
         assert_eq!(val_json["tamper_detected"].as_bool(), Some(false));
@@ -1109,7 +1109,7 @@ async fn wave60c_project_bundler_full_contract() {
             "POST /api/project/export-citation ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf("POST /api/project/export-citation", &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let filename = ex_val["filename"].as_str().unwrap_or_default();
         assert!(filename.ends_with(ext), "unexpected filename {filename}");
         let content = ex_val["content"].as_str().unwrap_or_default();
@@ -1135,7 +1135,7 @@ async fn wave60a_neutron_star_tov_pulsar_full_contract() {
         "GET /api/neutron-star/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/neutron-star/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
 
     let eos_presets = bm_val["eos_presets"]
         .as_array()
@@ -1175,7 +1175,7 @@ async fn wave60a_neutron_star_tov_pulsar_full_contract() {
         "POST /api/neutron-star/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/neutron-star/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let m_tov = an_val["m_tov_msun"].as_f64().expect("missing m_tov_msun");
     assert!(
@@ -1236,7 +1236,7 @@ async fn wave60a_neutron_star_tov_pulsar_full_contract() {
             "POST /api/neutron-star/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/neutron-star/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("neutron-star export missing content string");
@@ -1273,7 +1273,7 @@ async fn wave60b_stellar_evo_gaia_seismo_full_contract() {
         "GET /api/stellar-evo/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/stellar-evo/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
 
     assert_eq!(
         bm_val["presets"]
@@ -1312,7 +1312,7 @@ async fn wave60b_stellar_evo_gaia_seismo_full_contract() {
         "POST /api/stellar-evo/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/stellar-evo/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let turnoff_mass = an_val["turnoff_mass_msun"]
         .as_f64()
@@ -1379,7 +1379,7 @@ async fn wave60b_stellar_evo_gaia_seismo_full_contract() {
             "POST /api/stellar-evo/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/stellar-evo/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("stellar-evo export missing content string");
@@ -1416,7 +1416,7 @@ async fn wave61a_cmb_spectra_full_contract() {
         "GET /api/cmb/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/cmb/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -1460,7 +1460,7 @@ async fn wave61a_cmb_spectra_full_contract() {
         "POST /api/cmb/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/cmb/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let geom = &an_val["geometry"];
     let theta_star_100 = geom["hundred_theta_star"]
@@ -1532,7 +1532,7 @@ async fn wave61a_cmb_spectra_full_contract() {
             "POST /api/cmb/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/cmb/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("cmb export missing content string");
@@ -1563,7 +1563,7 @@ async fn wave61b_cosmo_evolution_full_contract() {
         "GET /api/cosmo-evo/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/cosmo-evo/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -1599,7 +1599,7 @@ async fn wave61b_cosmo_evolution_full_contract() {
         "POST /api/cosmo-evo/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/cosmo-evo/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let max_err = an_val["max_baryon_conservation_err"]
         .as_f64()
@@ -1667,7 +1667,7 @@ async fn wave61b_cosmo_evolution_full_contract() {
         "POST /api/cosmo-evo/scan-dir valid dir failed: {scan_val}"
     );
     assert_json_no_nan_or_inf("POST /api/cosmo-evo/scan-dir", &scan_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_scan", elapsed_scan, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_scan", elapsed_scan, MAX_ROUTE_LATENCY_MS);
     assert_eq!(scan_val["matched_count"].as_u64(), Some(2));
 
     // 4. POST /api/cosmo-evo/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
@@ -1688,7 +1688,7 @@ async fn wave61b_cosmo_evolution_full_contract() {
             "POST /api/cosmo-evo/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/cosmo-evo/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("cosmo-evo export missing content string");
@@ -1731,7 +1731,7 @@ async fn wave62c_svo_benchmark_contract() {
         "POST /api/svo/benchmark failed: {val}"
     );
     assert_json_no_nan_or_inf("POST /api/svo/benchmark", &val, "$");
-    cgs_core::perf_budget::check_ms("POST /api/svo/benchmark", elapsed_ms, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("POST /api/svo/benchmark", elapsed_ms, MAX_ROUTE_LATENCY_MS);
 
     let octree_build_ms = val["octree_build_ms"]
         .as_f64()
@@ -1813,7 +1813,7 @@ async fn wave62a_galactic_dynamics_full_contract() {
         "GET /api/galactic-dynamics/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/galactic-dynamics/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -1857,7 +1857,7 @@ async fn wave62a_galactic_dynamics_full_contract() {
         "POST /api/galactic-dynamics/integrate failed: {int_val}"
     );
     assert_json_no_nan_or_inf("POST /api/galactic-dynamics/integrate", &int_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_int", elapsed_int, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_int", elapsed_int, MAX_ROUTE_LATENCY_MS);
 
     let diag = &int_val["diagnostics"];
     let energy_drift_rel = diag["max_rel_energy_err"]
@@ -1925,7 +1925,7 @@ async fn wave62a_galactic_dynamics_full_contract() {
             &ex_val,
             "$",
         );
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("galactic-dynamics export missing content string");
@@ -1959,7 +1959,7 @@ async fn wave62b_xray_binary_full_contract() {
         "GET /api/xray-binary/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/xray-binary/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -1996,7 +1996,7 @@ async fn wave62b_xray_binary_full_contract() {
         "POST /api/xray-binary/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/xray-binary/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let r_isco_rg = an_val["r_isco_rg"].as_f64().expect("missing r_isco_rg");
     let efficiency = an_val["eta_efficiency"]
@@ -2052,7 +2052,7 @@ async fn wave62b_xray_binary_full_contract() {
             &ex_val,
             "$",
         );
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("xray-binary export missing content string");
@@ -2086,7 +2086,7 @@ async fn wave63a_grb_afterglow_full_contract() {
         "GET /api/grb/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/grb/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -2137,7 +2137,7 @@ async fn wave63a_grb_afterglow_full_contract() {
         "POST /api/grb/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/grb/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let log10_e_true_erg = an_val["log10_e_true_erg"]
         .as_f64()
@@ -2209,7 +2209,7 @@ async fn wave63a_grb_afterglow_full_contract() {
             "POST /api/grb/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/grb/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("grb export missing content string");
@@ -2243,7 +2243,7 @@ async fn wave63b_stellar_wind_full_contract() {
         "GET /api/stellar-wind/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/stellar-wind/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -2281,7 +2281,7 @@ async fn wave63b_stellar_wind_full_contract() {
         "POST /api/stellar-wind/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/stellar-wind/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let summary = &an_val["summary"];
     let max_parker_residual = summary["max_parker_residual"]
@@ -2359,7 +2359,7 @@ async fn wave63b_stellar_wind_full_contract() {
             &ex_val,
             "$",
         );
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("stellar-wind export missing content string");
@@ -2393,7 +2393,7 @@ async fn wave64a_blazar_neutrino_full_contract() {
         "GET /api/blazar-neutrino/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/blazar-neutrino/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -2450,7 +2450,7 @@ async fn wave64a_blazar_neutrino_full_contract() {
         "POST /api/blazar-neutrino/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/blazar-neutrino/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let doppler_factor = an_val["doppler_delta_d"]
         .as_f64()
@@ -2555,7 +2555,7 @@ async fn wave64a_blazar_neutrino_full_contract() {
             &ex_val,
             "$",
         );
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("blazar-neutrino export missing content string");
@@ -2589,7 +2589,7 @@ async fn wave64b_pdr_astrochem_full_contract() {
         "GET /api/pdr/benchmarks failed: {bm_val}"
     );
     assert_json_no_nan_or_inf("GET /api/pdr/benchmarks", &bm_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_bm", elapsed_bm, MAX_ROUTE_LATENCY_MS);
     assert_eq!(
         bm_val["presets"]
             .as_array()
@@ -2634,7 +2634,7 @@ async fn wave64b_pdr_astrochem_full_contract() {
         "POST /api/pdr/analyze failed: {an_val}"
     );
     assert_json_no_nan_or_inf("POST /api/pdr/analyze", &an_val, "$");
-    cgs_core::perf_budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
+    cgs_core::perf_accel::budget::check_ms("elapsed_an", elapsed_an, MAX_ROUTE_LATENCY_MS);
 
     let alpha_co = an_val["alpha_co"].as_f64().expect("missing alpha_co");
     let co_dark_h2_fraction = an_val["co_dark_h2_fraction"]
@@ -2725,7 +2725,7 @@ async fn wave64b_pdr_astrochem_full_contract() {
             "POST /api/pdr/export ({fmt}) failed: {ex_val}"
         );
         assert_json_no_nan_or_inf(&format!("POST /api/pdr/export ({fmt})"), &ex_val, "$");
-        cgs_core::perf_budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
+        cgs_core::perf_accel::budget::check_ms("elapsed_ex", elapsed_ex, MAX_ROUTE_LATENCY_MS);
         let content = ex_val["content"]
             .as_str()
             .expect("pdr export missing content string");

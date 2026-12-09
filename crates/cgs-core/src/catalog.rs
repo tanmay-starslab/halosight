@@ -2618,7 +2618,7 @@ mod tests {
         assert_eq!(store.row_ids.len(), N);
         assert_eq!(store.columns.len(), 6);
         let budget_ms = if cfg!(debug_assertions) { 2500.0 } else { 300.0 };
-        crate::perf_budget::check_ms("50k 3-table join", elapsed_ms, budget_ms);
+        crate::perf_accel::budget::check_ms("50k 3-table join", elapsed_ms, budget_ms);
     }
 
     #[test]

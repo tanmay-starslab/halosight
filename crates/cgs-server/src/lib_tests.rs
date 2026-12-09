@@ -2150,7 +2150,7 @@ use std::io::Read;
             median.as_secs_f64() * 1000.0,
             samples[samples.len() - 1].as_secs_f64() * 1000.0
         );
-        cgs_core::perf_budget::check("GET /api/telemetry median", median, Duration::from_secs_f64(0.002));
+        cgs_core::perf_accel::budget::check("GET /api/telemetry median", median, Duration::from_secs_f64(0.002));
     }
 
     #[tokio::test]
@@ -2216,7 +2216,7 @@ use std::io::Read;
             hit_median.as_secs_f64() * 1000.0,
             hit_samples[hit_samples.len() - 1].as_secs_f64() * 1000.0
         );
-        cgs_core::perf_budget::check("cached GET /api/stats median", hit_median, Duration::from_secs_f64(0.002));
+        cgs_core::perf_accel::budget::check("cached GET /api/stats median", hit_median, Duration::from_secs_f64(0.002));
 
         // 3. Explicit invalidation forces fresh directory scan on next call
         state.invalidate_stats_cache();
@@ -3105,7 +3105,7 @@ use std::io::Read;
             cancelled_frame.is_none(),
             "stale sequence render must abort when AppState::superres_seq has advanced"
         );
-        cgs_core::perf_budget::check("stale-sequence render cancellation", cancel_elapsed, Duration::from_millis(5));
+        cgs_core::perf_accel::budget::check("stale-sequence render cancellation", cancel_elapsed, Duration::from_millis(5));
 
         // 2. Concurrent HTTP superseding: launch a heavy full-res frame and immediately
         // supersede it with a newer frame so the older request observes cancellation (409 CONFLICT).
@@ -10648,7 +10648,7 @@ EOF
             );
             let b2 = r2.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(b1, b2, "cached payload parity on {uri}");
-            cgs_core::perf_budget::check(&format!("cached GET {uri}"), elapsed, Duration::from_millis(50));
+            cgs_core::perf_accel::budget::check(&format!("cached GET {uri}"), elapsed, Duration::from_millis(50));
         }
     }
 

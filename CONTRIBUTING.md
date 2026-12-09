@@ -54,7 +54,7 @@ Every pull request must preserve these six repository invariants:
 | Core engine benchmark | `make bench` | Release-mode KD-tree, SALSA raycast, 16-ion Voigt, and $N^3$ voxelization throughput |
 | Wall-clock test budgets | `CGS_PERF_ASSERTS=1 cargo test --release --workspace` | Route latency ceilings, cache-hit medians and throughput budgets in the Rust tests. These are off by default because they fail on loaded machines; run them on a quiet machine. Without the variable, an exceeded budget is only printed |
 
-Timeout tests do not time the host. They let a child process hang for 60 s and check the call returns in well under that, or they check the returned status. A wall-clock bound only goes through `cgs_core::perf_budget`.
+Timeout tests do not time the host. They let a child process hang for 60 s and check the call returns in well under that, or they check the returned status. A wall-clock bound only goes through `cgs_core::perf_accel::budget`.
 
 ---
 
