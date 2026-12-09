@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 BRIDGE = Path(__file__).resolve().parent / "hdf5_mmap_bridge.py"
-CENTER_TOL_KPC = 0.01
+CENTER_TOL_KPC = 0.5  # real offsets seen are ~6 pc/axis; beyond this the frames are genuinely different
 VECTOR_KEYS = (("x_kpc", "y_kpc", "z_kpc"), ("vx_kms", "vy_kms", "vz_kms"), ("bx_ug", "by_ug", "bz_ug"))
 
 
@@ -62,7 +62,8 @@ def to_viz_frame(
     if subhalo_vel_kms is not None:
         # v_local = B (v_box - v_sys) so R (v_box - SubhaloVel) = R B^T v_local + R (v_sys - SubhaloVel).
         voff = rows @ (np.asarray(meta["v_sys_box_kms"], dtype=np.float64) - np.asarray(subhalo_vel_kms, dtype=np.float64))
-    # Bridge cells are local = B (x_box - c); viz wants R (x_box - c) = R B^T local.
+    # Bridge cells are local = B (x_box - c_b); viz wants R (x_box - c_v) = R B^T local + R (c_b - c_v).
+    poff = rows @ off
     m = rows @ np.asarray(meta["file_to_local_basis"], dtype=np.float64).T
     # The bridge rotated gas, B field, stars and black holes alike; all must move together.
     for block in (arrays, stars, arrays.get("_black_holes")):
@@ -74,9 +75,12 @@ def to_viz_frame(
             v = np.stack([np.asarray(block[k], dtype=np.float64) for k in keys], axis=1) @ m.T
             if keys[0] == "vx_kms":
                 v = v + voff
+            elif keys[0] == "x_kpc":
+                v = v + poff
             for i, k in enumerate(keys):
                 block[k] = np.ascontiguousarray(v[:, i], dtype="<f4")
     meta["file_to_local_basis"] = tuple(tuple(float(x) for x in r) for r in rows)
+    meta["center_offset_kpc"] = tuple(float(x) for x in off)  # c_bridge - c_viz, box frame
     meta["rvir_kpc"] = float(r200c_kpc)
     meta["box_size_kpc"] = 2.0 * float(half_kpc)
 

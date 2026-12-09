@@ -93,3 +93,29 @@ def test_gas_only_refuses_fire2_subsample(bhc, tmp_path):
     sub = tmp_path / "fire2_server_gal" / "m12i" / "cutout_slim_R400.hdf5"
     with pytest.raises(ValueError, match="mass-rescaled FIRE-2 subsample"):
         bhc.build_gas_only(str(sub), str(tmp_path / "galaxy.json"), str(tmp_path / "gas.cgs1"))
+
+
+@pytest.mark.parametrize("off_kpc", [0.005, 0.05])
+def test_centre_offset_is_applied_to_positions_only(bhc, off_kpc):
+    c_viz = np.array([41686.4, 29121.3, 6969.3])
+    c_bridge = c_viz + off_kpc * np.array([1.0, -0.6, 0.8])
+    meta, arrays, r, _, want_v = _case(c_bridge)
+    x_box = c_bridge + np.stack([arrays[k] for k in ("x_kpc", "y_kpc", "z_kpc")], axis=1) @ np.asarray(meta["file_to_local_basis"])
+    xyz, vxyz, bxyz = bhc.VECTOR_KEYS
+    arrays |= {b: arrays[v].copy() for b, v in zip(bxyz, vxyz)}
+    stars = {k: arrays[k].copy() for k in (*xyz, *vxyz)}
+    arrays["_black_holes"] = {k: arrays[k][:3].copy() for k in (*xyz, *vxyz)}
+    bhc.to_viz_frame(meta, arrays, r.tolist(), c_viz.tolist(), 246.35, 400.0, stars=stars)
+    np.testing.assert_allclose(np.stack([arrays[k] for k in xyz], axis=1), (x_box - c_viz) @ r.T, atol=1e-3)
+    for blk, n in ((stars, 50), (arrays["_black_holes"], 3)):  # same shift for stars and BHs
+        np.testing.assert_allclose(np.stack([blk[k] for k in xyz], axis=1), ((x_box - c_viz) @ r.T)[:n], atol=1e-3)
+    np.testing.assert_allclose(np.stack([arrays[k] for k in vxyz], axis=1), want_v, atol=1e-3)
+    np.testing.assert_allclose(np.stack([arrays[k] for k in bxyz], axis=1), want_v, atol=1e-3)
+    np.testing.assert_allclose(meta["center_offset_kpc"], c_bridge - c_viz, atol=1e-9)
+
+
+def test_two_kpc_centre_offset_is_still_refused(bhc):
+    center = np.array([100.0, 200.0, 300.0])
+    meta, arrays, r, _, _ = _case(center)
+    with pytest.raises(ValueError, match="centre"):
+        bhc.to_viz_frame(meta, arrays, r.tolist(), (center + [2.0, 0, 0]).tolist(), 246.35, 400.0)
