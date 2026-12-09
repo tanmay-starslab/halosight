@@ -33,6 +33,11 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    MPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -52,14 +57,6 @@ __all__ = [
     "relativistic_doppler_factor",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec [cm] (10^6 pc).
-MPC_CM: float = 1.0e6 * PC_CM
 
 #: Reference jet opening angle [rad] in Frail et al. (2001, ApJ, 562, L55, Eq. 1).
 FRAIL01_THETA_JET_REF_RAD: float = 0.057

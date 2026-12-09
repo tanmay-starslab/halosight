@@ -58,6 +58,16 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S,
+    KB_ERG_K as KB_CGS,
+    KM_CM,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -89,29 +99,6 @@ __all__ = [
     "solomon87_larson_linewidth_kms",
 ]
 
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Nominal solar mass [g] derived from (GM)_sun^N / G.
-MSUN_G: float = GM_SUN_CGS / G_CGS
-
-#: Boltzmann constant [erg K^-1] (SI 2019 exact).
-KB_CGS: float = 1.380_649e-16
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S

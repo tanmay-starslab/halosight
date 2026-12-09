@@ -38,6 +38,10 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    C_CM_S,
+    MSUN_G,
+)
 
 __all__ = [
     "BLUE_KAPPA_MAX_CM2_G",
@@ -60,14 +64,10 @@ __all__ = [
     "r_process_heating_rate_erg_g_s",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact solar day [s].
 DAY_S: float = 86_400.0
 
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G (CODATA 2018).
-MSUN_G: float = 1.327_124_4e26 / 6.674_30e-8
 
 #: Stefan-Boltzmann constant [erg cm^-2 s^-1 K^-4] (SI 2019 / CODATA 2018).
 SIGMA_SB_CGS: float = 5.670_374_419e-5

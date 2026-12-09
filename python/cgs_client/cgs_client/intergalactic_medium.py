@@ -34,6 +34,12 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    C_CM_S,
+    G_CGS,
+    MPC_CM,
+    MP_G as M_P_G,
+)
 
 __all__ = [
     "ALPHA_A_HI_1E4K_CM3_S",
@@ -60,23 +66,14 @@ __all__ = [
     "mean_igm_transmission",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Electron mass [g] (CODATA 2018).
 M_E_G: float = 9.109_383_7015e-28
 
-#: Proton mass [g] (CODATA 2018).
-M_P_G: float = 1.672_621_92369e-24
 
 #: Elementary charge in Gaussian CGS electrostatic units [statC = erg^1/2 cm^1/2].
 E_CHARGE_ESU: float = 4.803_204_712_570_263e-10
 
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Megaparsec in centimetres [cm] (IAU 2012 exact AU + pc definition).
-MPC_CM: float = 3.085_677_581_491_3673e24
 
 #: Hubble parameter for h = 1, i.e. 100 km s^-1 Mpc^-1 [s^-1].
 H100_S_INV: float = 1.0e7 / MPC_CM

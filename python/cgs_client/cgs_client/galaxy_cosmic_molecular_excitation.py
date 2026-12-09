@@ -52,6 +52,11 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S as C_CGS,
+    KB_ERG_K as KB_CGS,
+    KM_CM,
+)
 
 __all__ = [
     "C_CGS",
@@ -82,11 +87,6 @@ __all__ = [
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_CGS: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_CGS: float = 1.380_649e-16
-
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CGS: float = 2.997_924_58e10
 
 #: Derived ratio h / k_B [K s].
 H_OVER_KB_K_S: float = H_CGS / KB_CGS
@@ -94,8 +94,6 @@ H_OVER_KB_K_S: float = H_CGS / KB_CGS
 #: Frequency conversion factor [Hz GHz^-1].
 GHZ_TO_HZ: float = 1.0e9
 
-#: Velocity conversion factor [cm km^-1].
-KM_CM: float = 1.0e5
 
 #: Present-day cosmic microwave background monopole temperature [K] (Fixsen 2009).
 T_CMB_0_K: float = 2.72548

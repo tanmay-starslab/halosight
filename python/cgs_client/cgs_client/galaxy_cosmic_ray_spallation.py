@@ -58,6 +58,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S,
+    JULIAN_YEAR_S,
+    KPC_CM,
+    MP_G as M_P_G,
+)
 
 __all__ = [
     "BE10_HALF_LIFE_MYR",
@@ -87,20 +93,10 @@ __all__ = [
     "tau_esc_from_be10_fraction_myr",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Proton rest mass [g] (CODATA 2018).
-M_P_G: float = 1.672_621_923_69e-24
-
-#: Exact Julian year [s] (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 365.25 * 86_400.0
 
 #: One megayear in seconds [s Myr^-1].
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
 
-#: Kiloparsec in centimeters [cm kpc^-1] (IAU 2012 exact parsec definition).
-KPC_CM: float = 3.085_677_581_491_367_3e21
 
 #: Laboratory half-life of :math:`^{10}\\mathrm{Be}` [Myr]
 #: (Chmeleff et al. 2010; Korschinek et al. 2010).

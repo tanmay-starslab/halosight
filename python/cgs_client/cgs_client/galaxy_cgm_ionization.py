@@ -53,6 +53,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S as SPEED_OF_LIGHT_CM_S,
+    KB_ERG_K as BOLTZMANN_ERG_K,
+    KM_CM as KM_TO_CM,
+    PC_CM as PC_TO_CM,
+)
 
 __all__ = [
     "BOLTZMANN_ERG_K",
@@ -77,14 +83,6 @@ __all__ = [
     "thermal_pressure_k_cm3",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI / CODATA).
-SPEED_OF_LIGHT_CM_S: float = 2.997_924_58e10
-
-#: Parsec in centimeters [cm pc^-1] (IAU 2012 exact definition).
-PC_TO_CM: float = 3.085_677_581_491_367_3e18
-
-#: Kilometers to centimeters conversion factor [cm km^-1].
-KM_TO_CM: float = 1.0e5
 
 #: Julian megayear in seconds [s Myr^-1] (10^6 * 365.25 * 86400 s).
 MYR_TO_S: float = 3.155_76e13
@@ -92,8 +90,6 @@ MYR_TO_S: float = 3.155_76e13
 #: Conversion factor from (km s^-1 * Myr) to parsecs [pc (km s^-1 Myr)^-1].
 KMS_MYR_TO_PC: float = (KM_TO_CM * MYR_TO_S) / PC_TO_CM
 
-#: Exact Boltzmann constant in CGS units [erg K^-1] (CODATA 2018).
-BOLTZMANN_ERG_K: float = 1.380_649e-16
 
 #: Typical mean molecular weight of a fully ionized hot CGM corona (~10^6 K).
 DEFAULT_MU_HOT: float = 0.59

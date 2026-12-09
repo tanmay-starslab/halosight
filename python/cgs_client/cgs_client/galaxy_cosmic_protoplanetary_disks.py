@@ -39,6 +39,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from .units import (
+    AU_CM,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S,
+    KB_ERG_K as K_B_ERG_K,
+    MP_G as M_PROTON_G,
+)
 
 __all__ = [
     "AU_CM",
@@ -74,29 +82,14 @@ __all__ = [
     "water_snowline_au",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter G * M_sun [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
 
 #: Nominal solar luminosity [erg s^-1] (IAU 2015 Resolution B3).
 L_SUN_ERG_S: float = 3.828e33
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-K_B_ERG_K: float = 1.380_649e-16
-
-#: Proton mass [g] (CODATA 2018).
-M_PROTON_G: float = 1.672_621_923_69e-24
 
 #: Stefan-Boltzmann constant [erg cm^-2 s^-1 K^-4] (SI 2019 / CODATA 2018).
 SIGMA_SB_CGS: float = 5.670_374_419e-5
 
-#: Exact IAU Julian year [s] (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Megayear in seconds [s Myr^-1].
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S

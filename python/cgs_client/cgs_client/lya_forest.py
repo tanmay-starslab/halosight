@@ -37,6 +37,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    KB_ERG_K as K_B_ERG_K,
+    KM_CM as CM_S_PER_KM_S,
+)
 
 __all__ = [
     "BECKER13_BETA_DEFAULT",
@@ -69,14 +73,10 @@ __all__ = [
     "lya_thermal_line_width_kms",
 ]
 
-#: Boltzmann constant [erg K^-1] (SI 2019 exact).
-K_B_ERG_K: float = 1.380_649e-16
 
 #: Atomic hydrogen mass [g] (CODATA 2018).
 M_H_G: float = 1.673_557_5e-24
 
-#: Velocity conversion factor [cm s^-1 / (km s^-1)].
-CM_S_PER_KM_S: float = 1.0e5
 
 #: Lower redshift bound of the Becker et al. (2013) empirical calibration.
 BECKER13_Z_MIN: float = 2.0

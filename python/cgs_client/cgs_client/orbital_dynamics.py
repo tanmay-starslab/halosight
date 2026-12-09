@@ -30,6 +30,9 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    GYR_S as _GYR_S,
+)
 
 __all__ = [
     "DEFAULT_COULOMB_LN",
@@ -54,8 +57,6 @@ _AU_KM: float = 149_597_870.7
 #: Kiloparsec [km] defined as 10^3 * (648000 / pi) au (IAU 2015 Resolution B2).
 _KPC_KM: float = 1.0e3 * (648_000.0 / math.pi) * _AU_KM
 
-#: Exact gigayear [s] (10^9 Julian years of 365.25 * 86400 s, IAU).
-_GYR_S: float = 3.155_76e16
 
 #: Conversion factor from kpc / (km s^-1) to Gyr (~0.97779222168 Gyr).
 KPC_PER_KMS_TO_GYR: float = _KPC_KM / _GYR_S

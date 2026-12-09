@@ -46,6 +46,12 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    C_CM_S,
+    GM_SUN_CGS,
+    KM_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -68,14 +74,6 @@ __all__ = [
     "tde_tidal_radius_au",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
 
 #: Nominal solar radius R_sun^N [cm] (IAU 2015 Resolution B3).
 R_SUN_CM: float = 6.957e10
@@ -83,8 +81,6 @@ R_SUN_CM: float = 6.957e10
 #: Exact Julian day [s].
 DAY_S: float = 86_400.0
 
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 #: Gravitational radius of 1 Msun, r_{g,sun} = (GM)_sun / c^2 [cm].
 R_G_SUN_CM: float = GM_SUN_CGS / (C_CM_S * C_CM_S)

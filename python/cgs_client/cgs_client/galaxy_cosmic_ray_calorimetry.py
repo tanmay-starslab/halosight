@@ -49,6 +49,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S,
+    EV_ERG,
+    JULIAN_YEAR_S,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "C_CM_S",
@@ -73,8 +79,6 @@ __all__ = [
     "magnetic_energy_density_erg_cm3",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Electron rest mass [g] (CODATA 2018).
 M_E_G: float = 9.109_383_7015e-28
@@ -82,11 +86,6 @@ M_E_G: float = 9.109_383_7015e-28
 #: Electron rest-mass energy m_e c^2 [erg] (CODATA 2018).
 M_E_C2_ERG: float = M_E_G * C_CM_S * C_CM_S
 
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_7321e-25
-
-#: Exact electronvolt in CGS [erg eV^-1] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
 
 #: Exact gigaelectronvolt in CGS [erg GeV^-1].
 GEV_ERG: float = 1.0e9 * EV_ERG
@@ -94,8 +93,6 @@ GEV_ERG: float = 1.0e9 * EV_ERG
 #: Conversion factor from microgauss to gauss [G uG^-1].
 UG_TO_G: float = 1.0e-6
 
-#: Exact Julian year [s] (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 365.25 * 86_400.0
 
 #: Megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S

@@ -46,6 +46,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Literal
+from .units import (
+    eddington_luminosity_erg_s as _units_eddington_luminosity_erg_s,
+    C_CM_S,
+    GM_SUN_CGS,
+    JULIAN_YEAR_S,
+    KM_CM as KM_TO_CM,
+    MP_G as M_PROTON_G,
+    PC_CM,
+    SIGMA_T_CM2 as SIGMA_THOMSON_CM2,
+)
 
 __all__ = [
     "C_CM_S",
@@ -79,11 +89,6 @@ __all__ = [
     "vp06_hbeta_bh_mass_msun",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Centimeters per kilometer [cm km^-1].
-KM_TO_CM: float = 1.0e5
 
 #: Exact speed of light in vacuum [km s^-1].
 C_KM_S: float = C_CM_S / KM_TO_CM
@@ -91,29 +96,17 @@ C_KM_S: float = C_CM_S / KM_TO_CM
 #: Exact seconds per Julian day [s day^-1].
 SECONDS_PER_DAY: float = 86_400.0
 
-#: Exact seconds per IAU Julian year (365.25 days) [s yr^-1].
-JULIAN_YEAR_S: float = 365.25 * SECONDS_PER_DAY
 
 #: Exact length of one light-day [cm].
 LIGHT_DAY_CM: float = C_CM_S * SECONDS_PER_DAY
 
-#: Parsec in centimeters [cm] (IAU 2012 Resolution B2).
-PC_CM: float = 3.085_677_581_491_367_3e18
 
 #: Light-days per parsec [ld pc^-1].
 PC_TO_LIGHT_DAYS: float = PC_CM / LIGHT_DAY_CM
 
-#: Nominal solar mass parameter (GM)_sun [cm^3 s^-2] (IAU 2015 Resolution B3 exact).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Proton mass [g] (CODATA 2018).
-M_PROTON_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross-section [cm^2] (CODATA 2018).
-SIGMA_THOMSON_CM2: float = 6.652_458_732_1e-25
 
 #: Pure-hydrogen Eddington luminosity per solar mass [erg s^-1 M_sun^-1].
-L_EDD_PER_MSUN_ERG_S: float = 4.0 * math.pi * GM_SUN_CGS * M_PROTON_G * C_CM_S / SIGMA_THOMSON_CM2
+L_EDD_PER_MSUN_ERG_S: float = _units_eddington_luminosity_erg_s(1.0, mu_e=1.0)
 
 #: Strict lower bound on C IV blueshift for Coatman et al. (2017) Eq. 4 [km s^-1].
 COATMAN17_MIN_BLUESHIFT_KMS: float = -1000.0
@@ -477,7 +470,8 @@ def eddington_luminosity_erg_s(m_bh_msun: float) -> float:
         Eddington luminosity :math:`L_{\\mathrm{Edd}}` [:math:`\\mathrm{erg\\,s^{-1}}`].
     """
     m_bh = _validate_positive(m_bh_msun, "m_bh_msun")
-    return m_bh * L_EDD_PER_MSUN_ERG_S
+    # Pure ionized hydrogen: mu_e = 1 (cgs_client.units holds the one implementation).
+    return _units_eddington_luminosity_erg_s(m_bh, mu_e=1.0)
 
 
 @dataclass(frozen=True)

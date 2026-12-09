@@ -37,6 +37,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    EV_ERG,
+    JULIAN_YEAR_S,
+    MPC_CM,
+    MP_G as PROTON_MASS_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -67,26 +75,10 @@ __all__ = [
     "proton_pion_optical_depth",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec [cm] (10^6 pc).
-MPC_CM: float = 1.0e6 * PC_CM
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
-
-#: Exact electronvolt in CGS [erg] (CODATA 2018 / SI 2019).
-EV_ERG: float = 1.602_176_634e-12
 
 #: Exact gigaelectronvolt in CGS [erg] (10^9 eV).
 GEV_ERG: float = 1.0e9 * EV_ERG
 
-#: Proton mass in CGS [g] (CODATA 2018).
-PROTON_MASS_G: float = 1.672_621_923_69e-24
 
 #: Ackermann et al. (2012, ApJ 755, 164, Eq. 1) power-law slope alpha.
 DEFAULT_ACKERMANN12_ALPHA: float = 1.17

@@ -46,6 +46,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from .units import (
+    C_CM_S,
+    GM_SUN_CGS,
+)
 
 __all__ = [
     "C_CM_S",
@@ -67,11 +71,6 @@ __all__ = [
     "summarize_jet_kinematics",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Nominal solar mass parameter (GM)_sun [cm^3 s^-2] (IAU 2015 Resolution B3 exact).
-GM_SUN_CGS: float = 1.327_124_4e26
 
 #: Solar gravitational radius r_g = G M_sun / c^2 [cm].
 R_G_SUN_CM: float = GM_SUN_CGS / (C_CM_S * C_CM_S)

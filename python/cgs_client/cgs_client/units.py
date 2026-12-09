@@ -31,6 +31,7 @@ __all__ = [
     "DEFAULT_Y_HE",
     "EV_ERG",
     "G_CGS",
+    "GM_SUN_CGS",
     "GYR_S",
     "JULIAN_YEAR_S",
     "KB_ERG_K",
@@ -42,9 +43,11 @@ __all__ = [
     "MP_G",
     "MSUN_G",
     "PC_CM",
+    "SIGMA_T_CM2",
     "cm_to_kpc",
     "cm_to_mpc",
     "cooling_time_gyr",
+    "eddington_luminosity_erg_s",
     "electron_density_cm3",
     "freefall_time_gyr",
     "g_to_msun",
@@ -95,8 +98,14 @@ KPC_CM: float = 1.0e3 * PC_CM
 #: Megaparsec [cm] (10^6 pc).
 MPC_CM: float = 1.0e6 * PC_CM
 
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G.
-MSUN_G: float = 1.327_124_4e26 / G_CGS
+#: Exact nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
+GM_SUN_CGS: float = 1.327_124_4e26
+
+#: Nominal solar mass [g] from (GM)_sun^N / G (IAU 2015 B3, CODATA 2018 G).
+MSUN_G: float = GM_SUN_CGS / G_CGS
+
+#: Thomson cross-section [cm^2] (CODATA 2018: 6.6524587321e-29 m^2).
+SIGMA_T_CM2: float = 6.652_458_732_1e-25
 
 #: Exact Julian year [s] (365.25 * 86400 s, IAU).
 JULIAN_YEAR_S: float = 31_557_600.0
@@ -360,3 +369,32 @@ def freefall_time_gyr(rho_g_cm3: float) -> float:
     rho_val = _validate_positive(rho_g_cm3, "rho_g_cm3")
     t_ff_s = math.sqrt((3.0 * math.pi) / (32.0 * G_CGS * rho_val))
     return t_ff_s / GYR_S
+
+
+def eddington_luminosity_erg_s(mass_msun: float, mu_e: float) -> float:
+    """Eddington luminosity for Thomson scattering, the one shared implementation.
+
+    .. math::
+        L_{\\mathrm{Edd}} = \\frac{4 \\pi G M \\mu_e m_p c}{\\sigma_T}
+
+    ``mu_e`` (mean molecular weight per free electron) has no default on purpose:
+    ``1.0`` gives the pure-hydrogen value 1.257e38 (M / Msun) erg/s and ``1.17``
+    the solar-composition value 1.471e38 (M / Msun) erg/s (Shapiro & Teukolsky
+    1983, Sec. 14.5). Module-level ``eddington_luminosity_erg_s`` functions
+    elsewhere in ``cgs_client`` delegate here with their documented ``mu_e``.
+
+    Parameters
+    ----------
+    mass_msun:
+        Accretor mass [Msun], strictly positive.
+    mu_e:
+        Mean molecular weight per free electron, strictly positive.
+
+    Returns
+    -------
+    float
+        Eddington luminosity [erg s^-1].
+    """
+    mass = _validate_positive(mass_msun, "mass_msun")
+    mu = _validate_positive(mu_e, "mu_e")
+    return (4.0 * math.pi * GM_SUN_CGS * mass * mu * MP_G * C_CM_S) / SIGMA_T_CM2

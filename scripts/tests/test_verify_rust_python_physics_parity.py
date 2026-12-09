@@ -27,6 +27,7 @@ SOURCE_REL_PATHS = (
     auditor.PY_ATOMIC_DATA_REL,
     auditor.PY_SPECTRA_UTILS_REL,
     auditor.PY_DIAGNOSTICS_REL,
+    auditor.PY_UNITS_REL,
 )
 
 
@@ -360,3 +361,16 @@ def test_rust_numeric_expr_evaluator() -> None:
 
     with pytest.raises(ValueError):
         auditor._eval_rust_numeric_expr("unknown_ident + 1.0", {})
+
+
+def test_extract_python_constants_follows_units_imports(tmp_path: Path) -> None:
+    (tmp_path / "units.py").write_text("C_CM_S: float = 2.997_924_58e10\nKM_CM: float = 1.0e5\n", encoding="utf-8")
+    module = tmp_path / "spectra_utils.py"
+    module.write_text(
+        "from .units import C_CM_S as SPEED_OF_LIGHT_CMS, KM_CM\n"
+        "SPEED_OF_LIGHT_KMS: float = SPEED_OF_LIGHT_CMS / KM_CM\n",
+        encoding="utf-8",
+    )
+    scalars, _ = auditor.extract_python_constants(module)
+    assert scalars["SPEED_OF_LIGHT_CMS"] == 2.99792458e10
+    assert scalars["SPEED_OF_LIGHT_KMS"] == pytest.approx(299792.458, rel=1e-15)

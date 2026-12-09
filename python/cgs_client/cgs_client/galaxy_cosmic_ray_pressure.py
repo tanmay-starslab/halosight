@@ -40,6 +40,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any, Literal
+from .units import (
+    AU_CM,
+    EV_ERG as EV_CM3_TO_DYN_CM2,
+    KB_ERG_K as K_B_ERG_K,
+    KM_CM as KM_TO_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -62,23 +69,10 @@ __all__ = [
     "vertical_disk_scale_height_pc",
 ]
 
-#: Exact Boltzmann constant [erg K^-1 = dyn cm K^-1] (SI 2019 / CODATA 2018).
-K_B_ERG_K: float = 1.380_649e-16
-
-#: Kilometers to centimeters conversion factor [cm km^-1].
-KM_TO_CM: float = 1.0e5
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
 
 #: Microgauss to Gauss conversion factor [G uG^-1].
 MICROGAUSS_TO_GAUSS: float = 1.0e-6
 
-#: Exact energy-density / pressure conversion from eV cm^-3 to dyn cm^-2 (SI 2019).
-EV_CM3_TO_DYN_CM2: float = 1.602_176_634e-12
 
 #: Adiabatic index for a monatomic ideal thermal gas (:math:`\gamma_{\rm th} = 5/3`).
 GAMMA_THERMAL_MONATOMIC: float = 5.0 / 3.0

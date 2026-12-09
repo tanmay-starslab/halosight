@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import KB_ERG_K, MP_G
 
 __all__ = [
     "ARCSEC_PER_RAD",
@@ -61,7 +62,7 @@ G_KPC_KMS2_MSUN: float = 4.300_917_270_036_28e-6
 MU_IONIZED_PRIMORDIAL: float = 0.59
 
 #: Conversion factor m_p / (2 k_B) in K / (km/s)^2 (CODATA 2018).
-MP_OVER_2KB_K_PER_KMS2: float = (1.672_621_923_69e-24 * 1.0e10) / (2.0 * 1.380_649e-16)
+MP_OVER_2KB_K_PER_KMS2: float = (MP_G * 1.0e10) / (2.0 * KB_ERG_K)
 
 #: Flatness tolerance |Omega_m + Omega_Lambda - 1| matching crates/cgs-core/src/cosmology.rs.
 _FLATNESS_TOL: float = 1.0e-3

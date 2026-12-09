@@ -33,6 +33,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final
+from .units import (
+    C_CM_S as SPEED_OF_LIGHT_CMS,
+)
 
 __all__ = [
     "ELECTRON_CHARGE_ESU",
@@ -61,8 +64,6 @@ __all__ = [
 #: Exact speed of light in vacuum :math:`c` [km s^-1].
 SPEED_OF_LIGHT_KMS: Final[float] = 299_792.458
 
-#: Exact speed of light in vacuum :math:`c` [cm s^-1].
-SPEED_OF_LIGHT_CMS: Final[float] = 2.997_924_58e10
 
 #: Electron mass :math:`m_e` [g] (CODATA 2018).
 ELECTRON_MASS_G: Final[float] = 9.109_383_701_5e-28

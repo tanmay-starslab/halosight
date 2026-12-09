@@ -40,6 +40,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    EV_ERG,
+    GM_SUN_CGS,
+    KEV_ERG,
+    KPC_CM,
+    MP_G,
+    PC_CM,
+)
 
 __all__ = [
     "ARNAUD10_C_XSZ_MPC2_PER_MSUN_KEV",
@@ -82,26 +91,6 @@ __all__ = [
 # Fundamental & astronomical constants (CODATA 2018 / SI 2019 / IAU 2012-2015)
 # ---------------------------------------------------------------------------
 
-#: Exact electron-volt [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Exact kiloelectron-volt [erg] (10^3 eV).
-KEV_ERG: float = 1.0e3 * EV_ERG
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
 
 # ---------------------------------------------------------------------------
 # Default cosmological & ICM parameters (Vikhlinin et al. 2009 baseline)
