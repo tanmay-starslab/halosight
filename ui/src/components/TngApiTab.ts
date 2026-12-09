@@ -2319,7 +2319,11 @@ export class TngApiTab {
         () => {
           uisfx.play('select');
           this.subhaloIdInput.value = String(row.id);
-          void this.fetchAndOpenSubhalo(row.sim, row.snap, row.id);
+          // Since #1628 a cached Standard cutout no longer satisfies CGM Minimal; open it instead of
+          // replacing its stars and BHs with a gas-only download
+          const keepStandard =
+            row.cached_preset === 'standard' && this.fieldsPresetSelect.value === 'cgm_minimal';
+          void this.fetchAndOpenSubhalo(row.sim, row.snap, row.id, keepStandard ? 'standard' : undefined);
         },
       );
 
@@ -2576,9 +2580,14 @@ export class TngApiTab {
         this.getSessionApiKey(),
       );
 
+      // cgm_minimal without GFM_Metals only comes from the mini-snapshot retry (#1628)
+      const miniNote =
+        res.fields_preset === 'cgm_minimal' && res.meta?.cutout_query && !res.meta.cutout_query.includes('GFM_Metals')
+          ? ' Mini snapshot: solar-scaled metals, CLOUDY H I.'
+          : '';
       const summary = res.cached
-        ? `Loaded from SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}). Opening in 3D...`
-        : `Downloaded ${formatBytes(res.bytes)} (${res.fields_preset}) and cached on SSD in ${formatLatency(res.elapsed_ms)}. Opening in 3D...`;
+        ? `Loaded from SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}).${miniNote} Opening in 3D...`
+        : `Downloaded ${formatBytes(res.bytes)} (${res.fields_preset}) and cached on SSD in ${formatLatency(res.elapsed_ms)}.${miniNote} Opening in 3D...`;
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
