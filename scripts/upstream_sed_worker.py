@@ -2546,8 +2546,13 @@ def _run_dsps_upstream_inner(
                 break
 
     if resolved_ssp is None:
+        drn_file = Path(os.environ.get("DSPS_DRN", "")) / "ssp_data_fsps_v3.2_lgmet_age.h5"
+        if os.environ.get("DSPS_DRN") and drn_file.is_file():
+            resolved_ssp = drn_file.resolve()
+
+    if resolved_ssp is None:
         raise UpstreamEngineUnavailableError(
-            "DSPS is installed, but no SSP template HDF5 file was provided (pass ssp_file or set CGS_DSPS_SSP_FILE)"
+            "DSPS is installed, but no SSP template HDF5 file was provided (pass ssp_file or set CGS_DSPS_SSP_FILE or DSPS_DRN)"
         )
 
     try:
@@ -2707,15 +2712,17 @@ def _galapy_upstream_script(best_theta: Sequence[float], priors: Dict[str, List[
     return (
         "#!/usr/bin/env python3\n"
         '"""Reproduce the HaloSight upstream GalaPy run (Ronconi et al. 2024)."""\n'
+        "import numpy as np\n"
         "from galapy.Galaxy import GXY\n\n"
-        f"gxy = GXY(age={10.0**age0 * 1e9:.4e}, redshift={z0:.4f})\n"
-        "gxy.set_parameters(\n"
-        f"    age={10.0**age0 * 1e9:.4e},\n"
-        f"    redshift={z0:.4f},\n"
-        f"    **{{'ism.f_dust': min(1.0, max(0.01, {av0:.4f} / 3.0))}},\n"
-        ")\n"
+        f"age_yr, z, log_mstar = {10.0**age0 * 1e9:.4e}, {z0:.4f}, {m0:.4f}\n"
+        "gxy = GXY(age=age_yr, redshift=z)\n"
+        "gxy.set_parameters(sfh={'psi_max': 1.0})\n"
+        "t = np.linspace(0.0, age_yr, 400)\n"
+        "formed = getattr(np, \"trapezoid\", None) or np.trapz\n"
+        "formed = formed(gxy.sfh(t), t)\n"
+        "gxy.set_parameters(sfh={'psi_max': 10.0 ** log_mstar / formed})\n"
         "wl_um = gxy.wl(obs=True) / 1e4\n"
-        "fnu_ujy = gxy.sed() * 1e3\n"
+        "fnu_ujy = gxy.get_SED() * 1e3\n"
         "print('GalaPy panchromatic SED points:', len(wl_um))\n"
     )
 
@@ -2773,23 +2780,20 @@ def run_galapy_upstream(
     errs_ujy = np.array([p["err_ujy"] for p in clean_pts], dtype=float)
 
     def _eval_galapy_sed(theta: Sequence[float]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        z_v, lm_v, av_v, lage_v, lmet_v = [float(x) for x in theta]
+        z_v, lm_v, _av_v, lage_v, _lmet_v = [float(x) for x in theta]
         age_yr = max((10.0 ** lage_v) * 1e9, 1e6)
-        psi_max = max((10.0 ** lm_v) / max(age_yr, 1e7), 1e-3)
-        params: Dict[str, Any] = {
-            "age": age_yr,
-            "redshift": max(z_v, 1e-4),
-            "sfh.psi_max": psi_max,
-            "ism.norm": max(1e-3, av_v / 1.086),
-            "csp.Z": max(1e-4, min(0.05, 0.02 * (10.0 ** lmet_v))),
-        }
+        # galapy-fit takes component dicts. The SFH is linear in psi_max, so scale it so the
+        # integrated SFR over [0, age] equals 10**log_mstar (mass formed, no return fraction).
+        # A_V and stellar Z are not GalaPy parameters (its dust is the MC + DD ISM model), so
+        # they stay at GalaPy defaults and their posterior is the prior.
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
-            try:
-                gxy.set_parameters(**params)
-            except Exception:
-                gxy.set_parameters(age=age_yr, redshift=max(z_v, 1e-4))
+            gxy.set_parameters(age=age_yr, redshift=max(z_v, 1e-4), sfh={"psi_max": 1.0})
+            t_grid = np.linspace(0.0, age_yr, 400)
+            formed_per_unit = float((getattr(np, "trapezoid", None) or np.trapz)(np.asarray(gxy.sfh(t_grid), dtype=float), t_grid))
+            psi_max = (10.0 ** lm_v) / max(formed_per_unit, 1.0)
+            gxy.set_parameters(sfh={"psi_max": psi_max})
             wl_obs_a = np.asarray(gxy.wl(obs=True), dtype=float)
-            sed_mjy = np.asarray(gxy.sed(), dtype=float)
+            sed_mjy = np.asarray(gxy.get_SED(), dtype=float)
         wl_obs_um = wl_obs_a / 1e4
         order = np.argsort(wl_obs_um)
         wl_obs_um = wl_obs_um[order]
@@ -2867,10 +2871,11 @@ def run_galapy_upstream(
             }
         )
     age_yr = (10.0 ** best_theta[3]) * 1e9
-    sfr_val = (10.0 ** best_theta[1]) / max(age_yr, 1e7) * 0.65
+    sfr_val = (10.0 ** best_theta[1]) / max(age_yr, 1e7)  # mean SFR over the age
     note = (
         f"Executed real upstream GalaPy {engine_version} (galapy.Galaxy.GXY) "
-        f"with {sampler_used} posterior sampling on {len(clean_pts)} {data_kind} points."
+        f"with {sampler_used} posterior sampling on {len(clean_pts)} {data_kind} points. "
+        "A_V and stellar Z are not GalaPy parameters and stay at GalaPy defaults."
     )
     return _assemble_5param_sed_response(
         engine="galapy",

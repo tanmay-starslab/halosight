@@ -69,7 +69,6 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
     age_gyr = _clamp_finite(payload.get("age_gyr", 0.5), 0.5, 0.01, 13.5)
     tau_star_gyr = _clamp_finite(payload.get("tau_star_gyr", 0.3), 0.3, 0.01, 10.0)
     psi_max = _clamp_finite(payload.get("psi_max_msun_yr", 50.0), 50.0, 1e-3, 1e5)
-    tau_v_ism = _clamp_finite(payload.get("tau_v_ism", 0.5), 0.5, 0.0, 20.0)
     sfh_kind = str(payload.get("sfh_kind", "in_situ"))
     sfh_model = _map_sfh_model(sfh_kind)
     age_yr = age_gyr * 1.0e9
@@ -83,21 +82,19 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             from galapy.Galaxy import GXY  # type: ignore[import-not-found]
 
-            gxy = GXY(age=age_yr, redshift=redshift)
-            params: dict[str, Any] = {
-                "age": age_yr,
-                "redshift": redshift,
-                "sfh.psi_max": psi_max,
-                "sfh.tau_star": tau_star_yr,
-                "ism.norm": max(1e-3, tau_v_ism / 1.086),
-            }
-            try:
-                gxy.set_parameters(**params)
-            except Exception:
-                gxy.set_parameters(age=age_yr, redshift=redshift)
+            # galapy-fit takes component dicts (sfh=..., ism=...), not dotted keys. The
+            # dust tau_V of the preview has no GalaPy equivalent (its ISM is the
+            # molecular-cloud + diffuse-dust model), so dust stays at GalaPy defaults.
+            # insitu takes psi_max; delayedexp and lognormal take psi_norm (a normalisation,
+            # not the peak SFR), so the amplitude is passed through unchanged for those.
+            amp_key = "psi_max" if sfh_model == "insitu" else "psi_norm"
+            gxy = GXY(age=age_yr, redshift=redshift, sfh={"model": sfh_model})
+            gxy.set_parameters(
+                age=age_yr, redshift=redshift, sfh={amp_key: psi_max, "tau_star": tau_star_yr}
+            )
 
             wl_obs_a = np.asarray(gxy.wl(obs=True), dtype=float)
-            sed_mjy = np.asarray(gxy.sed(), dtype=float)
+            sed_mjy = np.asarray(gxy.get_SED(), dtype=float)
 
         mask = np.isfinite(wl_obs_a) & np.isfinite(sed_mjy) & (wl_obs_a > 0.0)
         wl_um = wl_obs_a[mask] / 1.0e4
@@ -124,8 +121,8 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
                 from galapy.Cosmology import CSM  # type: ignore[import-not-found]
 
-                csm = CSM()
-                dl_val = float(csm.luminosity_distance(redshift))
+                csm = CSM("Planck18")
+                dl_val = float(csm.DL(redshift))
                 if math.isfinite(dl_val) and dl_val > 0.0:
                     d_l_mpc = round(dl_val, 3)
         except Exception:
@@ -144,7 +141,8 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             "sed_samples": sed_samples,
             "provenance_note": (
                 f"Executed upstream galapy-fit {galapy_ver} (galapy.Galaxy.GXY) "
-                f"with {len(sed_samples)} panchromatic SED bins at z={redshift:.4g}."
+                f"with {len(sed_samples)} panchromatic SED bins at z={redshift:.4g}; "
+                "tau_V is not mapped (GalaPy uses its own ISM model)."
             ),
         }
         if d_l_mpc is not None:
@@ -160,8 +158,8 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             from galapy.Cosmology import CSM  # type: ignore[import-not-found]
             from galapy.StarFormationHistory import SFH  # type: ignore[import-not-found]
 
-            csm = CSM()
-            d_l_mpc = float(csm.luminosity_distance(redshift))
+            csm = CSM("Planck18")
+            d_l_mpc = float(csm.DL(redshift))
             if not math.isfinite(d_l_mpc) or d_l_mpc <= 0.0:
                 raise ValueError("non-finite luminosity_distance from galapy.Cosmology.CSM")
 

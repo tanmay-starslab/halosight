@@ -122,7 +122,7 @@ def test_real_repository_passes_with_zero_violations() -> None:
     assert report.declared_groups == ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"]
     assert sorted(report.discovered_groups) == sorted(report.declared_groups)
     assert len(report.groups) == 7
-    assert report.total_locked_packages == 401
+    assert report.total_locked_packages == 410
     assert report.total_direct_deps >= 50
     assert report.total_artifact_hashes > 1000
     assert report.toolkit_group_mappings >= 70
@@ -142,7 +142,7 @@ def test_cli_json_and_quiet_modes_on_real_repository(capsys: pytest.CaptureFixtu
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["violation_count"] == 0
-    assert payload["total_locked_packages"] == 401
+    assert payload["total_locked_packages"] == 410
     assert len(payload["groups"]) == 7
 
     rc_quiet = mod.main(["--repo-root", str(REPO_ROOT), "--quiet"])
