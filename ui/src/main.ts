@@ -946,8 +946,8 @@ function bootstrap(): () => void {
         showToast(
           mode === 'explorer' ? 'Explorer Mode' : 'Research Mode',
           mode === 'explorer'
-            ? 'Full-bleed 3D universe discovery | Shift+E to switch'
-            : 'Full astrophysics observatory restored | Shift+E to switch',
+            ? ['Full-bleed 3D universe discovery', 'Shift+E to switch']
+            : ['Full astrophysics observatory restored', 'Shift+E to switch'],
         );
       }
     };
@@ -1111,7 +1111,7 @@ function bootstrap(): () => void {
             spectra.loadExternalSalsaSpectrum(event.payload, { mode: 'spectra_only' });
             showToast(
               `Loaded TNG SALSA ${event.payload.sim} ${event.payload.ion}`,
-              `${event.payload.instrument} | Ray #${event.payload.ray_index ?? '?'}`,
+              [event.payload.instrument, `Ray #${event.payload.ray_index ?? '?'}`],
             );
           } else {
             const entries = salsaSightlinesToHostedEntries(event.sightlines, {
@@ -1133,9 +1133,10 @@ function bootstrap(): () => void {
             });
             showToast(
               `Pinned TNG SALSA Reference (${event.payload.ion})`,
-              entries.length > 0
-                ? `${entries.length} rays overlaid in 3D | Ray #${event.payload.ray_index ?? '?'}`
-                : `${event.payload.instrument} | Ray #${event.payload.ray_index ?? '?'}`,
+              [
+                entries.length > 0 ? `${entries.length} rays overlaid in 3D` : event.payload.instrument,
+                `Ray #${event.payload.ray_index ?? '?'}`,
+              ],
             );
           }
         },
@@ -4239,7 +4240,7 @@ function bootstrap(): () => void {
     });
     uisfx.play('select');
     const prefix = kind === 'undo' ? 'Undid' : 'Redid';
-    showToast(`${prefix} -> ${snap.objectLabel}`, `${snap.scale} | ${snap.rightTab} | ${snap.splitMode}`);
+    showToast(`${prefix} -> ${snap.objectLabel}`, [snap.scale, snap.rightTab, snap.splitMode]);
   };
 
   performUndo = () => {
@@ -4299,7 +4300,7 @@ function bootstrap(): () => void {
           splitMode: preset.layoutMode,
         });
       });
-    showToast(`Workspace: ${preset.name}`, `${preset.layoutMode} | ${preset.rightTab} | ${preset.theme}`);
+    showToast(`Workspace: ${preset.name}`, [preset.layoutMode, preset.rightTab, preset.theme]);
   };
 
   saveCurrentWorkspaceLayout = () => {

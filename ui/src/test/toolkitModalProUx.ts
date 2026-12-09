@@ -224,7 +224,7 @@ export function itToolkitModalProUx(c: ToolkitModalProUxCase): void {
       const skels = busySkeletons(body);
       const labels = new Set(skels.map((s) => s.getAttribute('aria-label')));
       for (const label of c.skeletonLabels) {
-        assert.ok(labels.has(label), `${c.name}: missing skeleton "${label}" (have ${[...labels].join(' | ')})`);
+        assert.ok(labels.has(label), `${c.name}: missing skeleton "${label}" (have ${[...labels].join(', ')})`);
       }
       for (const s of skels) {
         assert.equal(s.getAttribute('role'), 'status', `${c.name}: aria-busy container must be role="status"`);

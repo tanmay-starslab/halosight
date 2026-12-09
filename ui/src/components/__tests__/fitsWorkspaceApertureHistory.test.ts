@@ -355,7 +355,10 @@ describe('FitsWorkspace / Observatory2DInspector aperture undo/redo/clear & rAF 
         canvas.dispatchEvent(makePointerEvent('pointerdown', 48, 48));
         canvas.dispatchEvent(makePointerEvent('pointerup', 48, 48));
         const statsMeta = inspector.drawerEl.querySelector('[data-obs2d-stats-meta]');
-        assert.equal(statsMeta?.textContent, 'ELLIPSE | Region stats unavailable');
+        assert.deepEqual(
+          [...(statsMeta?.children ?? [])].map((el) => el.textContent),
+          ['ELLIPSE', 'Region stats unavailable'],
+        );
       } finally {
         globalThis.requestAnimationFrame = origRaf;
         globalThis.cancelAnimationFrame = origCancelRaf;

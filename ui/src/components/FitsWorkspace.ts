@@ -81,6 +81,7 @@ import {
 } from '../workers/volume2dProjectionClient';
 import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { gateControl } from '../lib/controlGate';
+import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
 import { FIELDS } from '../data/catalog';
 import {
   axisPlaneLabel,
@@ -810,6 +811,13 @@ function ensureFitsWorkspaceStyles(): void {
     [data-theme='light'] .cgs-fits-cmap-bar {
       background: var(--bg-surface, #ffffff);
       border-bottom-color: var(--border-subtle);
+    }
+    .obs2d-more-menu .cgs-fits-cmap-bar,
+    [data-theme='light'] .obs2d-more-menu .cgs-fits-cmap-bar {
+      padding: 6px 0 0;
+      border-bottom: none;
+      border-top: 1px solid var(--border-subtle);
+      background: transparent;
     }
     .cgs-fits-cmap-group {
       display: inline-flex;
@@ -1734,7 +1742,11 @@ export class FitsWorkspace {
 
     headerEl.insertAdjacentElement('afterend', this.inspector.toolbarEl);
     this.cmapBarEl = this.buildColorbarStudioBar();
-    this.inspector.toolbarEl.insertAdjacentElement('afterend', this.cmapBarEl);
+    // One toolbar row: the colormap picker sits beside the stretch; invert, limits and
+    // quick-scale presets go in the inspector's More menu.
+    const mainRow = this.inspector.toolbarMainEl;
+    mainRow.insertBefore(this.cmapTriggerEl.closest('.cgs-fits-cmap-picker')!, mainRow.querySelector('[data-obs2d-more]'));
+    this.inspector.overflowMenuEl.appendChild(this.cmapBarEl);
     this.syncColorbarStudioUi();
     bodyEl.appendChild(this.inspector.pvPanelEl);
     bodyEl.appendChild(this.inspector.drawerEl);
@@ -3354,7 +3366,7 @@ export class FitsWorkspace {
       cube.hiSource,
       cube.source === 'hf-cloud',
     );
-    const provenance = ionTag ? `${baseProvenance} | ${ionTag}` : baseProvenance;
+    const provenance = joinInlineParts([baseProvenance, ionTag]);
     const unitLabel = getVolume2DUnit(field, this.ytMode);
     const modeTag =
       this.ytMode === 'slice'
@@ -3577,7 +3589,7 @@ export class FitsWorkspace {
         identity.dataSource === 'live-backend'
           ? 'Live Backend Projection'
           : 'Backend Demo Projection';
-      const backendProvenance = ionTag ? `${baseBadge} | ${ionTag}` : undefined;
+      const backendProvenance = ionTag ? joinInlineParts([baseBadge, ionTag]) : undefined;
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
@@ -3734,7 +3746,7 @@ export class FitsWorkspace {
     this.syncCtrl.setDataSource('backend-demo');
     this.currentMap = null;
     this.noMapText = `No ${fieldLabel} map for this object`;
-    this.titleEl.textContent = `${obj.name} | ${fieldLabel}`;
+    setInlineParts(this.titleEl, [obj.name, fieldLabel]);
     this.metaEl.textContent = '';
     if (this.emptyStateEl) {
       this.emptyTitleEl.textContent = `No ${fieldLabel} map for ${obj.name}`;
@@ -3813,7 +3825,7 @@ export class FitsWorkspace {
         fine.mode === 'slice'
           ? fine.levelKey
           : `${coarseKey}+${fine.levelKey} (±${formatPhysicalLength(fine.coarseHalfKpc, 'kpc', true)})`;
-      return `${base} | ${levelTag}`;
+      return joinInlineParts([base, levelTag]);
     }
     if (snap.dataSource === 'live-backend') return desc.volumeProvenance ?? 'Live Backend Projection';
     if (snap.dataSource === 'backend-demo') return desc.volumeProvenance ?? 'Backend Demo Projection';
@@ -3823,13 +3835,14 @@ export class FitsWorkspace {
   private updateHeaderMeta(): void {
     const desc = this.getDisplayMap();
     if (!desc) return;
-    this.titleEl.textContent = desc.label;
+    // label keeps 'object | field' for FITS OBJECT and filenames; the header shows them as two items.
+    setInlineParts(this.titleEl, desc.label.split(' | '));
     // Provenance is drawn once, as the canvas badge; the header keeps size and unit.
     const metaParts = [`${desc.width} × ${desc.height}`, desc.unit];
     if (desc.raDeg !== undefined && desc.decDeg !== undefined) {
       metaParts.push(`RA ${desc.raDeg.toFixed(2)} deg Dec ${desc.decDeg.toFixed(2)} deg`);
     }
-    this.metaEl.textContent = metaParts.join(' | ');
+    setInlineParts(this.metaEl, metaParts);
   }
 
   private computeMapRect(w: number, h: number): { x: number; y: number; w: number; h: number } {

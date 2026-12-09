@@ -1287,7 +1287,13 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       const rendered = [!titleSlot.hidden ? titleSlot.textContent : '', !bodySlot.hidden ? bodySlot.textContent : '']
         .filter(Boolean)
         .join(' ');
-      assert.equal(rendered, raw, `Expected full tooltip text under tooltipShowDetails: false for "${raw}", got "${rendered}"`);
+      // `a | b` lists render one item per line (<br>), never a visible pipe.
+      const expected = raw.split(' | ').join('');
+      assert.equal(rendered, expected, `Expected full tooltip text under tooltipShowDetails: false for "${raw}", got "${rendered}"`);
+      if (raw.includes(' | ')) {
+        const slot = !titleSlot.hidden ? titleSlot : bodySlot;
+        assert.equal((slot.innerHTML.match(/<br>/g) ?? []).length, raw.split(' | ').length - 1);
+      }
       mockDoc.dispatch('keydown', { key: 'Escape' });
     }
 
@@ -1538,5 +1544,15 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     } finally {
       freshCtrl.dispose();
     }
+  });
+});
+
+describe('tipLinesHtml', () => {
+  it('puts each `a | b` item on its own line but keeps pipes inside brackets', async () => {
+    const { tipLinesHtml } = await import('../unifiedTooltip');
+    assert.equal(tipLinesHtml('Max time: 1-00:00:00 | GRES: gpu:2').split('<br>').length, 2);
+    assert.equal(tipLinesHtml('HIT (c17-fg11 | Planck 18) | rest frame').split('<br>').length, 2);
+    assert.ok(tipLinesHtml('P(k | z) given').includes('|'));
+    assert.equal(tipLinesHtml('no list here'), tipLinesHtml('no list here').replace('<br>', ''));
   });
 });
