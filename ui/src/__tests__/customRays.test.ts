@@ -301,6 +301,49 @@ describe('two-point custom rays', () => {
       assert.equal(hostedCustomRayMeta(null, 1).cacheStatus, 'UNCONFIRMED');
     });
 
+    test('every suite in the catalog: sends its own baseUrl, labels real cells and the 404 stand-in', async () => {
+      const catalog = JSON.parse(
+        readFileSync(resolve(process.cwd(), 'src/data/catalog_901.json'), 'utf8'),
+      ) as Array<{ id: string; suite: string; scale: string; baseUrl?: string }>;
+      const first = new Map<string, (typeof catalog)[number]>();
+      for (const o of catalog) if (o.scale === 'CGM' && !first.has(o.suite)) first.set(o.suite, o);
+      assert.ok(first.size >= 14, `suites: ${[...first.keys()].join(', ')}`);
+      const prev = globalThis.fetch;
+      try {
+        for (const [suite, c] of first) {
+          const obj = { ...hostedObj(c.id), suite, baseUrl: c.baseUrl } as CosmicObject;
+          assert.equal(customRaySupport(obj).ok, true, `${suite} must allow custom rays`);
+          for (const real of [true, false]) {
+            let sentBase: unknown;
+            globalThis.fetch = (async (u: string, init?: RequestInit) => {
+              const path = new URL(String(u), 'http://x').pathname;
+              if (path === '/api/hosted/raycast') {
+                sentBase = JSON.parse(String(init?.body)).base_url;
+                return real
+                  ? new Response(
+                      JSON.stringify({ source: 'hosted_option_b', synthetic: false, data_provenance: 'simulation_cells', provenance: { snapshot_format: 'ArepoTng' }, spectra }),
+                      { status: 200, headers: { 'content-type': 'application/json' } },
+                    )
+                  : new Response(JSON.stringify({ available: false, fallback_reason: 'no bundle' }), { status: 404 });
+              }
+              return new Response(
+                JSON.stringify({ source: 'rust-object-local', synthetic: true, data_provenance: 'procedural_stand_in', provenance: { snapshot_format: 'Synthetic' }, spectra }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }) as typeof fetch;
+            const res = await castSightlineRay({
+              engineMode: 'hf-cloud', object: obj, ray: store.get().ray, controls: store.get().spectraControls,
+              sightlineId: ID, customRay: true, rayEndpoints: { p0, p1 },
+            });
+            assert.equal(sentBase, c.baseUrl, `${suite}: catalog baseUrl must reach the server`);
+            assert.equal(customRayOutcome(res).cells, real ? 'simulation' : 'procedural', suite);
+          }
+        }
+      } finally {
+        globalThis.fetch = prev;
+      }
+    });
+
     test('a hosted response flagged procedural is not accepted as real cells', async () => {
       const obj = hostedObj('cgm-test-mixed-1');
       const { calls } = await run(obj, {
