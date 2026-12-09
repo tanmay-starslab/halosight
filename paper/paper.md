@@ -94,7 +94,7 @@ Table 1 summarizes the verified quantitative accuracy and performance metrics pr
 | Ly$\alpha$ Resonant MCRT Conservation | `cgs_core::lya_mcrt` | $f_{\mathrm{esc}}(\tau_d=0)=1.000000$ / $0.483$ | `1.000000` exact / `(0, 1)` | PASS |
 | RK4 Chemical Evolution Conservation | `cgs_core::chem_evo` | `1.07e-15` 5-res. / `1.62e-9` closed-box | `< 1e-11` / `< 1e-3` | PASS |
 | Spherical CR Pure-Diffusion Limit | `cgs_core::cosmic_rays` | `1.49e-14` max rel. err. (64 shells) | `< 1e-10` | PASS |
-| 63-Bit Morton Culling & KD-Tree | `cgs_core::{io::brick_index,raycast}` | `98.4%` culled / `45.0x` NN speedup | `> 95%`, `> 5x`, exact NN | PASS |
+| 63-Bit Morton Culling & KD-Tree | `cgs_core::{io::brick_index,raycast}` | `98.4%` culled / `16.6x` NN speedup | `> 95%`, `> 5x`, exact NN | PASS |
 
 In addition to unit-level physics accuracy, release-mode workstation benchmarks (`cargo build --release --workspace`, LTO `thin`, 8 CPU cores) against a 2,028,706-cell TNG50-1 HDF5 cutout demonstrate `1.01 ms` SALSA-style [@Nelson2026salsa] Voronoi ray-casting (512 samples), `58.06 ms` 16-ion FP64 Weideman Voigt synthesis (501 velocity pixels), `33.5 ms` native Voronoi super-resolution preview rendering, and `< 1 ms` repeat SSD cache hits, enabling responsive interactive exploration of cosmological datasets on standard laptops and remote HPC workstations alike.
 

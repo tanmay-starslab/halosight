@@ -304,6 +304,15 @@ def test_inspect_npz_or_npy_handles_3n_coordinates_and_single_npy(tmp_path: Path
     assert res_npy["arrays"]["nh_cm3"]["shape"] == [9]
 
 
+def test_benchmark_summary_schema_and_sha_stamp() -> None:
+    summary = json.loads((REPO_ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
+    reproduce_paper_benchmarks.validate_summary_schema(summary)
+    with pytest.raises(ValueError, match="git_sha"):
+        reproduce_paper_benchmarks.validate_summary_schema({**summary, "git_sha": "unknown"})
+    with pytest.raises(ValueError, match="missing keys"):
+        reproduce_paper_benchmarks.validate_summary_schema({**summary, "benchmarks": [{"id": "x"}], "benchmark_count": 1})
+
+
 def test_reproduce_paper_benchmarks_validators_and_verify_only_cli(tmp_path: Path) -> None:
     # 1. Real repository artifacts validate cleanly
     cff_info = reproduce_paper_benchmarks.validate_citation_cff(reproduce_paper_benchmarks.CITATION_PATH)
@@ -380,7 +389,8 @@ def test_reproduce_paper_benchmarks_validators_and_verify_only_cli(tmp_path: Pat
             reproduce_paper_benchmarks.main()
 
     failing_summary = tmp_path / "failing_summary.json"
-    failing_summary.write_text(json.dumps({"all_passed": False, "benchmark_count": 10}), encoding="utf-8")
+    good = json.loads((REPO_ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
+    failing_summary.write_text(json.dumps({**good, "all_passed": False}), encoding="utf-8")
     with mock.patch.object(reproduce_paper_benchmarks, "SUMMARY_JSON_PATH", failing_summary), mock.patch(
         "sys.argv", ["reproduce_paper_benchmarks.py", "--verify-only"]
     ):
