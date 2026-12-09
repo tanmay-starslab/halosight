@@ -23,7 +23,7 @@ use cgs_core::{
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -38,6 +38,7 @@ pub(crate) struct HealthResponse {
     engine: &'static str,
     version: &'static str,
     chat: chat::ChatHealthFragment,
+    uptime_secs: u64,
 }
 
 pub(crate) async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -46,6 +47,7 @@ pub(crate) async fn health_handler(State(state): State<AppState>) -> Json<Health
         engine: "cgs-core-rust",
         version: ENGINE_VERSION,
         chat: state.chat.health_fragment(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
     })
 }
 
@@ -412,7 +414,7 @@ fn sample_telemetry_stats(cache_root: &std::path::Path) -> CachedTelemetryStats 
     let cpu_cores = cached_cpu_cores();
 
     let (cache_files, cache_bytes) = if cache_root.is_dir() {
-        walk_dir_stats(cache_root)
+        walk_cache_subdirs_stats(cache_root)
     } else {
         (0, 0)
     };
@@ -597,6 +599,12 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
             if ft.is_dir() {
                 stack.push(entry.path());
             } else if ft.is_file() {
+                let path = entry.path();
+                if cgs_core::atlas::is_temp_cache_file(&path)
+                    || cgs_core::atlas::is_cache_meta_sidecar(&path)
+                {
+                    continue;
+                }
                 files += 1;
                 if let Ok(meta) = entry.metadata() {
                     bytes += meta.len();
@@ -605,6 +613,24 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
         }
     }
 
+    (files, bytes)
+}
+
+fn walk_cache_subdirs_stats(cache_root: &std::path::Path) -> (u64, u64) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
+        let sub_path = cache_root.join(sub);
+        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let (f, b) = walk_dir_stats(&sub_path);
+        files = files.saturating_add(f);
+        bytes = bytes.saturating_add(b);
+    }
     (files, bytes)
 }
 
@@ -624,27 +650,18 @@ pub fn collect_cache_stats(cache_root: &std::path::Path) -> StatsResponse {
     let mut scales = BTreeMap::new();
 
     if cache_root.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(cache_root) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    let key = entry.file_name().to_string_lossy().into_owned();
-                    let (dir_files, dir_bytes) = walk_dir_stats(&entry.path());
-                    total_files += dir_files;
-                    total_bytes += dir_bytes;
-                    scales.insert(key, dir_files);
-                } else if ft.is_file() {
-                    total_files += 1;
-                    if let Ok(meta) = entry.metadata() {
-                        total_bytes += meta.len();
-                    }
-                }
+        for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
+            let sub_path = cache_root.join(sub);
+            let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
             }
+            let (dir_files, dir_bytes) = walk_dir_stats(&sub_path);
+            total_files = total_files.saturating_add(dir_files);
+            total_bytes = total_bytes.saturating_add(dir_bytes);
+            scales.insert((*sub).to_string(), dir_files);
         }
     }
 
@@ -694,103 +711,48 @@ pub struct CacheClearResponse {
     pub freed_mb: f64,
 }
 
-/// Safely remove only regular cached files (and empty subdirectories strictly inside `cache_root`),
-/// never traversing symlinks or escaping `cache_root`, and keeping `cache_root` itself intact.
+/// Safely remove only unpinned regular cached files (and empty subdirectories strictly inside
+/// `cache_root`), never traversing symlinks, skipping active `.tmp`/`.part` files, and keeping
+/// `cache_root` itself intact.
 pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearResponse {
-    if !cache_root.is_dir() {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-
-    // Refuse symlinks at root or dangerously shallow paths (e.g., `/`).
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    };
-    if root_meta.file_type().is_symlink() {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    };
-    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-
-    let mut cleared_files = 0_u64;
-    let mut freed_bytes = 0_u64;
-    let mut dirs_to_visit = vec![canonical_root.clone()];
-    let mut subdirs_postorder = Vec::new();
-
-    while let Some(cur) = dirs_to_visit.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            // Never follow or delete symlinks or symlink targets.
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if !path.starts_with(&canonical_root) {
-                continue;
-            }
-            if ft.is_dir() {
-                subdirs_postorder.push(path.clone());
-                dirs_to_visit.push(path);
-            } else if ft.is_file() {
-                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if std::fs::remove_file(&path).is_ok() {
-                    cleared_files += 1;
-                    freed_bytes += len;
-                }
-            }
-        }
-    }
-
-    // Remove now-empty subdirectories strictly beneath `canonical_root` (deepest first).
-    for dir in subdirs_postorder.into_iter().rev() {
-        if dir != canonical_root && dir.starts_with(&canonical_root) {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-
-    let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+    let (cleared_files, freed_bytes) = cgs_core::atlas::DiskCache::new(cache_root).clear_unpinned();
     CacheClearResponse {
         cleared_files,
-        freed_mb,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
     }
 }
 
 pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearResponse> {
-    let cache_root = state.cache.root().to_path_buf();
-    let res = tokio::task::spawn_blocking(move || clear_cache_dir_safely(&cache_root))
-        .await
-        .unwrap_or(CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        });
+    let cache = std::sync::Arc::clone(&state.cache);
+    let derived_cache = std::sync::Arc::clone(&state.derived_cache);
+    let snap_cache = state.snap_cache.clone();
+    let (cleared_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+        let (own_files, own_bytes) = cache.clear_unpinned_owned();
+        let (der_files, der_bytes) = derived_cache.clear_with_stats().unwrap_or((0, 0));
+        let (snap_files, snap_bytes) = snap_cache
+            .as_ref()
+            .and_then(|sc| sc.clear_with_stats().ok())
+            .unwrap_or((0, 0));
+        (
+            own_files
+                .saturating_add(der_files)
+                .saturating_add(snap_files),
+            own_bytes
+                .saturating_add(der_bytes)
+                .saturating_add(snap_bytes),
+        )
+    })
+    .await
+    .unwrap_or((0, 0));
     state.invalidate_stats_cache();
+    state.invalidate_status_probe_caches();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
     }
-    Json(res)
+    Json(CacheClearResponse {
+        cleared_files,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -806,91 +768,15 @@ pub(crate) struct CacheQuotaResponse {
     pub(crate) remaining_mb: f64,
 }
 
-/// Evict oldest-modified files beneath `cache_root` until total disk usage is `<= max_bytes`.
-/// Never follows or deletes symlinks, and refuses shallow roots.
+/// Evict oldest-modified unpinned files beneath `cache_root` until total disk usage is
+/// `<= max_bytes`. Never follows or deletes symlinks, skips active `.tmp`/`.part` files,
+/// and refuses shallow roots.
+#[cfg(test)]
 pub(crate) fn enforce_cache_quota_safely(
     cache_root: &std::path::Path,
     max_bytes: u64,
 ) -> (u64, u64, u64) {
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
-        return (0, 0, 0);
-    };
-    if root_meta.file_type().is_symlink() {
-        return (0, 0, 0);
-    }
-    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
-        return (0, 0, 0);
-    };
-    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
-        return (0, 0, 0);
-    }
-
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut dirs_to_visit = vec![canonical_root.clone()];
-    let mut subdirs_postorder = Vec::new();
-    let mut total_bytes = 0_u64;
-
-    while let Some(cur) = dirs_to_visit.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if !path.starts_with(&canonical_root) {
-                continue;
-            }
-            if ft.is_dir() {
-                subdirs_postorder.push(path.clone());
-                dirs_to_visit.push(path);
-            } else if ft.is_file() {
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let len = meta.len();
-                let mtime = meta
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                total_bytes = total_bytes.saturating_add(len);
-                files.push((path, len, mtime));
-            }
-        }
-    }
-
-    if total_bytes <= max_bytes {
-        return (0, 0, total_bytes);
-    }
-
-    // Oldest-modified first (LRU-like eviction by mtime), but HDF5 bridge snapshot cache entries
-    // go before anything else: they rebuild from local files, downloaded cutouts may not.
-    let snapcache = canonical_root.join("snapcache");
-    files.sort_by_key(|(path, _, mtime)| (!path.starts_with(&snapcache), *mtime));
-
-    let mut evicted_files = 0_u64;
-    let mut freed_bytes = 0_u64;
-    for (path, len, _) in files {
-        if total_bytes <= max_bytes {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            evicted_files += 1;
-            freed_bytes = freed_bytes.saturating_add(len);
-            total_bytes = total_bytes.saturating_sub(len);
-        }
-    }
-
-    for dir in subdirs_postorder.into_iter().rev() {
-        if dir != canonical_root && dir.starts_with(&canonical_root) {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-
-    (evicted_files, freed_bytes, total_bytes)
+    cgs_core::atlas::DiskCache::new(cache_root).enforce_quota(max_bytes)
 }
 
 pub(crate) async fn cache_quota_handler(
@@ -899,11 +785,58 @@ pub(crate) async fn cache_quota_handler(
 ) -> Json<CacheQuotaResponse> {
     let quota_mb = req.quota_mb.clamp(256, 4096);
     let max_bytes = quota_mb.saturating_mul(1024 * 1024);
-    let cache_root = state.cache.root().to_path_buf();
-    let (evicted_files, freed_bytes, remaining_bytes) =
-        tokio::task::spawn_blocking(move || enforce_cache_quota_safely(&cache_root, max_bytes))
-            .await
-            .unwrap_or((0, 0, 0));
+    let cache = std::sync::Arc::clone(&state.cache);
+    let derived_cache = std::sync::Arc::clone(&state.derived_cache);
+    let snap_cache = state.snap_cache.clone();
+    let (evicted_files, freed_bytes, remaining_bytes) = tokio::task::spawn_blocking(move || {
+        cache.set_max_bytes(max_bytes);
+        let (_, _, owned_bytes) = cache.enforce_quota_owned(u64::MAX);
+        let derived_bytes = derived_cache.stats().total_bytes;
+        let snap_bytes = snap_cache
+            .as_ref()
+            .map_or(0, |sc| sc.stats().total_bytes);
+
+        let total_before = owned_bytes
+            .saturating_add(derived_bytes)
+            .saturating_add(snap_bytes);
+        if total_before <= max_bytes {
+            return (0, 0, total_before);
+        }
+
+        // Coordinated global quota eviction: evict snap_cache first (through DerivedDiskCache so
+        // lru_lock and eviction counters stay consistent), then derived_cache, then DiskCache
+        // owned subdirs.
+        let (e_snap, f_snap, rem_snap) = if let Some(ref sc) = snap_cache {
+            let snap_target = max_bytes.saturating_sub(owned_bytes.saturating_add(derived_bytes));
+            sc.prune_to_bytes(snap_target)
+        } else {
+            (0, 0, 0)
+        };
+
+        let (e_der, f_der, rem_der) =
+            if owned_bytes.saturating_add(derived_bytes).saturating_add(rem_snap) > max_bytes {
+                let der_target = max_bytes.saturating_sub(owned_bytes.saturating_add(rem_snap));
+                derived_cache.prune_to_bytes(der_target)
+            } else {
+                (0, 0, derived_bytes)
+            };
+
+        let (e_own, f_own, rem_own) =
+            if owned_bytes.saturating_add(rem_der).saturating_add(rem_snap) > max_bytes {
+                let own_target = max_bytes.saturating_sub(rem_der.saturating_add(rem_snap));
+                cache.enforce_quota_owned(own_target)
+            } else {
+                (0, 0, owned_bytes)
+            };
+
+        (
+            e_snap.saturating_add(e_der).saturating_add(e_own),
+            f_snap.saturating_add(f_der).saturating_add(f_own),
+            rem_snap.saturating_add(rem_der).saturating_add(rem_own),
+        )
+    })
+    .await
+    .unwrap_or((0, 0, 0));
     if evicted_files > 0 {
         state.invalidate_stats_cache();
         if let Ok(mut guard) = state.telemetry_cache.write() {
@@ -971,6 +904,10 @@ async fn handle_ws_telemetry_with_timeouts(
     idle_timeout: Duration,
     send_timeout: Duration,
 ) {
+    let mut shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let mut interval = tokio::time::interval(push_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_activity = tokio::time::Instant::now();
@@ -982,6 +919,15 @@ async fn handle_ws_telemetry_with_timeouts(
 
     loop {
         tokio::select! {
+            _ = AppState::wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = send_telemetry_ws_message(
+                    &mut socket,
+                    Message::Close(None),
+                    Duration::from_millis(250),
+                )
+                .await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
                     break;
@@ -1083,7 +1029,12 @@ struct CatalogsResponseRef<'a> {
     demo_presets: &'static [DemoPresetInfo],
 }
 
-pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Response {
+const CATALOGS_CACHE_CONTROL: &str = "private, no-cache";
+
+pub(crate) async fn catalogs_handler(
+    State(state): State<AppState>,
+    req_headers: axum::http::HeaderMap,
+) -> Response {
     let active_snapshot = state
         .loaded
         .read()
@@ -1095,22 +1046,7 @@ pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Response 
         active_snapshot,
         demo_presets: DEMO_PRESETS,
     };
-    match serde_json::to_vec(&payload) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static("application/json"),
-            )],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Failed to serialize catalogs: {e}") })),
-        )
-            .into_response(),
-    }
+    crate::json_sha256_etag_response(&req_headers, &payload, CATALOGS_CACHE_CONTROL)
 }
 
 pub(crate) async fn ions_handler(req_headers: axum::http::HeaderMap) -> Response {
@@ -1137,6 +1073,54 @@ pub(crate) async fn emission_lines_handler(req_headers: axum::http::HeaderMap) -
 pub(crate) struct FsListQuery {
     #[serde(default)]
     dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct FsReadQuery {
+    path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsReadResponse {
+    pub path: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub content: String,
+}
+
+/// Maximum local text file size (16 MiB) returned by `GET /api/fs/read`,
+/// matching `MAX_DROPPED_TEXT_BYTES` in `ui/src/lib/fileDropRouter.ts`.
+pub(crate) const MAX_FS_READ_BYTES: u64 = 16 * 1024 * 1024;
+const ALLOWED_FS_READ_EXTS: &[&str] = &["csv", "tsv", "dat", "ecsv", "reg"];
+
+fn is_allowed_fs_read_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ALLOWED_FS_READ_EXTS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn sanitize_confined_fs_error(msg: &str, kind_label: &str) -> String {
+    if msg.contains("Path traversal") {
+        "Path traversal ('..') is not permitted".to_string()
+    } else if msg.contains("outside allowed data roots") {
+        format!("Requested {kind_label} is outside allowed data roots")
+    } else if msg.contains("HOME environment variable") {
+        "HOME directory is not set".to_string()
+    } else if msg.contains("NUL byte") {
+        "Invalid path: contains NUL byte".to_string()
+    } else if msg.contains("cannot be empty") || msg.contains("Path cannot be empty") {
+        "Path cannot be empty".to_string()
+    } else if msg.contains("Permission denied") {
+        format!("Permission denied accessing requested {kind_label}")
+    } else if msg.contains("No such file") || msg.contains("not found") {
+        format!("Requested {kind_label} does not exist")
+    } else {
+        format!("Cannot resolve requested {kind_label}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1184,7 +1168,7 @@ fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
         Some("npz")
     } else if ext.eq_ignore_ascii_case("npy") {
         Some("npy")
-    } else if ext.eq_ignore_ascii_case("cgs-snap") {
+    } else if ext.eq_ignore_ascii_case("cgs-snap") || ext.eq_ignore_ascii_case("cgs1") {
         Some("cgs1")
     } else {
         None
@@ -1214,7 +1198,7 @@ fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, &'static str)> 
 }
 
 /// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
-/// without opening any HDF5 files or stalling on massive non-simulation directories.
+/// without opening any HDF5 files, aligned with `resolve_directory_shards` in `cgs-core`.
 fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usize, u64)> {
     if matches!(
         dir_name,
@@ -1222,48 +1206,62 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
     ) {
         return None;
     }
+    let dir_canonical = std::fs::canonicalize(dir_path).ok();
     let rd = std::fs::read_dir(dir_path).ok()?;
-    let mut groups: HashMap<(String, &'static str), Vec<(u32, PathBuf)>> = HashMap::new();
-    let mut scanned = 0usize;
+    let mut groups: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
 
     for item in rd {
-        scanned += 1;
-        if scanned > 4096 {
-            break;
-        }
         let Ok(ent) = item else { continue };
         let fname_os = ent.file_name();
         let fname = fname_os.to_string_lossy();
-        if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&fname) {
-            groups
-                .entry((prefix, ext))
-                .or_default()
-                .push((idx, ent.path()));
+        if fname.is_empty() || fname.starts_with('.') {
+            continue;
+        }
+        let ep = ent.path();
+        let Ok(sym_meta) = std::fs::symlink_metadata(&ep) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            let Some(root) = dir_canonical.as_deref() else {
+                continue;
+            };
+            let Ok(resolved) = std::fs::canonicalize(&ep) else {
+                continue;
+            };
+            if !resolved.starts_with(root) || !resolved.is_file() {
+                continue;
+            }
+        } else if !sym_meta.is_file() {
+            continue;
+        }
+        if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&fname) {
+            groups.entry(prefix).or_default().push((idx, ep));
         }
     }
 
-    let best = groups.into_values().max_by_key(|v| v.len())?;
-    let count = best.len();
-    let looks_like_snapdir = dir_name
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("snapdir"));
-    if count >= 2 || (looks_like_snapdir && count >= 1) {
-        let total_bytes = if count <= 32 {
-            best.iter()
-                .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-                .sum()
-        } else {
-            let first_len = best
-                .iter()
-                .min_by_key(|(idx, _)| *idx)
-                .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-                .unwrap_or(0);
-            first_len.saturating_mul(count as u64)
-        };
-        Some((count, total_bytes))
-    } else {
-        None
+    // Largest group with >= 2 shards; ties go to the lexicographically first prefix (BTreeMap order + strict `>`).
+    let mut best: Option<Vec<(u32, PathBuf)>> = None;
+    for (_prefix, entries) in groups {
+        if entries.len() < 2 || best.as_ref().is_some_and(|cur| entries.len() <= cur.len()) {
+            continue;
+        }
+        best = Some(entries);
     }
+    let best = best?;
+    let count = best.len();
+    let total_bytes = if count <= 32 {
+        best.iter()
+            .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum()
+    } else {
+        let first_len = best
+            .iter()
+            .min_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)))
+            .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        first_len.saturating_mul(count as u64)
+    };
+    Some((count, total_bytes))
 }
 
 fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
@@ -1322,33 +1320,16 @@ pub(crate) fn list_local_fs_dir_with_roots(
     requested_dir: Option<String>,
     allowed_roots: &[PathBuf],
 ) -> Result<FsListResponse, String> {
-    let home_dir = std::env::var("HOME")
-        .ok()
+    let home_dir = crate::security::resolve_user_home_env()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(crate::security::strip_windows_verbatim_prefix)
         .filter(|p| p.is_dir() && crate::security::is_within_allowed_roots(p, allowed_roots));
 
     let canonical = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => crate::security::validate_confined_local_path(raw, allowed_roots, false)
-            .map_err(|msg| {
-                if msg.contains("Path traversal") {
-                    "Path traversal ('..') is not permitted".to_string()
-                } else if msg.contains("outside allowed data roots") {
-                    "Requested directory is outside allowed data roots".to_string()
-                } else if msg.contains("HOME environment variable") {
-                    "HOME directory is not set".to_string()
-                } else if msg.contains("NUL byte") {
-                    "Invalid path: contains NUL byte".to_string()
-                } else if msg.contains("Permission denied") {
-                    "Permission denied accessing requested directory".to_string()
-                } else if msg.contains("No such file") || msg.contains("not found") {
-                    "Requested directory does not exist".to_string()
-                } else {
-                    "Cannot resolve requested directory".to_string()
-                }
-            })?,
+            .map_err(|msg| sanitize_confined_fs_error(&msg, "directory"))?,
         None => std::env::current_dir()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok())
@@ -1373,9 +1354,8 @@ pub(crate) fn list_local_fs_dir_with_roots(
     let mut entries = Vec::with_capacity(64);
     // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
     // (e.g. snapshot_600.0.hdf5 .. snapshot_600.679.hdf5 -> 1 collapsed entry)
-    type ShardGroupKey = (String, &'static str);
     type ShardItem = (u32, String, String, u64);
-    let mut shard_groups: HashMap<ShardGroupKey, Vec<ShardItem>> = HashMap::new();
+    let mut shard_groups: BTreeMap<String, Vec<ShardItem>> = BTreeMap::new();
 
     for item in read_dir {
         let Ok(entry) = item else {
@@ -1419,11 +1399,13 @@ pub(crate) fn list_local_fs_dir_with_roots(
 
         let resolved_path = if is_symlink {
             match std::fs::canonicalize(&entry_path) {
-                Ok(p) if crate::security::is_within_allowed_roots(&p, allowed_roots) => p,
+                Ok(p) if crate::security::is_within_allowed_roots(&p, allowed_roots) => {
+                    crate::security::strip_windows_verbatim_prefix(p)
+                }
                 _ => continue,
             }
         } else {
-            canonical.join(&name)
+            crate::security::strip_windows_verbatim_prefix(canonical.clone()).join(&name)
         };
 
         if is_dir {
@@ -1458,8 +1440,8 @@ pub(crate) fn list_local_fs_dir_with_roots(
         let is_hdf5 = fmt_badge == Some("hdf5");
         // Group numbered HDF5 shard files so 2..680 shards collapse into a single entry
         if is_hdf5 {
-            if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&name) {
-                shard_groups.entry((prefix, ext)).or_default().push((
+            if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&name) {
+                shard_groups.entry(prefix).or_default().push((
                     idx,
                     name,
                     resolved_path.to_string_lossy().into_owned(),
@@ -1483,7 +1465,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
     }
 
     for (_group_key, mut shards) in shard_groups {
-        shards.sort_by_key(|(idx, _, _, _)| *idx);
+        shards.sort_by(|(ia, na, _, _), (ib, nb, _, _)| ia.cmp(ib).then_with(|| na.cmp(nb)));
         let count = shards.len();
         let total_bytes: u64 = shards.iter().map(|(_, _, _, sz)| *sz).sum();
         let (_, first_name, first_path, _) = shards.remove(0);
@@ -1521,10 +1503,15 @@ pub(crate) fn list_local_fs_dir_with_roots(
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    let display_canonical = crate::security::strip_windows_verbatim_prefix(canonical.clone());
     let parent_dir = canonical
         .parent()
         .filter(|p| crate::security::is_within_allowed_roots(p, allowed_roots))
-        .map(|p| p.to_string_lossy().into_owned());
+        .map(|p| {
+            crate::security::strip_windows_verbatim_prefix(p.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        });
     let shortcuts: Vec<FsShortcut> = collect_fs_shortcuts(home_dir.as_deref())
         .into_iter()
         .filter(|s| {
@@ -1533,7 +1520,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
         .collect();
 
     Ok(FsListResponse {
-        current_dir: canonical.to_string_lossy().into_owned(),
+        current_dir: display_canonical.to_string_lossy().into_owned(),
         parent_dir,
         entries,
         home_dir: home_dir.map(|p| p.to_string_lossy().into_owned()),
@@ -1554,6 +1541,116 @@ pub(crate) async fn fs_list_handler(Query(query): Query<FsListQuery>) -> Respons
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Filesystem list worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) fn read_local_text_file_with_roots(
+    raw_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<FsReadResponse, (StatusCode, String)> {
+    use std::io::Read as _;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Path cannot be empty".to_string()));
+    }
+
+    let raw_as_path = std::path::Path::new(trimmed);
+    if !is_allowed_fs_read_ext(raw_as_path) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported file type; allowed extensions: .csv, .tsv, .dat, .ecsv, .reg".to_string(),
+        ));
+    }
+
+    let canonical = crate::security::validate_confined_local_path(trimmed, allowed_roots, false)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, sanitize_confined_fs_error(&msg, "file")))?;
+
+    if !is_allowed_fs_read_ext(&canonical) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported file type; allowed extensions: .csv, .tsv, .dat, .ecsv, .reg".to_string(),
+        ));
+    }
+
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        let msg = match e.kind() {
+            std::io::ErrorKind::NotFound => "Requested file does not exist",
+            std::io::ErrorKind::PermissionDenied => "Permission denied reading requested file",
+            _ => "Cannot read requested file",
+        };
+        (StatusCode::BAD_REQUEST, msg.to_string())
+    })?;
+    if !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Requested path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > MAX_FS_READ_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "File exceeds 16 MB local text read limit".to_string(),
+        ));
+    }
+
+    let file = std::fs::File::open(&canonical).map_err(|e| {
+        let msg = match e.kind() {
+            std::io::ErrorKind::NotFound => "Requested file does not exist",
+            std::io::ErrorKind::PermissionDenied => "Permission denied reading requested file",
+            _ => "Cannot read requested file",
+        };
+        (StatusCode::BAD_REQUEST, msg.to_string())
+    })?;
+
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_FS_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Cannot read requested file".to_string(),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_FS_READ_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "File exceeds 16 MB local text read limit".to_string(),
+        ));
+    }
+
+    let size_bytes = bytes.len() as u64;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "File is not valid UTF-8 text".to_string(),
+        )
+    })?;
+
+    let filename = crate::security::sanitized_path_label(&canonical);
+    Ok(FsReadResponse {
+        path: canonical.to_string_lossy().into_owned(),
+        filename,
+        size_bytes,
+        content,
+    })
+}
+
+pub(crate) async fn fs_read_handler(Query(query): Query<FsReadQuery>) -> Response {
+    let path = query.path;
+    let res = tokio::task::spawn_blocking(move || {
+        let allowed_roots = crate::security::allowed_data_roots(None, true);
+        read_local_text_file_with_roots(&path, &allowed_roots)
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err((status, msg))) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Filesystem read worker failed: {e}") })),
         )
             .into_response(),
     }
@@ -1627,6 +1724,16 @@ mod bounded_http_tests {
         .await;
         assert!(!oversized.update_available);
         assert_eq!(oversized.status, "releases_page");
+
+        // 3. Non-2xx (e.g. 403 rate limit / unconfigured endpoint) falls back to releases_page
+        let missing_route = check_update_from_url(
+            &state,
+            &format!("http://{addr}/releases/nonexistent"),
+            1024,
+        )
+        .await;
+        assert!(!missing_route.update_available);
+        assert_eq!(missing_route.status, "releases_page");
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1796,7 +1903,9 @@ mod bounded_http_tests {
                                 guard,
                                 Duration::from_millis(120),
                                 Duration::from_millis(40),
-                                Duration::from_millis(300),
+                                // idle window well above the first telemetry collection, which can take
+                                // hundreds of ms on a loaded host and would close before any ping (#2776)
+                                Duration::from_secs(2),
                                 Duration::from_millis(500),
                             )
                             .await;
@@ -1825,7 +1934,7 @@ mod bounded_http_tests {
 
         let mut received = Vec::new();
         let mut buf = [0u8; 4096];
-        let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+        let read_res = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match stream.read(&mut buf).await {
                     Ok(0) => break,
@@ -1866,12 +1975,22 @@ mod bounded_http_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let f1 = tmp_dir.join("old.bin");
-        let f2 = tmp_dir.join("mid.bin");
-        let f3 = tmp_dir.join("new.bin");
+        let hf_dir = tmp_dir.join("hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+        let f1 = hf_dir.join("old.bin");
+        let f2 = hf_dir.join("mid.bin");
+        let f3 = hf_dir.join("new.bin");
+        let persistent = tmp_dir.join("remote_profiles.json");
+        let lab_state = tmp_dir.join("labs/jobs/lab-1/state.json");
+        std::fs::create_dir_all(lab_state.parent().unwrap()).unwrap();
         let now = std::time::SystemTime::now();
-        for (path, age_secs) in [(&f1, 300u64), (&f2, 200u64), (&f3, 100u64)] {
+        for (path, age_secs) in [
+            (&f1, 300u64),
+            (&f2, 200u64),
+            (&f3, 100u64),
+            (&persistent, 86_400u64),
+            (&lab_state, 86_400u64),
+        ] {
             std::fs::write(path, vec![0u8; 4096]).unwrap();
             std::fs::File::options()
                 .write(true)
@@ -1888,6 +2007,8 @@ mod bounded_http_tests {
         assert!(!f1.exists());
         assert!(!f2.exists());
         assert!(f3.exists(), "newest file must be retained");
+        assert!(persistent.exists(), "persistent config must survive quota eviction");
+        assert!(lab_state.exists(), "lab state must survive quota eviction");
 
         // A newer snapshot cache entry is evicted before an older downloaded file.
         let snap = tmp_dir.join("snapcache/ab/entry.cgsbin");
@@ -1965,11 +2086,7 @@ mod bounded_http_tests {
             let r = ions_handler(empty.clone()).await;
             assert_eq!(r.status(), StatusCode::OK);
         }
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "200 cached /api/ions calls took too long: {:?}",
-            t0.elapsed()
-        );
+        cgs_core::perf_accel::budget::check("200 cached /api/ions calls", t0.elapsed(), Duration::from_secs(2));
     }
 
     #[test]
@@ -2010,5 +2127,287 @@ mod bounded_http_tests {
             parse_dot_hdf5_shard("snapshot_099.0.H5"),
             Some(("snapshot_099".to_string(), 0, "h5"))
         );
+    }
+
+    #[test]
+    fn peek_snapshot_dir_deterministic_tie_break_dotfile_symlink_and_single_shard_snapdir() {
+        let base = std::env::temp_dir().join(format!(
+            "cgs-r33-peek-snapdir-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tie_dir = base.join("snapdir_tie");
+        let single_dir = base.join("snapdir_single");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&tie_dir).unwrap();
+        std::fs::create_dir_all(&single_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Two equal-size groups: "alpha" (2 x 100B, mixed .hdf5/.h5) vs "zeta" (2 x 500B).
+        // Deterministic BTreeMap tie-breaking must always pick "alpha" (200B total).
+        std::fs::write(tie_dir.join("alpha.0.hdf5"), vec![0u8; 100]).unwrap();
+        std::fs::write(tie_dir.join("alpha.1.h5"), vec![0u8; 100]).unwrap();
+        std::fs::write(tie_dir.join("zeta.0.hdf5"), vec![0u8; 500]).unwrap();
+        std::fs::write(tie_dir.join("zeta.1.hdf5"), vec![0u8; 500]).unwrap();
+        // Dotfiles must be ignored even if they form a larger group.
+        for i in 0..4 {
+            std::fs::write(tie_dir.join(format!(".hidden.{i}.hdf5")), vec![0u8; 64]).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let ext = outside_dir.join("ext.hdf5");
+            std::fs::write(&ext, vec![0u8; 999]).unwrap();
+            std::os::unix::fs::symlink(&ext, tie_dir.join("zeta.2.hdf5")).unwrap();
+        }
+
+        let peeked = peek_snapshot_dir(&tie_dir, "snapdir_tie")
+            .expect("should detect multi-file snapshot dir");
+        assert_eq!(peeked, (2, 200));
+
+        // A 1-file snapdir_* must NOT be tagged as hdf5-multifile.
+        std::fs::write(single_dir.join("snap_001.0.hdf5"), vec![0u8; 128]).unwrap();
+        assert_eq!(
+            peek_snapshot_dir(&single_dir, "snapdir_single"),
+            None,
+            "1-file snapdir_* must not be classified as hdf5-multifile"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cache_clear_and_quota_handlers_honor_pins_tmp_files_and_update_disk_cache_max_bytes() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-r16-sys-cache-handlers-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = tmp.join("cache");
+        let hf_dir = cache_dir.join("hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), &cache_dir);
+        let pinned_path = hf_dir.join("pinned.bin");
+        let unpinned_path = hf_dir.join("unpinned.bin");
+        let active_tmp = hf_dir.join(".inflight.bin.123.0.tmp");
+        std::fs::write(&pinned_path, vec![b'P'; 1024]).unwrap();
+        std::fs::write(&unpinned_path, vec![b'U'; 2048]).unwrap();
+        std::fs::write(&active_tmp, vec![b'T'; 512]).unwrap();
+
+        let pin = state.cache.pin_path(&pinned_path);
+        let app = crate::build_router(state.clone());
+
+        // 1. POST /api/cache/clear deletes unpinned, preserves pinned + active .tmp
+        let resp_clear = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clear.status(), StatusCode::OK);
+        let clear_json: CacheClearResponse =
+            serde_json::from_slice(&resp_clear.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(clear_json.cleared_files, 1);
+        assert!(!unpinned_path.exists());
+        assert!(pinned_path.exists());
+        assert!(active_tmp.exists());
+
+        // 2. POST /api/cache/quota updates state.cache.max_bytes()
+        let resp_quota = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/quota")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"quota_mb":512}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_quota.status(), StatusCode::OK);
+        assert_eq!(state.cache.max_bytes(), 512 * 1024 * 1024);
+
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn health_handler_preserves_fields_and_exposes_uptime_secs() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("routes-system-health");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = crate::build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(val["status"], "ok");
+        assert_eq!(val["engine"], "cgs-core-rust");
+        assert_eq!(val["version"], ENGINE_VERSION);
+        assert!(val["chat"].is_object(), "chat fragment must remain present");
+        let uptime_secs = val["uptime_secs"]
+            .as_u64()
+            .expect("GET /api/health must expose integer uptime_secs");
+        assert!(
+            uptime_secs <= 60,
+            "fresh server uptime_secs should be small, got {uptime_secs}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn catalogs_handler_supports_rfc9110_etag_and_304() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("routes-system-catalogs-etag");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = crate::build_router(state);
+
+        // 1. Initial GET -> 200 OK with deterministic quoted strong ETag and non-empty JSON body
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/catalogs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/catalogs must emit ETag")
+            .to_string();
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"') && etag.len() == 34,
+            "expected quoted 32-hex SHA-256 ETag, got {etag}"
+        );
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert!(v1["atlases"].is_array());
+        assert!(v1["demo_presets"].is_array());
+
+        // 2. Conditional GET with exact If-None-Match -> 304 Not Modified with empty body
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/catalogs")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r2.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert!(b2.is_empty(), "304 Not Modified must have empty body");
+
+        // 3. Conditional GET with weak/comma-list and wildcard If-None-Match -> 304 Not Modified
+        for inm in [format!("\"other\", W/{etag}"), "*".to_string()] {
+            let r_weak = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/catalogs")
+                        .header(header::IF_NONE_MATCH, inm)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_weak.status(), StatusCode::NOT_MODIFIED);
+            assert!(r_weak
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+
+        // 4. Conditional GET with non-matching If-None-Match -> 200 OK with full JSON body
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/catalogs")
+                    .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(
+            r4.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let b4 = r4.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b4, b1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -228,7 +228,7 @@ impl RadioFitsLayer {
     pub const fn bunit(self) -> &'static str {
         match self {
             Self::StokesI | Self::StokesQ | Self::StokesU | Self::PolarizedP => "Jy beam^-1",
-            Self::PolFrac | Self::SpectralAlpha => "dimensionless",
+            Self::PolFrac | Self::SpectralAlpha => "",
             Self::BrightnessTemp => "K",
         }
     }
@@ -582,11 +582,15 @@ fn m4_kernel_weight(q: f64) -> f64 {
 /// $$j_\nu = \frac{P_{\rm tot}(\nu)}{4\pi} = K_{\rm sync}(p) \, C_e \, B_{\perp,\mathrm{G}}^{(p+1)/2} \, \nu_{\mathrm{Hz}}^{-(p-1)/2}$$
 /// in units of $\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$.
 pub fn synchrotron_prefactor_cgs(p: f64) -> f64 {
+    if !p.is_finite() || p <= (1.0 / 3.0) + 1.0e-9 {
+        return 0.0;
+    }
     let g1 = gamma_fn(0.25 * p + 19.0 / 12.0);
     let g2 = gamma_fn(0.25 * p - 1.0 / 12.0);
     let freq_scale = (2.0 * PI * M_E_G * C_CMS / (3.0 * E_ESU)).powf(-0.5 * (p - 1.0));
     let base = (3.0_f64.sqrt() * E_ESU.powi(3)) / (4.0 * PI * ME_C2_ERG * (p + 1.0));
-    base * g1 * g2 * freq_scale
+    let res = base * g1 * g2 * freq_scale;
+    if res.is_finite() && res >= 0.0 { res } else { 0.0 }
 }
 
 /// Normalization integral $I_p = \int_{\gamma_{\min}}^{\gamma_{\max}} \gamma^{1-p}\,d\gamma$
@@ -802,7 +806,7 @@ pub fn compute_synchrotron_maps(
     let half_ext = match req.half_extent_kpc {
         Some(h) if h.is_finite() && h > 0.0 => h.clamp(0.1, 1.0e5),
         _ => (snapshot.meta.rvir_kpc * 0.55)
-            .max(snapshot.meta.box_size_kpc * 0.25)
+            .max(snapshot.meta.view_extent_kpc() * 0.25)
             .clamp(1.0, 1.0e5),
     };
     let pix_kpc = (2.0 * half_ext) / (size as f64);
@@ -810,7 +814,11 @@ pub fn compute_synchrotron_maps(
     let pix_area_kpc2 = pix_kpc * pix_kpc;
     let inv_pix_area_kpc2 = 1.0 / pix_area_kpc2;
 
-    let z = snapshot.meta.redshift.max(0.0);
+    let z = if snapshot.meta.redshift.is_finite() {
+        snapshot.meta.redshift.max(0.0)
+    } else {
+        0.0
+    };
     let one_plus_z = 1.0 + z;
     let d_a_mpc = distance_mpc / (one_plus_z * one_plus_z);
 
@@ -890,8 +898,16 @@ pub fn compute_synchrotron_maps(
             let x_sky = dx * right[0] + dy * right[1] + dz * right[2];
             let y_sky = dx * up[0] + dy * up[1] + dz * up[2];
             let los_kpc = dx * los[0] + dy * los[1] + dz * los[2];
+            if !x_sky.is_finite() || !y_sky.is_finite() || !los_kpc.is_finite() {
+                return None;
+            }
 
-            let hsml = (snapshot.hsml_kpc[i] as f64).max(0.25 * pix_kpc);
+            let hsml_raw = snapshot.hsml_kpc[i] as f64;
+            let hsml = if hsml_raw.is_finite() {
+                hsml_raw.max(0.25 * pix_kpc)
+            } else {
+                0.25 * pix_kpc
+            };
             // Standard M4 cubic-spline compact support radius is 2*h (giving smooth partition of unity)
             let r_kpc = (2.0 * hsml).max(0.75 * pix_kpc);
             if x_sky + r_kpc < -half_ext
@@ -905,7 +921,7 @@ pub fn compute_synchrotron_maps(
             let [bx, by, bz] = snapshot.b_field_ug(i);
             let b_sq_ug = bx * bx + by * by + bz * bz;
             let ne = snapshot.electron_density(i);
-            if b_sq_ug <= 1.0e-24 && ne <= 1.0e-12 {
+            if !b_sq_ug.is_finite() || !ne.is_finite() || (b_sq_ug <= 1.0e-24 && ne <= 1.0e-12) {
                 return None;
             }
 
@@ -960,7 +976,10 @@ pub fn compute_synchrotron_maps(
             // Observed Faraday Rotation Measure scales as RM_obs = RM_rest / (1 + z)^2.
             let drm_rad_m2 = drm_scale * ne * b_par * dl_kpc;
 
-            if di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15 {
+            if !di_1400_cgs.is_finite()
+                || !drm_rad_m2.is_finite()
+                || (di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15)
+            {
                 return None;
             }
 
@@ -1475,6 +1494,7 @@ pub fn export_radio_map_fits(res: &SynchrotronMapResult, layer: RadioFitsLayer) 
         redshift: res.redshift,
         map_kind: format!("radio_{}_{}", res.band, layer.id()),
         view: res.view.clone(),
+        deposition: None,
     };
     // Radio maps are rasterized top-down (row 0 = +half_ext, y_sky decreasing with row index).
     // Flip rows to canonical FITS bottom-up order (row 0 = -half_ext) so CDELT2 > 0 preserves
@@ -1627,7 +1647,12 @@ pub fn compute_hi21cm_profile(
                 return None;
             }
             let v_los = vx * n_los[0] + vy * n_los[1] + vz * n_los[2];
-            let temp = (snapshot.temp_k[i] as f64).clamp(50.0, 1.0e7);
+            let temp_raw = snapshot.temp_k[i] as f64;
+            let temp = if temp_raw.is_finite() {
+                temp_raw.clamp(50.0, 1.0e7)
+            } else {
+                1.0e4
+            };
             let sigma_v = (KB_OVER_MP_KMS2_PER_K * temp + sigma_turb2).sqrt().max(0.5 * dv);
             Some(HiCell { m_hi, v_los, sigma_v })
         })
@@ -1728,7 +1753,12 @@ pub fn compute_hi21cm_profile(
 
     // Exact cosmological conversion (Meyer et al. 2017):
     // M_HI = (2.356e5 / (1 + z)) * D_L_Mpc^2 * \int S_nu(v) dv
-    let one_plus_z = 1.0 + snapshot.meta.redshift.max(0.0);
+    let one_plus_z = 1.0
+        + if snapshot.meta.redshift.is_finite() {
+            snapshot.meta.redshift.max(0.0)
+        } else {
+            0.0
+        };
     let mass_to_jy_kms = one_plus_z / (HI21CM_MASS_COEFF * distance_mpc * distance_mpc);
     let mass_to_jy_per_bin = mass_to_jy_kms * inv_dv;
     let mut flux_mjy = Vec::with_capacity(n_bins);
@@ -2054,7 +2084,7 @@ pub fn generate_demo_radio_disk(num_cells: usize) -> GasSnapshot {
     let mut raw_hi_weights = Vec::with_capacity(n_disk);
     let mut raw_hi_sum = 0.0_f64;
 
-    let exp_rmax_cdf = 1.0 - (-26.0 / r_scale).exp();
+    let exp_rmax_cdf = -(-26.0 / r_scale).exp_m1();
     for i in 0..n_disk {
         // Exponential radial sampling out to R_max = 26 kpc: r = -R_d ln(1 - u * (1 - exp(-R_max/R_d)))
         let u = rng.next_f64();
@@ -2227,6 +2257,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "uniform-mag-slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2240,6 +2272,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2496,6 +2531,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "analytic-hi-disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2509,6 +2546,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2612,7 +2652,7 @@ mod tests {
             (RadioFitsLayer::StokesI, "Jy beam^-1"),
             (RadioFitsLayer::StokesQ, "Jy beam^-1"),
             (RadioFitsLayer::StokesU, "Jy beam^-1"),
-            (RadioFitsLayer::SpectralAlpha, "dimensionless"),
+            (RadioFitsLayer::SpectralAlpha, ""),
         ] {
             let bytes = export_radio_map_fits(&res, layer);
             assert_eq!(bytes.len() % 2880, 0);

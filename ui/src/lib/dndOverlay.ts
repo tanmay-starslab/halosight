@@ -14,7 +14,7 @@ export function mountWindowDndOverlay(root: HTMLElement): HTMLElement {
   overlay.setAttribute('role', 'region');
   overlay.setAttribute(
     'aria-label',
-    'Drop astronomy data file (.fits, .fits.gz, .hdf5, .h5, .csv, .tsv, .reg)',
+    'Drop astronomy data file (.fits, .fits.gz, .hdf5, .h5, .csv, .tsv, .reg, .tipsy, .enzo, .ipac)',
   );
   overlay.setAttribute('aria-hidden', 'true');
   overlay.innerHTML = `
@@ -26,16 +26,16 @@ export function mountWindowDndOverlay(root: HTMLElement): HTMLElement {
           <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
         </svg>
       </div>
-      <div class="cgs-dnd-title">Drop FITS, HDF5, Spectrum Table, or DS9 Region</div>
+      <div class="cgs-dnd-title">Drop FITS, HDF5, Simulation, Spectrum, or DS9 Region</div>
       <div class="cgs-dnd-sub">
-        Auto-routes to 2D Maps, Spectra, or 3D View workspace
+        Auto-routes to 2D Maps, Spectra, Universal Importer, or 3D View workspace
       </div>
       <div class="cgs-dnd-badges mono">
         <span>.fits / .fits.gz</span>
         <span>.hdf5 / .h5</span>
         <span>.csv / .tsv</span>
         <span>.reg</span>
-        <span>.npz / .npy</span>
+        <span>.tipsy / .enzo / .ipac</span>
       </div>
     </div>
   `;

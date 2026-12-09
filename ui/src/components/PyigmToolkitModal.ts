@@ -1,16 +1,25 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { buildCsvContent, triggerBlobDownload } from '../lib/exportUtils';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { drawMathText, escapeHtml } from '../utils/mathFormat';
+import { drawMathText } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type PyigmCddfModel = 'prochaska2014' | 'inoue2014' | 'double_power_law';
 export type PyigmGalaxyPopulation = 'star_forming' | 'quiescent' | 'all';
 
@@ -104,8 +113,25 @@ export interface PyigmBridgeStatus {
   pyigm_version: string | null;
   astropy_version: string | null;
   python_version: string | null;
+  env_group?: string | null;
+  engine_mode?: string;
   install_command: string;
   status_summary: string;
+}
+
+export interface PyigmUpstreamResult {
+  ok: boolean;
+  engine_mode: EngineProvenanceMode;
+  package?: string;
+  version?: string;
+  cddf_model?: PyigmCddfModel;
+  summary?: Partial<PyigmSummary> & Record<string, number | null | undefined>;
+  cddf_curve?: PyigmCddfPoint[];
+  cddf_sample?: Array<{ log_nhi: number; log_f_nx: number }>;
+  incidence_curve?: PyigmIncidenceZPoint[];
+  cgm_profile?: PyigmCgmCoveringPoint[];
+  uploaded_results?: Array<Record<string, unknown>>;
+  error?: string;
 }
 
 export interface PyigmToolkitResult {
@@ -198,8 +224,8 @@ export function defaultPyigmRequest(): PyigmToolkitRequest {
     n_cddf_bins: 80,
     gamma_z: 1.5,
     dpl_log_n_star: 20.5,
-    dpl_beta_1: 1.48,
-    dpl_beta_2: 2.45,
+    dpl_beta_1: 1.25,
+    dpl_beta_2: 2.65,
     z_min: 0.0,
     z_max: 5.5,
     n_z_bins: 56,
@@ -215,6 +241,115 @@ export function fmtPyigmFinite(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return '--';
   const absStr = Math.abs(val).toFixed(digits);
   return val < 0 ? `\u2212${absStr}` : absStr;
+}
+
+/**
+ * Build an RFC-4180 compliant CSV export containing all CDDF, incidence/MFP, and CGM columns.
+ */
+export function buildPyigmCsv(
+  res: PyigmToolkitResult,
+  engineMode: string = res.engine_used,
+): string {
+  const headers = [
+    'table',
+    'engine_mode',
+    'log_nhi',
+    'log_f_nx',
+    'log_f_nz',
+    'log_n_f_nx',
+    'regime',
+    'z',
+    'dx_dz',
+    'l_z_plls',
+    'l_z_lls',
+    'l_z_dla',
+    'l_x_lls',
+    'l_x_dla',
+    'omega_hi_1e3',
+    'lambda_mfp_w14_pmpc',
+    'lambda_mfp_cddf_pmpc',
+    'r_over_rvir',
+    'r_kpc',
+    'covering_fraction',
+    'covering_fraction_err',
+    'log_nhi_median',
+    'log_nhi_p16',
+    'log_nhi_p84',
+  ] as const;
+
+  const rows: Array<Array<string | number>> = [];
+  for (const p of res.cddf_curve) {
+    rows.push([
+      'cddf',
+      engineMode,
+      p.log_nhi.toFixed(4),
+      p.log_f_nx.toFixed(5),
+      p.log_f_nz.toFixed(5),
+      p.log_n_f_nx.toFixed(5),
+      p.regime,
+      '', '', '', '', '', '', '', '', '', '',
+      '', '', '', '', '', '', '',
+    ]);
+  }
+  for (const p of res.incidence_curve) {
+    rows.push([
+      'incidence',
+      engineMode,
+      '', '', '', '', '',
+      p.z.toFixed(4),
+      p.dx_dz.toFixed(5),
+      p.l_z_plls.toFixed(5),
+      p.l_z_lls.toFixed(5),
+      p.l_z_dla.toFixed(5),
+      p.l_x_lls.toFixed(5),
+      p.l_x_dla.toFixed(5),
+      p.omega_hi_1e3.toFixed(5),
+      p.lambda_mfp_w14_pmpc.toFixed(3),
+      p.lambda_mfp_cddf_pmpc.toFixed(3),
+      '', '', '', '', '', '', '',
+    ]);
+  }
+  for (const p of res.cgm_profile) {
+    rows.push([
+      'cgm',
+      engineMode,
+      '', '', '', '', '',
+      '', '', '', '', '', '', '', '', '', '',
+      p.r_over_rvir.toFixed(4),
+      p.r_kpc.toFixed(2),
+      p.covering_fraction.toFixed(5),
+      p.covering_fraction_err.toFixed(5),
+      p.log_nhi_median.toFixed(4),
+      p.log_nhi_p16.toFixed(4),
+      p.log_nhi_p84.toFixed(4),
+    ]);
+  }
+  return buildCsvContent(headers, rows);
+}
+
+/**
+ * Compute log10 y-axis bounds for positive incidence / mean-free-path series
+ * without clipping values below 1e-4 flat.
+ */
+export function computePyigmLogYBounds(values: readonly number[]): {
+  yMin: number;
+  yMax: number;
+  floorVal: number;
+} {
+  const positive = values.filter((v) => Number.isFinite(v) && v > 0);
+  if (positive.length === 0) {
+    return { yMin: -6.0, yMax: 1.0, floorVal: 1e-12 };
+  }
+  const logVals = positive.map((v) => Math.log10(Math.max(1e-12, v)));
+  const maxLog = Math.max(...logVals);
+  const rawMinLog = Math.min(...logVals);
+  const minLog = Math.max(rawMinLog, maxLog - 8.0);
+  const floorVal = Math.pow(10, minLog - 0.5);
+  return {
+    yMin: minLog - 0.2,
+    yMax: maxLog + 0.25,
+    floorVal: Math.max(1e-12, floorVal),
+  };
 }
 
 let stylesInjected = false;
@@ -296,6 +431,8 @@ function ensureStyles(): void {
       border-color: rgba(52, 211, 153, 0.38);
     }
     .pyigm-tk-btn {
+      min-height: 28px;
+      min-width: 24px;
       padding: 6px 12px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -420,6 +557,8 @@ function ensureStyles(): void {
       padding-bottom: 8px;
     }
     .pyigm-tk-tab {
+      min-height: 28px;
+      min-width: 24px;
       padding: 6px 12px;
       border-radius: 8px;
       border: 1px solid transparent;
@@ -454,6 +593,20 @@ function ensureStyles(): void {
       position: relative;
       flex: 1;
       min-height: 320px;
+    }
+    .pyigm-tk-loading {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 16px;
+      border-radius: 8px;
+      background: rgba(7, 13, 25, 0.9);
+    }
+    .pyigm-tk-loading[hidden] {
+      display: none;
     }
     .pyigm-tk-canvas {
       width: 100%;
@@ -520,6 +673,9 @@ function ensureStyles(): void {
       background: #ffffff;
       border-color: #cbd5e1;
     }
+    [data-theme="light"] .pyigm-tk-loading {
+      background: rgba(255, 255, 255, 0.94);
+    }
     [data-theme="light"] .pyigm-tk-code {
       background: #f8fafc;
       color: #0f172a;
@@ -563,12 +719,19 @@ export class PyigmToolkitModal {
   private readonly opts: PyigmToolkitModalOptions;
   private req: PyigmToolkitRequest = defaultPyigmRequest();
   private result: PyigmToolkitResult | null = null;
+  private bridgeStatus: PyigmBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: PyigmUpstreamResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private activeTab: PyigmTab = 'cddf';
   private isOpen = false;
   private statusAbort: AbortController | null = null;
   private runAbort: AbortController | null = null;
+  private upstreamAbort: AbortController | null = null;
   private statusRequestGen = 0;
   private runRequestGen = 0;
+  private upstreamRequestGen = 0;
   private resizeObserver: ResizeObserver | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
@@ -592,26 +755,28 @@ export class PyigmToolkitModal {
 
   private buildMarkup(): string {
     return `
-      <div class="pyigm-tk-dialog" role="dialog" aria-modal="true" aria-label="pyigm IGM and CGM Statistics Studio">
+      <div class="pyigm-tk-dialog" role="dialog" aria-modal="true" aria-label="pyigm IGM and CGM Statistics">
         <div class="pyigm-tk-header">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('pyigm', 30)}</span><div class="pyigm-tk-title-group">
-            <h2 class="pyigm-tk-title">pyigm IGM &amp; CGM Absorber Statistics Studio</h2>
+            <h2 class="pyigm-tk-title">pyigm IGM &amp; CGM Absorber Statistics</h2>
             <div class="pyigm-tk-subtitle">H I CDDF f(N_HI, X), cosmic incidence l(z), Worseck+14 mean free path, and radial CGM covering fraction</div>
           </div></div>
           <div class="pyigm-tk-actions">
-            <span class="pyigm-tk-badge" data-slot="bridge-badge">Native Rust Engine</span>
-            <button type="button" class="pyigm-tk-btn" data-action="export-csv" data-tooltip="Download CDDF, incidence, and CGM tables as CSV">CSV</button>
-            <button type="button" class="pyigm-tk-btn" data-action="export-json" data-tooltip="Download full calculation payload as JSON">JSON</button>
-            <button type="button" class="pyigm-tk-btn" data-action="export-py" data-tooltip="Download canonical runnable Python pyigm script">Python</button>
-            <button type="button" class="pyigm-tk-btn" data-action="popout" data-tooltip="Open pyigm toolkit in a dedicated pop-out window">Pop Out</button>
-            <button type="button" class="pyigm-tk-btn" data-action="close" aria-label="Close pyigm studio" data-tooltip="Close pyigm studio">Close</button>
+            <span class="pyigm-tk-badge" data-slot="bridge-badge">Analytical Preview</span>
+            <button type="button" class="pyigm-tk-btn" data-action="install-env" data-cursor="pointer" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="pyigm-tk-btn" data-action="run-upstream" data-cursor="pointer" style="display:none;">Run Upstream</button>
+            <button type="button" class="pyigm-tk-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Download CDDF, incidence, and CGM tables as CSV">CSV</button>
+            <button type="button" class="pyigm-tk-btn" data-action="export-json" data-cursor="pointer" data-tooltip="Download full calculation payload as JSON">JSON</button>
+            <button type="button" class="pyigm-tk-btn" data-action="export-py" data-cursor="pointer" data-tooltip="Download canonical runnable Python pyigm script">Python</button>
+            <button type="button" class="pyigm-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open pyigm toolkit in a dedicated pop-out window">Pop Out</button>
+            <button type="button" class="pyigm-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close pyigm studio" data-tooltip="Close pyigm studio">Close</button>
           </div>
         </div>
         <div class="pyigm-tk-body">
           <aside class="pyigm-tk-sidebar">
             <div class="pyigm-tk-section-title">Survey Preset</div>
             <div class="pyigm-tk-field">
-              <select class="pyigm-tk-select" data-input="preset_id" aria-label="Select pyigm survey preset">
+              <select class="pyigm-tk-select" data-input="preset_id" data-cursor="pointer" aria-label="Select pyigm survey preset">
                 <option value="cos_halos_z02">COS-Halos L* CGM (z = 0.2)</option>
                 <option value="kbss_z24" selected>KBSS High-z CGM &amp; LLS (z = 2.4)</option>
                 <option value="inoue14_igm_z3">Inoue+14 IGM Opacity (z = 3.0)</option>
@@ -622,7 +787,7 @@ export class PyigmToolkitModal {
 
             <div class="pyigm-tk-section-title">H I CDDF f(N_HI, X) Model</div>
             <div class="pyigm-tk-field">
-              <select class="pyigm-tk-select" data-input="cddf_model" aria-label="Select H I CDDF model">
+              <select class="pyigm-tk-select" data-input="cddf_model" data-cursor="pointer" aria-label="Select H I CDDF model">
                 <option value="prochaska2014" selected>Prochaska+14 (Broken Power-Law)</option>
                 <option value="inoue2014">Inoue+14 (LAF + DLA Analytic)</option>
                 <option value="double_power_law">Double Power-Law (Custom)</option>
@@ -630,25 +795,25 @@ export class PyigmToolkitModal {
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-redshift">Redshift z <span class="pyigm-tk-val" data-val="redshift">2.40</span></label>
-              <input id="pyigm-redshift" class="pyigm-tk-range" type="range" min="0.0" max="6.0" step="0.1" value="2.4" data-input="redshift" aria-label="Redshift z" />
+              <input id="pyigm-redshift" class="pyigm-tk-range" type="range" min="0.0" max="6.0" step="0.1" value="2.4" data-input="redshift" data-cursor="pointer" aria-label="Redshift z" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-gamma-z">Evolution slope gamma_z <span class="pyigm-tk-val" data-val="gamma_z">1.50</span></label>
-              <input id="pyigm-gamma-z" class="pyigm-tk-range" type="range" min="0.0" max="3.5" step="0.1" value="1.5" data-input="gamma_z" aria-label="Evolution slope gamma_z" />
+              <input id="pyigm-gamma-z" class="pyigm-tk-range" type="range" min="0.0" max="3.5" step="0.1" value="1.5" data-input="gamma_z" data-cursor="pointer" aria-label="Evolution slope gamma_z" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-dpl-nstar">DPL pivot log N_* <span class="pyigm-tk-val" data-val="dpl_log_n_star">20.50</span></label>
-              <input id="pyigm-dpl-nstar" class="pyigm-tk-range" type="range" min="17.5" max="21.8" step="0.1" value="20.5" data-input="dpl_log_n_star" aria-label="DPL pivot log N_star" />
+              <input id="pyigm-dpl-nstar" class="pyigm-tk-range" type="range" min="17.5" max="21.8" step="0.1" value="20.5" data-input="dpl_log_n_star" data-cursor="pointer" aria-label="DPL pivot log N_star" />
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label" for="pyigm-dpl-beta1">DPL slopes beta_1 / beta_2 <span class="pyigm-tk-val" data-val="dpl_betas">1.48 / 2.45</span></label>
-              <input id="pyigm-dpl-beta1" class="pyigm-tk-range" type="range" min="1.0" max="2.1" step="0.05" value="1.48" data-input="dpl_beta_1" aria-label="DPL low-end slope beta_1" />
-              <input id="pyigm-dpl-beta2" class="pyigm-tk-range" type="range" min="1.8" max="4.0" step="0.05" value="2.45" data-input="dpl_beta_2" aria-label="DPL high-end slope beta_2" />
+              <label class="pyigm-tk-label" for="pyigm-dpl-beta1">DPL slopes beta_1 / beta_2 <span class="pyigm-tk-val" data-val="dpl_betas">1.25 / 2.65</span></label>
+              <input id="pyigm-dpl-beta1" class="pyigm-tk-range" type="range" min="1.0" max="2.1" step="0.05" value="1.25" data-input="dpl_beta_1" data-cursor="pointer" aria-label="DPL low-end slope beta_1" />
+              <input id="pyigm-dpl-beta2" class="pyigm-tk-range" type="range" min="1.8" max="4.0" step="0.05" value="2.65" data-input="dpl_beta_2" data-cursor="pointer" aria-label="DPL high-end slope beta_2" />
             </div>
 
             <div class="pyigm-tk-section-title">Radial CGM Covering Profile</div>
             <div class="pyigm-tk-field">
-              <select class="pyigm-tk-select" data-input="galaxy_population" aria-label="Select host galaxy population">
+              <select class="pyigm-tk-select" data-input="galaxy_population" data-cursor="pointer" aria-label="Select host galaxy population">
                 <option value="star_forming" selected>Star-Forming Halos</option>
                 <option value="quiescent">Quiescent Halos</option>
                 <option value="all">Combined Sample</option>
@@ -656,18 +821,28 @@ export class PyigmToolkitModal {
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-log-nhi-thresh">log N_HI threshold <span class="pyigm-tk-val" data-val="log_nhi_threshold">14.50</span></label>
-              <input id="pyigm-log-nhi-thresh" class="pyigm-tk-range" type="range" min="12.5" max="20.5" step="0.1" value="14.5" data-input="log_nhi_threshold" aria-label="log N_HI threshold" />
+              <input id="pyigm-log-nhi-thresh" class="pyigm-tk-range" type="range" min="12.5" max="20.5" step="0.1" value="14.5" data-input="log_nhi_threshold" data-cursor="pointer" aria-label="log N_HI threshold" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-rvir-kpc">Halo R_vir (kpc) <span class="pyigm-tk-val" data-val="r_vir_kpc">160</span></label>
-              <input id="pyigm-rvir-kpc" class="pyigm-tk-range" type="range" min="50" max="450" step="10" value="160" data-input="r_vir_kpc" aria-label="Halo virial radius R_vir in kpc" />
+              <input id="pyigm-rvir-kpc" class="pyigm-tk-range" type="range" min="50" max="450" step="10" value="160" data-input="r_vir_kpc" data-cursor="pointer" aria-label="Halo virial radius R_vir in kpc" />
             </div>
             <div class="pyigm-tk-field">
               <label class="pyigm-tk-label" for="pyigm-log-mstar">Host log(M<sub>*</sub>/M<sub>&#8857;</sub>) <span class="pyigm-tk-val" data-val="log_mstar">10.40</span></label>
-              <input id="pyigm-log-mstar" class="pyigm-tk-range" type="range" min="9.0" max="11.6" step="0.1" value="10.4" data-input="log_mstar" aria-label="Host stellar mass log M_star" />
+              <input id="pyigm-log-mstar" class="pyigm-tk-range" type="range" min="9.0" max="11.6" step="0.1" value="10.4" data-input="log_mstar" data-cursor="pointer" aria-label="Host stellar mass log M_star" />
             </div>
 
-            <button type="button" class="pyigm-tk-btn primary" data-action="run" data-tooltip="Recompute IGM/CGM statistics">Run pyigm Model</button>
+            <button type="button" class="pyigm-tk-btn primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute IGM/CGM statistics">Run pyigm Model</button>
+
+            <div class="pyigm-tk-section-title">User Absorber / Sightline Data</div>
+            <div class="pyigm-tk-field">
+              <input id="pyigm-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="pyigm-tk-btn" data-action="upload-file" data-cursor="pointer" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" class="pyigm-tk-btn" data-action="clear-upload" data-cursor="pointer" style="display:none;">Clear</button>
+              </div>
+              <div class="pyigm-tk-val" data-slot="upload-status" style="font-size:11px;">No user dataset loaded</div>
+            </div>
           </aside>
 
           <main class="pyigm-tk-main">
@@ -682,20 +857,21 @@ export class PyigmToolkitModal {
             </div>
 
             <div class="pyigm-tk-tabs" role="tablist" aria-label="pyigm visualization views">
-              <button type="button" class="pyigm-tk-tab" role="tab" aria-selected="true" data-tab="cddf">H I CDDF f(N, X)</button>
-              <button type="button" class="pyigm-tk-tab" role="tab" aria-selected="false" data-tab="incidence">l(z) &amp; Mean Free Path</button>
-              <button type="button" class="pyigm-tk-tab" role="tab" aria-selected="false" data-tab="cgm">CGM Covering Fraction</button>
-              <button type="button" class="pyigm-tk-tab" role="tab" aria-selected="false" data-tab="export">Python &amp; BibTeX</button>
+              <button type="button" id="pyigm-tab-cddf" class="pyigm-tk-tab active" role="tab" aria-selected="true" aria-controls="pyigm-panel-canvas" tabindex="0" data-tab="cddf" data-cursor="pointer">H I CDDF f(N, X)</button>
+              <button type="button" id="pyigm-tab-incidence" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="incidence" data-cursor="pointer">l(z) &amp; Mean Free Path</button>
+              <button type="button" id="pyigm-tab-cgm" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="cgm" data-cursor="pointer">CGM Covering Fraction</button>
+              <button type="button" id="pyigm-tab-export" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-export" tabindex="-1" data-tab="export" data-cursor="pointer">Python &amp; BibTeX</button>
             </div>
 
-            <div class="pyigm-tk-canvas-card" data-panel="canvas">
+            <div id="pyigm-panel-canvas" class="pyigm-tk-canvas-card" role="tabpanel" aria-labelledby="pyigm-tab-cddf" data-panel="canvas">
               <div class="pyigm-tk-canvas-title" data-slot="canvas-title">H I Column Density Distribution Function f(N_HI, X)</div>
               <div class="pyigm-tk-canvas-wrap">
-                <canvas class="pyigm-tk-canvas" data-slot="canvas"></canvas>
+                <div class="pyigm-tk-loading" data-slot="loading" hidden></div>
+                <canvas role="img" class="pyigm-tk-canvas" data-slot="canvas" data-cursor="crosshair" aria-label="Pyigm diagnostic plot"></canvas>
               </div>
             </div>
 
-            <div class="pyigm-tk-canvas-card" data-panel="export" style="display:none">
+            <div id="pyigm-panel-export" class="pyigm-tk-canvas-card" role="tabpanel" aria-labelledby="pyigm-tab-export" data-panel="export" style="display:none">
               <div class="pyigm-tk-canvas-title">Canonical Python Script (run_pyigm.py)</div>
               <pre class="pyigm-tk-code" data-slot="py-code"></pre>
               <div class="pyigm-tk-canvas-title">BibTeX Citations</div>
@@ -737,6 +913,18 @@ export class PyigmToolkitModal {
         this.exportJson();
       } else if (action === 'export-py') {
         this.exportPython();
+      } else if (action === 'install-env') {
+        void this.installManagedEnv();
+      } else if (action === 'run-upstream') {
+        void this.runUpstreamModel();
+      } else if (action === 'upload-file') {
+        this.overlay.querySelector<HTMLInputElement>('[data-input="upload-file"]')?.click();
+      } else if (action === 'clear-upload') {
+        this.uploadedDataset = null;
+        this.syncUploadUi();
+        if (this.activeTab !== 'export') {
+          this.renderCanvas();
+        }
       }
     });
 
@@ -744,14 +932,21 @@ export class PyigmToolkitModal {
       const el = e.target as HTMLInputElement | HTMLSelectElement | null;
       if (!el?.dataset.input) return;
       const key = el.dataset.input;
+      if (key === 'upload-file' && el instanceof HTMLInputElement) {
+        const file = el.files?.[0];
+        if (file) void this.handleUploadedFile(file);
+        el.value = '';
+        return;
+      }
       if (key === 'preset_id') {
         const preset = PRESET_CONFIGS[el.value];
         if (preset) {
-          this.req = { ...this.req, ...preset };
+          this.req = { ...defaultPyigmRequest(), ...preset };
           this.syncControlsFromRequest();
         }
       } else if (key === 'cddf_model') {
         this.req.cddf_model = el.value as PyigmCddfModel;
+        this.syncControlsFromRequest();
       } else if (key === 'galaxy_population') {
         this.req.galaxy_population = el.value as PyigmGalaxyPopulation;
       } else {
@@ -816,6 +1011,14 @@ export class PyigmToolkitModal {
     setVal('log_nhi_threshold', this.req.log_nhi_threshold);
     setVal('r_vir_kpc', this.req.r_vir_kpc);
     setVal('log_mstar', this.req.log_mstar);
+    const gammaInput = this.overlay.querySelector<HTMLInputElement>('[data-input="gamma_z"]');
+    if (gammaInput) {
+      gammaInput.disabled = this.req.cddf_model === 'inoue2014';
+      gammaInput.dataset.tooltip =
+        this.req.cddf_model === 'inoue2014'
+          ? 'Inoue+14 uses fixed literature redshift-evolution laws (Inoue et al. 2014 Table 1)'
+          : '';
+    }
     this.syncValueLabels();
   }
 
@@ -825,7 +1028,10 @@ export class PyigmToolkitModal {
       if (el) el.textContent = text;
     };
     setText('redshift', this.req.redshift.toFixed(2));
-    setText('gamma_z', this.req.gamma_z.toFixed(2));
+    setText(
+      'gamma_z',
+      this.req.cddf_model === 'inoue2014' ? 'fixed (Inoue+14)' : this.req.gamma_z.toFixed(2),
+    );
     setText('dpl_log_n_star', this.req.dpl_log_n_star.toFixed(2));
     setText('dpl_betas', `${this.req.dpl_beta_1.toFixed(2)} / ${this.req.dpl_beta_2.toFixed(2)}`);
     setText('log_nhi_threshold', this.req.log_nhi_threshold.toFixed(2));
@@ -833,11 +1039,18 @@ export class PyigmToolkitModal {
     setText('log_mstar', this.req.log_mstar.toFixed(2));
   }
 
+  private syncTablistState(): void {
+    const tabs = Array.from(this.overlay.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
+    const canvasPanel = this.overlay.querySelector<HTMLElement>('[data-panel="canvas"]');
+    if (canvasPanel && this.activeTab !== 'export') {
+      canvasPanel.setAttribute('aria-labelledby', `pyigm-tab-${this.activeTab}`);
+    }
+  }
+
   private switchTab(tab: PyigmTab): void {
     this.activeTab = tab;
-    this.overlay.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.tab === tab ? 'true' : 'false');
-    });
+    this.syncTablistState();
     const canvasPanel = this.overlay.querySelector<HTMLElement>('[data-panel="canvas"]');
     const exportPanel = this.overlay.querySelector<HTMLElement>('[data-panel="export"]');
     if (canvasPanel && exportPanel) {
@@ -850,10 +1063,31 @@ export class PyigmToolkitModal {
   }
 
   private abortPendingRequests(): void {
+    this.setColdLoadingVisible(false);
     this.statusAbort?.abort();
     this.statusAbort = null;
     this.runAbort?.abort();
     this.runAbort = null;
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
+  }
+
+  private setColdLoadingVisible(visible: boolean): void {
+    const el = this.overlay?.querySelector<HTMLElement>('[data-slot="loading"]');
+    if (!el) return;
+    if (visible) {
+      el.innerHTML = renderSkeletonCardStack({
+        label: 'Computing pyigm H I CDDF, cosmic incidence, and CGM profiles',
+        cards: [
+          { titleWidth: 48, lineWidths: [92, 84, 72] },
+          { titleWidth: 36, lineWidths: [78, 62], compact: true },
+        ],
+      });
+      el.hidden = false;
+    } else {
+      el.hidden = true;
+      el.innerHTML = '';
+    }
   }
 
   public open(): void {
@@ -870,12 +1104,13 @@ export class PyigmToolkitModal {
     void this.runCalculation();
     const closeBtn = this.overlay.querySelector<HTMLElement>('[data-action="close"]');
     closeBtn?.focus();
-      this._bindRovingTablists();
+    this.syncTablistState();
+    this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.overlay.classList.remove('open');
@@ -910,29 +1145,244 @@ export class PyigmToolkitModal {
       });
       if (!resp.ok || gen !== this.statusRequestGen) return;
       const st = (await resp.json()) as PyigmBridgeStatus;
-      const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
-      if (badge) {
-        if (st.python_bridge_available && st.pyigm_version) {
-          badge.classList.add('bridge-ready');
-          setDetectedOnlyBadge(badge, `pyigm ${st.pyigm_version}`);
-        } else {
-          badge.classList.remove('bridge-ready');
-          const pyTag = st.python_version ? ` (Python ${st.python_version})` : '';
-          badge.textContent = `Native Rust Engine${pyTag}`;
-          badge.dataset.tooltip = st.status_summary;
-        }
-      }
+      this.bridgeStatus = st;
+      this.renderBridgeBadge();
     } catch {
       // Aborted or offline
     }
   }
 
+  private currentProvenance() {
+    return formatEngineProvenance({
+      toolkitName: 'pyigm',
+      packageLabel: 'pyigm',
+      envGroup: this.bridgeStatus?.env_group ?? 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.bridgeStatus?.python_bridge_available),
+      upstreamVersion: this.upstreamResult?.version ?? this.bridgeStatus?.pyigm_version ?? null,
+    });
+  }
+
+  private renderBridgeBadge(): void {
+    const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
+    const installBtn = this.overlay.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const upstreamBtn = this.overlay.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    const prov = this.currentProvenance();
+    if (badge) {
+      badge.classList.toggle('bridge-ready', prov.isUpstream || prov.upstreamInstalled);
+      badge.textContent = prov.badgeText;
+      badge.dataset.tooltip = prov.tooltip;
+    }
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      this.setError('');
+      if (this.activeTab !== 'export') {
+        this.renderCanvas();
+      }
+    } catch (err) {
+      this.setError(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const slot = this.overlay.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clr = this.overlay.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (slot) slot.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.overlay.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
+    if (btn) btn.disabled = true;
+    const envGroup = this.bridgeStatus?.env_group ?? 'cgm';
+    const res = await triggerToolkitEnvInstall({
+      envGroup,
+      onProgress: (txt) => {
+        if (badge) badge.textContent = `Installing ${envGroup}: ${txt.slice(0, 48)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.setError('');
+      await this.fetchBridgeStatus();
+    } else {
+      this.setError(`Managed env install failed: ${res.error ?? 'Unknown error'}`);
+      this.renderBridgeBadge();
+    }
+  }
+
+  /**
+   * Return the active result payload to display and export: when upstream pyigm
+   * has succeeded for the current parameters, merge upstream summary and curves
+   * so KPIs, canvas plots, and CSV exports honestly match the Upstream badge.
+   */
+  private activeResult(): PyigmToolkitResult | null {
+    if (this.activeEngineMode === 'upstream' && this.upstreamResult?.ok) {
+      const up = this.upstreamResult;
+      const base = this.result;
+      const baseSummary: PyigmSummary = base?.summary ?? {
+        redshift: this.req.redshift,
+        dx_dz: Number.NaN,
+        l_z_plls: Number.NaN,
+        l_z_lls: Number.NaN,
+        l_z_dla: Number.NaN,
+        l_x_lls: Number.NaN,
+        l_x_dla: Number.NaN,
+        omega_hi_1e3: Number.NaN,
+        lambda_mfp_w14_pmpc: Number.NaN,
+        lambda_mfp_cddf_pmpc: Number.NaN,
+        cgm_fc_at_0p5_rvir: Number.NaN,
+        cgm_fc_at_1p0_rvir: Number.NaN,
+        cgm_r50_rvir: Number.NaN,
+        log_f_nx_at_lls: Number.NaN,
+        log_f_nx_at_dla: Number.NaN,
+      };
+      const us = up.summary ?? {};
+      const pick = (key: keyof PyigmSummary, fallback: number): number => {
+        const v = us[key];
+        return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+      };
+      const dxDz = pick('dx_dz', baseSummary.dx_dz);
+      const summary: PyigmSummary = {
+        redshift: pick('redshift', baseSummary.redshift),
+        dx_dz: dxDz,
+        l_z_plls: pick('l_z_plls', baseSummary.l_z_plls),
+        l_z_lls: pick('l_z_lls', baseSummary.l_z_lls),
+        l_z_dla: pick('l_z_dla', baseSummary.l_z_dla),
+        l_x_lls: pick('l_x_lls', baseSummary.l_x_lls),
+        l_x_dla: pick('l_x_dla', baseSummary.l_x_dla),
+        omega_hi_1e3: pick('omega_hi_1e3', baseSummary.omega_hi_1e3),
+        lambda_mfp_w14_pmpc: pick('lambda_mfp_w14_pmpc', baseSummary.lambda_mfp_w14_pmpc),
+        lambda_mfp_cddf_pmpc: pick('lambda_mfp_cddf_pmpc', baseSummary.lambda_mfp_cddf_pmpc),
+        cgm_fc_at_0p5_rvir: pick('cgm_fc_at_0p5_rvir', baseSummary.cgm_fc_at_0p5_rvir),
+        cgm_fc_at_1p0_rvir: pick('cgm_fc_at_1p0_rvir', baseSummary.cgm_fc_at_1p0_rvir),
+        cgm_r50_rvir: pick('cgm_r50_rvir', baseSummary.cgm_r50_rvir),
+        log_f_nx_at_lls: pick(
+          'log_f_nx_at_lls',
+          typeof us.log_f_nx_at_17p2 === 'number' ? us.log_f_nx_at_17p2 : baseSummary.log_f_nx_at_lls,
+        ),
+        log_f_nx_at_dla: pick(
+          'log_f_nx_at_dla',
+          typeof us.log_f_nx_at_20p3 === 'number' ? us.log_f_nx_at_20p3 : baseSummary.log_f_nx_at_dla,
+        ),
+      };
+      const cddf_curve: PyigmCddfPoint[] =
+        Array.isArray(up.cddf_curve) && up.cddf_curve.length >= 2
+          ? up.cddf_curve
+          : Array.isArray(up.cddf_sample) && up.cddf_sample.length >= 2
+            ? up.cddf_sample.map((pt) => ({
+                log_nhi: pt.log_nhi,
+                log_f_nx: pt.log_f_nx,
+                log_f_nz: Number.isFinite(dxDz) && dxDz > 0 ? pt.log_f_nx + Math.log10(dxDz) : pt.log_f_nx,
+                log_n_f_nx: pt.log_nhi + pt.log_f_nx,
+                regime:
+                  pt.log_nhi < 16.2
+                    ? 'ly_alpha_forest'
+                    : pt.log_nhi < 17.2
+                      ? 'plls'
+                      : pt.log_nhi < 20.3
+                        ? 'lls'
+                        : 'dla',
+              }))
+            : (base?.cddf_curve ?? []);
+      return {
+        preset_id: base?.preset_id ?? this.req.preset_id,
+        cddf_model: up.cddf_model ?? base?.cddf_model ?? this.req.cddf_model,
+        engine_used: `upstream_pyigm (${up.version ?? 'installed'})`,
+        summary,
+        cddf_curve,
+        incidence_curve:
+          Array.isArray(up.incidence_curve) && up.incidence_curve.length >= 2
+            ? up.incidence_curve
+            : (base?.incidence_curve ?? []),
+        cgm_profile:
+          Array.isArray(up.cgm_profile) && up.cgm_profile.length >= 2
+            ? up.cgm_profile
+            : (base?.cgm_profile ?? []),
+        presets: base?.presets ?? [],
+        run_pyigm_py: base?.run_pyigm_py ?? '',
+        bibtex: base?.bibtex ?? '',
+      };
+    }
+    return this.result;
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    this.upstreamAbort?.abort();
+    const ctrl = new AbortController();
+    this.upstreamAbort = ctrl;
+    const gen = ++this.upstreamRequestGen;
+    this.setError('');
+    const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
+    if (badge) badge.textContent = 'Running upstream pyigm...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/pyigm/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...this.req,
+          uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+        }),
+        signal: ctrl.signal,
+      });
+      if (gen !== this.upstreamRequestGen) return;
+      const data = (await resp.json()) as PyigmUpstreamResult;
+      if (gen !== this.upstreamRequestGen) return;
+      if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+        this.upstreamResult = data;
+        this.activeEngineMode = 'upstream';
+        this.renderBridgeBadge();
+        this.renderSummary();
+        if (this.activeTab !== 'export') {
+          this.renderCanvas();
+        }
+      } else {
+        this.upstreamResult = null;
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeBadge();
+        this.renderSummary();
+        this.setError(data.error ?? 'Upstream pyigm is not installed; Analytical Preview active');
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError' || gen !== this.upstreamRequestGen) {
+        return;
+      }
+      this.upstreamResult = null;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
+      this.renderSummary();
+      this.setError(err instanceof Error ? err.message : 'Upstream pyigm request failed');
+    }
+  }
+
   private async runCalculation(): Promise<void> {
     this.runAbort?.abort();
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
+    this.upstreamRequestGen++;
     const ctrl = new AbortController();
     this.runAbort = ctrl;
     const gen = ++this.runRequestGen;
     this.setError('');
+    if (!this.result) {
+      this.setColdLoadingVisible(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pyigm/run`, {
@@ -943,6 +1393,7 @@ export class PyigmToolkitModal {
       });
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
+        this.setColdLoadingVisible(false);
         const err = (await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }))) as {
           error?: string;
         };
@@ -950,12 +1401,19 @@ export class PyigmToolkitModal {
         return;
       }
       this.result = (await resp.json()) as PyigmToolkitResult;
+      if (gen !== this.runRequestGen) return;
+      this.setColdLoadingVisible(false);
+      this.upstreamResult = null;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
       this.renderSummary();
       this.renderExportPanels();
       if (this.activeTab !== 'export') {
         this.renderCanvas();
       }
     } catch (err) {
+      if (gen !== this.runRequestGen) return;
+      this.setColdLoadingVisible(false);
       if ((err as { name?: string })?.name === 'AbortError') return;
       this.setError(err instanceof Error ? err.message : 'Failed to run pyigm model');
     }
@@ -969,8 +1427,9 @@ export class PyigmToolkitModal {
   }
 
   private renderSummary(): void {
-    if (!this.result) return;
-    const s = this.result.summary;
+    const active = this.activeResult();
+    if (!active) return;
+    const s = active.summary;
     const setKpi = (key: string, text: string) => {
       const el = this.overlay.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
       if (el) el.textContent = text;
@@ -995,10 +1454,42 @@ export class PyigmToolkitModal {
     return document.documentElement.getAttribute('data-theme') === 'light';
   }
 
+  private extractUploadedNumeric(
+    row: Record<string, unknown>,
+    keys: readonly string[],
+  ): number | null {
+    for (const k of keys) {
+      const raw = row[k];
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+    }
+    return null;
+  }
+
+  private drawUserMarker(
+    ctx: CanvasRenderingContext2D,
+    px: number,
+    py: number,
+    light: boolean,
+  ): void {
+    ctx.save();
+    ctx.fillStyle = light ? '#e11d48' : '#fb7185';
+    ctx.strokeStyle = light ? '#ffffff' : '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
   private renderCanvas(): void {
     const canvas = this.overlay.querySelector<HTMLCanvasElement>('[data-slot="canvas"]');
     const titleEl = this.overlay.querySelector<HTMLElement>('[data-slot="canvas-title"]');
-    if (!canvas || !this.result) return;
+    if (!canvas || !this.activeResult()) return;
     const setup = prepareHiDpiCanvas(canvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1040,7 +1531,7 @@ export class PyigmToolkitModal {
     axis: string,
     text: string,
   ): void {
-    const pts = this.result?.cddf_curve ?? [];
+    const pts = this.activeResult()?.cddf_curve ?? [];
     if (pts.length < 2) return;
     const pad = { l: 64, r: 24, t: 24, b: 48 };
     const pw = w - pad.l - pad.r;
@@ -1123,6 +1614,41 @@ export class PyigmToolkitModal {
       ctx.restore();
     }
 
+    // Overlay uploaded user CDDF / absorber observations if loaded
+    const uploadedRows = this.uploadedDataset?.rows ?? [];
+    if (uploadedRows.length > 0) {
+      let plotted = 0;
+      for (const row of uploadedRows.slice(0, 250)) {
+        let logNhi = this.extractUploadedNumeric(row, ['log_nhi', 'logN', 'log_N', 'log_N_HI', 'NHI', 'nhi']);
+        if (logNhi === null) continue;
+        if (logNhi > 30) logNhi = Math.log10(logNhi);
+        const logF = this.extractUploadedNumeric(row, ['log_f_nx', 'log_f', 'log_fN']);
+        if (logNhi < xMin || logNhi > xMax) continue;
+        const px = sx(logNhi);
+        if (logF !== null && logF >= yMin && logF <= yMax) {
+          this.drawUserMarker(ctx, px, sy(logF), light);
+          plotted++;
+        } else {
+          // Absorber-only catalog row (no f(N)): mark along top margin as vertical tick
+          ctx.save();
+          ctx.strokeStyle = light ? '#e11d48' : '#fb7185';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(px, pad.t + 18);
+          ctx.lineTo(px, pad.t + 28);
+          ctx.stroke();
+          ctx.restore();
+          plotted++;
+        }
+      }
+      if (plotted > 0) {
+        ctx.fillStyle = light ? '#e11d48' : '#fb7185';
+        ctx.textAlign = 'right';
+        ctx.font = `11px ${UI_SANS}`;
+        ctx.fillText(`User data (N=${plotted})`, w - pad.r - 6, pad.t + 14);
+      }
+    }
+
     ctx.fillStyle = text;
     ctx.textAlign = 'center';
     ctx.font = `12px ${UI_SANS}`;
@@ -1143,28 +1669,41 @@ export class PyigmToolkitModal {
     axis: string,
     text: string,
   ): void {
-    const pts = this.result?.incidence_curve ?? [];
+    const pts = this.activeResult()?.incidence_curve ?? [];
     if (pts.length < 2) return;
     const gap = 22;
     const panelW = (w - gap) / 2;
+    const uploadedRows = this.uploadedDataset?.rows ?? [];
     const drawSub = (
       xOff: number,
       title: string,
       yLabel: string,
       series: Array<{ label: string; color: string; vals: number[] }>,
       logY: boolean,
+      overlayKeys: readonly string[],
     ) => {
       const pad = { l: 56, r: 16, t: 28, b: 44 };
       const pw = panelW - pad.l - pad.r;
       const ph = h - pad.t - pad.b;
       const zMin = pts[0].z;
       const zMax = pts[pts.length - 1].z;
-      const allY = series.flatMap((s) => s.vals.map((v) => (logY ? Math.log10(Math.max(1e-4, v)) : v)));
-      const yMin = Math.min(...allY) - 0.15;
-      const yMax = Math.max(...allY) + 0.2;
+      const rawVals = series.flatMap((s) => s.vals);
+      let yMin: number;
+      let yMax: number;
+      let floorVal = 1e-12;
+      if (logY) {
+        const bounds = computePyigmLogYBounds(rawVals);
+        yMin = bounds.yMin;
+        yMax = bounds.yMax;
+        floorVal = bounds.floorVal;
+      } else {
+        const finite = rawVals.filter((v) => Number.isFinite(v));
+        yMin = (finite.length ? Math.min(...finite) : 0) - 0.15;
+        yMax = (finite.length ? Math.max(...finite) : 1) + 0.2;
+      }
       const sx = (z: number) => xOff + pad.l + ((z - zMin) / Math.max(1e-6, zMax - zMin)) * pw;
       const sy = (v: number) => {
-        const vv = logY ? Math.log10(Math.max(1e-4, v)) : v;
+        const vv = logY ? Math.log10(Math.max(floorVal, v)) : v;
         return pad.t + (1 - (vv - yMin) / Math.max(1e-6, yMax - yMin)) * ph;
       };
 
@@ -1226,6 +1765,25 @@ export class PyigmToolkitModal {
         ctx.restore();
       }
 
+      // Overlay uploaded user redshift-evolution points if present
+      if (uploadedRows.length > 0) {
+        let plotted = 0;
+        for (const row of uploadedRows.slice(0, 250)) {
+          const rz = this.extractUploadedNumeric(row, ['z', 'redshift', 'z_abs']);
+          const rv = this.extractUploadedNumeric(row, overlayKeys);
+          if (rz === null || rv === null || rz < zMin || rz > zMax) continue;
+          if (logY && rv <= 0) continue;
+          this.drawUserMarker(ctx, sx(rz), sy(rv), light);
+          plotted++;
+        }
+        if (plotted > 0) {
+          ctx.fillStyle = light ? '#e11d48' : '#fb7185';
+          ctx.textAlign = 'right';
+          ctx.font = `11px ${UI_SANS}`;
+          ctx.fillText(`User (N=${plotted})`, xOff + panelW - pad.r - 4, pad.t + 16);
+        }
+      }
+
       ctx.fillStyle = text;
       ctx.textAlign = 'center';
       ctx.font = `12px ${UI_SANS}`;
@@ -1248,6 +1806,7 @@ export class PyigmToolkitModal {
         { label: 'DLA (>= 20.3)', color: light ? '#7c3aed' : '#c084fc', vals: pts.map((p) => p.l_z_dla) },
       ],
       true,
+      ['l_z', 'l_z_lls', 'l_z_dla', 'l_z_plls'],
     );
 
     drawSub(
@@ -1259,6 +1818,7 @@ export class PyigmToolkitModal {
         { label: 'CDDF-integrated', color: light ? '#0284c7' : '#38bdf8', vals: pts.map((p) => p.lambda_mfp_cddf_pmpc) },
       ],
       true,
+      ['lambda_mfp', 'lambda_mfp_pmpc', 'lambda_mfp_w14_pmpc', 'lambda_mfp_cddf_pmpc'],
     );
   }
 
@@ -1271,10 +1831,11 @@ export class PyigmToolkitModal {
     axis: string,
     text: string,
   ): void {
-    const pts = this.result?.cgm_profile ?? [];
+    const pts = this.activeResult()?.cgm_profile ?? [];
     if (pts.length < 2) return;
     const gap = 22;
     const panelW = (w - gap) / 2;
+    const uploadedRows = this.uploadedDataset?.rows ?? [];
 
     // Left: covering fraction f_c(R/R_vir)
     {
@@ -1335,6 +1896,28 @@ export class PyigmToolkitModal {
         else ctx.lineTo(px, py);
       });
       ctx.stroke();
+
+      // Overlay uploaded covering fraction points if present
+      if (uploadedRows.length > 0) {
+        let plotted = 0;
+        for (const row of uploadedRows.slice(0, 250)) {
+          let rOver = this.extractUploadedNumeric(row, ['r_over_rvir', 'rho_over_rvir', 'impact_rvir']);
+          if (rOver === null) {
+            const rkpc = this.extractUploadedNumeric(row, ['r_kpc', 'rho_kpc', 'impact_kpc']);
+            if (rkpc !== null && this.req.r_vir_kpc > 0) rOver = rkpc / this.req.r_vir_kpc;
+          }
+          const fc = this.extractUploadedNumeric(row, ['covering_fraction', 'f_c', 'fc']);
+          if (rOver === null || fc === null || rOver < 0 || rOver > 2.0 || fc < 0 || fc > 1.0) continue;
+          this.drawUserMarker(ctx, sx(rOver), sy(fc), light);
+          plotted++;
+        }
+        if (plotted > 0) {
+          ctx.fillStyle = light ? '#e11d48' : '#fb7185';
+          ctx.textAlign = 'right';
+          ctx.font = `11px ${UI_SANS}`;
+          ctx.fillText(`User (N=${plotted})`, panelW - pad.r - 4, pad.t + 14);
+        }
+      }
 
       ctx.fillStyle = text;
       ctx.textAlign = 'center';
@@ -1422,6 +2005,30 @@ export class PyigmToolkitModal {
       ctx.stroke();
       ctx.restore();
 
+      // Overlay uploaded radial log N_HI measurements if present
+      if (uploadedRows.length > 0) {
+        let plotted = 0;
+        for (const row of uploadedRows.slice(0, 250)) {
+          let rOver = this.extractUploadedNumeric(row, ['r_over_rvir', 'rho_over_rvir', 'impact_rvir']);
+          if (rOver === null) {
+            const rkpc = this.extractUploadedNumeric(row, ['r_kpc', 'rho_kpc', 'impact_kpc']);
+            if (rkpc !== null && this.req.r_vir_kpc > 0) rOver = rkpc / this.req.r_vir_kpc;
+          }
+          let logNhi = this.extractUploadedNumeric(row, ['log_nhi', 'logN', 'log_N', 'log_N_HI', 'NHI', 'nhi']);
+          if (logNhi !== null && logNhi > 30) logNhi = Math.log10(logNhi);
+          if (rOver === null || logNhi === null || rOver < 0 || rOver > 2.0) continue;
+          if (logNhi < yMin || logNhi > yMax) continue;
+          this.drawUserMarker(ctx, sx(rOver), sy(logNhi), light);
+          plotted++;
+        }
+        if (plotted > 0) {
+          ctx.fillStyle = light ? '#e11d48' : '#fb7185';
+          ctx.textAlign = 'right';
+          ctx.font = `11px ${UI_SANS}`;
+          ctx.fillText(`User (N=${plotted})`, xOff + panelW - pad.r - 4, pad.t + 14);
+        }
+      }
+
       ctx.fillStyle = text;
       ctx.textAlign = 'center';
       ctx.font = `12px ${UI_SANS}`;
@@ -1436,33 +2043,34 @@ export class PyigmToolkitModal {
   }
 
   private exportCsv(): void {
-    if (!this.result) return;
-    const rows = [
-      'table,x,y1,y2,y3,label',
-      ...this.result.cddf_curve.map(
-        (p) =>
-          `cddf,${p.log_nhi.toFixed(4)},${p.log_f_nx.toFixed(5)},${p.log_f_nz.toFixed(5)},${p.log_n_f_nx.toFixed(5)},${escapeHtml(p.regime)}`,
-      ),
-      ...this.result.incidence_curve.map(
-        (p) =>
-          `incidence,${p.z.toFixed(4)},${p.l_z_lls.toFixed(5)},${p.l_z_dla.toFixed(5)},${p.lambda_mfp_w14_pmpc.toFixed(3)},z_evolution`,
-      ),
-      ...this.result.cgm_profile.map(
-        (p) =>
-          `cgm,${p.r_over_rvir.toFixed(4)},${p.covering_fraction.toFixed(5)},${p.log_nhi_median.toFixed(4)},${p.r_kpc.toFixed(2)},cgm_profile`,
-      ),
-    ];
+    const active = this.activeResult();
+    if (!active) return;
+    const csv = buildPyigmCsv(active, this.currentProvenance().mode);
     triggerBlobDownload(
-      new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' }),
+      new Blob([csv], { type: 'text/csv;charset=utf-8' }),
       `halosight_pyigm_${this.req.preset_id}.csv`,
     );
   }
 
   private exportJson(): void {
     if (!this.result) return;
-    triggerBlobDownload(
-      new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+    const prov = this.currentProvenance();
+    exportToolkitJson(
       `halosight_pyigm_${this.req.preset_id}.json`,
+      {
+        toolkit: 'pyigm',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: this.bridgeStatus?.env_group ?? 'cgm',
+        upstream_version: this.upstreamResult?.version ?? this.bridgeStatus?.pyigm_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.req,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
     );
   }
 

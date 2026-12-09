@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Build the hosted CGS1 gas-cell bundle of a catalog object from its real cutout.
+
+`POST /api/hosted/raycast` casts custom sightlines on `<hf_base_url>/gas.cgs1`. This script makes
+that file from the object's cutout with `hdf5_mmap_bridge.py`, then puts the cells in the frame of
+the object's hosted viz pack (`manifest_v2.json`: d = R (x_box - center)), because the 3D picker
+sends ray endpoints in that frame. The bridge's own disk axis (inner-gas angular momentum) differs
+from the viz pack's, so without this step a drawn ray would cross different gas.
+
+    python scripts/build_hosted_cells.py CUTOUT.hdf5 MANIFEST_V2.json OUT/gas.cgs1
+
+The cutout must carry GFM_Metals (per-cell C/N/O/Ne/Mg/Si/Fe and X_H), so the hosted ray uses
+tracked abundances, not solar ratios times Z.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+BRIDGE = Path(__file__).resolve().parent / "hdf5_mmap_bridge.py"
+CENTER_TOL_KPC = 0.01
+VECTOR_KEYS = (("x_kpc", "y_kpc", "z_kpc"), ("vx_kms", "vy_kms", "vz_kms"), ("bx_ug", "by_ug", "bz_ug"))
+
+
+def load_bridge():
+    spec = importlib.util.spec_from_file_location("hdf5_mmap_bridge", BRIDGE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def to_viz_frame(
+    meta: dict,
+    arrays: dict,
+    rows,
+    center,
+    r200c_kpc: float,
+    half_kpc: float,
+    stars: dict | None = None,
+    subhalo_vel_kms=None,
+) -> None:
+    """Rotate bridge-frame cells (and stars, black holes, B field) into the viz frame `rows` in place.
+
+    `rvir_kpc` becomes the catalog R200c (default ray length) and `box_size_kpc` the viz pack's L0
+    width 2 * half_kpc (`impact_b` is a fraction of half of it), replacing the bridge's estimates.
+
+    With `subhalo_vel_kms` (box frame) velocities become R (v_box - SubhaloVel), the convention of the
+    library spectra; the bridge itself subtracts its own inner-gas systemic velocity."""
+    rows = np.asarray(rows, dtype=np.float64)
+    if not np.allclose(rows @ rows.T, np.eye(3), atol=1e-6):
+        raise ValueError("viz frame rows are not orthonormal")
+    off = np.asarray(meta["center_kpc"], dtype=np.float64) - np.asarray(center, dtype=np.float64)
+    if np.linalg.norm(off) > CENTER_TOL_KPC:
+        raise ValueError(f"bridge centre differs from the viz centre by {off} kpc")
+    voff = np.zeros(3)
+    if subhalo_vel_kms is not None:
+        # v_local = B (v_box - v_sys) so R (v_box - SubhaloVel) = R B^T v_local + R (v_sys - SubhaloVel).
+        voff = rows @ (np.asarray(meta["v_sys_box_kms"], dtype=np.float64) - np.asarray(subhalo_vel_kms, dtype=np.float64))
+    # Bridge cells are local = B (x_box - c); viz wants R (x_box - c) = R B^T local.
+    m = rows @ np.asarray(meta["file_to_local_basis"], dtype=np.float64).T
+    # The bridge rotated gas, B field, stars and black holes alike; all must move together.
+    for block in (arrays, stars, arrays.get("_black_holes")):
+        if block is None:
+            continue
+        for keys in VECTOR_KEYS:
+            if keys[0] not in block:
+                continue
+            v = np.stack([np.asarray(block[k], dtype=np.float64) for k in keys], axis=1) @ m.T
+            if keys[0] == "vx_kms":
+                v = v + voff
+            for i, k in enumerate(keys):
+                block[k] = np.ascontiguousarray(v[:, i], dtype="<f4")
+    meta["file_to_local_basis"] = tuple(tuple(float(x) for x in r) for r in rows)
+    meta["rvir_kpc"] = float(r200c_kpc)
+    meta["box_size_kpc"] = 2.0 * float(half_kpc)
+
+
+def frame_from_galaxy(gal: dict, half_kpc: float = 400.0) -> dict:
+    """The viz frame of a `galaxy.json`: rows (xhat, yhat, Lhat), centre, R200c, SubhaloVel."""
+    return {
+        "rows": [gal["xhat"], gal["yhat"], gal["Lhat"]],
+        "center": gal["center_kpc"],
+        "r200c": gal["R200c_kpc"],
+        "half_kpc": half_kpc,
+        "subhalo_vel": gal.get("SubhaloVel_kms"),
+    }
+
+
+def build_gas_only(cutout: str, galaxy_json: str, out: str, half_kpc: float = 400.0) -> dict:
+    """Gas-only bundle in the frame of `galaxy.json` (cells centred on center_kpc, rotated by
+    [xhat; yhat; Lhat], velocities relative to SubhaloVel). Stars and black holes are dropped:
+    rays never read them."""
+    br = load_bridge()
+    meta, arrays, _stars, stats = br.load_parttype0_multifile(cutout)
+    missing = [k for k in (*br.CGS1_ELEMENT_KEYS, "elem_h_frac") if k not in arrays]
+    if missing:
+        raise ValueError(f"{cutout} lacks GFM_Metals-derived blocks {missing}; refusing a solar-scaled bundle")
+    arrays.pop("_black_holes", None)
+    fr = frame_from_galaxy(json.loads(Path(galaxy_json).read_text()), half_kpc)
+    if fr["subhalo_vel"] is None:
+        raise ValueError(f"{galaxy_json} has no SubhaloVel_kms")
+    to_viz_frame(meta, arrays, fr["rows"], fr["center"], fr["r200c"], half_kpc, subhalo_vel_kms=fr["subhalo_vel"])
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "wb") as f:
+        br.write_cgs1(f, meta, arrays, None)
+    return {
+        "cells": int(meta["num_cells"]),
+        "v_sys_box_kms": meta["v_sys_box_kms"],
+        "rvir_kpc": meta["rvir_kpc"],
+        "box_size_kpc": meta["box_size_kpc"],
+    }
+
+
+def build(cutout: str, manifest: str, out: str) -> dict:
+    br = load_bridge()
+    meta, arrays, stars, stats = br.load_parttype0_multifile(cutout)
+    missing = [k for k in (*br.CGS1_ELEMENT_KEYS, "elem_h_frac") if k not in arrays]
+    if missing:
+        raise ValueError(f"{cutout} lacks GFM_Metals-derived blocks {missing}; refusing a solar-scaled bundle")
+    man = json.loads(Path(manifest).read_text())
+    gal = man["galaxy"]
+    to_viz_frame(
+        meta,
+        arrays,
+        man["frame"]["rows"],
+        gal["center_kpc"],
+        gal["R200c_kpc"],
+        man["levels"]["L0"]["half_kpc"],
+        stars=stars,
+    )
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "wb") as f:
+        br.write_cgs1(f, meta, arrays, stars)
+    return {
+        "cells": int(meta["num_cells"]),
+        "has_sfr": "sfr_msun_yr" in arrays,
+        "rvir_kpc": meta["rvir_kpc"],
+        "box_size_kpc": meta["box_size_kpc"],
+        "bridge_stats": stats,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("cutout")
+    ap.add_argument("manifest", help="the object's viz-pack manifest_v2.json (frame + R200c)")
+    ap.add_argument("out")
+    args = ap.parse_args()
+    print(json.dumps(build(args.cutout, args.manifest, args.out)), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

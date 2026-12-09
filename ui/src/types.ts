@@ -114,6 +114,8 @@ export interface CosmicObject {
   cells: number;
   isNativeBenchmark?: boolean;
   hdf5Path?: string;
+  /** Bridge reader string when opened via an external reader (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
+  reader?: string;
   /** Hosted catalog & spectra base URL (HF repo or local `/portals/{scale}/data/`). */
   baseUrl?: string;
   /** Hosted 5-level 256^3 3D cube base URL (always ends in `/`). */
@@ -222,6 +224,10 @@ export interface IonSpectrum {
   logNTotal: number;
   ewMilliA: number;
   components: VoigtComponent[];
+  /** 1 sigma per pixel that `noisy` was drawn with (the automatic Voigt fit uses it). */
+  fluxErr?: Float32Array;
+  /** Atomic data the spectrum was synthesized with, when it differs from the app table. */
+  atom?: { lam0_A: number; f: number; gamma_s: number };
 }
 
 export interface RayGeometry {
@@ -240,6 +246,8 @@ export interface SpectraControls {
   showIntrinsic: boolean;
   showNoise: boolean;
   showVoigtFit: boolean;
+  /** Automatic Rust Voigt fit of the noisy spectrum ("Fitted components"). */
+  showFitComponents?: boolean;
   bandFilter: 'ALL' | SpectralBand;
 }
 
@@ -274,10 +282,10 @@ export interface LayerState {
   gas: boolean;
   stars: boolean;
   starMix: number;       // 0.0..1.0 Lupton starlight mix
-  starMu0: number;       // 17.0..26.0 mag/arcsec^2 Lupton asinh base
+  starMu0: number;       // 14.0..28.0 mag/arcsec^2 Lupton asinh base (STAR_MU0_RANGE)
   dust: boolean;
   dustLaw: DustLawId;    // SKIRT, Temet MW, Calzetti+00, CCM89, Pei+92
-  dustOpacity: number;   // 0.0..1.5
+  dustOpacity: number;   // 0.0..2.0 (DUST_OPACITY_RANGE)
   virialShell: boolean;
   sightline: boolean;
   boundingBox: boolean;
@@ -291,6 +299,7 @@ export interface TransferState {
   shade: number;         // 0.0..1.0 Blinn-Phong headlight shading
   gmax: number;          // 0.1..2.0 2D gradient normalizer (dex/voxel)
   colormap: ColormapId;
+  stretch?: 'log' | 'asinh' | 'linear' | 'sqrt';
   sliceEnabled: boolean;
   slicePos: number;      // -0.5..0.5
 }
@@ -313,8 +322,11 @@ export interface UpdateCheckResult {
   status: string;
 }
 
+export type CloudyModelId = 'c17-fg11' | 'c23-fg20';
+
 export interface VolumeCube {
   dim: number;
+  dims?: [number, number, number];
   data: Float32Array<ArrayBuffer>;
   field: string;
   center: [number, number, number];
@@ -328,6 +340,12 @@ export interface VolumeCube {
   isPhysicalEmission?: boolean;
   sbMin?: number;
   sbMax?: number;
+  /** CLOUDY ionization grid ID used to compute ion fields (`c17-fg11` or `c23-fg20`). */
+  ionizationModel?: string;
+  /** H I source (`snapshot_x_HI` or `cloudy_table`) reported by the server. */
+  hiSource?: string;
+  /** True when voxel values represent linear physical quantities (e.g. velocity in km/s) rather than log10. */
+  isLinear?: boolean;
 }
 
 export interface MultiLevelVolume {
@@ -348,12 +366,26 @@ export interface TelemetryState {
   lastError: string | null;
 }
 
+export interface LutOutOfRange {
+  z_clamped: boolean;
+  frac_path_z: number;
+  frac_path_nh_low: number;
+  frac_path_nh_high: number;
+  frac_path_t_low: number;
+  frac_path_t_high: number;
+  frac_path_z_met_low: number;
+  frac_path_z_met_high: number;
+  frac_path_any: number;
+}
+
 export interface SightlineProvenanceCapsule {
   cloudy_table: string;
   stars_source: 'parttype4' | 'gas-proxy' | string;
   eeos_applied: boolean;
   eeos_sightline_fraction: number;
   lut_clamped_fraction: number;
+  lut_z_clamped?: boolean;
+  lut_out_of_range?: LutOutOfRange;
   median_log_nh: number | null;
   median_log_nh_reason?: string | null;
   median_log_t: number | null;
@@ -371,7 +403,8 @@ export type SightlineAnomalyKind =
   | 'MultiphaseKinematicOffset'
   | 'HighVelocityCloud'
   | 'VoigtPoorFit'
-  | 'LutBoundaryClamped';
+  | 'LutBoundaryClamped'
+  | 'NonFiniteIonDensity';
 
 export interface SightlineAnomalyFlag {
   kind: SightlineAnomalyKind;
@@ -395,6 +428,7 @@ export interface StudioState {
   renderMode: RenderMode;
   activeField: FieldId;
   activeEmissionLine: EmissionLineId;
+  cloudyModel: CloudyModelId;
   layers: LayerState;
   transfer: TransferState;
   autoOrbit: boolean;

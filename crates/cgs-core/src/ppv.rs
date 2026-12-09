@@ -29,8 +29,8 @@ use crate::maps::{gas_bulk_velocity, resolve_half_extent_kpc};
 use crate::projections::{m4_kernel_weight, ProjectionCamera, MAX_KERNEL_RADIUS_PIX};
 use crate::snapshot::GasSnapshot;
 use crate::synthetic_ifu::{effective_resolving_power, SyntheticIfuInstrument, C_KMS};
-use crate::volume::VolumeField;
-use crate::xray::{cell_volume_kpc3, KPC_TO_CM};
+use crate::volume::{cell_volume_and_h_kpc, VolumeField};
+use crate::xray::KPC_TO_CM;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -113,6 +113,9 @@ pub struct PpvCube {
     /// True when sky East is the camera `right` (`right x up` points away from the observer).
     #[serde(skip)]
     pub east_is_right: bool,
+    /// Explicit warning when the embedded `z = 0` FG11 UVB emissivity table is evaluated at `z > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvb_warning: Option<String>,
     /// FITS order `ix + n * (iy + n * k)`, in [`PPV_BUNIT`]; `ix` along the camera `right`.
     #[serde(skip)]
     pub data: Vec<f64>,
@@ -241,14 +244,18 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
             let dx = snap.x_kpc[i] as f64 - center[0];
             let dy = snap.y_kpc[i] as f64 - center[1];
             let dz = snap.z_kpc[i] as f64 - center[2];
-            let h = snap.hsml_kpc[i] as f64;
+            let (vol, h_kpc) = cell_volume_and_h_kpc(
+                snap.mass_msun[i],
+                snap.nh_cm3[i],
+                snap.hsml_kpc[i],
+            );
             let d_los = dx * los[0] + dy * los[1] + dz * los[2];
-            if d_los.abs() - h.max(0.0) > half_depth {
+            if d_los.abs() - h_kpc > half_depth {
                 return g;
             }
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
-            let r_max = (2.0 * h.max(0.5 * pix))
+            let r_max = h_kpc
                 .max(1.35 * pix)
                 .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
             if u + r_max < -half || u - r_max > half || v + r_max < -half || v - r_max > half {
@@ -296,7 +303,7 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
             if w_sum <= 1e-18 {
                 return g;
             }
-            let num = eps * cell_volume_kpc3(snap, i) * inv_area;
+            let num = eps * vol * inv_area;
 
             // Line profile in optical velocity.
             let vel = [
@@ -380,12 +387,7 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
     let kpc_per_arcsec = crate::regions::wcs_kpc_per_arcsec_or_distance(z, PPV_LOCAL_DISTANCE_MPC);
     // East x North points away from the observer, i.e. along +los: East is +right when
     // right x up = +los (every right-handed camera), -right otherwise.
-    let cross = [
-        right[1] * up[2] - right[2] * up[1],
-        right[2] * up[0] - right[0] * up[2],
-        right[0] * up[1] - right[1] * up[0],
-    ];
-    let east_is_right = cross[0] * los[0] + cross[1] * los[1] + cross[2] * los[2] > 0.0;
+    let east_is_right = req.camera.east_is_right();
     Ok(PpvCube {
         snapshot_name: snap.meta.name.clone(),
         line_id: line.id.to_string(),
@@ -408,6 +410,7 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
         flux_in_window: if acc.total > 0.0 { acc.inside / acc.total } else { 1.0 },
         view: req.camera.view_label.to_string(),
         east_is_right,
+        uvb_warning: crate::emissivity::uvb_redshift_warning(z),
         data,
     })
 }
@@ -450,7 +453,7 @@ pub fn ppv_cube_fits(cube: &PpvCube) -> Result<Vec<u8>, String> {
             lsf,
             format!("Pixel {:.4} kpc, {distance}", cube.pixel_scale_kpc),
             "Axis 1 along camera right; sky position arbitrary (RA = Dec = 0)".to_string(),
-            "No intensity Doppler boosting; 2D map FITS use CDELT1 < 0".to_string(),
+            "No intensity Doppler boosting; sky parity matches 2D map FITS".to_string(),
             format!("Flux inside velocity window: {:.6}", cube.flux_in_window),
         ],
         history: vec![format!("HaloSight PPV: {} cells, view {}", cube.cells_used, cube.view)],
@@ -495,6 +498,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "ppv".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -508,6 +513,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: f(0, 0),
             y_kpc: f(1, 0),
@@ -618,7 +626,7 @@ mod tests {
                 let want = 10f64.powf(m as f64);
                 assert!(((sb - want) / want).abs() < 1e-5, "{view} pixel {p}: {sb} vs {want}");
             }
-            assert!(covered > 300, "{view}: {covered} covered pixels");
+            assert!(covered > 200, "{view}: {covered} covered pixels");
         }
     }
 
@@ -632,6 +640,7 @@ mod tests {
             0.0,
         );
         snap.mass_msun[1] *= 1e6;
+        snap.nh_cm3[1] *= 1e6;
         let mut req = request(&snap, "Ha_6563", 16);
         req.half_extent_kpc = 20.0;
         req.dv_kms = Some(15.0);

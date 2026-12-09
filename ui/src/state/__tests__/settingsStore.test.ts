@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   ACCENT_THEME_OPTIONS,
+  AI_MODEL_CAPABILITIES,
   AI_PROVIDER_DEFAULTS,
   AI_PROVIDER_ORDER,
   AI_TOOL_ORDER,
@@ -20,6 +21,7 @@ import {
   findBlockedAiTools,
   getAccentThemeOption,
   getAiKeyStorageMode,
+  getAiModelCapabilities,
   getAiProviderApiKey,
   getAiSessionApiKey,
   getBrandLogoOption,
@@ -104,9 +106,10 @@ function installFakeDom() {
   const fakeLogoImg = {
     dataset: {} as Record<string, string>,
     src: '/brand/halosight-solar-sapphire-64.png',
+    srcset: '/brand/halosight-solar-sapphire-64.png 1x, /brand/halosight-solar-sapphire.png 2x',
     alt: 'HaloSight (Solar Sapphire)',
     getAttribute(attr: string) {
-      return attr === 'src' ? this.src : null;
+      return attr === 'src' ? this.src : attr === 'srcset' ? this.srcset : null;
     },
   };
   Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
@@ -162,7 +165,7 @@ describe('settingsStore', () => {
     assert.equal(d.defaultInstrument, 'COS_G130M');
     assert.equal(d.lsfMode, 'instrument');
     assert.equal(d.velocityFrame, 'rest');
-    assert.equal(d.ionizationTable, 'hm12');
+    assert.equal(d.ionizationTable, 'fg11');
     assert.equal(d.continuumOrder, 2);
     assert.equal(d.cosmologyPreset, 'planck18');
     assert.equal(d.cacheQuotaMb, 1024);
@@ -172,6 +175,13 @@ describe('settingsStore', () => {
     assert.equal(d.aiBaseUrl, AI_PROVIDER_DEFAULTS.anthropic.baseUrl);
     assert.equal(d.aiModelId, AI_PROVIDER_DEFAULTS.anthropic.modelId);
     assert.equal(d.aiToolPolicy, 'ask');
+  });
+
+  it('migrates legacy hm12 ionizationTable setting to fg11', () => {
+    const migrated = sanitizeSettingsPatch({ ionizationTable: 'hm12' });
+    assert.equal(migrated.ionizationTable, 'fg11');
+    const kept = sanitizeSettingsPatch({ ionizationTable: 'fg20' });
+    assert.equal(kept.ionizationTable, 'fg20');
   });
 
   it('validates and clamps out-of-range or unsafe values', () => {
@@ -218,7 +228,7 @@ describe('settingsStore', () => {
         aiProvider: 'openai',
         aiBaseUrl: 'https://api.openai.com/v1',
         aiModelId: 'gpt-4.1',
-        aiToolPolicy: 'read_only_auto',
+        aiToolPolicy: 'auto_readonly',
       });
       unsub();
 
@@ -428,6 +438,10 @@ describe('settingsStore', () => {
       assert.equal(env.fakeFavicon.href, '/brand/halosight-chromatic-glass-64.png');
       assert.equal(env.fakeFavicon.type, 'image/png');
       assert.equal(env.fakeLogoImg.src, '/brand/halosight-chromatic-glass-64.png');
+      assert.equal(
+        env.fakeLogoImg.srcset,
+        '/brand/halosight-chromatic-glass-64.png 1x, /brand/halosight-chromatic-glass.png 2x',
+      );
       assert.equal(env.fakeLogoImg.alt, 'HaloSight (Chromatic Glass)');
 
       const persisted = JSON.parse(env.local.getItem(SETTINGS_STORAGE_KEY) ?? '{}') as Record<string, unknown>;
@@ -438,9 +452,36 @@ describe('settingsStore', () => {
       assert.equal(env.fakeEl.dataset.brandLogo, 'solar_sapphire');
       assert.equal(env.fakeFavicon.href, '/brand/halosight-solar-sapphire-64.png');
       assert.equal(env.fakeLogoImg.src, '/brand/halosight-solar-sapphire-64.png');
+      assert.equal(
+        env.fakeLogoImg.srcset,
+        '/brand/halosight-solar-sapphire-64.png 1x, /brand/halosight-solar-sapphire.png 2x',
+      );
+
+      // uiBrightness must update dataset + CSS token without setting filter on <html>
+      settingsStore.update({ uiBrightness: 1.1 });
+      assert.equal(env.fakeEl.dataset.uiBrightness, '1.10');
+      assert.equal(env.styleProps.get('--cgs-ui-brightness'), '1.10');
+      assert.equal(
+        (env.fakeEl.style as unknown as { filter?: string }).filter ?? '',
+        '',
+        'uiBrightness must NOT set filter on <html> (breaks position: fixed containing block)',
+      );
+      settingsStore.reset();
     } finally {
       env.restore();
     }
+
+    const indexHtml = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    assert.ok(indexHtml.includes('type="image/svg+xml"'), 'index.html must link SVG brand icon');
+    assert.ok(indexHtml.includes('sizes="256x256"'), 'index.html must link 256x256 HiDPI brand icon');
+    assert.ok(indexHtml.includes('rel="apple-touch-icon"'), 'index.html must link apple-touch-icon');
+
+    const studioCss = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+    assert.match(
+      studioCss,
+      /\[data-ui-brightness\]:not\(\[data-ui-brightness='1\.00'\]\)\s+\.studio-shell\s*\{\s*filter:\s*brightness\(var\(--cgs-ui-brightness,\s*1\)\);/,
+      'studio.css must apply uiBrightness filter to .studio-shell wrapper rather than <html>',
+    );
 
     const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
     assert.ok(modalSrc.includes('data-setting-seg="brandLogo"'), 'SettingsModal must render brandLogo picker tiles');
@@ -589,13 +630,13 @@ describe('settingsStore', () => {
       settingsStore.update({
         aiProvider: 'anthropic',
         aiFallbackProvider: 'openrouter',
-        aiMaxToolSteps: 100, // clamped to 50
+        aiMaxToolSteps: 100, // clamped to 5 (MAX_AGENT_STEPS)
         aiTokenBudget: 999999, // clamped to 200000
       });
       let cfg = settingsStore.getAiProviderConfig();
       assert.equal(cfg.fallbackProvider, 'openrouter');
       assert.deepEqual(cfg.fallbackChain, ['anthropic', 'openrouter']);
-      assert.equal(cfg.maxToolSteps, 50);
+      assert.equal(cfg.maxToolSteps, 5);
       assert.equal(cfg.tokenBudget, 200000);
 
       // Switching primary provider to match fallback auto-clears self-fallback to 'none'
@@ -991,5 +1032,63 @@ describe('settingsStore', () => {
     assert.ok(termCssSrc.includes('var(--cgs-terminal-height'));
     assert.ok(termCssSrc.includes('var(--cgs-terminal-font-size'));
     assert.ok(!cssSrc.includes('[data-beginner-callout]'));
+  });
+
+  it('defines AI_MODEL_CAPABILITIES for every preset and wires effort/temperature gating in SettingsModal', () => {
+    for (const provider of AI_PROVIDER_ORDER) {
+      for (const preset of AI_PROVIDER_DEFAULTS[provider].modelPresets) {
+        assert.ok(
+          preset in AI_MODEL_CAPABILITIES,
+          `AI_MODEL_CAPABILITIES must include preset ${provider}:${preset}`,
+        );
+      }
+    }
+
+    assert.deepEqual(getAiModelCapabilities('openai', 'o3'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_completion_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('openai', 'o4-mini'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_completion_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('openai', 'gpt-4.1'), {
+      supportsEffort: false,
+      fixedTemperature: null,
+      tokenParam: 'max_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('anthropic', 'claude-sonnet-4-20250514'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('anthropic', 'claude-3-5-haiku-20241022'), {
+      supportsEffort: false,
+      fixedTemperature: null,
+      tokenParam: 'max_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('gemini', 'gemini-2.5-pro'), {
+      supportsEffort: true,
+      fixedTemperature: null,
+      tokenParam: 'maxOutputTokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('gemini', 'gemini-2.0-flash'), {
+      supportsEffort: false,
+      fixedTemperature: null,
+      tokenParam: 'maxOutputTokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('openrouter', 'openai/o3-mini'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_tokens',
+    });
+
+    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+    assert.ok(modalSrc.includes('getAiModelCapabilities('));
+    assert.ok(modalSrc.includes("btn.setAttribute('aria-disabled', 'true')"));
+    assert.ok(modalSrc.includes("tempInput.setAttribute('aria-disabled', 'true')"));
+    assert.ok(modalSrc.includes('tempInput.dataset.tooltip ='));
   });
 });

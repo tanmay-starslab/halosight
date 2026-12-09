@@ -5,13 +5,21 @@
  * stays resident there; the client mirrors the worker's LRU so later axis/mode changes send only keys.
  * Falls back to the main thread where `Worker` is unavailable (unit tests, blocked workers).
  */
-import { computeVolumeProjection2D, type Volume2DResult, type VolumeCubeData } from '../lib/volume2dProjection';
+import {
+  computeNestedVolumeProjection2D,
+  computeVolumeProjection2D,
+  type Volume2DResult,
+  type VolumeCubeData,
+} from '../lib/volume2dProjection';
 import {
   RESIDENT_CUBES,
   type CubeRef,
+  type NestedProjection2DArgs,
+  type NestedProjection2DRequest,
   type Projection2DArgs,
   type Projection2DRequest,
   type Projection2DResponse,
+  type Projection2DWorkerMessage,
 } from './volume2dProjectionProtocol';
 
 // shortcut: one module-wide job slot, so two FitsWorkspace instances would cancel each other; main.ts creates one.
@@ -70,12 +78,16 @@ function cubeRef(data: VolumeCubeData, transfer: Transferable[]): CubeRef {
   return ref;
 }
 
-export function projectVolume2DOffThread(args: Projection2DArgs, signal?: AbortSignal): Promise<Volume2DResult> {
+function runWorkerJob(
+  buildMessage: (id: number, transfer: Transferable[]) => Projection2DWorkerMessage,
+  fallbackInline: () => Volume2DResult,
+  signal?: AbortSignal,
+): Promise<Volume2DResult> {
   if (signal?.aborted) return Promise.reject(abortError());
   killRunning();
   worker ??= spawn();
   const w = worker;
-  if (!w) return Promise.resolve().then(() => computeVolumeProjection2D(...args));
+  if (!w) return Promise.resolve().then(fallbackInline);
   const id = nextId++;
   return new Promise<Volume2DResult>((resolve, reject) => {
     const finish = () => {
@@ -105,20 +117,62 @@ export function projectVolume2DOffThread(args: Projection2DArgs, signal?: AbortS
       else w.terminate();
       finish();
       try {
-        resolve(computeVolumeProjection2D(...args));
+        resolve(fallbackInline());
       } catch (err) {
         reject(err);
       }
     };
     const transfer: Transferable[] = [];
-    const cube = cubeRef(args[0], transfer);
-    const weight = args[8] ? cubeRef(args[8], transfer) : null;
-    const rest = [...args] as Projection2DArgs;
-    rest[0] = null as unknown as VolumeCubeData;
-    rest[8] = null;
-    const msg: Projection2DRequest = { id, cube, weight, args: rest };
+    const msg = buildMessage(id, transfer);
     w.postMessage(msg, transfer);
   });
+}
+
+export function projectVolume2DOffThread(args: Projection2DArgs, signal?: AbortSignal): Promise<Volume2DResult> {
+  return runWorkerJob(
+    (id, transfer) => {
+      const cube = cubeRef(args[0], transfer);
+      const weight = args[8] ? cubeRef(args[8], transfer) : null;
+      const rest = [...args] as Projection2DArgs;
+      rest[0] = null as unknown as VolumeCubeData;
+      rest[8] = null;
+      const msg: Projection2DRequest = { id, cube, weight, args: rest };
+      return msg;
+    },
+    () => computeVolumeProjection2D(...args),
+    signal,
+  );
+}
+
+export function projectNestedVolume2DOffThread(
+  args: NestedProjection2DArgs,
+  signal?: AbortSignal,
+): Promise<Volume2DResult> {
+  return runWorkerJob(
+    (id, transfer) => {
+      const coarseCube = cubeRef(args[0], transfer);
+      const fineCube = cubeRef(args[6], transfer);
+      const coarseWeight = args[14] ? cubeRef(args[14], transfer) : null;
+      const fineWeight = args[15] ? cubeRef(args[15], transfer) : null;
+      const rest = [...args] as NestedProjection2DArgs;
+      rest[0] = null as unknown as VolumeCubeData;
+      rest[6] = null as unknown as VolumeCubeData;
+      rest[14] = null;
+      rest[15] = null;
+      const msg: NestedProjection2DRequest = {
+        kind: 'nested',
+        id,
+        coarseCube,
+        fineCube,
+        coarseWeight,
+        fineWeight,
+        args: rest,
+      };
+      return msg;
+    },
+    () => computeNestedVolumeProjection2D(...args),
+    signal,
+  );
 }
 
 /** Stop the running projection, if any (its promise rejects with AbortError). */

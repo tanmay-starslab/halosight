@@ -4,7 +4,10 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { IONS_16 } from '../../data/catalog';
 import { isElementFocusable, resolveModalFocusTrapTarget } from '../../lib/modalFocusTrap';
+import { withDom } from '../../test/domHarness';
 import { escapeHtml } from '../../utils/mathFormat';
+import { ThorToolkitModal } from '../ThorToolkitModal';
+import { UpstreamDynamicsWorkbenchModal } from '../UpstreamDynamicsWorkbenchModal';
 import {
   encodeBytesToBase64,
   MAX_VOIGT_UPLOAD_BYTES,
@@ -243,5 +246,57 @@ describe('Wave 50E Remaining Non-Toolkit Science Modals — Security, Correctnes
         delete (globalThis as unknown as { getComputedStyle?: unknown }).getComputedStyle;
       }
     }
+  });
+
+  it('aborts in-flight fetches on close() in ThorToolkitModal and UpstreamDynamicsWorkbenchModal', async () => {
+    await withDom(async ({ document }) => {
+      const prevFetch = globalThis.fetch;
+      const recordedSignals: AbortSignal[] = [];
+      let pendingRejects: Array<(err: unknown) => void> = [];
+
+      globalThis.fetch = ((_url: unknown, init?: RequestInit) => {
+        if (init?.signal) recordedSignals.push(init.signal);
+        return new Promise<Response>((_res, rej) => {
+          pendingRejects.push(rej);
+        });
+      }) as typeof fetch;
+
+      try {
+        // 1. ThorToolkitModal
+        recordedSignals.length = 0;
+        pendingRejects = [];
+        const thor = new ThorToolkitModal();
+        document.body.appendChild(thor.el);
+        thor.open();
+        assert.ok(recordedSignals.length >= 2, 'ThorToolkitModal must pass AbortSignals to status and run fetches');
+        assert.ok(recordedSignals.every((s) => !s.aborted));
+        thor.close({ silent: true });
+        assert.ok(recordedSignals.every((s) => s.aborted), 'ThorToolkitModal.close() must abort all in-flight requests');
+        for (const rej of pendingRejects) rej(new Error('late thor error'));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal((thor as unknown as { errorMsg: unknown }).errorMsg, null);
+        thor.destroy();
+
+        // 2. UpstreamDynamicsWorkbenchModal
+        recordedSignals.length = 0;
+        pendingRejects = [];
+        const udw = new UpstreamDynamicsWorkbenchModal();
+        document.body.appendChild(udw.el);
+        udw.open();
+        assert.ok(recordedSignals.length >= 2, 'UpstreamDynamicsWorkbenchModal must pass AbortSignals to status and run fetches');
+        assert.ok(recordedSignals.every((s) => !s.aborted));
+        udw.close({ silent: true });
+        assert.ok(
+          recordedSignals.every((s) => s.aborted),
+          'UpstreamDynamicsWorkbenchModal.close() must abort status and run fetches',
+        );
+        for (const rej of pendingRejects) rej(new Error('late dynamics error'));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal((udw as unknown as { errorBanner: unknown }).errorBanner, null);
+        udw.destroy();
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    });
   });
 });

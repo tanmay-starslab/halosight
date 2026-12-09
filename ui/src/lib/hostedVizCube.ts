@@ -9,7 +9,7 @@
  * - d = R (x_box_kpc - center_kpc) with R = `frame.rows`. Catalog `p0`/`p1` are halo-centred box-frame kpc
  *   (a face-on ray runs along `galaxy.Lhat`), so they are rotated by R before projection.
  */
-import { formatPhysicalLength, getPhysicalRayBounds, toServerAssetUrl, unitToKpcFactor } from '../api/client';
+import { formatPhysicalLength, getPhysicalRayBounds, toServerAssetUrl, unitToKpcFactor } from '../api/coreClient';
 import type { CosmicObject, VolumeCube } from '../types';
 import type { Map2DAxisId, ProjectedRay2D } from './fitsWorkspaceSync';
 
@@ -17,6 +17,21 @@ type Vec3 = [number, number, number];
 
 export interface HostedVizManifest {
   schema: string;
+  galaxy?: {
+    sim?: string;
+    snapshot?: number;
+    redshift?: number;
+    subhalo_id?: string | number;
+    R200c_kpc?: number;
+    [key: string]: unknown;
+  };
+  encoding?: {
+    type?: string;
+    empty?: number;
+    q_min?: number;
+    q_max?: number;
+    [key: string]: unknown;
+  };
   frame?: { rows?: Vec3[] };
   levels: Record<string, { half_kpc: number; n: number; voxel_kpc: number }>;
   gas: {
@@ -24,6 +39,10 @@ export interface HostedVizManifest {
     fields: Record<
       string,
       {
+        encoding?: string;
+        kind?: string;
+        vmin?: number;
+        vmax?: number;
         cubes: Record<
           string,
           { vmin: number; vmax: number; raw_bytes: number; raw_sha256?: string; gz?: { path: string }; webp?: { paths: string[] } }
@@ -35,8 +54,19 @@ export interface HostedVizManifest {
 
 type Rows = [Vec3, Vec3, Vec3];
 
+export interface HostedGasLevelInfo {
+  levelKey: string;
+  lodIndex: number;
+  halfKpc: number;
+  n: number;
+  voxelKpc: number;
+}
+
 /** Disk-frame rotation of every cube returned by `fetchHostedGasCube` (rows of R in d = R (x - c)). */
 export const hostedCubeFrame = new WeakMap<VolumeCube, Rows>();
+
+/** Manifest level key (e.g. 'L0'..'L4') of every cube returned by `fetchHostedGasCube`. */
+export const hostedCubeLevelKey = new WeakMap<VolumeCube, string>();
 
 export function hasHostedVizPack(obj: CosmicObject): boolean {
   return !obj.hdf5Path && !obj.id.startsWith('native-') && Boolean(obj.vizBaseUrl && obj.vizManifestUrl);
@@ -53,40 +83,172 @@ export function decodeLog10U8(raw: Uint8Array): Float32Array<ArrayBuffer> {
   return out;
 }
 
+export const MAX_HOSTED_VIZ_DIM = 512;
+export const MAX_HOSTED_VIZ_GUNZIP_BYTES = 128 * 1024 * 1024;
+
 const manifestCache = new Map<string, Promise<HostedVizManifest>>();
+const resolvedManifestCache = new Map<string, HostedVizManifest>();
+
+export function clearHostedVizManifestCache(): void {
+  manifestCache.clear();
+  resolvedManifestCache.clear();
+}
+
+/**
+ * Axis-to-velocity-cube mapping matching `ProjectionCamera::from_view_name` (`right × up = +los`):
+ * - `xy`: `los = +z` -> `+vz`, `sigvz`
+ * - `xz`: `los = -y` -> `-vy`, `sigvy`
+ * - `yz`: `los = +x` -> `+vx`, `sigvx`
+ */
+export function hostedAxisVelocityFields(axis: Map2DAxisId): {
+  velKey: 'vx' | 'vy' | 'vz';
+  sigKey: 'sigvx' | 'sigvy' | 'sigvz';
+  sign: 1 | -1;
+} {
+  if (axis === 'xz') return { velKey: 'vy', sigKey: 'sigvy', sign: -1 };
+  if (axis === 'yz') return { velKey: 'vx', sigKey: 'sigvx', sign: 1 };
+  return { velKey: 'vz', sigKey: 'sigvz', sign: 1 };
+}
+
+function manifestHasAllFields(m: HostedVizManifest, fieldKeys: readonly string[]): boolean {
+  for (const fk of fieldKeys) {
+    const entry = m.gas?.fields?.[fk];
+    if (!entry?.cubes) return false;
+    const hasCube = m.gas.levels.some((lk) => {
+      const lvl = m.levels?.[lk];
+      const spec = entry.cubes[lk];
+      return Boolean(lvl && (spec?.gz?.path || spec?.webp?.paths?.length));
+    });
+    if (!hasCube) return false;
+  }
+  return true;
+}
+
+/** Synchronous check against the already-loaded manifest cache (returns false if not loaded yet). */
+export function peekHostedManifestHasFields(obj: CosmicObject, fieldKeys: readonly string[]): boolean {
+  if (!hasHostedVizPack(obj) || !obj.vizManifestUrl) return false;
+  const m = resolvedManifestCache.get(obj.vizManifestUrl);
+  if (!m) return false;
+  return manifestHasAllFields(m, fieldKeys);
+}
+
+/** Check whether `obj`'s hosted `manifest_v2.json` lists usable cubes for all `fieldKeys`. */
+export async function hasHostedManifestFields(
+  obj: CosmicObject,
+  fieldKeys: readonly string[],
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!hasHostedVizPack(obj) || !obj.vizManifestUrl) return false;
+  try {
+    const m = await loadManifest(obj.vizManifestUrl, signal);
+    validateHostedManifestGalaxy(m, obj);
+    return manifestHasAllFields(m, fieldKeys);
+  } catch {
+    return false;
+  }
+}
 
 function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManifest> {
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
   let task = manifestCache.get(url);
   if (!task) {
     task = (async () => {
-      const res = await fetch(toServerAssetUrl(url));
+      const res = await fetch(toServerAssetUrl(url), { signal });
       if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
       const m = (await res.json()) as HostedVizManifest;
+      if (m?.schema !== 'tng50-viz/2') {
+        throw new Error(`unsupported hosted viz manifest schema: ${String(m?.schema ?? 'missing')}`);
+      }
+      if (m.encoding !== undefined) {
+        const encType = typeof m.encoding === 'object' && m.encoding !== null ? m.encoding.type : undefined;
+        if (encType !== 'log10-u8') {
+          throw new Error(`unsupported hosted viz manifest encoding: ${String(encType ?? 'missing')}`);
+        }
+      }
       if (!m?.gas?.fields || !Array.isArray(m.gas.levels) || !m.levels) throw new Error('manifest has no gas cubes');
+      resolvedManifestCache.set(url, m);
       return m;
     })();
     task.catch(() => manifestCache.delete(url));
     manifestCache.set(url, task);
   }
-  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
-  return task;
+  return new Promise<HostedVizManifest>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    task!.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
-async function gunzipIfNeeded(buf: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+export async function gunzipIfNeeded(
+  buf: Uint8Array<ArrayBuffer>,
+  maxBytes: number = MAX_HOSTED_VIZ_GUNZIP_BYTES,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const cap = Number.isFinite(maxBytes) ? Math.max(1, Math.floor(maxBytes)) : MAX_HOSTED_VIZ_GUNZIP_BYTES;
   // The proxy may already have removed the gzip layer (Content-Encoding), so test the magic bytes.
-  if (buf.length < 2 || buf[0] !== 0x1f || buf[1] !== 0x8b) return buf;
+  if (buf.length < 2 || buf[0] !== 0x1f || buf[1] !== 0x8b) {
+    if (buf.length > cap) {
+      throw new Error(`Payload exceeds limit (${cap} bytes)`);
+    }
+    return buf;
+  }
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('Gzip decompression is unavailable in this browser runtime');
+  }
   const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > cap) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Decompressed gzip payload exceeds limit (${cap} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 /**
- * Gas WebP atlas (manifest `formats.webp`: 4 parts of 16 x 4 slices, R = G = B = q) to raw x-fastest bytes.
+ * Gas WebP atlas (manifest `formats.webp`: ceil(n / 64) parts of 16 x 4 slices, R = G = B = q) to raw x-fastest bytes.
  * `parts` are RGBA pixel arrays of (16 n) x (4 n); part p holds slices k = 64 p + s at x = (s % 16) n, y = floor(s / 16) n.
  */
 export function gasAtlasToRaw(parts: ArrayLike<number>[], n: number): Uint8Array<ArrayBuffer> {
+  if (!Number.isInteger(n) || n < 1 || n > MAX_HOSTED_VIZ_DIM) {
+    throw new Error(`invalid WebP atlas dimension n=${n}`);
+  }
+  const expectedParts = Math.ceil(n / 64);
   const W = 16 * n;
   const H = 4 * n;
-  if (parts.length !== 4 || parts.some((p) => p.length !== W * H * 4)) throw new Error('bad WebP atlas parts');
+  if (parts.length !== expectedParts || parts.some((p) => p.length !== W * H * 4)) {
+    throw new Error('bad WebP atlas parts');
+  }
   const out = new Uint8Array(n * n * n);
   for (let k = 0; k < n; k++) {
     const P = parts[k >> 6];
@@ -104,12 +266,27 @@ export function gasAtlasToRaw(parts: ArrayLike<number>[], n: number): Uint8Array
 
 async function webpPixels(blob: Blob): Promise<Uint8ClampedArray> {
   const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-  const cv = new OffscreenCanvas(bmp.width, bmp.height);
-  const g = cv.getContext('2d', { willReadFrequently: true });
-  if (!g) throw new Error('no 2d context for WebP decode');
-  g.drawImage(bmp, 0, 0);
-  bmp.close();
-  return g.getImageData(0, 0, cv.width, cv.height).data;
+  try {
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const cv = new OffscreenCanvas(bmp.width, bmp.height);
+      const g = cv.getContext('2d', { willReadFrequently: true });
+      if (!g) throw new Error('no 2d context for WebP decode');
+      g.drawImage(bmp, 0, 0);
+      return g.getImageData(0, 0, cv.width, cv.height).data;
+    }
+    if (typeof document !== 'undefined') {
+      const cv = document.createElement('canvas');
+      cv.width = bmp.width;
+      cv.height = bmp.height;
+      const g = cv.getContext('2d', { willReadFrequently: true });
+      if (!g) throw new Error('no 2d context for WebP decode');
+      g.drawImage(bmp, 0, 0);
+      return g.getImageData(0, 0, cv.width, cv.height).data;
+    }
+    throw new Error('no canvas implementation available for WebP decode');
+  } finally {
+    bmp.close();
+  }
 }
 
 async function fetchBytes(url: string, signal: AbortSignal): Promise<Response> {
@@ -118,9 +295,163 @@ async function fetchBytes(url: string, signal: AbortSignal): Promise<Response> {
   return res;
 }
 
-async function sha256Hex(buf: Uint8Array<ArrayBuffer>): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+async function readResponseBytesBounded(
+  res: Response,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const cap = Number.isFinite(maxBytes) ? Math.max(1, Math.floor(maxBytes)) : MAX_HOSTED_VIZ_GUNZIP_BYTES;
+  const cl = res.headers?.get?.('content-length');
+  if (cl !== null && cl !== undefined && cl.trim() !== '') {
+    const parsedLen = Number(cl);
+    if (Number.isFinite(parsedLen) && parsedLen > cap) {
+      throw new Error(`Hosted cube Content-Length (${parsedLen}) exceeds limit (${cap} bytes)`);
+    }
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const arr = new Uint8Array(await res.arrayBuffer());
+    if (arr.length > cap) {
+      throw new Error(`Hosted cube payload (${arr.length}) exceeds limit (${cap} bytes)`);
+    }
+    return arr;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > cap) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Hosted cube payload exceeds limit (${cap} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Pure-JS SHA-256 fallback for insecure HTTP contexts where `crypto.subtle` is undefined. */
+export function sha256Js(u8: Uint8Array): string {
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const n = u8.length;
+  const fullBlocksEnd = n & ~63;
+  const tailLen = (((n + 9 + 63) >> 6) * 64) - fullBlocksEnd;
+  const tail = new Uint8Array(tailLen);
+  tail.set(u8.subarray(fullBlocksEnd));
+  tail[n & 63] = 0x80;
+  const bits = n * 8;
+  const dv = new DataView(tail.buffer);
+  dv.setUint32(tail.length - 8, Math.floor(bits / 2 ** 32), false);
+  dv.setUint32(tail.length - 4, bits >>> 0, false);
+
+  const W = new Uint32Array(64);
+  const block = (b: Uint8Array, o: number) => {
+    for (let t = 0; t < 16; t++) {
+      W[t] = (b[o + 4 * t] << 24) | (b[o + 4 * t + 1] << 16) | (b[o + 4 * t + 2] << 8) | b[o + 4 * t + 3];
+    }
+    for (let t = 16; t < 64; t++) {
+      const x = W[t - 15];
+      const y = W[t - 2];
+      W[t] =
+        ((((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)) +
+          W[t - 7] +
+          (((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10)) +
+          W[t - 16]) |
+        0;
+    }
+    let [a, bb, c, d, e, f, g, h] = H;
+    for (let t = 0; t < 64; t++) {
+      const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + s1 + ch + SHA256_K[t] + W[t]) | 0;
+      const s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & bb) ^ (a & c) ^ (bb & c);
+      const t2 = (s0 + maj) | 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) | 0;
+      d = c;
+      c = bb;
+      bb = a;
+      a = (t1 + t2) | 0;
+    }
+    H[0] = (H[0] + a) | 0;
+    H[1] = (H[1] + bb) | 0;
+    H[2] = (H[2] + c) | 0;
+    H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0;
+    H[5] = (H[5] + f) | 0;
+    H[6] = (H[6] + g) | 0;
+    H[7] = (H[7] + h) | 0;
+  };
+
+  for (let o = 0; o + 64 <= fullBlocksEnd; o += 64) block(u8, o);
+  for (let o = 0; o < tail.length; o += 64) block(tail, o);
+  return Array.from(H, (x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+export async function sha256Hex(buf: Uint8Array<ArrayBuffer>): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    const digest = await subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return sha256Js(buf);
+}
+
+function validateHostedManifestGalaxy(m: HostedVizManifest, obj: CosmicObject): void {
+  if (m.galaxy === undefined || m.galaxy === null) return;
+  if (typeof m.galaxy !== 'object') {
+    throw new Error('hosted manifest has invalid galaxy metadata');
+  }
+  if (m.galaxy.subhalo_id !== undefined && m.galaxy.subhalo_id !== null) {
+    const manifestId = String(m.galaxy.subhalo_id).trim();
+    const rawId = (obj.rawId ?? obj.id.replace(/^(ism|cgm|icm|igm)-/i, '')).trim();
+    if (!manifestId || (manifestId !== rawId && manifestId !== obj.id.trim())) {
+      throw new Error(`hosted manifest galaxy.subhalo_id=${manifestId} does not match ${obj.id}`);
+    }
+  }
+  if (m.galaxy.redshift !== undefined && m.galaxy.redshift !== null) {
+    if (typeof m.galaxy.redshift !== 'number' || !Number.isFinite(m.galaxy.redshift) || m.galaxy.redshift < 0) {
+      throw new Error(`hosted manifest has invalid galaxy.redshift=${String(m.galaxy.redshift)}`);
+    }
+    if (Number.isFinite(obj.redshift) && Math.abs(m.galaxy.redshift - obj.redshift) > 1e-3) {
+      throw new Error(
+        `hosted manifest galaxy.redshift=${m.galaxy.redshift} does not match ${obj.id} redshift=${obj.redshift}`,
+      );
+    }
+  }
+  if (m.galaxy.snapshot !== undefined && m.galaxy.snapshot !== null) {
+    if (typeof m.galaxy.snapshot !== 'number' || !Number.isInteger(m.galaxy.snapshot) || m.galaxy.snapshot < 0) {
+      throw new Error(`hosted manifest has invalid galaxy.snapshot=${String(m.galaxy.snapshot)}`);
+    }
+  }
 }
 
 function readRows(m: HostedVizManifest): Rows {
@@ -132,29 +463,186 @@ function readRows(m: HostedVizManifest): Rows {
 }
 
 /**
- * Fetch, verify (length n^3 and raw_sha256) and decode the coarsest-level gas cube of `fieldKey` (a manifest
- * `gas.fields` key, e.g. nH, OVI, T) for `obj`. Throws on any missing or corrupt piece; never synthesises data.
- * shortcut: always the coarsest level (whole halo); the finer zoom levels are not used for 2D maps yet.
+ * List all valid hosted gas levels available for `fieldKey` in `obj`'s manifest,
+ * sorted coarsest to finest (descending `halfKpc`).
  */
-export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, signal: AbortSignal): Promise<VolumeCube> {
+export async function listHostedGasLevels(
+  obj: CosmicObject,
+  fieldKey: string,
+  signal: AbortSignal,
+): Promise<HostedGasLevelInfo[]> {
+  if (!obj.vizManifestUrl) return [];
+  const m = await loadManifest(obj.vizManifestUrl, signal);
+  validateHostedManifestGalaxy(m, obj);
+  const fieldEntry = m.gas.fields[fieldKey];
+  if (!fieldEntry) return [];
+  const fieldEncoding = fieldEntry.encoding ?? m.encoding?.type ?? 'log10-u8';
+  if (fieldEncoding !== 'log10-u8' && fieldEncoding !== 'log') return [];
+  const fieldCubes = fieldEntry.cubes;
+  const out: HostedGasLevelInfo[] = [];
+  for (let idx = 0; idx < m.gas.levels.length; idx++) {
+    const lk = m.gas.levels[idx];
+    const candLevel = m.levels[lk];
+    const candSpec = fieldCubes?.[lk];
+    if (!candLevel || !(candSpec?.gz?.path || candSpec?.webp?.paths?.length)) continue;
+    if (!Number.isFinite(candLevel.half_kpc) || candLevel.half_kpc <= 0) continue;
+    if (!Number.isInteger(candLevel.n) || candLevel.n < 1 || candLevel.n > MAX_HOSTED_VIZ_DIM) continue;
+    if (!Number.isFinite(candSpec.vmin) || !Number.isFinite(candSpec.vmax) || !(candSpec.vmax > candSpec.vmin)) continue;
+    const voxelKpc =
+      Number.isFinite(candLevel.voxel_kpc) && candLevel.voxel_kpc > 0
+        ? candLevel.voxel_kpc
+        : (2 * candLevel.half_kpc) / candLevel.n;
+    out.push({
+      levelKey: lk,
+      lodIndex: idx,
+      halfKpc: candLevel.half_kpc,
+      n: candLevel.n,
+      voxelKpc,
+    });
+  }
+  out.sort((a, b) => b.halfKpc - a.halfKpc);
+  return out;
+}
+
+/**
+ * Pick the finest nested hosted level `Lk` (k >= 1, finer than the coarsest level `levels[0]`)
+ * whose footprint `[-h_k, +h_k]^2` both contains the visible half-width (`visibleHalfKpc <= h_k`)
+ * and overlaps the visible viewport centered at `(centerOffsetX, centerOffsetY)` in kpc.
+ * Returns `null` when L0 should be displayed alone.
+ */
+export function selectHostedLevelForViewport(
+  levels: readonly HostedGasLevelInfo[],
+  visibleHalfKpc: number,
+  centerOffsetX = 0,
+  centerOffsetY = 0,
+): HostedGasLevelInfo | null {
+  if (
+    levels.length < 2 ||
+    !Number.isFinite(visibleHalfKpc) ||
+    visibleHalfKpc <= 0 ||
+    !Number.isFinite(centerOffsetX) ||
+    !Number.isFinite(centerOffsetY)
+  ) {
+    return null;
+  }
+  // Ensure coarsest-to-finest ordering even if caller did not sort.
+  const sorted = [...levels].sort((a, b) => b.halfKpc - a.halfKpc);
+  let best: HostedGasLevelInfo | null = null;
+  for (let i = 1; i < sorted.length; i++) {
+    const lv = sorted[i];
+    if (!(lv.halfKpc > 0) || !(lv.halfKpc < sorted[0].halfKpc)) continue;
+    // Visible half-width fits inside level Lk (allow tiny floating-point tolerance).
+    if (visibleHalfKpc > lv.halfKpc * (1 + 1e-6)) continue;
+    // Visible viewport overlaps Lk's [-h_k, +h_k]^2 footprint.
+    const overlapsX = Math.abs(centerOffsetX) - visibleHalfKpc < lv.halfKpc;
+    const overlapsY = Math.abs(centerOffsetY) - visibleHalfKpc < lv.halfKpc;
+    if (overlapsX && overlapsY) {
+      best = lv;
+    }
+  }
+  return best;
+}
+
+/**
+ * Fetch, verify (length n^3 and raw_sha256) and decode a hosted gas cube of `fieldKey` (a manifest
+ * `gas.fields` key, e.g. nH, OVI, T) for `obj`. When `levelKey` is omitted, selects the coarsest
+ * available level (whole halo, L0); when provided, fetches that specific nested level (L1–L4).
+ * Throws on any missing or corrupt piece; never synthesises data.
+ */
+export async function fetchHostedGasCube(
+  obj: CosmicObject,
+  fieldKey: string,
+  signal: AbortSignal,
+  levelKey?: string,
+): Promise<VolumeCube> {
   const m = await loadManifest(obj.vizManifestUrl!, signal);
-  const levelKey = m.gas.levels[0];
-  const level = m.levels[levelKey];
-  const spec = m.gas.fields[fieldKey]?.cubes?.[levelKey];
-  if (!level || !(spec?.gz?.path || spec?.webp?.paths?.length)) throw new Error(`no hosted ${fieldKey} cube`);
+  validateHostedManifestGalaxy(m, obj);
+  const fieldEntry = m.gas.fields[fieldKey];
+  const fieldEncoding = fieldEntry?.encoding ?? m.encoding?.type ?? 'log10-u8';
+  const isLinearEncoding = fieldEncoding === 'linear' || fieldEncoding === 'linear-u8';
+  if (fieldEntry && !isLinearEncoding && fieldEncoding !== 'log10-u8' && fieldEncoding !== 'log') {
+    throw new Error(
+      `hosted ${fieldKey} cube has unsupported encoding '${fieldEncoding}' (expected log10-u8 or linear)`,
+    );
+  }
+  const fieldCubes = fieldEntry?.cubes;
+  let chosenIdx = -1;
+  let chosenKey = '';
+  let level: { half_kpc: number; n: number; voxel_kpc: number } | undefined;
+  let spec:
+    | { vmin: number; vmax: number; raw_bytes: number; raw_sha256?: string; gz?: { path: string }; webp?: { paths: string[] } }
+    | undefined;
+  if (levelKey !== undefined) {
+    const idx = m.gas.levels.indexOf(levelKey);
+    const candLevel = m.levels[levelKey];
+    const candSpec = fieldCubes?.[levelKey];
+    if (idx >= 0 && candLevel && (candSpec?.gz?.path || candSpec?.webp?.paths?.length)) {
+      chosenIdx = idx;
+      chosenKey = levelKey;
+      level = candLevel;
+      spec = candSpec;
+    }
+  } else {
+    for (let idx = 0; idx < m.gas.levels.length; idx++) {
+      const lk = m.gas.levels[idx];
+      const candLevel = m.levels[lk];
+      const candSpec = fieldCubes?.[lk];
+      if (candLevel && (candSpec?.gz?.path || candSpec?.webp?.paths?.length)) {
+        const candValidHalf = Number.isFinite(candLevel.half_kpc) && candLevel.half_kpc > 0;
+        const curValidHalf = level ? Number.isFinite(level.half_kpc) && level.half_kpc > 0 : false;
+        if (!level || (candValidHalf && (!curValidHalf || candLevel.half_kpc > level.half_kpc))) {
+          chosenIdx = idx;
+          chosenKey = lk;
+          level = candLevel;
+          spec = candSpec;
+        }
+      }
+    }
+  }
+  if (!level || !spec) {
+    throw new Error(levelKey !== undefined ? `no hosted ${fieldKey} cube at level ${levelKey}` : `no hosted ${fieldKey} cube`);
+  }
   const n = level.n;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_HOSTED_VIZ_DIM) {
+    throw new Error(`hosted ${fieldKey} cube has invalid dimension n=${n}`);
+  }
+  if (!Number.isFinite(level.half_kpc) || level.half_kpc <= 0) {
+    throw new Error(`hosted ${fieldKey} cube has invalid half_kpc=${level.half_kpc}`);
+  }
+  if (!Number.isFinite(spec.vmin) || !Number.isFinite(spec.vmax)) {
+    throw new Error(`hosted ${fieldKey} cube has non-finite vmin/vmax`);
+  }
+  if (!(spec.vmax > spec.vmin)) {
+    throw new Error(`hosted ${fieldKey} cube has vmax (${spec.vmax}) <= vmin (${spec.vmin})`);
+  }
+  const expectedBytes = n * n * n;
+  if (typeof spec.raw_bytes === 'number' && spec.raw_bytes !== expectedBytes) {
+    throw new Error(`hosted ${fieldKey} cube manifest raw_bytes=${spec.raw_bytes} != ${expectedBytes}`);
+  }
   const t0 = performance.now();
   let raw: Uint8Array<ArrayBuffer>;
   try {
     if (!spec.gz?.path) throw new Error('no gz');
-    raw = await gunzipIfNeeded(new Uint8Array(await (await fetchBytes(`${obj.vizBaseUrl}${spec.gz.path}`, signal)).arrayBuffer()));
+    const maxCompressedBytes = Math.min(
+      MAX_HOSTED_VIZ_GUNZIP_BYTES,
+      expectedBytes + Math.max(4096, Math.ceil(expectedBytes * 0.1)),
+    );
+    const resp = await fetchBytes(`${obj.vizBaseUrl}${spec.gz.path}`, signal);
+    const compressedOrRaw = await readResponseBytesBounded(resp, maxCompressedBytes);
+    raw = await gunzipIfNeeded(compressedOrRaw, expectedBytes);
   } catch (err) {
     // Some packs ship only the WebP atlas (the 3D View's primary format).
     if (signal.aborted || !spec.webp?.paths?.length) throw err;
-    const blobs = await Promise.all(spec.webp.paths.map(async (p) => (await fetchBytes(`${obj.vizBaseUrl}${p}`, signal)).blob()));
+    const blobs = await Promise.all(
+      spec.webp.paths.map(async (p) => {
+        const resp = await fetchBytes(`${obj.vizBaseUrl}${p}`, signal);
+        const bytes = await readResponseBytesBounded(resp, MAX_HOSTED_VIZ_GUNZIP_BYTES);
+        return new Blob([bytes]);
+      }),
+    );
     raw = gasAtlasToRaw(await Promise.all(blobs.map(webpPixels)), n);
   }
-  if (raw.length !== n * n * n) throw new Error(`${fieldKey} cube has ${raw.length} bytes, expected ${n ** 3}`);
+  if (raw.length !== expectedBytes) throw new Error(`${fieldKey} cube has ${raw.length} bytes, expected ${expectedBytes}`);
   if (spec.raw_sha256 && (await sha256Hex(raw)) !== spec.raw_sha256) throw new Error(`${fieldKey} cube failed its sha256 check`);
   const toKpc = unitToKpcFactor(getPhysicalRayBounds(obj).unit);
   const rows = readRows(m);
@@ -165,13 +653,17 @@ export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, si
     center: [0, 0, 0],
     halfExtent: level.half_kpc / toKpc,
     unit: obj.unit,
-    lodLevel: 0,
+    lodLevel: Math.max(0, chosenIdx),
     minVal: spec.vmin,
     maxVal: spec.vmax,
     latencyMs: performance.now() - t0,
     source: 'hf-cloud',
+    // Hosted tng50-viz/2 packs on Hugging Face are precomputed with CLOUDY c17.03 / FG11.
+    ionizationModel: 'c17-fg11',
+    isLinear: isLinearEncoding,
   };
   hostedCubeFrame.set(cube, rows);
+  if (chosenKey) hostedCubeLevelKey.set(cube, chosenKey);
   return cube;
 }
 
@@ -195,6 +687,9 @@ export function projectHostedRayTo2D(
   axis: Map2DAxisId,
   mapHalfKpc: number,
 ): ProjectedRay2D {
+  if (!Number.isFinite(mapHalfKpc) || mapHalfKpc <= 0) {
+    throw new Error(`invalid mapHalfKpc=${mapHalfKpc}; expected finite positive number`);
+  }
   const a = rotate(rows, p0);
   const b = rotate(rows, p1);
   const d: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];

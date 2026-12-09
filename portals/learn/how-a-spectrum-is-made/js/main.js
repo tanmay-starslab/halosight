@@ -30,6 +30,7 @@ import {gateCards} from "./ui/picker.js";
 import {copyLookup, copyFlags, attachCases} from "./copy/derive.js";
 import {loadStoryData, loadEntryData} from "./engine.js";
 import {cellCentre} from "./spectrum/link.js";
+import {installUnifiedTooltip} from "../../../js/unifiedTooltip.js";
 
 const Q = new URLSearchParams(location.search);
 const $ = id => document.getElementById(id);
@@ -90,6 +91,7 @@ function fail(err) {
 }
 
 async function boot() {
+  installUnifiedTooltip();
   const t0 = performance.now();
   const entry = parseEntry(location);
   const reducedMQ = matchMedia("(prefers-reduced-motion: reduce)");
@@ -234,7 +236,7 @@ async function boot() {
   const explorerHref = () => {
     const fs = lastFs, ov = explore.overrides;
     const base = location.pathname.indexOf("/portals/learn/") === 0 ? "../../cgm/index.html" : "../../index.html";
-    const tok = (Q.get("token") || "").trim();
+    const tok = (Q.get("token") || (typeof window !== "undefined" && window.__CGS_PORTAL_TOKEN__) || "").trim();
     return base + (tok ? `?token=${encodeURIComponent(tok)}` : "") + "#" + entryFragment({g: data.meta.galaxy, ray: data.meta.ray, R: ov.R ?? (fs && fs.spec.R), sn: ov.sn ?? (fs && fs.spec.sn)});
   };
   // the back arrow (owner 2026-11-16) returns to this story's gate: same ?story= and entry, minus the time; the history entry is
@@ -264,7 +266,7 @@ async function boot() {
       if (Q.get("embed") === "1") nextParams.set("embed", "1");
       const qt = Q.get("theme");
       if (qt === "light" || qt === "dark") nextParams.set("theme", qt);
-      const tok = (Q.get("token") || "").trim();
+      const tok = (Q.get("token") || (typeof window !== "undefined" && window.__CGS_PORTAL_TOKEN__) || "").trim();
       if (tok) nextParams.set("token", tok);
       const qs = nextParams.toString();
       location.href = `index.html${qs ? `?${qs}` : ""}#${entryFragment({g: s.galaxy, ray: s.ray})}`;

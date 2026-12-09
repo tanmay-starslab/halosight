@@ -1,8 +1,9 @@
 import '../styles/modal-table-scroll-margins.css';
 import '../styles/ask-chat-drawer.css';
 import { uisfx } from '../utils/uisfx';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { lockGlobalCursor, setElementCursor } from '../lib/cursorState';
+import { ModalFocusTrap, resolveModalOpenerElement } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { formatInlineLatexHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
@@ -58,10 +59,24 @@ export interface AskChatDrawerOptions {
   getContext: () => AskStudioContext;
   onNavigate?: (action: AskNavigateAction) => void;
   onToolCall?: AskToolHandler;
+  /** Taken before the first tool call of a turn so the reply can offer a one-step Undo. */
+  snapshotState?: () => AskUndoSnapshot;
   onOpenWorkspace?: () => void;
   onClose?: () => void;
   apiBase?: string;
   fetchImpl?: typeof fetch;
+}
+
+export interface AskUndoSnapshot {
+  /** True when the app state differs from the snapshot. */
+  changed(): boolean;
+  restore(): void;
+}
+
+/** Per-turn record of tools that ran, kept even when the turn ends in an abort or an error. */
+interface AskTurnRecord {
+  tools: string[];
+  snapshot: AskUndoSnapshot | null;
 }
 
 interface AskReplyAction {
@@ -79,6 +94,7 @@ interface AskReplyBlock {
   citations?: string[];
   actions?: AskReplyAction[];
   note?: string;
+  undo?: AskUndoSnapshot;
 }
 
 interface ChatQuotaInfo {
@@ -91,14 +107,14 @@ interface ChatQuotaInfo {
   perHourLimit?: number;
 }
 
-type RemoteContentBlock =
+export type RemoteContentBlock =
   | { type: 'text'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
   | { type: 'thinking'; thinking: string; signature: string }
   | { type: 'redacted_thinking'; data: string };
 
-interface RemoteMessage {
+export interface RemoteMessage {
   role: 'user' | 'assistant';
   content: string | RemoteContentBlock[];
 }
@@ -133,7 +149,21 @@ const STYLE_ELEMENT_ID = 'cgs-ask-chat-drawer-styles';
 const MAX_QUESTION_CHARS = 2000;
 const REMOTE_TIMEOUT_MS = 28000;
 const MAX_TOOL_ROUNDS = 4;
+/** Byte budget for the messages of one request; the server rejects more than 49,152 (chat.rs max_bytes). */
+export const REMOTE_REQUEST_BYTES = 45_000;
+const TRUNCATED_TOOL_RESULT = '{"truncated":true,"note":"older tool result removed to fit the request size limit"}';
 export const MAX_COMPOSER_HEIGHT_PX = 120;
+export const ASK_DRAWER_MIN_WIDTH_PX = 320;
+export const ASK_DRAWER_MAX_WIDTH_PX = 720;
+
+export function clampAskDrawerWidthPx(widthPx: number, viewportWidth = 1440): number {
+  const maxAllowed = Math.max(
+    ASK_DRAWER_MIN_WIDTH_PX,
+    Math.min(ASK_DRAWER_MAX_WIDTH_PX, Math.round(viewportWidth * 0.72)),
+  );
+  if (!Number.isFinite(widthPx)) return 416;
+  return Math.max(ASK_DRAWER_MIN_WIDTH_PX, Math.min(maxAllowed, Math.round(widthPx)));
+}
 
 export const ASK_STARTER_PROMPTS = [
   'Explain the current O VI profile',
@@ -437,6 +467,7 @@ const SVG_ICONS = {
   send: '<path d="M8 12.75V3.5M3.8 7.6 8 3.4l4.2 4.2"/>',
   copy: '<rect x="5.2" y="5.2" width="7.6" height="8.2" rx="1.5"/><path d="M3.2 10.6V3.9a1.4 1.4 0 0 1 1.4-1.4h5.6"/>',
   reask: '<path d="M3.2 8a4.8 4.8 0 1 0 1.45-3.45"/><path d="M3.2 2.8v2.8H6"/>',
+  undo: '<path d="M5.6 3.6 2.6 6.6l3 3"/><path d="M2.6 6.6h6.9a3.4 3.4 0 0 1 0 6.8H7"/>',
   external: '<path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/><path d="M9.5 2.5h4v4"/><path d="M7.5 8.5 13.5 2.5"/>',
 } as const;
 
@@ -584,27 +615,90 @@ export function resolveConfiguredApiBase(explicit?: string): string | null {
 }
 
 export function safeSerializeToolResult(value: unknown, maxChars = 7800): string {
-  const seen = new WeakSet<object>();
+  // Objects on the path from the root: only these make a cycle; repeated shared objects are fine.
+  const ancestors: object[] = [];
   try {
-    const raw = JSON.stringify(value ?? { ok: true }, (_key, val: unknown) => {
+    const raw = JSON.stringify(value ?? { ok: true }, function (this: unknown, _key, val: unknown) {
       if (typeof val === 'bigint') {
         return val.toString();
       }
       if (val !== null && typeof val === 'object') {
-        if (seen.has(val)) {
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+        if (ancestors.includes(val)) {
           return '[Circular]';
         }
-        seen.add(val);
+        ancestors.push(val);
       }
       return val;
     });
     if (typeof raw === 'string') {
-      return raw.slice(0, maxChars);
+      return raw.length <= maxChars ? raw : truncateJson(JSON.parse(raw) as unknown, maxChars);
     }
   } catch {
     // Fall through to safe fallback payload.
   }
   return JSON.stringify({ ok: false, error: 'Tool result could not be serialized' });
+}
+
+/** Shorten arrays and strings until the JSON fits, so the model always gets valid JSON marked truncated. */
+function truncateJson(value: unknown, maxChars: number): string {
+  const shrink = (v: unknown, items: number, chars: number, depth: number): unknown => {
+    if (typeof v === 'string') return v.length > chars ? `${v.slice(0, chars)}…` : v;
+    if (Array.isArray(v)) return v.slice(0, items).map((x) => shrink(x, items, chars, depth + 1));
+    if (v !== null && typeof v === 'object') {
+      if (depth > 6) return '[…]';
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shrink(x, items, chars, depth + 1)]));
+    }
+    return v;
+  };
+  const isPlainObject = value !== null && typeof value === 'object' && !Array.isArray(value);
+  for (let items = 1000, chars = 4000; items >= 1; items = Math.floor(items * 0.7), chars = Math.floor(chars * 0.7)) {
+    const small = shrink(value, items, chars, 0);
+    const out = JSON.stringify(
+      isPlainObject ? { ...(small as Record<string, unknown>), truncated: true } : { truncated: true, value: small },
+    );
+    if (out.length <= maxChars) return out;
+  }
+  const ok = isPlainObject ? (value as Record<string, unknown>).ok : undefined;
+  return JSON.stringify({ ...(typeof ok === 'boolean' ? { ok } : {}), truncated: true, note: 'tool result too large to return' });
+}
+
+function utf8Bytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+function isPlainUserTurn(m: RemoteMessage): boolean {
+  return m.role === 'user' && !(Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result'));
+}
+
+/**
+ * Fit the messages of one request into `maxBytes` (UTF-8 JSON, as the server measures them): drop the
+ * oldest whole turns first, then replace tool results with a stub, oldest first. Tool use and result
+ * pairs and the final user message stay intact, so the server's pairing checks still pass.
+ */
+export function fitRemoteMessages(messages: RemoteMessage[], maxBytes = REMOTE_REQUEST_BYTES): RemoteMessage[] {
+  let out = messages;
+  while (utf8Bytes(out) > maxBytes) {
+    const next = out.findIndex((m, i) => i > 0 && isPlainUserTurn(m));
+    if (next < 0) break;
+    out = out.slice(next);
+  }
+  if (utf8Bytes(out) <= maxBytes) return out;
+  out = out.map((m) => ({ ...m, content: Array.isArray(m.content) ? m.content.map((b) => ({ ...b })) : m.content }));
+  for (const m of out) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type !== 'tool_result' || b.content === TRUNCATED_TOOL_RESULT) continue;
+      b.content = TRUNCATED_TOOL_RESULT;
+      if (utf8Bytes(out) <= maxBytes) return out;
+    }
+  }
+  return out;
+}
+
+/** The server's 422 for a request over its message count or byte limit (chat.rs validate_messages). */
+export function isRemoteSizeError(status: number, detail: string): boolean {
+  return status === 422 && /^(messages exceed \d+ bytes|at most \d+ messages)$/.test(detail.trim());
 }
 
 export function splitMarkdownBlocks(text: string): string[] {
@@ -646,6 +740,40 @@ export function splitMarkdownBlocks(text: string): string[] {
 function appendInlineFormatted(target: HTMLElement, text: string): void {
   // formatInlineLatexHtml escapes all HTML first (XSS-safe), preserves `code`, renders **bold**, $...$ LaTeX, and astro math.
   target.innerHTML = formatInlineLatexHtml(text);
+}
+
+const isPipeRow = (s: string): boolean => /^\|.*\|$/.test(s);
+const isTableSeparator = (s: string): boolean => /^\|(\s*:?-+:?\s*\|)+$/.test(s);
+
+function splitTableCells(row: string): string[] {
+  return row
+    .slice(1, -1)
+    .split(/(?<!\\)\|/)
+    .map((c) => c.trim().replace(/\\\|/g, '|'));
+}
+
+function buildMarkdownTable(header: string[], rows: string[][]): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'ask-msg-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'ask-msg-table';
+  const addRow = (parent: HTMLElement, cells: string[], tag: 'th' | 'td') => {
+    const tr = document.createElement('tr');
+    for (const cell of cells) {
+      const el = document.createElement(tag);
+      appendInlineFormatted(el, cell);
+      tr.appendChild(el);
+    }
+    parent.appendChild(tr);
+  };
+  const thead = document.createElement('thead');
+  addRow(thead, header, 'th');
+  const tbody = document.createElement('tbody');
+  for (const r of rows) addRow(tbody, r, 'td');
+  table.appendChild(thead);
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
 }
 
 export function appendMarkdownParagraph(container: HTMLElement, block: string): void {
@@ -692,7 +820,8 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
     fenceLines = [];
   };
 
-  for (const rawLine of rawLines) {
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
     const trimmed = rawLine.trim();
     if (!inFence) {
       const openFenceMatch = trimmed.match(/^```([^`]*)$/);
@@ -721,8 +850,34 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
       continue;
     }
 
+    // A pipe row is a table only when a |---| separator follows, so prose like |b| < 30 stays text.
+    if (isPipeRow(trimmed) && isTableSeparator(rawLines[i + 1]?.trim() ?? '')) {
+      flushPara();
+      flushList();
+      const rows: string[][] = [];
+      for (i += 2; i < rawLines.length && isPipeRow(rawLines[i].trim()); i++) {
+        rows.push(splitTableCells(rawLines[i].trim()));
+      }
+      i -= 1;
+      container.appendChild(buildMarkdownTable(splitTableCells(trimmed), rows));
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^#{1,6}\s+(.+?)(?:\s+#+)?$/);
+    if (headingMatch) {
+      flushPara();
+      flushList();
+      const p = document.createElement('p');
+      p.className = 'ask-msg-p ask-msg-h';
+      const strong = document.createElement('strong');
+      appendInlineFormatted(strong, headingMatch[1]);
+      p.appendChild(strong);
+      container.appendChild(p);
+      continue;
+    }
+
     const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
-    const olMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    const olMatch = trimmed.match(/^(\d+)[.)]\s+(.+)$/);
     if (ulMatch) {
       flushPara();
       if (curListKind !== 'ul') {
@@ -741,9 +896,11 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
         curList = document.createElement('ol');
         curList.className = 'ask-msg-list';
         curListKind = 'ol';
+        const start = Number.parseInt(olMatch[1], 10);
+        if (start !== 1) (curList as HTMLOListElement).start = start;
       }
       const li = document.createElement('li');
-      appendInlineFormatted(li, olMatch[1]);
+      appendInlineFormatted(li, olMatch[2]);
       curList!.appendChild(li);
     } else {
       flushList();
@@ -844,7 +1001,7 @@ function describeToolAction(name: string, input: Record<string, unknown>): strin
         ifu: '3D FITS IFU Viewer',
         shocks_cavities: 'Shocks & AGN Cavities Lab',
         radio: 'Radio / HI 21cm Observatory',
-        timeseries: 'Time-Series Evolution Studio',
+        timeseries: 'Time-Series Evolution',
         composer: 'Publication Figure Composer',
         lensing: 'Gravitational Lensing & Infall Lab',
         voigt_lab: 'Interactive Voigt Lab',
@@ -911,6 +1068,53 @@ function ensureAskDrawerStyles(): void {
 
     .ask-drawer.open {
       animation: ask-drawer-in 210ms var(--ease-flow) both;
+    }
+
+    .ask-drawer-resize-handle {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 8px;
+      z-index: 4;
+      touch-action: none;
+      user-select: none;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 140ms ease;
+    }
+
+    .ask-drawer-resize-handle::after {
+      content: '';
+      width: 2px;
+      height: 36px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      opacity: 0;
+      transition: opacity 140ms ease, height 140ms ease, background-color 140ms ease;
+    }
+
+    .ask-drawer-resize-handle:hover,
+    .ask-drawer-resize-handle.is-resizing {
+      background: color-mix(in srgb, var(--accent-soft) 50%, transparent);
+    }
+
+    .ask-drawer-resize-handle:hover::after,
+    .ask-drawer-resize-handle.is-resizing::after {
+      opacity: 1;
+      height: 52px;
+      background: var(--accent-text);
+    }
+
+    .ask-drawer-resize-handle:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: -2px;
+    }
+
+    .ask-drawer-resize-handle:focus-visible::after {
+      opacity: 1;
     }
 
     @keyframes ask-drawer-in {
@@ -1302,6 +1506,39 @@ function ensureAskDrawerStyles(): void {
       line-height: 1.48;
     }
 
+    .ask-msg-table-wrap {
+      max-width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border-hairline);
+      border-radius: 8px;
+    }
+
+    .ask-msg-table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 12px;
+      line-height: 1.4;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ask-msg-table th,
+    .ask-msg-table td {
+      padding: 4px 8px;
+      text-align: left;
+      white-space: nowrap;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .ask-msg-table th {
+      font-weight: 600;
+      background: color-mix(in srgb, var(--bg-surface-2) 60%, transparent);
+    }
+
+    .ask-msg-table tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
     .ask-msg-points {
       display: flex;
       flex-direction: column;
@@ -1403,7 +1640,10 @@ function ensureAskDrawerStyles(): void {
     .ask-cite-bib-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 3px;
+      min-height: 24px;
+      min-width: 24px;
       padding: 2px 8px 2px 6px;
       border: 0;
       border-left: 1px solid var(--border-hairline);
@@ -1455,7 +1695,10 @@ function ensureAskDrawerStyles(): void {
     .ask-action-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
+      min-height: 24px;
+      min-width: 24px;
       padding: 6px 11px;
       border-radius: 8px;
       border: 1px solid var(--accent-border);
@@ -1554,7 +1797,10 @@ function ensureAskDrawerStyles(): void {
     .ask-meta-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 4px;
+      min-height: 24px;
+      min-width: 24px;
       height: 24px;
       padding: 0 7px;
       border-radius: 6px;
@@ -1848,7 +2094,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         {
           label: '1. 3D Voronoi / Particle Ray-Tracing (SALSA, THOR, Trident)',
           detail:
-            'A straight ray at impact parameter b traverses the AREPO Voronoi mesh (TNG50, TNG-Cluster, Auriga via THOR or Rust KD-Tree Voronoi stepping) or SPH / MFM kernels (FIRE-2, SIMBA, EAGLE via Trident), sampling path length dl, density nH, temperature T, metallicity Z, and line-of-sight velocity v_los.',
+            'A straight ray at impact parameter b traverses the AREPO Voronoi mesh (TNG50, TNG-Cluster, Auriga via SALSA Voronoi stepping or Rust KD-Tree Voronoi stepping) or SPH / MFM kernels (FIRE-2, SIMBA, EAGLE via Trident), sampling path length dl, density nH, temperature T, metallicity Z, and line-of-sight velocity v_los.',
         },
         {
           label: '2. CLOUDY c17.03 Ionization Balance',
@@ -1867,7 +2113,8 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         },
       ],
       citations: [
-        'Byrohl & Nelson (2025) THOR',
+        'Nelson et al. (2026) SALSA',
+        'Byrohl & Nelson (2026) THOR',
         'Hummels et al. (2017) Trident',
         'Ferland et al. (2017) CLOUDY c17.03',
       ],
@@ -2311,7 +2558,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'Four Cosmic Gas Scales (901 Objects Across 12+ Simulation Suites)',
       paragraphs: [
-        `HaloSight unifies four astrophysical portals spanning 10 orders of magnitude in physical length. You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
+        `HaloSight unifies four astrophysical portals spanning 12 orders of magnitude in physical length (31 AU to 303 Mpc). You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
       ],
       points: [
         {
@@ -2320,7 +2567,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
             'TIGRESS three-phase MHD galactic patches and STARFORGE giant molecular clouds resolving supernova superbubbles, H II regions, and cold neutral/molecular filaments.',
         },
         {
-          label: 'CGM (12 pc to 400 kpc, 507 galaxies, 9 suites)',
+          label: 'CGM (12 pc to 400 kpc, 507 galaxies, 15 suites)',
           detail:
             'TNG50-1 Milky Way/M31 analogues (THOR spectra), FIRE-2 Latte/Elvis/Core zoom-ins (Trident HM2012), SIMBA, EAGLE, Auriga, CAMELS, and AGORA multiphase halos.',
         },
@@ -2381,11 +2628,17 @@ export class AskChatDrawer {
   private readonly getContext: () => AskStudioContext;
   private readonly onNavigate?: (action: AskNavigateAction) => void;
   private readonly onToolCall?: AskToolHandler;
+  private readonly snapshotState?: () => AskUndoSnapshot;
+  /** Only the latest turn's Undo stays live; older ones are removed. */
+  private undoBtnEl: HTMLButtonElement | null = null;
   private readonly onOpenWorkspace?: () => void;
   private readonly onClose?: () => void;
   private readonly fetchImpl: typeof fetch;
   private readonly apiBase: string | null;
 
+  private resizeHandleEl!: HTMLElement;
+  private currentWidthPx = 416;
+  private activeResizeCleanup: (() => void) | null = null;
   private contextBannerEl!: HTMLElement;
   private modePillEl!: HTMLElement;
   private modeDotEl!: HTMLElement;
@@ -2435,6 +2688,7 @@ export class AskChatDrawer {
       this.getContext = optionsOrGetContext.getContext;
       this.onNavigate = optionsOrGetContext.onNavigate;
       this.onToolCall = optionsOrGetContext.onToolCall;
+      this.snapshotState = optionsOrGetContext.snapshotState;
       this.onOpenWorkspace = optionsOrGetContext.onOpenWorkspace;
       this.onClose = optionsOrGetContext.onClose;
       this.apiBase = resolveConfiguredApiBase(optionsOrGetContext.apiBase);
@@ -2487,6 +2741,19 @@ export class AskChatDrawer {
   }
 
   private buildDom(): void {
+    // Left-edge width resize handle
+    this.resizeHandleEl = document.createElement('div');
+    this.resizeHandleEl.className = 'ask-drawer-resize-handle';
+    this.resizeHandleEl.setAttribute('role', 'separator');
+    this.resizeHandleEl.setAttribute('aria-orientation', 'vertical');
+    this.resizeHandleEl.setAttribute('aria-label', 'Resize Ask HaloSight drawer width');
+    this.resizeHandleEl.setAttribute('aria-valuemin', String(ASK_DRAWER_MIN_WIDTH_PX));
+    this.resizeHandleEl.setAttribute('aria-valuemax', String(ASK_DRAWER_MAX_WIDTH_PX));
+    this.resizeHandleEl.setAttribute('aria-valuenow', String(this.currentWidthPx));
+    this.resizeHandleEl.dataset.resizeHandle = 'ask-width';
+    this.resizeHandleEl.tabIndex = 0;
+    setElementCursor(this.resizeHandleEl, 'col-resize');
+
     // Header
     const header = document.createElement('div');
     header.className = 'ask-drawer-header';
@@ -2535,6 +2802,7 @@ export class AskChatDrawer {
       workspaceBtn.setAttribute('aria-label', 'Open AI Science Workspace');
       workspaceBtn.dataset.tooltip = 'Open Agent Dashboard (Tasks, Artifacts, Skills, Automations, BYO-AI)';
       workspaceBtn.textContent = 'Workspace';
+      setElementCursor(workspaceBtn, 'pointer');
       workspaceBtn.addEventListener('click', () => {
         this.onOpenWorkspace?.();
       });
@@ -2547,6 +2815,7 @@ export class AskChatDrawer {
     this.clearBtnEl.setAttribute('data-ask-clear', '');
     this.clearBtnEl.setAttribute('aria-label', 'Clear conversation');
     this.clearBtnEl.dataset.tooltip = 'Clear conversation history';
+    setElementCursor(this.clearBtnEl, 'pointer');
     const clearLabel = document.createElement('span');
     clearLabel.textContent = 'Clear';
     this.clearBtnEl.append(createSvgIcon('clear', 13), clearLabel);
@@ -2557,6 +2826,7 @@ export class AskChatDrawer {
     this.closeBtnEl.setAttribute('data-ask-close', '');
     this.closeBtnEl.setAttribute('aria-label', 'Close Ask drawer');
     this.closeBtnEl.dataset.tooltip = 'Close (Esc)';
+    setElementCursor(this.closeBtnEl, 'pointer');
     this.closeBtnEl.appendChild(createSvgIcon('close', 14));
 
     actions.append(this.clearBtnEl, this.closeBtnEl);
@@ -2640,6 +2910,7 @@ export class AskChatDrawer {
     this.sendBtnEl.setAttribute('data-ask-send', '');
     this.sendBtnEl.setAttribute('aria-label', 'Send question');
     this.sendBtnEl.dataset.tooltip = 'Send question (Enter)';
+    setElementCursor(this.sendBtnEl, 'pointer');
     this.sendBtnEl.appendChild(createSvgIcon('send', 14));
 
     this.formEl.append(inputLabel, this.inputEl, this.sendBtnEl);
@@ -2654,7 +2925,7 @@ export class AskChatDrawer {
 
     composerWrap.append(this.formEl, footerHint);
 
-    this.el.append(header, this.contextBannerEl, this.logEl, composerWrap);
+    this.el.append(this.resizeHandleEl, header, this.contextBannerEl, this.logEl, composerWrap);
     this.bindEvents();
   }
 
@@ -2667,6 +2938,7 @@ export class AskChatDrawer {
       btn.className = 'ask-chip';
       btn.setAttribute('data-ask-chip', '');
       btn.disabled = this.busy;
+      setElementCursor(btn, this.busy ? 'not-allowed' : 'pointer');
       const labelSpan = document.createElement('span');
       labelSpan.textContent = promptText;
       const arrowSpan = document.createElement('span');
@@ -2683,7 +2955,63 @@ export class AskChatDrawer {
     });
   }
 
+  private applyDrawerWidthPx(widthPx: number): void {
+    const vpWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1440;
+    const clamped = clampAskDrawerWidthPx(widthPx, vpWidth);
+    this.currentWidthPx = clamped;
+    this.el.style.width = `${clamped}px`;
+    this.el.dataset.askWidthPx = String(clamped);
+    this.resizeHandleEl?.setAttribute('aria-valuenow', String(clamped));
+  }
+
   private bindEvents(): void {
+    this.resizeHandleEl?.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      this.activeResizeCleanup?.();
+      const startX = e.clientX;
+      const rectWidth =
+        typeof this.el.getBoundingClientRect === 'function' ? this.el.getBoundingClientRect().width : 0;
+      const startWidth = rectWidth > 0 ? rectWidth : this.currentWidthPx;
+
+      this.resizeHandleEl.classList.add('is-resizing');
+      lockGlobalCursor('col-resize');
+      try {
+        this.resizeHandleEl.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore in headless/mock DOM
+      }
+
+      const onMove = (moveEv: PointerEvent) => {
+        const delta = startX - moveEv.clientX;
+        this.applyDrawerWidthPx(startWidth + delta);
+      };
+
+      const finish = () => {
+        if (!this.activeResizeCleanup) return;
+        this.activeResizeCleanup = null;
+        this.resizeHandleEl.classList.remove('is-resizing');
+        lockGlobalCursor(null);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+      };
+
+      this.activeResizeCleanup = finish;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+
+    this.resizeHandleEl?.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const step = e.shiftKey ? 48 : 24;
+        const delta = e.key === 'ArrowLeft' ? step : -step;
+        this.applyDrawerWidthPx(this.currentWidthPx + delta);
+      }
+    });
+
     const autoGrow = () => {
       this.inputEl.style.height = 'auto';
       const nextH = computeComposerHeightPx(this.inputEl.scrollHeight, MAX_COMPOSER_HEIGHT_PX);
@@ -2721,6 +3049,12 @@ export class AskChatDrawer {
 
     this.el.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        // Escape that cancels an IME composition belongs to the input method, not the drawer.
+        // stopPropagation keeps the global Escape handler (modalManager) from closing the drawer instead.
+        if (e.isComposing || e.keyCode === 229) {
+          e.stopPropagation();
+          return;
+        }
         consumeEscapeEvent(e);
         this.close();
         return;
@@ -2871,8 +3205,11 @@ export class AskChatDrawer {
     this.inputEl.disabled = next;
     this.sendBtnEl.disabled = next;
     this.clearBtnEl.disabled = next;
+    setElementCursor(this.sendBtnEl, next ? 'not-allowed' : 'pointer');
+    setElementCursor(this.clearBtnEl, next ? 'not-allowed' : 'pointer');
     for (const chip of this.chipButtons) {
       chip.disabled = next;
+      setElementCursor(chip, next ? 'not-allowed' : 'pointer');
     }
     this.sendBtnEl.setAttribute('aria-busy', String(next));
     if (next) {
@@ -2907,6 +3244,8 @@ export class AskChatDrawer {
       sections.push(reply.points.map((pt) => `${pt.label}: ${pt.detail}`).join('\n'));
     }
     if (reply.note) sections.push(reply.note);
+    // A notice-only bubble (a stopped turn) copies its notice rather than nothing.
+    if (sections.length === 0 && reply.notice) sections.push(reply.notice);
     return sections.join('\n\n');
   }
 
@@ -3008,6 +3347,7 @@ export class AskChatDrawer {
           const bibBtn = document.createElement('button');
           bibBtn.type = 'button';
           bibBtn.className = 'ask-cite-bib-btn';
+          setElementCursor(bibBtn, 'pointer');
           bibBtn.setAttribute('data-ask-cite-bibtex', entry.bibtexKey);
           bibBtn.setAttribute('aria-label', `Copy BibTeX for ${entry.shortLabel}`);
           bibBtn.dataset.tooltip = `Copy NASA ADS BibTeX (${entry.bibtexKey})`;
@@ -3054,6 +3394,7 @@ export class AskChatDrawer {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ask-action-btn';
+        setElementCursor(btn, 'pointer');
         if (act.attr) {
           btn.setAttribute('data-ask-action', act.attr);
         }
@@ -3088,6 +3429,7 @@ export class AskChatDrawer {
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'ask-meta-btn';
+    setElementCursor(copyBtn, 'pointer');
     copyBtn.setAttribute('data-ask-copy', '');
     copyBtn.setAttribute('aria-label', 'Copy response');
     const copyLabel = document.createElement('span');
@@ -3095,17 +3437,16 @@ export class AskChatDrawer {
     copyBtn.append(createSvgIcon('copy', 12), copyLabel);
     copyBtn.addEventListener('click', () => {
       const plain = this.formatReplyPlainText(reply);
-      const nav = typeof navigator !== 'undefined' ? navigator : undefined;
-      if (nav?.clipboard?.writeText) {
-        void nav.clipboard.writeText(plain).catch(() => {});
-      }
       uisfx.play('click');
-      copyBtn.classList.add('is-copied');
-      copyLabel.textContent = 'Copied';
-      window.setTimeout(() => {
-        copyBtn.classList.remove('is-copied');
-        copyLabel.textContent = 'Copy';
-      }, 1500);
+      // Clipboard API is missing on plain-http LAN origins; report what really happened.
+      void copyTextToClipboard(plain).then((ok) => {
+        copyBtn.classList.toggle('is-copied', ok);
+        copyLabel.textContent = ok ? 'Copied' : 'Copy failed';
+        window.setTimeout(() => {
+          copyBtn.classList.remove('is-copied');
+          copyLabel.textContent = 'Copy';
+        }, 1500);
+      });
     });
     tools.appendChild(copyBtn);
 
@@ -3113,6 +3454,7 @@ export class AskChatDrawer {
       const reaskBtn = document.createElement('button');
       reaskBtn.type = 'button';
       reaskBtn.className = 'ask-meta-btn';
+      setElementCursor(reaskBtn, 'pointer');
       reaskBtn.setAttribute('data-ask-reask', '');
       reaskBtn.setAttribute('aria-label', 'Re-ask question');
       const reaskLabel = document.createElement('span');
@@ -3126,6 +3468,31 @@ export class AskChatDrawer {
       tools.appendChild(reaskBtn);
     }
 
+    const undo = reply.undo;
+    if (undo) {
+      this.undoBtnEl?.remove();
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.className = 'ask-meta-btn';
+      setElementCursor(undoBtn, 'pointer');
+      undoBtn.setAttribute('data-ask-undo', '');
+      undoBtn.setAttribute('aria-label', 'Undo assistant changes');
+      undoBtn.dataset.tooltip = 'Restore the object, sightline, instrument and view from before this answer';
+      const undoLabel = document.createElement('span');
+      undoLabel.textContent = 'Undo';
+      undoBtn.append(createSvgIcon('undo', 12), undoLabel);
+      undoBtn.addEventListener('click', () => {
+        if (this.undoBtnEl !== undoBtn) return;
+        undo.restore();
+        uisfx.play('click');
+        undoBtn.disabled = true;
+        undoLabel.textContent = 'Undone';
+        this.undoBtnEl = null;
+      });
+      tools.appendChild(undoBtn);
+      this.undoBtnEl = undoBtn;
+    }
+
     metaRow.append(draftTag, tools);
     bubble.appendChild(metaRow);
 
@@ -3136,6 +3503,7 @@ export class AskChatDrawer {
   private clearConversation(): void {
     this.history = [];
     this.remoteHistory = [];
+    this.undoBtnEl = null;
     this.logEl.replaceChildren(this.emptyEl);
     this.refreshContextBanner();
     this.inputEl.focus();
@@ -3211,7 +3579,7 @@ export class AskChatDrawer {
   private async postChatTurn(
     messages: RemoteMessage[],
     turnSignal: AbortSignal,
-  ): Promise<{ res: Response; timedOut: boolean }> {
+  ): Promise<{ res: Response; payload: unknown }> {
     const controller = new AbortController();
     let timedOut = false;
     const onTurnAbort = () => controller.abort();
@@ -3231,7 +3599,16 @@ export class AskChatDrawer {
         body: JSON.stringify({ messages }),
         signal: controller.signal,
       });
-      return { res, timedOut };
+      // Read the body while the timer and turn abort are still armed; a stalled body must not hang the turn.
+      const payload = await new Promise<unknown>((resolve) => {
+        if (controller.signal.aborted) return resolve(null);
+        controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+        res.json().then(resolve, () => resolve(null));
+      });
+      if (timedOut && !turnSignal.aborted) {
+        throw Object.assign(new Error('Request timed out'), { isTimeout: true });
+      }
+      return { res, payload };
     } catch (err) {
       if (timedOut && !turnSignal.aborted) {
         throw Object.assign(new Error('Request timed out'), { isTimeout: true });
@@ -3247,6 +3624,7 @@ export class AskChatDrawer {
     question: string,
     ctx: AskStudioContext,
     turnSignal: AbortSignal,
+    turn: AskTurnRecord = { tools: [], snapshot: null },
   ): Promise<RemoteQueryOutcome> {
     if (turnSignal.aborted) {
       return { kind: 'aborted' };
@@ -3260,12 +3638,14 @@ export class AskChatDrawer {
       ...trimRemoteHistory(this.remoteHistory, 12),
       { role: 'user', content: `${prefix}\n${question}` },
     ];
-    const executedTools: string[] = [];
+    const executedTools = turn.tools;
+    let droppedHistory = false;
 
     try {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
         if (turnSignal.aborted) return { kind: 'aborted' };
-        const { res } = await this.postChatTurn(working, turnSignal);
+        working.splice(0, working.length, ...fitRemoteMessages(working));
+        const { res, payload: body } = await this.postChatTurn(working, turnSignal);
         if (turnSignal.aborted) return { kind: 'aborted' };
         if (res.status === 429 || res.status === 503) {
           const retryHeader = res.headers.get('retry-after');
@@ -3276,7 +3656,7 @@ export class AskChatDrawer {
               : res.status === 429
                 ? 30
                 : 5;
-          const errJson = (await res.json().catch(() => null)) as { detail?: string } | null;
+          const errJson = body as { detail?: string } | null;
           return {
             kind: 'rate_limited',
             status: res.status,
@@ -3285,7 +3665,7 @@ export class AskChatDrawer {
           };
         }
         if (!res.ok) {
-          const errJson = (await res.json().catch(() => null)) as {
+          const errJson = body as {
             detail?: string;
             error?: string;
           } | null;
@@ -3295,6 +3675,16 @@ export class AskChatDrawer {
               : typeof errJson?.error === 'string'
                 ? errJson.error
                 : '';
+          const turnStart = working.findIndex(isPlainUserTurn);
+          const lastQuestion = working.length - 1 - [...working].reverse().findIndex(isPlainUserTurn);
+          if (!droppedHistory && isRemoteSizeError(res.status, detail) && lastQuestion > turnStart) {
+            // Too much history: forget earlier turns and resend this one; tools that ran are not re-run.
+            droppedHistory = true;
+            this.remoteHistory = [];
+            working.splice(0, lastQuestion);
+            round -= 1;
+            continue;
+          }
           return {
             kind: 'error',
             reason: `Claude AI request failed (HTTP ${res.status}${detail ? `: ${detail}` : ''}).`,
@@ -3302,7 +3692,7 @@ export class AskChatDrawer {
           };
         }
 
-        const payload = (await res.json().catch(() => null)) as {
+        const payload = body as {
           content?: Array<Record<string, unknown>>;
           stop_reason?: string | null;
           answer?: string;
@@ -3369,6 +3759,7 @@ export class AskChatDrawer {
           const toolResults: RemoteContentBlock[] = [];
           for (const tu of toolUseBlocks) {
             if (turnSignal.aborted) return { kind: 'aborted' };
+            turn.snapshot ??= this.snapshotState?.() ?? null;
             executedTools.push(describeToolAction(tu.name, tu.input));
             let resultObj: Record<string, unknown>;
             let isError = false;
@@ -3465,20 +3856,35 @@ export class AskChatDrawer {
 
   private focusTrap: ModalFocusTrap | null = null;
 
+  /**
+   * Document-level Escape fallback while the drawer is open (e.g. if focus has not yet entered
+   * the drawer). Checks IME composition BEFORE consuming the event so cancelling an IME
+   * composition never gets swallowed by preventDefault().
+   */
+  private readonly onDocumentKeyDown = (e: KeyboardEvent): void => {
+    if (!this.opened || e.defaultPrevented || e.key !== 'Escape') return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (hasOpenModalOverlay(this.el)) return;
+    consumeEscapeEvent(e);
+    this.close();
+  };
+
   open(): void {
     if (this.opened) {
       this.refreshContextBanner();
       this.inputEl.focus();
       return;
     }
-    this.openerEl =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.openerEl = resolveModalOpenerElement(
+      document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    );
     this.opened = true;
     this.refreshContextBanner();
     this.el.hidden = false;
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('open');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    document.addEventListener('keydown', this.onDocumentKeyDown);
     uisfx.play('popover-open');
     if (this.apiBase !== null) {
       void this.probeRemoteEndpoint(true);
@@ -3491,7 +3897,9 @@ export class AskChatDrawer {
   }
 
   close(): void {
+    this.activeResizeCleanup?.();
     if (!this.opened) return;
+    document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.opened = false;
     this.activeTurnController?.abort();
@@ -3523,6 +3931,8 @@ export class AskChatDrawer {
   }
 
   destroy(): void {
+    this.activeResizeCleanup?.();
+    document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.close();
     this.activeTurnController?.abort();
     this.activeTurnController = null;
@@ -3552,6 +3962,9 @@ export class AskChatDrawer {
     }
 
     this.appendUserMessage(clean);
+    this.undoBtnEl?.remove();
+    this.undoBtnEl = null;
+    const turn: AskTurnRecord = { tools: [], snapshot: null };
     const turnController = new AbortController();
     this.activeTurnController = turnController;
     this.setBusy(true);
@@ -3564,7 +3977,7 @@ export class AskChatDrawer {
         if (turnController.signal.aborted) {
           aborted = true;
         } else if (this.remoteAvailable) {
-          const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal);
+          const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal, turn);
           if (outcome.kind === 'aborted' || turnController.signal.aborted) {
             aborted = true;
           } else if (outcome.kind === 'ok') {
@@ -3613,8 +4026,17 @@ export class AskChatDrawer {
       }
     }
 
+    const undo = turn.snapshot?.changed() ? turn.snapshot : undefined;
     if (aborted || turnController.signal.aborted || !reply) {
+      // Tools may already have changed the app before the stop; say so instead of leaving no trace.
+      if (turn.tools.length > 0) {
+        this.appendBotMessage({ notice: `Stopped. Already ran: ${turn.tools.join(', ')}.`, paragraphs: [], undo });
+      }
       return;
+    }
+    if (turn.tools.length > 0) {
+      reply.toolBadges ??= turn.tools;
+      reply.undo = undo;
     }
 
     this.history.push(

@@ -59,7 +59,7 @@ CGS_UI_DIR=ui/dist ./target/release/cgs-server
 **Fix:**
 - Ensure browser hardware acceleration is enabled (`chrome://gpu` should show `WebGL2: Hardware accelerated`).
 - In headless Playwright or remote Linux environments, verify Mesa/SwiftShader is available (`--use-gl=angle --use-angle=swiftshader`).
-- Open the **Perf HUD** (`View → Toggle GPU / FPS Perf HUD`) to inspect the active WebGL2 renderer string and frame time.
+- Open the **Perf HUD** (`Shift+Click` the StatusBar **Perf** button, or press `⌘K` / `Ctrl+K` → `Toggle GPU/FPS Perf HUD`) to inspect the active WebGL2 renderer string and frame time.
 
 ---
 
@@ -78,7 +78,7 @@ CGS_UI_DIR=ui/dist ./target/release/cgs-server
 
 ## `/ws/live` Python client returns `401 Unauthorized` or `-32001 Superseded`
 
-- **`401 Unauthorized`:** The server was started with `CGS_LIVE_TOKEN`. Pass the matching token as `Authorization: Bearer <token>` or `?token=<token>` in `CosmicGasLiveClient`.
+- **`401 Unauthorized`:** The server was started with `CGS_LIVE_TOKEN` or `CGS_AUTH_TOKEN`. Pass the matching token as `Authorization: Bearer <token>`, `?token=<token>`, or a `cgs_token` cookie in `HaloSightLiveClient` (`CosmicGasLiveClient`).
 - **`-32001 Superseded`:** Expected safety response when an older `sequence` number arrives after a newer command. Increment `sequence` monotonically on each client request.
 
 ---

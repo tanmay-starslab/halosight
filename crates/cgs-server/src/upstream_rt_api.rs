@@ -32,14 +32,23 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::{resolve_python_executable, security, AppState};
 
 /// Supported upstream photoionization / radiative-transfer engines.
-pub const SUPPORTED_RT_ENGINES: &[&str] =
-    &["cloudy", "pyneb", "rascas", "powderday", "thor", "smart"];
+pub const SUPPORTED_RT_ENGINES: &[&str] = &[
+    "cloudy",
+    "pyneb",
+    "radmc3d",
+    "rascas",
+    "powderday",
+    "thor",
+    "smart",
+];
 /// Supported CLOUDY deck syntax versions.
-pub const SUPPORTED_CLOUDY_VERSIONS: &[&str] = &["c23", "c17"];
+pub const SUPPORTED_CLOUDY_VERSIONS: &[&str] = &["c25", "c23", "c17"];
 /// Supported ionizing radiation field prescriptions.
 pub const SUPPORTED_RADIATION_FIELDS: &[&str] = &["hm12", "fg20", "agn", "blackbody", "starburst"];
 /// Allowed local input deck file extensions when loading via `input_file_path`.
-const ALLOWED_INPUT_EXTENSIONS: &[&str] = &["in", "cfg", "py", "toml", "yaml", "yml", "txt", "dat"];
+const ALLOWED_INPUT_EXTENSIONS: &[&str] = &[
+    "in", "inp", "cfg", "py", "toml", "yaml", "yml", "txt", "dat", "csv", "tsv", "out",
+];
 
 /// Maximum accepted inline deck size (128 KiB).
 pub const MAX_DECK_BYTES: usize = 128 * 1024;
@@ -73,6 +82,9 @@ pub struct EngineProbeEntry {
     pub default_mode: String,
     pub install_hint: String,
     pub deck_filename: String,
+    /// Managed env this engine was probed in (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +145,8 @@ pub struct GenerateDeckRequest {
     pub dust_to_gas_ratio: f64,
     #[serde(default = "default_inclination_deg")]
     pub inclination_deg: f64,
+    #[serde(default)]
+    pub line: Option<String>,
 }
 
 impl Default for GenerateDeckRequest {
@@ -155,6 +169,7 @@ impl Default for GenerateDeckRequest {
             tau_dust: default_tau_dust(),
             dust_to_gas_ratio: default_dust_to_gas_ratio(),
             inclination_deg: default_inclination_deg(),
+            line: None,
         }
     }
 }
@@ -226,6 +241,30 @@ pub struct GenerateDeckResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedLineInput {
+    #[serde(default)]
+    pub line_id: Option<String>,
+    pub wavelength_aa: f64,
+    pub flux: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadRtInputRequest {
+    #[serde(default = "default_upload_rt_filename")]
+    pub file_name: String,
+    pub content: String,
+    #[serde(default = "default_upload_rt_kind")]
+    pub kind: String,
+}
+
+fn default_upload_rt_filename() -> String {
+    "uploaded_input.txt".to_string()
+}
+fn default_upload_rt_kind() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRtRequest {
     #[serde(default = "default_engine")]
     pub engine: String,
@@ -235,6 +274,12 @@ pub struct RunRtRequest {
     pub deck_text: Option<String>,
     #[serde(default)]
     pub input_file_path: Option<String>,
+    #[serde(default)]
+    pub observed_lines: Vec<ObservedLineInput>,
+    #[serde(default)]
+    pub observed_spectrum_text: Option<String>,
+    #[serde(default)]
+    pub smart_params: Option<serde_json::Value>,
     #[serde(default)]
     pub params: GenerateDeckRequest,
 }
@@ -285,11 +330,26 @@ pub struct RunRtSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStepProvenance {
+    pub step: String,
+    pub engine_mode: String,
+    pub package: String,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRtResponse {
     pub engine: String,
     pub engine_mode: String,
+    #[serde(default)]
+    pub engine_label: Option<String>,
+    #[serde(default)]
+    pub engine_steps: Vec<EngineStepProvenance>,
     pub upstream_version: Option<String>,
     pub provenance_note: String,
+    #[serde(default)]
+    pub diagnostics: Option<Value>,
     pub elapsed_ms: u64,
     pub deck_filename: String,
     pub deck_text: String,
@@ -301,6 +361,9 @@ pub struct RunRtResponse {
     pub line_ratios: Vec<LineRatioRow>,
     pub emergent_spectrum: Vec<EmergentSpectrumPoint>,
     pub stdout_tail: String,
+    /// Managed env the run used (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 fn worker_semaphore() -> &'static Semaphore {
@@ -308,9 +371,22 @@ fn worker_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_RT_WORKERS))
 }
 
-fn status_cache() -> &'static Mutex<Option<(Instant, UpstreamRtStatusResponse)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, UpstreamRtStatusResponse)>>> = OnceLock::new();
+/// Cached status with the managed envs it was probed in, so an env install or removal is seen
+/// at once rather than after the TTL.
+type StatusCacheEntry = (
+    Instant,
+    Vec<(&'static str, String)>,
+    UpstreamRtStatusResponse,
+);
+
+fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<StatusCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clear the cached `GET /api/upstream-rt/status` probe (e.g. after `/api/backends/install`).
+pub async fn invalidate_status_cache() {
+    *status_cache().lock().await = None;
 }
 
 fn validate_finite_range(name: &str, val: f64, lo: f64, hi: f64) -> Result<(), String> {
@@ -339,7 +415,7 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
     clean.cloudy_version = clean.cloudy_version.trim().to_ascii_lowercase();
     if !SUPPORTED_CLOUDY_VERSIONS.contains(&clean.cloudy_version.as_str()) {
         return Err(format!(
-            "Unsupported cloudy_version '{}'; expected 'c23' or 'c17'",
+            "Unsupported cloudy_version '{}'; expected 'c25', 'c23' or 'c17'",
             clean.cloudy_version
         ));
     }
@@ -369,7 +445,8 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
     validate_finite_range("log_hden", clean.log_hden, -8.0, 12.0)?;
     validate_finite_range("log_u", clean.log_u, -6.0, 2.0)?;
     validate_finite_range("log_z_solar", clean.log_z_solar, -4.0, 1.5)?;
-    validate_finite_range("log_nh_stop", clean.log_nh_stop, 14.0, 25.0)?;
+    let log_nh_min = if clean.engine == "thor" { 10.0 } else { 14.0 };
+    validate_finite_range("log_nh_stop", clean.log_nh_stop, log_nh_min, 25.0)?;
     validate_finite_range("temperature_k", clean.temperature_k, 10.0, 1.0e8)?;
     validate_finite_range(
         "electron_density_cm3",
@@ -385,10 +462,26 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
             clean.n_photons
         ));
     }
-    validate_finite_range("v_exp_kms", clean.v_exp_kms, 0.0, 3000.0)?;
+    let v_exp_min = if clean.engine == "thor" { -1000.0 } else { 0.0 };
+    validate_finite_range("v_exp_kms", clean.v_exp_kms, v_exp_min, 3000.0)?;
     validate_finite_range("tau_dust", clean.tau_dust, 0.0, 50.0)?;
     validate_finite_range("dust_to_gas_ratio", clean.dust_to_gas_ratio, 1.0e-5, 0.2)?;
     validate_finite_range("inclination_deg", clean.inclination_deg, 0.0, 90.0)?;
+    if let Some(ref line) = clean.line {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 32
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
+        {
+            return Err(
+                "Parameter 'line' must be 1-32 ASCII alphanumeric, '_', '-', or '/' characters"
+                    .to_string(),
+            );
+        }
+        clean.line = Some(trimmed.to_string());
+    }
 
     Ok(clean)
 }
@@ -401,12 +494,7 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/upstream_rt_worker.py"),
-        PathBuf::from("../scripts/upstream_rt_worker.py"),
-        PathBuf::from("../../scripts/upstream_rt_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/upstream_rt_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("upstream_rt_worker.py");
     for c in candidates {
         if c.is_file() {
             return Ok(c);
@@ -444,13 +532,14 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     Ok((out, truncated))
 }
 
-async fn invoke_rt_worker(
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
+pub(crate) async fn invoke_rt_worker(
+    (python, group): (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
     let script = resolve_worker_script().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let python = resolve_python_executable();
 
     let _permit = tokio::time::timeout(Duration::from_secs(3), worker_semaphore().acquire())
         .await
@@ -467,7 +556,7 @@ async fn invoke_rt_worker(
             )
         })?;
 
-    let mut cmd = Command::new(&python);
+    let mut cmd = Command::new(python);
     cmd.arg(&script)
         .arg(subcommand)
         .stdin(if stdin_json.is_some() {
@@ -479,6 +568,32 @@ async fn invoke_rt_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    cmd.env_clear();
+    for var in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "CLOUDY_DATA_PATH",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    cmd.env("MPLBACKEND", "Agg");
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -575,7 +690,7 @@ async fn invoke_rt_worker(
 fn read_confined_input_file(raw_path: &str, cache_dir: &Path) -> Result<String, (StatusCode, String)> {
     let roots = security::allowed_data_roots(Some(cache_dir), true);
     let canonical = security::validate_confined_local_path(raw_path, &roots, true)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
 
     let label = security::sanitized_path_label(&canonical);
     let ext = canonical
@@ -654,20 +769,29 @@ pub async fn upstream_rt_status_handler(
             .into_response();
     }
 
+    let groups = state
+        .envs
+        .managed_groups(SUPPORTED_RT_ENGINES.iter().copied());
     if !query.refresh {
         let guard = status_cache().lock().await;
-        if let Some((ts, cached)) = guard.as_ref() {
-            if ts.elapsed() < STATUS_CACHE_TTL {
+        if let Some((ts, g, cached)) = guard.as_ref() {
+            if ts.elapsed() < STATUS_CACHE_TTL && *g == groups {
                 return (StatusCode::OK, Json(cached.clone())).into_response();
             }
         }
     }
 
-    match invoke_rt_worker("status", None, STATUS_TIMEOUT).await {
+    let default_python = resolve_python_executable();
+    let status =
+        match invoke_rt_worker((&default_python, None), "status", None, STATUS_TIMEOUT).await {
+            Ok(bytes) => Ok(overlay_managed_status(bytes, &groups).await),
+            Err(e) => Err(e),
+        };
+    match status {
         Ok(bytes) => match serde_json::from_slice::<UpstreamRtStatusResponse>(&bytes) {
             Ok(parsed) => {
                 let mut guard = status_cache().lock().await;
-                *guard = Some((Instant::now(), parsed.clone()));
+                *guard = Some((Instant::now(), groups, parsed.clone()));
                 (StatusCode::OK, Json(parsed)).into_response()
             }
             Err(e) => (
@@ -680,6 +804,52 @@ pub async fn upstream_rt_status_handler(
         },
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
+}
+
+/// Engines that run in an installed managed env (PyNeb in `cgm`) report that env; the summary
+/// fields follow. Returns the worker bytes unchanged when no env applies.
+async fn overlay_managed_status(bytes: Vec<u8>, groups: &[(&'static str, String)]) -> Vec<u8> {
+    if groups.is_empty() {
+        return bytes;
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return bytes;
+    };
+    for (g, py) in groups {
+        let probe = invoke_rt_worker((py, Some(g)), "status", None, STATUS_TIMEOUT)
+            .await
+            .map_err(|(_, e)| e)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        crate::envs::overlay_status_rows(
+            &mut val,
+            &probe,
+            g,
+            ("engines", "id", "available"),
+            crate::envs::group_for_toolkit,
+        );
+    }
+    let available: Vec<String> = val["engines"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|e| e["available"] == true)
+                .filter_map(|e| e["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    val["any_upstream_available"] = serde_json::json!(!available.is_empty());
+    // Same wording as the worker's `status`, so the message never names an engine the rows deny.
+    val["message"] = serde_json::json!(if available.is_empty() {
+        "No upstream RT/photoionization binaries or packages found in PATH/Python; \
+         native deck generation and analytical physics preview are ready."
+            .to_string()
+    } else {
+        format!(
+            "Detected upstream RT/photoionization backends: {}.",
+            available.join(", ")
+        )
+    });
+    serde_json::to_vec(&val).unwrap_or(bytes)
 }
 
 /// `POST /api/upstream-rt/generate-deck`
@@ -718,13 +888,110 @@ pub async fn upstream_rt_generate_deck_handler(
         }
     };
 
-    match invoke_rt_worker("generate-deck", Some(&payload), DECK_TIMEOUT).await {
+    // Writing a deck needs no toolkit: the default interpreter, as before.
+    let default_python = resolve_python_executable();
+    match invoke_rt_worker(
+        (&default_python, None),
+        "generate-deck",
+        Some(&payload),
+        DECK_TIMEOUT,
+    )
+    .await
+    {
         Ok(bytes) => match serde_json::from_slice::<GenerateDeckResponse>(&bytes) {
             Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
                     "error": format!("Failed to parse generated deck response: {e}")
+                })),
+            )
+                .into_response(),
+        },
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// `POST /api/upstream-rt/upload-input` — validate & parse browser-uploaded decks,
+/// PyNeb observed line-flux CSVs, or RADMC-3D `spectrum.out` files.
+pub async fn upstream_rt_upload_input_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UploadRtInputRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
+    let kind = req.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "auto" | "deck" | "observed_lines" | "spectrum_out") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "kind must be one of: auto, deck, observed_lines, spectrum_out"
+            })),
+        )
+            .into_response();
+    }
+    if req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded content must not be empty" })),
+        )
+            .into_response();
+    }
+    if req.content.len() > MAX_DECK_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!("Uploaded file exceeds maximum allowed size ({MAX_DECK_BYTES} bytes)")
+            })),
+        )
+            .into_response();
+    }
+    if req.content.as_bytes().contains(&0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded file contains forbidden NUL byte" })),
+        )
+            .into_response();
+    }
+
+    let worker_req = serde_json::json!({
+        "file_name": req.file_name,
+        "content": req.content,
+        "kind": kind,
+    });
+    let payload = match serde_json::to_vec(&worker_req) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Serialization error: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let default_python = resolve_python_executable();
+    match invoke_rt_worker(
+        (&default_python, None),
+        "upload-input",
+        Some(&payload),
+        DECK_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("Failed to parse upload-input response: {e}")
                 })),
             )
                 .into_response(),
@@ -803,10 +1070,58 @@ pub async fn upstream_rt_run_handler(
         },
     };
 
+    if req.observed_lines.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "At most 256 observed emission lines are supported per run"
+            })),
+        )
+            .into_response();
+    }
+    for (idx, line) in req.observed_lines.iter().enumerate() {
+        if !line.wavelength_aa.is_finite()
+            || !line.flux.is_finite()
+            || line.wavelength_aa <= 0.0
+            || line.flux <= 0.0
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Observed line #{idx} must have finite positive wavelength_aa and flux")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref spec_txt) = req.observed_spectrum_text {
+        if spec_txt.len() > MAX_DECK_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": format!("observed_spectrum_text exceeds maximum size ({MAX_DECK_BYTES} bytes)")
+                })),
+            )
+                .into_response();
+        }
+        if spec_txt.as_bytes().contains(&0) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "observed_spectrum_text contains forbidden NUL byte"
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let worker_req = serde_json::json!({
         "engine": validated_params.engine,
         "prefer_upstream": req.prefer_upstream,
         "deck_text": final_deck,
+        "observed_lines": req.observed_lines,
+        "observed_spectrum_text": req.observed_spectrum_text,
+        "smart_params": req.smart_params,
         "params": validated_params,
     });
 
@@ -821,9 +1136,16 @@ pub async fn upstream_rt_run_handler(
         }
     };
 
-    match invoke_rt_worker("run", Some(&payload), RUN_TIMEOUT).await {
+    let (python, group) = state.envs.toolkit_python(
+        &req.engine.trim().to_ascii_lowercase(),
+        resolve_python_executable,
+    );
+    match invoke_rt_worker((&python, group), "run", Some(&payload), RUN_TIMEOUT).await {
         Ok(bytes) => match serde_json::from_slice::<RunRtResponse>(&bytes) {
-            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Ok(mut resp) => {
+                resp.env_group = group.map(str::to_string);
+                (StatusCode::OK, Json(resp)).into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
@@ -842,6 +1164,25 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_failed_env_probe_leaves_no_message_naming_the_engine() {
+        let base = serde_json::json!({
+            "engines": [{ "id": "pyneb", "available": true, "version": "1.1.32" }],
+            "any_upstream_available": true,
+            "message": "Detected upstream RT/photoionization backends: pyneb.",
+        });
+        let groups = [("cgm", "/nonexistent/halosight-test/python".to_string())];
+        let out = overlay_managed_status(serde_json::to_vec(&base).unwrap(), &groups).await;
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["engines"][0]["available"], false);
+        assert_eq!(v["any_upstream_available"], false);
+        assert!(
+            !v["message"].as_str().unwrap().contains("pyneb"),
+            "{}",
+            v["message"]
+        );
+    }
 
     #[test]
     fn validate_deck_params_accepts_valid_and_rejects_injection() {
@@ -894,9 +1235,10 @@ mod tests {
             .await
             .unwrap();
         let status: UpstreamRtStatusResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(status.engines.len(), 6);
+        assert_eq!(status.engines.len(), 7);
         assert!(status.engines.iter().any(|e| e.id == "cloudy"));
         assert!(status.engines.iter().any(|e| e.id == "pyneb"));
+        assert!(status.engines.iter().any(|e| e.id == "radmc3d"));
         assert!(status.engines.iter().any(|e| e.id == "rascas"));
         assert!(status.engines.iter().any(|e| e.id == "powderday"));
         assert!(status.engines.iter().any(|e| e.id == "thor"));
@@ -932,8 +1274,11 @@ mod tests {
         assert_eq!(deck.engine, "cloudy");
         assert_eq!(deck.filename, "cloudy.in");
         assert!(deck.deck_text.contains("hden -2.500 log"));
-        assert!(deck.deck_text.contains("ionization parameter -1.800 log"));
-        assert!(deck.deck_text.contains("table HM12 redshift 0.500"));
+        assert!(
+            !deck.deck_text.contains("ionization parameter"),
+            "HM12 deck must not emit conflicting ionization parameter card"
+        );
+        assert!(deck.deck_text.contains("table HM12 redshift 0.500 factor="));
 
         // 3. POST /api/upstream-rt/generate-deck rejects shell injection in model_name
         let bad_req = serde_json::json!({
@@ -1012,6 +1357,146 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Upload observed lines CSV via /api/upstream-rt/upload-input
+        let upload_req = serde_json::json!({
+            "file_name": "nebula.csv",
+            "kind": "auto",
+            "content": "line_id,wavelength_aa,flux\nOIII_4363,4363.21,0.08\nOIII_5007,5006.84,5.2\n"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/upload-input")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&upload_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let up_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(up_json["detected_kind"], "observed_lines");
+        assert_eq!(up_json["count"], 2);
+
+        // 4. Run radmc3d engine and verify honest provenance fields
+        let r3d_req = serde_json::json!({
+            "engine": "radmc3d",
+            "prefer_upstream": false,
+            "params": { "engine": "radmc3d", "inclination_deg": 35.0 }
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&r3d_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let r3d_res: RunRtResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(r3d_res.engine, "radmc3d");
+        assert_eq!(r3d_res.engine_mode, "builtin_preview");
+        assert!(r3d_res
+            .engine_label
+            .as_deref()
+            .unwrap_or("")
+            .contains("Analytical Preview"));
+        assert!(!r3d_res.engine_steps.is_empty());
+
+        // 5. Run smart engine with smart_params forwarding
+        let smart_req = serde_json::json!({
+            "engine": "smart",
+            "prefer_upstream": false,
+            "smart_params": {
+                "preset_id": "ceers_obscured_agn",
+                "redshift": 2.4,
+                "n_walkers": 16,
+                "n_steps": 320,
+                "seed": 42,
+                "initial_params": {
+                    "log10_m_star": 10.65,
+                    "log10_sfr": 2.05,
+                    "f_agn": 0.42,
+                    "tau_v": 5.2,
+                    "inclination_deg": 72.0
+                }
+            },
+            "params": { "engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4 }
+        });
+        let smart_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&smart_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(smart_resp.status(), StatusCode::OK);
+        let smart_body = axum::body::to_bytes(smart_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let smart_res: RunRtResponse = serde_json::from_slice(&smart_body).unwrap();
+        assert_eq!(smart_res.engine, "smart");
+        assert_eq!(smart_res.engine_mode, "builtin_preview");
+        assert!(smart_res.deck_text.contains("preset_id: ceers_obscured_agn"));
+        assert!(smart_res.deck_text.contains("n_walkers: 16"));
+
+        // 6. Run cloudy engine on /api/upstream-rt/run and verify non-conflicting HM12 deck & provenance
+        let cloudy_req = serde_json::json!({
+            "engine": "cloudy",
+            "prefer_upstream": false,
+            "params": {
+                "engine": "cloudy",
+                "radiation_field": "hm12",
+                "model_name": "cgm_hm12_check",
+                "redshift": 0.5,
+                "log_hden": -3.0,
+                "log_z_solar": -0.5
+            }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&cloudy_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let cl_res: RunRtResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cl_res.engine, "cloudy");
+        assert_eq!(cl_res.engine_mode, "builtin_preview");
+        assert!(cl_res.deck_text.contains("table HM12 redshift 0.500"));
+        assert!(
+            !cl_res.deck_text.contains("ionization parameter"),
+            "HM12 deck from /api/upstream-rt/run must not emit conflicting ionization parameter card:\n{}",
+            cl_res.deck_text
+        );
+        assert!(!cl_res.cooling_curve.is_empty());
+        assert!(!cl_res.line_ratios.is_empty());
     }
 }

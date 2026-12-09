@@ -7,6 +7,11 @@
  * FitsWorkspace (2D Maps) — Calm Graphite Axis Swipe-Pills & Quiet Toolbar
  * ---------------------------------------------------------------------------- */
 
+.cgs-fits-workspace {
+  width: 100%;
+  max-width: none;
+}
+
 .cgs-fits-workspace .cgs-fits-header {
   padding: 6px 12px;
   background: var(--bg-surface, #212121);

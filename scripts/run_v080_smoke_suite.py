@@ -54,8 +54,25 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SCHEMA_VERSION = "v0.8.0-smoke-v1"
-RELEASE_TAG = "v0.8.0"
+DEFAULT_WORKSPACE_VERSION = "0.8.2"
+
+
+def _read_workspace_version(root: Path) -> Optional[str]:
+    cargo_toml = root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return None
+    text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+    return match.group(1) if match else None
+
+
+def resolve_release_metadata(root: Path) -> Tuple[str, str]:
+    ws_version = _read_workspace_version(root) or DEFAULT_WORKSPACE_VERSION
+    release_tag = f"v{ws_version}"
+    return release_tag, f"{release_tag}-smoke-v1"
+
+
+RELEASE_TAG, SCHEMA_VERSION = resolve_release_metadata(Path(__file__).resolve().parents[1])
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap
@@ -101,9 +118,40 @@ FORBIDDEN_1D_IN_SPLAT_RE = re.compile(
     r"synthesize_spectrum|raycast|extract_analytical_1d_sightline)\b|/api/(?:spectrum|spectra|sightline)\b)"
 )
 
-ROUTE_DECL_RE = re.compile(
-    r"""\.route\(\s*"([^"]+)"\s*,\s*([^)]+)\)"""
-)
+ROUTE_HEAD_RE = re.compile(r"""\.route\(\s*"([^"]+)"\s*,\s*""")
+
+
+def _iter_route_declarations(code: str) -> List[Tuple[str, str]]:
+    """Extract (route_path, full_handler_expr) from Axum .route(...) calls without truncating on nested parens."""
+    routes: List[Tuple[str, str]] = []
+    n = len(code)
+    for match in ROUTE_HEAD_RE.finditer(code):
+        route_path = match.group(1)
+        i = match.end()
+        depth = 1
+        in_str = False
+        while i < n and depth > 0:
+            ch = code[i]
+            if in_str:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+                i += 1
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        handler_expr = code[match.end() : i].strip()
+        routes.append((route_path, handler_expr))
+    return routes
 
 PAPER_AC_EXPECTED_FILES: Tuple[str, ...] = (
     "manuscript.tex",
@@ -114,6 +162,9 @@ PAPER_AC_EXPECTED_FILES: Tuple[str, ...] = (
 LIVE_ENDPOINTS: Tuple[Tuple[str, str, bool], ...] = (
     # (check_name, path, expect_json_object)
     ("live_api_health", "/api/health", True),
+    ("live_check_update", "/api/check-update", True),
+    ("live_cloudy_models", "/api/cloudy/models", True),
+    ("live_cloudy_emissivities", "/api/cloudy/emissivities", True),
     ("live_docs", "/docs/", False),
     ("live_splats_status", "/api/splats/status", True),
 )
@@ -500,6 +551,7 @@ def check_release_docs_and_paper(root: Path) -> SmokeCheckResult:
     t0 = time.perf_counter()
     issues: List[str] = []
 
+    ws_version = _read_workspace_version(root)
     changelog_path = root / "CHANGELOG.md"
     changelog_ok = False
     changelog_bytes = 0
@@ -513,6 +565,13 @@ def check_release_docs_and_paper(root: Path) -> SmokeCheckResult:
         elif "# Changelog" not in text or "## [" not in text:
             issues.append(
                 "CHANGELOG.md missing expected Keep-a-Changelog headings ('# Changelog' and '## [')"
+            )
+        elif ws_version is not None and not re.search(
+            rf"(?m)^##\s+\[{re.escape(ws_version)}\](?:\s+-\s+\d{{4}}-\d{{2}}-\d{{2}})?\s*$",
+            text,
+        ):
+            issues.append(
+                f"CHANGELOG.md missing section heading for current workspace version [{ws_version}]"
             )
         else:
             changelog_ok = True
@@ -611,9 +670,7 @@ def check_astro_3dgs_scientific_boundary(root: Path) -> SmokeCheckResult:
         code = _strip_rust_comments_keep_strings(
             server_lib.read_text(encoding="utf-8", errors="replace")
         )
-        for match in ROUTE_DECL_RE.finditer(code):
-            route_path = match.group(1)
-            handler_expr = match.group(2)
+        for route_path, handler_expr in _iter_route_declarations(code):
             if route_path.startswith("/api/splats"):
                 splat_routes_found.append(route_path)
                 if "splats_api::" not in handler_expr:
@@ -857,9 +914,11 @@ def run_smoke_suite(
     passed_count = sum(1 for item in checks if item.ok)
     failed_count = len(checks) - passed_count
 
+    release_tag, schema_version = resolve_release_metadata(resolved_root)
+
     return {
-        "schema_version": SCHEMA_VERSION,
-        "release": RELEASE_TAG,
+        "schema_version": schema_version,
+        "release": release_tag,
         "mode": "live" if normalized_url is not None else "offline",
         "root": str(resolved_root),
         "base_url": normalized_url,

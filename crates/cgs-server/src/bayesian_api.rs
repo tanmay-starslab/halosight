@@ -300,4 +300,102 @@ mod tests {
         .unwrap();
         assert!(csv_text.contains("log_nh,log_z,log_t,log_n_hi,log_u,log_l_kpc"));
     }
+
+    #[tokio::test]
+    async fn test_api_bayesian_rejects_invalid_inputs_with_400() {
+        let app = test_router();
+        let valid_obs = serde_json::json!([
+            { "ion": "HI", "log_n": 15.2, "sigma": 0.12, "flag": "detection" }
+        ]);
+
+        // 1. Out-of-range redshift (-0.5) -> HTTP 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/bayesian/infer")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "observations": valid_obs,
+                            "redshift": -0.5,
+                            "compute_evidence": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Non-positive sigma (0.0) -> HTTP 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/bayesian/infer")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "observations": [
+                                { "ion": "HI", "log_n": 15.2, "sigma": 0.0, "flag": "detection" }
+                            ],
+                            "redshift": 0.2,
+                            "compute_evidence": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Inverted priors.log_nh ([0.0, -3.0]) -> HTTP 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/bayesian/infer")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "observations": valid_obs,
+                            "redshift": 0.2,
+                            "priors": { "log_nh": [0.0, -3.0] },
+                            "compute_evidence": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Out-of-range redshift on /api/bayes/model-compare -> HTTP 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/bayes/model-compare")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "observations": valid_obs,
+                            "redshift": 4.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
 }

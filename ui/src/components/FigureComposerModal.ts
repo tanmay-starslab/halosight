@@ -286,7 +286,7 @@ function ensureComposerStyles(): void {
     }
     .composer-card {
       width: min(1020px, calc(100vw - 28px));
-      max-height: calc(100vh - 32px);
+      max-height: calc(var(--vh, 100vh) - 32px);
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);
@@ -602,7 +602,7 @@ export class FigureComposerModal {
             </div>
 
             <div class="composer-preview-wrap">
-              <canvas
+              <canvas role="img"
                 class="composer-preview-canvas"
                 width="1065"
                 height="768"

@@ -8,7 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import type { ObsArchiveSpectrumPayload } from './SpectraPane';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ArchiveCollectorTabId = 'cone' | 'adql' | 'crossmatch' | 'cache' | 'spectra';
 
 export interface ArchiveCollectorModalOptions {
@@ -339,7 +339,7 @@ export class ArchiveCollectorModal {
         <div class="arch-header">
           <div class="arch-title-wrap">
             <div class="arch-title-row">
-              <h2 id="cgs-arch-title" class="arch-title">IVOA TAP Observational Archive Collector &amp; Galaxy–QSO Studio</h2>
+              <h2 id="cgs-arch-title" class="arch-title">IVOA TAP Observational Archive Collector &amp; Galaxy–QSO</h2>
               <span
                 class="arch-badge ok"
                 data-tip-title="C5 Archive Security Policy"
@@ -365,7 +365,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab active"
-            role="tab"
+            role="tab" tabindex="0"
             data-arch-tab="cone"
             aria-selected="true"
             data-tip-title="Cone Search & Presets"
@@ -374,16 +374,16 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="adql"
             aria-selected="false"
-            data-tip-title="ADQL Query Studio"
+            data-tip-title="ADQL Query"
             data-tip="Write and execute read-only IVOA ADQL SELECT queries with automatic SQL injection protection."
-          >2. ADQL Query Studio</button>
+          >2. ADQL Query</button>
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="crossmatch"
             aria-selected="false"
             data-tip-title="Galaxy–QSO Pair Cross-Match"
@@ -392,7 +392,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="cache"
             aria-selected="false"
             data-tip-title="Cached Datasets & Ingest"
@@ -401,7 +401,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="spectra"
             aria-selected="false"
             data-tip-title="Fetch Observed Spectrum"
@@ -581,11 +581,7 @@ export class ArchiveCollectorModal {
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-arch-tab]').forEach((btn) => {
-      const isActive = btn.dataset.archTab === this.activeTab;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-arch-tab]')), (btn) => btn.dataset.archTab === this.activeTab);
   }
 
   private async bootstrapData(): Promise<void> {
@@ -605,6 +601,9 @@ export class ArchiveCollectorModal {
 
   private async refreshObsCatalog(): Promise<void> {
     const { controller, gen } = this.beginOp('obsCatalog');
+    if (this.obsTargets.length === 0) {
+      this.renderBody();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/obs-archive/catalog`, {
         cache: 'no-store',
@@ -615,13 +614,13 @@ export class ArchiveCollectorModal {
       if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.obsTargets = data.targets ?? [];
       this.obsAllowlistedHosts = data.allowlisted_hosts ?? [];
-      this.renderBody();
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/obs-archive/catalog';
-      this.renderBody();
     } finally {
-      this.finishOp('obsCatalog', controller);
+      if (this.finishOp('obsCatalog', controller, gen)) {
+        this.renderBody();
+      }
     }
   }
 
@@ -665,6 +664,9 @@ export class ArchiveCollectorModal {
 
   private async refreshProviders(): Promise<void> {
     const { controller, gen } = this.beginOp('providers');
+    if (this.presets.length === 0) {
+      this.renderBody();
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/archive/providers`, {
         cache: 'no-store',
@@ -681,13 +683,13 @@ export class ArchiveCollectorModal {
       if (!this.adqlText && this.presets.length > 0) {
         this.adqlText = this.presets[0].adql;
       }
-      this.renderBody();
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('providers', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/archive/providers';
-      this.renderBody();
     } finally {
-      this.finishOp('providers', controller);
+      if (this.finishOp('providers', controller, gen)) {
+        this.renderBody();
+      }
     }
   }
 
@@ -942,14 +944,14 @@ export class ArchiveCollectorModal {
           </div>
         </div>
         ${table.notice ? `<div class="arch-notice">${escapeHtml(table.notice)}</div>` : ''}
-        <div class="arch-table-wrap">
+        <div class="arch-table-wrap" tabindex="0" role="region" aria-label="${escapeHtml(table.title)} results table">
           <table class="arch-table">
             <thead>
               <tr>
                 ${cols
                   .map(
                     (c) =>
-                      `<th>${escapeHtml(c.name)}${c.unit ? ` <span style="opacity:0.7;">[${escapeHtml(c.unit)}]</span>` : ''}</th>`,
+                      `<th>${escapeHtml(c.name)}${c.unit ? ` <span style="font-weight:500;">[${escapeHtml(c.unit)}]</span>` : ''}</th>`,
                   )
                   .join('')}
               </tr>
@@ -988,9 +990,11 @@ export class ArchiveCollectorModal {
         )
         .join('');
 
-      const presetCards = this.presets
-        .map(
-          (p) => `
+      const presetCards =
+        this.presets.length > 0
+          ? this.presets
+              .map(
+                (p) => `
           <button
             type="button"
             class="arch-preset-card ${this.selectedPresetId === p.id ? 'active' : ''}"
@@ -1005,8 +1009,20 @@ export class ArchiveCollectorModal {
             <div class="arch-preset-desc">${escapeHtml(p.description)}</div>
           </button>
         `,
-        )
-        .join('');
+              )
+              .join('')
+          : this.opAborts.has('providers')
+            ? [0, 1, 2]
+                .map(
+                  () => `
+          <div class="cgs-skeleton-card" role="status" aria-busy="true" aria-label="Loading archive preset">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:58%"></div>
+            <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:88%"></div>
+          </div>
+        `,
+                )
+                .join('')
+            : '';
 
       this.bodyEl.innerHTML = `
         ${errHtml}
@@ -1131,18 +1147,18 @@ export class ArchiveCollectorModal {
                 <span><span class="cgs-math"><i>&rho;</i> / <i>R</i><sub>200</sub></span> vs <span class="cgs-math">&Delta;<i>v</i></span> [km/s]</span>
                 <span style="font-size:10.5px;color:var(--text-muted);">Dashed line: Virial ${formatMathHtml('R_200')}</span>
               </div>
-              <canvas class="arch-canvas" data-canvas="rho-dv"></canvas>
+              <canvas role="img" class="arch-canvas" data-canvas="rho-dv" aria-label="ρ / R 200 vs Δ v [km/s] Dashed line: Virial plot"></canvas>
             </div>
             <div class="arch-canvas-box">
               <div class="arch-canvas-title">
                 <span>ICRS Sky-Cone Galaxy–QSO Pairs</span>
                 <span style="font-size:10.5px;color:var(--text-muted);">Gold: Galaxy | Cyan: QSO</span>
               </div>
-              <canvas class="arch-canvas" data-canvas="sky-cone"></canvas>
+              <canvas role="img" class="arch-canvas" data-canvas="sky-cone" aria-label="ICRS Sky-Cone Galaxy–QSO Pairs Gold: Galaxy | Cyan: QSO plot"></canvas>
             </div>
           </div>
 
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Cross-matched Galaxy-QSO pairs table">
             <table class="arch-table">
               <thead>
                 <tr>
@@ -1263,7 +1279,22 @@ export class ArchiveCollectorModal {
             `,
               )
               .join('')
-          : `<tr><td colspan="6" style="color:var(--text-muted);">No matching curated targets.</td></tr>`;
+          : this.obsTargets.length === 0 && this.opAborts.has('obsCatalog')
+            ? [72, 64, 78, 60]
+                .map(
+                  (w) => `
+              <tr aria-busy="true">
+                <td><div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:${w}%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:68%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:62%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:74%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:56%"></div></td>
+                <td><div class="cgs-skeleton-line" style="width:72px;height:24px"></div></td>
+              </tr>
+            `,
+                )
+                .join('')
+            : `<tr><td colspan="6" style="color:var(--text-muted);">No matching curated targets.</td></tr>`;
 
       const fetched = this.obsFetchedSpectrum;
       const fetchedHtml = fetched
@@ -1327,7 +1358,7 @@ export class ArchiveCollectorModal {
               aria-label="Filter curated spectra"
             />
           </div>
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Curated absorption spectra table">
             <table class="arch-table">
               <thead>
                 <tr>
@@ -1445,7 +1476,7 @@ export class ArchiveCollectorModal {
             <h3 class="arch-section-title">Local SHA-256 Disk Cache</h3>
             <span style="font-size:11px;color:var(--text-muted);"><code>${escapeHtml(this.cacheDir || 'CGS_CACHE_DIR/tap')}</code></span>
           </div>
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Local SHA-256 cached datasets table">
             <table class="arch-table">
               <thead>
                 <tr>

@@ -28,7 +28,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type MacroPreviewTabId = 'ipynb' | 'python' | 'batch' | 'json';
 
 export interface MacroReplayStepResult {
@@ -607,6 +607,10 @@ function ensureMacroRecorderStyles(): void {
       font-family: var(--font-mono);
       font-size: 11.5px;
     }
+    .mrm-param-input[aria-invalid='true'] {
+      border-color: #ef4444;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22);
+    }
     .mrm-right {
       display: flex;
       flex-direction: column;
@@ -859,6 +863,40 @@ function ensureMacroRecorderStyles(): void {
   document.head.appendChild(style);
 }
 
+export function parseMacroParamInputValue(
+  raw: string,
+  kind: MacroParam['kind'],
+): { ok: true; value: string | number | boolean } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (kind === 'integer') {
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      return { ok: false, error: 'Expected a whole integer' };
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n)) {
+      return { ok: false, error: 'Integer out of safe range' };
+    }
+    return { ok: true, value: n };
+  }
+  if (kind === 'float') {
+    if (!trimmed) {
+      return { ok: false, error: 'Expected a finite number' };
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      return { ok: false, error: 'Expected a finite number' };
+    }
+    return { ok: true, value: n };
+  }
+  if (kind === 'boolean') {
+    const low = trimmed.toLowerCase();
+    if (low === 'true' || low === '1') return { ok: true, value: true };
+    if (low === 'false' || low === '0') return { ok: true, value: false };
+    return { ok: false, error: 'Expected true or false' };
+  }
+  return { ok: true, value: raw };
+}
+
 export class MacroRecorderModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
@@ -1028,10 +1066,10 @@ export class MacroRecorderModal {
           </div>
           <div class="mrm-header-right">
             <div class="mrm-tabs" role="tablist" aria-label="Macro output preview tabs">
-              <button type="button" class="mrm-tab-btn active" role="tab" data-tab="ipynb" aria-selected="true">Jupyter .ipynb Preview</button>
-              <button type="button" class="mrm-tab-btn" role="tab" data-tab="python" aria-selected="false">Python .py</button>
-              <button type="button" class="mrm-tab-btn" role="tab" data-tab="batch" aria-selected="false">Batch Sweep</button>
-              <button type="button" class="mrm-tab-btn" role="tab" data-tab="json" aria-selected="false">.cgs-macro.json</button>
+              <button type="button" class="mrm-tab-btn active" role="tab" tabindex="0" data-tab="ipynb" aria-selected="true">Jupyter .ipynb Preview</button>
+              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="python" aria-selected="false">Python .py</button>
+              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="batch" aria-selected="false">Batch Sweep</button>
+              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="json" aria-selected="false">.cgs-macro.json</button>
             </div>
             <button type="button" class="icon-btn" data-action="close" aria-label="Close Macro Recorder" data-tip-title="Close" data-tip="Dismiss Macro Recorder (Esc).">
               ${iconSvg('close', 14)}
@@ -1144,7 +1182,7 @@ export class MacroRecorderModal {
               type="button"
               class="mrm-btn mrm-btn-primary"
               data-action="replay"
-              data-tip-title="Replay Pipeline Inside Studio"
+              data-tip-title="Replay Pipeline"
               data-tip="Step through every enabled action live inside HaloSight with visual step highlighting."
             >Replay Pipeline</button>
           </div>
@@ -1277,11 +1315,7 @@ export class MacroRecorderModal {
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isActive = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
   }
 
   private renderLeftColumn(state: MacroStoreState): void {
@@ -1394,21 +1428,24 @@ export class MacroRecorderModal {
         const name = inp.dataset.paramName!;
         const kind = (inp.dataset.paramKind ?? 'string') as MacroParam['kind'];
         const existing = lifted.find((p) => p.name === name);
-        let parsedVal: string | number | boolean = inp.value;
-        if (kind === 'integer') {
-          const n = Number.parseInt(inp.value, 10);
-          parsedVal = Number.isFinite(n) ? n : 0;
-        } else if (kind === 'float') {
-          const n = Number.parseFloat(inp.value);
-          parsedVal = Number.isFinite(n) ? n : 0;
-        } else if (kind === 'boolean') {
-          parsedVal = inp.value.trim().toLowerCase() === 'true';
+        const priorVal = macroStore.get().paramOverrides[name]?.value ?? existing?.value ?? '';
+        const parsed = parseMacroParamInputValue(inp.value, kind);
+        if (!parsed.ok) {
+          inp.setAttribute('aria-invalid', 'true');
+          inp.value = String(priorVal);
+          this.statusEl.textContent = `Invalid ${kind} for "${name}": ${parsed.error}`;
+          this.opts.onNotify?.(
+            `Invalid parameter "${name}"`,
+            `${parsed.error}; kept previous value (${String(priorVal)})`,
+          );
+          return;
         }
+        inp.removeAttribute('aria-invalid');
         macroStore.setParamOverride({
           name,
           label: existing?.label ?? name,
           kind,
-          value: parsedVal,
+          value: parsed.value,
           unit: existing?.unit ?? null,
           description: existing?.description ?? '',
         });

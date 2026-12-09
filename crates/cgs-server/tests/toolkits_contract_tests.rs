@@ -664,6 +664,15 @@ async fn toolkits_malformed_empty_and_invalid_json_return_4xx_never_500() {
                 tk.name,
                 tk.run_route
             );
+            if matches!(tk.name, "bagpipes" | "prospector") {
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "toolkit '{}' route {} case '{case_name}' must return 400 BAD_REQUEST (got {status}: {resp_body})",
+                    tk.name,
+                    tk.run_route
+                );
+            }
         }
     }
 
@@ -788,5 +797,395 @@ async fn toolkits_auth_middleware_enforces_bearer_token_when_configured() {
         );
     }
 
+    // Also verify /api/toolkits/colossus/upstream auth + structured provenance + no host path leak
+    let (status_unauth, _) = send_raw_request(
+        &app,
+        Method::POST,
+        "/api/toolkits/colossus/upstream",
+        Some("application/json"),
+        None,
+        Body::from("{}"),
+    )
+    .await;
+    assert_eq!(status_unauth, StatusCode::UNAUTHORIZED);
+
+    let (status_up, raw_up) = send_raw_request(
+        &app,
+        Method::POST,
+        "/api/toolkits/colossus/upstream",
+        Some("application/json"),
+        Some(&valid_bearer),
+        Body::from(r#"{"omega_m":0.3153,"redshift":0.2}"#),
+    )
+    .await;
+    assert!(
+        status_up == StatusCode::OK || status_up == StatusCode::BAD_REQUEST,
+        "unexpected status from /api/toolkits/colossus/upstream: {status_up} {raw_up}"
+    );
+    let parsed_up: Value = serde_json::from_str(&raw_up).expect("upstream JSON response");
+    assert_eq!(parsed_up["toolkit"], "colossus");
+    assert!(
+        parsed_up["engine_mode"] == "upstream" || parsed_up["engine_mode"] == "analytical_preview"
+    );
+    assert!(
+        !raw_up.contains(&cache_dir.to_string_lossy().to_string()),
+        "upstream response must never leak cache_dir host paths"
+    );
+
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn toolkits_secondary_status_upstream_and_upload_routes_contract() {
+    const TEST_TOKEN: &str = "w47-secondary-routes-secret-token";
+    let (app, cache_dir) = build_test_app("secondary_routes", Some(TEST_TOKEN));
+    let valid_bearer = format!("Bearer {TEST_TOKEN}");
+
+    // 1. All 4 /status aliases
+    let status_aliases = [
+        "/api/toolkits/prospector/status",
+        "/api/toolkits/vpfit/status",
+        "/api/toolkits/skirt/status",
+        "/api/toolkits/eazy-sextractor/status",
+    ];
+    for route in status_aliases {
+        let (unauth, _) = send_raw_request(&app, Method::GET, route, None, None, Body::empty()).await;
+        assert_eq!(unauth, StatusCode::UNAUTHORIZED, "{route} must enforce auth");
+
+        let (status, raw) = send_raw_request(&app, Method::GET, route, None, Some(&valid_bearer), Body::empty()).await;
+        assert_eq!(status, StatusCode::OK, "{route} returned {status}: {raw}");
+        for marker in FORBIDDEN_HOST_PATH_MARKERS {
+            assert!(!raw.contains(marker), "{route} leaked host path {marker}: {raw}");
+        }
+        let parsed: Value = serde_json::from_str(&raw).expect("valid status JSON");
+        assert!(parsed.is_object(), "{route} must return JSON object");
+        assert_no_host_path_leaks(route, &parsed, "$");
+        audit_finite_scientific_json(route, &parsed, "$");
+    }
+
+    // 2. All 6 /upstream routes
+    let upstream_routes = [
+        ("/api/toolkits/colossus/upstream", r#"{"omega_m":0.3153,"redshift":0.2}"#),
+        ("/api/toolkits/camb-class/upstream", r#"{"h":0.674,"omega_b_h2":0.0224}"#),
+        ("/api/toolkits/cigale/upstream", r#"{"redshift":0.5,"av_mag":0.4}"#),
+        ("/api/toolkits/halotools/upstream", r#"{"redshift":0.1}"#),
+        ("/api/toolkits/pyigm/upstream", r#"{"redshift":2.0}"#),
+        ("/api/toolkits/voigtfit/upstream", r#"{}"#),
+    ];
+    for (route, valid_body) in upstream_routes {
+        let (unauth, _) = send_raw_request(
+            &app,
+            Method::POST,
+            route,
+            Some("application/json"),
+            None,
+            Body::from("{}"),
+        )
+        .await;
+        assert_eq!(unauth, StatusCode::UNAUTHORIZED, "{route} must enforce auth");
+
+        // Malformed JSON -> 4xx
+        let (bad_status, _) = send_raw_request(
+            &app,
+            Method::POST,
+            route,
+            Some("application/json"),
+            Some(&valid_bearer),
+            Body::from("{bad"),
+        )
+        .await;
+        assert!(bad_status.is_client_error(), "{route} malformed JSON expected 4xx, got {bad_status}");
+
+        // Non-object JSON -> 4xx
+        let (arr_status, _) = send_raw_request(
+            &app,
+            Method::POST,
+            route,
+            Some("application/json"),
+            Some(&valid_bearer),
+            Body::from("[1,2,3]"),
+        )
+        .await;
+        assert!(arr_status.is_client_error(), "{route} array JSON expected 4xx, got {arr_status}");
+
+        // Valid payload -> structured JSON response (never 500 internal error, no host path leak)
+        let (status, raw) = send_raw_request(
+            &app,
+            Method::POST,
+            route,
+            Some("application/json"),
+            Some(&valid_bearer),
+            Body::from(valid_body.to_string()),
+        )
+        .await;
+        assert!(
+            matches!(
+                status,
+                StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY
+            ),
+            "unexpected status from {route}: {status} {raw}"
+        );
+        for marker in FORBIDDEN_HOST_PATH_MARKERS {
+            assert!(!raw.contains(marker), "{route} leaked host path {marker}: {raw}");
+        }
+        let parsed: Value = serde_json::from_str(&raw).expect("valid upstream JSON");
+        assert!(parsed.is_object(), "{route} must return JSON object");
+        assert_no_host_path_leaks(route, &parsed, "$");
+        audit_finite_scientific_json(route, &parsed, "$");
+    }
+
+    // 3. All 4 /upload routes
+    let upload_cases = [
+        (
+            "/api/toolkits/lenstronomy/upload",
+            r#"{"filename":"evil.exe","content_base64":"AAAA"}"#,
+            r#"{"filename":"lens.json","content_base64":"eyJ0aGV0YV9lIjogMS4yfQ=="}"#,
+        ),
+        (
+            "/api/toolkits/mesa/upload",
+            r#"{"filename":"history.data","content":"   "}"#,
+            r#"{"filename":"history.csv","content":"star_age,log_L,log_Teff,star_mass\n1.0e6,0.0,3.76,1.0\n4.5e9,0.0,3.76,1.0\n"}"#,
+        ),
+        (
+            "/api/toolkits/phoebe/upload",
+            r#"{"filename":"evil.exe","content":"phase,flux\n0.0,1.0\n"}"#,
+            r#"{"filename":"lc.csv","content":"phase,flux\n0.0,0.92\n0.25,1.00\n0.5,0.97\n"}"#,
+        ),
+        (
+            "/api/toolkits/radex/upload",
+            r#"{"filename":"evil.exe","content_base64":"AAAA"}"#,
+            r#"{"filename":"sled.csv","content_base64":"al91cCxmcmVxX2doeiwgdF9yX2sKMSwxMTUuMjcxLDEyLjUK"}"#,
+        ),
+    ];
+    for (route, bad_payload, valid_payload) in upload_cases {
+        let (unauth, _) = send_raw_request(
+            &app,
+            Method::POST,
+            route,
+            Some("application/json"),
+            None,
+            Body::from(valid_payload.to_string()),
+        )
+        .await;
+        assert_eq!(unauth, StatusCode::UNAUTHORIZED, "{route} must enforce auth");
+
+        let (bad_status, bad_raw) = send_raw_request(
+            &app,
+            Method::POST,
+            route,
+            Some("application/json"),
+            Some(&valid_bearer),
+            Body::from(bad_payload.to_string()),
+        )
+        .await;
+        assert!(
+            bad_status.is_client_error(),
+            "{route} invalid upload expected 4xx, got {bad_status}: {bad_raw}"
+        );
+
+        let (status, raw) = send_raw_request(
+            &app,
+            Method::POST,
+            route,
+            Some("application/json"),
+            Some(&valid_bearer),
+            Body::from(valid_payload.to_string()),
+        )
+        .await;
+        assert!(
+            !status.is_server_error() || status == StatusCode::BAD_GATEWAY || status == StatusCode::SERVICE_UNAVAILABLE,
+            "{route} valid upload panicked/500: {status} {raw}"
+        );
+        for marker in FORBIDDEN_HOST_PATH_MARKERS {
+            assert!(!raw.contains(marker), "{route} leaked host path {marker}: {raw}");
+        }
+        let parsed: Value = serde_json::from_str(&raw).expect("valid upload JSON");
+        assert!(parsed.is_object(), "{route} must return JSON object");
+        assert_no_host_path_leaks(route, &parsed, "$");
+        audit_finite_scientific_json(route, &parsed, "$");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn toolkits_run_endpoints_handle_out_of_range_and_large_grid_bounds_safely() {
+    let (app, cache_dir) = build_test_app("bounds_guard", None);
+    let extreme_payload = json!({
+        "redshift": -99.0,
+        "z_lens": -5.0,
+        "z_source": -1.0,
+        "nx": 999_999_999usize,
+        "ny": 999_999_999usize,
+        "width": 999_999usize,
+        "height": 999_999usize,
+        "num_points": 999_999_999usize,
+        "n_phases": 999_999_999usize,
+        "n_walkers": 999_999_999usize,
+        "n_steps": 999_999_999usize,
+        "n_samples": 999_999_999usize,
+        "n_particles": 999_999_999usize,
+        "grid_size": 999_999usize,
+        "levelmax": 999u32,
+        "max_iter": 999_999usize,
+        "t_kin_k": -50.0,
+        "exposure_ks": -10.0,
+        "initial_mass_msun": -5.0,
+        "dt": -1.0
+    });
+
+    for tk in all_toolkits() {
+        let (status, raw) = send_raw_request(
+            &app,
+            Method::POST,
+            tk.run_route,
+            Some("application/json"),
+            None,
+            Body::from(extreme_payload.to_string()),
+        )
+        .await;
+
+        assert!(
+            status == StatusCode::OK || status.is_client_error(),
+            "toolkit '{}' route {} with extreme/out-of-range bounds expected 200 (clamped) or 4xx, got {status}: {raw}",
+            tk.name,
+            tk.run_route
+        );
+        assert!(
+            !raw.contains(":NaN") && !raw.contains(":Infinity") && !raw.contains(":-Infinity"),
+            "toolkit '{}' route {} emitted non-finite JSON token under extreme bounds",
+            tk.name,
+            tk.run_route
+        );
+        let parsed: Value = serde_json::from_str(&raw).expect("extreme bounds response must be JSON");
+        assert!(parsed.is_object(), "toolkit '{}' extreme response must be JSON object", tk.name);
+        audit_finite_scientific_json(tk.run_route, &parsed, "$");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn toolkits_inline_status_handlers_honor_managed_python_and_invalidate_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+        // Explicit CGS_PYTHON intentionally overrides managed env lookups per EnvsManager contract.
+        return;
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("cgs_managed_py_test_{stamp}"));
+    let ui_dir = base.join("ui");
+    let cache_dir = base.join("cache");
+    let envs_root = base.join("envs_root");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&envs_root).unwrap();
+
+    let write_shim = |group: &str, name: &str, script_body: &str| {
+        let bin_dir = envs_root
+            .join("envs")
+            .join(group)
+            .join(name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let py_path = bin_dir.join("python");
+        std::fs::write(&py_path, script_body).unwrap();
+        let mut perms = std::fs::metadata(&py_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&py_path, perms).unwrap();
+        std::fs::write(envs_root.join("envs").join(group).join("current"), name).unwrap();
+    };
+
+    let sed_v1 = r#"#!/bin/sh
+if echo "$*" | grep -q "bagpipes"; then
+  echo "1.91.0-managed"
+  exit 0
+fi
+if echo "$*" | grep -q "prospect"; then
+  echo '{"prospect":"1.91.0-managed","fsps":true,"dynesty":true}'
+  exit 0
+fi
+exit 1
+"#;
+    let cgm_v1 = r#"#!/bin/sh
+if echo "$*" | grep -q "VoigtFit"; then
+  echo "3.91.0-managed"
+  exit 0
+fi
+exit 1
+"#;
+
+    write_shim("sed", "1111111111111111-1111111111111111", sed_v1);
+    write_shim("cgm", "1111111111111111-1111111111111111", cgm_v1);
+
+    let envs = cgs_server::envs::EnvsManager::new(Some(envs_root.clone()), Vec::new());
+    let state = AppState::new(ui_dir, cache_dir).with_envs_manager(envs);
+    let managed_bag = state.envs.managed_python_for_toolkit("bagpipes");
+    let app = build_router(state);
+
+    let (st_bag, raw_bag) = send_raw_request(&app, Method::GET, "/api/toolkits/bagpipes/status", None, None, Body::empty()).await;
+    assert_eq!(st_bag, StatusCode::OK, "bagpipes status: {raw_bag}");
+    let bag_json: Value = serde_json::from_str(&raw_bag).unwrap();
+    assert_eq!(
+        bag_json["external_available"], true,
+        "bagpipes status failed: raw={raw_bag}, managed={managed_bag:?}"
+    );
+    assert_eq!(bag_json["external_version"], "1.91.0-managed");
+    assert!(bag_json["python_executable"].is_null());
+
+    let (st_pros, raw_pros) = send_raw_request(&app, Method::GET, "/api/toolkits/prospector/bridge", None, None, Body::empty()).await;
+    assert_eq!(st_pros, StatusCode::OK, "prospector bridge: {raw_pros}");
+    let pros_json: Value = serde_json::from_str(&raw_pros).unwrap();
+    assert_eq!(pros_json["external_available"], true);
+    assert_eq!(pros_json["prospect_version"], "1.91.0-managed");
+    assert_eq!(pros_json["python_executable"], "python");
+
+    let (st_vp, raw_vp) = send_raw_request(&app, Method::GET, "/api/toolkits/vpfit/bridge", None, None, Body::empty()).await;
+    assert_eq!(st_vp, StatusCode::OK, "vpfit bridge: {raw_vp}");
+    let vp_json: Value = serde_json::from_str(&raw_vp).unwrap();
+    assert_eq!(vp_json["voigtfit"]["available"], true);
+    assert_eq!(vp_json["voigtfit"]["executable_path"], "python3 (VoigtFit 3.91.0-managed)");
+
+    // Switch managed env pointers to v2 -> cache keys must invalidate immediately!
+    let sed_v2 = r#"#!/bin/sh
+if echo "$*" | grep -q "bagpipes"; then
+  echo "2.02.0-managed"
+  exit 0
+fi
+if echo "$*" | grep -q "prospect"; then
+  echo '{"prospect":"2.02.0-managed","fsps":true,"dynesty":true}'
+  exit 0
+fi
+exit 1
+"#;
+    let cgm_v2 = r#"#!/bin/sh
+if echo "$*" | grep -q "VoigtFit"; then
+  echo "4.02.0-managed"
+  exit 0
+fi
+exit 1
+"#;
+    write_shim("sed", "2222222222222222-2222222222222222", sed_v2);
+    write_shim("cgm", "2222222222222222-2222222222222222", cgm_v2);
+
+    let (_, raw_bag2) = send_raw_request(&app, Method::GET, "/api/toolkits/bagpipes/status", None, None, Body::empty()).await;
+    let bag_json2: Value = serde_json::from_str(&raw_bag2).unwrap();
+    assert_eq!(bag_json2["external_version"], "2.02.0-managed");
+
+    let (_, raw_pros2) = send_raw_request(&app, Method::GET, "/api/toolkits/prospector/bridge", None, None, Body::empty()).await;
+    let pros_json2: Value = serde_json::from_str(&raw_pros2).unwrap();
+    assert_eq!(pros_json2["prospect_version"], "2.02.0-managed");
+
+    let (_, raw_vp2) = send_raw_request(&app, Method::GET, "/api/toolkits/vpfit/bridge", None, None, Body::empty()).await;
+    let vp_json2: Value = serde_json::from_str(&raw_vp2).unwrap();
+    assert_eq!(vp_json2["voigtfit"]["executable_path"], "python3 (VoigtFit 4.02.0-managed)");
+
+    let _ = std::fs::remove_dir_all(&base);
 }

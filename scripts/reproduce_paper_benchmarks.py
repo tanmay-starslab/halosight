@@ -95,6 +95,10 @@ def validate_yaml_lines(text: str, label: str) -> dict[str, Any]:
     return top_keys
 
 
+def _display_path(path: Path) -> str:
+    return str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
+
+
 def validate_citation_cff(path: Path) -> dict[str, Any]:
     """Validate CITATION.cff against CFF 1.2.0 schema essentials."""
     if not path.is_file():
@@ -103,7 +107,7 @@ def validate_citation_cff(path: Path) -> dict[str, Any]:
     if "\u00b7" in text or "\u2022" in text:
         raise ValueError(f"{path}: Contains prohibited middle-dot/bullet characters.")
 
-    top_keys = validate_yaml_lines(text, str(path.relative_to(REPO_ROOT)))
+    top_keys = validate_yaml_lines(text, _display_path(path))
     missing = REQUIRED_CFF_KEYS - set(top_keys.keys())
     if missing:
         raise ValueError(f"{path}: Missing required CFF 1.2.0 keys: {sorted(missing)}")
@@ -123,7 +127,7 @@ def validate_citation_cff(path: Path) -> dict[str, Any]:
         )
 
     return {
-        "path": str(path.relative_to(REPO_ROOT)),
+        "path": _display_path(path),
         "cff_version": top_keys["cff-version"],
         "version": top_keys["version"],
         "license": top_keys["license"],
@@ -180,7 +184,7 @@ def validate_joss_paper(md_path: Path, bib_path: Path) -> dict[str, Any]:
     if not fm_match:
         raise ValueError(f"{md_path}: Missing valid JOSS YAML frontmatter delimited by `---`.")
     fm_text, body = fm_match.group(1), fm_match.group(2)
-    fm_keys = validate_yaml_lines(fm_text, f"{md_path.relative_to(REPO_ROOT)}[frontmatter]")
+    fm_keys = validate_yaml_lines(fm_text, f"{_display_path(md_path)}[frontmatter]")
 
     missing_fm = REQUIRED_JOSS_FRONTMATTER_KEYS - set(fm_keys.keys())
     if missing_fm:
@@ -211,8 +215,8 @@ def validate_joss_paper(md_path: Path, bib_path: Path) -> dict[str, Any]:
     word_count = len(re.findall(r"\b\w+\b", clean_body))
 
     return {
-        "paper_path": str(md_path.relative_to(REPO_ROOT)),
-        "bib_path": str(bib_path.relative_to(REPO_ROOT)),
+        "paper_path": _display_path(md_path),
+        "bib_path": _display_path(bib_path),
         "cited_count": len(cited_keys),
         "bib_entries_count": len(bib_entries),
         "unresolved_citations": unresolved,

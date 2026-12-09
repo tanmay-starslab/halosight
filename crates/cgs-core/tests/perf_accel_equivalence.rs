@@ -118,6 +118,8 @@ fn make_synthetic_halo(n: usize, with_stars: bool) -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "perf_accel_halo".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -131,6 +133,9 @@ fn make_synthetic_halo(n: usize, with_stars: bool) -> GasSnapshot {
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
+            sanitized_counts: Default::default(),
         },
         x_kpc,
         y_kpc,
@@ -336,6 +341,7 @@ fn test_projections_and_stellar_composite_equivalence() {
             ProjectionMapKind::FrbDm,
             ProjectionMapKind::HiColumn,
         ],
+        ionization_model: cgs_core::ionization::IonizationModel::Cloudy17Fg11,
     };
 
     let t0 = Instant::now();

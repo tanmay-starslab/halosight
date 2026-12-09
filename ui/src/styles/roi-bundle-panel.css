@@ -3,7 +3,7 @@
 @media (max-width: 1180px) {
   #roi-bundle-panel {
     width: min(416px, calc(100vw - 24px));
-    max-height: min(490px, calc(100vh - 88px));
+    max-height: min(490px, calc(var(--vh, 100vh) - 88px));
     right: 12px;
     bottom: 36px;
   }
@@ -60,6 +60,11 @@
 #roi-bundle-panel .roi-action-btn:hover {
   background: color-mix(in srgb, var(--accent-soft) 72%, var(--bg-hover));
   border-color: var(--accent-border);
+}
+
+#roi-bundle-panel .roi-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 #roi-bundle-panel .roi-select,

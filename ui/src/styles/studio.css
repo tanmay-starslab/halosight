@@ -49,6 +49,7 @@
   --text-muted: #9a9a9a;
   --accent: #ececec;
   --accent-primary: #0277bd;
+  --accent-primary-text: #38bdf8;
   --accent-soft: rgba(217, 164, 65, 0.14);
   --accent-border: rgba(217, 164, 65, 0.42);
   --accent-text: #f2cf80;
@@ -112,6 +113,7 @@
   --text-muted: #636363;
   --accent: #171717;
   --accent-primary: #0f4c81;
+  --accent-primary-text: #0f4c81;
   --accent-soft: rgba(154, 101, 8, 0.12);
   --accent-border: rgba(154, 101, 8, 0.45);
   --accent-text: #5c3b00;
@@ -141,6 +143,18 @@ html.theme-switching *,
 html.theme-switching *::before,
 html.theme-switching *::after {
   transition: none !important;
+}
+
+/* Mobile browsers size vh to the viewport with the toolbar hidden; the shell never scrolls, so the
+   toolbar stays and vh-sized boxes run under it. dvh is the visible height. */
+:root {
+  --vh: 100vh;
+}
+
+@supports (height: 100dvh) {
+  :root {
+    --vh: 100dvh;
+  }
 }
 
 html {
@@ -281,6 +295,10 @@ button {
   background: var(--bg-canvas);
 }
 
+[data-ui-brightness]:not([data-ui-brightness='1.00']) .studio-shell {
+  filter: brightness(var(--cgs-ui-brightness, 1));
+}
+
 .studio-body {
   display: flex;
   min-height: 0;
@@ -314,6 +332,7 @@ button {
 .header-ws-slot {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   min-width: 0;
 }
 
@@ -766,34 +785,6 @@ button {
   flex-shrink: 0;
 }
 
-.rail-suite-scroll-btn {
-  position: absolute;
-  right: 0;
-  top: 50%;
-  transform: translateY(-55%);
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  display: grid;
-  place-items: center;
-  font-size: 13px;
-  line-height: 1;
-  color: var(--text-primary);
-  background: var(--bg-glass-strong);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--glass-specular);
-  z-index: 2;
-}
-
-.rail-suite-scroll-btn[hidden] {
-  display: none;
-}
-
-.rail-suite-scroll-btn:hover {
-  border-color: var(--accent-border);
-  color: var(--accent-text);
-}
-
 .suite-pill {
   height: 26px;
   padding: 0 9px;
@@ -987,8 +978,9 @@ button {
 
 .rail-active-metrics {
   display: grid;
-  grid-template-columns: minmax(0, 0.95fr) minmax(0, 0.72fr) minmax(0, 1.33fr);
-  gap: 6px;
+  grid-template-columns: minmax(0, auto) auto minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 4px;
 }
 
 .rail-metric {
@@ -1010,8 +1002,17 @@ button {
   font-weight: 500;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  /* Wrap long suite names and masses (TNG-Cluster, M200c) instead of cutting them off. */
+  /* Wrap long masses (M200c) instead of cutting them off. */
   overflow-wrap: anywhere;
+}
+
+/* Keep suite identifiers (e.g. SIMBA-100, TNG-Cluster) and redshift values on one unbroken line. */
+.rail-active-metrics .rail-metric:nth-child(1) .rail-metric-val,
+.rail-active-metrics .rail-metric:nth-child(2) .rail-metric-val {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
 }
 
 .rail-object-list.scale-enter {
@@ -1146,7 +1147,8 @@ button {
   transition: flex-basis 160ms var(--ease-crisp), flex-grow 160ms var(--ease-crisp);
 }
 
-.split-workspace.is-dragging iframe {
+.split-workspace.is-dragging iframe,
+.cgs-dnd-active iframe {
   pointer-events: none;
 }
 
@@ -1174,6 +1176,16 @@ button {
   position: relative;
   background: transparent;
   z-index: 15;
+  /* Without this a touch drag turns into a page pan and the browser cancels the pointer. */
+  touch-action: none;
+}
+
+@media (pointer: coarse) {
+  .split-divider::before {
+    content: '';
+    position: absolute;
+    inset: -8px;
+  }
 }
 
 .split-divider::after {
@@ -1413,11 +1425,20 @@ input[type='range'].studio-range {
   -webkit-appearance: none;
   appearance: none;
   width: 100%;
+  min-height: 24px; /* WCAG 2.2 SC 2.5.8 */
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border-radius: 999px;
+  background: transparent;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type='range'].studio-range::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 999px;
   background: var(--border-strong);
-  outline: none;
-  cursor: pointer;
 }
 
 input[type='range'].studio-range::-webkit-slider-thumb {
@@ -1425,6 +1446,7 @@ input[type='range'].studio-range::-webkit-slider-thumb {
   appearance: none;
   width: 12px;
   height: 12px;
+  margin-top: -4px;
   border-radius: 50%;
   background: var(--gold);
   border: 1.5px solid var(--bg-surface);
@@ -1619,6 +1641,17 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 .modal-overlay,
 .modal-overlay[hidden] {
   display: none;
+}
+
+.modal-backdrop.open,
+.modal-overlay.open:not([hidden]) {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: var(--z-modal);
 }
 /* Extracted to ui/src/styles/modal-backdrop-shell.css (Wave-109F lazy-loaded by modalManager.ts) */
 
@@ -1946,24 +1979,6 @@ input[type='range'].studio-range:focus-visible {
   flex-shrink: 0;
 }
 
-@media (max-width: 1180px) {
-  .studio-shell .spectra-bar-toggle {
-    height: 24px;
-    padding: 0 6px;
-    font-size: 10.5px;
-  }
-}
-
-@media (max-width: 720px) {
-  .studio-shell .spectra-bar-toggle span:first-child {
-    display: none;
-  }
-  .studio-shell .spectra-bar-toggle {
-    padding: 0 6px;
-    min-width: 24px;
-  }
-}
-
 .split-divider:focus-visible {
   outline: none;
 }
@@ -2023,6 +2038,22 @@ input[type='range'].studio-range:focus-visible {
 .rail-fav-btn:focus-visible {
   outline: 1.5px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+/* Touch screens have no hover, so the star must be visible to be found. */
+@media (hover: none) {
+  .rail-fav-btn {
+    opacity: 0.68;
+  }
+}
+
+/* iOS Safari zooms into any focused field under 16px and the non-scrolling shell stays zoomed. */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea {
+    font-size: max(16px, 1em) !important;
+  }
 }
 
 .suite-pill-saved.has-saved:not(.active) {
@@ -2261,122 +2292,6 @@ input[type='range'].studio-range:focus-visible {
     flex-shrink: 0;
   }
 
-  @media (max-width: 1080px) {
-    .top-header {
-      gap: 4px;
-      padding: 0 6px;
-    }
-
-    .brand-title {
-      font-size: 12px;
-    }
-
-    .menu-trigger {
-      padding: 0 5px;
-      font-size: 12px;
-    }
-
-    .top-header .segmented-btn {
-      padding: 0 6px;
-      font-size: 12px;
-    }
-
-    .header-pill-btn {
-      padding: 0 6.5px;
-      font-size: 11.5px;
-    }
-
-    .header-right {
-      gap: 3px;
-    }
-
-    .top-header .icon-btn,
-    .top-header .icon-btn-flat {
-      width: 26px;
-      height: 26px;
-    }
-  }
-
-  @media (max-width: 900px) {
-    .top-header {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding: 0 8px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      scrollbar-width: none;
-    }
-
-    .top-header::-webkit-scrollbar {
-      display: none;
-    }
-
-    .top-header .header-left,
-    .top-header .header-center,
-    .top-header .header-right {
-      flex: 0 0 auto;
-      min-width: fit-content;
-    }
-
-    .brand-title {
-      display: none;
-    }
-  }
-
-  @media (max-width: 720px) {
-    .top-header {
-      display: flex;
-      align-items: center;
-      justify-content: flex-start;
-      gap: 4px;
-      padding: 0 6px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      scrollbar-width: none;
-    }
-
-    .brand-title {
-      display: none;
-    }
-
-    .header-breadcrumb {
-      flex: 0 0 auto;
-      min-width: 0;
-      width: auto;
-      max-width: none;
-      padding: 0 4px;
-    }
-
-    .top-header .segmented-btn,
-    .top-header .header-pill-btn,
-    .top-header .menu-trigger {
-      padding: 0 5px;
-      font-size: 11px;
-    }
-
-    .status-bar {
-      padding: 0 8px;
-      gap: 6px;
-      font-size: 11px;
-    }
-
-    .status-bar [data-action='open-credits'],
-    .status-bar [data-sep='credits'],
-    .status-bar .status-sep:has(+ [data-action='open-credits']) {
-      display: none;
-    }
-  }
-
-  /* Compact Left Atlas Sidebar (238px expanded, 48px collapsed) */
-  .scale-rail {
-    width: 238px;
-  }
-
-  .scale-rail.collapsed {
-    width: 48px;
-  }
-
   .rail-scale-pills {
     padding: 2px 10px 8px;
     gap: 3px;
@@ -2397,11 +2312,6 @@ input[type='range'].studio-range:focus-visible {
   .rail-object-select {
     height: 30px;
     font-size: 12px;
-  }
-
-  .rail-active-card {
-    padding: 7px 8px;
-    gap: 5px;
   }
 
   .rail-objects-header {
@@ -2442,14 +2352,6 @@ input[type='range'].studio-range:focus-visible {
     gap: 6px;
   }
 
-  /* Compact 3D Viewport Chrome */
-
-  /* Compact Right SpectraPane Toolbar & Popover */
-  .spectra-toolbar {
-    padding: 5px 8px;
-    gap: 4px;
-  }
-
   .spectra-toolbar .segmented-btn,
   .studio-shell .spectra-row-context .segmented-btn {
     min-height: 24px;
@@ -2470,7 +2372,6 @@ input[type='range'].studio-range:focus-visible {
   .spectra-popover-anchor {
     position: static;
   }
-
 
   .spectra-toolbar .toggle-chip {
     min-height: 24px;
@@ -2498,13 +2399,6 @@ input[type='range'].studio-range:focus-visible {
     display: none;
   }
 
-  /* Compact StatusBar */
-  .status-bar {
-    padding: 0 10px;
-    gap: 6px;
-    font-size: 11.5px;
-  }
-
   .status-group {
     gap: 6px;
   }
@@ -2513,6 +2407,101 @@ input[type='range'].studio-range:focus-visible {
     font-size: 11.5px;
     padding: 1px 5px;
     white-space: nowrap;
+  }
+}
+
+@media (max-width: 1080px) {
+  .top-header {
+    gap: 4px;
+    padding: 0 6px;
+  }
+
+  .brand-title {
+    font-size: 12px;
+  }
+
+  .menu-trigger {
+    padding: 0 5px;
+    font-size: 12px;
+  }
+
+  .top-header .segmented-btn {
+    padding: 0 6px;
+    font-size: 12px;
+  }
+
+  .header-pill-btn {
+    padding: 0 6.5px;
+    font-size: 11.5px;
+  }
+
+  .header-right {
+    gap: 3px;
+  }
+
+  .top-header .icon-btn,
+  .top-header .icon-btn-flat {
+    width: 26px;
+    height: 26px;
+  }
+}
+
+@media (max-width: 900px) {
+  .top-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .top-header::-webkit-scrollbar {
+    display: none;
+  }
+
+  .top-header .header-left,
+  .top-header .header-center,
+  .top-header .header-right {
+    flex: 0 0 auto;
+    min-width: fit-content;
+  }
+
+  .brand-title {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .top-header {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    padding: 0 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .brand-title {
+    display: none;
+  }
+
+  .header-breadcrumb {
+    flex: 0 0 auto;
+    min-width: 0;
+    width: auto;
+    max-width: none;
+    padding: 0 4px;
+  }
+
+  .top-header .segmented-btn,
+  .top-header .header-pill-btn,
+  .top-header .menu-trigger {
+    padding: 0 5px;
+    font-size: 11px;
   }
 }
 
@@ -2853,6 +2842,11 @@ input[type='range'].studio-range:focus-visible {
 
 /* Compact 1024×700 Spectra Toolbar Budget (<= 128px, zero clipping, 3 tight rows max) */
 @media (max-width: 1180px) {
+  .spectra-toolbar {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+
   .studio-shell .spectra-toolbar {
     padding: 5px 8px;
     gap: 4px;
@@ -2869,6 +2863,12 @@ input[type='range'].studio-range:focus-visible {
     height: 24px;
     padding: 0 5px;
     font-size: 11px;
+  }
+
+  .studio-shell .spectra-bar-toggle {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 10.5px;
   }
 
   .studio-shell .sightline-scrubber {
@@ -2929,6 +2929,16 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+@media (max-width: 720px) {
+  .studio-shell .spectra-bar-toggle span:first-child {
+    display: none;
+  }
+  .studio-shell .spectra-bar-toggle {
+    padding: 0 6px;
+    min-width: 24px;
+  }
+}
+
 /* ===== Wave 9: CLOUDY f_ion Contour Chip, Catalog CSV Export, SSD Cache Manager & Light Detectability Polish ===== */
 
 /* Extracted to ui/src/styles/analysis-view.css (Wave-104F lazy-loaded by AnalysisView.ts) */
@@ -2944,124 +2954,18 @@ input[type='range'].studio-range:focus-visible {
 
 /* Extracted to ui/src/styles/analysis-view.css and ui/src/styles/roi-bundle-panel.css (Wave-104F) */
 
-/* ===== Wave 15: Synchronized Velocity Stack Toggle & Interactive Drag Caliper ===== */
-.spectra-view-toggle {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.spectra-view-toggle [data-spectra-view] {
-  font-family: var(--font-sans);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.spectra-view-toggle [data-spectra-view].active {
-  background: var(--bg-surface-2);
-  color: var(--text-primary);
-}
-
-[data-theme='light'] .spectra-view-toggle [data-spectra-view].active {
-  background: #ffffff;
-  color: var(--text-primary);
-  box-shadow: 0 1px 3px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.98);
-}
-
-.spectra-view-toggle [data-spectra-view]:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
-}
-
 /* Extracted to ui/src/styles/spectra-caliper-overlay.css (Wave-105D lazy-loaded by spectra/caliperExportTools.ts) */
 
 @media (max-width: 1480px) {
-  .spectra-context-row {
-    padding: 3px 6px;
-    gap: 3px 5px;
-  }
-
   .spectra-context-left,
   .spectra-context-right {
     gap: 3px 4px;
   }
-
-  .spectra-context-right .segmented {
-    min-height: 26px;
-    height: auto;
-    padding: 1px;
-  }
-
-  .spectra-context-right .segmented-btn,
-  .spectra-view-toggle [data-spectra-view] {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 6px;
-    font-size: 11px;
-  }
-
-  .spectra-context-right .toggle-chip {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 6px;
-    font-size: 11px;
-    gap: 3px;
-  }
 }
 
 @media (max-width: 1180px) {
-
-  .spectra-context-row {
-    padding: 3px 4px;
-    min-height: 30px;
-    gap: 3px;
-  }
-
   .spectra-context-left,
   .spectra-context-right {
-    gap: 3px;
-  }
-
-  .spectra-context-left .sightline-scrubber {
-    min-height: 26px;
-    height: 26px;
-    padding: 1px 3px;
-    gap: 1px;
-  }
-
-  .spectra-context-left .sightline-scrubber button {
-    min-width: 24px;
-    min-height: 24px;
-    height: 24px;
-    padding: 0 3px;
-    font-size: 11px;
-  }
-
-  .spectra-context-left .sightline-scrubber-index {
-    font-size: 11px;
-    letter-spacing: 0;
-    padding: 0 2px;
-  }
-
-  .spectra-context-right .segmented {
-    min-height: 26px;
-    height: auto;
-    padding: 1px;
-  }
-
-  .spectra-context-right .segmented-btn,
-  .spectra-view-toggle [data-spectra-view] {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 5px;
-    font-size: 11px;
-  }
-
-  .spectra-context-right .toggle-chip {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 6px;
-    font-size: 11px;
     gap: 3px;
   }
 }
@@ -3221,17 +3125,27 @@ input[type='range'].studio-range:focus-visible {
 }
 [data-cvd='true'] {
   --gold: #e69f00;
+  --accent: #e69f00;
+  --accent-primary: #0072b2;
+  --accent-primary-text: #56b4e9;
   --accent-text: #f0b94b;
   --accent-border: rgba(230, 159, 0, 0.54);
   --accent-soft: rgba(230, 159, 0, 0.14);
   --emerald: #009e73;
+  --focus-ring: rgba(230, 159, 0, 0.84);
+  --focus-ring-soft: rgba(230, 159, 0, 0.24);
 }
 [data-theme='light'][data-cvd='true'] {
   --gold: #0072b2;
+  --accent: #0072b2;
+  --accent-primary: #0072b2;
+  --accent-primary-text: #005688;
   --accent-text: #005688;
   --accent-border: rgba(0, 114, 178, 0.50);
   --accent-soft: rgba(0, 114, 178, 0.12);
   --emerald: #009e73;
+  --focus-ring: rgba(0, 114, 178, 0.84);
+  --focus-ring-soft: rgba(0, 114, 178, 0.20);
 }
 
 /* Extracted to ui/src/styles/analysis-view.css (Wave-104F lazy-loaded by AnalysisView.ts) */
@@ -3579,34 +3493,6 @@ html[data-font-scale='120'] {
   color: var(--text-primary);
 }
 
-.rail-shortcut-primary {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.rail-shortcut-primary .rail-shortcut-icon {
-  color: var(--accent-text);
-}
-
-.rail-shortcut-primary:hover {
-  border-color: var(--gold);
-  background: var(--accent-soft);
-}
-
-[data-theme='light'] .rail-shortcut-primary {
-  color: var(--text-primary);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .rail-shortcut-btn {
-    transition: none !important;
-    animation: none !important;
-    transform: none !important;
-  }
-}
-
 /* ===== Compact Left Panel Header & User-Customizable Quick Shortcuts ===== */
 .rail-scale-header {
   display: flex;
@@ -3659,11 +3545,6 @@ html[data-font-scale='120'] {
 [data-theme='light'] .rail-shortcut-btn:hover {
   background: var(--bg-hover);
   border-color: rgba(17, 19, 24, 0.28);
-}
-
-[data-theme='light'] .rail-shortcut-primary {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
 }
 
 /* Extracted to ui/src/styles/lab-modal-scrollability.css (Wave-108F lazy-loaded by modalManager.ts & AnalysisView.ts) */
@@ -3879,24 +3760,6 @@ input[type='range']::-webkit-slider-thumb:hover {
   display: none;
 }
 
-@media (max-height: 680px) {
-  .rail-activity-strip {
-    padding: 6px 0 8px;
-  }
-  .rail-activity-top,
-  .rail-activity-bottom {
-    gap: 4px;
-  }
-  .rail-activity-bottom {
-    padding-top: 6px;
-  }
-  .rail-activity-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
-  }
-}
-
 .rail-activity-top,
 .rail-activity-bottom {
   display: flex;
@@ -3927,6 +3790,24 @@ input[type='range']::-webkit-slider-thumb:hover {
     background-color 160ms var(--ease-spring),
     color 150ms ease,
     transform 150ms var(--ease-spring);
+}
+
+@media (max-height: 680px) {
+  .rail-activity-strip {
+    padding: 6px 0 8px;
+  }
+  .rail-activity-top,
+  .rail-activity-bottom {
+    gap: 4px;
+  }
+  .rail-activity-bottom {
+    padding-top: 6px;
+  }
+  .rail-activity-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+  }
 }
 
 .rail-activity-btn:hover {
@@ -4012,6 +3893,27 @@ input[type='range']::-webkit-slider-thumb:hover {
   overflow: hidden;
 }
 
+@media (max-width: 1180px) {
+  .scale-rail {
+    width: 238px;
+  }
+
+  .scale-rail.collapsed {
+    width: 48px;
+  }
+
+  .rail-active-card {
+    padding: 7px 8px;
+    gap: 5px;
+  }
+
+  .status-bar {
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+}
+
 @media (max-width: 1120px) {
   .status-bar {
     grid-template-columns: minmax(0, 1fr) auto auto;
@@ -4024,22 +3926,26 @@ input[type='range']::-webkit-slider-thumb:hover {
 }
 
 @media (max-width: 820px) {
+  /* The rail keeps its 48px strip; an expanded drawer floats over the workspace as a sheet. */
   .scale-rail {
     width: 48px;
+    position: relative;
+    overflow: visible;
   }
 
-  .scale-rail .rail-hide-collapsed {
-    display: none !important;
+  .scale-rail:not(.collapsed) {
+    z-index: var(--z-drawer, 80);
   }
 
-  .scale-rail .rail-scale-pills {
-    grid-template-columns: 1fr;
-    padding: 6px 5px;
-    border-bottom: none;
-  }
-
-  .scale-rail .rail-scale-pill {
-    min-height: 34px;
+  .scale-rail:not(.collapsed) .rail-drawer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 48px;
+    width: min(248px, calc(100vw - 56px));
+    background: var(--bg-chrome);
+    border-right: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-modal);
   }
 
   .split-workspace {
@@ -4056,9 +3962,88 @@ input[type='range']::-webkit-slider-thumb:hover {
     cursor: row-resize;
   }
 
+  .split-divider::after {
+    top: 4px;
+    bottom: auto;
+    left: 0;
+    right: 0;
+    width: auto;
+    height: 1px;
+    transition: background-color 160ms var(--ease-flow), height 160ms var(--ease-flow);
+  }
+
+  .split-divider:hover::after,
+  .split-divider.dragging::after {
+    width: auto;
+    height: 2px;
+    top: 3.5px;
+    left: 0;
+  }
+
   .split-pane {
     width: 100%;
-    min-height: 200px;
+    min-height: 110px;
+  }
+}
+
+@media (max-width: 720px) {
+  .status-bar {
+    padding: 0 8px;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .status-bar [data-action='open-credits'],
+  .status-bar [data-sep='credits'],
+  .status-bar .status-sep:has(+ [data-action='open-credits']) {
+    display: none;
+  }
+}
+
+/* Narrow phones (e.g. 390px): preserve full unclipped workspace label by hiding secondary left readouts and GitHub link */
+@media (max-width: 560px) {
+  .status-bar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .status-bar .status-group {
+    gap: 4px;
+  }
+
+  .status-bar .status-group-left {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  .status-bar .status-zone-left > [data-slot='workspace-ctx'] ~ * {
+    display: none;
+  }
+
+  .status-bar .status-group-center {
+    gap: 2px;
+  }
+
+  .status-bar .status-group-center .sb-icon-btn {
+    min-width: 28px;
+    width: 28px;
+    padding: 0 4px;
+  }
+
+  .status-bar .status-group-center .sb-icon {
+    margin-right: 0;
+  }
+
+  .status-bar .sb-icon-btn,
+  .status-bar .sb-activity-btn,
+  .status-bar .status-group-right .sb-activity-btn {
+    padding: 0 4px;
+  }
+
+  .status-bar [data-action='open-github'],
+  .status-bar .status-sep:has(+ [data-action='open-github']) {
+    display: none;
   }
 }
 
@@ -4106,6 +4091,7 @@ input[type='range']::-webkit-slider-thumb:hover {
 .settings-row.is-dependent-off .settings-row-text,
 [aria-disabled='true'].segmented-btn,
 [aria-disabled='true'].settings-switch,
+[aria-disabled='true'].settings-text-input,
 .menu-option[aria-disabled='true'],
 .sb-icon-btn[aria-disabled='true'],
 .terminal-preset-btn[aria-disabled='true'] {
@@ -4134,4 +4120,44 @@ input[type='range']::-webkit-slider-thumb:hover {
   font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
+}
+
+/* Controls gated by a rule table (lib/controlGate.ts): visibly unavailable, reason in the tooltip. */
+[data-rule-off]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* Items of one status line (lib/inlineParts.ts): spacing, never a separator glyph. */
+.cgs-parts {
+  column-gap: 0.9em;
+}
+.cgs-parts:not([hidden]) {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+}
+.cgs-parts > span {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.cgs-parts > span:last-child {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

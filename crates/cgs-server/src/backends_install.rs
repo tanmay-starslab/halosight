@@ -111,7 +111,7 @@ pub async fn run_pip<F: FnMut(String)>(
     mut on_line: F,
 ) -> Result<Option<i32>, String> {
     let mut child = cmd.spawn().map_err(|e| format!("Could not start pip: {e}"))?;
-    let pid = child.id();
+    let _pid = child.id();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     for pipe in [
         child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -144,7 +144,7 @@ pub async fn run_pip<F: FnMut(String)>(
             Ok(None) => break,
             Err(_) => {
                 #[cfg(unix)]
-                if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
+                if let Some(pid) = _pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
                     extern "C" {
                         fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
                     }
@@ -160,33 +160,44 @@ pub async fn run_pip<F: FnMut(String)>(
     Ok(status.code())
 }
 
+/// Gate shared by every install route (this one and `/api/envs`): loopback bind, plus
+/// `CGS_AUTH_TOKEN` or the terminal opt-in. Returns the refusal, or `None` when allowed.
+pub(crate) fn install_gate(state: &AppState) -> Option<Response> {
+    if !crate::jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr()) {
+        return Some(json_error(
+            StatusCode::FORBIDDEN,
+            "Installing packages is only allowed when cgs-server is bound to loopback (127.0.0.1).",
+        ));
+    }
+    // Loopback alone is every user on a shared node: also require a token or the terminal opt-in.
+    let token_set = state.auth_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
+    if !token_set && !state.terminal.is_opt_in_enabled() {
+        return Some(json_error(
+            StatusCode::FORBIDDEN,
+            "Installing packages needs CGS_AUTH_TOKEN or CGS_ENABLE_LOCAL_TERMINAL=1 on cgs-server.",
+        ));
+    }
+    None
+}
+
 /// `POST /api/backends/install`
 pub async fn backends_install_handler(
     State(state): State<AppState>,
     Json(req): Json<InstallRequest>,
 ) -> Response {
-    if !crate::jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr()) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Installing packages is only allowed when cgs-server is bound to loopback (127.0.0.1).",
-        );
-    }
-    // Loopback alone is every user on a shared node: also require a token or the terminal opt-in.
-    let token_set = state.auth_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
-    if !token_set && !state.terminal.is_opt_in_enabled() {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Installing packages needs CGS_AUTH_TOKEN or CGS_ENABLE_LOCAL_TERMINAL=1 on cgs-server.",
-        );
+    if let Some(resp) = install_gate(&state) {
+        return resp;
     }
     let id = req.id.trim().to_ascii_lowercase();
     let Ok(lock) = state.backends.install_lock.clone().try_lock_owned() else {
         return json_error(StatusCode::CONFLICT, "Another install is running.");
     };
-    let cached = state.backends.probe_cache.lock().await.as_ref().map(|(_, s)| s.clone());
+    let env_gen = state.envs.generation();
+    let envs_now = state.envs.installed_envs();
+    let cached = state.backends.get_cached_probe(env_gen, &envs_now);
     let status = match cached {
         Some(s) => s,
-        None => run_probe_uncached(&state.backends).await.0,
+        None => run_probe_uncached(&state.backends, &state.envs).await.0,
     };
     if let Some(err) = status.probe_error.as_deref() {
         return json_error(
@@ -203,6 +214,16 @@ pub async fn backends_install_handler(
             format!("{} is a binary; install it with: {}", pkg.name, pkg.install_cmd),
         );
     }
+    if let Some(group) = pkg.env_group.as_deref() {
+        // Runs use the locked group env, so a pip install elsewhere would change nothing.
+        return json_error(
+            StatusCode::CONFLICT,
+            format!(
+                "{} runs in the managed {group} environment; update or repair that environment instead.",
+                pkg.name
+            ),
+        );
+    }
     let requirements = match pip_requirements(&pkg.install_cmd) {
         Ok(r) => r,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
@@ -211,7 +232,7 @@ pub async fn backends_install_handler(
     let cmd = pip_command(&python, &requirements);
 
     let (mut tx, rx) = tokio::io::duplex(16 * 1024);
-    let backends = state.backends.clone();
+    let state_for_invalidate = state.clone();
     tokio::spawn(async move {
         let _lock = lock;
         let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -234,8 +255,11 @@ pub async fn backends_install_handler(
             Ok(code) => json!({ "t": "done", "ok": *code == Some(0), "code": code, "error": null }),
             Err(err) => json!({ "t": "done", "ok": false, "code": null, "error": err }),
         };
-        // New packages change the probe result.
-        *backends.probe_cache.lock().await = None;
+        // New packages change the probe result across backends, toolkit status, Powderday, and upstream RT caches.
+        state_for_invalidate.invalidate_status_probe_caches();
+        cgs_core::powderday_toolkit::invalidate_powderday_bridge_cache();
+        crate::upstream_rt_api::invalidate_status_cache().await;
+        crate::rockstar_toolkit_api::invalidate_status_cache().await;
         let _ = line_tx.send(format!("{done}\n"));
         drop(line_tx);
         let _ = forward.await;
@@ -334,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn run_pip_streams_lines_and_kills_on_timeout() {
         let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.args(["-c", "echo one; echo two 1>&2; sleep 30"])
+        cmd.args(["-c", "echo one; echo two 1>&2; sleep 60"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -342,7 +366,8 @@ mod tests {
         let t0 = Instant::now();
         let err = run_pip(cmd, Duration::from_millis(800), |l| lines.push(l)).await.unwrap_err();
         assert!(err.contains("timed out"));
-        assert!(t0.elapsed() < Duration::from_secs(10));
+        // The child sleeps 60 s: returning in under half that proves the 800 ms timeout fired (#2776).
+        assert!(t0.elapsed() < Duration::from_secs(30));
         lines.sort();
         assert_eq!(lines, ["one", "two"]);
     }

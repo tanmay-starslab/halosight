@@ -197,23 +197,23 @@ describe('Wave-83A Calm Graphite Surfaces, Quiet Chrome & Surface-Integrated Def
     );
     assert.ok(
       glassIconsCss.includes(
-        "[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow']))",
+        "[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0'])):not([fill*='-glow']):not([fill*='-aura']):not([fill*='-halo']):not([fill*='-bounce'])",
       ),
-      'glass-icons.css must convert foreground rect artwork in lab icons to monochrome hairlines',
+      'glass-icons.css must convert foreground artwork in lab icons to monochrome hairlines without glow/aura/halo bleed',
     );
     assert.ok(
       glassIconsCss.includes(
-        "[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg :is(path:not(.hs-glass-sheen), circle, ellipse:not([fill*='-bounce']), line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow']))",
+        "[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0'])):not([fill*='-glow']):not([fill*='-aura']):not([fill*='-halo']):not([fill*='-bounce'])",
       ),
-      'glass-icons.css must convert foreground rect artwork in toolkit icons to monochrome hairlines',
+      'glass-icons.css must convert foreground artwork in toolkit icons to monochrome hairlines without glow/aura/halo/bounce bleed',
     );
     assert.ok(
-      glassIconsCss.includes("[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon rect[fill*='-glow']"),
-      'glass-icons.css must hide nested glow rectangles in lab icons under monochrome-integrated',
+      glassIconsCss.includes("[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon :is([fill*='-glow'], [fill*='-aura'], [fill*='-halo'], [fill*='-bounce'])"),
+      'glass-icons.css must hide nested glow/aura/halo/bounce layers in lab icons under monochrome-integrated',
     );
     assert.ok(
-      glassIconsCss.includes("[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg ellipse[fill*='-bounce']"),
-      'glass-icons.css must hide bounce glow ellipses in toolkit icons under monochrome-integrated',
+      glassIconsCss.includes("[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg :is([fill*='-glow'], [fill*='-aura'], [fill*='-halo'], [fill*='-bounce'])"),
+      'glass-icons.css must hide glow/aura/halo/bounce layers in toolkit icons under monochrome-integrated',
     );
     assert.match(glassIconsCss, /stroke:\s*currentColor;/);
     assert.match(glassIconsCss, /stroke-width:\s*1\.6px;/);

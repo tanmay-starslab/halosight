@@ -2,22 +2,32 @@ import './styles/fonts.css';
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
 import './styles/glass-icons.css';
+import './styles/contextual-cursors.css';
+import './styles/nonblocking-loading.css';
 import {
   API_BASE,
   checkBackendHealth,
+  externalHttpsUrl,
   formatPhysicalLength,
+  getDesktopBackendError,
   getPhysicalRayBounds,
   initDesktopBackend,
+  installDesktopLinkRouting,
   isTauriRuntime,
+  openExternalHttpsUrl,
   openNativeSnapshot,
+  readLocalTextFile,
   toServerAssetUrl,
 } from './api/coreClient';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
+import { scheduleIdleWarmup } from './lib/idleWarmup';
 import { normalizeToolkitId } from './lib/toolkitIds';
+import { createToolkitPopoutActivator } from './lib/toolkitPopoutActivator';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
+import { installGlobalErrorBoundary, sanitizeErrorMessage } from './components/ErrorBoundary';
 import { mountIconSprite } from './components/IconSprite';
 import type { LabsHubActions, LabsHubModalOptions } from './data/labsHubCatalog';
 import type { MacroPreviewTabId, MacroReplayStepResult } from './components/MacroRecorderModal';
@@ -30,7 +40,7 @@ import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { activityStore } from './state/activityStore';
-import { installUnifiedTooltip } from './lib/unifiedTooltip';
+import { installUnifiedTooltip, unifiedTooltip } from './lib/unifiedTooltip';
 import { TopHeader } from './components/TopHeader';
 import { PopoutToolbar } from './components/WorkspaceBar';
 import {
@@ -53,18 +63,30 @@ import {
   basenameOf,
   extractNativePathFromDrop,
   findFirstObjectForScale,
-  hasDraggedFiles,
   readFavoriteIds,
   unitToKpcFactor,
   writeFavoriteIds,
 } from './lib/appOrchestration';
-import { normalizeDeepLinkLabId } from './lib/deepLinks';
+import {
+  createWindowDndController,
+  hasOpenModalDropzone,
+  type GlobalDropRouteHandlers,
+} from './lib/windowDndController';
+import { normalizeDeepLinkLabId, parseDeepLinkParams } from './lib/deepLinks';
 import { createLazyModal } from './lib/lazyModal';
 import {
+  applyMacroCastSightline,
+  applyMacroLabOrExportStep,
+  applyMacroSetCamera,
+  applyMacroSetRendering,
+  type MacroReplayDeps,
+} from './lib/macroReplay';
+import {
+  bindPaletteLoaderToStore,
   bindTauriEventSafe,
+  createResilientAsyncCache,
   disposeTauriListenerBag,
   findButtonByDataset,
-  hasModalRelevantMutation,
   isCgmShortcutWorkspace,
   isTrustedViewportKeydownMessage,
   shouldAllowKeyInToolkitPopout,
@@ -72,12 +94,18 @@ import {
   VALID_FIELD_IDS,
   type TauriListenerBag,
 } from './lib/mainLifecycleGuards';
-import { isResearchOnlyShortcut } from './lib/controlRules';
+import { isResearchOnlyNativeMenuAction, isResearchOnlyShortcut } from './lib/controlRules';
 import {
   buildMainWindowUrl,
+  buildWorkspaceUrl,
+  hasExplicitWorkspaceInSearch,
   isPopoutSearch,
   isSplitViewActive,
+  parsePopoutWindowFromSearch,
+  parseToolkitFromSearch,
+  parseWorkspaceFromSearch,
   resolveEffectiveSplitLayout,
+  resolvePopoutWindowRoute,
   type WorkspaceId,
   workspaceRouter,
 } from './state/workspaceRouter';
@@ -100,7 +128,14 @@ import {
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
-import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
+import { createLazyBgActivityController } from './lib/bgActivityLazy';
+import { createToastController } from './lib/toastController';
+import {
+  consumeEscapeEvent,
+  hasOpenMenuOverlay,
+  hasOpenModalOverlay,
+  isInteractiveSpaceTarget,
+} from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
 import { parseWorkspaceHash, store } from './state/store';
 import {
@@ -114,7 +149,6 @@ import type {
   WorkflowContextSnapshot,
 } from './state/workflowEngine';
 import {
-  getActiveWorkspacePresetId,
   getWorkspacePresetById,
   saveCustomWorkspacePreset,
   setActiveWorkspacePresetId,
@@ -122,7 +156,6 @@ import {
 import type {
   ColormapId,
   CosmicObject,
-  EmissionLineId,
   FieldId,
   ScaleId,
   SpectraViewMode,
@@ -130,9 +163,12 @@ import type {
   UiMode,
 } from './types';
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
+import { installDocumentModalFocusTrap } from './lib/modalFocusTrap';
 import { uisfx } from './utils/uisfx';
 import {
   isMacPlatform,
+  isPtyShellTarget,
+  isTerminalShortcutTarget,
   isTypedCharChord,
   primaryShortcutAction,
   shortcutKey,
@@ -144,18 +180,11 @@ const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
 const MODAL_WATCH_SELECTOR =
   '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay, [role="dialog"]';
 
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
 function isElementVisible(el: HTMLElement): boolean {
   if (!el.isConnected || el.hidden) return false;
-  if (el.closest('[hidden]')) return false;
+  if ('inert' in el && Boolean((el as HTMLElement & { inert?: boolean }).inert)) return false;
+  if (el.hasAttribute('inert')) return false;
+  if (el.closest('[hidden], [inert]')) return false;
   if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) {
     return false;
   }
@@ -186,33 +215,6 @@ export function getOpenModalBackdrops(): HTMLElement[] {
   return open;
 }
 
-function getModalDialogContainer(backdrop: HTMLElement): HTMLElement {
-  return backdrop.querySelector<HTMLElement>('[role="dialog"]') ?? backdrop;
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => isElementVisible(el) && el.tabIndex >= 0,
-  );
-}
-
-function resolveReturnFocusTarget(el: HTMLElement | null): HTMLElement | null {
-  if (!el || !el.isConnected || el === document.body || el === document.documentElement) {
-    return null;
-  }
-  const menuWrap = el.closest<HTMLElement>('.menu-item-wrap');
-  if (menuWrap && el.closest('.menu-dropdown')) {
-    const trigger = menuWrap.querySelector<HTMLElement>('.menu-trigger');
-    if (trigger && trigger.isConnected) return trigger;
-  }
-  return el;
-}
-
-interface ActiveModalEntry {
-  backdrop: HTMLElement;
-  returnFocusTo: HTMLElement | null;
-}
-
 /**
  * Reusable keyboard focus-trap & ARIA focus-restoration manager for all open dialogs
  * (`.modal-backdrop.open`, `.ion-zoom-backdrop.open`, `.palette-backdrop.open`).
@@ -220,205 +222,14 @@ interface ActiveModalEntry {
  * the triggering control when the modal closes via `Esc`, backdrop click, or close button.
  */
 export function installModalFocusTrap(): () => void {
-  const stack: ActiveModalEntry[] = [];
-  let lastOutsideTrigger: HTMLElement | null = null;
-
-  const isInsideAnyOpenModal = (el: HTMLElement | null): boolean => {
-    if (!el) return false;
-    return stack.some((entry) => entry.backdrop.contains(el));
-  };
-
-  const trackTrigger = (candidate: EventTarget | null) => {
-    if (!(candidate instanceof HTMLElement)) return;
-    const interactive = candidate.closest<HTMLElement>(
-      'button, a[href], [role="button"], [role="menuitem"], [tabindex]:not([tabindex="-1"]), input, select, textarea',
-    );
-    const target = resolveReturnFocusTarget(interactive ?? candidate);
-    if (
-      target &&
-      !isInsideAnyOpenModal(target) &&
-      !target.closest(OPEN_MODAL_SELECTOR) &&
-      !target.closest(OPEN_MODAL_DIALOG_SELECTOR)
-    ) {
-      lastOutsideTrigger = target;
-    }
-  };
-
-  const syncOpenModals = () => {
-    const openNow = getOpenModalBackdrops();
-    const openSet = new Set(openNow);
-
-    // Pop any modals that closed and restore focus if none remain above them
-    let restoreTarget: HTMLElement | null = null;
-    for (let i = stack.length - 1; i >= 0; i--) {
-      if (!openSet.has(stack[i].backdrop)) {
-        const [removed] = stack.splice(i, 1);
-        if (!restoreTarget && removed.returnFocusTo) {
-          restoreTarget = removed.returnFocusTo;
-        }
-      }
-    }
-
-    // Push newly opened modals
-    for (const backdrop of openNow) {
-      if (stack.some((entry) => entry.backdrop === backdrop)) continue;
-      const dialog = getModalDialogContainer(backdrop);
-      if (!dialog.hasAttribute('role')) dialog.setAttribute('role', 'dialog');
-      if (!dialog.hasAttribute('aria-modal')) dialog.setAttribute('aria-modal', 'true');
-      if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
-
-      const activeEl =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const captured =
-        activeEl && !backdrop.contains(activeEl)
-          ? resolveReturnFocusTarget(activeEl) ?? lastOutsideTrigger
-          : lastOutsideTrigger;
-
-      stack.push({ backdrop, returnFocusTo: captured });
-
-      requestAnimationFrame(() => {
-        if (!isElementVisible(backdrop)) return;
-        const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        if (cur && backdrop.contains(cur)) return;
-        const focusables = getFocusableElements(dialog);
-        (focusables[0] ?? dialog).focus({ preventScroll: true });
-      });
-    }
-
-    if (restoreTarget && stack.length === 0) {
-      const target = restoreTarget;
-      requestAnimationFrame(() => {
-        if (getOpenModalBackdrops().length > 0) return;
-        if (target.isConnected && isElementVisible(target)) {
-          target.focus({ preventScroll: true });
-        }
-      });
-    } else if (restoreTarget && stack.length > 0) {
-      const top = stack[stack.length - 1];
-      requestAnimationFrame(() => {
-        if (!isElementVisible(top.backdrop)) return;
-        const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        if (cur && top.backdrop.contains(cur)) return;
-        const dialog = getModalDialogContainer(top.backdrop);
-        const focusables = getFocusableElements(dialog);
-        (focusables[0] ?? dialog).focus({ preventScroll: true });
-      });
-    }
-  };
-
-  const hasAnyPotentialOpenModal = (): boolean =>
-    document.querySelector(OPEN_MODAL_SELECTOR) !== null ||
-    document.querySelector(OPEN_MODAL_DIALOG_SELECTOR) !== null;
-
-  let syncRafId: number | null = null;
-  const scheduleSyncOpenModals = () => {
-    if (syncRafId !== null) return;
-    syncRafId = requestAnimationFrame(() => {
-      syncRafId = null;
-      syncOpenModals();
-    });
-  };
-
-  const onPointerDown = (e: PointerEvent) => {
-    trackTrigger(e.target);
-  };
-
-  const onFocusIn = (e: FocusEvent) => {
-    const target = e.target instanceof HTMLElement ? e.target : null;
-    if (stack.length === 0 && !hasAnyPotentialOpenModal()) {
-      trackTrigger(target);
-      return;
-    }
-    syncOpenModals();
-    if (stack.length === 0) {
-      trackTrigger(target);
-      return;
-    }
-    const top = stack[stack.length - 1];
-    if (target && !top.backdrop.contains(target) && !target.closest('[data-workflow-stepper]')) {
-      const dialog = getModalDialogContainer(top.backdrop);
-      const focusables = getFocusableElements(dialog);
-      (focusables[0] ?? dialog).focus({ preventScroll: true });
-    }
-  };
-
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key !== 'Tab' && e.key !== 'Escape') return;
-    if (stack.length === 0 && !hasAnyPotentialOpenModal()) return;
-    syncOpenModals();
-    if (stack.length === 0) return;
-
-    const top = stack[stack.length - 1];
-    if (e.key === 'Tab') {
-      const dialog = getModalDialogContainer(top.backdrop);
-      const focusables = getFocusableElements(dialog);
-      if (focusables.length === 0) {
-        e.preventDefault();
-        dialog.focus({ preventScroll: true });
-        return;
-      }
-
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-      if (!active || !dialog.contains(active)) {
-        e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-        return;
-      }
-
-      if (focusables.length === 1) {
-        e.preventDefault();
-        first.focus();
-        return;
-      }
-
-      if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    } else if (e.key === 'Escape') {
-      // Ensure return-focus runs even if a modal closes asynchronously on Escape
-      scheduleSyncOpenModals();
-    }
-  };
-
-  const mo = new MutationObserver((records) => {
-    if (
-      hasModalRelevantMutation(
-        records,
-        MODAL_WATCH_SELECTOR,
-        stack.map((entry) => entry.backdrop),
-      )
-    ) {
-      scheduleSyncOpenModals();
-    }
-  });
-  mo.observe(document.body, {
-    subtree: true,
-    childList: true,
-    attributes: true,
+  return installDocumentModalFocusTrap({
+    getOpenModalBackdrops,
+    isElementVisible,
+    openModalSelector: OPEN_MODAL_SELECTOR,
+    openModalDialogSelector: OPEN_MODAL_DIALOG_SELECTOR,
+    modalWatchSelector: MODAL_WATCH_SELECTOR,
     attributeFilter: ['class', 'hidden', 'style', 'aria-hidden'],
   });
-
-  document.addEventListener('pointerdown', onPointerDown, true);
-  document.addEventListener('focusin', onFocusIn, true);
-  document.addEventListener('keydown', onKeyDown, true);
-
-  return () => {
-    mo.disconnect();
-    if (syncRafId !== null) {
-      cancelAnimationFrame(syncRafId);
-      syncRafId = null;
-    }
-    document.removeEventListener('pointerdown', onPointerDown, true);
-    document.removeEventListener('focusin', onFocusIn, true);
-    document.removeEventListener('keydown', onKeyDown, true);
-  };
 }
 
 async function copyTextReliable(text: string): Promise<boolean> {
@@ -447,66 +258,6 @@ async function copyTextReliable(text: string): Promise<boolean> {
   }
 }
 
-function createToastController(root: HTMLElement): (message: string, sub?: string) => void {
-  const toastEl = document.createElement('div');
-  toastEl.className = 'cgs-toast';
-  toastEl.setAttribute('role', 'status');
-  toastEl.setAttribute('aria-live', 'polite');
-  toastEl.setAttribute('aria-atomic', 'true');
-  root.appendChild(toastEl);
-
-  let hideTimer: number | null = null;
-  let toastCssLoaded = false;
-  let toastCssPromise: Promise<void> | null = null;
-  let toastSeq = 0;
-
-  const showNow = (seq: number, message: string, sub?: string) => {
-    if (seq !== toastSeq) return;
-    toastEl.innerHTML = '';
-    const dot = document.createElement('span');
-    dot.className = 'cgs-toast-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    const mainSpan = document.createElement('span');
-    mainSpan.className = 'cgs-toast-text';
-    mainSpan.textContent = message;
-    toastEl.append(dot, mainSpan);
-    if (sub) {
-      const subSpan = document.createElement('span');
-      subSpan.className = 'cgs-toast-sub mono';
-      subSpan.textContent = sub;
-      toastEl.appendChild(subSpan);
-    }
-
-    toastEl.classList.add('visible');
-    if (hideTimer !== null) window.clearTimeout(hideTimer);
-    hideTimer = window.setTimeout(() => {
-      toastEl.classList.remove('visible');
-      hideTimer = null;
-    }, 2400);
-  };
-
-  return (message: string, sub?: string) => {
-    const seq = ++toastSeq;
-    if (toastCssLoaded) {
-      showNow(seq, message, sub);
-      return;
-    }
-    if (!toastCssPromise) {
-      toastCssPromise = import('./styles/cgs-toast.css')
-        .then(() => {
-          toastCssLoaded = true;
-          toastCssPromise = null;
-        })
-        .catch(() => {
-          toastCssLoaded = false;
-          toastCssPromise = null;
-        });
-    }
-    void toastCssPromise.then(() => {
-      showNow(seq, message, sub);
-    });
-  };
-}
 
 interface TauriDragPayload {
   paths?: string[];
@@ -517,6 +268,9 @@ interface TauriEventLike<T = unknown> {
 }
 
 interface TauriGlobalLike {
+  core?: {
+    invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
   event?: {
     listen?: (
       eventName: string,
@@ -525,65 +279,13 @@ interface TauriGlobalLike {
   };
 }
 
-interface GlobalDropRouteHandlers {
-  onActivateWorkspace: (ws: WorkspaceId) => void;
-  onRouteFitsFile: (file: File) => void;
-  onRouteDs9RegionFile: (file: File) => void;
-  onRouteSpectrumTableFile: (file: File) => void;
-  onRouteNativeFitsPath: (fullPath: string) => void;
-}
-
 function installWindowHdf5DropOverlay(
   root: HTMLElement,
   ensureHdf5Modal: () => Promise<{ el: HTMLElement }>,
   showToast: (message: string, sub?: string) => void,
   handlers: GlobalDropRouteHandlers,
+  isUniversalImporterOpen?: () => boolean,
 ): () => void {
-  let overlay: HTMLElement | null = null;
-  let overlayLoading: Promise<HTMLElement | null> | null = null;
-  let disposed = false;
-  let dragDepth = 0;
-  let visible = false;
-
-  const ensureOverlayMounted = (): Promise<HTMLElement | null> => {
-    if (overlay) return Promise.resolve(overlay);
-    if (!overlayLoading) {
-      overlayLoading = import('./lib/dndOverlay')
-        .then(({ mountWindowDndOverlay }) => {
-          const el = mountWindowDndOverlay(root);
-          if (disposed) {
-            el.remove();
-            return null;
-          }
-          overlay = el;
-          el.classList.toggle('visible', visible);
-          el.setAttribute('aria-hidden', String(!visible));
-          return el;
-        })
-        .catch(() => {
-          overlayLoading = null;
-          return null;
-        });
-    }
-    return overlayLoading;
-  };
-
-  const setVisible = (next: boolean) => {
-    if (visible === next) return;
-    visible = next;
-    if (overlay) {
-      overlay.classList.toggle('visible', next);
-      overlay.setAttribute('aria-hidden', String(!next));
-    } else if (next) {
-      void ensureOverlayMounted();
-    }
-  };
-
-  const resetOverlay = () => {
-    dragDepth = 0;
-    setVisible(false);
-  };
-
   const openHdf5ModalPrefilled = (filename: string, errorMessage?: string) => {
     store.closeAllModals();
     store.patch({ hdf5ModalOpen: true });
@@ -620,8 +322,8 @@ function installWindowHdf5DropOverlay(
       })
       .catch((err) => {
         store.patch({ hdf5ModalOpen: false });
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load HDF5 modal', msg);
+        // store.subscribe already surfaces the Failed to load HDF5 modal toast when hdf5ModalOpen toggles
+        void err;
       });
   };
 
@@ -642,141 +344,46 @@ function installWindowHdf5DropOverlay(
         voxelizeLatencyMs: res.latencyMs,
         lastError: null,
       });
-      showToast(`Loaded ${res.object.name}`, `${res.latencyMs.toFixed(1)} ms (Rust Engine)`);
+      const nWarn = res.streamingStats?.unit_warnings?.length ?? 0;
+      const warnTxt = nWarn > 0 ? `, ${nWarn} import ${nWarn === 1 ? 'warning' : 'warnings'}` : '';
+      showToast(`Loaded ${res.object.name}`, `${res.latencyMs.toFixed(1)} ms (Rust Engine)${warnTxt}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       openHdf5ModalPrefilled(fullPath, `Failed to open dropped simulation: ${msg}`);
     }
   };
 
-  const handleNativePaths = (paths: string[]) => {
-    const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
-    if (cleaned.length === 0) return;
-    void import('./lib/fileDropRouter').then(({ pickPrimaryDroppedFile }) => {
-      const primary = pickPrimaryDroppedFile(cleaned);
-      if (!primary) return;
-      const targetPath = cleaned.find((p) => basenameOf(p) === primary.filename) ?? cleaned[0];
-
-      if (primary.category === 'fits') {
-        handlers.onActivateWorkspace('fits');
-        handlers.onRouteNativeFitsPath(targetPath);
-        return;
-      }
-      if (primary.category === 'hdf5' || primary.category === 'numpy-volume') {
-        handlers.onActivateWorkspace('cgm');
-        void loadNativePath(targetPath);
-        return;
-      }
-      if (primary.category === 'spectrum-table') {
-        handlers.onActivateWorkspace('spectra');
-        showToast('Routed to Spectra workspace', primary.filename);
-        return;
-      }
-      if (primary.category === 'ds9-region') {
-        handlers.onActivateWorkspace('fits');
-        showToast('Routed to 2D Maps workspace', primary.filename);
-        return;
-      }
-      uisfx.play('click');
-      showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', basenameOf(targetPath));
-    });
-  };
-
-  const onDragEnter = (e: DragEvent) => {
-    if (!hasDraggedFiles(e)) return;
-    e.preventDefault();
-    dragDepth += 1;
-    setVisible(true);
-  };
-
-  const onDragOver = (e: DragEvent) => {
-    if (!hasDraggedFiles(e)) return;
-    e.preventDefault();
-    if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = 'copy';
-    }
-    if (!visible) setVisible(true);
-  };
-
-  const onDragLeave = (e: DragEvent) => {
-    if (!visible && dragDepth === 0) return;
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0 || e.relatedTarget === null) {
-      resetOverlay();
-    }
-  };
-
-  const onDrop = (e: DragEvent) => {
-    const dt = e.dataTransfer;
-    const files = Array.from(dt?.files ?? []);
-    const dtNativePath = extractNativePathFromDrop(null, dt);
-    const isFileDrop = hasDraggedFiles(e) || files.length > 0 || dtNativePath !== null;
-    resetOverlay();
-    if (!isFileDrop) return;
-
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (files.length === 0) {
-      if (dtNativePath) {
-        handleNativePaths([dtNativePath]);
-      }
-      return;
-    }
-
-    void import('./lib/fileDropRouter').then(({ classifyDroppedFile, pickPrimaryDroppedFile }) => {
+  const controller = createWindowDndController({
+    root,
+    showToast,
+    playSound: (kind) => uisfx.play(kind),
+    handlers,
+    loadNativeSimulationPath: loadNativePath,
+    openHdf5ModalPrefilled,
+    readNativeTextFile: (fullPath) => readLocalTextFile(fullPath),
+    isUniversalImporterOpen,
+    resolveBrowserNativePaths: async (files, _dt, dtNativePath) => {
+      const { pickPrimaryDroppedFile } = await import('./lib/fileDropRouter');
       const primaryRoute = pickPrimaryDroppedFile(files.map((f) => f.name));
       const targetFile = primaryRoute
         ? files.find((f) => f.name === primaryRoute.filename) ?? files[0] ?? null
         : files[0] ?? null;
       const nativePath = extractNativePathFromDrop(targetFile, null) ?? dtNativePath;
-      if (nativePath) {
-        handleNativePaths([nativePath]);
-        return;
-      }
-      if (!targetFile) return;
+      if (!nativePath) return null;
+      const allPaths = files
+        .map((f) => extractNativePathFromDrop(f, null))
+        .filter((p): p is string => Boolean(p));
+      return allPaths.length > 0 ? allPaths : [nativePath];
+    },
+  });
 
-      const route = classifyDroppedFile(targetFile.name);
-      if (!route.supported) {
-        uisfx.play('click');
-        showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', targetFile.name);
-        return;
-      }
-
-      if (route.category === 'fits') {
-        uisfx.play('select');
-        handlers.onActivateWorkspace('fits');
-        handlers.onRouteFitsFile(targetFile);
-      } else if (route.category === 'ds9-region') {
-        uisfx.play('select');
-        handlers.onActivateWorkspace('fits');
-        handlers.onRouteDs9RegionFile(targetFile);
-      } else if (route.category === 'spectrum-table') {
-        uisfx.play('select');
-        handlers.onActivateWorkspace('spectra');
-        handlers.onRouteSpectrumTableFile(targetFile);
-      } else {
-        uisfx.play('popover-open');
-        handlers.onActivateWorkspace('cgm');
-        openHdf5ModalPrefilled(targetFile.name);
-        showToast('Simulation file ready to load', targetFile.name);
-      }
-    });
-  };
-
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && visible) {
-      resetOverlay();
-    }
-  };
-
-  window.addEventListener('dragenter', onDragEnter, true);
-  window.addEventListener('dragover', onDragOver, true);
-  window.addEventListener('dragleave', onDragLeave, true);
-  window.addEventListener('drop', onDrop, true);
-  window.addEventListener('dragend', resetOverlay, true);
-  window.addEventListener('blur', resetOverlay);
-  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('dragenter', controller.onDragEnter, true);
+  window.addEventListener('dragover', controller.onDragOver, true);
+  window.addEventListener('dragleave', controller.onDragLeave, true);
+  window.addEventListener('drop', controller.onDrop, true);
+  window.addEventListener('dragend', controller.resetOverlay, true);
+  window.addEventListener('blur', controller.resetOverlay);
+  window.addEventListener('keydown', controller.onKeyDown, true);
 
   // Optional Tauri v2/v1 desktop native file-drop event integration (no npm package required)
   const tauriBag: TauriListenerBag = { disposed: false, unlisteners: [] };
@@ -786,37 +393,69 @@ function installWindowHdf5DropOverlay(
       bindTauriEventSafe(tauriListen, eventName, handler, tauriBag);
     };
 
-    bindTauri('tauri://drag-enter', () => setVisible(true));
-    bindTauri('tauri://drag-over', () => setVisible(true));
-    bindTauri('tauri://drag-leave', () => resetOverlay());
+    bindTauri('tauri://drag-enter', () => {
+      if (!hasOpenModalDropzone(root)) controller.setVisible(true);
+    });
+    bindTauri('tauri://drag-over', () => {
+      if (!hasOpenModalDropzone(root)) controller.setVisible(true);
+    });
+    bindTauri('tauri://drag-leave', () => controller.resetOverlay());
     bindTauri('tauri://drag-drop', (ev) => {
-      resetOverlay();
+      controller.resetOverlay();
       const payload = ev.payload as TauriDragPayload | string[] | undefined;
       const paths = Array.isArray(payload) ? payload : Array.isArray(payload?.paths) ? payload.paths : [];
-      handleNativePaths(paths);
+      void controller.handleNativePaths(paths);
     });
     // Tauri v1 event aliases
-    bindTauri('tauri://file-drop-hover', () => setVisible(true));
-    bindTauri('tauri://file-drop-cancelled', () => resetOverlay());
+    bindTauri('tauri://file-drop-hover', () => {
+      if (!hasOpenModalDropzone(root)) controller.setVisible(true);
+    });
+    bindTauri('tauri://file-drop-cancelled', () => controller.resetOverlay());
     bindTauri('tauri://file-drop', (ev) => {
-      resetOverlay();
+      controller.resetOverlay();
       const paths = Array.isArray(ev.payload) ? (ev.payload as string[]) : [];
-      handleNativePaths(paths);
+      void controller.handleNativePaths(paths);
+    });
+    // OS file-open associations (.fits, .hdf5, .h5, .cgs1) from macOS RunEvent::Opened or CLI launch
+    bindTauri('cgs-open-file', (ev) => {
+      const paths = Array.isArray(ev.payload)
+        ? (ev.payload as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : [];
+      if (paths.length > 0) {
+        void controller.handleNativePaths(paths);
+      }
     });
   }
 
+  const tauriInvoke = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.core?.invoke;
+  if (
+    typeof tauriInvoke === 'function' &&
+    !isPopoutSearch(window.location.search) &&
+    !parseToolkitFromSearch(window.location.search)
+  ) {
+    void tauriInvoke<string[]>('take_pending_open_files')
+      .then((pending) => {
+        if (tauriBag.disposed || !Array.isArray(pending) || pending.length === 0) return;
+        const paths = pending.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+        if (paths.length > 0) {
+          void controller.handleNativePaths(paths);
+        }
+      })
+      .catch(() => {
+        // Ignore ACL or unavailable command errors in non-main / browser contexts
+      });
+  }
+
   return () => {
-    window.removeEventListener('dragenter', onDragEnter, true);
-    window.removeEventListener('dragover', onDragOver, true);
-    window.removeEventListener('dragleave', onDragLeave, true);
-    window.removeEventListener('drop', onDrop, true);
-    window.removeEventListener('dragend', resetOverlay, true);
-    window.removeEventListener('blur', resetOverlay);
-    window.removeEventListener('keydown', onKeyDown, true);
-    disposed = true;
+    window.removeEventListener('dragenter', controller.onDragEnter, true);
+    window.removeEventListener('dragover', controller.onDragOver, true);
+    window.removeEventListener('dragleave', controller.onDragLeave, true);
+    window.removeEventListener('drop', controller.onDrop, true);
+    window.removeEventListener('dragend', controller.resetOverlay, true);
+    window.removeEventListener('blur', controller.resetOverlay);
+    window.removeEventListener('keydown', controller.onKeyDown, true);
     disposeTauriListenerBag(tauriBag);
-    overlay?.remove();
-    overlay = null;
+    controller.dispose();
   };
 }
 
@@ -836,10 +475,25 @@ function getActiveRightTab(spectraEl: HTMLElement): SpectraViewMode {
   return 'spectra';
 }
 
-function setActiveRightTab(spectraEl: HTMLElement, tab: SpectraViewMode): void {
+let suppressRightTabUndoDepth = 0;
+
+function setActiveRightTab(
+  spectraEl: HTMLElement,
+  tab: SpectraViewMode,
+  opts?: { silent?: boolean },
+): void {
   const target = spectraEl.querySelector<HTMLButtonElement>(`[data-view="${tab}"]`);
   if (target && !target.classList.contains('active')) {
-    target.click();
+    if (opts?.silent) {
+      suppressRightTabUndoDepth += 1;
+      try {
+        target.click();
+      } finally {
+        suppressRightTabUndoDepth = Math.max(0, suppressRightTabUndoDepth - 1);
+      }
+    } else {
+      target.click();
+    }
   }
 }
 
@@ -913,7 +567,7 @@ function jumpToScale(scale: ScaleId): void {
   const st = store.get();
   const first = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
   // An explicit scale switch leaves Saved and clears the search (selectObject keeps Saved otherwise).
-  if (scale !== st.activeScale) store.patch({ suiteFilter: 'ALL', searchQuery: '' });
+  if (scale !== st.activeScale) store.patch({ suiteFilter: 'ALL', searchQuery: '', sortBy: 'default' });
   if (first) {
     store.selectObject(first);
   } else {
@@ -921,9 +575,20 @@ function jumpToScale(scale: ScaleId): void {
   }
 }
 
-function bootstrap(): void {
+function bootstrap(): () => void {
   const root = document.getElementById('app');
-  if (!root) return;
+  if (!root) return () => {};
+
+  const disposers: Array<() => void> = [];
+  const bootstrapAc = new AbortController();
+  disposers.push(() => bootstrapAc.abort());
+  const listenWindow = (
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: AddEventListenerOptions,
+  ): void => {
+    window.addEventListener(type, listener, { ...options, signal: bootstrapAc.signal });
+  };
 
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
@@ -959,7 +624,7 @@ function bootstrap(): void {
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openUpstreamSpecPipeline = (): void => {};
   let openGalaxToolkit = (): void => {};
-  let openHaloxToolkit = (): void => {};
+  let openHaloxToolkit = (_opts?: { presetId?: string }): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
   let openPowderdayToolkit = (_presetId?: string): void => {};
   let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
@@ -970,7 +635,7 @@ function bootstrap(): void {
   let openAgamaToolkit = (_opts?: { preset?: string; popout?: boolean }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openRascasToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
-  let openSmartToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openSmartToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openThorToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -990,7 +655,7 @@ function bootstrap(): void {
   let openCigaleToolkit = (): void => {};
   let openEnzoGrackleToolkit = (_opts?: { presetId?: string }): void => {};
   let openRamsesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
-  let openCambClassToolkit = (_opts?: { presetId?: string | null }): void => {};
+  let openCambClassToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
@@ -1037,6 +702,7 @@ function bootstrap(): void {
   let toggleTerminalDrawer = (): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
+  let togglePerfHud = (): void => {};
   let openArchiveCollector = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
@@ -1045,12 +711,26 @@ function bootstrap(): void {
   let openProjectBundler = (_tab?: ProjectBundleTabId): void => {};
   let openLabsHub = (): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
-  let activateWorkspace = (_ws: WorkspaceId, _opts?: { updateUrl?: boolean }): void => {};
+  let activateWorkspace = (
+    _ws: WorkspaceId,
+    _opts?: { updateUrl?: boolean; pushState?: boolean },
+  ): void => {};
   let popOutWorkspace = (_ws?: WorkspaceId): void => {};
   let popOutToolkit = (_toolkitId: string): void => {};
-  let activateToolkitPopout = (_toolkitId: string | null, _opts?: { updateUrl?: boolean }): void => {};
+  let activateToolkitPopout = (
+    _toolkitId: string | null,
+    _opts?: { updateUrl?: boolean; pushState?: boolean },
+  ): void => {};
+
+  const ensureSplitWorkspaceVisible = (targetWs: 'cgm' | 'spectra' = 'cgm'): void => {
+    const cur = workspaceRouter.getActive();
+    if (cur === 'fits' || cur === 'studio') {
+      activateWorkspace(targetWs);
+    }
+  };
 
   const openIonZoomFromHub = (): void => {
+    ensureSplitWorkspaceVisible('cgm');
     const st = store.get();
     if (st.layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
@@ -1064,6 +744,17 @@ function bootstrap(): void {
   const labsHubActions: LabsHubActions = {};
 
   let openSettingsModal: (tab?: import('./components/SettingsModal').SettingsTabId) => void = () => {};
+  const errorBoundaryHandle = installGlobalErrorBoundary({
+    signal: bootstrapAc.signal,
+    onRetry: () => {
+      if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+        window.location.reload();
+      }
+    },
+    onOpenLocalFile: () => openUniversalImporter(),
+    onInstallManagedEnv: () => openSettingsModal('scientific_backends'),
+  });
+  disposers.push(() => errorBoundaryHandle.dispose());
   let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
     store.setUiMode(mode);
   };
@@ -1073,6 +764,9 @@ function bootstrap(): void {
   const openDocsPortal = (): void => {
     const theme = store.get().theme === 'light' ? 'light' : 'dark';
     const docsUrl = toServerAssetUrl(`/docs/?theme=${theme}`);
+    const popOutDocsUrl = isTauriRuntime()
+      ? toServerAssetUrl(`/docs/?theme=${theme}&desktop=1`)
+      : docsUrl;
     void ensureFloatingWindowManager()
       .then(({ floatingWindowManager }) => {
         const frame = document.createElement('iframe');
@@ -1093,11 +787,11 @@ function bootstrap(): void {
           minWidth: 520,
           minHeight: 380,
           flushBody: true,
-          popOutUrl: docsUrl,
+          popOutUrl: popOutDocsUrl,
         });
       })
       .catch(() => {
-        window.open(docsUrl, '_blank', 'noopener,noreferrer');
+        window.open(popOutDocsUrl, '_blank', 'noopener,noreferrer');
       });
   };
 
@@ -1112,11 +806,33 @@ function bootstrap(): void {
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
     onSelectWorkspace: (ws) => activateWorkspace(ws),
+    onFocusLayers: () => {
+      const nextSightline = !store.get().layers.sightline;
+      store.updateLayers({ sightline: nextSightline });
+      showToast(
+        nextSightline ? '3D Sightline Ray Shown' : '3D Sightline Ray Hidden',
+        'Toggle layers and 3D overlays from the 3D Viewport.',
+      );
+    },
   });
-  const viewport = new Viewport3D();
+  const initialWsOnBoot = workspaceRouter.getActive();
+  const initialToolkitOnBoot = workspaceRouter.getActiveToolkit();
+  const initialHasExplicitWsOnBoot = hasExplicitWorkspaceInSearch(window.location.search);
+  const initialHashLayoutOnBoot = parseWorkspaceHash().layoutMode;
+  const initialSpectraBoot =
+    initialWsOnBoot === 'spectra' ||
+    (initialWsOnBoot === 'cgm' &&
+      !initialHasExplicitWsOnBoot &&
+      initialHashLayoutOnBoot === 'spectra');
+  const shouldDefer3dMount =
+    Boolean(initialToolkitOnBoot) || initialWsOnBoot !== 'cgm' || initialSpectraBoot;
+
+  const viewport = new Viewport3D({
+    onNotify: (msg, sub) => showToast(msg, sub),
+    deferInitialMount: shouldDefer3dMount,
+  });
   volumeDecodeClient.warmup();
 
-  const initialWsForSpectra = workspaceRouter.getActive();
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
       spectra.setAnalysisSelectedIon(ionId);
@@ -1124,8 +840,12 @@ function bootstrap(): void {
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
+    onControlStatus: (status) => statusBarRef?.setSpectraState(status),
+    isTrustedViewportMessage: (ev) => viewport.isTrustedIframeMessage(ev),
     deferInitialCast:
-      isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
+      isPopoutSearch() ||
+      Boolean(initialToolkitOnBoot) ||
+      (initialWsOnBoot !== 'cgm' && initialWsOnBoot !== 'spectra'),
   });
 
   const header = new TopHeader({
@@ -1137,72 +857,14 @@ function bootstrap(): void {
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
     onOpenExplainer: () => openSpectrumExplainer(),
-    onOpenScalingExplorer: () => openScalingExplorer(),
-    onOpenDiskIsm: () => openDiskIsmLab(),
-    onOpenMergerHistory: () => openMergerHistory(),
     onOpenFigureComposer: () => openFigureComposer(),
-    onApplyWorkspacePreset: (presetId) => applyWorkspacePreset(presetId),
-    onSaveWorkspacePreset: () => saveCurrentWorkspaceLayout(),
-    onUndo: () => performUndo(),
-    onRedo: () => performRedo(),
-    onOpenIfuViewer: () => openIfuViewer(),
-    onOpenMorphEnv: () => openMorphEnv(),
-    onOpenMultiMessenger: () => openMultiMessenger(),
-    onOpenXrismSz: () => openXrismSz(),
-    onOpenGwSmbh: () => openGwSmbh(),
-    onOpenTransients: () => openTransients(),
-    onOpenShocksCavities: () => openShocksCavities(),
-    onOpenTimeSeries: () => openTimeSeries(),
-    onOpenRadioObservatory: () => openRadioObservatory(),
-    onOpenMhdTopology: () => openMhdTopology(),
-    onOpenDustPolarization: () => openDustPolarization(),
-    onOpenFrbTomography: () => openFrbTomography(),
-    onOpenMultiSimCompare: () => openMultiSimCompare(),
-    onOpenVoigtLab: () => openVoigtLab(),
-    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
-    onOpenBlindFinder: () => openBlindFinder(),
-    onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
-    onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
-    onOpenJwstAlma: () => openJwstAlma(),
-    onOpenMockSps: () => openMockSps(),
-    onOpenSubstructureLab: () => openSubstructureLab(),
-    onOpenDmHaloLab: () => openDmHaloLab(),
-    onOpenIgmEor: () => openIgmEor(),
-    onOpenReionization: () => openReionization(),
-    onOpenNeutronStar: () => openNeutronStar(),
-    onOpenXrayBinary: () => openXrayBinary(),
-    onOpenGrbAfterglow: () => openGrbAfterglow(),
-    onOpenBlazarNeutrino: () => openBlazarNeutrino(),
-    onOpenPdrAstrochem: () => openPdrAstrochem(),
-    onOpenHabitabilityEbm: () => openHabitabilityEbm(),
-    onOpenStellarEvo: () => openStellarEvo(),
-    onOpenStellarWind: () => openStellarWind(),
-    onOpenCosmoEvolution: () => openCosmoEvolution(),
-    onOpenGalacticDynamics: () => openGalacticDynamics(),
-    onOpenOutflowsLab: () => openOutflowsLab(),
-    onOpenMlPhaseSpace: () => openMlPhaseSpace(),
-    onOpenAgnSmbh: () => openAgnSmbh(),
-    onOpenStarforgeGmc: () => openStarforgeGmc(),
-    onOpenProtoDisk: () => openProtoDisk(),
-    onOpenExoplanetSpec: () => openExoplanetSpec(),
-    onOpenLssBao: () => openLssBao(),
-    onOpenCmbSpectra: () => openCmbSpectra(),
-    onOpenCosmicRays: () => openCosmicRays(),
-    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenUniversalImporter: () => openUniversalImporter(),
-    onOpenAdaptiveLod: () => openAdaptiveLod(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
-    onOpenLyaMcrt: () => openLyaMcrt(),
-    onOpenPerfProfiler: () => openPerfProfiler(),
-    onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
-    onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
-    onOpenScaleLadder: () => openScaleLadder(),
     onOpenProjectBundler: () => openProjectBundler(),
     onOpenLabsHub: () => openLabsHub(),
-    onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
     onToggleSplitView: () => {
@@ -1220,9 +882,17 @@ function bootstrap(): void {
     },
     onSelectWorkspace: (ws) => activateWorkspace(ws),
     onPopOutWorkspace: (ws) => popOutWorkspace(ws),
+    onExportFigure: () => openExportStudio('figure'),
+    onExportSession: () => openExportStudio('session'),
+    onCopyLink: () => {
+      void copyShareableLink();
+    },
+    onOpenShortcuts: () => toggleShortcutsModal(),
   });
 
-  const showToast = createToastController(root);
+  const showToast = createToastController(root, {
+    loadCss: () => import('./styles/cgs-toast.css'),
+  });
   const modalManager = new ModalManager();
 
   // Complete any pending OpenRouter OAuth PKCE redirect only when OAuth callback params are present.
@@ -1234,7 +904,10 @@ function bootstrap(): void {
           onNotify: (msg, sub) => showToast(msg, sub),
         }),
       )
-      .catch(() => {});
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('OpenRouter sign-in failed', msg);
+      });
   }
 
   const copyShareableLink = async () => {
@@ -1273,8 +946,8 @@ function bootstrap(): void {
         showToast(
           mode === 'explorer' ? 'Explorer Mode' : 'Research Mode',
           mode === 'explorer'
-            ? 'Full-bleed 3D universe discovery | Shift+E to switch'
-            : 'Full astrophysics observatory restored | Shift+E to switch',
+            ? ['Full-bleed 3D universe discovery', 'Shift+E to switch']
+            : ['Full astrophysics observatory restored', 'Shift+E to switch'],
         );
       }
     };
@@ -1350,7 +1023,11 @@ function bootstrap(): void {
   }
   // Every path into explorer (hash navigation, Labs mission, palette) gets the same entry work as setUiMode.
   wireExplorerEntry({
-    subscribe: (fn) => store.subscribe(fn),
+    subscribe: (fn) => {
+      const unsub = store.subscribe(fn);
+      disposers.push(unsub);
+      return unsub;
+    },
     onEnter: () => {
       modalManager.closeAll({ silent: true, includeNonExclusive: true });
       if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
@@ -1366,13 +1043,7 @@ function bootstrap(): void {
   activityStore.setApiBase(API_BASE);
   const statusBar = new StatusBar({
     onCycleProjectionAxis: (nextAxis) => {
-      const axisSelect = fitsWorkspaceRef?.el.querySelector<HTMLSelectElement>(
-        'select[data-slot="axis-select"], [data-fits-axis]',
-      );
-      if (axisSelect) {
-        axisSelect.value = nextAxis.toLowerCase();
-        axisSelect.dispatchEvent(new Event('change', { bubbles: true }));
-      }
+      fitsWorkspaceRef?.setAxis(nextAxis);
     },
     onToggleLive3DSync: () => fitsWorkspaceRef?.toggleLiveSync(),
     onTogglePvSlit: () => fitsWorkspaceRef?.togglePvSlit(),
@@ -1392,38 +1063,29 @@ function bootstrap(): void {
       store.patch({ paletteOpen: true });
     },
     onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
+    onOpenPerfProfiler: () => openPerfProfiler(),
+    onTogglePerfHud: () => togglePerfHud(),
   });
   statusBarRef = statusBar;
-  viewport.onTelemetry(({ fps, renderer }) => {
-    statusBar.setTelemetry({ fps, renderer });
-  });
+  const spectraStatus = spectra.getControlStatus();
+  if (spectraStatus) statusBar.setSpectraState(spectraStatus);
+  disposers.push(
+    viewport.onTelemetry(({ fps, renderer }) => {
+      statusBar.setTelemetry({ fps, renderer });
+    }),
+  );
   viewport.setTelemetrySubscribed(true, 'status-bar');
-  let bgActivityDrawerLoaded = false;
-  let bgActivityDrawerLoading = false;
-  let bgActivityDrawerEl: HTMLElement | undefined;
-  const ensureBgActivityDrawer = () => {
-    if (bgActivityDrawerLoaded || bgActivityDrawerLoading) return;
-    bgActivityDrawerLoading = true;
-    void import('./components/BackgroundActivityDrawer')
-      .then(({ BackgroundActivityDrawer }) => {
-        const drawer = new BackgroundActivityDrawer(activityStore);
-        drawer.attachTrigger(statusBar.getActivityTriggerEl());
-        root.appendChild(drawer.el);
-        bgActivityDrawerEl = drawer.el;
-        bgActivityDrawerLoaded = true;
-      })
-      .catch((err: unknown) => {
-        bgActivityDrawerLoading = false;
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load background activity drawer', msg);
-      });
-  };
-  const unsubBgActivityLazy = activityStore.subscribe((snap) => {
-    if (snap.isOpen) {
-      unsubBgActivityLazy();
-      ensureBgActivityDrawer();
-    }
+  const bgActivityController = createLazyBgActivityController({
+    store: activityStore,
+    root,
+    loadDrawer: () => import('./components/BackgroundActivityDrawer'),
+    getTriggerEl: () => statusBar.getActivityTriggerEl(),
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load background activity drawer', msg);
+    },
   });
+  disposers.push(() => bgActivityController.dispose());
   mountIconSprite();
   const lazyModalBase = {
     modalManager,
@@ -1449,7 +1111,7 @@ function bootstrap(): void {
             spectra.loadExternalSalsaSpectrum(event.payload, { mode: 'spectra_only' });
             showToast(
               `Loaded TNG SALSA ${event.payload.sim} ${event.payload.ion}`,
-              `${event.payload.instrument} | Ray #${event.payload.ray_index ?? '?'}`,
+              [event.payload.instrument, `Ray #${event.payload.ray_index ?? '?'}`],
             );
           } else {
             const entries = salsaSightlinesToHostedEntries(event.sightlines, {
@@ -1471,9 +1133,10 @@ function bootstrap(): void {
             });
             showToast(
               `Pinned TNG SALSA Reference (${event.payload.ion})`,
-              entries.length > 0
-                ? `${entries.length} rays overlaid in 3D | Ray #${event.payload.ray_index ?? '?'}`
-                : `${event.payload.instrument} | Ray #${event.payload.ray_index ?? '?'}`,
+              [
+                entries.length > 0 ? `${entries.length} rays overlaid in 3D` : event.payload.instrument,
+                `Ray #${event.payload.ray_index ?? '?'}`,
+              ],
             );
           }
         },
@@ -1602,7 +1265,7 @@ function bootstrap(): void {
     (m) =>
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
-        onPopOut: () => popOutToolkit('trident'),
+        onPopOut: () => popOutToolkit('trident-yt'),
       }),
     lazyModalBase,
   );
@@ -1652,6 +1315,18 @@ function bootstrap(): void {
     (m) =>
       new m.GalapyToolkitModal({
         onPopOut: () => popOutToolkit('galapy'),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('galapy', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from GalaPy (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
       }),
     lazyModalBase,
   );
@@ -1698,6 +1373,18 @@ function bootstrap(): void {
     (m) =>
       new m.DspsToolkitModal({
         onPopOut: () => popOutToolkit('dsps'),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('dsps', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from DSPS (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
       }),
     lazyModalBase,
   );
@@ -1905,8 +1592,7 @@ function bootstrap(): void {
       new m.AdaptiveLodModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onSyncViewportLod: (st) => viewport.setAdaptiveLodState(st),
-        onInspectHotspot: (hotspot, st) => {
-          viewport.setAdaptiveLodState(st);
+        onInspectHotspot: (hotspot) => {
           viewport.zoomToSvoTarget(hotspot.center_kpc);
         },
       }),
@@ -1927,7 +1613,22 @@ function bootstrap(): void {
   const bagpipesToolkitModal = createLazyModal(
     'bagpipesToolkit',
     () => import('./components/BagpipesToolkitModal'),
-    (m) => new m.BagpipesToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    (m) =>
+      new m.BagpipesToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('bagpipes', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from Bagpipes (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
+      }),
     lazyModalBase,
   );
   const ppxfToolkitModal = createLazyModal(
@@ -1939,7 +1640,22 @@ function bootstrap(): void {
   const prospectorToolkitModal = createLazyModal(
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
-    (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    (m) =>
+      new m.ProspectorToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('prospector', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from Prospector (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
+      }),
     lazyModalBase,
   );
   const radexToolkitModal = createLazyModal(
@@ -2290,6 +2006,10 @@ function bootstrap(): void {
   );
   let perfHudInstance: import('./components/PerfHud').PerfHud | null = null;
   let perfHudPromise: Promise<import('./components/PerfHud').PerfHud> | null = null;
+  let perfProfilerOpen = false;
+  const syncPerfButtonState = () => {
+    statusBar.setPerfActive(Boolean(perfHudInstance?.isVisible() || perfProfilerOpen));
+  };
   const perfProfilerModal = createLazyModal(
     'perfProfiler',
     () => import('./components/PerfProfilerModal'),
@@ -2297,6 +2017,14 @@ function bootstrap(): void {
       new m.PerfProfilerModal({
         onToggleCompactHud: () => togglePerfHud(),
         onNotify: (msg, sub) => showToast(msg, sub),
+        onOpen: () => {
+          perfProfilerOpen = true;
+          syncPerfButtonState();
+        },
+        onClose: () => {
+          perfProfilerOpen = false;
+          syncPerfButtonState();
+        },
       }),
     lazyModalBase,
   );
@@ -2307,8 +2035,6 @@ function bootstrap(): void {
       new m.RoiBundlePanel({
         getActiveObject: () => store.get().activeObject,
         getEngineMode: () => store.get().engineMode,
-        getHostedSightlines: () => spectra.getActiveAnalysisCatalogEntries(),
-        getActiveSpectra: () => spectra.getActiveSpectra(),
         onClose: () => {
           roiModeActive = false;
           viewport.setRoiMode(false);
@@ -2347,7 +2073,6 @@ function bootstrap(): void {
       splitMode: initialSt.layoutMode,
     });
   }
-  header.syncActivePreset(getActiveWorkspacePresetId());
 
   const handleImportSession = async (session: Record<string, unknown>): Promise<void> => {
     const { handleImportSessionAction } = await import('./lib/sessionBundleDispatcher');
@@ -2355,6 +2080,7 @@ function bootstrap(): void {
       {
         spectra,
         split,
+        viewport,
         setActiveRightTab,
         applyAnalysisSessionState,
         showToast,
@@ -2457,6 +2183,90 @@ function bootstrap(): void {
     return !signal?.aborted;
   };
 
+  const macroReplayDeps: MacroReplayDeps = {
+    getState: () => store.get(),
+    patchStore: (patch) => store.patch(patch),
+    updateRay: (patch) => store.updateRay(patch),
+    updateTransfer: (patch) => store.updateTransfer(patch),
+    updateSpectraControls: (patch) => store.updateSpectraControls(patch),
+    unitToKpcFactor,
+    setCameraPreset: (preset) => viewport.setCameraPreset(preset),
+    setProjection: (mode, fov) => viewport.setProjection(mode, fov),
+    setFov: (fov) => viewport.setFov(fov),
+    stepCamera: (step) => viewport.stepCamera(step),
+    setCloudyModel: (model) => {
+      spectra.setSelectedCloudyModel(model);
+    },
+    setSelectedIon: (ionId) => {
+      spectra.selectIonBySpecies(ionId);
+    },
+    castRay: () => spectra.castRay(),
+    findReplayObject,
+    selectAndAwaitObject,
+    getAllObjects: () => [...store.get().nativeSnapshots, ...CATALOG_OBJECTS],
+    setAnalysisTab: () => setActiveRightTab(spectra.el, 'analysis'),
+    openArchiveCollector: () => openArchiveCollector(),
+    openVoigtLabWithParams: async (params) => {
+      await voigtLabModal.openWith((m) => m.openWithMacroParams(params));
+    },
+    openDiskIsmWithParams: async (params) => {
+      await diskIsmModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openBayesianWithParams: async (params) => {
+      await bayesianAbsorberModal.openWith(async (m) => {
+        await m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openOutflowsWithParams: async (params) => {
+      await outflowsLabModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openDmHaloWithParams: async (params) => {
+      await dmHaloLabModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openIgmP1dWithParams: async (params) => {
+      await igmEorModal.openWith((m) => {
+        m.open('lya_p1d');
+        m.applyMacroParams(params);
+      });
+    },
+    openMhdWithParams: async (params) => {
+      await mhdTopologyModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openFitsExportWithParams: async (params) => {
+      if (params.field) {
+        store.patch({ activeField: params.field as FieldId });
+      }
+      activateWorkspace('fits');
+      const fw = await ensureFitsWorkspaceLoaded();
+      fw.applyMacroExportConfig(params);
+    },
+    openVoInteropWithParams: async (params) => {
+      await voInteropModal.openWith((m) => {
+        m.open(params.broadcastSamp ? 'samp' : 'votable');
+        m.applyMacroParams(params);
+      });
+    },
+    openProjectBibtexWithParams: async (params) => {
+      await projectBundleModal.openWith((m) => {
+        m.open('reproducibility');
+        m.applyMacroParams(params);
+      });
+    },
+  };
+
   const replayMacroStep = async (
     step: MacroStep,
     signal?: AbortSignal,
@@ -2494,95 +2304,16 @@ function bootstrap(): void {
         return { applied: true, detail: `${k.sim} #${k.subhalo_id}` };
       }
       case 'set_camera': {
-        if (
-          k.preset === 'face-on' ||
-          k.preset === 'edge-on' ||
-          k.preset === 'iso' ||
-          k.preset === 'reset'
-        ) {
-          viewport.setCameraPreset(k.preset as CameraPreset);
-        }
-        if (typeof k.azimuth_deg === 'number' || typeof k.elevation_deg === 'number') {
-          store.updateRay({
-            ...(typeof k.azimuth_deg === 'number' && Number.isFinite(k.azimuth_deg)
-              ? { azimuthDeg: k.azimuth_deg }
-              : {}),
-            ...(typeof k.elevation_deg === 'number' && Number.isFinite(k.elevation_deg)
-              ? { inclinationDeg: 90 - k.elevation_deg }
-              : {}),
-          });
-        }
-        return { applied: true };
+        return applyMacroSetCamera(k, macroReplayDeps);
       }
       case 'set_rendering': {
-        const renderMode =
-          k.render_mode === 'absorption' ||
-          k.render_mode === 'emission' ||
-          k.render_mode === 'volume' ||
-          k.render_mode === 'slice'
-            ? k.render_mode
-            : st.renderMode;
-        store.patch({
-          renderMode,
-          activeField: k.field as FieldId,
-          ...(k.emission_line
-            ? { activeEmissionLine: k.emission_line as EmissionLineId }
-            : {}),
-        });
-        if (k.colormap || typeof k.density_gain === 'number' || typeof k.gamma === 'number') {
-          store.updateTransfer({
-            ...(k.colormap ? { colormap: k.colormap as import('./types').ColormapId } : {}),
-            ...(typeof k.density_gain === 'number' && Number.isFinite(k.density_gain)
-              ? { densityGain: k.density_gain }
-              : {}),
-            ...(typeof k.gamma === 'number' && Number.isFinite(k.gamma)
-              ? { gamma: k.gamma }
-              : {}),
-          });
-        }
-        return { applied: true };
+        return applyMacroSetRendering(k, macroReplayDeps);
       }
       case 'cast_sightline': {
-        if (k.object_id) {
-          const targetObj = findReplayObject(k.object_id);
-          if (!targetObj) {
-            return { applied: false, detail: `Object "${k.object_id}" not found` };
-          }
-          const ok = await selectAndAwaitObject(targetObj, signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" failed to load`,
-            };
-          }
-        }
-        const obj = store.get().activeObject;
-        const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
-        const impactB = Number.isFinite(k.impact_kpc)
-          ? Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc))
-          : store.get().ray.impactB;
-        store.updateRay({
-          impactB,
-          azimuthDeg: k.azimuth_deg,
-          inclinationDeg: k.inclination_deg,
-        });
-        store.updateSpectraControls({
-          rUV: k.resolving_power,
-          uvLsf: k.lsf ?? undefined,
-          snr: k.snr,
-        });
-        await spectra.castRay();
-        return { applied: !signal?.aborted };
+        return applyMacroCastSightline(k, macroReplayDeps, signal);
       }
       case 'fit_voigt_multiplet': {
-        const velWin = Math.max(Math.abs(k.v_min_kms), Math.abs(k.v_max_kms));
-        store.updateSpectraControls({
-          rUV: k.resolving_power,
-          snr: k.snr,
-          ...(Number.isFinite(velWin) && velWin > 0 ? { velWindow: velWin } : {}),
-        });
-        openVoigtLab();
-        return { applied: true, detail: k.ion };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'compute_radial_profiles': {
         if (k.object_id) {
@@ -2598,76 +2329,31 @@ function bootstrap(): void {
         return { applied: true, detail: `${k.n_bins} shells` };
       }
       case 'compute_galaxy_props': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openDiskIsmLab();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_bayesian_absorber': {
-        openBayesianLab();
-        return { applied: true, detail: k.ion };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_outflow_analysis': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openOutflowsLab();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_dm_halo_fit': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openDmHaloLab();
-        return { applied: true, detail: k.profile_model };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_igm_p1d': {
-        openIgmEor();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_mhd_topology': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openMhdTopology();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'export_fits': {
-        activateWorkspace('fits');
-        return { applied: true, detail: k.output_path };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'export_votable': {
-        openVoInterop(k.broadcast_samp ? 'samp' : 'votable');
-        return { applied: true, detail: k.output_path };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'generate_bibtex': {
-        openProjectBundler('reproducibility');
-        return { applied: true, detail: k.suite };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       default: {
         const _exhaustive: never = k;
@@ -2701,7 +2387,11 @@ function bootstrap(): void {
       redshift: obj.redshift,
       bKpc,
       activeField: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
-      apiBase: API_BASE,
+      apiBase:
+        API_BASE ||
+        (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : 'http://127.0.0.1:8790'),
     };
   };
 
@@ -2712,6 +2402,7 @@ function bootstrap(): void {
     switch (actionId) {
       case 'spectra': {
         modalManager.closeAll({ silent: true });
+        ensureSplitWorkspaceVisible('cgm');
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
         }
@@ -2860,19 +2551,25 @@ function bootstrap(): void {
     if (clampedIdx === 0 && store.get().activeScale !== workflow.targetScale) {
       jumpToScale(workflow.targetScale);
     }
-    void Promise.all([import('./state/workflowEngine'), ensureWorkflowStepperMounted()]).then(
-      ([{ workflowEngine }]) => {
-        workflowEngine.startWorkflow(workflow.id, clampedIdx);
-      },
-    );
     const step = workflow.steps[clampedIdx];
-    if (!step) return;
-    executeWorkflowStepAction(step.actionId);
-    const cleanStepTitle = step.title.replace(/\$/g, '').replace(/\\mathrm\{([^}]*)\}/g, '$1').replace(/\\alpha/g, 'α');
-    showToast(
-      `Step ${clampedIdx + 1}/${workflow.steps.length}: ${cleanStepTitle}`,
-      workflow.title,
-    );
+    void Promise.all([import('./state/workflowEngine'), ensureWorkflowStepperMounted()])
+      .then(([{ workflowEngine }]) => {
+        workflowEngine.startWorkflow(workflow.id, clampedIdx);
+        if (!step) return;
+        executeWorkflowStepAction(step.actionId);
+        const cleanStepTitle = step.title
+          .replace(/\$/g, '')
+          .replace(/\\mathrm\{([^}]*)\}/g, '$1')
+          .replace(/\\alpha/g, 'α');
+        showToast(
+          `Step ${clampedIdx + 1}/${workflow.steps.length}: ${cleanStepTitle}`,
+          workflow.title,
+        );
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load science workflow', msg);
+      });
   };
 
   const workflowWorkbenchModal = createLazyModal(
@@ -2984,7 +2681,10 @@ function bootstrap(): void {
       const expLayer = lower as ExplorerLayerId;
       void ensureExplorerHudMounted()
         .then((hud) => hud.selectLayer(expLayer))
-        .catch(() => {});
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load Explorer HUD', msg);
+        });
       return;
     }
     const matchedField = Array.from(VALID_FIELD_IDS).find((f) => f.toLowerCase() === lower);
@@ -3063,9 +2763,14 @@ function bootstrap(): void {
         return true;
       case 'colossus':
       case 'colossus-toolkit':
-      case 'colossus-studio':
-        openColossusToolkit({ presetId: presetId ?? undefined });
+      case 'colossus-studio': {
+        const params = new URLSearchParams(window.location.search);
+        openColossusToolkit({
+          presetId: presetId ?? undefined,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'pynbody':
       case 'tangos':
       case 'pynbody-tangos':
@@ -3178,9 +2883,14 @@ function bootstrap(): void {
       case 'athena':
       case 'athena-toolkit':
       case 'athena-pluto':
-      case 'pluto':
-        openAthenaToolkit({ presetId: presetId ?? null });
+      case 'pluto': {
+        const params = new URLSearchParams(window.location.search);
+        openAthenaToolkit({
+          presetId: presetId ?? null,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'phoebe':
       case 'phoebe-toolkit':
         openPhoebeToolkit({ presetId: presetId ?? null });
@@ -3272,7 +2982,7 @@ function bootstrap(): void {
       case 'halox':
       case 'halox-toolkit':
       case 'halox-jax':
-        openHaloxToolkit();
+        openHaloxToolkit(presetId ? { presetId } : undefined);
         return true;
       case 'dsps':
       case 'dsps-toolkit':
@@ -3327,7 +3037,7 @@ function bootstrap(): void {
       case 'smart-toolkit':
       case 'smart-sed':
       case 'ch-var-smart':
-        openSmartToolkit();
+        openSmartToolkit({ presetId: presetId ?? null });
         return true;
       case 'thor':
       case 'thor-toolkit':
@@ -3371,7 +3081,7 @@ function bootstrap(): void {
       case 'camb':
       case 'class':
       case 'classy':
-        openCambClassToolkit({ presetId: presetId ?? undefined });
+        openCambClassToolkit({ popout: true, presetId: presetId ?? undefined });
         return true;
       case 'lenstronomy':
       case 'lenstronomy-toolkit':
@@ -3432,7 +3142,15 @@ function bootstrap(): void {
     ([m, disp]) => {
       const handlers = disp.createProjectBundleHandlers({
         spectra,
+        viewport,
         isAdaptiveLodOpen: () => adaptiveLodModal.isOpen(),
+        setAdaptiveLodOpen: (open) => {
+          if (open) {
+            void adaptiveLodModal.open();
+          } else {
+            adaptiveLodModal.close();
+          }
+        },
         setUiMode,
         applyLayerFromParam,
         applyPaletteFromParam,
@@ -3674,6 +3392,31 @@ function bootstrap(): void {
   openDiskIsmLab = () => {
     void diskIsmModal.open();
   };
+  const terminalWorkbenchDrawer = createLazyModal(
+    'terminalWorkbenchDrawer',
+    () => import('./components/TerminalWorkbenchPanel'),
+    (m) =>
+      new m.TerminalWorkbenchDrawer({
+        apiBase: API_BASE,
+        onNotify: (title, sub) => showToast(title, sub),
+        onClose: () => {
+          modalManager.close('terminalWorkbenchDrawer', { silent: true });
+        },
+      }),
+    {
+      ...lazyModalBase,
+      nonExclusive: true,
+    },
+  );
+
+  const toggleTerminalWorkbenchDrawer = (): void => {
+    if (terminalWorkbenchDrawer.isOpen()) {
+      modalManager.close('terminalWorkbenchDrawer');
+      return;
+    }
+    void terminalWorkbenchDrawer.open();
+  };
+
   const agentDashboardModal = createLazyModal(
     'agentDashboard',
     () => import('./components/AgentDashboardModal'),
@@ -3681,6 +3424,7 @@ function bootstrap(): void {
       new m.AgentDashboardModal({
         apiBase: API_BASE,
         onNotify: (title, sub) => showToast(title, sub),
+        onToggleFloatingTerminal: () => toggleTerminalWorkbenchDrawer(),
       }),
     lazyModalBase,
   );
@@ -3728,6 +3472,7 @@ function bootstrap(): void {
         getContext: handlers.getAskContext,
         onNavigate: handlers.handleAskNavigate,
         onToolCall: handlers.handleAskToolCall,
+        snapshotState: handlers.snapshotAskState,
         onOpenWorkspace: () => {
           void agentDashboardModal.open();
         },
@@ -3776,6 +3521,10 @@ function bootstrap(): void {
       new m.TerminalDrawer({
         apiBase: API_BASE,
         onNotify: (msg, sub) => showToast(msg, sub),
+        restoreFocusOnClose: false,
+        onClose: () => {
+          modalManager.close('terminalDrawer', { silent: true });
+        },
       }),
     lazyModalBase,
   );
@@ -3810,7 +3559,7 @@ function bootstrap(): void {
   modalManager.register({
     id: 'bgActivity',
     get el() {
-      return bgActivityDrawerEl;
+      return bgActivityController.getDrawerEl();
     },
     nonExclusive: true,
     suppressShortcuts: false,
@@ -3913,8 +3662,8 @@ function bootstrap(): void {
     void galaxToolkitModal.open();
   };
 
-  openHaloxToolkit = () => {
-    void haloxToolkitModal.open();
+  openHaloxToolkit = (opts?: { presetId?: string }) => {
+    void haloxToolkitModal.open(opts);
   };
 
   openDspsToolkit = (opts?: { preset?: string }) => {
@@ -3957,7 +3706,7 @@ function bootstrap(): void {
     void rascasToolkitModal.open(opts);
   };
 
-  openSmartToolkit = (opts?: { popout?: boolean }) => {
+  openSmartToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void smartToolkitModal.open(opts);
   };
 
@@ -4069,7 +3818,7 @@ function bootstrap(): void {
     void ramsesToolkitModal.open(opts);
   };
 
-  openCambClassToolkit = (opts?: { presetId?: string | null }) => {
+  openCambClassToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void cambClassToolkitModal.open(opts);
   };
 
@@ -4238,18 +3987,23 @@ function bootstrap(): void {
   };
 
   launchWorkflowById = (workflowId: string, stepIndex?: number) => {
-    void import('./state/workflowEngine').then(({ getWorkflowById, workflowEngine }) => {
-      const wf = getWorkflowById(workflowId);
-      if (!wf) {
-        openWorkflowWorkbench();
-        return;
-      }
-      const targetIdx =
-        typeof stepIndex === 'number' && Number.isFinite(stepIndex)
-          ? stepIndex
-          : workflowEngine.getNextIncompleteStepIndex(wf.id);
-      launchWorkflowStep(wf, targetIdx);
-    });
+    void import('./state/workflowEngine')
+      .then(({ getWorkflowById, workflowEngine }) => {
+        const wf = getWorkflowById(workflowId);
+        if (!wf) {
+          openWorkflowWorkbench();
+          return;
+        }
+        const targetIdx =
+          typeof stepIndex === 'number' && Number.isFinite(stepIndex)
+            ? stepIndex
+            : workflowEngine.getNextIncompleteStepIndex(wf.id);
+        launchWorkflowStep(wf, targetIdx);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load science workflow', msg);
+      });
   };
 
   toggleMacroRecording = () => {
@@ -4393,6 +4147,11 @@ function bootstrap(): void {
       }
       if (typeof entry.sightlineIdx === 'number' && Number.isFinite(entry.sightlineIdx)) {
         spectra.selectHostedSightline({ index: entry.sightlineIdx }, { dispatchEvent: false });
+      } else {
+        spectra.clearPendingHostedSightline();
+        if (store.getSelectedSightlineId() !== null) {
+          store.selectSightline(null);
+        }
       }
     });
     uisfx.play('select');
@@ -4428,11 +4187,15 @@ function bootstrap(): void {
   const pushCurrentUndoSnapshot = (extra?: Partial<Omit<UndoSnapshot, 'timestamp'>>) => {
     if (undoStack.isRestoring()) return;
     const st = store.get();
+    const sightlineIdx =
+      extra && 'sightlineIdx' in extra
+        ? extra.sightlineIdx
+        : spectra.getActiveHostedSightlineIndex();
     undoStack.push({
       scale: extra?.scale ?? st.activeScale,
       objectId: extra?.objectId ?? st.activeObject.id,
       objectLabel: extra?.objectLabel ?? st.activeObject.name,
-      sightlineIdx: extra?.sightlineIdx,
+      sightlineIdx,
       sightlineId: extra?.sightlineId !== undefined ? extra.sightlineId : store.getSelectedSightlineId(),
       rightTab: extra?.rightTab ?? getActiveRightTab(spectra.el),
       splitMode: extra?.splitMode ?? st.layoutMode,
@@ -4459,19 +4222,25 @@ function bootstrap(): void {
         if (snap.splitMode !== store.get().layoutMode) {
           store.patch({ layoutMode: snap.splitMode });
         }
+        ensureSplitWorkspaceVisible(snap.splitMode === 'spectra' ? 'spectra' : 'cgm');
         if (snap.rightTab !== getActiveRightTab(spectra.el)) {
-          setActiveRightTab(spectra.el, snap.rightTab);
+          setActiveRightTab(spectra.el, snap.rightTab, { silent: true });
         }
         if (typeof snap.sightlineIdx === 'number' && Number.isFinite(snap.sightlineIdx)) {
           spectra.selectHostedSightline({ index: snap.sightlineIdx }, { dispatchEvent: false });
         } else if (snap.sightlineId) {
           spectra.selectHostedSightline({ sid: snap.sightlineId }, { dispatchEvent: false });
+        } else {
+          spectra.clearPendingHostedSightline();
+          if (store.getSelectedSightlineId() !== null) {
+            store.selectSightline(null);
+          }
         }
       });
     });
     uisfx.play('select');
     const prefix = kind === 'undo' ? 'Undid' : 'Redid';
-    showToast(`${prefix} -> ${snap.objectLabel}`, `${snap.scale} | ${snap.rightTab} | ${snap.splitMode}`);
+    showToast(`${prefix} -> ${snap.objectLabel}`, [snap.scale, snap.rightTab, snap.splitMode]);
   };
 
   performUndo = () => {
@@ -4501,6 +4270,10 @@ function bootstrap(): void {
     void undoStack
       .runWithoutRecording(() => {
         const st = store.get();
+        const targetWs: WorkspaceId = preset.layoutMode === 'spectra' ? 'spectra' : 'cgm';
+        if (workspaceRouter.getActive() !== targetWs) {
+          activateWorkspace(targetWs);
+        }
         if (preset.preferredScale && preset.preferredScale !== st.activeScale) {
           jumpToScale(preset.preferredScale);
         }
@@ -4520,7 +4293,6 @@ function bootstrap(): void {
         lastCameraPreset = preset.cameraPreset;
         viewport.setCameraPreset(preset.cameraPreset);
         setActiveWorkspacePresetId(preset.id);
-        header.syncActivePreset(preset.id);
       })
       .then(() => {
         pushCurrentUndoSnapshot({
@@ -4528,7 +4300,7 @@ function bootstrap(): void {
           splitMode: preset.layoutMode,
         });
       });
-    showToast(`Workspace: ${preset.name}`, `${preset.layoutMode} | ${preset.rightTab} | ${preset.theme}`);
+    showToast(`Workspace: ${preset.name}`, [preset.layoutMode, preset.rightTab, preset.theme]);
   };
 
   saveCurrentWorkspaceLayout = () => {
@@ -4551,7 +4323,6 @@ function bootstrap(): void {
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
-    header.syncActivePreset(saved.id);
     paletteInstance?.refreshPresets();
     uisfx.play('select');
     showToast('Saved workspace preset', saved.name);
@@ -4571,6 +4342,7 @@ function bootstrap(): void {
     const preset = getObservatoryPreset(presetId);
     setObservatoryPreset(preset.id);
     setObservedRedshift(zObs);
+    ensureSplitWorkspaceVisible('cgm');
     if (store.get().layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
     }
@@ -4614,10 +4386,7 @@ function bootstrap(): void {
         );
         inst.onVisibilityChange((visible) => {
           viewport.setTelemetrySubscribed(visible, 'perf-hud');
-          if (perfToggleBtn) {
-            perfToggleBtn.classList.toggle('active', visible);
-            perfToggleBtn.setAttribute('aria-pressed', String(visible));
-          }
+          syncPerfButtonState();
           if (visible) {
             void pollServerTelemetryForHud();
             if (perfTelemetryTimer === null) {
@@ -4643,7 +4412,7 @@ function bootstrap(): void {
     return perfHudPromise;
   };
 
-  const togglePerfHud = () => {
+  togglePerfHud = () => {
     if (perfHudInstance) {
       const next = perfHudInstance.toggle();
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
@@ -4654,7 +4423,10 @@ function bootstrap(): void {
         const next = inst.toggle();
         uisfx.play(next ? 'toggle-on' : 'toggle-off');
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load performance HUD', msg);
+      });
   };
 
   const toggleVoronoiSuperres = () => {
@@ -4671,7 +4443,7 @@ function bootstrap(): void {
     viewport.setRenderMode(next);
     uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
     showToast(
-      next === 'voronoi' ? 'Exact Voronoi Inspector' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Exact Voronoi Inspector' : 'Nested LOD volume',
       next === 'voronoi' ? 'Rust SALSA Voronoi bisector projection' : 'WebGL2 multi-level volume',
     );
   };
@@ -4690,7 +4462,6 @@ function bootstrap(): void {
     if (next) {
       void roiBundlePanel.openWith((inst) => {
         inst.setActiveObject(store.get().activeObject, store.get().engineMode);
-        inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
         inst.open();
       });
       showToast('3D ROI Probe active', 'Drag on 3D canvas or Alt+Drag');
@@ -4761,6 +4532,7 @@ function bootstrap(): void {
   };
 
   const switchCloudyIonizationModel = (model: 'c17-fg11' | 'c23-fg20') => {
+    ensureSplitWorkspaceVisible('cgm');
     if (store.get().layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
     }
@@ -4843,7 +4615,6 @@ function bootstrap(): void {
 
     void roiBundlePanel.openWith((inst) => {
       inst.setActiveObject(obj, st.engineMode);
-      inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
       inst.setRoiBox(payload, { openPanel: true });
     });
     uisfx.play('popover-open');
@@ -4854,22 +4625,33 @@ function bootstrap(): void {
   };
 
   const copy12IonLatexTable = () => {
-    void spectra.copyLatexTable().then(() => {
-      showToast('Copied LaTeX kinematics table', store.get().activeObject.name);
-    });
+    void spectra
+      .copyLatexTable()
+      .then(() => {
+        showToast('Copied LaTeX kinematics table', store.get().activeObject.name);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to copy LaTeX table', msg);
+      });
   };
 
   const copyCitationsBibtex = () => {
     const snap = store.get();
-    void import('./data/literatureRegistry').then(({ buildContextCitationsBibtex }) => {
-      const bibtex = buildContextCitationsBibtex({
-        suite: snap.activeObject.suite,
-        scale: snap.activeObject.scale,
+    void import('./data/literatureRegistry')
+      .then(({ buildContextCitationsBibtex }) => {
+        const bibtex = buildContextCitationsBibtex({
+          suite: snap.activeObject.suite,
+          scale: snap.activeObject.scale,
+        });
+        return copyTextToClipboard(bibtex).then(() => {
+          showToast('Copied verified NASA ADS BibTeX', snap.activeObject.name);
+        });
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load citations registry', msg);
       });
-      return copyTextToClipboard(bibtex).then(() => {
-        showToast('Copied verified NASA ADS BibTeX', snap.activeObject.name);
-      });
-    });
   };
 
   const handleViewportRayPick = (pick: RayPickResult) => {
@@ -4971,6 +4753,20 @@ function bootstrap(): void {
   };
 
   viewport.onRayPick(handleViewportRayPick);
+  viewport.onCustomRay((ray) => {
+    void spectra
+      .castCustomRay(ray, (entries, activeId) => viewport.setLocalSurvey(entries, activeId))
+      .then((r) => {
+        viewport.postCustomRayResult(ray.id, r.ok, r.message, r.cells);
+        if (r.ok) showToast(`Cast custom ray ${ray.id}`, `${r.message}; spectra are in the Spectra view`);
+        else if (r.cells === 'procedural') showToast(`Custom ray ${ray.id}: procedural stand-in`, r.message);
+        else showToast(`Custom ray ${ray.id} not cast`, r.message);
+      })
+      .catch((err: unknown) => {
+        console.error('custom ray failed', err);
+        viewport.postCustomRayResult(ray.id, false, err instanceof Error ? err.message : String(err));
+      });
+  });
   viewport.onRoiSelected(handleViewportRoiSelected);
 
   let paletteInstance: import('./components/CommandPalette').CommandPalette | null = null;
@@ -5142,6 +4938,7 @@ function bootstrap(): void {
       onSelectWorkspace: (ws) => activateWorkspace(ws),
       onPopOutWorkspace: (ws) => popOutWorkspace(ws),
       onToggleSightlineFinder: () => {
+        ensureSplitWorkspaceVisible('cgm');
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
         }
@@ -5160,6 +4957,7 @@ function bootstrap(): void {
           );
           return;
         }
+        ensureSplitWorkspaceVisible('cgm');
         if (st.layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
         }
@@ -5185,6 +4983,9 @@ function bootstrap(): void {
         })
         .catch((err) => {
           palettePromise = null;
+          if (store.get().paletteOpen) {
+            store.patch({ paletteOpen: false });
+          }
           const msg = err instanceof Error ? err.message : String(err);
           showToast('Failed to load command palette', msg);
           throw err;
@@ -5193,11 +4994,7 @@ function bootstrap(): void {
     return palettePromise;
   };
 
-  store.subscribe((st, changed) => {
-    if (changed.has('paletteOpen') && st.paletteOpen) {
-      void ensurePaletteLoaded();
-    }
-  });
+  disposers.push(bindPaletteLoaderToStore(store, ensurePaletteLoaded));
 
   modalManager.register({
     id: 'palette',
@@ -5350,25 +5147,33 @@ function bootstrap(): void {
       popOutToolkit(toolkitId);
     },
     onFloatToolkit: (toolkitId: string) => {
-      void ensureFloatingWindowManager().then(
-        ({ floatingWindowManager, openFloatingToolkitWindow }) => {
+      void ensureFloatingWindowManager()
+        .then(({ floatingWindowManager, openFloatingToolkitWindow }) => {
           openFloatingToolkitWindow(toolkitId, floatingWindowManager, {
             onOpenBackendSettings: () => openSettingsModal('scientific_backends'),
           });
-        },
-      );
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load floating window manager', msg);
+        });
     },
     onOpenBackendSettings: () => {
       openSettingsModal('scientific_backends');
     },
     onOpenToolkit: (toolkitId: string) => {
-      void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
-        const spec = getToolkitById(toolkitId);
-        if (spec?.deepLinkLabId && openLabByDeepLinkId(spec.deepLinkLabId)) {
-          return;
-        }
-        activateToolkitPopout(toolkitId);
-      });
+      void import('./lib/toolkitRegistry')
+        .then(({ getToolkitById }) => {
+          const spec = getToolkitById(toolkitId);
+          if (spec?.deepLinkLabId && openLabByDeepLinkId(spec.deepLinkLabId)) {
+            return;
+          }
+          activateToolkitPopout(toolkitId);
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load toolkit registry', msg);
+        });
     },
   };
   Object.assign(labsHubActions, labsHubModalOptions);
@@ -5384,7 +5189,7 @@ function bootstrap(): void {
     void labsHubModal.open();
   };
 
-  window.addEventListener('cgs:local-survey-ready', (ev) => {
+  listenWindow('cgs:local-survey-ready', (ev) => {
     const detail = (
       ev as CustomEvent<{
         entries?: import('./api/client').HostedSightlineEntry[];
@@ -5395,7 +5200,6 @@ function bootstrap(): void {
     ).detail;
     if (!detail || !Array.isArray(detail.entries)) return;
     viewport.setLocalSurvey(detail.entries, detail.entries[0]?.id ?? null);
-    roiBundlePanel.getInstance()?.setHostedSightlines(detail.entries);
     const nRays = detail.nRays ?? detail.entries.length;
     const ms = detail.elapsedMs ?? 0;
     const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
@@ -5403,7 +5207,7 @@ function bootstrap(): void {
     showToast(`Cast ${nRays} SALSA survey rays`, `${timeStr} (${modelTag})`);
   });
 
-  window.addEventListener('cgs:local-survey-error', (ev) => {
+  listenWindow('cgs:local-survey-error', (ev) => {
     const detail = (ev as CustomEvent<{ message?: string } | null>).detail;
     showToast('Local survey ray-cast failed', detail?.message ?? 'Check local server connection');
   });
@@ -5428,119 +5232,6 @@ function bootstrap(): void {
       headerRight.insertBefore(exportBtn, themeBtn);
     } else {
       headerRight.appendChild(exportBtn);
-    }
-  }
-
-  // Inject Publication Figure Export, Session & Copy Shareable Link into File dropdown
-  const fileMenu = header.el.querySelector<HTMLElement>('[data-dropdown="file"]');
-  if (fileMenu) {
-    const divider = fileMenu.querySelector('.menu-divider');
-    const insertIntoFileMenu = (el: HTMLElement) => {
-      if (divider) {
-        fileMenu.insertBefore(el, divider);
-      } else {
-        fileMenu.appendChild(el);
-      }
-    };
-
-    if (!fileMenu.querySelector('[data-cmd="export-figure"]')) {
-      const figBtn = document.createElement('button');
-      figBtn.type = 'button';
-      figBtn.className = 'menu-option';
-      figBtn.setAttribute('role', 'menuitem');
-      figBtn.dataset.cmd = 'export-figure';
-      figBtn.innerHTML = `
-        <span>Export Publication Figure…</span>
-        <span class="menu-kbd">⌘⇧E</span>
-      `;
-      figBtn.addEventListener('click', () => openExportStudio('figure'));
-      insertIntoFileMenu(figBtn);
-    }
-
-    if (!fileMenu.querySelector('[data-cmd="export-session"]')) {
-      const sessBtn = document.createElement('button');
-      sessBtn.type = 'button';
-      sessBtn.className = 'menu-option';
-      sessBtn.setAttribute('role', 'menuitem');
-      sessBtn.dataset.cmd = 'export-session';
-      sessBtn.innerHTML = `
-        <span>Save / Load Research Session…</span>
-        <span class="menu-kbd">⌘S</span>
-      `;
-      sessBtn.addEventListener('click', () => openExportStudio('session'));
-      insertIntoFileMenu(sessBtn);
-    }
-
-    if (!fileMenu.querySelector('[data-cmd="copy-link"]')) {
-      const copyLinkBtn = document.createElement('button');
-      copyLinkBtn.type = 'button';
-      copyLinkBtn.className = 'menu-option';
-      copyLinkBtn.setAttribute('role', 'menuitem');
-      copyLinkBtn.dataset.cmd = 'copy-link';
-      copyLinkBtn.innerHTML = `
-        <span>Copy Link (Shareable URL)</span>
-        <span class="menu-kbd">L</span>
-      `;
-      copyLinkBtn.addEventListener('click', () => {
-        void copyShareableLink();
-      });
-      insertIntoFileMenu(copyLinkBtn);
-    }
-  }
-
-  // Inject Keyboard Shortcuts (?) item into Help dropdown
-  const helpMenu = header.el.querySelector<HTMLElement>('[data-dropdown="help"]');
-  if (helpMenu && !helpMenu.querySelector('[data-action="open-shortcuts"]')) {
-    const shortcutsBtn = document.createElement('button');
-    shortcutsBtn.type = 'button';
-    shortcutsBtn.className = 'menu-option';
-    shortcutsBtn.setAttribute('role', 'menuitem');
-    shortcutsBtn.dataset.action = 'open-shortcuts';
-    shortcutsBtn.innerHTML = `
-      <span>Keyboard Shortcuts</span>
-      <span class="menu-kbd">?</span>
-    `;
-    shortcutsBtn.addEventListener('click', () => {
-      toggleShortcutsModal();
-    });
-    const firstDivider = helpMenu.querySelector('.menu-divider');
-    if (firstDivider) {
-      helpMenu.insertBefore(shortcutsBtn, firstDivider);
-    } else {
-      helpMenu.appendChild(shortcutsBtn);
-    }
-  }
-
-  // Inject subtle Perf HUD toggle button into StatusBar right group next to engine/cores readout
-  let perfToggleBtn: HTMLButtonElement | null = null;
-  const statusRightGroup = statusBar.el.querySelector<HTMLElement>('.status-group:last-child');
-  if (statusRightGroup && !statusRightGroup.querySelector('[data-toggle-perf-hud]')) {
-    const sep = document.createElement('span');
-    sep.className = 'status-sep';
-    perfToggleBtn = document.createElement('button');
-    perfToggleBtn.type = 'button';
-    perfToggleBtn.className = 'status-link-btn status-perf-btn mono';
-    perfToggleBtn.setAttribute('data-toggle-perf-hud', '');
-    perfToggleBtn.setAttribute('data-open-perf-profiler', '');
-    perfToggleBtn.setAttribute('aria-pressed', 'false');
-    perfToggleBtn.dataset.tipTitle = 'Performance & Memory Profiler Studio';
-    perfToggleBtn.dataset.tip =
-      'Click to open Performance & Memory Profiler Studio (Shift+Click toggles compact GPU/FPS HUD).';
-    perfToggleBtn.textContent = 'Perf';
-    perfToggleBtn.addEventListener('click', (e) => {
-      if (e.shiftKey) {
-        togglePerfHud();
-      } else {
-        openPerfProfiler();
-      }
-    });
-
-    const engineLabel = statusRightGroup.querySelector('[data-slot="engine-label"]');
-    if (engineLabel && engineLabel.nextSibling) {
-      statusRightGroup.insertBefore(sep, engineLabel.nextSibling);
-      statusRightGroup.insertBefore(perfToggleBtn, sep.nextSibling);
-    } else {
-      statusRightGroup.append(sep, perfToggleBtn);
     }
   }
 
@@ -5586,9 +5277,21 @@ function bootstrap(): void {
     }
   };
 
-  viewport.onTelemetry((data) => {
-    perfHudInstance?.updateGpuTelemetry(data);
+  disposers.push(() => {
+    if (perfTelemetryTimer !== null) {
+      window.clearInterval(perfTelemetryTimer);
+      perfTelemetryTimer = null;
+    }
+    perfTelemetryAbort?.abort();
+    perfTelemetryAbort = null;
+    perfHudInstance?.destroy();
   });
+
+  disposers.push(
+    viewport.onTelemetry((data) => {
+      perfHudInstance?.updateGpuTelemetry(data);
+    }),
+  );
 
   let activeFitsPath: string | null = null;
   let syncActiveFitsPath = (fitsPath: string | null): void => {
@@ -5596,6 +5299,23 @@ function bootstrap(): void {
   };
 
   let bodyElRef: HTMLElement | null = null;
+  const createLazyPanelPlaceholder = (ws: 'fits' | 'studio', label: string): HTMLElement => {
+    const el = document.createElement('section');
+    el.id = `cgs-ws-panel-${ws}`;
+    el.setAttribute('role', 'tabpanel');
+    el.setAttribute('aria-labelledby', `cgs-ws-tab-${ws}`);
+    el.setAttribute('aria-label', label);
+    el.dataset.workspacePanel = ws;
+    el.hidden = true;
+    el.setAttribute('aria-hidden', 'true');
+    el.style.display = 'none';
+    return el;
+  };
+  const fitsPanelPlaceholder = createLazyPanelPlaceholder('fits', '2D Maps Workspace');
+  const studioPanelPlaceholder = createLazyPanelPlaceholder(
+    'studio',
+    'Studio Labs and Agent Workspace',
+  );
   let fitsWorkspaceInstance: import('./components/FitsWorkspace').FitsWorkspace | null = null;
   let fitsWorkspacePromise: Promise<import('./components/FitsWorkspace').FitsWorkspace> | null = null;
   const ensureFitsWorkspaceLoaded = (): Promise<import('./components/FitsWorkspace').FitsWorkspace> => {
@@ -5617,7 +5337,9 @@ function bootstrap(): void {
           fitsWorkspaceInstance = fw;
           fitsWorkspaceRef = fw;
           statusBar.setMap2DState(fw.getStatusSnapshot());
-          if (bodyElRef && !fw.el.isConnected) {
+          if (fitsPanelPlaceholder.isConnected) {
+            fitsPanelPlaceholder.replaceWith(fw.el);
+          } else if (bodyElRef && !fw.el.isConnected) {
             bodyElRef.appendChild(fw.el);
           }
           return fw;
@@ -5643,7 +5365,9 @@ function bootstrap(): void {
             actions: labsHubModalOptions,
           });
           studioWorkspaceInstance = sw;
-          if (bodyElRef && !sw.el.isConnected) {
+          if (studioPanelPlaceholder.isConnected) {
+            studioPanelPlaceholder.replaceWith(sw.el);
+          } else if (bodyElRef && !sw.el.isConnected) {
             bodyElRef.appendChild(sw.el);
           }
           return sw;
@@ -5658,31 +5382,49 @@ function bootstrap(): void {
     return studioWorkspacePromise;
   };
 
-  activateWorkspace = (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => {
+  const syncViewportActiveState = (ws: WorkspaceId = workspaceRouter.getActive()): void => {
+    const toolkitOpen =
+      Boolean(workspaceRouter.getActiveToolkit()) ||
+      Boolean(document.documentElement.dataset.toolkit);
+    const effectiveLayout = resolveEffectiveSplitLayout(ws, store.get().layoutMode);
+    const is3dVisible = !toolkitOpen && ws === 'cgm' && effectiveLayout !== 'spectra';
+    viewport.setTelemetrySubscribed(is3dVisible, 'status-bar');
+    viewport.setPaneVisible(is3dVisible);
+  };
+
+  activateWorkspace = (ws: WorkspaceId, opts?: { updateUrl?: boolean; pushState?: boolean }) => {
     const st = store.get();
     if (ws !== 'cgm' && st.uiMode === 'explorer') {
       setUiMode('research', { silentToast: true });
     }
 
     const isPopoutActive = document.documentElement.dataset.popout === 'true';
+    const shouldPush = opts?.pushState ?? opts?.updateUrl !== false;
     workspaceRouter.setActive(ws, {
       updateUrl: opts?.updateUrl,
       popout: isPopoutActive,
+      pushState: shouldPush,
     });
+    store.normalizeLayoutForWorkspace(ws, { syncHash: opts?.updateUrl !== false });
     document.documentElement.dataset.workspace = ws;
 
     const showSplit = ws === 'cgm' || ws === 'spectra';
     split.el.style.display = showSplit ? '' : 'none';
     spectra.setPaneVisible(showSplit);
+    syncViewportActiveState(ws);
 
     if (ws === 'fits') {
       if (fitsWorkspaceInstance) {
         fitsWorkspaceInstance.setActive(true);
       } else {
-        void ensureFitsWorkspaceLoaded().then((fw) => {
-          fw.setActive(workspaceRouter.getActive() === 'fits');
-          requestAnimationFrame(() => handleResize());
-        });
+        void ensureFitsWorkspaceLoaded()
+          .then((fw) => {
+            fw.setActive(workspaceRouter.getActive() === 'fits');
+            requestAnimationFrame(() => handleResize());
+          })
+          .catch(() => {
+            // Toast already emitted inside ensureFitsWorkspaceLoaded
+          });
       }
     } else {
       fitsWorkspaceInstance?.setActive(false);
@@ -5692,10 +5434,14 @@ function bootstrap(): void {
       if (studioWorkspaceInstance) {
         studioWorkspaceInstance.setActive(true);
       } else {
-        void ensureStudioWorkspaceLoaded().then((sw) => {
-          sw.setActive(workspaceRouter.getActive() === 'studio');
-          requestAnimationFrame(() => handleResize());
-        });
+        void ensureStudioWorkspaceLoaded()
+          .then((sw) => {
+            sw.setActive(workspaceRouter.getActive() === 'studio');
+            requestAnimationFrame(() => handleResize());
+          })
+          .catch(() => {
+            // Toast already emitted inside ensureStudioWorkspaceLoaded
+          });
       }
     } else {
       studioWorkspaceInstance?.setActive(false);
@@ -5747,6 +5493,9 @@ function bootstrap(): void {
               void copyTextReliable(text);
               showToast(`Copied ${label}`, 'Ready to paste');
             },
+            onOpenBackendSettings: () => {
+              openSettingsModal('scientific_backends');
+            },
           });
           toolkitPopoutInstance = view;
           root.appendChild(view.el);
@@ -5754,8 +5503,6 @@ function bootstrap(): void {
         })
         .catch((err) => {
           toolkitPopoutPromise = null;
-          const msg = err instanceof Error ? err.message : String(err);
-          showToast('Failed to load toolkit popout view', msg);
           throw err;
         });
     }
@@ -5770,48 +5517,63 @@ function bootstrap(): void {
     }
   };
 
-  activateToolkitPopout = (toolkitId: string | null, opts?: { updateUrl?: boolean }) => {
-    if (!toolkitId) {
-      workspaceRouter.setActiveToolkit(null, opts);
-      delete document.documentElement.dataset.toolkit;
-      toolkitPopoutInstance?.setToolkit(null);
-      shell.style.display = '';
+  const runActivateToolkitPopout = createToolkitPopoutActivator({
+    loadRegistry: () => import('./lib/toolkitRegistry'),
+    ensurePopoutView: () => ensureToolkitPopoutLoaded(),
+    getExistingPopoutView: () => toolkitPopoutInstance,
+    setActiveToolkit: (tkId, opts) => workspaceRouter.setActiveToolkit(tkId, opts),
+    setDatasetToolkit: (tkId) => {
+      if (tkId) {
+        document.documentElement.dataset.toolkit = tkId;
+      } else {
+        delete document.documentElement.dataset.toolkit;
+      }
+    },
+    setShellVisible: (visible) => {
+      shell.style.display = visible ? '' : 'none';
+      if (!visible) {
+        viewport.setTelemetrySubscribed(false, 'status-bar');
+        viewport.setPaneVisible(false);
+        spectra.setPaneVisible(false);
+      } else {
+        const curWs = workspaceRouter.getActive();
+        spectra.setPaneVisible(curWs === 'cgm' || curWs === 'spectra');
+        syncViewportActiveState(curWs);
+      }
+    },
+    getActiveFitsPath: () => activeFitsPath,
+    onShowShell: () => {
       requestAnimationFrame(() => {
         handleResize();
       });
-      return;
-    }
-    void Promise.all([import('./lib/toolkitRegistry'), ensureToolkitPopoutLoaded()]).then(
-      ([{ getToolkitById }, popoutView]) => {
-        const spec = getToolkitById(toolkitId);
-        workspaceRouter.setActiveToolkit(spec?.id ?? null, opts);
-        if (spec) {
-          document.documentElement.dataset.toolkit = spec.id;
-          shell.style.display = 'none';
-          popoutView.setFitsPath(activeFitsPath);
-          popoutView.setToolkit(spec.id);
-        } else {
-          delete document.documentElement.dataset.toolkit;
-          popoutView.setToolkit(null);
-          shell.style.display = '';
-          requestAnimationFrame(() => {
-            handleResize();
-          });
-        }
-      },
-    );
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load toolkit popout view', msg);
+    },
+  });
+
+  activateToolkitPopout = (
+    toolkitId: string | null,
+    opts?: { updateUrl?: boolean; pushState?: boolean },
+  ) => {
+    const shouldPush = opts?.pushState ?? opts?.updateUrl !== false;
+    void runActivateToolkitPopout(toolkitId, {
+      updateUrl: opts?.updateUrl,
+      pushState: shouldPush,
+    }).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load toolkit popout view', msg);
+    });
   };
 
-  let floatingWindowManagerPromise: Promise<typeof import('./components/FloatingWindowManager')> | null = null;
-  const ensureFloatingWindowManager = () => {
-    if (!floatingWindowManagerPromise) {
-      floatingWindowManagerPromise = import('./components/FloatingWindowManager').then((mod) => {
-        mod.floatingWindowManager.startSync();
-        return mod;
-      });
-    }
-    return floatingWindowManagerPromise;
-  };
+  const floatingWindowManagerCache = createResilientAsyncCache(() =>
+    import('./components/FloatingWindowManager').then((mod) => {
+      mod.floatingWindowManager.startSync();
+      return mod;
+    }),
+  );
+  const ensureFloatingWindowManager = () => floatingWindowManagerCache.get();
 
   popOutToolkit = (toolkitId: string) => {
     const canonicalId = normalizeToolkitId(toolkitId) ?? toolkitId;
@@ -5822,7 +5584,10 @@ function bootstrap(): void {
     }
     const res = workspaceRouter.popOutToolkit(canonicalId);
     if (res.opened) {
-      void ensureFloatingWindowManager();
+      void ensureFloatingWindowManager().catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load floating window manager', msg);
+      });
       showToast(`Opened ${canonicalId} toolkit`, `?toolkit=${canonicalId}`);
     } else {
       void copyTextReliable(res.url);
@@ -5837,10 +5602,12 @@ function bootstrap(): void {
     const params = new URLSearchParams(window.location.search);
     const spawnedPopout = (params.get('popout') ?? '').trim().toLowerCase() === '1';
     document.documentElement.dataset.popout = 'false';
+    const activeWs = workspaceRouter.getActive();
     try {
       const cleanUrl = buildMainWindowUrl(window.location.href);
-      if (cleanUrl !== window.location.href && window.history?.replaceState) {
-        window.history.replaceState(window.history.state, '', cleanUrl);
+      const nextUrl = activeWs !== 'cgm' ? buildWorkspaceUrl(activeWs, cleanUrl) : cleanUrl;
+      if (nextUrl !== window.location.href && window.history?.replaceState) {
+        window.history.replaceState(window.history.state, '', nextUrl);
       }
     } catch {
       // ignore history errors
@@ -5857,6 +5624,8 @@ function bootstrap(): void {
         // fallback to in-place main window mode below
       }
     }
+    spectra.setPaneVisible(activeWs === 'cgm' || activeWs === 'spectra');
+    syncViewportActiveState(activeWs);
     requestAnimationFrame(() => {
       handleResize();
     });
@@ -5867,7 +5636,8 @@ function bootstrap(): void {
   });
 
   // Live BroadcastChannel sync across popped-out workspace windows
-  store.subscribe((state, changed) => {
+  disposers.push(
+    store.subscribe((state, changed) => {
     if (workspaceRouter.isApplyingRemoteSync()) return;
     const payload: {
       objectId?: string;
@@ -5909,9 +5679,11 @@ function bootstrap(): void {
       }
       workspaceRouter.broadcastState(payload);
     }
-  });
+  }),
+  );
 
-  workspaceRouter.onRemoteSync((payload) => {
+  disposers.push(
+    workspaceRouter.onRemoteSync((payload) => {
     const cur = store.get();
     if (payload.fitsPath) {
       activeFitsPath = payload.fitsPath;
@@ -5942,12 +5714,19 @@ function bootstrap(): void {
       if (candidate) {
         store.selectObject(candidate);
       } else {
-        void ensureFullCatalogLoaded().then(() => {
-          const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
-          if (late && store.get().activeObject.id !== late.id) {
-            store.selectObject(late);
-          }
-        });
+        void ensureFullCatalogLoaded()
+          .then(() => {
+            const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
+            if (late && store.get().activeObject.id !== late.id) {
+              workspaceRouter.runWithRemoteSyncSuppression(() => {
+                store.selectObject(late);
+              });
+            }
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            showToast('Failed to load full catalog', msg);
+          });
       }
     }
     const afterObj = store.get();
@@ -5964,7 +5743,8 @@ function bootstrap(): void {
         store.patch({ ray: { ...payload.ray } });
       }
     }
-  });
+  }),
+  );
 
   workspaceRouter.setStateProvider(() => {
     const st = store.get();
@@ -5984,21 +5764,27 @@ function bootstrap(): void {
   const body = document.createElement('div');
   body.className = 'studio-body';
   bodyElRef = body;
-  body.append(rail.el, split.el);
+  body.append(rail.el, split.el, fitsPanelPlaceholder, studioPanelPlaceholder);
 
   shell.append(header.el, popoutToolbar.el, body, statusBar.el);
   root.append(shell);
 
   installUnifiedTooltip();
-  installModalFocusTrap();
-  installDelegatedRovingTablist();
-  initLiveRpcSync();
+  disposers.push(() => unifiedTooltip.dispose());
+  disposers.push(installModalFocusTrap());
+  disposers.push(installDelegatedRovingTablist());
+  if (!isTauriRuntime() || (!getDesktopBackendError() && Boolean(API_BASE))) {
+    disposers.push(initLiveRpcSync());
+  }
   if (
     initialPopoutMode ||
     Boolean(window.opener) ||
     Boolean(workspaceRouter.getActiveToolkit())
   ) {
-    void ensureFloatingWindowManager();
+    void ensureFloatingWindowManager().catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load floating window manager', msg);
+    });
   }
 
   // Lightweight remote compute status probe without eagerly loading RemoteComputeModal chunk
@@ -6032,32 +5818,66 @@ function bootstrap(): void {
       // ignore offline or unconfigured remote compute endpoint
     });
 
-  settingsStore.subscribe((s, changed) => {
-    if (changed.has('defaultSpectraSplitPct')) {
-      const ratio3d = Math.max(0.22, Math.min(0.72, 1 - s.defaultSpectraSplitPct / 100));
-      split.setRatio(ratio3d, true);
-    }
-    if (changed.has('showPerfFooter') || changed.has('uiDensity') || changed.has('fontScale')) {
-      requestAnimationFrame(handleResize);
-    }
-  });
+  disposers.push(
+    settingsStore.subscribe((s, changed) => {
+      if (changed.has('defaultSpectraSplitPct')) {
+        const ratio3d = Math.max(0.22, Math.min(0.72, 1 - s.defaultSpectraSplitPct / 100));
+        split.setRatio(ratio3d, true);
+      }
+      if (changed.has('showPerfFooter') || changed.has('uiDensity') || changed.has('fontScale')) {
+        requestAnimationFrame(handleResize);
+      }
+    }),
+  );
 
   const ro = new ResizeObserver(() => handleResize());
   ro.observe(split.el);
-  window.addEventListener('resize', handleResize);
-  window.addEventListener('hashchange', () => {
-    store.applyHashNavigation();
+  disposers.push(() => ro.disconnect());
+  listenWindow('resize', handleResize);
+  listenWindow('hashchange', () => {
+    if (!store.applyHashNavigation()) return;
+    const nextHashLayout = parseWorkspaceHash(window.location.hash).layoutMode;
+    if (nextHashLayout === 'spectra' && workspaceRouter.getActive() !== 'spectra') {
+      activateWorkspace('spectra', { pushState: false });
+    } else if (
+      (nextHashLayout === '3d' || nextHashLayout === 'split') &&
+      workspaceRouter.getActive() === 'spectra'
+    ) {
+      activateWorkspace('cgm', { pushState: false });
+    }
+  });
+  listenWindow('popstate', () => {
+    const nextToolkit = parseToolkitFromSearch(window.location.search);
+    if (nextToolkit !== workspaceRouter.getActiveToolkit()) {
+      activateToolkitPopout(nextToolkit, { updateUrl: false });
+    }
+    const nextWs = parseWorkspaceFromSearch(window.location.search);
+    const hasExplicitWs = hasExplicitWorkspaceInSearch(window.location.search);
+    const hashLayout = parseWorkspaceHash(window.location.hash).layoutMode;
+    store.applyHashNavigation(window.location.hash);
+    const targetWs: WorkspaceId =
+      nextWs !== 'cgm'
+        ? nextWs
+        : !hasExplicitWs && hashLayout === 'spectra'
+          ? 'spectra'
+          : 'cgm';
+    if (targetWs !== workspaceRouter.getActive()) {
+      activateWorkspace(targetWs, { updateUrl: false });
+    } else {
+      store.normalizeLayoutForWorkspace(targetWs, { syncHash: false });
+      syncViewportActiveState(targetWs);
+    }
   });
   window.addEventListener('cgs:open-export-studio', () => {
     openExportStudio('figure');
-  });
-  window.addEventListener('cgs:copy-link', () => {
+  }, { signal: bootstrapAc.signal });
+  listenWindow('cgs:copy-link', () => {
     void copyShareableLink();
   });
-  window.addEventListener('cgs:open-upstream-spec-pipeline', () => {
+  listenWindow('cgs:open-upstream-spec-pipeline', () => {
     openUpstreamSpecPipeline();
   });
-  window.addEventListener('cgs:open-voigt-lab', (ev) => {
+  listenWindow('cgs:open-voigt-lab', (ev) => {
     const detail = (
       ev as CustomEvent<{
         spec?: import('./types').IonSpectrum;
@@ -6070,17 +5890,17 @@ function bootstrap(): void {
       openVoigtLab();
     }
   });
-  window.addEventListener('cgs:open-bayesian-lab', (ev) => {
+  listenWindow('cgs:open-bayesian-lab', (ev) => {
     const detail = (ev as CustomEvent<{ presetId?: string } | null>).detail;
     openBayesianLab(detail?.presetId);
   });
-  window.addEventListener('cgs:roi-mode-state', (ev) => {
+  listenWindow('cgs:roi-mode-state', (ev) => {
     const detail = (ev as CustomEvent<{ active?: boolean } | null>).detail;
     if (detail && typeof detail.active === 'boolean') {
       roiModeActive = detail.active;
     }
   });
-  window.addEventListener('cgs:projection-changed', (ev) => {
+  listenWindow('cgs:projection-changed', (ev) => {
     const detail = (ev as CustomEvent<{ mode?: string } | null>).detail;
     if (detail && typeof detail.mode === 'string') {
       activeProjectionMode = detail.mode === 'ortho' ? 'ortho' : 'persp';
@@ -6089,7 +5909,7 @@ function bootstrap(): void {
       });
     }
   });
-  window.addEventListener('cgs:depth-bounds-changed', (ev) => {
+  listenWindow('cgs:depth-bounds-changed', (ev) => {
     const detail = (ev as CustomEvent<{ startFrac?: number; endFrac?: number } | null>).detail;
     if (detail && Number.isFinite(detail.startFrac) && Number.isFinite(detail.endFrac)) {
       liveRpcClient.pushUiState({
@@ -6098,7 +5918,7 @@ function bootstrap(): void {
       });
     }
   });
-  window.addEventListener('cgs:parttype-layer-changed', (ev) => {
+  listenWindow('cgs:parttype-layer-changed', (ev) => {
     const detail = (ev as CustomEvent<{ layer?: string; enabled?: boolean } | null>).detail;
     if (!detail || typeof detail.enabled !== 'boolean') return;
     if (detail.layer === 'dm') {
@@ -6107,19 +5927,19 @@ function bootstrap(): void {
       smbhMarkerActive = detail.enabled;
     }
   });
-  window.addEventListener('cgs:doppler-ray-changed', (ev) => {
+  listenWindow('cgs:doppler-ray-changed', (ev) => {
     const detail = (ev as CustomEvent<{ enabled?: boolean } | null>).detail;
     if (detail && typeof detail.enabled === 'boolean') {
       dopplerRayActive = detail.enabled;
     }
   });
-  window.addEventListener('cgs:los-profile-updated', (ev) => {
+  listenWindow('cgs:los-profile-updated', (ev) => {
     const detail = (ev as CustomEvent<DopplerRayProfile | null>).detail;
     if (detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2) {
       viewport.setDopplerRayProfile(detail);
     }
   });
-  window.addEventListener('cgs:ion-selected', (ev) => {
+  listenWindow('cgs:ion-selected', (ev) => {
     const detail = (ev as CustomEvent<{ ionId?: string; ionKey?: string; label?: string } | null>)
       .detail;
     const ionCandidate = detail?.ionId ?? detail?.ionKey ?? detail?.label;
@@ -6133,10 +5953,13 @@ function bootstrap(): void {
             store.patch({ activeField: mappedField });
           }
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to sync selected ion to 2D Maps', msg);
+        });
     }
   });
-  window.addEventListener('cgs:select-sightline', (ev) => {
+  listenWindow('cgs:select-sightline', (ev) => {
     if (history.isNavigating() || undoStack.isRestoring()) return;
     const detail = (ev as CustomEvent<{ index?: number; objectId?: string; id?: string } | null>).detail;
     const idx = detail?.index;
@@ -6156,18 +5979,23 @@ function bootstrap(): void {
   });
 
   // Track right-pane tab switches (spectra / analysis / detectability) into the Undo/Redo stack
-  spectra.el.addEventListener('click', (ev) => {
+  const onSpectraClick = (ev: MouseEvent) => {
+    if (undoStack.isRestoring() || suppressRightTabUndoDepth > 0) return;
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-view]');
     if (!btn) return;
     const raw = btn.dataset.view;
     if (raw === 'spectra' || raw === 'analysis' || raw === 'detectability') {
       requestAnimationFrame(() => {
+        if (undoStack.isRestoring() || suppressRightTabUndoDepth > 0) return;
         pushCurrentUndoSnapshot({ rightTab: raw });
       });
     }
-  });
+  };
+  spectra.el.addEventListener('click', onSpectraClick);
+  disposers.push(() => spectra.el.removeEventListener('click', onSpectraClick));
 
-  store.subscribe((state, changed) => {
+  disposers.push(
+    store.subscribe((state, changed) => {
     if (
       changed.has('railCollapsed') ||
       changed.has('layoutMode') ||
@@ -6196,6 +6024,9 @@ function bootstrap(): void {
     } else if (changed.has('layoutMode')) {
       pushCurrentUndoSnapshot();
     }
+    if (changed.has('layoutMode')) {
+      syncViewportActiveState(workspaceRouter.getActive());
+    }
     if (changed.has('telemetry')) {
       perfHudInstance?.updateMemoryMb(state.telemetry.memoryMb);
       perfHudInstance?.updateServerLatencies(
@@ -6211,9 +6042,11 @@ function bootstrap(): void {
 
     if (changed.has('hdf5ModalOpen') && state.hdf5ModalOpen) {
       void hdf5Modal.ensureLoaded().catch((err) => {
-        store.patch({ hdf5ModalOpen: false });
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load HDF5 modal', msg);
+        if (store.get().hdf5ModalOpen) {
+          store.patch({ hdf5ModalOpen: false });
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load HDF5 modal', msg);
+        }
       });
     }
     if (
@@ -6241,13 +6074,18 @@ function bootstrap(): void {
         modalManager.noteOpened(activeStoreModalId, { closeOthers: true });
       }
     }
-  });
+  }),
+  );
 
   // Native Tauri v2 OS Menu Bar listener (safe no-op in browser mode)
   const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
   if (typeof tauriListen === 'function') {
     const handleNativeMenuAction = (actionId: string) => {
+      header.closeMenu(false);
       const cur = store.get();
+      if (cur.uiMode === 'explorer' && isResearchOnlyNativeMenuAction(actionId)) {
+        return;
+      }
       switch (actionId) {
         case 'menu:open-hdf5':
           void hdf5Modal.open();
@@ -6274,6 +6112,7 @@ function bootstrap(): void {
           break;
         case 'menu:tab-analysis':
           uisfx.play('select');
+          ensureSplitWorkspaceVisible('cgm');
           if (cur.layoutMode === '3d') {
             store.patch({ layoutMode: 'split' });
           }
@@ -6327,7 +6166,8 @@ function bootstrap(): void {
       },
       menuTauriBag,
     );
-    window.addEventListener(
+    disposers.push(() => disposeTauriListenerBag(menuTauriBag));
+    listenWindow(
       'beforeunload',
       () => {
         disposeTauriListenerBag(menuTauriBag);
@@ -6373,11 +6213,14 @@ function bootstrap(): void {
         Boolean(target?.isContentEditable));
     const lowerKey = shortcutKey(e);
     const editable = isInput || isEditableShortcutTarget(e.target);
+    const terminalTarget = !e.fromIframe && isTerminalShortcutTarget(e.target);
+    const ptyShellTarget = !e.fromIframe && isPtyShellTarget(e.target);
 
     const primaryAction = primaryShortcutAction(e, {
       mac: IS_MAC_PLATFORM,
       editable,
       cgm: isCgmWorkspace,
+      terminal: terminalTarget,
     });
     // Explorer is a closed set: bound Research shortcuts do nothing there (controlRules.ts).
     if (
@@ -6458,9 +6301,14 @@ function bootstrap(): void {
     }
 
     if (e.key === 'Escape') {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || ptyShellTarget) return;
       if (modalManager.dismissTopOnEscape()) {
         consumeEscapeEvent(e);
+        return;
+      }
+      if (header.hasOpenMenu() && !hasOpenModalOverlay()) {
+        consumeEscapeEvent(e);
+        header.closeMenuAndRestoreFocus();
         return;
       }
       if (e.fromIframe) {
@@ -6473,13 +6321,23 @@ function bootstrap(): void {
           return;
         }
       }
+      if (viewport.isHandsFreeActiveOrOpen()) {
+        viewport.stopHandsFree();
+        consumeEscapeEvent(e);
+        return;
+      }
       return;
     }
 
     const st = store.get();
+    const menuOpen =
+      header.hasOpenMenu() ||
+      hasOpenMenuOverlay() ||
+      Boolean(!e.fromIframe && target?.closest('[role="menu"]'));
     const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
-    const isQuestionKey = noCommandMods && (e.key === '?' || (e.shiftKey && e.code === 'Slash'));
-    if (isQuestionKey && !isInput) {
+    // Typed key only: on QWERTZ Shift+Slash types '_'.
+    const isQuestionKey = noCommandMods && e.key === '?';
+    if (isQuestionKey && !isInput && !terminalTarget && !menuOpen) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.getInstance()?.el);
@@ -6494,8 +6352,10 @@ function bootstrap(): void {
     if (
       isInput ||
       isEditableShortcutTarget(e.target) ||
+      terminalTarget ||
       modalManager.shouldSuppressGlobalShortcuts() ||
       hasOpenOverlay ||
+      menuOpen ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
       return;
@@ -6747,13 +6607,14 @@ function bootstrap(): void {
       stopPropagation: () => e.stopPropagation(),
       stopImmediatePropagation: () => e.stopImmediatePropagation(),
     });
-  });
+  }, { signal: bootstrapAc.signal });
 
   // Forward 3D iframe keyboard shortcuts (cgs:keydown) into the unified host keydown pipeline (single listener)
   window.addEventListener('message', (ev: MessageEvent) => {
     const data = ev.data as
       | {
           type?: unknown;
+          url?: unknown;
           key?: unknown;
           code?: unknown;
           metaKey?: unknown;
@@ -6764,7 +6625,7 @@ function bootstrap(): void {
       | null
       | undefined;
     if (!data || typeof data !== 'object') return;
-    if (data.type === 'cgs-close-docs-portal') {
+    if (data.type === 'cgs-close-docs-portal' || data.type === 'cgs-open-external-url') {
       let trustedDocsOrigin = ev.origin === window.location.origin;
       if (!trustedDocsOrigin && API_BASE) {
         try {
@@ -6773,12 +6634,26 @@ function bootstrap(): void {
           trustedDocsOrigin = false;
         }
       }
-      if (trustedDocsOrigin) {
+      if (!trustedDocsOrigin) return;
+      if (data.type === 'cgs-close-docs-portal') {
         void ensureFloatingWindowManager()
           .then(({ floatingWindowManager }) => {
             floatingWindowManager.closeWindow('docs-portal');
           })
-          .catch(() => {});
+          .catch((err: unknown) => {
+            console.warn('[main] Failed to close docs portal floating window:', err);
+          });
+      } else if (typeof data.url === 'string') {
+        const safeHref = externalHttpsUrl(data.url, window.location.href);
+        if (safeHref) {
+          if (isTauriRuntime()) {
+            void openExternalHttpsUrl(safeHref).catch((err: unknown) => {
+              console.warn('[main] Failed to open external docs URL:', err);
+            });
+          } else {
+            window.open(safeHref, '_blank', 'noopener,noreferrer');
+          }
+        }
       }
       return;
     }
@@ -6809,113 +6684,189 @@ function bootstrap(): void {
       fromIframe: true,
       preventDefault: () => {},
     });
-  });
+  }, { signal: bootstrapAc.signal });
 
-  installWindowHdf5DropOverlay(root, () => hdf5Modal.ensureLoaded(), showToast, {
-    onActivateWorkspace: (ws) => activateWorkspace(ws),
-    onRouteFitsFile: (file) => {
-      void ensureFitsWorkspaceLoaded().then((fw) => fw.loadFitsFile(file));
-    },
-    onRouteDs9RegionFile: (file) => {
-      void ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file));
-    },
-    onRouteSpectrumTableFile: (file) => {
-      void import('./lib/fileDropRouter')
-        .then(
-          async ({ MAX_DROPPED_TEXT_BYTES, parseSpectrumTableText, spectrumTableToIonSpectrum }) => {
-            if (file.size > MAX_DROPPED_TEXT_BYTES) {
-              const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
-              showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
-              return;
-            }
-            const text = await file.text();
-            const parsed = parseSpectrumTableText(text, file.name);
-            if (parsed) {
-              const spec = spectrumTableToIonSpectrum(parsed);
-              spectra.loadImportedSpectrumTable(parsed, spec);
-              showToast(
-                'Loaded 1D Spectrum Table',
-                `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
-              );
-            } else {
-              openUniversalImporter();
-              showToast('Opened Universal Importer', file.name);
-            }
-          },
-        )
-        .catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          showToast('Failed to read spectrum file', msg);
-        });
-    },
-    onRouteNativeFitsPath: (fullPath) => {
-      openIfuViewer(fullPath);
-      showToast('Opening FITS in 2D / IFU Inspector', basenameOf(fullPath));
-    },
-  });
+  disposers.push(
+    installWindowHdf5DropOverlay(
+      root,
+      () => hdf5Modal.ensureLoaded(),
+      showToast,
+      {
+        onActivateWorkspace: (ws) => activateWorkspace(ws),
+        onRouteFitsFile: (file) => ensureFitsWorkspaceLoaded().then((fw) => fw.loadFitsFile(file)),
+        onRouteDs9RegionFile: (file) =>
+          ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file)),
+        onRouteSpectrumTableFile: (file) =>
+          import('./lib/fileDropRouter')
+            .then(
+              async ({
+                MAX_DROPPED_TEXT_BYTES,
+                parseSpectrumTableText,
+                spectrumTableToIonSpectrum,
+              }) => {
+                if (file.size > MAX_DROPPED_TEXT_BYTES) {
+                  activateWorkspace('cgm');
+                  void universalImporterModal.openWith((m) => m.openWithFile(file));
+                  showToast('Opened Universal Importer', file.name);
+                  return;
+                }
+                const text = await file.text();
+                const parsed = parseSpectrumTableText(text, file.name);
+                if (parsed) {
+                  activateWorkspace('spectra');
+                  const spec = spectrumTableToIonSpectrum(parsed);
+                  spectra.loadImportedSpectrumTable(parsed, spec);
+                  showToast(
+                    'Loaded 1D Spectrum Table',
+                    `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
+                  );
+                } else {
+                  activateWorkspace('cgm');
+                  void universalImporterModal.openWith((m) => m.openWithFile(file));
+                  showToast('Opened Universal Importer', file.name);
+                }
+              },
+            )
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              showToast('Failed to read spectrum file', msg);
+            }),
+        onRouteUniversalImporterFile: (file) => {
+          void universalImporterModal.openWith((m) => m.openWithFile(file));
+          showToast('Opened Universal Importer', file.name);
+        },
+        onRouteNativeFitsPath: (fullPath) => {
+          openIfuViewer(fullPath);
+          showToast('Opening FITS in 2D / IFU Inspector', basenameOf(fullPath));
+        },
+        onRouteNativeUniversalImporterPath: (fullPath) => {
+          void universalImporterModal.openWith((m) => m.openWithPath(fullPath));
+          showToast('Opened Universal Importer', basenameOf(fullPath));
+        },
+        onLoadParsedSpectrumTable: (parsed, spec) => {
+          spectra.loadImportedSpectrumTable(parsed, spec);
+        },
+        onLoadNativeDs9RegionText: (text, filename) =>
+          ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsText(text, filename)),
+      },
+      () => universalImporterModal.isOpen(),
+    ),
+  );
 
   // Activate URL-selected workspace (?workspace=cgm|fits|spectra|studio) on boot
   const initialWs = workspaceRouter.getActive();
+  const hasExplicitWs = hasExplicitWorkspaceInSearch(window.location.search);
   const hashLayout = parseWorkspaceHash().layoutMode;
   if (initialWs !== 'cgm') {
     activateWorkspace(initialWs, { updateUrl: false });
-  } else if (hashLayout === 'spectra') {
+  } else if (!hasExplicitWs && hashLayout === 'spectra') {
     activateWorkspace('spectra', { updateUrl: false });
   } else {
     document.documentElement.dataset.workspace = 'cgm';
+    syncViewportActiveState('cgm');
   }
 
-  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) on boot
+  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) or ?popout=1&window=<id> on boot
   const initialToolkit = workspaceRouter.getActiveToolkit();
+  let routedPopoutToolkit = false;
   if (initialToolkit) {
     activateToolkitPopout(initialToolkit, { updateUrl: false });
-  }
-
-  // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
-  let hasDeepLinkedWorkflow = false;
-  try {
-    hasDeepLinkedWorkflow =
-      !initialToolkit && Boolean(new URLSearchParams(window.location.search).get('workflow')?.trim());
-  } catch {
-    hasDeepLinkedWorkflow = false;
-  }
-  if (hasDeepLinkedWorkflow) {
-    void import('./state/workflowEngine').then(({ workflowEngine }) => {
-      const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
-      if (deepLinkedWorkflow) {
-        if (store.get().uiMode !== 'research') {
-          setUiMode('research', { silentToast: true });
-        }
+  } else if (initialPopoutMode) {
+    const initialPopoutWindow = parsePopoutWindowFromSearch(window.location.search);
+    if (initialPopoutWindow) {
+      const route = resolvePopoutWindowRoute(initialPopoutWindow);
+      if (route.kind === 'toolkit') {
+        routedPopoutToolkit = true;
+        activateToolkitPopout(route.toolkitId, { updateUrl: false });
+      } else if (route.kind === 'docs') {
+        requestAnimationFrame(() => openDocsPortal());
+      } else if (route.kind === 'terminal') {
+        requestAnimationFrame(() => toggleTerminalDrawer());
+      } else if (route.kind === 'agent-dashboard') {
         requestAnimationFrame(() => {
-          launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
+          void agentDashboardModal.open();
+        });
+      } else if (route.kind === 'labs-hub') {
+        requestAnimationFrame(() => openLabsHub());
+      } else if (route.kind === 'settings') {
+        requestAnimationFrame(() => openSettingsModal());
+      } else if (route.kind === 'lab') {
+        const dlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+        requestAnimationFrame(() => {
+          openLabByDeepLinkId(route.labId, dlPreset);
         });
       }
-    });
+    }
+  }
+
+  // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n> or #workflow=...)
+  // or passively remount the active workflow stepper from persisted localStorage state.
+  let hasDeepLinkedWorkflow = false;
+  let hasPersistedWorkflow = false;
+  try {
+    const hasWfParam = (raw: string): boolean => {
+      const cleaned = raw.replace(/^[?#]/, '').trim();
+      return cleaned ? Boolean(new URLSearchParams(cleaned).get('workflow')?.trim()) : false;
+    };
+    hasDeepLinkedWorkflow =
+      !initialToolkit &&
+      !routedPopoutToolkit &&
+      (hasWfParam(window.location.search) || hasWfParam(window.location.hash));
+    if (!initialToolkit && !routedPopoutToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem('cgs.activeWorkflow');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { activeWorkflowId?: unknown } | null;
+        hasPersistedWorkflow =
+          typeof parsed?.activeWorkflowId === 'string' && parsed.activeWorkflowId.trim().length > 0;
+      }
+    }
+  } catch {
+    hasDeepLinkedWorkflow = false;
+    hasPersistedWorkflow = false;
+  }
+  if (hasDeepLinkedWorkflow) {
+    void import('./state/workflowEngine')
+      .then(({ workflowEngine }) => {
+        const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
+        if (deepLinkedWorkflow) {
+          if (store.get().uiMode !== 'research') {
+            setUiMode('research', { silentToast: true });
+          }
+          requestAnimationFrame(() => {
+            launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
+          });
+          return;
+        }
+        if (workflowEngine.getActiveWorkflow()) {
+          return ensureWorkflowStepperMounted();
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load science workflow', msg);
+      });
+  } else if (hasPersistedWorkflow) {
+    void import('./state/workflowEngine')
+      .then(({ workflowEngine }) => {
+        if (!workflowEngine.getActiveWorkflow()) return;
+        return ensureWorkflowStepperMounted();
+      })
+      .catch(() => {
+        // Non-fatal: stepper mounts on demand when opening Guided Science Workflows
+      });
   }
 
   // Wave 60C Deep-Link Hydration (?mode=&theme=&dataset=&layer=&palette=&lab=&preset=)
   try {
-    const deepParams = new URLSearchParams(window.location.search);
-    const dlMode = (deepParams.get('mode') ?? '').trim().toLowerCase();
-    if (dlMode === 'explorer' || dlMode === 'research') {
-      if (store.get().uiMode !== dlMode) {
-        setUiMode(dlMode, { silentToast: true });
-      }
+    const deep = parseDeepLinkParams(window.location.search);
+    if (deep.mode && store.get().uiMode !== deep.mode) {
+      setUiMode(deep.mode, { silentToast: true });
     }
-    const dlTheme = (deepParams.get('theme') ?? '').trim().toLowerCase();
-    if (dlTheme === 'dark' || dlTheme === 'light') {
-      if (store.get().theme !== dlTheme) {
-        store.patch({ theme: dlTheme as ThemeMode });
-      }
+    if (deep.theme && store.get().theme !== deep.theme) {
+      store.patch({ theme: deep.theme });
     }
-    const dlDataset = (
-      deepParams.get('dataset') ??
-      deepParams.get('obj') ??
-      deepParams.get('object') ??
-      deepParams.get('objectId') ??
-      ''
-    ).trim();
-    if (dlDataset) {
+    if (deep.dataset) {
+      const dlDataset = deep.dataset;
       const findDataset = () =>
         CATALOG_OBJECTS.find((o) => o.id === dlDataset) ??
         CATALOG_OBJECTS.find((o) => o.id.toLowerCase() === dlDataset.toLowerCase()) ??
@@ -6924,25 +6875,47 @@ function bootstrap(): void {
       if (matched && matched.id !== store.get().activeObject.id) {
         store.selectObject(matched);
       } else if (!matched) {
-        void ensureFullCatalogLoaded().then(() => {
-          const lateMatched = findDataset();
-          if (lateMatched && lateMatched.id !== store.get().activeObject.id) {
-            store.selectObject(lateMatched);
-          }
-        });
+        void ensureFullCatalogLoaded()
+          .then(() => {
+            const lateMatched = findDataset();
+            if (lateMatched && lateMatched.id !== store.get().activeObject.id) {
+              store.selectObject(lateMatched);
+            }
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            showToast('Failed to load full catalog', msg);
+          });
       }
     }
-    const dlLayer = (deepParams.get('layer') ?? deepParams.get('field') ?? '').trim();
-    if (dlLayer) {
-      applyLayerFromParam(dlLayer);
+    if (deep.layer) {
+      applyLayerFromParam(deep.layer);
     }
-    const dlPalette = (deepParams.get('palette') ?? deepParams.get('colormap') ?? '').trim();
-    if (dlPalette) {
-      applyPaletteFromParam(dlPalette);
+    if (deep.palette) {
+      applyPaletteFromParam(deep.palette);
     }
-    const dlLab = normalizeDeepLinkLabId(deepParams.get('lab')) ?? '';
-    const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !hasDeepLinkedWorkflow && !initialToolkit) {
+    if (deep.cam || deep.pv || deep.proj || deep.fov !== undefined || deep.oz !== undefined || deep.ot !== undefined) {
+      const camParts = deep.cam ? deep.cam.split(',').map(Number) : null;
+      const pvParts = deep.pv ? deep.pv.split(',').map(Number) : null;
+      viewport.applyCameraPose({
+        ...(camParts && camParts.length === 6 && camParts.every(Number.isFinite)
+          ? {
+              position: [camParts[0], camParts[1], camParts[2]],
+              up: [camParts[3], camParts[4], camParts[5]],
+            }
+          : {}),
+        ...(pvParts && pvParts.length === 3 && pvParts.every(Number.isFinite)
+          ? { target: [pvParts[0], pvParts[1], pvParts[2]] }
+          : {}),
+        ...(deep.proj ? { projection: deep.proj } : {}),
+        ...(deep.fov !== undefined ? { fov: deep.fov } : {}),
+        ...(deep.oz !== undefined ? { orthoZoom: deep.oz } : {}),
+        ...(deep.ot !== undefined ? { orthoTop: deep.ot } : {}),
+      });
+    }
+    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit && !routedPopoutToolkit) {
+      const dlLab = deep.lab;
+      const dlPreset = deep.preset ?? null;
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });
@@ -6952,6 +6925,7 @@ function bootstrap(): void {
   }
 
   requestAnimationFrame(handleResize);
+  const idleWarmup = scheduleIdleWarmup();
   void checkBackendHealth().then((health) => {
     if (health) {
       store.updateTelemetry({
@@ -6961,12 +6935,142 @@ function bootstrap(): void {
       });
     }
   });
+  store.setShareableCameraProvider(() => viewport.getCameraPose());
+
+  disposers.push(() => {
+    idleWarmup.cancel();
+    store.setShareableCameraProvider(null);
+    viewport.dispose();
+    spectra.destroy();
+    rail.destroy();
+    split.destroy();
+    header.destroy();
+    statusBar.destroy();
+    popoutToolbar.destroy();
+  });
+
+  let cleanedUp = false;
+  const cleanup = (): void => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      try {
+        disposers[i]();
+      } catch {
+        // isolate cleanup failures
+      }
+    }
+    disposers.length = 0;
+  };
+  listenWindow('pagehide', cleanup, { once: true });
+  return cleanup;
 }
 
-if (isTauriRuntime()) {
-  void initDesktopBackend().finally(() => {
+function showDesktopStatusBanner(
+  level: 'error' | 'warning',
+  message: string,
+  onRetry?: () => void,
+): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  const existing = document.getElementById('cgs-desktop-status-banner');
+  existing?.remove();
+
+  const banner = document.createElement('div');
+  banner.id = 'cgs-desktop-status-banner';
+  banner.setAttribute('role', 'alert');
+  banner.style.position = 'fixed';
+  banner.style.top = '12px';
+  banner.style.left = '50%';
+  banner.style.transform = 'translateX(-50%)';
+  banner.style.zIndex = '99999';
+  banner.style.maxWidth = 'min(720px, calc(100vw - 24px))';
+  banner.style.padding = '10px 14px';
+  banner.style.borderRadius = '8px';
+  banner.style.display = 'flex';
+  banner.style.alignItems = 'center';
+  banner.style.flexWrap = 'wrap';
+  banner.style.gap = '10px';
+  banner.style.fontSize = '13px';
+  banner.style.lineHeight = '1.4';
+  banner.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.35)';
+  banner.style.color = '#ffffff';
+  banner.style.background = level === 'error' ? '#7f1d1d' : '#78350f';
+  banner.style.border = level === 'error' ? '1px solid #f87171' : '1px solid #fbbf24';
+
+  const text = document.createElement('span');
+  text.textContent = sanitizeErrorMessage(message, 'HaloSight desktop status alert.');
+
+  const actions = document.createElement('div');
+  actions.style.display = 'flex';
+  actions.style.alignItems = 'center';
+  actions.style.gap = '6px';
+  actions.style.marginLeft = 'auto';
+
+  if (level === 'error' && onRetry) {
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = 'Retry';
+    retry.dataset.action = 'desktop-banner-retry';
+    retry.style.minHeight = '28px';
+    retry.style.background = '#ffffff';
+    retry.style.color = '#7f1d1d';
+    retry.style.border = '1px solid #ffffff';
+    retry.style.borderRadius = '6px';
+    retry.style.padding = '0 10px';
+    retry.style.fontWeight = '600';
+    retry.style.cursor = 'pointer';
+    retry.addEventListener('click', () => {
+      banner.remove();
+      onRetry();
+    });
+    actions.appendChild(retry);
+  }
+
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.textContent = 'Dismiss';
+  dismiss.style.minHeight = '28px';
+  dismiss.style.background = level === 'error' ? '#450a0a' : '#451a03';
+  dismiss.style.color = '#ffffff';
+  dismiss.style.border = level === 'error' ? '1px solid #fca5a5' : '1px solid #fcd34d';
+  dismiss.style.borderRadius = '6px';
+  dismiss.style.padding = '0 10px';
+  dismiss.style.cursor = 'pointer';
+  dismiss.addEventListener('click', () => banner.remove());
+  actions.appendChild(dismiss);
+
+  banner.append(text, actions);
+  document.body.appendChild(banner);
+}
+
+if (typeof document !== 'undefined') {
+  if (isTauriRuntime()) {
+    installDesktopLinkRouting();
+    void initDesktopBackend().then((cfg) => {
+      bootstrap();
+      const startupError = getDesktopBackendError();
+      if (startupError) {
+        showDesktopStatusBanner(
+          'error',
+          `HaloSight embedded server failed to start: ${startupError}. Quit and relaunch HaloSight to retry.`,
+        );
+        return;
+      }
+      if (cfg) {
+        const missing: string[] = [];
+        if (cfg.portals_ready === false) missing.push('portals');
+        if (cfg.docs_ready === false) missing.push('docs-site');
+        if (cfg.toolkits_ready === false) missing.push('toolkits');
+        if (cfg.scripts_ready === false) missing.push('scripts');
+        if (missing.length > 0) {
+          showDesktopStatusBanner(
+            'warning',
+            `HaloSight desktop bundle is incomplete (missing: ${missing.join(', ')}). Offline portals, docs, or upstream labs may be unavailable.`,
+          );
+        }
+      }
+    });
+  } else {
     bootstrap();
-  });
-} else {
-  bootstrap();
+  }
 }

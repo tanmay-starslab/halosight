@@ -85,7 +85,7 @@ def test_trident_bridge_extract_lightray_h5(tmp_path: Path) -> None:
         dens.attrs["units"] = "g/cm**3"
         temp = g.create_dataset("temperature", data=np.full(n, 3.0e5))
         temp.attrs["units"] = "K"
-        met = g.create_dataset("metallicity", data=np.full(n, 0.00635))  # 0.5 Zsun
+        g.create_dataset("metallicity", data=np.full(n, 0.00635))  # 0.5 Zsun
         vel = g.create_dataset("velocity_los", data=np.linspace(-120e5, 120e5, n))
         vel.attrs["units"] = "cm/s"
         g.create_dataset("O_p5_number_density", data=np.full(n, 1.5e-8))
@@ -911,6 +911,39 @@ def test_maps_and_jwst_presets_wrappers() -> None:
     assert fits_raw.startswith(b"SIMPLE")
 
 
+def test_client_forwards_deposition_for_maps_and_projections() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    json_calls: list[tuple[str, str, Any]] = []
+    bytes_calls: list[tuple[str, str, Any]] = []
+
+    def fake_json(method: str, path: str, body: Any = None, **_kw: Any) -> dict[str, Any]:
+        json_calls.append((method, path, body))
+        return {"ok": True}
+
+    def fake_bytes(method: str, path: str, body: Any = None, **_kw: Any) -> bytes:
+        bytes_calls.append((method, path, body))
+        return b"SIMPLE  =                    T"
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_json), mock.patch.object(
+        c, "_request_bytes", side_effect=fake_bytes
+    ):
+        c.maps_render(field="nH", n_pix=64, deposition="exact_cubic")
+        c.maps_fits(field="nH", n_pix=64, deposition="exact_wendland")
+        c.maps_panel_grid(panels=["nH", "T"], n_pix=64, deposition="exact_cubic")
+        c.projections_map(maps=["hi_column"], size=64, deposition="exact_cubic")
+        c.projections_fits(map="hi_column", size=64, deposition="exact_wendland")
+
+    assert json_calls == [
+        ("POST", "/api/maps/render", {"field": "nH", "n_pix": 64, "deposition": "exact_cubic"}),
+        ("POST", "/api/maps/panel-grid", {"panels": ["nH", "T"], "n_pix": 64, "deposition": "exact_cubic"}),
+        ("POST", "/api/projections/map", {"maps": ["hi_column"], "size": 64, "deposition": "exact_cubic"}),
+    ]
+    assert bytes_calls == [
+        ("POST", "/api/maps/fits", {"field": "nH", "n_pix": 64, "deposition": "exact_wendland"}),
+        ("POST", "/api/projections/fits", {"map": "hi_column", "size": 64, "deposition": "exact_wendland"}),
+    ]
+
+
 def test_client_rejects_nan_and_inf_in_json_bodies_and_rpc() -> None:
     c = CgsClient("http://127.0.0.1:8790")
     with pytest.raises(ValueError):
@@ -1272,7 +1305,418 @@ def test_binary_payload_decodes_the_rust_fixture_bit_exactly_and_over_http() -> 
         c = CgsClient(f"http://127.0.0.1:{httpd.server_address[1]}", timeout=5.0)
         as_json = c.maps_render(field="T", n_pix=4)
         as_bin = c.maps_render(field="T", n_pix=4, binary=True)
+        grid_bin = c.maps_panel_grid(panels=["T", "density"], resolution=32, binary=True)
         assert bits(dict(as_bin)) == bits(dict(as_json)) == bits(expected)
-        assert seen_accept[0] == "application/json" and seen_accept[1].startswith(BINARY_MIME)
+        assert bits(dict(grid_bin)) == bits(expected)
+        assert seen_accept[0] == "application/json"
+        assert seen_accept[1].startswith(BINARY_MIME)
+        assert seen_accept[2].startswith(BINARY_MIME)
     finally:
         httpd.shutdown()
+
+
+def test_r12_http_exception_retry_and_bad_redirect_port() -> None:
+    import http.client
+    import http.server
+    import threading
+
+    # 1. http.client.IncompleteRead and BadStatusLine trigger retry on idempotent GET
+    # and wrap in CgsError when retries are exhausted in both _request_json and _request_bytes.
+    c = CgsClient("http://127.0.0.1:8790", max_retries=1, retry_backoff_s=0.0)
+
+    ok_resp = mock.MagicMock()
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.read.return_value = b'{"status": "ok"}'
+
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[http.client.IncompleteRead(b"part", 10), ok_resp],
+    ) as m_open:
+        assert c.health() == {"status": "ok"}
+        assert m_open.call_count == 2
+
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[
+            http.client.BadStatusLine("BAD"),
+            http.client.IncompleteRead(b"part", 10),
+        ],
+    ) as m_open:
+        with pytest.raises(CgsError, match="Transport error"):
+            c._request_json("GET", "/api/health")
+        assert m_open.call_count == 2
+
+    # Same for _request_bytes (both on open() and inside resp.read())
+    bytes_resp = mock.MagicMock()
+    bytes_resp.__enter__.return_value = bytes_resp
+    bytes_resp.read.return_value = b"FITS_OK"
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[http.client.IncompleteRead(b"part", 10), bytes_resp],
+    ) as m_open:
+        assert c._request_bytes("GET", "/api/fits") == b"FITS_OK"
+        assert m_open.call_count == 2
+
+    bad_read_resp = mock.MagicMock()
+    bad_read_resp.__enter__.return_value = bad_read_resp
+    bad_read_resp.read.side_effect = http.client.IncompleteRead(b"part", 10)
+    with mock.patch.object(c._opener, "open", return_value=bad_read_resp):
+        with pytest.raises(CgsError, match="Transport error"):
+            c._request_bytes("GET", "/api/fits")
+
+    # Non-idempotent POST must not retry on IncompleteRead
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[http.client.IncompleteRead(b"part", 10), ok_resp],
+    ) as m_open:
+        with pytest.raises(CgsError, match="Transport error"):
+            c._request_json("POST", "/api/ai/execute", {"tool": "demo"})
+        assert m_open.call_count == 1
+
+    # 2. Malformed redirect Location port (:99999) raises CgsError (never raw ValueError or "Invalid JSON")
+    class _BadRedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:99999/bad")
+            self.end_headers()
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _BadRedirectHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rc = CgsClient(f"http://127.0.0.1:{port}", max_retries=1, retry_backoff_s=0.0)
+        with pytest.raises(CgsError) as exc_json:
+            rc._request_json("GET", "/redirect")
+        assert "Invalid JSON" not in exc_json.value.message
+        assert exc_json.value.status == 302
+
+        with pytest.raises(CgsError) as exc_bytes:
+            rc._request_bytes("GET", "/redirect")
+        assert exc_bytes.value.status == 302
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_r12_validation_and_codec_hardening(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cgs_client import CgsResponse, validate_base_url
+    from cgs_client import client as client_mod
+
+    # 1. validate_base_url rejects DEL and out-of-range/zero ports
+    for bad_url in [
+        "http://127.0.0.1:8790/\x7f",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
+    ]:
+        with pytest.raises(ValueError):
+            validate_base_url(bad_url)
+
+    c = CgsClient("http://127.0.0.1:8790")
+
+    # 2. radial_profiles rejects r_min_kpc=0.0 (matching Rust route)
+    with pytest.raises(ValueError):
+        c.radial_profiles(r_min_kpc=0.0)
+
+    # 3. bool and NaN/Inf rejected consistently across IFU / Trident / RPC / catalog / agent methods
+    with pytest.raises(ValueError):
+        c.load_trident_lightray("/tmp/ray.h5", num_pixels=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_trident_lightray("/tmp/ray.h5", v_min_kms=float("nan"))
+    with pytest.raises(ValueError):
+        c.load_trident_lightray("/tmp/ray.h5", noise_seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_ifu(sigma_clip=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_ifu(sigma_clip=float("inf"))
+    with pytest.raises(ValueError):
+        c.ifu_moments(ch_min=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.ifu_moments(channel=-1)
+    with pytest.raises(ValueError):
+        c.ifu_spaxel(True, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.ifu_spaxel(0, 0, box_radius=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.set_field("nh", start_dist=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.sync_ui_state(dist_max=float("nan"))
+    with pytest.raises(ValueError):
+        c.set_sightline(impact_b_kpc=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.set_projection_bounds(sequence=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.set_camera(fov=float("inf"))
+    with pytest.raises(ValueError):
+        c.load_catalog(demo_bundle="tng", max_rows=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_snapshot(demo="demo-cgm", max_cells=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.agent_plan_and_run("hi", max_steps=True)  # type: ignore[arg-type]
+
+    # 4. Pure-Python _encode_f32_le_b64 raises ValueError (not TypeError) on 1D/2D lists
+    monkeypatch.setattr(client_mod, "_np", None)
+    with pytest.raises(ValueError):
+        _encode_f32_le_b64([1.0, 2.0])
+    with pytest.raises(ValueError):
+        _encode_f32_le_b64([[1.0, 2.0]])
+
+    # 5. _decode_f32_le_b64 preserves 2D shape when as_numpy=False and validates base64
+    b64, _ = _encode_f32_le_b64([[[1.0, 2.0], [3.0, 4.0]]])
+    reshaped = _decode_f32_le_b64(b64, shape=(2, 2), as_numpy=False)
+    assert reshaped == [[1.0, 2.0], [3.0, 4.0]]
+    with pytest.raises(ValueError, match="Invalid base64"):
+        _decode_f32_le_b64("not!valid!b64", as_numpy=False)
+
+    # 6. get_frame returns CgsResponse wrapping dict
+    with mock.patch.object(
+        c,
+        "_rpc",
+        return_value={"nx": 2, "ny": 2, "value_f32_b64": b64},
+    ):
+        frame = c.get_frame(nx=2, ny=2, as_numpy=False)
+    assert isinstance(frame, CgsResponse)
+    assert frame["value"] == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_sdk_parity_envs_labs_exports_two_point_raycast_and_params() -> None:
+    """Verify Wave 149 CgsClient parity methods, query params, validation, and Jupyter titles."""
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[Any, ...]] = []
+
+    def fake_json(method: str, path: str, body: Any = None, query: Any = None, binary: bool = False) -> dict[str, Any]:
+        calls.append(("json", method, path, body, query, binary))
+        return {"ok": True}
+
+    def fake_bytes(
+        method: str,
+        path: str,
+        body: Any = None,
+        query: Any = None,
+        accept: str = "application/octet-stream",
+    ) -> bytes:
+        calls.append(("bytes", method, path, body, query, accept))
+        return b"SIMPLE  =                    T"
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_json), mock.patch.object(
+        c, "_request_bytes", side_effect=fake_bytes
+    ):
+        # upstream_dynamics_status(refresh=...)
+        c.upstream_dynamics_status()
+        assert calls[-1] == ("json", "GET", "/api/upstream-dynamics/status", None, None, False)
+        c.upstream_dynamics_status(refresh=True)
+        assert calls[-1] == ("json", "GET", "/api/upstream-dynamics/status", None, {"refresh": "true"}, False)
+
+        # agent_plan_and_run(task_id=...)
+        c.agent_plan_and_run("resume job", task_id="task-42", confirmed=True)
+        assert calls[-1][2] == "/api/ai/agent/plan-and-run"
+        assert calls[-1][3]["task_id"] == "task-42"
+        with pytest.raises(ValueError, match="Invalid task_id"):
+            c.agent_plan_and_run("bad", task_id="../escape")
+
+        # raycast_two_point
+        c.raycast_two_point([-100.0, 20.0, 0.0], [100.0, 20.0, 0.0], snr=25.0, binary=True)
+        assert calls[-1][1:3] == ("POST", "/api/raycast")
+        assert calls[-1][5] is True
+        body = calls[-1][3]
+        assert body["ray"]["origin_kpc"] == [-100.0, 20.0, 0.0]
+        assert body["ray"]["direction"] == [1.0, 0.0, 0.0]
+        assert body["ray"]["length_kpc"] == 200.0
+        assert body["synthesis"]["snr"] == 25.0
+        assert body["synthesis"]["num_pixels"] == 601
+        with pytest.raises(ValueError, match="distinct points"):
+            c.raycast_two_point([1.0, 2.0, 3.0], [1.0, 2.0, 3.0])
+
+        # Managed uv environments
+        c.envs_status()
+        assert calls[-1] == ("json", "GET", "/api/envs", None, None, False)
+        c.envs_status(sizes=True)
+        assert calls[-1] == ("json", "GET", "/api/envs", None, {"sizes": 1}, False)
+        c.envs_action("cgm", "install")
+        assert calls[-1] == ("json", "POST", "/api/envs/cgm/install", {}, None, False)
+        with pytest.raises(ValueError, match="Invalid envs action"):
+            c.envs_action("cgm", "destroy")
+        with pytest.raises(ValueError, match="Invalid toolkit_id"):
+            c.envs_action("../etc", "install")
+        c.cancel_envs_op("op-123")
+        assert calls[-1] == ("json", "POST", "/api/envs/ops/op-123/cancel", {}, None, False)
+        with pytest.raises(ValueError, match="Invalid op_id"):
+            c.cancel_envs_op("../bad")
+
+        # Manifest-backed real-tool labs
+        c.labs_list()
+        assert calls[-1] == ("json", "GET", "/api/labs", None, None, False)
+        c.labs_list("pyneb")
+        assert calls[-1] == ("json", "GET", "/api/labs/pyneb", None, None, False)
+        c.lab_run("pyneb", "diagnose", inputs={"lines": "example"}, timeout_s=30)
+        assert calls[-1][1:3] == ("POST", "/api/labs/run")
+        assert calls[-1][3] == {
+            "toolkit": "pyneb",
+            "action": "diagnose",
+            "inputs": {"lines": "example"},
+            "timeout_s": 30,
+        }
+        c.lab_jobs()
+        assert calls[-1] == ("json", "GET", "/api/labs/jobs", None, None, False)
+        c.lab_jobs("lab-abc-1")
+        assert calls[-1] == ("json", "GET", "/api/labs/jobs/lab-abc-1", None, None, False)
+        c.cancel_lab_job("lab-abc-1")
+        assert calls[-1] == ("json", "POST", "/api/labs/jobs/lab-abc-1/cancel", {}, None, False)
+        with pytest.raises(ValueError, match="must start with 'lab-'"):
+            c.lab_jobs("not-a-lab")
+        with pytest.raises(ValueError, match="must start with 'lab-'"):
+            c.cancel_lab_job("not-a-lab")
+
+        # FITS & spectrum exports
+        out2d = c.export_fits_2d(field="nH", nx=16, ny=16)
+        assert out2d.startswith(b"SIMPLE")
+        assert calls[-1] == ("bytes", "POST", "/api/export/fits-2d", {"field": "nH", "nx": 16, "ny": 16}, None, "application/fits")
+        out3d = c.export_fits_cube(field="T", grid_n=8)
+        assert out3d.startswith(b"SIMPLE")
+        assert calls[-1] == ("bytes", "POST", "/api/export/fits-cube", {"field": "T", "grid_n": 8}, None, "application/fits")
+        c.export_spectrum(fmt="ascii", vel_kms=[-10.0, 10.0], flux=[1.0, 0.8])
+        assert calls[-1] == (
+            "bytes",
+            "POST",
+            "/api/spectrum/export",
+            {"vel_kms": [-10.0, 10.0], "flux": [1.0, 0.8], "format": "ascii"},
+            None,
+            "text/plain",
+        )
+        c.export_spectrum(fmt="fits", vel_kms=[-10.0, 10.0], flux=[1.0, 0.8])
+        assert calls[-1][5] == "application/fits"
+        with pytest.raises(ValueError, match="Unsupported spectrum export format"):
+            c.export_spectrum(fmt="csv", vel_kms=[-10.0, 10.0], flux=[1.0, 0.8])
+
+    # Jupyter title inference for /api/analysis/radial-profiles, /api/envs, /api/labs
+    from cgs_client.jupyter import CgsResponse
+
+    assert "HaloSight Radial Profiles" in CgsResponse({"bins": []}, endpoint="/api/analysis/radial-profiles")._repr_html_()
+    assert "HaloSight Managed Environments" in CgsResponse({"groups": []}, endpoint="/api/envs")._repr_html_()
+    assert "HaloSight Real-Tool Labs" in CgsResponse({"labs": []}, endpoint="/api/labs")._repr_html_()
+
+
+def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz() -> None:
+    from cgs_client import (
+        CANONICAL_TOOLKIT_SLUGS,
+        REAL_UPSTREAM_TOOLKIT_SLUGS,
+        VALID_ENGINE_MODES,
+        VALID_HI_MODELS,
+    )
+
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 46
+    assert len(REAL_UPSTREAM_TOOLKIT_SLUGS) == 35
+    assert set(REAL_UPSTREAM_TOOLKIT_SLUGS).issubset(set(CANONICAL_TOOLKIT_SLUGS))
+    assert VALID_HI_MODELS == ("snapshot", "cloudy")
+    assert VALID_ENGINE_MODES == ("auto", "preview", "upstream")
+
+    calls: list[tuple[str, str, Any, Any]] = []
+
+    def fake_json(method: str, path: str, body: Any = None, query: Any = None, *, binary: bool = False) -> Any:
+        calls.append((method, path, body, query))
+        return {"ok": True}
+
+    c = CgsClient("http://127.0.0.1:8790")
+    with mock.patch.object(c, "_request_json", side_effect=fake_json):
+        # 1. cast_ray with hi_model + include_absorbers + salsa_compat
+        c.cast_ray(hi_model="cloudy", include_absorbers=True, salsa_compat=True)
+        assert calls[-1][1] == "/api/ray/cast"
+        assert calls[-1][2]["hi_model"] == "cloudy"
+        assert calls[-1][2]["include_absorbers"] is True
+        assert calls[-1][2]["spice"] == {"salsa_compat": True}
+
+        # 2. raycast_two_point with hi_model + merged spice + salsa_compat
+        c.raycast_two_point(
+            [-100.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            hi_model="snapshot",
+            spice={"frac": 0.8},
+            salsa_compat=True,
+        )
+        assert calls[-1][1] == "/api/raycast"
+        assert calls[-1][2]["hi_model"] == "snapshot"
+        assert calls[-1][2]["spice"] == {"frac": 0.8, "salsa_compat": True}
+
+        # 3. survey_absorber_catalog with salsa_compat
+        c.survey_absorber_catalog(num_rays=8, salsa_compat=True)
+        assert calls[-1][1] == "/api/survey/absorber-catalog"
+        assert calls[-1][2]["num_rays"] == 8
+        assert calls[-1][2]["spice"] == {"salsa_compat": True}
+
+        # 4. toolkit_run with prefer_upstream + engine_mode, and toolkit_upstream
+        c.toolkit_run("colossus", {"redshift": 0.5}, prefer_upstream=True, engine_mode="upstream")
+        assert calls[-1] == (
+            "POST",
+            "/api/toolkits/colossus/run",
+            {"redshift": 0.5, "prefer_upstream": True, "engine_mode": "upstream"},
+            None,
+        )
+        c.toolkit_upstream("bagpipes", {"preset_id": "highz"})
+        assert calls[-1] == ("POST", "/api/toolkits/bagpipes/upstream", {"preset_id": "highz"}, None)
+
+        # 5. tng50-viz/2 local-viz helpers
+        c.local_viz_manifest(n=64, object_id="cgm-488530", scale="CGM", model="c23-fg20", box_size=400.0)
+        assert calls[-1] == (
+            "GET",
+            "/api/local-viz/manifest_v2.json",
+            None,
+            {"n": 64, "object_id": "cgm-488530", "scale": "CGM", "box_size": 400.0, "model": "c23-fg20"},
+        )
+        c.local_viz_luts()
+        assert calls[-1] == ("GET", "/api/local-viz/luts/luts.json", None, None)
+        c.local_viz_emissivity_meta()
+        assert calls[-1] == ("GET", "/api/local-viz/cloudy_emissivity_meta.json", None, None)
+
+        # Validation errors
+        with pytest.raises(ValueError, match="Invalid hi_model"):
+            c.cast_ray(hi_model="bogus")
+        with pytest.raises(ValueError, match="salsa_compat must be a bool"):
+            c.cast_ray(salsa_compat="yes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="spice must be a dict"):
+            c.cast_ray(spice=["bad"])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="prefer_upstream must be a bool"):
+            c.toolkit_run("colossus", {}, prefer_upstream=1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Invalid engine_mode"):
+            c.toolkit_run("colossus", {}, engine_mode="invalid")
+        with pytest.raises(ValueError, match="n must be"):
+            c.local_viz_manifest(n=8)
+        with pytest.raises(ValueError, match="n must be"):
+            c.local_viz_manifest(n=512)
+
+
+def test_wave157_sdk_tour_example_dry_run() -> None:
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / "examples" / "wave157_sdk_tour.py"
+    assert script.is_file()
+    proc = subprocess.run(
+        [sys.executable, str(script), "--dry-run", "--hi-model", "cloudy", "--salsa-compat"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    summary = json.loads(proc.stdout)
+    assert summary["dry_run"] is True
+    assert summary["canonical_toolkits"] == 46
+    assert summary["real_upstream_toolkits"] == 35
+    assert summary["local_viz_schema"] == "tng50-viz/2"
+    assert summary["hi_source"] == "cloudy_table"
+    assert summary["survey_salsa_compat"] is True
+    assert summary["toolkit_ok"] is True
+    paths = [r["path"] for r in summary["recorded_requests"]]
+    assert paths == [
+        "/api/health",
+        "/api/local-viz/manifest_v2.json",
+        "/api/ray/cast",
+        "/api/survey/absorber-catalog",
+        "/api/toolkits/colossus/run",
+    ]

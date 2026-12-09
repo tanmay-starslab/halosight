@@ -16,7 +16,8 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type ScaleLadderLabAction =
   | 'exoplanetSpec'
   | 'protoDisk'
@@ -304,7 +305,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
       },
       {
         action: 'gwSmbh',
-        label: 'GW SMBH Merger Studio',
+        label: 'GW SMBH Merger',
       },
     ],
   },
@@ -406,7 +407,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
       },
       {
         action: 'lensingPhaseSpace',
-        label: 'Gravitational Lensing Studio',
+        label: 'Gravitational Lensing',
       },
     ],
   },
@@ -467,6 +468,21 @@ function findNearestRung(log10Pc: number): CosmicScaleRung {
   return COSMIC_RUNGS[findNearestRungIndex(log10Pc, COSMIC_RUNGS)];
 }
 
+const RUNG_TO_WORKBENCH_SCALE: Readonly<Partial<Record<string, ScaleId>>> = {
+  ism: 'ISM',
+  cgm: 'CGM',
+  icm: 'ICM',
+  cosmicweb: 'IGM',
+};
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 
 let scaleLadderStylesInjected = false;
 function ensureScaleLadderStyles(): void {
@@ -483,7 +499,7 @@ function ensureScaleLadderStyles(): void {
     }
     .sl-card {
       width: min(1160px, calc(100vw - 36px));
-      max-height: calc(100vh - 36px);
+      max-height: calc(var(--vh, 100vh) - 36px);
       display: flex;
       flex-direction: column;
       background: var(--bg-panel, #11151d);
@@ -1182,6 +1198,7 @@ export class ScaleLadderModal {
   private displayMode: UiMode = 'research';
   private rafId: number | null = null;
   private animPhase = 0;
+  private lastDetailKey = '';
 
   private scrubberInput!: HTMLInputElement;
   private readoutPrimaryEl!: HTMLElement;
@@ -1266,7 +1283,11 @@ export class ScaleLadderModal {
         <button
           type="button"
           class="sl-rung-node"
+          role="tab"
+          aria-selected="false"
+          tabindex="-1"
           data-rung-id="${escapeHtml(rung.id)}"
+          data-cursor="pointer"
           style="--rung-accent: ${rung.accentDark};"
           data-tooltip="${escapeHtml(rung.title)} (${escapeHtml(rung.scaleRangeLabel)})"
         >
@@ -1281,21 +1302,21 @@ export class ScaleLadderModal {
     }).join('');
 
     this.el.innerHTML = `
-      <div class="sl-card" role="dialog" aria-modal="true" aria-label="Cosmic Scale Ladder (16 Orders of Magnitude)" tabindex="-1">
+      <div class="sl-card" role="dialog" aria-modal="true" aria-label="Cosmic Scale Ladder (18 Orders of Magnitude)" tabindex="-1">
         <header class="sl-header">
           <div class="sl-header-left">
             <span class="sl-header-icon" aria-hidden="true">${iconSvg('morph-web', 15)}</span>
             <div class="sl-title-wrap">
-              <h2 class="sl-title">Cosmic Scale Ladder (16 Orders of Magnitude)</h2>
+              <h2 class="sl-title">Cosmic Scale Ladder (18 Orders of Magnitude)</h2>
               <span class="sl-subtitle">Interactive physical ruler spanning 10<sup>4</sup> km exoplanet atmospheres to 1 Gpc cosmic web</span>
             </div>
           </div>
           <div class="sl-header-right">
             <div class="sl-mode-toggle" role="group" aria-label="Explanation detail level">
-              <button type="button" class="sl-mode-btn" data-sl-mode="explorer">Explorer</button>
-              <button type="button" class="sl-mode-btn active" data-sl-mode="research">Research</button>
+              <button type="button" class="sl-mode-btn" data-sl-mode="explorer" data-cursor="pointer">Explorer</button>
+              <button type="button" class="sl-mode-btn active" data-sl-mode="research" data-cursor="pointer">Research</button>
             </div>
-            <button type="button" class="sl-close-btn" data-action="close" aria-label="Close Cosmic Scale Ladder">
+            <button type="button" class="sl-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Cosmic Scale Ladder">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -1305,12 +1326,12 @@ export class ScaleLadderModal {
           <div class="sl-ruler-header">
             <div class="sl-ruler-readout">
               <span>Current Scale:</span>
-              <span class="sl-ruler-primary mono" data-slot="readout-primary">158 kpc</span>
+              <span class="sl-ruler-primary mono" data-slot="readout-primary" role="status" aria-live="polite">158 kpc</span>
               <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc | Light travel: 517 kyr</span>
             </div>
             <div class="sl-ruler-step-btns">
-              <button type="button" class="sl-step-btn" data-action="prev-rung" data-tooltip="Zoom inward one cosmic rung">← Zoom In</button>
-              <button type="button" class="sl-step-btn" data-action="next-rung" data-tooltip="Zoom outward one cosmic rung">Zoom Out →</button>
+              <button type="button" class="sl-step-btn" data-action="prev-rung" data-cursor="pointer" data-tooltip="Zoom inward one cosmic rung">← Zoom In</button>
+              <button type="button" class="sl-step-btn" data-action="next-rung" data-cursor="pointer" data-tooltip="Zoom outward one cosmic rung">Zoom Out →</button>
             </div>
           </div>
 
@@ -1323,6 +1344,7 @@ export class ScaleLadderModal {
               type="range"
               class="sl-scrubber"
               data-slot="scrubber"
+              data-cursor="pointer"
               min="${LOG_MIN}"
               max="${LOG_MAX}"
               step="0.05"
@@ -1344,16 +1366,16 @@ export class ScaleLadderModal {
         <div class="sl-body">
           <div class="sl-visual-col">
             <div class="sl-canvas-frame">
-              <canvas class="sl-canvas" data-slot="viewport-canvas" aria-label="Animated nested cosmic scale schematic"></canvas>
+              <canvas role="img" class="sl-canvas" data-slot="viewport-canvas" data-cursor="crosshair" aria-label="Animated nested cosmic scale schematic"></canvas>
             </div>
 
             <div class="sl-converter-card" aria-label="Live astronomical unit converter">
               <div class="sl-kicker">Live Unit &amp; Light-Travel Converter</div>
-              <div class="sl-unit-grid" data-slot="unit-grid"></div>
+              <div class="sl-unit-grid" data-slot="unit-grid"><div style="grid-column:1/-1;">${renderSkeletonLines({ label: 'Loading astronomical unit conversions', widths: [64, 82], compact: true })}</div></div>
             </div>
           </div>
 
-          <section class="sl-detail-col" data-slot="detail-col" aria-live="polite"></section>
+          <section class="sl-detail-col" data-slot="detail-col">${renderSkeletonCardStack({ label: 'Loading cosmic scale regime details', cards: [{ titleWidth: 52, lineWidths: [88, 76] }, { titleWidth: 44, lineWidths: [72, 64], compact: true }] })}</section>
         </div>
       </div>
     `;
@@ -1425,7 +1447,19 @@ export class ScaleLadderModal {
     });
 
     this.detailColEl.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-launch-action]');
+      const targetEl = e.target as HTMLElement | null;
+      const jumpBtn = targetEl?.closest<HTMLButtonElement>('[data-jump-scale]');
+      if (jumpBtn) {
+        const scale = jumpBtn.dataset.jumpScale as ScaleId | undefined;
+        if (!scale) return;
+        const rung = findNearestRung(this.targetLogPc);
+        uisfx.play('select');
+        this.close({ silent: true });
+        this.opts.onJumpScale?.(scale);
+        this.opts.onNotify?.(`Switched to ${scale} scale`, rung.title);
+        return;
+      }
+      const btn = targetEl?.closest<HTMLButtonElement>('[data-launch-action]');
       if (!btn) return;
       const action = btn.dataset.launchAction as ScaleLadderLabAction | undefined;
       if (!action) return;
@@ -1470,14 +1504,14 @@ export class ScaleLadderModal {
     this.readoutPrimaryEl.textContent = units.dominantSpanLabel;
     this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc | Light travel: ${escapeHtml(lightTime)}`;
 
+    const rungTabs: HTMLButtonElement[] = [];
     for (const rung of COSMIC_RUNGS) {
       const btn = this.rungButtons.get(rung.id);
       if (!btn) continue;
-      const isSelected = rung.id === active.id;
-      btn.classList.toggle('active', isSelected);
-      btn.setAttribute('aria-selected', String(isSelected));
       btn.style.setProperty('--rung-accent', isLight ? rung.accentLight : rung.accentDark);
+      rungTabs.push(btn);
     }
+    syncRovingTablistState(rungTabs, (btn) => btn.dataset.rungId === active.id);
 
     const cells: Array<{ key: string; label: string; value: string; highlight?: boolean }> = [
       { key: 'km', label: 'Kilometers', value: `${formatSciValue(km)} km`, highlight: dominantUnit === 'km' },
@@ -1505,6 +1539,9 @@ export class ScaleLadderModal {
   private renderActiveRungDetail(): void {
     const rung = findNearestRung(this.targetLogPc);
     const isLight = store.get().theme === 'light';
+    const detailKey = `${rung.id}|${this.displayMode}|${isLight ? 'light' : 'dark'}|${Boolean(this.opts.onJumpScale)}`;
+    if (detailKey === this.lastDetailKey) return;
+    this.lastDetailKey = detailKey;
     const accent = isLight ? rung.accentLight : rung.accentDark;
     const isExplorer = this.displayMode === 'explorer';
 
@@ -1542,13 +1579,31 @@ export class ScaleLadderModal {
       .map((t) => `<span class="sl-chip">${escapeHtml(t)}</span>`)
       .join('');
 
-    const launchButtonsHtml = rung.launches
+    const workbenchScale = this.opts.onJumpScale ? RUNG_TO_WORKBENCH_SCALE[rung.id] : undefined;
+    const jumpScaleHtml = workbenchScale
+      ? `
+          <button
+            type="button"
+            class="sl-launch-btn"
+            data-jump-scale="${workbenchScale}"
+            data-cursor="pointer"
+          >
+            <span>Switch 3D Viewport to ${workbenchScale}</span>
+            <span class="sl-launch-badge mono">${workbenchScale}</span>
+            <span aria-hidden="true">→</span>
+          </button>
+        `
+      : '';
+
+    const launchButtonsHtml =
+      rung.launches
       .map(
         (btn) => `
           <button
             type="button"
             class="sl-launch-btn${btn.primary ? ' is-primary' : ''}"
             data-launch-action="${escapeHtml(btn.action)}"
+            data-cursor="pointer"
           >
             <span>${escapeHtml(btn.label)}</span>
             ${btn.badge ? `<span class="sl-launch-badge mono">${escapeHtml(btn.badge)}</span>` : ''}
@@ -1556,7 +1611,7 @@ export class ScaleLadderModal {
           </button>
         `,
       )
-      .join('');
+      .join('') + jumpScaleHtml;
 
     this.detailColEl.style.setProperty('--rung-accent', accent);
     this.detailColEl.innerHTML = `
@@ -1588,7 +1643,7 @@ export class ScaleLadderModal {
           <div class="sl-chips">${suiteChips}</div>
         </div>
         <div class="sl-chip-group">
-          <div class="sl-kicker">Flagship Telescopes &amp; Surveys</div>
+          <div class="sl-kicker">Telescopes &amp; Surveys</div>
           <div class="sl-chips">${telescopeChips}</div>
         </div>
       </div>
@@ -1602,8 +1657,21 @@ export class ScaleLadderModal {
 
   private startAnimationLoop(): void {
     this.stopAnimationLoop();
+    if (prefersReducedMotion()) {
+      this.currentLogPc = this.targetLogPc;
+      this.syncScrubberAndReadout();
+      this.drawViewport();
+      return;
+    }
     const tick = () => {
       if (!this.openFlag) return;
+      if (prefersReducedMotion()) {
+        this.rafId = null;
+        this.currentLogPc = this.targetLogPc;
+        this.syncScrubberAndReadout();
+        this.drawViewport();
+        return;
+      }
       this.animPhase += 0.018;
       const diff = this.targetLogPc - this.currentLogPc;
       if (Math.abs(diff) > 0.004) {

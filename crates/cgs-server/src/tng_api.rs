@@ -44,14 +44,21 @@ const TNG_API_KEY_HEADER: &str = "x-tng-api-key";
 
 static TNG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Smart minimal CGM gas-field cutout query string (default in Wave 53B).
-/// Requests only the 8 core hydro/chemistry fields needed for CGM/ICM ionization,
-/// temperature, and sightline spectroscopy — cutting TNG50-1 cutout sizes 3-5x
-/// and eliminating upstream `504 Gateway Timeout` failures.
-pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate";
+/// Smart minimal CGM gas-field cutout query string (default in Wave 53B). Carries native H I
+/// (`NeutralHydrogenAbundance`, #2104) and tracked element abundances (`GFM_Metals`, #1628) so default
+/// spectra use the snapshot's own H I and metals. Measured on the TNG50-1 snap 99 subhalo 488530
+/// `gas=all` cutout: 104 B per gas cell (64 B before `GFM_Metals`, +62.5%), about 2x smaller than
+/// `gas=all` (212 B per cell) and 2.8x smaller than the `full` field set on the same file (4.5x before).
+pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance,GFM_Metals";
 
-/// Extended MHD + multi-element chemistry gas cutout query string (`cgm_minimal` + `MagneticField,GFM_Metals`).
-pub const CUTOUT_QUERY_MHD_METALS: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,MagneticField,GFM_Metals";
+/// `cgm_minimal` retry for TNG mini snapshots (80 of 100 snapshots), which have neither `GFM_Metals`
+/// nor `NeutralHydrogenAbundance`: the API answers HTTP 400 "Invalid input." when either is requested
+/// (checked live on TNG100-3 snap 98, 2026-12-08). Spectra from these cutouts report the solar x Z and
+/// CLOUDY H I fallbacks (`abundance_source`, `hi_source`).
+pub const CUTOUT_QUERY_CGM_MINI_SNAPSHOT: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate";
+
+/// Extended MHD + multi-element chemistry gas cutout query string (`cgm_minimal` + `MagneticField`).
+pub const CUTOUT_QUERY_MHD_METALS: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,NeutralHydrogenAbundance,MagneticField,GFM_Metals";
 
 /// Standard IllustrisTNG physical cutout query string (Gas + Stars + BHs).
 pub const CUTOUT_QUERY_STANDARD: &str = "gas=Coordinates,Masses,Density,InternalEnergy,ElectronAbundance,GFM_Metallicity,Velocities,MagneticField,NeutralHydrogenAbundance,StarFormationRate&stars=Coordinates,Masses,Velocities,GFM_StellarPhotometrics,GFM_StellarFormationTime&bhs=Coordinates,Masses,BH_Mass,BH_Mdot";
@@ -1868,7 +1875,7 @@ pub fn validate_order_by(raw: Option<&str>) -> Result<String, String> {
 }
 
 /// Validate cutout `cutout_profile` / `fields_preset` and map it to the safe TNG query string.
-/// Defaults to `"cgm_minimal"` (8 core gas fields, 3-5x smaller cutouts to avoid upstream 504s).
+/// Defaults to `"cgm_minimal"` (10 gas fields including `NeutralHydrogenAbundance` and `GFM_Metals`, ~3x smaller than `full`).
 pub fn resolve_cutout_query(preset: Option<&str>) -> Result<(&'static str, &'static str), String> {
     let clean = preset
         .map(str::trim)
@@ -1961,6 +1968,9 @@ pub struct TngSubhaloMeta {
     pub has_dm: Option<bool>,
     #[serde(default)]
     pub sha256_short: Option<String>,
+    /// Query string the cached cutout was actually downloaded with (`None` for caches written before #1628).
+    #[serde(default)]
+    pub cutout_query: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2342,7 +2352,7 @@ impl UpstreamFailure {
         match self {
             UpstreamFailure::Network(_) => true,
             UpstreamFailure::UpstreamStatus(code, _) => {
-                matches!(code.as_u16(), 429 | 502 | 503 | 504)
+                matches!(code.as_u16(), 429 | 500 | 502 | 503 | 504)
             }
             UpstreamFailure::AuthError { status, hop, .. } => {
                 retry_hop_gt_zero_403 && *hop > 0 && *status == StatusCode::FORBIDDEN
@@ -2364,7 +2374,8 @@ impl UpstreamFailure {
             UpstreamFailure::Network(_) => "network",
             UpstreamFailure::UpstreamStatus(code, _) => match code.as_u16() {
                 400 => "invalid_cutout_query",
-                429 | 502 | 503 | 504 => "upstream_timeout",
+                429 => "rate_limited",
+                500 | 502 | 503 | 504 => "upstream_timeout",
                 _ => "upstream_error",
             },
         }
@@ -2386,8 +2397,8 @@ impl UpstreamFailure {
             }
             UpstreamFailure::UpstreamStatus(code, _) => match code.as_u16() {
                 400 => "Invalid or unavailable cutout field in query; switch to 'CGM Minimal' or 'Standard'.",
-                429 | 502 | 503 | 504 => {
-                    "Upstream EU mirror (data-eu.tng-project.org) timed out or is overloaded; switch to 'CGM Minimal' (~4x smaller cutout) and retry."
+                429 | 500 | 502 | 503 | 504 => {
+                    "Upstream EU mirror (data-eu.tng-project.org) timed out or is overloaded; switch to 'CGM Minimal' (~3x smaller than Full) and retry."
                 }
                 _ => "IllustrisTNG upstream service returned an unexpected status.",
             },
@@ -2405,7 +2416,7 @@ impl UpstreamFailure {
         };
         match self {
             UpstreamFailure::UpstreamStatus(code, msg)
-                if matches!(code.as_u16(), 429 | 502 | 503 | 504) =>
+                if matches!(code.as_u16(), 429 | 500 | 502 | 503 | 504) =>
             {
                 UpstreamFailure::UpstreamStatus(
                     code,
@@ -2463,9 +2474,24 @@ impl UpstreamFailure {
     }
 }
 
+/// Parse a numeric `Retry-After` response header (seconds), capped at 30 s.
+pub(crate) fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    const MAX_RETRY_AFTER_MS: u64 = 30_000;
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let secs: f64 = raw.parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let ms = (secs * 1000.0).round().clamp(0.0, MAX_RETRY_AFTER_MS as f64) as u64;
+    Some(Duration::from_millis(ms))
+}
+
 /// Read up to `MAX_ERROR_BODY_BYTES` from an upstream error response, parse JSON
 /// `{"detail": "..."}` (or plain-text snippet), and scrub any accidental secret.
-async fn read_upstream_error_detail(mut resp: reqwest::Response, api_key: Option<&str>) -> String {
+pub(crate) async fn read_upstream_error_detail(mut resp: reqwest::Response, api_key: Option<&str>) -> String {
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     while buf.len() < MAX_ERROR_BODY_BYTES {
         match resp.chunk().await {
@@ -2624,10 +2650,30 @@ async fn tng_get_following_redirects(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> Result<reqwest::Response, UpstreamFailure> {
-    let allowed_base = reqwest::Url::parse(base_url)
-        .map_err(|_| UpstreamFailure::Network("Invalid configured TNG API base URL".to_string()))?;
-    let mut current = reqwest::Url::parse(initial_url)
-        .map_err(|_| UpstreamFailure::Network("Failed to construct TNG API URL".to_string()))?;
+    tng_get_following_redirects_inner(client, initial_url, base_url, api_key, timeout)
+        .await
+        .map_err(|(fail, _)| fail)
+}
+
+async fn tng_get_following_redirects_inner(
+    client: &reqwest::Client,
+    initial_url: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Response, (UpstreamFailure, Option<Duration>)> {
+    let allowed_base = reqwest::Url::parse(base_url).map_err(|_| {
+        (
+            UpstreamFailure::Network("Invalid configured TNG API base URL".to_string()),
+            None,
+        )
+    })?;
+    let mut current = reqwest::Url::parse(initial_url).map_err(|_| {
+        (
+            UpstreamFailure::Network("Failed to construct TNG API URL".to_string()),
+            None,
+        )
+    })?;
 
     for hop in 0..=MAX_REDIRECT_HOPS {
         let host = current
@@ -2661,7 +2707,10 @@ async fn tng_get_following_redirects(
 
         let mut resp = send_request(send_key_first).await.map_err(|e| {
             let clean = redact_secret(&e.to_string(), api_key);
-            UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}"))
+            (
+                UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}")),
+                None,
+            )
         })?;
 
         let mut status = resp.status();
@@ -2681,7 +2730,10 @@ async fn tng_get_following_redirects(
                 drop(resp);
                 resp = send_request(false).await.map_err(|e| {
                     let clean = redact_secret(&e.to_string(), api_key);
-                    UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}"))
+                    (
+                        UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}")),
+                        None,
+                    )
                 })?;
                 status = resp.status();
                 let retry_succeeded = status.is_success() || status.is_redirection();
@@ -2703,7 +2755,10 @@ async fn tng_get_following_redirects(
                 drop(resp);
                 resp = send_request(true).await.map_err(|e| {
                     let clean = redact_secret(&e.to_string(), api_key);
-                    UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}"))
+                    (
+                        UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}")),
+                        None,
+                    )
                 })?;
                 status = resp.status();
                 let retry_succeeded = status.is_success() || status.is_redirection();
@@ -2723,13 +2778,19 @@ async fn tng_get_following_redirects(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             else {
-                return Err(UpstreamFailure::UpstreamStatus(
-                    StatusCode::BAD_GATEWAY,
-                    "Upstream redirect missing Location header".to_string(),
+                return Err((
+                    UpstreamFailure::UpstreamStatus(
+                        StatusCode::BAD_GATEWAY,
+                        "Upstream redirect missing Location header".to_string(),
+                    ),
+                    None,
                 ));
             };
             current = validate_redirect_target(&current, loc_hdr, &allowed_base).map_err(|msg| {
-                UpstreamFailure::UpstreamStatus(StatusCode::BAD_GATEWAY, msg)
+                (
+                    UpstreamFailure::UpstreamStatus(StatusCode::BAD_GATEWAY, msg),
+                    None,
+                )
             })?;
             continue;
         }
@@ -2751,13 +2812,16 @@ async fn tng_get_following_redirects(
             } else {
                 StatusCode::from_u16(status_u16).unwrap_or(StatusCode::UNAUTHORIZED)
             };
-            return Err(UpstreamFailure::AuthError {
-                status: axum_status,
-                message,
-                hop,
-                host,
-                detail,
-            });
+            return Err((
+                UpstreamFailure::AuthError {
+                    status: axum_status,
+                    message,
+                    hop,
+                    host,
+                    detail,
+                },
+                None,
+            ));
         }
 
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -2767,11 +2831,16 @@ async fn tng_get_following_redirects(
             } else {
                 format!("Subhalo or snapshot not found ({host}): {detail}")
             };
-            return Err(UpstreamFailure::NotFound(msg));
+            return Err((UpstreamFailure::NotFound(msg), None));
         }
 
         if !status.is_success() {
             let status_u16 = status.as_u16();
+            let retry_after = if matches!(status_u16, 429 | 503) {
+                parse_retry_after_header(resp.headers())
+            } else {
+                None
+            };
             let detail = read_upstream_error_detail(resp, api_key).await;
             let code = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
             let msg = if detail.is_empty() {
@@ -2779,15 +2848,18 @@ async fn tng_get_following_redirects(
             } else {
                 format!("IllustrisTNG API returned HTTP {status_u16} ({host}): {detail}")
             };
-            return Err(UpstreamFailure::UpstreamStatus(code, msg));
+            return Err((UpstreamFailure::UpstreamStatus(code, msg), retry_after));
         }
 
         return Ok(resp);
     }
 
-    Err(UpstreamFailure::UpstreamStatus(
-        StatusCode::BAD_GATEWAY,
-        "Too many upstream redirects from IllustrisTNG API".to_string(),
+    Err((
+        UpstreamFailure::UpstreamStatus(
+            StatusCode::BAD_GATEWAY,
+            "Too many upstream redirects from IllustrisTNG API".to_string(),
+        ),
+        None,
     ))
 }
 
@@ -2851,7 +2923,7 @@ pub fn classify_tng_http_status(
             retryable: true,
             user_message: "IllustrisTNG upstream service is temporarily unavailable (HTTP 503).",
             diagnostic_hint: if is_cutout {
-                "Retry shortly, switch to 'CGM Minimal' (~4x smaller cutout), or reopen a cached cutout from local SSD."
+                "Retry shortly, switch to 'CGM Minimal' (~3x smaller than Full), or reopen a cached cutout from local SSD."
             } else {
                 "IllustrisTNG Web API is temporarily overloaded or under maintenance; retry shortly."
             },
@@ -2862,7 +2934,7 @@ pub fn classify_tng_http_status(
             retryable: true,
             user_message: "IllustrisTNG upstream gateway timed out (HTTP 504).",
             diagnostic_hint: if is_cutout {
-                "Upstream EU mirror (data-eu.tng-project.org) timed out; switch to 'CGM Minimal' (~4x smaller cutout) and retry."
+                "Upstream EU mirror (data-eu.tng-project.org) timed out; switch to 'CGM Minimal' (~3x smaller than Full) and retry."
             } else {
                 "Upstream TNG API gateway timed out; narrow your search filters or retry shortly."
             },
@@ -2873,6 +2945,13 @@ pub fn classify_tng_http_status(
             retryable: true,
             user_message: "IllustrisTNG upstream returned HTTP 502 Bad Gateway.",
             diagnostic_hint: "Transient upstream gateway error; retry shortly.",
+        },
+        500 => TngHttpErrorClassification {
+            status: 500,
+            category: "internal_server_error",
+            retryable: true,
+            user_message: "IllustrisTNG upstream server encountered an internal error (HTTP 500).",
+            diagnostic_hint: "Transient upstream server error; automatic backoff retry will re-attempt or retry shortly.",
         },
         other => TngHttpErrorClassification {
             status: other,
@@ -2918,16 +2997,19 @@ async fn tng_get_with_retry(
 ) -> Result<reqwest::Response, UpstreamFailure> {
     let total_attempts = 1 + retry_delays_ms.len();
     for attempt in 0..total_attempts {
-        match tng_get_following_redirects(client, initial_url, base_url, api_key, timeout).await {
+        match tng_get_following_redirects_inner(client, initial_url, base_url, api_key, timeout)
+            .await
+        {
             Ok(resp) => return Ok(resp),
-            Err(fail) => {
+            Err((fail, retry_after)) => {
                 let next_delay_ms = retry_delays_ms.get(attempt).copied();
                 let Some(base_delay_ms) =
                     next_delay_ms.filter(|_| fail.is_transient_retryable(retry_hop_gt_zero_403))
                 else {
                     return Err(fail.with_exhausted_retry_context(attempt + 1, is_cutout));
                 };
-                let delay = backoff_duration_with_jitter(base_delay_ms);
+                let delay = backoff_duration_with_jitter(base_delay_ms)
+                    .max(retry_after.unwrap_or_default());
                 tracing::warn!(
                     attempt = attempt + 1,
                     total_attempts,
@@ -3079,6 +3161,7 @@ fn snap_to_approx_redshift(snap: u32) -> Option<f64> {
 pub struct Hdf5PartTypes {
     pub has_gas: bool,
     pub has_dm: bool,
+    pub has_lowres_dm: bool,
     pub has_stars: bool,
     pub has_bhs: bool,
 }
@@ -3149,13 +3232,22 @@ pub fn inspect_hdf5_part_types(path: &Path) -> Option<Hdf5PartTypes> {
                                     if file.read_exact(&mut seg).is_ok() {
                                         let has_gas = contains_bytes(&seg, b"PartType0\0");
                                         let has_dm = contains_bytes(&seg, b"PartType1\0");
+                                        let has_lowres_dm = contains_bytes(&seg, b"PartType2\0")
+                                            || contains_bytes(&seg, b"PartType3\0");
                                         let has_stars = contains_bytes(&seg, b"PartType4\0");
                                         let has_bhs = contains_bytes(&seg, b"PartType5\0");
                                         let has_header = contains_bytes(&seg, b"Header\0");
-                                        if has_header || has_gas || has_dm || has_stars || has_bhs {
+                                        if has_header
+                                            || has_gas
+                                            || has_dm
+                                            || has_lowres_dm
+                                            || has_stars
+                                            || has_bhs
+                                        {
                                             return Some(Hdf5PartTypes {
                                                 has_gas,
                                                 has_dm,
+                                                has_lowres_dm,
                                                 has_stars,
                                                 has_bhs,
                                             });
@@ -3194,12 +3286,15 @@ pub fn inspect_hdf5_part_types(path: &Path) -> Option<Hdf5PartTypes> {
 
     let has_gas = contains_bytes(&scan_buf, b"PartType0");
     let has_dm = contains_bytes(&scan_buf, b"PartType1");
+    let has_lowres_dm =
+        contains_bytes(&scan_buf, b"PartType2") || contains_bytes(&scan_buf, b"PartType3");
     let has_stars = contains_bytes(&scan_buf, b"PartType4");
     let has_bhs = contains_bytes(&scan_buf, b"PartType5");
-    if has_gas || has_dm || has_stars || has_bhs {
+    if has_gas || has_dm || has_lowres_dm || has_stars || has_bhs {
         Some(Hdf5PartTypes {
             has_gas,
             has_dm,
+            has_lowres_dm,
             has_stars,
             has_bhs,
         })
@@ -3214,17 +3309,14 @@ pub fn inspect_hdf5_part_types(path: &Path) -> Option<Hdf5PartTypes> {
 /// - `fallback`: `gas=Coordinates,Masses,Density,InternalEnergy,Velocities` (+ basic stars) —
 ///   omits `ElectronAbundance`, `GFM_Metallicity`, `StarFormationRate`, `MagneticField`,
 ///   `NeutralHydrogenAbundance`, `GFM_Metals`, and `bhs`; never satisfies any named preset.
-/// - `cgm_minimal`: 8 core hydro/chemistry gas fields.
-/// - `gas_only`: `cgm_minimal` + `MagneticField`, `NeutralHydrogenAbundance`.
-/// - `mhd_metals`: `cgm_minimal` + `MagneticField`, `GFM_Metals` (lacks `NeutralHydrogenAbundance`).
+/// - `cgm_minimal`: 10 hydro/chemistry gas fields (including `NeutralHydrogenAbundance` and `GFM_Metals`).
+/// - `gas_only`: 9 `cgm_minimal` fields without `GFM_Metals`, + `MagneticField`.
+/// - `mhd_metals`: `cgm_minimal` + `MagneticField` (legacy cached `mhd_metals` cutouts lacked `NeutralHydrogenAbundance`, so `mhd_metals` conservatively does not satisfy `gas_only`).
 /// - `standard`: `gas_only` + stars + BHs (lacks `GFM_Metals`).
 /// - `full`: `gas=all`, `stars=all`, `bhs=all`, `dm=Coordinates,Velocities`.
 fn hydro_preset_satisfies(cached_preset: &str, requested_preset: &str) -> bool {
     match requested_preset {
-        "cgm_minimal" => matches!(
-            cached_preset,
-            "cgm_minimal" | "mhd_metals" | "gas_only" | "standard" | "full"
-        ),
+        "cgm_minimal" => matches!(cached_preset, "cgm_minimal" | "mhd_metals" | "full"),
         "gas_only" => matches!(cached_preset, "gas_only" | "standard" | "full"),
         "mhd_metals" => matches!(cached_preset, "mhd_metals" | "full"),
         "standard" => matches!(cached_preset, "standard" | "full"),
@@ -3275,6 +3367,10 @@ pub fn cache_satisfies_preset(
         if !hydro_preset_satisfies(cached, requested_preset) {
             return false;
         }
+        // `cgm_minimal` caches written before #1628 (no recorded query) lack `GFM_Metals`.
+        if cached == "cgm_minimal" && meta.is_some_and(|m| m.cutout_query.is_none()) {
+            return false;
+        }
         if matches!(requested_preset, "standard" | "full")
             && !subhalo_has_zero_stars
             && cached_has_stars == Some(false)
@@ -3286,9 +3382,9 @@ pub fn cache_satisfies_preset(
 
     // Legacy cache entries without `fields_preset` recorded in `meta.json`.
     match requested_preset {
-        "cgm_minimal" | "gas_only" => true,
+        "gas_only" => true,
         // Legacy `gas_only`/`standard` cutouts lacked `GFM_Metals`; only `full` (`has_dm`) had `gas=all`.
-        "mhd_metals" => cached_has_dm == Some(true),
+        "cgm_minimal" | "mhd_metals" => cached_has_dm == Some(true),
         "standard" => !(!subhalo_has_zero_stars && cached_has_stars == Some(false)),
         "full" => {
             if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
@@ -3359,6 +3455,7 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
             has_bhs: None,
             has_dm: None,
             sha256_short: None,
+            cutout_query: None,
         };
     };
 
@@ -3410,6 +3507,7 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
         has_bhs: None,
         has_dm: None,
         sha256_short: None,
+        cutout_query: None,
     }
 }
 
@@ -4504,7 +4602,7 @@ async fn fetch_single_cutout_inner(
     let client = &state.tng_api.http_client;
 
     let meta_url = format!("{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/", sim_info.name);
-    let mut meta_succeeded = false;
+    let meta_succeeded = true;
     let mut meta = match tng_get_with_retry(
         client,
         &meta_url,
@@ -4518,7 +4616,6 @@ async fn fetch_single_cutout_inner(
     .await
     {
         Ok(r) => {
-            meta_succeeded = true;
             match crate::bounded_http::read_bounded_bytes(r, state.tng_api.max_metadata_bytes).await
             {
                 Ok(b) => serde_json::from_slice::<Value>(&b)
@@ -4540,11 +4637,9 @@ async fn fetch_single_cutout_inner(
                 }
             }
         }
-        Err(fail @ UpstreamFailure::AuthError { .. })
-        | Err(fail @ UpstreamFailure::NotFound(_)) => {
+        Err(fail) => {
             return Err(CutoutFetchFailure::from_upstream(fail));
         }
-        Err(_) => parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null),
     };
 
     let effective_query = build_effective_cutout_query(sim_info, preset_name, &meta);
@@ -4554,6 +4649,7 @@ async fn fetch_single_cutout_inner(
     );
 
     let mut used_fallback = false;
+    let mut used_query = effective_query.clone();
     let resp = match tng_get_with_retry(
         client,
         &cutout_url,
@@ -4567,6 +4663,37 @@ async fn fetch_single_cutout_inner(
     .await
     {
         Ok(r) => r,
+        Err(ref fail)
+            if !sim_info.is_dark
+                && preset_name == "cgm_minimal"
+                && fail.is_retryable_cutout_field_error() =>
+        {
+            tracing::warn!(
+                sim = sim_info.name,
+                snap,
+                subhalo_id,
+                status = fail.status_code(),
+                "cgm_minimal fields unavailable (mini snapshot); retrying without GFM_Metals/NeutralHydrogenAbundance"
+            );
+            let mini_url = format!(
+                "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/cutout.hdf5?{CUTOUT_QUERY_CGM_MINI_SNAPSHOT}",
+                sim_info.name
+            );
+            let r = tng_get_with_retry(
+                client,
+                &mini_url,
+                base,
+                api_key,
+                state.tng_api.download_timeout,
+                retry_delays,
+                meta_succeeded,
+                true,
+            )
+            .await
+            .map_err(CutoutFetchFailure::from_upstream)?;
+            used_query = CUTOUT_QUERY_CGM_MINI_SNAPSHOT.to_string();
+            r
+        }
         Err(ref fail)
             if !sim_info.is_dark
                 && matches!(preset_name, "standard" | "mhd_metals")
@@ -4600,6 +4727,7 @@ async fn fetch_single_cutout_inner(
             {
                 Ok(r) => {
                     used_fallback = true;
+                    used_query = fallback_query;
                     r
                 }
                 Err(UpstreamFailure::AuthError {
@@ -4612,7 +4740,7 @@ async fn fetch_single_cutout_inner(
                         status: StatusCode::BAD_GATEWAY,
                         message: format_cutout_worker_forbidden_error(&host, &detail),
                         category: "cutout_worker_forbidden",
-                        hint: "Switch cutout profile to 'CGM Minimal' (~4x smaller) or retry shortly.",
+                        hint: "Switch cutout profile to 'CGM Minimal' (~3x smaller than Full) or retry shortly.",
                     });
                 }
                 Err(fallback_fail) => return Err(CutoutFetchFailure::from_upstream(fallback_fail)),
@@ -4628,7 +4756,7 @@ async fn fetch_single_cutout_inner(
                 status: StatusCode::BAD_GATEWAY,
                 message: format_cutout_worker_forbidden_error(&host, &detail),
                 category: "cutout_worker_forbidden",
-                hint: "Switch cutout profile to 'CGM Minimal' (~4x smaller) or retry shortly.",
+                hint: "Switch cutout profile to 'CGM Minimal' (~3x smaller than Full) or retry shortly.",
             });
         }
         Err(fail) => return Err(CutoutFetchFailure::from_upstream(fail)),
@@ -4660,6 +4788,7 @@ async fn fetch_single_cutout_inner(
         preset_name
     };
     meta.fields_preset = Some(persisted_preset.to_string());
+    meta.cutout_query = Some(used_query);
     meta.sha256_short = sha256_short;
     if let Some(pt) = hdf5_pt {
         meta.has_stars = Some(pt.has_stars);
@@ -4938,7 +5067,9 @@ pub async fn tng_batch_fetch_handler(
     let mut failed = 0usize;
     let mut total_bytes = 0u64;
 
-    for subhalo_id in unique_ids {
+    let mut idx = 0usize;
+    while idx < unique_ids.len() {
+        let subhalo_id = unique_ids[idx];
         let item_t0 = Instant::now();
         match fetch_single_cutout_inner(
             &state,
@@ -4975,6 +5106,9 @@ pub async fn tng_batch_fetch_handler(
                 });
             }
             Err(err) => {
+                let abort_category = matches!(err.category, "rate_limited" | "auth");
+                let abort_cat = err.category;
+                let abort_msg = err.message.clone();
                 failed += 1;
                 items.push(TngBatchItemResult {
                     subhalo_id,
@@ -4986,10 +5120,38 @@ pub async fn tng_batch_fetch_handler(
                     sha256_short: None,
                     elapsed_ms: item_t0.elapsed().as_secs_f64() * 1000.0,
                     error: Some(err.message),
-                    error_category: Some(err.category.to_string()),
+                    error_category: Some(abort_cat.to_string()),
                 });
+                if abort_category {
+                    tracing::warn!(
+                        sim = sim_info.name,
+                        snap,
+                        category = abort_cat,
+                        remaining = unique_ids.len() - idx - 1,
+                        "Aborting remaining batch cutout fetches after upstream rate-limit/auth failure"
+                    );
+                    for skipped_id in &unique_ids[idx + 1..] {
+                        failed += 1;
+                        items.push(TngBatchItemResult {
+                            subhalo_id: *skipped_id,
+                            status: "error".to_string(),
+                            cached: false,
+                            bytes: 0,
+                            fields_preset: preset_name.to_string(),
+                            cutout_path: None,
+                            sha256_short: None,
+                            elapsed_ms: 0.0,
+                            error: Some(format!(
+                                "Skipped remaining batch fetch after {abort_cat}: {abort_msg}"
+                            )),
+                            error_category: Some(abort_cat.to_string()),
+                        });
+                    }
+                    break;
+                }
             }
         }
+        idx += 1;
     }
 
     (
@@ -5614,6 +5776,7 @@ mod tests {
             .is_file());
 
         // 5. Repeat POST /api/tng/fetch-cutout WITHOUT any API key -> instant SSD cache hit!
+        // (same preset: since #1628 a cached `standard` no longer satisfies the default, which needs GFM_Metals)
         let resp = router
             .clone()
             .oneshot(
@@ -5625,7 +5788,8 @@ mod tests {
                         serde_json::json!({
                             "sim": "TNG50-1",
                             "snap": 99,
-                            "subhalo_id": 488530
+                            "subhalo_id": 488530,
+                            "fields_preset": "standard"
                         })
                         .to_string(),
                     ))
@@ -6866,14 +7030,22 @@ mod tests {
         assert!(def_q.contains("ElectronAbundance"));
         assert!(def_q.contains("GFM_Metallicity"));
         assert!(def_q.contains("StarFormationRate"));
+        assert!(def_q.contains("NeutralHydrogenAbundance"));
+        assert!(def_q.contains("GFM_Metals"));
         assert!(!def_q.contains("MagneticField"));
-        assert!(!def_q.contains("GFM_Metals"));
 
-        // mhd_metals adds MagneticField & GFM_Metals
+        // Mini-snapshot retry drops exactly the two full-snapshot-only fields
+        assert_eq!(
+            CUTOUT_QUERY_CGM_MINIMAL,
+            format!("{CUTOUT_QUERY_CGM_MINI_SNAPSHOT},NeutralHydrogenAbundance,GFM_Metals")
+        );
+
+        // mhd_metals adds MagneticField
         let (mhd_name, mhd_q) = resolve_cutout_query(Some("mhd_metals")).unwrap();
         assert_eq!(mhd_name, "mhd_metals");
         assert!(mhd_q.contains("MagneticField"));
         assert!(mhd_q.contains("GFM_Metals"));
+        assert!(mhd_q.contains("NeutralHydrogenAbundance"));
 
         let eff_min = build_effective_cutout_query(sim_info, "cgm_minimal", &meta);
         let eff_mhd = build_effective_cutout_query(sim_info, "mhd_metals", &meta);
@@ -6931,7 +7103,7 @@ mod tests {
                         return (StatusCode::FORBIDDEN, "hop0 requires key").into_response();
                     }
                     assert!(
-                        q.get("gas").is_some_and(|g| g.contains("ElectronAbundance") && !g.contains("MagneticField")),
+                        q.get("gas").is_some_and(|g| g.contains("ElectronAbundance") && g.contains("GFM_Metals") && !g.contains("MagneticField")),
                         "Expected cgm_minimal gas fields in cutout query, got: {q:?}"
                     );
                     // Redirect WITHOUT any `?token=` query parameter!
@@ -7168,6 +7340,9 @@ mod tests {
             m.len_stars = len_stars;
             m.has_stars = has_stars;
             m.has_dm = has_dm;
+            m.cutout_query = preset
+                .and_then(|p| resolve_cutout_query(Some(p)).ok())
+                .map(|(_, q)| q.to_string());
             m
         };
 
@@ -7177,9 +7352,9 @@ mod tests {
             //                 cgm_min, gas_only, mhd_met, standard, full
             ("fallback",      [false,   false,    false,   false,    false]),
             ("cgm_minimal",   [true,    false,    false,   false,    false]),
-            ("gas_only",      [true,    true,     false,   false,    false]),
+            ("gas_only",      [false,   true,     false,   false,    false]),
             ("mhd_metals",    [true,    false,    true,    false,    false]),
-            ("standard",      [true,    true,     false,   true,     false]),
+            ("standard",      [false,   true,     false,   true,     false]),
             ("full",          [true,    true,     true,    true,     true]),
         ];
 
@@ -7202,9 +7377,22 @@ mod tests {
         let std_zero_stars = make_meta(Some("standard"), Some(0), Some(false), Some(false));
         assert!(cache_satisfies_preset(hydro, "standard", Some(&std_zero_stars), None));
 
+        // `cgm_minimal` caches from before #1628 (no recorded query) lack GFM_Metals; a mini-snapshot retry does not
+        let mut stale_min = make_meta(Some("cgm_minimal"), Some(500), Some(false), Some(false));
+        stale_min.cutout_query = None;
+        assert!(
+            !cache_satisfies_preset(hydro, "cgm_minimal", Some(&stale_min), None),
+            "Pre-#1628 cgm_minimal cache without GFM_Metals must not satisfy the new default"
+        );
+        stale_min.cutout_query = Some(CUTOUT_QUERY_CGM_MINI_SNAPSHOT.to_string());
+        assert!(cache_satisfies_preset(hydro, "cgm_minimal", Some(&stale_min), None));
+
         // Legacy entries with fields_preset == None
         let legacy_no_dm = make_meta(None, Some(100), Some(true), Some(false));
-        assert!(cache_satisfies_preset(hydro, "cgm_minimal", Some(&legacy_no_dm), None));
+        assert!(
+            !cache_satisfies_preset(hydro, "cgm_minimal", Some(&legacy_no_dm), None),
+            "Legacy non-full cache without GFM_Metals must not satisfy cgm_minimal"
+        );
         assert!(cache_satisfies_preset(hydro, "gas_only", Some(&legacy_no_dm), None));
         assert!(
             !cache_satisfies_preset(hydro, "mhd_metals", Some(&legacy_no_dm), None),
@@ -7214,6 +7402,7 @@ mod tests {
         assert!(!cache_satisfies_preset(hydro, "full", Some(&legacy_no_dm), None));
 
         let legacy_full = make_meta(None, Some(100), Some(true), Some(true));
+        assert!(cache_satisfies_preset(hydro, "cgm_minimal", Some(&legacy_full), None));
         assert!(cache_satisfies_preset(hydro, "mhd_metals", Some(&legacy_full), None));
         assert!(cache_satisfies_preset(hydro, "full", Some(&legacy_full), None));
 
@@ -7385,7 +7574,7 @@ mod tests {
         assert_eq!(r2.meta.fields_preset.as_deref(), Some("cgm_minimal"));
         assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 2);
 
-        // 3. Cached cgm_minimal MUST NOT satisfy gas_only (missing MagneticField, NeutralHydrogenAbundance)
+        // 3. Cached cgm_minimal MUST NOT satisfy gas_only (missing MagneticField)
         let r3 = fetch("TNG50-1", "gas_only").await;
         assert!(!r3.cached, "cgm_minimal cutout must NOT satisfy gas_only");
         assert_eq!(r3.meta.fields_preset.as_deref(), Some("gas_only"));
@@ -7434,6 +7623,93 @@ mod tests {
         let d4 = fetch("TNG50-1-Dark", "full").await;
         assert!(d4.cached);
         assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 8);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn cgm_minimal_retries_without_full_snapshot_fields_on_mini_snapshot_400() {
+        let valid_key = "issue1628_mini_snapshot_key";
+        let queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let q_clone = Arc::clone(&queries);
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(|| async {
+                    Json(serde_json::json!({"id": 7, "len_gas": 100, "len_stars": 10, "len_bhs": 0}))
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let seen = Arc::clone(&q_clone);
+                    async move {
+                        let gas = q.get("gas").cloned().unwrap_or_default();
+                        seen.lock().unwrap().push(gas.clone());
+                        // Live TNG answer for full-snapshot-only fields at a mini snapshot
+                        if gas.contains("GFM_Metals") || gas.contains("NeutralHydrogenAbundance") {
+                            return (StatusCode::BAD_REQUEST, Json(serde_json::json!(["Invalid input."])))
+                                .into_response();
+                        }
+                        let mut payload = b"\x89HDF\r\n\x1a\n\x02________Header__PartType0__".to_vec();
+                        payload.resize(128, b'_');
+                        (StatusCode::OK, payload).into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+        let cache_dir = temp_test_dir("issue1628-mini-snapshot");
+        let app = crate::build_router(AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        ));
+        let fetch = || {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/tng/fetch-cutout")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({"sim": "TNG50-1", "snap": 98, "subhalo_id": 7}).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_slice::<TngFetchCutoutResponse>(
+                    &resp.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+
+        let r1 = fetch().await;
+        assert!(!r1.cached);
+        assert_eq!(r1.fields_preset, "cgm_minimal");
+        assert_eq!(r1.meta.cutout_query.as_deref(), Some(CUTOUT_QUERY_CGM_MINI_SNAPSHOT));
+        {
+            let seen = queries.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one rejected default request, one mini-snapshot retry: {seen:?}");
+            assert_eq!(format!("gas={}", seen[0]), CUTOUT_QUERY_CGM_MINIMAL);
+            assert_eq!(format!("gas={}", seen[1]), CUTOUT_QUERY_CGM_MINI_SNAPSHOT);
+        }
+
+        // The mini-snapshot cutout is the most this snapshot offers, so it is a cache hit
+        let r2 = fetch().await;
+        assert!(r2.cached);
+        assert_eq!(queries.lock().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
@@ -7998,5 +8274,221 @@ mod tests {
         let err = build_search_query_pairs(&search_req(vec![f("bhmass", Some(8.0), None)]))
             .expect_err("bhmass is not a TNG API field");
         assert!(err.contains("mass_bhs"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tng_429_retry_after_500_retry_meta_failure_and_batch_429_bailout() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sub100_meta_hits = Arc::new(AtomicUsize::new(0));
+        let sub101_meta_hits = Arc::new(AtomicUsize::new(0));
+        let sub200_meta_hits = Arc::new(AtomicUsize::new(0));
+        let sub201_meta_hits = Arc::new(AtomicUsize::new(0));
+        let sub300_meta_hits = Arc::new(AtomicUsize::new(0));
+        let sub300_cutout_hits = Arc::new(AtomicUsize::new(0));
+
+        let m100 = Arc::clone(&sub100_meta_hits);
+        let m101 = Arc::clone(&sub101_meta_hits);
+        let m200 = Arc::clone(&sub200_meta_hits);
+        let m201 = Arc::clone(&sub201_meta_hits);
+        let m300 = Arc::clone(&sub300_meta_hits);
+        let c300 = Arc::clone(&sub300_cutout_hits);
+
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(move |AxumPath((_sim, _snap, id)): AxumPath<(String, u32, u64)>| {
+                    let m100 = Arc::clone(&m100);
+                    let m101 = Arc::clone(&m101);
+                    let m200 = Arc::clone(&m200);
+                    let m201 = Arc::clone(&m201);
+                    let m300 = Arc::clone(&m300);
+                    async move {
+                        match id {
+                            100 => {
+                                let n = m100.fetch_add(1, AtomicOrdering::SeqCst);
+                                if n == 0 {
+                                    return (
+                                        StatusCode::TOO_MANY_REQUESTS,
+                                        [(header::RETRY_AFTER, "0.02")],
+                                        Json(serde_json::json!({"detail": "rate limit hit"})),
+                                    )
+                                        .into_response();
+                                }
+                            }
+                            101 => {
+                                let n = m101.fetch_add(1, AtomicOrdering::SeqCst);
+                                if n == 0 {
+                                    return (
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "transient 500",
+                                    )
+                                        .into_response();
+                                }
+                            }
+                            200 => {
+                                m200.fetch_add(1, AtomicOrdering::SeqCst);
+                                return (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    [(header::RETRY_AFTER, "0")],
+                                    "still rate limited",
+                                )
+                                    .into_response();
+                            }
+                            201 => {
+                                m201.fetch_add(1, AtomicOrdering::SeqCst);
+                            }
+                            300 => {
+                                m300.fetch_add(1, AtomicOrdering::SeqCst);
+                                return (StatusCode::SERVICE_UNAVAILABLE, "meta unavailable")
+                                    .into_response();
+                            }
+                            _ => {}
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "len_gas": 500,
+                                "len_stars": 100,
+                                "len_bhs": 0
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(move |AxumPath((_sim, _snap, id)): AxumPath<(String, u32, u64)>| {
+                    let c300 = Arc::clone(&c300);
+                    async move {
+                        if id == 300 {
+                            c300.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                        let mut payload = b"\x89HDF\r\n\x1a\n\x02________Header__PartType0__".to_vec();
+                        payload.resize(96, b'_');
+                        (StatusCode::OK, payload).into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("r19-tng-429-500-retry");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some("test-key-r19".to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        // 1. Subhalo 100 recovers from 429 (with Retry-After) and subhalo 101 recovers from 500
+        let t0 = Instant::now();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/batch-fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_ids": [100, 101],
+                            "cutout_profile": "cgm_minimal"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(15),
+            "Retry-After: 0.02 should delay at least ~20ms beyond 1ms backoff"
+        );
+        let batch: TngBatchFetchResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(batch.succeeded, 2);
+        assert_eq!(sub100_meta_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(sub101_meta_hits.load(AtomicOrdering::SeqCst), 2);
+
+        // 2. Persistent 429 on subhalo 200 aborts batch early without hitting subhalo 201
+        let resp_429 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/batch-fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_ids": [200, 201],
+                            "cutout_profile": "cgm_minimal"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_429.status(), StatusCode::OK);
+        let batch_429: TngBatchFetchResponse =
+            serde_json::from_slice(&resp_429.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(batch_429.total, 2);
+        assert_eq!(batch_429.failed, 2);
+        assert_eq!(batch_429.items[0].error_category.as_deref(), Some("rate_limited"));
+        assert_eq!(batch_429.items[1].error_category.as_deref(), Some("rate_limited"));
+        assert_eq!(sub201_meta_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // 3. Transient meta_url 503 failure does NOT silently proceed to cutout_url
+        let resp_meta_fail = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_id": 300,
+                            "cutout_profile": "standard"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_meta_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(sub300_meta_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(sub300_cutout_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // 4. inspect_hdf5_part_types detects PartType2 low-resolution DM
+        let pt2_path = cache_dir.join("zoom_pt2.hdf5");
+        let mut pt2_bytes = b"\x89HDF\r\n\x1a\n\x02________________Header__PartType0__PartType2__".to_vec();
+        pt2_bytes.resize(128, b'_');
+        std::fs::write(&pt2_path, pt2_bytes).unwrap();
+        let pt = inspect_hdf5_part_types(&pt2_path).unwrap();
+        assert!(pt.has_gas);
+        assert!(pt.has_lowres_dm);
+        assert!(!pt.has_dm);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

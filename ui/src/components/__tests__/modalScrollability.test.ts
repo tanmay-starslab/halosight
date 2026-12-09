@@ -39,7 +39,7 @@ describe('Global modal scrollability rules', () => {
     const simRuleMatch = globalSection.match(/\.modal-backdrop\s*>\s*\.sim-modal-card\s*\{([^}]*)\}/);
     assert.ok(simRuleMatch, 'Expected explicit .modal-backdrop > .sim-modal-card scroll rule');
     const body = simRuleMatch[1];
-    assert.match(body, /max-height:\s*calc\(100vh - 32px\)\s*!important;/);
+    assert.match(body, /max-height:\s*calc\(var\(--vh, 100vh\) - 32px\)\s*!important;/);
     assert.match(body, /overflow-y:\s*auto;/);
     assert.doesNotMatch(body, /(^|[;\s])overflow:\s*hidden\b/);
   });

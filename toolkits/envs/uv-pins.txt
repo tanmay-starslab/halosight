@@ -1,0 +1,12 @@
+# uv release the managed environments use when uv is missing (fetched into <root>/tools/uv/<version>/).
+# First line: version. Then one `<sha256>  <asset>` line per platform (sha256sum format), copied from
+# the release's own `<asset>.sha256` files: https://github.com/astral-sh/uv/releases/tag/<version>
+# Bump version and every hash together; scripts/fetch_uv.sh, the Dockerfile, the Apptainer image and
+# the desktop release all read this file.
+0.12.19
+db7278c9f57981338fddff1fb250e11964bc0a4fafcb9eed8303fdb117dc067b  uv-x86_64-unknown-linux-musl.tar.gz
+ad8d8448a2ff642ba62c2f684d7dd22a03f8eb3fc9918c2c3e8ec975f4ed6710  uv-aarch64-unknown-linux-musl.tar.gz
+cb5fa57bafe68fc0fb94b17f06bee0b0b9a7feb94ccbd110445afa0696e39273  uv-x86_64-apple-darwin.tar.gz
+a9a8df1eedeb192f2e47e40e2faabfb387db4b850209118786d42f89dde3e0ba  uv-aarch64-apple-darwin.tar.gz
+6dbb02d79e419522f1c500f0adb1cddcff0cda7d59b0d66ea7f5e3b4a1b2f5f0  uv-x86_64-pc-windows-msvc.zip
+115b54cb823bc48260670f5782001add6067ac8d98d18c8263a833704e287de9  uv-aarch64-pc-windows-msvc.zip

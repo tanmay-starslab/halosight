@@ -43,19 +43,23 @@ import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, 
 import {TEMET_KEYS, isTemetKey, temetList, temetFieldMeta, computeTemetCube} from "./temet.js";
 import {CLOUDY_LINES, CLOUDY_DEFAULT_LINE, CLOUDY_EPS_MIN, CLOUDY_EPS_MAX, CLOUDY_EPS_REF,
   isCloudyLine, cloudyLineMeta, cloudySbOffset, loadCloudyLut, computeCloudyEmissivityCube} from "./cloudy_emissivity.js";
-import {makeMaterial, applyEmissionMode, macroMax, packMacro} from "./raymarch.js";
+import {makeMaterial, applyEmissionMode, macroMax, packMacro, lodWindow, strictPatch} from "./raymarch.js";
 import {planDetail, bricksFromMeta, makeLru, needsRebuild} from "./hybrid_zoom.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js";
 import {LOD_STAGE_INSTANT_PRIOR, generateInstantHaloPrior, formatLodStatusDescriptor, lodProgressState,
   createLodQueue} from "../../shared/js/progressive_lod.js";
-import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
+import {MOVING_LADDER, pickMovingRung, createMovingGovernor,
+  createAdaptiveQualityController} from "../../shared/js/adaptiveQuality.js";
+import {preset as tfPreset, encodeTF, decodeTF, sanitizeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
-import {initTips} from "./tips.js";
+import {installUnifiedTooltip} from "./unifiedTooltip.js";
 import {sfx} from "./uisound.js";
+import {buildExportCube} from "./renderStudioCompat.js";
 
 export {VOL_KEYS, decodeU8, gunzipIfNeeded, speciesList, velocityList, TEMET_KEYS, temetList, computeTemetCube,
   CLOUDY_LINES, cloudyLineMeta, cloudySbOffset, computeCloudyEmissivityCube,
-  initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume};
+  initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume,
+  MOVING_LADDER, pickMovingRung, createMovingGovernor};
 
 /* ---- ux4 pivot: the orbit centre (OrbitControls target), scene kpc. Default the galaxy centre; the user moves it by
    double-clicking the stage (densest sample of the current field along the ray), to the selected sightline (closest
@@ -65,21 +69,23 @@ export const PIVOT = {eps: 0.5, max: 400};               // off-centre beyond ep
 const r1 = x => { const v = Math.round(x * 10) / 10; return Object.is(v, -0) ? 0 : v; };
 export const offCentre = p => !!p && Math.hypot(p[0], p[1], p[2]) > PIVOT.eps;
 /* "x,y,z" (kpc) -> [x, y, z] clamped to ±PIVOT.max, or null (absent, malformed, or at the centre) */
-export function parsePivot(s) {
+export function parsePivot(s, maxPivot = PIVOT.max) {
+  const lim = Number.isFinite(maxPivot) && maxPivot > 0 ? maxPivot : PIVOT.max;
   const t = String(s ?? "").split(",").map(x => x.trim());
   if (t.length !== 3 || t.some(x => x === "")) return null;
   const p = t.map(Number); if (!p.every(Number.isFinite)) return null;
-  const q = p.map(x => r1(Math.max(-PIVOT.max, Math.min(PIVOT.max, x)))); return offCentre(q) ? q : null;
+  const q = p.map(x => r1(Math.max(-lim, Math.min(lim, x)))); return offCentre(q) ? q : null;
 }
 /* [x, y, z] -> "x,y,z" to 0.1 kpc; "" at the centre */
 export const formatPivot = p => (offCentre(p) ? p.map(r1).join(",") : "");
 const r2 = x => { const v = Math.round(x * 100) / 100; return Object.is(v, -0) ? 0 : v; };
 /* "px,py,pz,ux,uy,uz" -> {p: [px, py, pz], u: [ux, uy, uz]} or null */
-export function parseCam(s) {
+export function parseCam(s, maxCoord = 5600) {
+  const lim = Number.isFinite(maxCoord) && maxCoord > 0 ? maxCoord : 5600;
   const t = String(s ?? "").split(",").map(x => x.trim());
   if (t.length !== 6 || t.some(x => x === "")) return null;
   const v = t.map(Number); if (!v.every(Number.isFinite)) return null;
-  const p = v.slice(0, 3).map(x => Math.max(-5600, Math.min(5600, x))), u = v.slice(3, 6);
+  const p = v.slice(0, 3).map(x => Math.max(-lim, Math.min(lim, x))), u = v.slice(3, 6);
   const uLen = Math.hypot(u[0], u[1], u[2]); if (uLen < 1e-6) return null;
   return {p: p.map(r2), u: u.map(x => r2(x / uLen))};
 }
@@ -121,41 +127,7 @@ export function pickAlongRay(o, d, cubes, qmin = 1) {
   return best;
 }
 
-/* ---- moving-frame FPS & quality governor: 5-rung ladder from 60 fps crisp down to 24 fps smooth on constrained GPUs ----
-   Each rung sets {scale (fraction of PR), spv (ray samples per voxel), exact (1 = 8-fetch linear trilinear, 0 = 1-fetch
-   hardware trilinear), shade (multiplier on 2D TF gradient / headlight shading while moving)}. 4 consecutive slow frames
-   (> targetMs * 1.15) step down one rung; 40 consecutive fast frames (< targetMs * 0.72) step up one rung. */
-export const MOVING_LADDER = Object.freeze([
-  {name: "24fps-lite",   fps: 24, scale: 0.50, spv: 0.50, exact: 0, shade: 0},
-  {name: "30fps-fast",   fps: 30, scale: 0.65, spv: 0.65, exact: 0, shade: 0},
-  {name: "30fps-balanced", fps: 30, scale: 0.75, spv: 0.80, exact: 0, shade: 0.5},
-  {name: "60fps-fast",   fps: 60, scale: 0.85, spv: 1.00, exact: 0, shade: 1},
-  {name: "60fps-crisp",  fps: 60, scale: 1.00, spv: 1.00, exact: 1, shade: 1},
-]);
-export function pickMovingRung(ms, {lowTier = false, fs = false} = {}) {
-  if (lowTier) return 0;
-  const k = fs ? 1.35 : 1, t = Number.isFinite(ms) && ms > 0 ? ms * k : 18;
-  return t <= 7 ? 4 : t <= 14 ? 3 : t <= 22 ? 2 : t <= 33 ? 1 : 0;
-}
-export function createMovingGovernor({ladder = MOVING_LADDER, start = 3, targetMs = 16.7, slowN = 4, fastN = 40, slowF = 1.15, fastF = 0.72, min = 0, max = ladder.length - 1} = {}) {
-  let i = Math.max(min, Math.min(max, start)), slow = 0, fast = 0, drops = 0, raises = 0, ema = targetMs;
-  return {
-    push(dtMs) {
-      if (!(dtMs > 0) || dtMs > 250) return ladder[i];
-      ema = ema ? 0.85 * ema + 0.15 * dtMs : dtMs;
-      const goal = Math.max(targetMs, 1000 / (ladder[i].fps || 60));
-      if (dtMs > goal * slowF) { slow++; fast = 0; }
-      else if (dtMs < targetMs * fastF) { fast++; slow = 0; }
-      else { slow = 0; fast = 0; }
-      if (slow >= slowN && i > min) { i--; slow = fast = 0; drops++; }
-      else if (fast >= fastN && i < max) { i++; slow = fast = 0; raises++; }
-      return ladder[i];
-    },
-    get rung() { return ladder[i]; }, get index() { return i; },
-    reset(k = start) { i = Math.max(min, Math.min(max, k)); slow = fast = 0; },
-    state: () => ({...ladder[i], index: i, drops, raises, emaMs: +ema.toFixed(1), estFps: Math.min(60, Math.round(1000 / Math.max(8, ema)))})
-  };
-}
+/* ---- moving-frame FPS & quality governor (shared in portals/shared/js/adaptiveQuality.js) ---- */
 /* fix-ui V8: no literal underscores; COL_HTML is the colour-bar title with real subscripts (plain text elsewhere) */
 const COL_HTML = {nH: "N<sub>H</sub>", T: "⟨T⟩ (n<sub>H</sub>-weighted)", Z: "⟨Z⟩ (n<sub>H</sub>-weighted)",
   Pth: "⟨P<sub>th</sub> / k<sub>B</sub>⟩ (n<sub>H</sub>-weighted)", K: "⟨K⟩ (n<sub>H</sub>-weighted)",
@@ -294,7 +266,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3d-leg .bar{height:10px;border-radius:2px;border:1px solid var(--s-rule)}
 .v3d-leg .ticks{position:relative;height:14px}.v3d-leg .ticks span{position:absolute;transform:translateX(-50%);top:1px}
 .v3d-leg .ttl{font:500 11.5px var(--sans,system-ui,sans-serif);color:var(--s-ink);margin-bottom:3px}
-.v3d-leg .st{margin-top:4px;font:11px var(--sans,system-ui,sans-serif)}.v3d-leg .st i{display:inline-block;width:46px;height:8px;border-radius:2px;vertical-align:middle;margin-right:6px;background:linear-gradient(90deg,#4d6fd0,#fff4e6,#ffb347)}
+.v3d-leg .st{margin-top:4px;font:11px var(--sans,system-ui,sans-serif);pointer-events:auto;cursor:help}.v3d-leg .st i{display:inline-block;width:46px;height:8px;border-radius:2px;vertical-align:middle;margin-right:6px;background:linear-gradient(90deg,#4d6fd0,#fff4e6,#ffb347)}
 .v3d-scale{left:50%;bottom:12px;transform:translateX(-50%);font:11px var(--mono,ui-monospace,monospace);text-align:center;padding:3px 8px}
 .v3d-scale i{display:block;height:6px;border:1.5px solid var(--s-ink2);border-top:0;margin:0 auto 2px}
 /* vel3d: the words at the two ends of a diverging velocity bar */
@@ -541,7 +513,7 @@ let ENGINE = null;   // Promise<viewer>: the one engine of this page (see the AP
 export function current() { return ENGINE; }
 function engine(app, opts) { if (!ENGINE) ENGINE = create(app, opts).catch(x => { ENGINE = null; throw x; }); return ENGINE; }
 export async function mount(root, app, opts = {}) {
-  initTips(); const v = await engine(app, opts); v._attachFull(root, opts); await v._start(opts.species); return v;
+  installUnifiedTooltip(); const v = await engine(app, opts); v._attachFull(root, opts); await v._start(opts.species); return v;
 }
 export async function mountThumb(host, app, opts = {}) {
   const v = await engine(app, opts), t = v._attachThumb(host, opts); v._start(opts.species).catch(() => {}); return t;
@@ -744,6 +716,8 @@ async function create(app, opts = {}) {
     const go = () => { liveT = 0; if (liveNext && liveNext !== liveEl.textContent) liveEl.textContent = liveNext; liveNext = null; liveAt = performance.now(); };
     const wait = Math.max(0, 2000 - (performance.now() - liveAt)); if (wait) liveT = setTimeout(go, wait); else go(); }
   const say = (t, bad, transient = false, small = "", prog = false) => { msgEl.textContent = t || ""; if (small) { const s = document.createElement("small"); s.textContent = small; msgEl.appendChild(s); }
+    const fullTip = t ? (small ? `${t} — ${small}` : t) : "";
+    if (fullTip) { msgEl.dataset.tip = fullTip; } else { delete msgEl.dataset.tip; }
     msgEl.className = "v3d-ov v3d-msg" + (bad ? " bad" : ""); msgEl.dataset.transient = t && transient ? "1" : ""; msgEl.dataset.prog = t && prog ? "1" : "";
     if (t && !prog) announce(t);
     /* final: while an error stands on a stage with no gas data, the sightlines are not drawn (they crossed the message) */
@@ -761,53 +735,70 @@ async function create(app, opts = {}) {
   const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, preserveDrawingBuffer: true, powerPreference: "high-performance"});
   renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.setClearColor(new T.Color(BG), 1);
   const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
-  const isSoftGL = /SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
+  const isSoftGL = /SwiftShader|llvmpipe|softpipe|lavapipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; desktop allows native HiDPI up to 2.0 (phones 1.0) so embedded zoom:1 viewports match full Retina crispness */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
   let prCap = Infinity;
-  let adaptiveDprCap = null;
-  let adaptiveInteractiveDprCap = null;
-  let adaptiveSpvCap = null;
-  let adaptiveInteractiveSpvCap = null;
-  let adaptiveTargetFps = 60;
-  let adaptiveQualitySnapshot = null;
+  const baseMaxRung = lowTier ? 1 : MOVING_LADDER.length - 1;
+  const adaptiveCtl = createAdaptiveQualityController({baseMaxRung});
   const calcPR = () => {
     const base = Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
-    return adaptiveDprCap !== null ? Math.min(base, adaptiveDprCap) : base;
+    const dprCap = adaptiveCtl.getDprCap();
+    return dprCap !== null ? Math.min(base, dprCap) : base;
   };
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
-  const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
+  const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: baseMaxRung});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
   const EXACT_MS = 140;
   const CAL_EXACT_PX = 3.2e6;
   renderer.setPixelRatio(PR);
-  const scene = new T.Scene(), volScene = new T.Scene();
-  const perspCam = new T.PerspectiveCamera(FOV, 1, manifest?.levels?.L3 ? 0.05 : 0.5, 20000);
-  const orthoCam = new T.OrthographicCamera(-100, 100, 100, -100, -20000, 20000);
-  let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
-  const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
-  controls.minDistance = manifest?.levels?.L4 ? 0.4 : manifest?.levels?.L3 ? 1.5 : 15; controls.maxDistance = 5600;
-  controls.minZoom = 0.05; controls.maxZoom = 200;
-  controls.zoomSpeed = 1.2; controls.keys = {};
-
-  /* ---- the cube mesh (local = disk frame) ---- */
   let GAS_L = ["L0", "L1", "L2", "L3", "L4"].filter(L => manifest?.levels?.[L]); if (!GAS_L.length) GAS_L = GAS_L_DEF;
   let STAR_L = ["S0", "S1", "S2", "S3", "S4"].filter(L => manifest?.levels?.[L]); if (!STAR_L.length) STAR_L = STAR_L_DEF;
+  const H0 = manifest?.levels?.L0?.half_kpc ?? (Number.isFinite(app?.halfKpc) && app.halfKpc > 0 ? app.halfKpc : 400);
+  const boxScale = H0 / 400;
+  const finestHalf = Math.min(...["L0", "L1", "L2", "L3", "L4"].map(L => manifest?.levels?.[L]?.half_kpc ?? ({L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5}[L] * boxScale)).filter(x => Number.isFinite(x) && x > 0), H0);
+  const camNear = H0 === 400 ? (manifest?.levels?.L3 ? 0.05 : 0.5) : Math.max(1e-7, 1e-4 * finestHalf);
+  const camFar = H0 === 400 ? 20000 : Math.max(50 * H0, 20000);
+  const scene = new T.Scene(), volScene = new T.Scene();
+  const perspCam = new T.PerspectiveCamera(FOV, 1, camNear, camFar);
+  const orthoCam = new T.OrthographicCamera(-100, 100, 100, -100, -camFar, camFar);
+  let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
+  const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
+  controls.minDistance = H0 === 400 ? (manifest?.levels?.L4 ? 0.4 : manifest?.levels?.L3 ? 1.5 : 15) : Math.max(1e-4, 0.25 * finestHalf);
+  controls.maxDistance = H0 === 400 ? 5600 : 14 * H0;
+  controls.minPolarAngle = 0.02; controls.maxPolarAngle = Math.PI - 0.02;
+  controls.minZoom = 0.05; controls.maxZoom = 200;
+  controls.zoomSpeed = 1.2; controls.keys = {};
+  const syncPerspectiveNearPlane = () => {
+    const dist = Math.max(1e-4, perspCam.position.distanceTo(controls.target));
+    const farLimit = Math.max(1e-4, (perspCam.far || 20000) * 1e-4);
+    const nextNear = Math.min(camNear, Math.max(1e-4, Math.min(farLimit, dist * 1e-3)));
+    if (Math.abs(perspCam.near - nextNear) > Math.max(1e-6, nextNear * 0.05)) {
+      perspCam.near = nextNear;
+      perspCam.updateProjectionMatrix();
+    }
+  };
   const nCube = manifest ? (manifest.levels.L1?.n || manifest.levels.L0?.n || 256) : 256;
+  /* Wavelength-dependent A_lambda/A_V at SDSS (i, r, g) = (0.748, 0.617, 0.469) um; pinned to ui/src/data/catalog.ts (#1604):
+     - skirt:    Jones+17 (A&A 602, A46) / Camps & Baes 2020 THEMIS 3-band WebGL effective approx + HG scattering
+     - temet:    Cardelli+89 (ApJ 345, 245, R_V=3.1) via Schlegel+98 (ApJ 500, 525, Table 6) + HG scattering
+     - calzetti: Calzetti+00 (ApJ 533, 682, Eq. 4, R_V=4.05); effective attenuation curve (scat=0 avoids double-counting)
+     - cardelli: Cardelli+89 (R_V=3.1) via Schlegel+98 Table 6 (pure extinction, scat=0)
+     - pei:      Pei (1992, ApJ 395, 130, Eq. 20 & Table 4 MW, R_V=3.08), xi(lambda)/xi(0.55 um) */
   const DUST_LAWS = {
     skirt:    {vec: [0.58, 0.78, 1.15], scat: 0.45, label: "SKIRT (THEMIS + HG scattering)"},
-    temet:    {vec: [0.68, 0.89, 1.17], scat: 0.25, label: "Temet MW (Cardelli+89 + scattering)"},
-    calzetti: {vec: [0.73, 0.89, 1.16], scat: 0.15, label: "Calzetti+00 starburst"},
-    cardelli: {vec: [0.66, 0.88, 1.22], scat: 0.00, label: "Cardelli+89 Milky Way"},
-    pei:      {vec: [0.65, 0.84, 1.19], scat: 0.00, label: "FIRE Studio (Pei+92)"}
+    temet:    {vec: [0.673, 0.887, 1.224], scat: 0.25, label: "Temet MW (Cardelli+89 + scattering)"},
+    calzetti: {vec: [0.694, 0.880, 1.176], scat: 0.00, label: "Calzetti+00 starburst"},
+    cardelli: {vec: [0.673, 0.887, 1.224], scat: 0.00, label: "Cardelli+89 Milky Way"},
+    pei:      {vec: [0.658, 0.863, 1.202], scat: 0.00, label: "FIRE Studio (Pei+92)"}
   };
   const RM = makeMaterial(T, {n: nCube}), U = RM.uniforms;
   RM.uniforms.uEmisOffset = {value: cloudySbOffset(0)};
   RM.uniforms.uDust = {value: 1.0};
   /* #1436: 1 once the object's star cubes carry deposited dust (any level, or a cgs-core stars_gri vizpack, which never
-     writes the a = 255 sentinel). A level without dust codes then means "no dust there", not "draw the analytic disk",
-     so one edge-on ray can never mix the analytic sheet of one level with the deposited dust of another (two sheets) */
+     writes the a = 255 sentinel). A level without dust codes means "no dust there": like the IGM and ISM viewers, dustDiskKv
+     draws no analytic disk for objects without deposited dust (a fixed 22 kpc sheet is not a measurement) */
   RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
@@ -815,17 +806,13 @@ async function create(app, opts = {}) {
   RM.uniforms.uStarBloom = {value: 0.0};
   RM.uniforms.uGasIsNH = {value: 1};
   RM.uniforms.uL1Half = {value: 100};
-  /* the dust patch must land, or macrocells in the analytic dust disk would be skipped silently */
+  /* every shader patch target must exist, or a patch would be dropped silently */
   const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
-  RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
-    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half; uniform int uGasIsNH; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
-    /* empty-space skipping: the no-dust sentinel (a = 255) switches dustDiskKv to its analytic disk, so macrocells that reach
-       that slab (r < 22 kpc, |z| < 0.6 kpc) are never skipped while dust is on */
-    .replace(mustHave("bool starEmpty = !starsOn || m.g < 0.5;"),
-      "bool starEmpty = !starsOn || (m.g < 0.5 && !(uDust > 0.0 && lo.z < 0.6 && hi.z > -0.6 && length(clamp(vec2(0.0), lo.xy, hi.xy)) < 22.0));")
+  RM.material.fragmentShader = strictPatch(applyEmissionMode(RM.material.fragmentShader))
+    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom; uniform int uGasIsNH; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
-  s *= hl(1) / hl(l);
+  s *= uL1Half / hl(l);
   return s * vec3(qAt(t + vec3(e, 0.0, 0.0), l) - qAt(t - vec3(e, 0.0, 0.0), l), qAt(t + vec3(0.0, e, 0.0), l) - qAt(t - vec3(0.0, e, 0.0), l),
                   qAt(t + vec3(0.0, 0.0, e), l) - qAt(t - vec3(0.0, 0.0, e), l)); }`,
       `vec3 gradAt(vec3 p, int l) {
@@ -860,13 +847,7 @@ float starDustAt(vec3 p, int l) {
 float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   if (kvRaw >= 0.0) return kvRaw;
   if (uDustObj == 1) return 0.0;
-  float rDisk = length(p.xy);
-  if (rDisk > 22.0 || abs(p.z) > 0.6) return 0.0;
-  float mid = exp(-0.5 * (p.z / 0.12) * (p.z / 0.12));
-  float gasKv = gv > 0.08 ? clamp(1.8 * pow(gv - 0.08, 0.75), 0.0, 4.0) : 0.0;
-  float yb = max(sv.b - 0.65 * sv.r, 0.0);
-  float sfKv = yb > 1e3 ? clamp(0.45 * (log2(yb) / LOG2_10 - 3.0), 0.0, 2.2) : 0.0;
-  return mid * (gasKv + sfKv);
+  return 0.0;
 }
 vec3 starAt(vec3 p, int l) {`)
     .replace(mustHave("vec3 starVal(vec3 p, int l) { vec3 v = starAt(p, l); float f = hv(uStarHave, l);\n  if (f < 0.999) { int c = pick(uStarHave, p, l); v = mix(c >= 0 ? starAt(p, c) : vec3(0.0), v, f); } return v; }"),
@@ -924,32 +905,32 @@ float starDustVal(vec3 p, int l) {
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
       "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = uStarFloor > 0.0 ? sm0raw * smoothstep(uStarFloor, 3.0 * uStarFloor, sm0raw) : sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.03, 0.14, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
-      "vec3 g = lightBg ? mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ)) * (starOn ? dustT : 1.0) : mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
+      "vec3 g = lightBg ? mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ)) * (starOn ? dustT : 1.0) : mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));").src;
   U.uClipMin = {value: new T.Vector3(-1, -1, -1)};
   U.uClipMax = {value: new T.Vector3(1, 1, 1)};
-  RM.material.fragmentShader = RM.material.fragmentShader
+  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
     .replace("uniform vec2 uDepthBounds;", "uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax;")
     .replace("vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;",
       `vec2 tb = slab(o, d, uHalf.x);
   vec3 cDir = mix(d, vec3(1e-12), lessThan(abs(d), vec3(1e-12)));
   vec3 cInv = 1.0 / cDir, cA = (uClipMin * uBoxHalf - o) * cInv, cB = (uClipMax * uBoxHalf - o) * cInv;
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
-  float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`);
+  float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`).src;
   /* hybrid zoom: one RG8 detail cube (R = field, G = weight, hosted log10-u8 encoding) over the box uDetC +- uDetH. Inside
      that box each segment is marched with the detail voxel as its step and the hosted value is mixed toward the detail one
      with weight uDetHave (300 ms fade) times an edge feather. uDetHave = 0 leaves every sample exactly as before. */
   U.uDet = {value: RM.empty1}; U.uDetC = {value: new T.Vector3(0, 0, 0)}; U.uDetH = {value: 1}; U.uDetN = {value: 64}; U.uDetHave = {value: 0};
   U.uDetW = {value: 0};
-  RM.material.fragmentShader = RM.material.fragmentShader
-    .replace(mustHave("uniform sampler3D uMacro; uniform int uMacN;"), "uniform sampler3D uMacro; uniform int uMacN; uniform sampler3D uDet; uniform vec3 uDetC; uniform float uDetH, uDetN, uDetHave; uniform int uDetW;")
-    .replace(mustHave("vec2 slab(vec3 o, vec3 d, float h) {"), `float detF(vec3 p) { return uDetHave * (1.0 - smoothstep(0.85 * uDetH, uDetH, linf(p - uDetC))); }
+  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
+    .replace("uniform sampler3D uMacro; uniform int uMacN;", "uniform sampler3D uMacro; uniform int uMacN; uniform sampler3D uDet; uniform vec3 uDetC; uniform float uDetH, uDetN, uDetHave; uniform int uDetW;")
+    .replace("vec2 slab(vec3 o, vec3 d, float h) {", `float detF(vec3 p) { return uDetHave * (1.0 - smoothstep(0.85 * uDetH, uDetH, linf(p - uDetC))); }
 float detAt(vec3 p, int ch, vec2 r) {
   vec3 g = ((p - uDetC) / (2.0 * uDetH) + 0.5) * uDetN - 0.5, i0 = floor(g), f = g - i0; ivec3 b = ivec3(i0), hi = ivec3(int(uDetN) - 1); float v = 0.0;
   for (int c = 0; c < 8; c++) { ivec3 o = ivec3(c & 1, (c >> 1) & 1, (c >> 2) & 1); vec3 w = mix(1.0 - f, f, vec3(o)); vec4 t = texelFetch(uDet, clamp(b + o, ivec3(0), hi), 0);
     v += w.x * w.y * w.z * dec(floor((ch == 0 ? t.r : t.g) * 255.0 + 0.5), r); }
   return v; }
 vec2 slab(vec3 o, vec3 d, float h) {`)
-    .replace(mustHave("    int k0 = 0;\n"), `    vec2 dsl = uDetHave > 0.0 && !velMode ? slab(o - uDetC, d, uDetH) : vec2(1.0, 0.0);
+    .replace("    int k0 = 0;\n", `    vec2 dsl = uDetHave > 0.0 && !velMode ? slab(o - uDetC, d, uDetH) : vec2(1.0, 0.0);
     float dA = clamp(dsl.x, ta, ta + tl), dB = clamp(dsl.y, dA, ta + tl); bool detSeg = dB - dA > 1e-5;
     float taS = ta, tlS = tl, hS = h; int nS = n;
     for (int sub = 0; sub < 3; sub++) {
@@ -961,14 +942,18 @@ vec2 slab(vec3 o, vec3 d, float h) {`)
     int n = detSeg ? max(1, int(ceil(tl / dts))) : nS; float h = detSeg ? tl / float(n) : hS;
     int k0 = 0;
 `)
-    .replace(mustHave("bool skipOk = uMacN > 0 && uMode == 1"), "bool skipOk = !inDet && uMacN > 0 && uMode == 1")
-    .replace(mustHave("float v = gasVal(p, lg); if (cg >= 0) v = mix(gasVal(p, cg), v, mg);"),
+    .replace("bool skipOk = uMacN > 0 && uMode == 1", "bool skipOk = !inDet && uMacN > 0 && uMode == 1")
+    .replace("float v = gasVal(p, lg); if (cg >= 0) v = mix(gasVal(p, cg), v, mg);",
       "float v = gasVal(p, lg); if (cg >= 0) v = mix(gasVal(p, cg), v, mg); if (inDet) { float df = detF(p); if (df > 0.0) v = mix(v, detAt(p, 0, uGasRange), df); }")
-    .replace(mustHave("if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw);"),
+    .replace("if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw);",
       "if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); if (inDet && uDetW == 1) { float df = detF(p); if (df > 0.0) w = mix(w, detAt(p, 1, uWRange), df); }")
-    .replace(mustHave("  vec3 gas = vec3(0.0);\n"), "  }\n  vec3 gas = vec3(0.0);\n");   /* closes the sub-segment loop */
-  const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
-  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
+    .replace("  vec3 gas = vec3(0.0);\n", "  }\n  vec3 gas = vec3(0.0);\n").src;   /* closes the sub-segment loop */
+  const half = lv => manifest?.levels?.[lv]?.half_kpc ?? ({L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv] * boxScale);
+  const mask0 = () => {
+    const m = manifest?.levels?.L0?.r_mask_kpc;
+    return m === null ? 1e9 : (Number.isFinite(m) && m > 0 ? m : (half("L0") === 400 && m === undefined ? 400 : 1e9));
+  };
+  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = mask0();
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
   const volMesh = new T.Mesh(new T.BoxGeometry(2 * half("L0"), 2 * half("L0"), 2 * half("L0")), RM.material);
   volMesh.matrixAutoUpdate = false; volMesh.matrix.makeBasis(Xv, Yv, Lv); volMesh.updateMatrixWorld(true); volMesh.renderOrder = 0; volMesh.frustumCulled = false;
@@ -1377,6 +1362,8 @@ void main() {
         keys.push(keyOf("gas", k, L)); if (weighted(k) && mode === "integral") keys.push(keyOf("gas", "nH", L));
         const ek = emisKey(k); if (ek && ek !== k) keys.push(keyOf("gas", ek, L)); }
       else if (manifest.stars?.cubes?.[L]) keys.push(keyOf("stars", "", L)); }
+    /* lodWindow keeps S0 in slot 0 of a column once the window slides, so it is needed even where viewPlan skips it */
+    if (layer.stars && manifest.stars?.cubes?.S0 && mode !== "volume" && calcWinIdx() > 0 && !keys.includes(keyOf("stars", "", "S0"))) keys.push(keyOf("stars", "", "S0"));
     let ks = keys.filter(x => { const [kind, kk, L] = x.split("|"); return kind === "stars" || (kind === "cloudy" ? !!(fld("nH")?.cubes?.[L] && fld("T")?.cubes?.[L]) : kind === "vel" ? VEL_COMP_KEYS.every(c => fld(c)?.cubes?.[L]) : fld(kk)?.cubes?.[L]); });
     /* Phase 3 thumbnail: only L0 / L1 of the field (and nH weights) are fetched for it; stars and finer levels are used only
        when the full stage already loaded them */
@@ -1613,10 +1600,12 @@ void main() {
   }
   volMesh.onBeforeRender = () => syncMacro();     // every path that draws the volume (frames, compare, export) sees current bindings
   const haveOf = slot => (slot === SLOT.gas ? U.uGasHave.value : slot === SLOT.w ? U.uWHave.value : slot === SLOT.vel ? U.uVelHave.value : U.uStarHave.value);
-  let curWinIdx = 0;
+  let curWinIdx = 0, curWin = "L0,L1,L2";
   function calcWinIdx() {
     if (!manifest || (!species && mode !== "emission")) return 0;
-    const hv = hVis(), emis = mode === "emission", vel = !emis && isVel(species);
+    /* a column binds L0 outside slot 1 (lodWindow), so it slides only once the whole frame (half-diagonal, plus a panned
+       target) fits inside the slot-1 box; else the frame edge would drop from L1/L2 to L0 */
+    const hv = mode !== "volume" ? hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length() : hVis(), emis = mode === "emission", vel = !emis && isVel(species);
     const hasG = L => emis ? TEX.has(keyOf("cloudy", emisLine, L)) : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
     const th1 = (curWinIdx >= 1 ? 0.96 : 0.84) * half("L2");
     const th2 = (curWinIdx >= 2 ? 0.96 : 0.84) * half("L3");
@@ -1632,11 +1621,12 @@ void main() {
      fade in over 300 ms, except the weights of a Weight switch (wInstant) or a sliding-window shift (winChanged) */
   function bindAll(wInstant = false, skipRender = false) {
     if (disposed || !manifest) return;
-    const winIdx = calcWinIdx(), winChanged = winIdx !== curWinIdx; curWinIdx = winIdx;
-    const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
-    const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
+    const winIdx = calcWinIdx(); curWinIdx = winIdx;
+    /* a column (integral, emission) keeps L0/S0 in slot 0 so the ray is not cut to the window's box (lodWindow) */
+    const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S");
+    const winChanged = gWin.join() !== curWin; curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = winIdx === 0 ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? mask0() : 1e9;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
@@ -1762,7 +1752,7 @@ void main() {
     for (const [key, it] of [...TEX]) if (!it.tex.image?.data) TEX.delete(key);
     for (const sl of [...SLOT.gas, ...SLOT.w]) U[sl].value = RM.empty1; for (const sl of [...SLOT.stars, ...SLOT.vel]) U[sl].value = RM.empty4;
     U.uGasHave.value.set(0, 0, 0); U.uWHave.value.set(0, 0, 0); U.uStarHave.value.set(0, 0, 0); U.uVelHave.value.set(0, 0, 0); FADE.clear();
-    lastCmap = null; calibrated = ""; accK = 0;
+    lastCmap = null; lastCmapSpecies = null; calibrated = ""; accK = 0;
     if (!manifest || !species) { say(""); render(); return; }
     bindAll(); applyTf();
     ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); };
@@ -1969,7 +1959,7 @@ void main() {
     q("#v3-lo").value = s.lo; q("#v3-hi").value = s.hi; q("#v3-op").value = s.opacity; q("#v3-cmap").value = s.cmap;
     q("#v3-lo-o").textContent = (+s.lo).toFixed(1); q("#v3-hi-o").textContent = (+s.hi).toFixed(1); q("#v3-op-o").textContent = (+s.opacity).toFixed(2);
     q("#v3-op").disabled = mode !== "volume"; fillRanges(); syncTfCard(); }
-  let lastCmap = null;
+  let lastCmap = null, lastCmapSpecies = null;
   function applyTf() { if (!manifest || (!species && mode !== "emission")) return; const emis = mode === "emission", s = fieldTf(species);
     U.uWin.value.set(s.lo, s.hi); U.uOpacity.value = +s.opacity; U.uMode.value = mode === "volume" ? 1 : emis ? 2 : 0; U.uKind.value = emis ? 0 : weighted(species) ? 1 : 0;
     if (emis && U.uEmisOffset) U.uEmisOffset.value = cloudySbOffset((app.config?.galaxy || G)?.redshift ?? 0);
@@ -1979,7 +1969,9 @@ void main() {
     const v = emis ? null : velView(species); U.uVq.value = v ? v.q : 0;
     if (v) { const f = fld(boundW); U.uKind.value = 0; U.uFadeDex.value = fadeDex(boundW); U.uVolGain.value = 1;   // gain 1: the velocity LUT is already light; 1.8 clipped its hues toward white
       if (mode === "volume") U.uWWin.value.set(...f.vol_window); else { const lo = WIN_DEFAULT[boundW]?.lo ?? f.proj.vmin; U.uWWin.value.set(lo, Math.max(lo + 1, WIN_DEFAULT[boundW]?.hi ?? f.proj.vmax)); } }
-    if (s.cmap !== lastCmap) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    if (species !== lastCmapSpecies && lastCmap === "__studio_custom__") lastCmap = null;
+    if (s.cmap !== lastCmap && (lastCmap !== "__studio_custom__" || !!v)) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    lastCmapSpecies = species;
     applyTfMode(); legend(); aria(); render(); }
   /* ---- tf3d: transfer-function volume mode ----
      uTF = tf.js buildTF(state, colour map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
@@ -1995,7 +1987,14 @@ void main() {
     if (!studioTf2d?.enabled || !U) return false;
     if (U.uTFOn) U.uTFOn.value = 1;
     if (U.uTF2D) U.uTF2D.value = 1;
-    if (U.uTFWin && U.uWin?.value) U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+    const volS = species ? fieldTf(species, "volume") : null;
+    if (U.uTFWin) {
+      if (volS && Number.isFinite(+volS.lo) && Number.isFinite(+volS.hi)) {
+        U.uTFWin.value.set(+volS.lo, +volS.hi);
+      } else if (U.uWin?.value) {
+        U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+      }
+    }
     if (U.uGradMax) U.uGradMax.value = studioTf2d.gradMax;
     if (U.uShade) U.uShade.value = studioTf2d.shade;
     if (U.uTFW) U.uTFW.value = 0;
@@ -2051,6 +2050,9 @@ void main() {
       width: w,
       height: h,
     };
+    if (mode !== "volume" && (!species || modeOk(species, "volume"))) {
+      setMode("volume");
+    }
     applyStudioTf2dUniforms();
     render();
     return { enabled: true, presetId: studioTf2d.presetId, width: w, height: h };
@@ -2140,12 +2142,14 @@ void main() {
       const v = velView(species), s = fieldTf(species), names = v.signed ? VEL_NAMES.signed : VEL_NAMES.unsigned;
       if (o.W !== undefined && o.W !== null && Number.isFinite(+o.W)) s.W = Math.min(Math.max(+o.W, VEL_WMIN), Math.max(VEL_WMIN, VELI.V));
       if (o.opacity !== undefined && o.opacity !== null && Number.isFinite(+o.opacity)) s.opacity = Math.min(Math.max(+o.opacity, 0), 1);
-      if (o.cmap && names.includes(o.cmap)) s.cmap = o.cmap;
+      if (o.cmap && names.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; }
       s.lo = v.signed ? -s.W : 0; s.hi = s.W; syncTfInputs(); applyTf(); return; }
     const s = fieldTf(species), [a, b] = winRange(species);
     for (const k of ["lo", "hi", "opacity"]) if (o[k] !== undefined && o[k] !== null && Number.isFinite(+o[k])) s[k] = +o[k];
     s.lo = Math.min(Math.max(s.lo, a), b); s.hi = Math.min(Math.max(s.hi, a), b); s.opacity = Math.min(Math.max(s.opacity, 0), 1);
-    if (o.cmap && CMAPS.includes(o.cmap)) s.cmap = o.cmap; if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
+    if (o.cmap && CMAPS.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; } if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
+    const minSpan = Math.min(0.05, Math.max(0, b - a));
+    if (minSpan > 0 && s.hi - s.lo < minSpan) { s.hi = Math.min(b, s.lo + minSpan); if (s.hi - s.lo < minSpan) s.lo = Math.max(a, s.hi - minSpan); }
     /* tf3d: in volume mode the low / high window also moves the TF ramp (Default ramp, Clouds), so they keep working */
     const ts = mode === "volume" && tfs[species]; if (ts?.ramp) { const was = tfOn(); ts.ramp.lo = s.lo; ts.ramp.hi = s.hi; if (!was && ts.preset !== "ramp") ts.preset = "custom"; }
     syncTfInputs(); applyTf(); }
@@ -2220,12 +2224,15 @@ void main() {
     if (canvas.getAttribute("aria-label") !== al) canvas.setAttribute("aria-label", al); }
 
   /* ---- render on demand: moving frames (adaptive 60->30->24 fps ladder) then progressive exact refine frames ---- */
+  let hostPaused = false;
   let rq = false, rqId = 0, moving = false, quietT = null, calResizeT = 0, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false, cmpCapturing = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
     const rawMovePR = Math.min(PR * fsScale, exactPR);
-    movingPR = adaptiveInteractiveDprCap !== null ? Math.min(rawMovePR, adaptiveInteractiveDprCap) : rawMovePR;
-    movingSpv = adaptiveInteractiveSpvCap !== null ? Math.min(r.spv, adaptiveInteractiveSpvCap) : r.spv;
+    const iDprCap = adaptiveCtl.getInteractiveDprCap();
+    const iSpvCap = adaptiveCtl.getInteractiveSpvCap();
+    movingPR = iDprCap !== null ? Math.min(rawMovePR, iDprCap) : rawMovePR;
+    movingSpv = iSpvCap !== null ? Math.min(r.spv, iSpvCap) : r.spv;
     movingShade = r.shade;
     if (!benching) useMovingExact = r.exact === 1;
   }
@@ -2233,13 +2240,13 @@ void main() {
     if (lastMoveRaf > 0) { const dt = now - lastMoveRaf; if (dt > 2 && dt < 250) syncMovingRung(movGov.push(dt)); }
     lastMoveRaf = now;
   }
-  function render() { if (disposed) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
-    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
+  function render() { if (disposed) return; if (hostPaused) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
+    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (hostPaused) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
   /* tune2: progressive refine frames while the view is still (each blends 1/(k+1) into the accumulation target) */
   function refineLater() { if (disposed || accT) return; accT = requestAnimationFrame(() => { accT = 0;
-    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || ctxLost) return; draw(true, true); refineLater(); }); }
+    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || hostPaused || ctxLost) return; draw(true, true); refineLater(); }); }
   function setPR(pr) { if (disposed || stage.clientWidth < 2 || stage.clientHeight < 2) return; if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth, stage.clientHeight, false); }
-  function motion() { if (disposed) return; if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
+  function motion() { if (disposed) return; syncPerspectiveNearPlane(); if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
@@ -2261,12 +2268,7 @@ void main() {
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
     const baseExactSpv = hVis() < 30 ? 2.0 : 1.0;
-    const exactSpv = studioQualitySpv !== null
-      ? studioQualitySpv
-      : (adaptiveSpvCap !== null ? Math.min(baseExactSpv, adaptiveSpvCap) : baseExactSpv);
-    const moveSpv = studioQualitySpv !== null
-      ? Math.min(movingSpv, studioQualitySpv)
-      : (adaptiveInteractiveSpvCap !== null ? Math.min(movingSpv, adaptiveInteractiveSpvCap) : movingSpv);
+    const {exactSpv, moveSpv} = adaptiveCtl.computeEffectiveSpv({baseExactSpv, movingSpv, studioQualitySpv});
     const priorBound = hasPriorBound();
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && !priorBound && (exact || useMovingExact) ? 1 : 0;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
@@ -2334,8 +2336,8 @@ void main() {
   function zoomW() { const t = Math.min(1, Math.max(0, (hVis() - STAR_ZOOM.h[0]) / (STAR_ZOOM.h[1] - STAR_ZOOM.h[0]))); return t * t * (3 - 2 * t); }
   function mu0Eff() { return layer.mu0 + STAR_ZOOM.dmag[0] + (STAR_ZOOM.dmag[1] - STAR_ZOOM.dmag[0]) * zoomW(); }
   var lastMuTxt = "", scaleH = 0, scaleW = "", scaleL = 0, scaleHidden = null;   // var: legend() may run before this line is reached
-  function starLegend() { const t = `stars: g, r, i asinh (Q ${layer.Q}, μ₀,eff ${mu0Eff().toFixed(1)} mag/″²)`;
-    if (t !== lastMuTxt) { q(".v3d-leg .st span").textContent = lastMuTxt = t; } }
+  function starLegend() { const t = `g, r, i asinh stretch: Q ${layer.Q}, μ₀,eff ${mu0Eff().toFixed(1)} mag/″²`;   // short swatch label; full stretch in the tip
+    if (t !== lastMuTxt) { const st = q(".v3d-leg .st"); st.querySelector("span").textContent = "Stars g r i"; st.dataset.tip = lastMuTxt = t; } }
   function scale() {   // a round length at the orbit target's distance, in CSS px
     const sc = q(".v3d-scale"), h = scaleH || (scaleH = stage.clientHeight || 400);
     const pxPerKpc = h / (2 * Math.max(hVis(), 1e-6));
@@ -2346,7 +2348,7 @@ void main() {
     if (best !== scaleL) { scaleL = best; sc.querySelector("span").textContent = best < 1 ? `${Math.round(best * 1000)} pc` : `${best} kpc`; } }
   function resize() { if (disposed || stage.clientWidth < 2 || stage.clientHeight < 2) return;
     const p = calcPR(); scaleH = stage.clientHeight;
-    if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; syncMovingRung(); calibrated = ""; }
+    if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; adaptiveCtl.clearCalibrationExactPR(); syncMovingRung(); calibrated = ""; }
     const w = stage.clientWidth, h = scaleH, aspect = w / Math.max(h, 1); curPR = exactPR; renderer.setPixelRatio(exactPR); renderer.setSize(w, h, false);
     perspCam.aspect = aspect; perspCam.updateProjectionMatrix();
     const oTop = orthoCam.top || 100; orthoCam.left = -oTop * aspect; orthoCam.right = oTop * aspect; orthoCam.updateProjectionMatrix();
@@ -2478,10 +2480,12 @@ void main() {
     if (bufPx > CAL_EXACT_PX && Number.isFinite(te)) {
       if (te > EXACT_MS) exactPR = Math.max(Math.min(PR, 1.25), Math.min(PR, pr0 * Math.sqrt(EXACT_MS / te)));
       accMax = te * (exactPR / pr0) ** 2 > 1.8 * EXACT_MS ? 4 : ACC_N;
+      adaptiveCtl.recordCalibrationExactPR(te > EXACT_MS ? exactPR : null);
       Object.assign(stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"}, {exact_ms: te, exact_pr: exactPR, refine_frames: accMax});
     } else {
-      exactPR = PR; accMax = ACC_N; stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"};
+      exactPR = PR; accMax = ACC_N; adaptiveCtl.clearCalibrationExactPR(); stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"};
     }
+    movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
     movGov.reset(pickMovingRung(t, {lowTier, fs: isFs()})); syncMovingRung();
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
@@ -2560,17 +2564,36 @@ void main() {
 
   /* ---- presets ---- */
   let anim = 0;
-  const DEF_D = 520;            // tune2: was 420 at 40°; at 22° the field spans about ±100 kpc (the L1 box) vertically
+  const DEF_D = H0 === 400 ? 520 : 520 * boxScale;            // tune2: was 420 at 40°; at 22° the field spans about ±100 kpc (the L1 box) vertically
   /* tune4: the default camera keeps 60° from the disk normal but sits at azimuth 60° from xhat (was 0°): the page's default
      sightline (edge_b100_a090, along xhat 100 kpc above the disk) then projects about 83 kpc from the centre instead of
      straight through the disk, and the disk is seen from the same inclination */
   const DEF_AZ = 60 * Math.PI / 180;
   const DEF_DIR = Lv.clone().multiplyScalar(0.5).addScaledVector(Xv, 0.866 * Math.cos(DEF_AZ)).addScaledVector(Yv, 0.866 * Math.sin(DEF_AZ)).normalize();
   const upFor = dir => { const u = Lv.clone().addScaledVector(dir, -Lv.dot(dir)); return u.length() > 1e-6 ? u.normalize() : Yv.clone(); };
+  function slerpDir(d0, d1, t, fallbackAxis) {
+    const dot = Math.max(-1, Math.min(1, d0.dot(d1)));
+    if (dot > 0.9998) return d1.clone();
+    if (dot < -0.9998) {
+      let axis = new T.Vector3().crossVectors(d0, fallbackAxis);
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3().crossVectors(d0, new T.Vector3(0, 1, 0));
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3(1, 0, 0);
+      axis.normalize();
+      return d0.clone().applyAxisAngle(axis, Math.PI * t).normalize();
+    }
+    const omega = Math.acos(dot), sinO = Math.sin(omega);
+    return d0.clone().multiplyScalar(Math.sin((1 - t) * omega) / sinO).addScaledVector(d1, Math.sin(t * omega) / sinO).normalize();
+  }
   function goTo(pos, target, up) {
     const id = ++anim, p0 = camera.position.clone(), t0 = controls.target.clone(), u0 = camera.up.clone(), start = performance.now(), dur = reduced() ? 0 : 550;
+    const off0 = p0.clone().sub(t0), off1 = pos.clone().sub(target);
+    const r0 = Math.max(1e-3, off0.length()), r1 = Math.max(1e-3, off1.length());
+    const d0 = off0.lengthSq() > 1e-8 ? off0.clone().normalize() : Lv.clone();
+    const d1 = off1.lengthSq() > 1e-8 ? off1.clone().normalize() : Lv.clone();
     const step = now => { if (id !== anim) return; const f = dur ? Math.min(1, (now - start) / dur) : 1, e = f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;
-      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e);
+      const dir = slerpDir(d0, d1, e, Yv), r = r0 + (r1 - r0) * e;
+      controls.target.lerpVectors(t0, target, e);
+      camera.position.copy(controls.target).addScaledVector(dir, r);
       camera.up.lerpVectors(u0, up, e);
       if (camera.up.lengthSq() < 1e-8) {
         const ref = Math.abs(u0.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
@@ -2584,24 +2607,30 @@ void main() {
         }
       }
       camera.up.normalize();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target); controls.update(); if (f < 1) requestAnimationFrame(step);
       else { clearTimeout(quietT); moving = false; render(); if (selId) select(selId, true); if (manifest && species) ensure().catch(() => {}); syncPivot(true); } };
-    requestAnimationFrame(step);
+    if (dur === 0) step(start); else requestAnimationFrame(step);
   }
   function setPreset(p) {
     /* ux4 pivot: face-on and edge-on turn about the current orbit centre; Reset also brings it back to the galaxy */
-    const o = new T.Vector3(), c0 = controls.target.clone(), D = Math.min(4700, Math.max(110, camera.position.distanceTo(controls.target))); clearTransient(); viewer.presetError = null;
+    const o = new T.Vector3(), c0 = controls.target.clone(), D = Math.min(4700 * boxScale, Math.max(110 * boxScale, camera.position.distanceTo(controls.target))); clearTransient(); viewer.presetError = null;
     if (p === "face-on") goTo(c0.clone().addScaledVector(Lv, D), c0, Yv.clone());
     else if (p === "edge-on") goTo(c0.clone().addScaledVector(Xv, D), c0, Lv.clone());
     else if (p === "sightline") { const e = selId && app.entry(selId);
       if (!hasEnds(e)) { viewer.presetError = e ? NO_ENDPOINTS(e.id) : "select a sightline first"; say(viewer.presetError, true, true); return false; }
       const a = V3(e.p0), b = V3(e.p1), n = b.clone().sub(a).normalize(), c = a.clone().addScaledVector(n, -a.dot(n));
-      let side = c.length() > 1 ? c.clone().normalize() : Lv.clone().sub(n.clone().multiplyScalar(Lv.dot(n)));
+      let side = c.length() > 1 * boxScale ? c.clone().normalize() : Lv.clone().sub(n.clone().multiplyScalar(Lv.dot(n)));
       if (side.length() < 1e-6) side = new T.Vector3(1, 0, 0).cross(n); side.normalize();
       let up = Lv.clone().sub(side.clone().multiplyScalar(Lv.dot(side))); if (up.length() < 1e-6) up = n.clone(); up.normalize();
-      goTo(c.clone().addScaledVector(side, Math.max(D, 1100)), c, up); }
+      goTo(c.clone().addScaledVector(side, Math.max(D, 1100 * boxScale)), c, up); }
     else {
-      if (orthoCam) { orthoCam.zoom = 1; orthoCam.updateProjectionMatrix(); }
+      if (orthoCam) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const defHv = DEF_D * Math.tan(FOV * Math.PI / 360);
+        orthoCam.top = defHv; orthoCam.bottom = -defHv; orthoCam.left = -defHv * aspect; orthoCam.right = defHv * aspect;
+        orthoCam.zoom = 1; orthoCam.updateProjectionMatrix();
+      }
       goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
     }
     return true;
@@ -2611,13 +2640,14 @@ void main() {
   /* ---- ux4 pivot (see PIVOT above): the orbit centre is controls.target. pivotTo slides camera and target together
      (same direction and distance), animated like the presets (instant under reduced motion). Right-drag panning and
      "Along ray" move it too; the chip and the View card follow whatever the target is. ---- */
+  const pivotMax = Math.max(PIVOT.max, H0);
   const toDisk = v => [v.dot(Xv), v.dot(Yv), v.dot(Lv)];
   const fromDisk = a => Xv.clone().multiplyScalar(a[0]).addScaledVector(Yv, a[1]).addScaledVector(Lv, a[2]);
   function pivotArr() { return [controls.target.x, controls.target.y, controls.target.z]; }   // declarations: aria() reads them
   function fmtKpc(x) { return (x < 0 && Math.round(x) !== 0 ? "−" : "") + Math.abs(Math.round(x)); }
   function pivotTo(p, why = "") {
     const t = Array.isArray(p) ? V3(p) : p.clone ? p.clone() : new T.Vector3();
-    if (t.length() > PIVOT.max * Math.sqrt(3)) t.setLength(PIVOT.max * Math.sqrt(3));
+    if (t.length() > pivotMax * Math.sqrt(3)) t.setLength(pivotMax * Math.sqrt(3));
     const off = camera.position.clone().sub(controls.target); clearTransient();
     goTo(t.clone().add(off), t, camera.up.clone()); pivotWhy = why; return true;
   }
@@ -2666,11 +2696,11 @@ void main() {
     if (!hasEnds(e)) { say(e ? NO_ENDPOINTS(e.id) : "select a sightline first", true, true); return false; }
     return pivotTo(rayPivot(e.p0, e.p1), "ray"); }
   { const boot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("pv="));
-      return raw ? parsePivot(decodeURIComponent(raw.slice(3))) : null; } catch { return null; } })();
+      return raw ? parsePivot(decodeURIComponent(raw.slice(3)), pivotMax) : null; } catch { return null; } })();
     if (boot) { const t = V3(boot); camera.position.copy(t).addScaledVector(DEF_DIR, DEF_D); controls.target.copy(t); camera.lookAt(t); controls.update(); pivotUrlLast = formatPivot(boot); }
     const camBoot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("cam="));
-      return raw ? parseCam(decodeURIComponent(raw.slice(4))) : null; } catch { return null; } })();
-    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); } }
+      return raw ? parseCam(decodeURIComponent(raw.slice(4)), Math.max(5600, 14 * H0)) : null; } catch { return null; } })();
+    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); syncPerspectiveNearPlane(); } }
 
   /* ---- picking a line: nearest within 8 px in screen space ---- */
   const viewer = {webgl2: true, THREE: T, get camera() { return camera; }, scene, renderer, controls, frame, canvas, el: stage, app, hooks: {}, picking: false, stats,
@@ -3006,6 +3036,26 @@ void main() {
     viewer?.hooks?.onDepthBoundsChanged?.([...depthBounds]);
     return [...depthBounds];
   }
+  {
+    const qsBoot = new URLSearchParams(location.search);
+    const fovBoot = Number(qsBoot.get("fov"));
+    if (Number.isFinite(fovBoot) && fovBoot >= 15 && fovBoot <= 90) setFov(fovBoot);
+    const projBoot = (qsBoot.get("proj") || "").trim().toLowerCase();
+    if (projBoot === "ortho" || projBoot === "orthographic") {
+      setProjectionMode("ortho");
+      const otBoot = Number(qsBoot.get("ot"));
+      if (Number.isFinite(otBoot) && otBoot > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        orthoCam.top = otBoot; orthoCam.bottom = -otBoot; orthoCam.left = -otBoot * aspect; orthoCam.right = otBoot * aspect;
+      }
+      const ozBoot = Number(qsBoot.get("oz"));
+      if (Number.isFinite(ozBoot) && ozBoot > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, ozBoot));
+      }
+      orthoCam.updateProjectionMatrix();
+      controls.update();
+    }
+  }
 
   q("#v3-lo").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(+ev.target.value, null); else { setTransfer({lo: Math.min(+ev.target.value, fieldTf(species).hi - 0.1)}); rangeState.emaLo = fieldTf(species).lo; } });
   q("#v3-hi").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(null, +ev.target.value); else { setTransfer({hi: Math.max(+ev.target.value, fieldTf(species).lo + 0.1)}); rangeState.emaHi = fieldTf(species).hi; } });
@@ -3066,13 +3116,39 @@ void main() {
   const onGal = () => idBadge(); addEventListener("tng:galaxy", onGal); idBadge();
   /* tf3d API: setTf("ramp" | "thor" | "nelson16" | "iso" | "clouds" | state) for the current field; tfState() a copy; tfOn() */
   function setTf(x) { if (typeof x === "string") return tfApplyPreset(x); if (!x || !tfOk(species)) return false;
-    onTfEdit({...tfState(species), ...x, preset: x.preset || "custom"}, {commit: true, reason: "api"}); syncTfCard(); return true; }
+    const sanitized = sanitizeTF({...tfState(species), ...x, preset: x.preset || "custom"}, tfCtx(species));
+    onTfEdit(sanitized, {commit: true, reason: "api"}); syncTfCard(); return true; }
   Object.assign(viewer, {setTf, tfState: () => (species && tfs[species] ? JSON.parse(JSON.stringify(tfs[species])) : null), tfOn: () => tfOn(), tfEditor: tfEd});
   /* ux4 pivot API: viewer.pivot -> [x, y, z] kpc; setPivot([x, y, z] | "galaxy" | "ray") -> bool; pickPivot(x, y) -> Vector3 | null
      (CSS px in the canvas, no move) */
   Object.defineProperty(viewer, "pivot", {get: () => pivotArr().map(r1), enumerable: true});
   Object.assign(viewer, {setPivot: p => (p === "galaxy" ? recentre() : p === "ray" ? pivotToRay() : Array.isArray(p) && p.length === 3 && p.every(Number.isFinite) ? pivotTo(p, "api") : false),
     recentre, pickPivot: (x, y) => pickPivot(x, y)});
+
+  function getFieldLegend(k = species, m = mode) {
+    if (!manifest || (!k && m !== "emission")) return null;
+    if (m === "emission") {
+      const s = fieldTf(k, m);
+      return { species: k || species || "nH", mode: m, cmap: s.cmap, lo: s.lo, hi: s.hi, isLog: true, units: "erg s^-1 cm^-2 arcsec^-2", words: null };
+    }
+    if (!k) return null;
+    if (isVel(k)) {
+      if (!VELI) return null;
+      const v = velView(k), s = fieldTf(k, m);
+      return { species: k, mode: m, cmap: s.cmap, lo: s.lo, hi: s.hi, isLog: false, units: VELI.units || "km/s", signed: Boolean(v?.signed), words: v?.words ?? null };
+    }
+    const f = fld(k);
+    if (!f?.cubes) return null;
+    const s = fieldTf(k, m);
+    const integ = m === "integral";
+    const units = integ ? (weighted(k) ? (f.units || "") : (f.proj?.units || "cm^-2")) : (f.units || "");
+    let lo = s.lo, hi = s.hi;
+    if (k === species && m === mode && tfOn() && tfs[species]?.win) {
+      lo = tfs[species].win[0];
+      hi = tfs[species].win[1];
+    }
+    return { species: k, mode: m, cmap: s.cmap, lo, hi, isLog: true, units, words: null };
+  }
 
   /* ---- 3D save, publication export & camera deep-link ---- */
   function getSceneSnapshot() {
@@ -3086,13 +3162,17 @@ void main() {
       weight: velW,
       transfer: tr,
       tf: tfSt,
+      tfs: JSON.parse(JSON.stringify(tfs)),
       tfEncoded: tfEnc,
+      transferFunction2dPreset: studioTf2d?.enabled ? studioTf2d.presetId : null,
       camera: {
         position: camera.position.toArray().map(r2),
         target: controls.target.toArray().map(r2),
         up: camera.up.toArray().map(r2),
         fov: curFov,
-        projection: projMode
+        projection: projMode,
+        orthoZoom: Number((orthoCam.zoom || 1).toFixed(4)),
+        orthoTop: Number((orthoCam.top || 100).toFixed(4))
       },
       depthBounds: [...depthBounds],
       pivot: pivotArr().map(r1),
@@ -3108,8 +3188,15 @@ void main() {
     if (snap.emissionLine && isCloudyLine(snap.emissionLine)) setEmissionLine(snap.emissionLine);
     if (snap.mode && ["integral", "emission", "volume"].includes(snap.mode)) setMode(snap.mode);
     if (snap.weight) setWeight(snap.weight);
+    if (snap.tfs && typeof snap.tfs === "object") {
+      for (const [fk, fv] of Object.entries(snap.tfs)) {
+        if (tfOk(fk) && fv && typeof fv === "object") tfs[fk] = sanitizeTF(fv, tfCtx(fk));
+      }
+    }
     if (snap.transfer && typeof snap.transfer === "object") setTransfer(snap.transfer);
     if (snap.tf) setTf(snap.tf);
+    else if (snap.tfEncoded && tfOk(species)) { const dec = decodeTF(snap.tfEncoded, tfCtx(species)); if (dec) setTf(dec); }
+    if (snap.transferFunction2dPreset === null && studioTf2d?.enabled) setTransferFunction2D({ enabled: false });
     if (snap.layers && typeof snap.layers === "object") {
       setStars({
         on: snap.layers.stars,
@@ -3137,15 +3224,28 @@ void main() {
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
     if (snap.camera && typeof snap.camera === "object") {
-      if (snap.camera.projection === "ortho" || snap.camera.projection === "persp") {
-        setProjectionMode(snap.camera.projection);
-      }
       if (Number.isFinite(+snap.camera.fov)) {
         setFov(+snap.camera.fov);
       }
       if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
       if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
       if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (snap.camera.projection === "ortho" || snap.camera.projection === "persp") {
+        setProjectionMode(snap.camera.projection);
+      }
+      if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
+      if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
+      if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (Number.isFinite(+snap.camera.orthoTop) && +snap.camera.orthoTop > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const hv = +snap.camera.orthoTop;
+        orthoCam.top = hv; orthoCam.bottom = -hv; orthoCam.left = -hv * aspect; orthoCam.right = hv * aspect;
+      }
+      if (Number.isFinite(+snap.camera.orthoZoom) && +snap.camera.orthoZoom > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, +snap.camera.orthoZoom));
+      }
+      orthoCam.updateProjectionMatrix();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target);
       controls.update();
     }
@@ -3159,10 +3259,16 @@ void main() {
     const tfOnNow = !!species && mode === "volume" && (tfOk(species) || isVel(species));
     const tfVal = tfOnNow ? (species + "~" + (tfOk(species) ? encodeTF(tfState(species), tfCtx(species)) : "")).replace(/~$/, "") : "";
     try {
-      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|mode|line)=/.test(x));
+      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot|mode|line)=/.test(x));
       if (camVal) parts.push("cam=" + camVal);
       if (pvVal) parts.push("pv=" + pvVal);
       if (tfVal) parts.push("tf=" + tfVal);
+      if (projMode === "ortho") {
+        parts.push("proj=ortho");
+        if (Number.isFinite(orthoCam.zoom) && Math.abs(orthoCam.zoom - 1) > 1e-4) parts.push("oz=" + (+orthoCam.zoom.toFixed(4)));
+        if (Number.isFinite(orthoCam.top) && orthoCam.top > 0) parts.push("ot=" + (+orthoCam.top.toFixed(4)));
+      }
+      if (Math.round(curFov) !== FOV) parts.push("fov=" + Math.round(curFov));
       if (mode === "emission") { parts.push("mode=emission"); if (emisLine !== CLOUDY_DEFAULT_LINE) parts.push("line=" + encodeURIComponent(emisLine)); }
       const search = parts.length ? "?" + parts.join("&") : "";
       if (search !== location.search) history.replaceState(history.state, "", location.pathname + search + location.hash);
@@ -3305,10 +3411,9 @@ void main() {
     species = specObj.isEmis ? prevSpecies : specObj.speciesKey;
     if (specObj.isEmis) emisLine = specObj.lineId;
     const winIdx = calcWinIdx(); curWinIdx = winIdx;
-    const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
-    const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
+    const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S"); curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = winIdx === 0 ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? mask0() : 1e9;
     const setSlot = (slot, i, tex, ok) => {
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       FADE.delete(slot[i]);
@@ -3443,6 +3548,7 @@ void main() {
       species = savedSpecies;
       emisLine = savedEmis;
       lastCmap = null;
+      lastCmapSpecies = null;
       bindCompareInstant(specA, loA, hiA, tfA.cmap);
       accK = 0;
       if (!isSoftGL) draw(true, false);
@@ -3468,7 +3574,19 @@ void main() {
      fades, and waits until every LOD level the pose plans (at the movie buffer height) is resident, so the same path
      renders the same pixels however fast the display runs. endMovie restores the view. */
   function getCameraPose() {
-    return {position: camera.position.toArray(), target: controls.target.toArray(), up: camera.up.toArray(), fov: curFov, projection: projMode};
+    return {
+      position: camera.position.toArray(),
+      target: controls.target.toArray(),
+      up: camera.up.toArray(),
+      fov: curFov,
+      projection: projMode,
+      ...(projMode === "ortho"
+        ? {
+            orthoZoom: Number(orthoCam.zoom) || 1,
+            orthoTop: Number(orthoCam.top) || 100,
+          }
+        : {}),
+    };
   }
   const MOVIE_LOAD_MS = 90000;   // under the panel's 120 s frame timeout
   let movieSaved = null, movieGen = 0;
@@ -3477,11 +3595,11 @@ void main() {
     if (ctxLost || gaveUp) throw new Error("The 3D view lost its GPU context");
     /* ortho zoom lives in orthoCam.zoom, which a pose does not carry */
     if (projMode === "ortho") throw new Error("Switch the 3D view to perspective for a movie");
-    if (!movieSaved) { movieSaved = {spv: adaptiveSpvCap, fov: curFov, pos: camera.position.clone(), tgt: controls.target.clone(), up: camera.up.clone()}; curWinIdx = 0; }
+    if (!movieSaved) { movieSaved = {fov: curFov, pos: camera.position.clone(), tgt: controls.target.clone(), up: camera.up.clone()}; curWinIdx = 0; }
     const gen = movieGen;
     const apply = () => {
       if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; }
-      adaptiveSpvCap = null; movieH = h;
+      adaptiveCtl.setMovieActive(true); movieH = h;
       renderer.setPixelRatio(1); renderer.setSize(w, h, false); curPR = docked === "thumb" ? PR : exactPR;   // draw()'s setPR is then a no-op
       const aspect = w / h;
       if (Number.isFinite(+pose.fov)) perspCam.fov = Math.max(15, Math.min(90, +pose.fov));
@@ -3517,8 +3635,16 @@ void main() {
   }
   function endMovie() {
     movieGen++; movieH = 0;
+    adaptiveCtl.setMovieActive(false);
+    if (postFxCanvas) {
+      postFxCanvas.width = 0;
+      postFxCanvas.height = 0;
+      postFxCanvas = null;
+    }
     if (!movieSaved || disposed) { movieSaved = null; return; }
-    const s = movieSaved; movieSaved = null; adaptiveSpvCap = s.spv;
+    const s = movieSaved; movieSaved = null;
+    movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
+    PR = calcPR(); exactPR = adaptiveCtl.resolveExactPR(PR); syncMovingRung();
     controls.target.copy(s.tgt); camera.position.copy(s.pos); camera.up.copy(s.up); camera.lookAt(controls.target);
     perspCam.fov = s.fov; controls.update(); resize(); spinKick();
     if (manifest && (species || wanted)) ensure().catch(() => {});
@@ -3527,26 +3653,37 @@ void main() {
      reduced further only by stride-2 point sampling like half2 (codes are log-encoded, never averaged), with the
      field's encoding range, volume window, colour map and the camera in the disk frame the cube is stored in */
   function getExportCube(maxN = 128) {
-    const k = species;
-    if (!manifest || !k || mode === "emission" || isVel(k) || !fld(k)) return {error: "No gas cube for this view"};
-    /* the finer L1 box when it holds the framed view (seen half-width at the target), else the whole L0 box */
-    const seen = camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360) * Math.max(1, perspCam.aspect || 1);
-    const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => { const it = TEX.get(keyOf("gas", k, l)), m = (manifest?.levels?.[l]?.n || 256) >> 1;
-      return it?.sub && it.sub.length === m * m * m; });
-    if (!L) return {error: "The cube is still loading"};
-    const it = TEX.get(keyOf("gas", k, L)), src = it.sub;
-    let data = src, n = Math.round(Math.cbrt(src.length));
-    while (n > maxN) { data = half2(data, n); n >>= 1; }
-    if (data === src) data = src.slice();   // a copy: the histogram and picking keep using the original
-    const f = fld(k), s = fieldTf(k, "volume"), g = app?.config?.galaxy || manifest?.galaxy || {};
-    /* stride: full-level voxels per exported voxel (half2 keeps voxel 2j, so the exported centre sits 0.5/stride voxel in);
-       mask: the L0 sphere the live raymarcher zeroes gas beyond (gasVal, uMask0) */
-    return {n, half: half(L), level: L, data, stride: Math.max(1, Math.round((it.n || 2 * n) / n)),
-      mask: L === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 0,
-      field: k, label: lab(k), units: f.units || "", vmin: f.vmin, vmax: f.vmax,
-      lo: +s.lo, hi: +s.hi, opacity: +s.opacity, volK: VOL.k, volGain: VOL.gain, cmap: s.cmap, lut: lut(s.cmap),
-      camera: {pos: toDisk(camera.position), target: toDisk(controls.target), up: toDisk(camera.up), fov: perspCam.fov},
-      galaxy: {sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null}};
+    const g = app?.config?.galaxy || manifest?.galaxy || {};
+    return buildExportCube({
+      maxN,
+      manifest,
+      species,
+      mode,
+      isVel,
+      fld,
+      TEX,
+      keyOf,
+      half,
+      half2,
+      mask0,
+      fieldTf,
+      lab,
+      VOL,
+      boxScale: 1,
+      lut,
+      RM,
+      lastCmap,
+      customLutSpecies: lastCmap === "__studio_custom__" ? lastCmapSpecies : null,
+      projMode,
+      hVis,
+      camera,
+      controls,
+      perspCam,
+      orthoCam,
+      curFov,
+      toDisk,
+      galaxy: { sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null },
+    });
   }
 
   function sampleRayVelocityProfile(p0, p1, nSamples = 72) {
@@ -3635,18 +3772,12 @@ void main() {
   }
 
   /* ---- Render Studio Pro Controls Engine Bridge ---- */
-  const EXTRA_STUDIO_LUTS = {
-    plasma: [[13, 8, 135], [126, 3, 168], [204, 71, 120], [248, 149, 64], [240, 249, 33]],
-    turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
-    "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
-  };
   let turntableSweepOn = false;
   let turntablePhase = 0;
 
   function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
     const out = new Uint8Array(256 * 4);
-    const stops = EXTRA_STUDIO_LUTS[cmapId];
-    const base = stops ? null : lut(cmapId === "ice-fire" ? "tng_ice" : cmapId, 256);
+    const base = lut(cmapId, 256);
     const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
     const isLin = scaleMode === "linear";
     const isoOn = Boolean(isoEnabled);
@@ -3655,18 +3786,8 @@ void main() {
       let t = i / 255;
       if (isLin) t = Math.pow(t, 0.72);
       t = Math.max(0, Math.min(1, Math.pow(t, 1 / g)));
-      let r = 0, gr = 0, b = 0;
-      if (stops) {
-        const pos = t * (stops.length - 1);
-        const idx = Math.min(stops.length - 2, Math.floor(pos));
-        const frac = pos - idx;
-        r = stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * frac;
-        gr = stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * frac;
-        b = stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * frac;
-      } else {
-        const src = Math.min(255, Math.round(t * 255)) * 4;
-        r = base[src]; gr = base[src + 1]; b = base[src + 2];
-      }
+      const src = Math.min(255, Math.round(t * 255)) * 4;
+      let r = base[src], gr = base[src + 1], b = base[src + 2];
       if (isoOn) {
         const dist = (i / 255) - isoT;
         const band = Math.exp(-(dist * dist) / (2 * 0.032 * 0.032));
@@ -3748,16 +3869,19 @@ void main() {
     render();
   }
 
+  let postFxCanvas = null;
   function compositePostFxToCanvas(sourceCanvas) {
     if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return sourceCanvas;
     const filterStr = canvas?.style?.filter || "";
     const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0;
     if (!filterStr && vignette <= 0.005) return sourceCanvas;
-    const out = document.createElement("canvas");
-    out.width = sourceCanvas.width;
-    out.height = sourceCanvas.height;
+    if (!postFxCanvas) postFxCanvas = document.createElement("canvas");
+    const out = postFxCanvas;
+    if (out.width !== sourceCanvas.width) out.width = sourceCanvas.width;
+    if (out.height !== sourceCanvas.height) out.height = sourceCanvas.height;
     const ctx = out.getContext("2d");
     if (!ctx) return sourceCanvas;
+    ctx.clearRect(0, 0, out.width, out.height);
     if (filterStr) ctx.filter = filterStr;
     ctx.drawImage(sourceCanvas, 0, 0, out.width, out.height);
     ctx.filter = "none";
@@ -3815,6 +3939,61 @@ void main() {
     if (Number.isFinite(+cam.fov)) {
       setFov(+cam.fov);
     }
+    let moved = false;
+    if (Array.isArray(cam.target) && cam.target.length === 3 && cam.target.every(x => Number.isFinite(+x))) {
+      controls.target.set(+cam.target[0], +cam.target[1], +cam.target[2]);
+      moved = true;
+    }
+    if (Array.isArray(cam.position) && cam.position.length === 3 && cam.position.every(x => Number.isFinite(+x))) {
+      camera.position.set(+cam.position[0], +cam.position[1], +cam.position[2]);
+      moved = true;
+    } else if (
+      Number.isFinite(+cam.azimuthDeg) ||
+      Number.isFinite(+cam.elevationDeg) ||
+      Number.isFinite(+cam.zoomKpc) ||
+      Number.isFinite(+cam.distance)
+    ) {
+      const curOff = camera.position.clone().sub(controls.target);
+      const curDist = Math.max(1e-3, curOff.length());
+      const az = Number.isFinite(+cam.azimuthDeg) ? (+cam.azimuthDeg * Math.PI) / 180 : Math.atan2(curOff.dot(Yv), curOff.dot(Xv));
+      const el = Number.isFinite(+cam.elevationDeg)
+        ? (Math.max(-89, Math.min(89, +cam.elevationDeg)) * Math.PI) / 180
+        : Math.asin(Math.max(-1, Math.min(1, curOff.dot(Lv) / curDist)));
+      const cosE = Math.cos(el);
+      const dir = Lv.clone().multiplyScalar(Math.sin(el)).addScaledVector(Xv, cosE * Math.cos(az)).addScaledVector(Yv, cosE * Math.sin(az)).normalize();
+      const targetDist = Number.isFinite(+cam.distance) && +cam.distance > 0
+        ? +cam.distance
+        : Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && projMode !== "ortho"
+          ? +cam.zoomKpc / Math.max(1e-4, Math.tan(curFov * Math.PI / 360))
+          : curDist;
+      camera.position.copy(controls.target).addScaledVector(dir, targetDist);
+      camera.up.copy(upFor(dir));
+      if (projMode === "ortho" && Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && Number.isFinite(orthoCam.top)) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, Math.abs(orthoCam.top) / +cam.zoomKpc));
+      }
+      moved = true;
+    }
+    if (Array.isArray(cam.up) && cam.up.length === 3 && cam.up.every(x => Number.isFinite(+x))) {
+      const u = new T.Vector3(+cam.up[0], +cam.up[1], +cam.up[2]);
+      if (u.lengthSq() > 1e-8) { camera.up.copy(u.normalize()); moved = true; }
+    }
+    if (Number.isFinite(+cam.orthoTop) && +cam.orthoTop > 0) {
+      const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+      const hv = +cam.orthoTop;
+      orthoCam.top = hv; orthoCam.bottom = -hv; orthoCam.left = -hv * aspect; orthoCam.right = hv * aspect;
+      moved = true;
+    }
+    if (Number.isFinite(+cam.orthoZoom) && +cam.orthoZoom > 0) {
+      orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, +cam.orthoZoom));
+      moved = true;
+    }
+    if (moved) {
+      anim++;
+      orthoCam.updateProjectionMatrix();
+      syncPerspectiveNearPlane();
+      camera.lookAt(controls.target);
+      controls.update();
+    }
     render();
   }
 
@@ -3838,21 +4017,25 @@ void main() {
         if (volLo !== undefined) tfPatch.lo = volLo;
         if (volHi !== undefined) tfPatch.hi = volHi;
       }
+      const resolvedCmap = typeof v.colormap === "string" ? v.colormap : "inferno";
       if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
       if (v.quality === "draft") studioQualitySpv = 0.65;
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
       else if (v.quality === "balanced") studioQualitySpv = null;
-      if (studioQualitySpv !== null && U.uSpv) U.uSpv.value = studioQualitySpv;
-      const needsCustomLut =
-        (typeof v.colormap === "string" && v.colormap !== "inferno") ||
+      if (studioQualitySpv !== null && U.uSpv) U.uSpv.value = adaptiveCtl.clampExactSpv(studioQualitySpv);
+      const hasCustomTransform =
         Math.abs((v.gamma ?? 1.0) - 1.0) > 1e-3 ||
         (v.scaleMode ?? "log") !== "log" ||
         Boolean(v.isoEnabled) ||
+        !CMAPS.includes(resolvedCmap);
+      const needsCustomLut =
+        hasCustomTransform ||
+        resolvedCmap !== "inferno" ||
         lastCmap === "__studio_custom__";
       if (needsCustomLut) {
         const lutBytes = buildStudioLutBytes(
-          typeof v.colormap === "string" ? v.colormap : "inferno",
+          resolvedCmap,
           v.gamma ?? 1.0,
           v.scaleMode ?? "log",
           v.isoEnabled ?? false,
@@ -3860,7 +4043,8 @@ void main() {
         );
         RM.lutTex.image.data.set(lutBytes);
         RM.lutTex.needsUpdate = true;
-        lastCmap = "__studio_custom__";
+        lastCmap = hasCustomTransform ? "__studio_custom__" : resolvedCmap;
+        lastCmapSpecies = species;
       }
       if (studioTf2d?.enabled) applyStudioTf2dUniforms();
       else if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
@@ -3905,50 +4089,21 @@ void main() {
 
   function setAdaptiveQuality(directive) {
     if (disposed || !directive || typeof directive !== "object") return;
-    const rawDpr = Number(directive.dprScale);
-    if (Number.isFinite(rawDpr) && rawDpr > 0) {
-      adaptiveDprCap = Math.max(0.5, Math.min(2.0, rawDpr));
-    }
-    const rawInteractiveDpr = Number(directive.interactiveDprScale);
-    if (Number.isFinite(rawInteractiveDpr) && rawInteractiveDpr > 0) {
-      const hi = adaptiveDprCap !== null ? adaptiveDprCap : 2.0;
-      adaptiveInteractiveDprCap = Math.max(0.5, Math.min(hi, rawInteractiveDpr));
-    }
-    const rawSteps = Number(directive.raymarchSteps);
-    if (Number.isFinite(rawSteps) && rawSteps > 0) {
-      const clampedSteps = Math.max(24, Math.min(160, Math.round(rawSteps)));
-      adaptiveSpvCap = Math.max(0.25, Math.min(2.0, clampedSteps / 96));
-    }
-    const rawInteractiveSteps = Number(directive.interactiveRaymarchSteps);
-    if (Number.isFinite(rawInteractiveSteps) && rawInteractiveSteps > 0) {
-      const clampedISteps = Math.max(24, Math.min(160, Math.round(rawInteractiveSteps)));
-      const hiSpv = adaptiveSpvCap !== null ? adaptiveSpvCap : 2.0;
-      adaptiveInteractiveSpvCap = Math.max(0.25, Math.min(hiSpv, clampedISteps / 96));
-    }
-    const rawFps = Number(directive.targetFps);
-    if (rawFps === 24 || rawFps === 30 || rawFps === 60) {
-      adaptiveTargetFps = rawFps;
-    }
-    adaptiveQualitySnapshot = {
-      deviceTier: typeof directive.deviceTier === "string" ? directive.deviceTier : null,
-      backend: typeof directive.backend === "string" ? directive.backend : "webgl2",
-      targetFps: adaptiveTargetFps,
-      dprCap: adaptiveDprCap,
-      interactiveDprCap: adaptiveInteractiveDprCap,
-      spvCap: adaptiveSpvCap,
-      interactiveSpvCap: adaptiveInteractiveSpvCap,
-      preserveViewState: true,
-    };
+    const snap = adaptiveCtl.applyDirective(directive);
+    if (!snap) return;
+    if (adaptiveCtl.isMovieActive()) return;
+    movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
     PR = calcPR();
-    exactPR = PR;
+    exactPR = adaptiveCtl.resolveExactPR(PR);
     syncMovingRung();
     setPR(exactPR);
     render();
   }
 
-  Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
-    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
-    setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
+  Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
+    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, setRenderPaused, compositePostFxToCanvas,
+    blitMat, getPostFxState: () => ({ ...studioPostFx }),
+    setAdaptiveQuality, getAdaptiveQuality: () => adaptiveCtl.getSnapshot(),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames, getExportCube, getCameraPose, renderMovieFrame, endMovie,
     sampleRayVelocityProfile, setSelectedRaySuppressed,
@@ -4028,7 +4183,7 @@ void main() {
   function thumbLabel() { const t = q(".v3d-tt .f"); if (t) t.textContent = species ? lab(species) : ""; }
   /* the thumbnail's slow turn about the disk normal: only while it is docked, on screen, the page visible, motion allowed */
   let fullOrbit = false;   // the full stage's orbit button (O): the same slow turn as the thumbnail, started by the user
-  const spinning = () => !!species && !document.hidden && !ctxLost && (docked === "thumb" ? thumbSpin && !reduced() && (io ? vis.thumb : true) : fullOrbit);
+  const spinning = () => !!species && !document.hidden && !hostPaused && !ctxLost && (docked === "thumb" ? thumbSpin && !reduced() && (io ? vis.thumb : true) : fullOrbit);
   const ORBIT_SVG = '<path d="M13.5 8A5.5 5.5 0 1 1 8 2.5"/><path d="M8 .8 10.2 2.5 8 4.2"/>', STOP_SVG = '<rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none"/>';
   let orbitDeg = 20, orbitAxis = "auto";
   /* owner 2026-11-14: the orbit axis, fixed when the orbit starts (or the axis changes) so the turn is one smooth rotation.
@@ -4055,6 +4210,19 @@ void main() {
   function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
+  function setRenderPaused(paused) {
+    const next = Boolean(paused);
+    if (hostPaused === next) return;
+    hostPaused = next;
+    if (hostPaused) {
+      if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; }
+      if (rqId) { cancelAnimationFrame(rqId); rqId = 0; rq = false; }
+      if (accT) { cancelAnimationFrame(accT); accT = 0; }
+    } else {
+      spinKick();
+      render();
+    }
+  }
   function spinKick() {
     if (spinning()) { if (!spinRaf) { spinLast = 0; spinRaf = requestAnimationFrame(spinTick); } }
     else if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; render(); } }
@@ -4062,8 +4230,8 @@ void main() {
   const _spinElevAxis = new T.Vector3();
   function spinTick(now) {
     spinRaf = 0; if (!spinning()) { lastMoveRaf = 0; render(); return; }
-    const th = docked === "thumb", minDt = th ? 1000 / THUMB.fps - 2 : 0;
-    if (!spinLast) spinLast = now - (th ? 1000 / THUMB.fps : 16);
+    const th = docked === "thumb", minDt = adaptiveCtl.computeSpinMinDt(th, THUMB.fps);
+    if (!spinLast) spinLast = now - (th ? 1000 / THUMB.fps : adaptiveCtl.getTargetMs());
     const dt = now - spinLast;
     if (dt >= minDt) {
       if (!th) stepGov(now);
@@ -4140,12 +4308,13 @@ void main() {
       if (lineBoot) { emisLine = lineBoot; const sel = q("#v3-emis-line"); if (sel) sel.value = emisLine; }
       /* tf3d: ?tf=<field>~<state> restores volume mode with that field's transfer function */
       if (tfBoot && canShow(tfBoot.k) && modeOk(tfBoot.k, "volume")) { k = tfBoot.k; mode = "volume"; markMode("volume"); speciesUnits();
-        if (tfOk(k) && tfBoot.enc) { const st = decodeTF(tfBoot.enc, tfCtx(k)); if (st) tfs[k] = {...st, preset: st.preset || "custom"}; } }
+        if (tfOk(k) && tfBoot.enc) { const st = decodeTF(tfBoot.enc, tfCtx(k)); if (st) { tfs[k] = {...st, preset: st.preset || "custom"};
+          if (st.ramp) { const s = fieldTf(k, "volume"), f = fld(k); s.lo = Math.max(f.vmin, Math.min(st.ramp.lo, f.vmax)); s.hi = Math.max(s.lo, Math.min(st.ramp.hi, f.vmax)); } } } }
       else if (modeBoot && modeOk(k || "nH", modeBoot)) { mode = modeBoot; markMode(modeBoot); speciesUnits(); }
       return setSpecies(k && canShow(k) ? k : fld("nH") ? "nH" : Object.keys(manifest.gas.fields)[0], {nonBlocking: true});
     })();
   }
-  Object.assign(viewer, {dock, _attachFull, _attachThumb, _start});
+  Object.assign(viewer, {dock, _attachFull, _attachThumb, _start, nearestLine});
   Object.defineProperty(viewer, "docked", {get: () => docked, enumerable: true});
   resize(); selId = null; refreshLines(); select(app.getState().id, true);
   return viewer;

@@ -30,8 +30,9 @@ use crate::ionization::IonId;
 use crate::kinematics::wilson_ci68;
 use crate::obs_benchmarks::two_sample_ks;
 use crate::profiles::{
-    compute_radial_profiles, infer_m200c_from_r200c, infer_r200c_from_m200c, RadialProfileRequest,
-    RadialProfileSector, K_B_KEV, KPC_CM, NE_OVER_NH_IONIZED, NTOT_OVER_NE_IONIZED,
+    compute_radial_profiles, infer_m200c_from_r200c, infer_m200c_from_r200c_cosmo,
+    infer_r200c_from_m200c, RadialProfileRequest, RadialProfileSector, K_B_KEV, KPC_CM,
+    NE_OVER_NH_IONIZED, NTOT_OVER_NE_IONIZED,
 };
 use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta};
 use rayon::prelude::*;
@@ -1265,6 +1266,8 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
     let snap = GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: name.clone(),
             format: phys.format,
             num_cells: x_kpc.len(),
@@ -1278,6 +1281,9 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
+            sanitized_counts: Default::default(),
         },
         x_kpc,
         y_kpc,
@@ -1329,14 +1335,15 @@ pub fn meta_from_loaded_snapshot(snap: &GasSnapshot, source_label: &str, spec: &
             if snap.meta.rvir_kpc > 0.1 {
                 snap.meta.rvir_kpc
             } else {
-                (snap.meta.box_size_kpc * 0.4).max(50.0)
+                (snap.meta.view_extent_kpc() * 0.4).max(50.0)
             }
         });
     let z = snap.meta.redshift.max(0.0);
+    let cosmo = snap.meta.cosmology_or_planck18();
     let m200c = spec
         .m200c_msun
         .filter(|v| v.is_finite() && *v > 1.0e6)
-        .unwrap_or_else(|| infer_m200c_from_r200c(r200c, z));
+        .unwrap_or_else(|| infer_m200c_from_r200c_cosmo(r200c, z, cosmo));
     let mstar = spec
         .mstar_msun
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -3307,5 +3314,39 @@ mod tests {
                 assert!((gb.fc_b - eb.fc_b).abs() <= 1.0e-12);
             }
         }
+    }
+
+    #[test]
+    fn r23_meta_from_loaded_snapshot_respects_snapshot_cosmology() {
+        let mut snap_p18 = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        snap_p18.meta.redshift = 0.0;
+        snap_p18.meta.rvir_kpc = 220.0;
+        snap_p18.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology::PLANCK18);
+
+        let mut snap_h70 = snap_p18.clone();
+        snap_h70.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology::CONCORDANCE_H70);
+
+        let spec = SimTargetSpec {
+            id: "cosmo-check".to_string(),
+            name: None,
+            suite: None,
+            scale: None,
+            m200c_msun: None,
+            mstar_msun: None,
+            r200c_kpc: Some(220.0),
+            redshift: None,
+            sfr_msun_yr: None,
+            cool_core: None,
+            use_active_snapshot: true,
+        };
+        let m_p18 = meta_from_loaded_snapshot(&snap_p18, "p18", &spec);
+        let m_h70 = meta_from_loaded_snapshot(&snap_h70, "h70", &spec);
+
+        let expected_ratio = (70.0_f64 / crate::cosmology::PLANCK18_H0_KMS_MPC).powi(2);
+        let actual_ratio = m_h70.m200c_msun / m_p18.m200c_msun;
+        assert!(
+            (actual_ratio - expected_ratio).abs() / expected_ratio < 1e-12,
+            "expected m200c ratio (70/67.36)^2 = {expected_ratio:.8}, got {actual_ratio:.8}"
+        );
     }
 }

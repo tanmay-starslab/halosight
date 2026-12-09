@@ -3,15 +3,19 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  FitsWorkspace,
   computeFitsCanvasHudLayout,
   computeNicePhysicalScalebar,
+  paintStretchColorbarRamp,
   sampleColorbarStretchFraction,
   type FitsCanvasRect,
 } from '../components/FitsWorkspace';
 import {
+  Observatory2DInspector,
   evalStretchValue,
   prepareStretchContext,
 } from '../components/Observatory2DInspector';
+import { lut } from '../engine/colormaps';
 
 const UI_ROOT = process.cwd();
 
@@ -249,6 +253,242 @@ describe('Wave 97D: 2D Maps Calm Graphite Polish & Colorbar/Scalebar Contrast', 
       Math.abs(biasedMid - evalStretchValue(biasedCtx, 50)) < 1e-12,
       'contrast/bias colorbar midpoint must match evalStretchValue',
     );
+  });
+
+  it('aligns FitsWorkspace.exportCanvasPng colorbar pixel ramp with drawCanvasColorbar across stretches and contrast/bias', () => {
+    const values = new Float32Array([0, 2, 5, 10, 25, 50, 80, 100]);
+    const desc = {
+      label: 'Test Map',
+      width: 4,
+      height: 2,
+      values,
+      unit: 'Jy/beam',
+      yUp: false,
+      diverging: false,
+    };
+
+    for (const mode of ['asinh', 'log', 'hist_eq'] as const) {
+      const sctx = prepareStretchContext(values, 0, 100, mode, false, false, 1.6, 0.38);
+
+      // Capture drawCanvasColorbar fills
+      const liveRects: Array<{ y: number; fill: string }> = [];
+      const liveCtx = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'top',
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        fillRect(this: { fillStyle: string }, _x: number, y: number, _w: number, _h: number) {
+          liveRects.push({ y, fill: String(this.fillStyle) });
+        },
+        strokeRect() {},
+        fillText() {},
+      };
+      const layout = computeFitsCanvasHudLayout(960, 760, 2);
+      const ws = Object.create(FitsWorkspace.prototype) as any;
+      ws.drawCanvasColorbar(
+        liveCtx as unknown as CanvasRenderingContext2D,
+        layout,
+        'viridis',
+        0,
+        100,
+        'Jy/beam',
+        false,
+        sctx,
+      );
+
+      // Capture exportCanvasPng colorbar fills with a mocked document.createElement('canvas')
+      const exportCbRects: Array<{ y: number; fill: string }> = [];
+      const origDoc = (globalThis as any).document;
+      const exportCtx = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'top',
+        imageSmoothingEnabled: true,
+        setTransform() {},
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        drawImage() {},
+        fillRect(x: number, y: number, w: number, h: number) {
+          // Colorbar bars in exportCanvasPng have width 14 and height 1
+          if (w === 14 && h === 1 && x > 100) {
+            exportCbRects.push({ y, fill: String(this.fillStyle) });
+          }
+        },
+        strokeRect() {},
+        fillText() {},
+      };
+      const fakeOffCanvas = {
+        width: 0,
+        height: 0,
+        getContext: () => exportCtx,
+        toBlob: (cb: (b: Blob) => void) => cb(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' })),
+      };
+      (globalThis as any).document = {
+        createElement: (tag: string) => (tag === 'canvas' ? fakeOffCanvas : { click() {}, remove() {} }),
+        body: { appendChild() {} },
+      };
+      (globalThis as any).URL = { createObjectURL: () => 'blob:mock', revokeObjectURL() {} };
+
+      try {
+        ws.currentMap = desc;
+        ws.mapRules = () => ({ export: false });
+        ws.redrawCanvas = () => {};
+        ws.drawSightlineOverlay = () => {};
+        ws.inspector = {
+          drawMapOverlays() {},
+          getStretch: () => mode,
+          getContrast: () => 1.6,
+          getBias: () => 0.38,
+        };
+        ws.opts = { onNotify() {} };
+        ws.rasterCache = {
+          map: desc,
+          key: 'cached',
+          canvas: fakeOffCanvas,
+          stretchLo: sctx.lo,
+          stretchHi: sctx.hi,
+          stretchCtx: sctx,
+        };
+        ws.exportCanvasPng();
+      } finally {
+        (globalThis as any).document = origDoc;
+      }
+
+      assert.ok(exportCbRects.length > 20, `expected colorbar pixels in exportCanvasPng for ${mode}`);
+      assert.ok(liveRects.length > 20, `expected colorbar pixels in drawCanvasColorbar for ${mode}`);
+
+      // Verify exact midpoint pixel matches paintStretchColorbarRamp (not linear ramp)
+      const midIdx = Math.floor(exportCbRects.length / 2);
+      const midFrac = 1 - midIdx / Math.max(1, exportCbRects.length - 1);
+      const expectedU = sampleColorbarStretchFraction(sctx, sctx.lo, sctx.hi, midFrac);
+      const table = lut('inferno');
+      const lutIdx = Math.max(0, Math.min(255, Math.round(expectedU * 255))) * 4;
+      const expectedRgb = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
+      assert.equal(exportCbRects[midIdx].fill, expectedRgb, `${mode} export colorbar midpoint must use stretched sampling`);
+
+      // Direct parity check against paintStretchColorbarRamp at identical dimensions
+      const refRects: string[] = [];
+      const refCtx = {
+        fillStyle: '',
+        fillRect(this: { fillStyle: string }, _x: number, _y: number, _w: number, _h: number) {
+          refRects.push(String(this.fillStyle));
+        },
+      };
+      paintStretchColorbarRamp(
+        refCtx as unknown as CanvasRenderingContext2D,
+        0,
+        0,
+        14,
+        exportCbRects.length,
+        'inferno',
+        sctx.lo,
+        sctx.hi,
+        sctx,
+      );
+      assert.deepEqual(
+        exportCbRects.map((r) => r.fill),
+        refRects,
+        `${mode} exportCanvasPng colorbar must match paintStretchColorbarRamp pixel-for-pixel`,
+      );
+    }
+  });
+
+  it('handles negative, mixed-sign, and sub-1e-6 PV slice bounds in Observatory2DInspector.drawPvDiagram', () => {
+    const pvCases = [
+      { label: 'negative absorption PV', vmin: -8.0, vmax: -1.5, vals: new Float32Array([-8, -5, -3, -1.5]) },
+      { label: 'mixed-sign PV', vmin: -4.0, vmax: 6.0, vals: new Float32Array([-4, -1, 2, 6]) },
+      { label: 'sub-1e-6 emissivity PV', vmin: 1e-24, vmax: 1e-18, vals: new Float32Array([1e-24, 5e-20, 5e-19, 1e-18]) },
+    ];
+
+    for (const tc of pvCases) {
+      let capturedImageData: Uint8ClampedArray | null = null;
+      const pvImg = { data: new Uint8ClampedArray(2 * 2 * 4) };
+      const pvCtx = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'top',
+        imageSmoothingEnabled: true,
+        setTransform() {},
+        setLineDash() {},
+        fillRect() {},
+        strokeRect() {},
+        fillText() {},
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        drawImage() {},
+      };
+      const insp = Object.create(Observatory2DInspector.prototype) as any;
+      insp.stretch = 'linear';
+      insp.contrast = 1.0;
+      insp.bias = 0.5;
+      insp.pvRasterBuf = {
+        width: 2,
+        height: 2,
+        cacheKey: '',
+        canvas: {},
+        ctx: {
+          putImageData(img: { data: Uint8ClampedArray }) {
+            capturedImageData = new Uint8ClampedArray(img.data);
+          },
+        },
+        imageData: pvImg,
+      };
+      insp.pvCmapKeyMap = new Map();
+      insp.pvCmapLutCache = new Map();
+      insp.pvCanvas = {
+        width: 0,
+        height: 0,
+        getBoundingClientRect: () => ({ width: 320, height: 220 }),
+        getContext: () => pvCtx,
+      };
+      insp.lastPv = {
+        n_pos: 2,
+        n_vel: 2,
+        vmin: tc.vmin,
+        vmax: tc.vmax,
+        values: tc.vals,
+        offset_kpc: [-10, 10],
+        velocity_kms: [-100, 100],
+        v_centroid_kms: [0, 0],
+      };
+
+      const origWin = (globalThis as any).window;
+      (globalThis as any).window = { devicePixelRatio: 1 };
+      try {
+        insp.drawPvDiagram();
+      } finally {
+        (globalThis as any).window = origWin;
+      }
+      assert.ok(capturedImageData !== null, `${tc.label}: drawPvDiagram must rasterize PV pixels`);
+      const bytes = capturedImageData as Uint8ClampedArray;
+      const firstPixel = `${bytes[0]},${bytes[1]},${bytes[2]}`;
+      const lastPixel = `${bytes[12]},${bytes[13]},${bytes[14]}`;
+      assert.notEqual(firstPixel, lastPixel, `${tc.label}: dynamic range must not collapse or clip to constant`);
+    }
   });
 
   it('enforces zero raw title=, zero dot separators, zero emojis, and WCAG 2.2 AA (>= 4.5:1) contrast', () => {

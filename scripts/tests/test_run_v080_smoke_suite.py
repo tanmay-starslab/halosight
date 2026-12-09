@@ -27,7 +27,22 @@ def _default_live_routes() -> Dict[str, Tuple[int, str, bytes]]:
         "/api/health": (
             200,
             "application/json",
-            json.dumps({"status": "ok", "version": "0.8.0"}).encode("utf-8"),
+            json.dumps({"status": "ok", "version": "0.8.2"}).encode("utf-8"),
+        ),
+        "/api/check-update": (
+            200,
+            "application/json",
+            json.dumps({"update_available": False, "current_version": "0.8.2"}).encode("utf-8"),
+        ),
+        "/api/cloudy/models": (
+            200,
+            "application/json",
+            json.dumps({"models": ["c17.03", "c23.01"]}).encode("utf-8"),
+        ),
+        "/api/cloudy/emissivities": (
+            200,
+            "application/json",
+            json.dumps({"model": "c17.03", "lines": []}).encode("utf-8"),
         ),
         "/docs/": (
             200,
@@ -107,8 +122,9 @@ def _write_minimal_clean_boundary_repo(root: Path) -> None:
 
 def test_real_repo_offline_smoke_suite_passes() -> None:
     report = smoke.run_smoke_suite(REPO_ROOT)
-    assert report["schema_version"] == smoke.SCHEMA_VERSION
-    assert report["release"] == "v0.8.0"
+    expected_release, expected_schema = smoke.resolve_release_metadata(REPO_ROOT)
+    assert report["schema_version"] == expected_schema
+    assert report["release"] == expected_release
     assert report["mode"] == "offline"
     assert report["base_url"] is None
     assert report["passed"] is True, json.dumps(report, indent=2)
@@ -202,6 +218,19 @@ def test_release_docs_and_paper_checks(tmp_path: Path) -> None:
     assert res.data["paper_ac_astro3dgs_present"] is True
     assert len(res.data["paper_ac_astro3dgs_files"]) == 3
 
+    # When Cargo.toml is present, CHANGELOG.md must contain its current version section
+    (tmp_path / "Cargo.toml").write_text('[workspace.package]\nversion = "0.8.2"\n', encoding="utf-8")
+    missing_ver = smoke.check_release_docs_and_paper(tmp_path)
+    assert missing_ver.ok is False
+    assert "[0.8.2]" in missing_ver.detail
+
+    (tmp_path / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [0.8.2] - 2026-12-01\n\n### Added\n- Release.\n",
+        encoding="utf-8",
+    )
+    with_ver = smoke.check_release_docs_and_paper(tmp_path)
+    assert with_ver.ok is True
+
 
 def test_scientific_boundary_clean_and_violations(tmp_path: Path) -> None:
     _write_minimal_clean_boundary_repo(tmp_path)
@@ -258,6 +287,16 @@ def test_scientific_boundary_clean_and_violations(tmp_path: Path) -> None:
     assert bad_route.ok is False
     assert any("routed through splats_api" in v for v in bad_route.data["violations"])
 
+    # Chained .route("/api/spectrum", get(...).post(splats_api::...)) must NOT truncate at first ')'
+    _write_minimal_clean_boundary_repo(tmp_path)
+    (tmp_path / "crates/cgs-server/src/lib.rs").write_text(
+        'router.route("/api/spectrum", get(routes_spectra::spectrum_get_handler).post(splats_api::splats_status_handler));\n',
+        encoding="utf-8",
+    )
+    chained_bad = smoke.check_astro_3dgs_scientific_boundary(tmp_path)
+    assert chained_bad.ok is False
+    assert any("routed through splats_api" in v for v in chained_bad.data["violations"])
+
 
 def test_ui_invariants_failure_handled_cleanly(tmp_path: Path) -> None:
     # Missing script
@@ -295,12 +334,15 @@ def test_live_server_ephemeral_all_pass(tmp_path: Path) -> None:
     payload = json.loads(out_file.read_text(encoding="utf-8"))
     assert payload["mode"] == "live"
     assert payload["passed"] is True
-    assert payload["total_checks"] == 7
-    assert payload["passed_checks"] == 7
+    assert payload["total_checks"] == 10
+    assert payload["passed_checks"] == 10
 
     live_checks = {c["name"]: c for c in payload["checks"] if c["category"] == "live"}
     assert set(live_checks.keys()) == {
         "live_api_health",
+        "live_check_update",
+        "live_cloudy_models",
+        "live_cloudy_emissivities",
         "live_docs",
         "live_splats_status",
     }
@@ -415,6 +457,9 @@ def test_live_server_auth_token_bearer_for_api_only(
         raw_report = out_file.read_text(encoding="utf-8")
         assert expected_token not in raw_report
         assert seen_auth_headers["/api/health"] == f"Bearer {expected_token}"
+        assert seen_auth_headers["/api/check-update"] == f"Bearer {expected_token}"
+        assert seen_auth_headers["/api/cloudy/models"] == f"Bearer {expected_token}"
+        assert seen_auth_headers["/api/cloudy/emissivities"] == f"Bearer {expected_token}"
         assert seen_auth_headers["/api/splats/status"] == f"Bearer {expected_token}"
         assert seen_auth_headers["/docs/"] is None
     finally:

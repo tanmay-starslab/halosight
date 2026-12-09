@@ -1,6 +1,6 @@
 # HaloSight *Astronomy and Computing* (`elsarticle`) Manuscript
 
-This directory contains the Elsevier `elsarticle` manuscript draft for **HaloSight** (v0.8.0), focusing on:
+This directory contains the Elsevier `elsarticle` manuscript draft for **HaloSight** (v0.8.2), focusing on:
 
 1. **Training-Free Moment-Conserving Hierarchical Astro-3DGS** (`crates/cgs-core/src/gaussian_splat.rs`): exact `f64` 0th/1st/2nd moment conservation via the parallel-axis theorem, $3\times 3$ Jacobi eigendecomposition, analytic EWA 3D-to-2D projection (Zwicker et al. 2001), optically thin additive and front-to-back Beer-Lambert radiative transfer, and `CGSSPLT1` importance-sorted prefix-streamable binary packs rendered via WebGPU compute EWA (`portals/shared/js/gaussianSplatWebGPU.js`) with automatic WebGL2 instanced fallback (`portals/shared/js/gaussianSplatRenderer.js`).
 2. **Progressive Multi-Scale Volume Exploration** (`crates/cgs-core/src/packfile.rs`): 3-tier `CGSPACK1` progressive volume refinement (`<1 ms` analytic prior $\to 64^3$ bundled preview $\to 256^3$ local SSD bricks).
@@ -9,7 +9,7 @@ This directory contains the Elsevier `elsarticle` manuscript draft for **HaloSig
 ## Files
 
 - `manuscript.tex` — Elsevier `elsarticle` (`preprint,12pt,authoryear`) LaTeX source referencing `figures/fig1_moment_conservation_lod.pdf`, `figures/fig2_psnr_vs_prefix_budget.pdf`, `figures/fig3_build_and_render_scaling.pdf`, and `figures/table1_benchmarks.tex`.
-- `references.bib` — Verified BibTeX bibliography (all DOIs cross-checked against `paper/paper.bib` and primary publisher records).
+- `references.bib` — BibTeX bibliography. `scripts/check_bib_dois.py` checks every DOI against its registry record (title and first author); the stored records in `paper/bib_doi_manifest.json` are enforced offline by `scripts/tests/test_bib_doi_manifest.py`.
 - `README.md` — Build and benchmark/figure reproduction instructions (this file).
 - `figures/` *(generated, not committed)* — Publication-grade Okabe-Ito vector `.pdf`, 300 DPI `.png`, and `table1_benchmarks.tex` artifacts produced by `scripts/generate_ac_paper_figures.py`.
 

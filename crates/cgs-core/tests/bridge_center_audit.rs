@@ -136,13 +136,20 @@ fn cosmic_rays_centers_on_bridge_snapshot() {
 
 #[test]
 fn dust_pol_centers_on_bridge_snapshot() {
+    use cgs_core::dust_pol::DustPolPreset;
     let (local, bridged) = make_local_and_bridge_pair(512, 105);
     let req = DustPolRequest {
         map_size: 24,
-        ..DustPolRequest::default()
+        ..DustPolRequest::from_preset(DustPolPreset::ActiveSnapshot)
     };
     let res_local = synthesize_dust_polarization(Some(&local), &req);
     let res_bridged = synthesize_dust_polarization(Some(&bridged), &req);
+    assert_eq!(res_local.preset_id, "active_snapshot");
+    assert_eq!(res_bridged.preset_id, "active_snapshot");
+    assert!(
+        res_local.stokes_i_mjy_sr.iter().any(|&v| v > 0.0),
+        "ActiveSnapshot synthesis should produce non-zero Stokes I"
+    );
     assert_eq!(res_local.mean_nh_cm3.len(), res_bridged.mean_nh_cm3.len());
     for (a, b) in res_local.mean_nh_cm3.iter().zip(res_bridged.mean_nh_cm3.iter()) {
         assert!((a - b).abs() <= 1e-9 * a.abs().max(1.0));

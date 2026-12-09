@@ -544,7 +544,7 @@ pub fn analyze_shocks(
                     (pos_i[1] + mult * step * n_s[1]) as f32,
                     (pos_i[2] + mult * step * n_s[2]) as f32,
                 ];
-                index.nearest_cell(pt).0
+                index.nearest_cell(pt).map_or(i, |(idx, _)| idx)
             };
 
             let up1 = probe_idx(1.0);
@@ -999,6 +999,8 @@ pub fn build_demo_icm_merger_snapshot() -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "Demo ICM Cluster Merger (Bow + Virial Accretion Shocks)".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1012,6 +1014,9 @@ pub fn build_demo_icm_merger_snapshot() -> GasSnapshot {
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
+            sanitized_counts: Default::default(),
         },
         x_kpc,
         y_kpc,
@@ -1126,6 +1131,8 @@ pub fn build_demo_cgm_outflow_snapshot() -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "Demo CGM Bipolar Outflow & Virial Shock".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1139,6 +1146,9 @@ pub fn build_demo_cgm_outflow_snapshot() -> GasSnapshot {
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
+            sanitized_counts: Default::default(),
         },
         x_kpc,
         y_kpc,
@@ -1903,6 +1913,8 @@ pub fn build_demo_jellyfish_snapshot() -> GasSnapshot {
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "Demo Cluster Jellyfish Galaxy (GASP / TNG50 RPS)".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1916,6 +1928,9 @@ pub fn build_demo_jellyfish_snapshot() -> GasSnapshot {
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
+            sanitized_counts: Default::default(),
         },
         x_kpc,
         y_kpc,
@@ -2206,6 +2221,7 @@ pub fn detect_xray_cavities_from_snapshot(
             size,
             half_extent_kpc: half_ext,
             camera: cam,
+            ionization_model: crate::ionization::IonizationModel::Cloudy17Fg11,
         },
     );
     let sb_map = bundle
@@ -2917,6 +2933,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: format!("Planar Shock Tube M={mach_true:.1}"),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2930,6 +2948,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -3018,6 +3039,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Uniform-Pressure Pure Shear Flow".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3031,6 +3054,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -3131,6 +3157,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Analytic Exponential Disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3144,6 +3172,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: gx,
             y_kpc: gy,
@@ -3392,6 +3423,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Consistent T-Cut RPS Test".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n_gas,
@@ -3405,6 +3438,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: gx,
             y_kpc: gy,
@@ -3504,6 +3540,8 @@ mod tests {
             GasSnapshot {
                 meta: SnapshotMeta {
                     periodic: false,
+                    periodic_origin_kpc: None,
+                    crop_radius_kpc: None,
                     name: "Gas-Only Disk".to_string(),
                     format: SimFormat::Synthetic,
                     num_cells: n,
@@ -3517,6 +3555,9 @@ mod tests {
                     yhat: yh,
                     lhat: lh,
                     cosmology: None,
+                    vsys_kms: None,
+                    file_to_local_basis: None,
+                    sanitized_counts: Default::default(),
                 },
                 x_kpc: gx,
                 y_kpc: gy,

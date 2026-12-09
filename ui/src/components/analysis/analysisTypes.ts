@@ -5,6 +5,7 @@ import type {
 } from '../../api/client';
 import type {
   AnalysisIonKey,
+  CloudyModelId,
   CosmicObject,
   IonSpectrum,
   PhaseColorMode,
@@ -12,6 +13,16 @@ import type {
   RadialSightlinePoint,
   StudioState,
 } from '../../types';
+
+export type { CloudyModelId };
+
+export function normalizeCloudyModelId(raw: string | null | undefined): CloudyModelId {
+  const v = String(raw ?? '').trim().toLowerCase();
+  if (v === 'c23-fg20' || v === 'c23' || v === 'c23.01' || v === 'fg20' || v.includes('c23')) {
+    return 'c23-fg20';
+  }
+  return 'c17-fg11';
+}
 
 export interface AnalysisIonOption {
   key: AnalysisIonKey;
@@ -341,7 +352,7 @@ export interface RawRayCellSample {
   log_z?: number;
 }
 
-export type CloudyModelId = 'c17-fg11' | 'c23-fg20';
+// Re-exported from ../../types so StudioState, FitsWorkspace, Viewport3D, and AnalysisView share one type.
 
 export interface CloudyModelSpec {
   id: CloudyModelId;

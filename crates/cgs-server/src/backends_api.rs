@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -41,13 +41,46 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "yt",
     "trident",
     "linetools",
+    "voigtfit",
     "rbcodes",
+    "msaexp",
+    "pianistpy",
+    "grizli",
+    "ppxf",
+    "bagpipes",
+    "prospector",
+    "dsps",
+    "galapy",
+    "lenstronomy",
+    "phoebe",
+    "rebound",
     "cloudy",
     "pyneb",
+    "powderday",
+    "radmc3d",
+    "radex",
+    "rockstar",
     "agama",
+    "galax",
     "gala",
     "galpy",
     "colossus",
+    "halox",
+    "halotools",
+    "halomod",
+    "pyigm",
+    "camb-class",
+    "cigale",
+    "galfit",
+    "eazy-sextractor",
+    "sep",
+    "swift",
+    "enzo-grackle",
+    "smart",
+    "pynbody-tangos",
+    "gizmo-fire",
+    "arepo-sublink",
+    "ramses",
     "emcee",
     "dynesty",
     "astropy",
@@ -90,9 +123,12 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "galapy",
     "powderday",
     "skirt",
+    "radmc3d",
     "radex",
     "galfit",
+    "statmorph",
     "eazy-sextractor",
+    "sep",
     "mesa",
     "phoebe",
     "agama",
@@ -106,6 +142,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "colossus",
     "camb-class",
     "halotools",
+    "halomod",
     "rebound",
     "smart",
     "thor",
@@ -116,6 +153,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "pynbody-tangos",
     "ramses",
     "rockstar",
+    "ytree",
     "swift",
     "emcee",
     "dynesty",
@@ -189,6 +227,10 @@ pub struct BackendPackageStatus {
     pub install_cmd: String,
     pub upgrade_cmd: String,
     pub mamba_cmd: String,
+    /// Managed env group this row was probed in (`envs::group_for_toolkit`), when that env is
+    /// installed; `None` means the default interpreter (`python_executable`).
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +270,8 @@ struct ProbeScriptPayload {
 pub struct BackendsStatusQuery {
     #[serde(default)]
     pub refresh: Option<String>,
+    #[serde(default)]
+    pub nocache: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,12 +301,29 @@ struct PersistedBackendsConfig {
 }
 
 #[derive(Clone)]
+pub(crate) struct BackendsProbeCacheEntry {
+    pub(crate) captured_at: Instant,
+    pub(crate) env_gen: u64,
+    pub(crate) envs_snapshot: Vec<(&'static str, String)>,
+    pub(crate) response: BackendsStatusResponse,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct BackendsProbeCacheInner {
+    pub(crate) epoch: u64,
+    pub(crate) entry: Option<BackendsProbeCacheEntry>,
+}
+
+#[derive(Clone)]
 pub struct BackendsState {
     cache_dir: PathBuf,
     config_path: PathBuf,
     modes: Arc<RwLock<BTreeMap<String, BackendExecutionMode>>>,
     persist_lock: Arc<Mutex<()>>,
-    pub(crate) probe_cache: Arc<Mutex<Option<(Instant, BackendsStatusResponse)>>>,
+    /// Last probe, with the managed envs installed at the time (`EnvsManager::installed_envs`
+    /// plus `EnvsManager::generation`) and an atomic invalidation epoch, so installing or
+    /// removing an env or package is seen at once rather than after the TTL.
+    pub(crate) probe_cache: Arc<RwLock<BackendsProbeCacheInner>>,
     semaphore: Arc<Semaphore>,
     /// Held for the whole run of one `POST /api/backends/install` (one pip at a time).
     pub(crate) install_lock: Arc<Mutex<()>>,
@@ -327,9 +388,40 @@ impl BackendsState {
             config_path,
             modes: Arc::new(RwLock::new(loaded_modes)),
             persist_lock: Arc::new(Mutex::new(())),
-            probe_cache: Arc::new(Mutex::new(None)),
+            probe_cache: Arc::new(RwLock::new(BackendsProbeCacheInner::default())),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
             install_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn probe_cache_epoch(&self) -> u64 {
+        self.probe_cache.read().map(|g| g.epoch).unwrap_or(0)
+    }
+
+    /// Return a cached probe response when unexpired and matching the current env snapshot.
+    pub(crate) fn get_cached_probe(
+        &self,
+        env_gen: u64,
+        envs_now: &[(&'static str, String)],
+    ) -> Option<BackendsStatusResponse> {
+        let guard = self.probe_cache.read().ok()?;
+        let entry = guard.entry.as_ref()?;
+        if entry.captured_at.elapsed() < PROBE_CACHE_TTL
+            && entry.env_gen == env_gen
+            && entry.envs_snapshot == envs_now
+        {
+            Some(entry.response.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Clear the in-memory backend probe cache and bump its epoch atomically so in-flight
+    /// probes started before this invalidation cannot repopulate stale entries.
+    pub fn invalidate_probe_cache(&self) {
+        if let Ok(mut guard) = self.probe_cache.write() {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.entry = None;
         }
     }
 
@@ -392,22 +484,30 @@ pub fn is_known_backend_id(id: &str) -> bool {
 }
 
 /// Pure helper for resolving the active Python executable from environment variables.
-pub fn resolve_python_from_env(
+/// Precedence: `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `"python3"`.
+pub fn resolve_python_from_env_full(
     cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
     virtual_env: Option<&str>,
     conda_prefix: Option<&str>,
 ) -> String {
     if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
         return py.to_string();
     }
-    for env_root in [virtual_env, conda_prefix].into_iter().flatten() {
+    for env_root in [cgs_python_env, virtual_env, conda_prefix]
+        .into_iter()
+        .flatten()
+    {
         let trimmed = env_root.trim();
         if trimmed.is_empty() {
             continue;
         }
         let base = Path::new(trimmed);
-        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
-            let candidate = base.join(rel);
+        if base.is_file() {
+            return base.to_string_lossy().into_owned();
+        }
+        for parts in [["bin", "python3"], ["bin", "python"], ["Scripts", "python.exe"]] {
+            let candidate = base.join(parts[0]).join(parts[1]);
             if candidate.is_file() {
                 return candidate.to_string_lossy().into_owned();
             }
@@ -416,11 +516,26 @@ pub fn resolve_python_from_env(
     "python3".to_string()
 }
 
+/// Pure helper for resolving the active Python executable from environment variables.
+pub fn resolve_python_from_env(
+    cgs_python: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> String {
+    resolve_python_from_env_full(cgs_python, None, virtual_env, conda_prefix)
+}
+
 pub fn resolve_python_executable() -> String {
     let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
     let venv = std::env::var("VIRTUAL_ENV").ok();
     let conda = std::env::var("CONDA_PREFIX").ok();
-    resolve_python_from_env(cgs_py.as_deref(), venv.as_deref(), conda.as_deref())
+    resolve_python_from_env_full(
+        cgs_py.as_deref(),
+        cgs_py_env.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
 }
 
 fn materialize_embedded_probe(cache_dir: &Path) -> Option<PathBuf> {
@@ -445,12 +560,7 @@ fn locate_probe_script(cache_dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/cgs_backends_probe.py"),
-        PathBuf::from("../scripts/cgs_backends_probe.py"),
-        PathBuf::from("../../scripts/cgs_backends_probe.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cgs_backends_probe.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("cgs_backends_probe.py");
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(found);
     }
@@ -484,7 +594,8 @@ fn canonical_import_name(id: &str) -> &'static str {
         "prospector" => "prospect",
         "cigale" => "pcigale",
         "skirt" => "pts",
-        "radex" => "spectralradex",
+        "radmc3d" => "radmc3dPy",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "camb-class" => "camb",
@@ -493,7 +604,7 @@ fn canonical_import_name(id: &str) -> &'static str {
         "enzo-grackle" => "pygrackle",
         "gizmo-fire" => "gizmo_analysis",
         "pynbody-tangos" => "pynbody",
-        "ramses" => "pymses",
+        "ramses" => "osyris",
         "swift" => "swiftsimio",
         _ => "",
     }
@@ -507,19 +618,18 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "cigale" => "pcigale",
         "galapy" => "galapy-fit",
         "skirt" => "skirt-pts",
-        "radex" => "spectralradex",
+        "radmc3d" => "radmc3dPy",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "xspec" => "pyxspec",
         "camb-class" => "camb",
-        "smart" => "smart-astro",
-        "thor" => "thor-orbit",
         "arepo-sublink" => "illustris_python",
         "athena" => "athena-read",
         "enzo-grackle" => "pygrackle",
         "gizmo-fire" => "gizmo_analysis",
         "pynbody-tangos" => "pynbody",
-        "ramses" => "pymses",
+        "ramses" => "osyris",
         "swift" => "swiftsimio",
         _ => "",
     }
@@ -585,28 +695,110 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             } else {
                 pip_override.to_string()
             };
+            let is_binary = matches!(
+                *id,
+                "cloudy"
+                    | "vpfit"
+                    | "skirt"
+                    | "radmc3d"
+                    | "galfit"
+                    | "xspec"
+                    | "rockstar"
+                    | "rascas"
+                    | "thor"
+            );
+            let binary_name = if is_binary { Some((*id).to_string()) } else { None };
+            let resolved_pip = if *id == "cloudy" { String::new() } else { pip_package.clone() };
+            let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "cloudy" => (
+                    "mamba install -c conda-forge cloudy".to_string(),
+                    "mamba update -c conda-forge cloudy".to_string(),
+                    "mamba install -c conda-forge cloudy".to_string(),
+                ),
+                "rockstar" => (
+                    "mamba install -c conda-forge rockstar".to_string(),
+                    "mamba update -c conda-forge rockstar".to_string(),
+                    "mamba install -c conda-forge rockstar".to_string(),
+                ),
+                "vpfit" => (
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "powderday" => (
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                ),
+                "skirt" => (
+                    "mamba install -c conda-forge skirt".to_string(),
+                    "mamba update -c conda-forge skirt".to_string(),
+                    "mamba install -c conda-forge skirt".to_string(),
+                ),
+                "radmc3d" => (
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                    "mamba update -c conda-forge radmc3d".to_string(),
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                ),
+                "rascas" => (
+                    "No pip package: build RASCAS from source".to_string(),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "halotools" | "halomod" => (
+                    "pip install halotools halomod".to_string(),
+                    "pip install --upgrade halotools halomod".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "thor" => (
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                ),
+                "smart" => (
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
+                ),
+                _ if is_binary => (
+                    format!("mamba install -c conda-forge {pip_package}"),
+                    format!("mamba update -c conda-forge {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                _ => (
+                    format!("pip install {pip_package}"),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+            };
             BackendPackageStatus {
                 id: (*id).to_string(),
                 toolkit_id: match *id {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "halomod" => "halotools".to_string(),
+                    "ytree" => "rockstar".to_string(),
+                    "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),
                 },
                 name: (*id).to_string(),
                 category: "Astrophysics".to_string(),
-                kind: if matches!(
-                    *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
-                ) {
+                kind: if is_binary {
                     "binary".to_string()
                 } else {
                     "python".to_string()
                 },
                 import_name,
-                pip_package: pip_package.clone(),
-                binary_name: None,
+                pip_package: resolved_pip,
+                binary_name,
                 binary_path: None,
                 installed: false,
                 version: None,
@@ -616,9 +808,10 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
-                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
-                mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+                install_cmd,
+                upgrade_cmd,
+                mamba_cmd,
+                env_group: None,
             }
         })
         .collect();
@@ -640,7 +833,80 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     }
 }
 
-pub(crate) async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse, bool) {
+/// Env group a catalog row is probed in, matching `envs::group_for_toolkit`.
+fn package_group(p: &BackendPackageStatus) -> Option<&'static str> {
+    crate::envs::group_for_toolkit(&p.import_name)
+        .or_else(|| crate::envs::group_for_toolkit(&p.id))
+}
+
+/// Replace `installed`/`version` of the rows in `group` with that group interpreter's probe.
+/// If the group probe failed, the rows read "not installed" rather than keep the default
+/// interpreter's answer, since runs of those toolkits use the group env.
+fn apply_group_probe(
+    packages: &mut [BackendPackageStatus],
+    group: &str,
+    probed: &Result<Vec<BackendPackageStatus>, String>,
+) {
+    for pkg in packages
+        .iter_mut()
+        .filter(|p| package_group(p) == Some(group))
+    {
+        let fresh = probed
+            .as_ref()
+            .ok()
+            .and_then(|v| v.iter().find(|q| q.id == pkg.id));
+        pkg.installed = fresh.is_some_and(|q| q.installed);
+        pkg.version = fresh.and_then(|q| q.version.clone());
+        pkg.env_group = Some(group.to_string());
+    }
+}
+
+/// Probe once per installed managed env (only groups that own catalog rows) and overlay the
+/// rows of that group, so the status describes the interpreter a run will actually use.
+/// shortcut: re-probes each installed group on every uncached refresh (TTL cache), not cached
+/// per lock hash; key the cache by lock hash if group probes get slow.
+async fn overlay_group_envs(
+    script: &str,
+    envs: &crate::envs::EnvsManager,
+    resp: &mut BackendsStatusResponse,
+) {
+    let mut groups: Vec<&'static str> = resp.packages.iter().filter_map(package_group).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for group in groups {
+        let Some(py) = envs.managed_python_for_group(group) else {
+            continue;
+        };
+        let py = py.to_string_lossy().into_owned();
+        let probed = match run_bounded_command(
+            &py,
+            &["-I", script], // isolated: the env's own packages only
+            PROBE_TIMEOUT,
+            PROBE_MAX_STDOUT_BYTES,
+            PROBE_MAX_STDERR_BYTES,
+        )
+        .await
+        {
+            Ok(out) if out.status.success() && !out.stdout_truncated => {
+                serde_json::from_slice::<ProbeScriptPayload>(&out.stdout)
+                    .map(|p| p.packages)
+                    .map_err(|e| format!("unparsable output: {e}"))
+            }
+            Ok(out) => Err(format!("exited with {}", out.status)),
+            Err(_) => Err("could not run or timed out".to_string()),
+        };
+        if let Err(e) = &probed {
+            tracing::warn!("Backend probe in managed env {group:?} failed: {e}");
+        }
+        apply_group_probe(&mut resp.packages, group, &probed);
+    }
+    resp.installed_packages = resp.packages.iter().filter(|p| p.installed).count();
+}
+
+pub(crate) async fn run_probe_uncached(
+    backends: &BackendsState,
+    envs: &crate::envs::EnvsManager,
+) -> (BackendsStatusResponse, bool) {
     let cache_dir = backends.cache_dir.clone();
     let prep = tokio::task::spawn_blocking(move || {
         let py_bin = resolve_python_executable();
@@ -702,24 +968,23 @@ pub(crate) async fn run_probe_uncached(backends: &BackendsState) -> (BackendsSta
                             pkg.binary_path = Some(sanitize_executable_label(raw_bin));
                         }
                     }
-                    (
-                        BackendsStatusResponse {
-                            ok: true,
-                            python_version: parsed.python_version,
-                            python_executable: sanitize_executable_label(&parsed.python_executable),
-                            env_type: parsed.env_type,
-                            env_name: parsed.env_name,
-                            probe_duration_ms: parsed.probe_duration_ms,
-                            probe_cached: false,
-                            probe_error: None,
-                            total_packages: parsed.total_packages,
-                            installed_packages: parsed.installed_packages,
-                            toolkit_count: parsed.toolkit_count,
-                            modes: BTreeMap::new(),
-                            packages: parsed.packages,
-                        },
-                        true,
-                    )
+                    let mut resp = BackendsStatusResponse {
+                        ok: true,
+                        python_version: parsed.python_version,
+                        python_executable: sanitize_executable_label(&parsed.python_executable),
+                        env_type: parsed.env_type,
+                        env_name: parsed.env_name,
+                        probe_duration_ms: parsed.probe_duration_ms,
+                        probe_cached: false,
+                        probe_error: None,
+                        total_packages: parsed.total_packages,
+                        installed_packages: parsed.installed_packages,
+                        toolkit_count: parsed.toolkit_count,
+                        modes: BTreeMap::new(),
+                        packages: parsed.packages,
+                    };
+                    overlay_group_envs(&script_arg, envs, &mut resp).await;
+                    (resp, true)
                 }
                 Err(err) => (
                     fallback_status(&py_bin, format!("Failed to parse backend probe JSON: {err}")),
@@ -771,35 +1036,84 @@ pub(crate) async fn run_probe_uncached(backends: &BackendsState) -> (BackendsSta
     }
 }
 
+const BACKENDS_STATUS_CACHE_CONTROL: &str = "private, no-cache";
+
+fn compute_backends_status_etag(payload: &BackendsStatusResponse) -> String {
+    let mut canonical = payload.clone();
+    canonical.probe_cached = false;
+    canonical.probe_duration_ms = 0;
+    let raw = serde_json::to_vec(&canonical).unwrap_or_default();
+    crate::compute_weak_sha256_etag(&raw)
+}
+
+fn backends_status_response_with_etag(
+    req_headers: &HeaderMap,
+    payload: BackendsStatusResponse,
+    cache_status: &'static str,
+) -> Response {
+    let etag = compute_backends_status_etag(&payload);
+    if crate::if_none_match_matches(req_headers, &etag) {
+        return crate::not_modified_response(&etag, BACKENDS_STATUS_CACHE_CONTROL);
+    }
+    let mut http_resp = Json(payload).into_response();
+    let headers = http_resp.headers_mut();
+    headers.insert(
+        crate::status_cache::X_CGS_CACHE_HEADER,
+        HeaderValue::from_static(cache_status),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(BACKENDS_STATUS_CACHE_CONTROL),
+    );
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, val);
+    }
+    http_resp
+}
+
 /// `GET /api/backends/status`
 pub async fn backends_status_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(query): Query<BackendsStatusQuery>,
-) -> Json<BackendsStatusResponse> {
-    let force_refresh = matches!(
-        query.refresh.as_deref().map(str::trim),
-        Some("1" | "true" | "yes")
-    );
+) -> Response {
+    let force_refresh = crate::status_cache::is_truthy_query_option(query.refresh.as_deref())
+        || crate::status_cache::is_truthy_query_option(query.nocache.as_deref());
     let modes = state.backends.snapshot_modes();
 
+    let cache_epoch = state.backends.probe_cache_epoch();
+    let env_gen = state.envs.generation();
+    let envs_now = state.envs.installed_envs();
     if !force_refresh {
-        let guard = state.backends.probe_cache.lock().await;
-        if let Some((captured_at, cached)) = guard.as_ref() {
-            if captured_at.elapsed() < PROBE_CACHE_TTL {
-                let mut resp = cached.clone();
-                resp.probe_cached = true;
-                return Json(apply_modes_overlay(resp, &modes));
-            }
+        if let Some(mut resp) = state.backends.get_cached_probe(env_gen, &envs_now) {
+            resp.probe_cached = true;
+            return backends_status_response_with_etag(
+                &req_headers,
+                apply_modes_overlay(resp, &modes),
+                "HIT",
+            );
         }
     }
 
-    let (fresh, cacheable) = run_probe_uncached(&state.backends).await;
-    if cacheable {
-        let mut guard = state.backends.probe_cache.lock().await;
-        *guard = Some((Instant::now(), fresh.clone()));
+    let (fresh, cacheable) = run_probe_uncached(&state.backends, &state.envs).await;
+    if cacheable && state.envs.generation() == env_gen {
+        if let Ok(mut guard) = state.backends.probe_cache.write() {
+            if guard.epoch == cache_epoch {
+                guard.entry = Some(BackendsProbeCacheEntry {
+                    captured_at: Instant::now(),
+                    env_gen,
+                    envs_snapshot: envs_now,
+                    response: fresh.clone(),
+                });
+            }
+        }
     }
     let latest_modes = state.backends.snapshot_modes();
-    Json(apply_modes_overlay(fresh, &latest_modes))
+    backends_status_response_with_etag(
+        &req_headers,
+        apply_modes_overlay(fresh, &latest_modes),
+        "MISS",
+    )
 }
 
 /// `POST /api/backends/mode`
@@ -1004,6 +1318,36 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
+    fn group_probe_replaces_only_the_rows_that_run_in_that_env() {
+        let mut rows = fallback_status("python3", "x".into()).packages;
+        for r in rows.iter_mut() {
+            r.installed = true; // the server's interpreter has everything
+        }
+        let mut probed = fallback_status("python3", "x".into()).packages;
+        let lt = probed.iter_mut().find(|p| p.id == "linetools").unwrap();
+        lt.installed = true;
+        lt.version = Some("0.3.2".into());
+        apply_group_probe(&mut rows, "cgm", &Ok(probed));
+        let row = |rows: &[BackendPackageStatus], id: &str| {
+            rows.iter().find(|p| p.id == id).unwrap().clone()
+        };
+        let r = |id: &str| row(&rows, id);
+        assert!(r("linetools").installed);
+        assert_eq!(r("linetools").env_group.as_deref(), Some("cgm"));
+        assert!(!r("trident").installed, "absent from the cgm probe");
+        assert_eq!(r("trident").env_group.as_deref(), Some("cgm"));
+        for id in ["emcee", "dynesty"] {
+            assert_eq!(r(id).env_group.as_deref(), Some("cgm"), "{id} runs in cgm managed env");
+        }
+        for id in ["agama", "galpy"] {
+            assert!(r(id).installed, "{id} keeps the server interpreter's answer");
+            assert_eq!(r(id).env_group, None, "{id}");
+        }
+        apply_group_probe(&mut rows, "dyn", &Err("crashed".into()));
+        assert!(!row(&rows, "galpy").installed, "a failed group probe reads not installed");
+    }
+
+    #[test]
     fn mode_parsing_and_effective_mode_rules() {
         assert_eq!(
             BackendExecutionMode::parse("auto"),
@@ -1076,6 +1420,7 @@ mod tests {
             "voigtfit",
             "pianistpy",
             "msaexp",
+    "ppxf",
             "pyigm",
             "rbcodes",
             "galax",
@@ -1324,8 +1669,10 @@ mod tests {
     fn fallback_status_matches_canonical_imports_and_engine_provenance() {
         let fb = fallback_status("python3", "probe unavailable".to_string());
         assert_eq!(fb.toolkit_count, 46);
-        assert_eq!(fb.total_packages, 51);
+        assert_eq!(fb.total_packages, fb.packages.len());
+        assert!(fb.total_packages >= 53);
         assert!(is_known_backend_id("yt-workbench"));
+        assert!(is_known_backend_id("sep"));
 
         for pkg in &fb.packages {
             assert_eq!(pkg.engine, "builtin_rust");
@@ -1342,6 +1689,10 @@ mod tests {
 
         let swift = fb.packages.iter().find(|p| p.id == "swift").unwrap();
         assert_eq!(swift.import_name, "swiftsimio");
+
+        let radex = fb.packages.iter().find(|p| p.id == "radex").unwrap();
+        assert_eq!(radex.import_name, "pythonradex");
+        assert_eq!(radex.pip_package, "pythonradex");
 
         // Verify engine provenance flips cleanly with apply_modes_overlay
         let mut resp = fb;
@@ -1374,24 +1725,27 @@ mod tests {
         assert_eq!(yt_after.engine, "builtin_rust");
 
         // An installed package with no execution path is never reported as the upstream engine.
-        let mut ppxf_resp = yt_overlaid;
-        ppxf_resp
+        let mut mesa_resp = yt_overlaid;
+        mesa_resp
             .packages
             .iter_mut()
-            .find(|p| p.id == "ppxf")
+            .find(|p| p.id == "mesa")
             .unwrap()
             .installed = true;
-        let mut ppxf_modes = BTreeMap::new();
-        ppxf_modes.insert("ppxf".to_string(), BackendExecutionMode::Upstream);
-        let ppxf_overlaid = apply_modes_overlay(ppxf_resp, &ppxf_modes);
-        let ppxf = ppxf_overlaid
+        let mut mesa_modes = BTreeMap::new();
+        mesa_modes.insert("mesa".to_string(), BackendExecutionMode::Upstream);
+        let mesa_overlaid = apply_modes_overlay(mesa_resp, &mesa_modes);
+        let mesa = mesa_overlaid
             .packages
             .iter()
-            .find(|p| p.id == "ppxf")
+            .find(|p| p.id == "mesa")
             .unwrap();
-        assert!(!ppxf.upstream_exec);
-        assert_eq!(ppxf.effective_mode, "preview");
-        assert_eq!(ppxf.engine, "builtin_rust");
+        assert!(!mesa.upstream_exec);
+        assert_eq!(mesa.effective_mode, "preview");
+        assert_eq!(mesa.engine, "builtin_rust");
+        assert!(UPSTREAM_EXEC_BACKENDS.contains(&"ppxf"));
+        assert!(UPSTREAM_EXEC_BACKENDS.contains(&"bagpipes"));
+        assert!(UPSTREAM_EXEC_BACKENDS.contains(&"prospector"));
         assert!(UPSTREAM_EXEC_BACKENDS
             .iter()
             .all(|id| is_known_backend_id(id)));
@@ -1441,5 +1795,181 @@ mod tests {
             state.backends.mode_for("yt-workbench"),
             BackendExecutionMode::Preview
         );
+    }
+
+    #[test]
+    fn r13_resolve_python_from_env_full_honors_cgs_python_env_and_trims_whitespace() {
+        let dir_env = crate::test_temp::unique_test_dir("cgs_r13_py_env");
+        let dir_venv = crate::test_temp::unique_test_dir("cgs_r13_venv");
+        let dir_conda = crate::test_temp::unique_test_dir("cgs_r13_conda");
+        for d in [&dir_env, &dir_venv, &dir_conda] {
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin").join("python3"), "#!/bin/sh\n").unwrap();
+        }
+        let s_env = dir_env.to_string_lossy().into_owned();
+        let s_venv = dir_venv.to_string_lossy().into_owned();
+        let s_conda = dir_conda.to_string_lossy().into_owned();
+
+        // Whitespace-only CGS_PYTHON falls through to CGS_PYTHON_ENV
+        assert_eq!(
+            resolve_python_from_env_full(Some("   "), Some(&s_env), Some(&s_venv), Some(&s_conda)),
+            dir_env.join("bin").join("python3").to_string_lossy()
+        );
+        // CGS_PYTHON_ENV omitted -> VIRTUAL_ENV beats CONDA_PREFIX
+        assert_eq!(
+            resolve_python_from_env_full(None, Some("  "), Some(&s_venv), Some(&s_conda)),
+            dir_venv.join("bin").join("python3").to_string_lossy()
+        );
+        // Only CONDA_PREFIX set
+        assert_eq!(
+            resolve_python_from_env_full(None, None, None, Some(&s_conda)),
+            dir_conda.join("bin").join("python3").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir_env);
+        let _ = std::fs::remove_dir_all(&dir_venv);
+        let _ = std::fs::remove_dir_all(&dir_conda);
+    }
+
+    #[test]
+    fn r13_package_group_maps_emcee_dynesty_to_cgm_and_upstream_exec_synced() {
+        for id in ["rebound", "grizli", "halotools", "pyigm", "camb-class", "cigale"] {
+            assert!(
+                UPSTREAM_EXEC_BACKENDS.contains(&id),
+                "{id} should be in UPSTREAM_EXEC_BACKENDS"
+            );
+        }
+        let fb = fallback_status("python3", "offline".to_string());
+        for sampler in ["emcee", "dynesty"] {
+            let pkg = fb
+                .packages
+                .iter()
+                .find(|p| p.id == sampler)
+                .unwrap_or_else(|| panic!("{sampler} missing from catalog"));
+            assert_eq!(package_group(pkg), Some("cgm"));
+        }
+    }
+
+    #[test]
+    fn r27_thor_fallback_status_is_binary_without_thor_orbit() {
+        let fb = fallback_status("python3", "offline".to_string());
+        let thor = fb
+            .packages
+            .iter()
+            .find(|p| p.id == "thor")
+            .expect("thor missing from fallback catalog");
+        assert_eq!(thor.kind, "binary");
+        assert_eq!(thor.pip_package, "thor");
+        assert_eq!(thor.binary_name.as_deref(), Some("thor"));
+        assert!(!thor.install_cmd.contains("thor-orbit"));
+        assert!(!thor.upgrade_cmd.contains("thor-orbit"));
+        assert!(!thor.mamba_cmd.contains("thor-orbit"));
+        assert!(thor.install_cmd.contains("cbyrohl/thor"));
+    }
+
+    #[tokio::test]
+    async fn test_backends_status_etag_304_and_mode_invalidation() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::TestTempDir::new("cgs-backends-etag-304");
+        let state = AppState::new("ui/dist", tmp.path());
+        let app = crate::build_router(state);
+
+        // 1. Cold GET /api/backends/status -> 200 OK with weak ETag
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let etag1 = r1
+            .headers()
+            .get(header::ETAG)
+            .expect("backends status must include ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag1.starts_with("W/\"") && etag1.ends_with('"'));
+        assert_eq!(
+            r1.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-cache"
+        );
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        assert!(!b1.is_empty());
+
+        // 2. Warm GET with matching If-None-Match -> 304 Not Modified, empty body, x-cgs-cache: HIT
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .header(header::IF_NONE_MATCH, &etag1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(r2.headers().get(header::ETAG).unwrap(), etag1.as_str());
+        assert_eq!(r2.headers().get("x-cgs-cache").unwrap(), "HIT");
+        assert!(r2.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 3. Mismatched If-None-Match -> 200 OK with full body
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .header(header::IF_NONE_MATCH, "W/\"different\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get(header::ETAG).unwrap(), etag1.as_str());
+        assert!(!r3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 4. Mutate a backend mode -> old ETag no longer matches -> 200 OK with new ETag
+        let mode_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"toolkit":"pyneb","mode":"preview"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .header(header::IF_NONE_MATCH, &etag1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        let etag2 = r4
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag1, etag2, "ETag must change after mode mutation");
     }
 }

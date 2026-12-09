@@ -3,7 +3,7 @@ import '../styles/export-modal.css';
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   escapeCsvCell,
   escapePythonString,
@@ -71,7 +71,7 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
+export function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   if (
     pngBytes.length < 33 ||
     pngBytes[0] !== 0x89 ||
@@ -99,6 +99,23 @@ function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   out.set(phys, 33);
   out.set(pngBytes.subarray(33), 54);
   return out;
+}
+
+function dataUrlToPngBytes(dataUrl: string): Uint8Array | null {
+  const prefix = 'data:image/png;base64,';
+  if (!dataUrl.startsWith(prefix) || typeof atob !== 'function') {
+    return null;
+  }
+  try {
+    const bin = atob(dataUrl.slice(prefix.length));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes.length >= 33 ? bytes : null;
+  } catch {
+    return null;
+  }
 }
 
 function sanitizeFilenameSlug(raw: string): string {
@@ -448,8 +465,9 @@ function ensureExportModalStyles(): void {
       padding: 18px;
     }
     .export-card {
+      position: relative;
       width: min(880px, calc(100vw - 32px));
-      max-height: calc(100vh - 36px);
+      max-height: calc(var(--vh, 100vh) - 36px);
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);
@@ -460,6 +478,22 @@ function ensureExportModalStyles(): void {
       display: flex;
       flex-direction: column;
       overflow: hidden;
+    }
+    .export-card[data-cursor='progress'],
+    .export-card [data-cursor='progress'] {
+      cursor: progress;
+    }
+    .export-card[data-cursor='wait'],
+    .export-card [data-cursor='wait'] {
+      cursor: wait;
+    }
+    .export-card button,
+    .export-card select {
+      min-width: 24px;
+      min-height: 24px;
+    }
+    .export-computing-pill {
+      max-width: 210px;
     }
     .modal-backdrop.open .export-card {
       animation: modal-glass-in 210ms var(--ease-flow) both;
@@ -601,7 +635,8 @@ function ensureExportModalStyles(): void {
       display: flex;
       align-items: center;
       justify-content: center;
-      background: color-mix(in srgb, var(--bg-canvas) 68%, transparent);
+      padding: 18px;
+      background: color-mix(in srgb, var(--bg-canvas) 72%, transparent);
       backdrop-filter: blur(4px);
       font-size: 11.5px;
       color: var(--text-secondary);
@@ -611,6 +646,21 @@ function ensureExportModalStyles(): void {
     }
     .export-preview-overlay.visible {
       opacity: 1;
+    }
+    .export-preview-skeleton {
+      width: min(360px, 86%);
+      pointer-events: none;
+    }
+    .export-preview-skeleton-label {
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    [data-theme='light'] .export-preview-overlay {
+      background: rgba(247, 247, 242, 0.78);
+    }
+    [data-theme='light'] .export-preview-skeleton-label {
+      color: #3f4450;
     }
     .export-footer-bar {
       display: flex;
@@ -1042,7 +1092,11 @@ function ensureExportModalStyles(): void {
     @media (prefers-reduced-motion: reduce) {
       .modal-backdrop.open .export-card,
       .export-preview-overlay,
-      .export-paper-package-btn {
+      .export-paper-package-btn,
+      .export-card .cgs-loading-hairline::after,
+      .export-card .cgs-computing-pill::before,
+      .export-card .cgs-computing-dot,
+      .export-card .cgs-skeleton-line::after {
         animation: none !important;
         transition: none !important;
       }
@@ -1051,11 +1105,16 @@ function ensureExportModalStyles(): void {
   document.head.appendChild(style);
 }
 
+const MAX_SESSION_FILE_BYTES = 2 * 1024 * 1024;
+
 export class ExportModal {
   readonly el: HTMLElement;
 
   private readonly opts: ExportModalOptions;
   private cardEl!: HTMLElement;
+  private loadingHairlineEl!: HTMLElement;
+  private computingPillEl!: HTMLElement;
+  private computingTextEl!: HTMLElement;
   private subtitleEl!: HTMLElement;
   private figurePanelEl!: HTMLElement;
   private ensemblePanelEl!: HTMLElement;
@@ -1133,42 +1192,70 @@ export class ExportModal {
         aria-labelledby="cgs-export-modal-title"
         tabindex="-1"
       >
+        <div
+          class="cgs-loading-hairline"
+          data-slot="export-loading-hairline"
+          hidden
+          aria-hidden="true"
+        ></div>
         <div class="export-header">
           <div class="export-header-left">
             <span class="export-header-icon" aria-hidden="true">${renderShellGlassIcon('status-png', 22)}</span>
             <div class="export-title-wrap">
-              <div id="cgs-export-modal-title" class="export-title">Export Studio</div>
+              <div id="cgs-export-modal-title" class="export-title">Export</div>
               <div class="export-subtitle mono" data-slot="subtitle">Publication Figure &amp; Research Session</div>
             </div>
           </div>
           <div class="export-header-right">
+            <div
+              class="cgs-computing-pill cgs-computing-pill--inline export-computing-pill"
+              data-slot="export-computing-pill"
+              role="status"
+              aria-live="polite"
+              hidden
+            >
+              <span class="cgs-computing-dot" aria-hidden="true"></span>
+              <span data-slot="export-computing-text">Working…</span>
+            </div>
             <div class="export-mode-seg" role="tablist" aria-label="Export mode">
               <button
                 type="button"
+                id="cgs-export-tab-figure"
                 class="export-mode-btn active"
-                role="tab"
+                role="tab" tabindex="0"
                 aria-selected="true"
+                aria-controls="cgs-export-panel-figure"
+                data-cursor="pointer"
                 data-export-mode="figure"
               >Publication Figure</button>
               <button
                 type="button"
+                id="cgs-export-tab-ensemble"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
+                aria-controls="cgs-export-panel-ensemble"
+                data-cursor="pointer"
                 data-export-mode="ensemble"
               >Halo Ensemble</button>
               <button
                 type="button"
+                id="cgs-export-tab-session"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
+                aria-controls="cgs-export-panel-session"
+                data-cursor="pointer"
                 data-export-mode="session"
               >Research Session</button>
               <button
                 type="button"
+                id="cgs-export-tab-script"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
+                aria-controls="cgs-export-panel-script"
+                data-cursor="pointer"
                 data-export-mode="script"
               >Python / CLI</button>
             </div>
@@ -1176,7 +1263,8 @@ export class ExportModal {
               type="button"
               class="icon-btn"
               data-export-close
-              aria-label="Close Export Studio"
+              data-cursor="pointer"
+              aria-label="Close Export"
               data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
@@ -1184,9 +1272,10 @@ export class ExportModal {
 
         <div class="export-body">
           <section
+            id="cgs-export-panel-figure"
             class="export-panel"
             role="tabpanel"
-            aria-label="Publication Figure PNG"
+            aria-labelledby="cgs-export-tab-figure"
             data-export-panel="figure"
           >
             <div class="export-toolbar">
@@ -1198,12 +1287,14 @@ export class ExportModal {
                       type="button"
                       class="segmented-btn active"
                       data-export-theme="dark"
+                      data-cursor="pointer"
                       aria-pressed="true"
                     >Dark Observatory</button>
                     <button
                       type="button"
                       class="segmented-btn"
                       data-export-theme="light"
+                      data-cursor="pointer"
                       aria-pressed="false"
                     >Light Journal Paper</button>
                   </div>
@@ -1216,12 +1307,14 @@ export class ExportModal {
                       type="button"
                       class="segmented-btn active"
                       data-export-resolution="2"
+                      data-cursor="pointer"
                       aria-pressed="true"
                     >2× Publication</button>
                     <button
                       type="button"
                       class="segmented-btn"
                       data-export-resolution="3"
+                      data-cursor="pointer"
                       aria-pressed="false"
                     >3× Print</button>
                   </div>
@@ -1233,27 +1326,41 @@ export class ExportModal {
                   type="button"
                   class="mini-pill-btn"
                   data-open-figure-composer
+                  data-cursor="pointer"
                   data-tooltip="Open 2×2 / 1+2 / 3-Column ApJ &amp; MNRAS Multi-Panel Figure Composer (300 DPI PNG, Vector SVG, LaTeX)"
                 >Compose Multi-Panel Figure</button>
                 <button
                   type="button"
                   class="mini-pill-btn"
                   data-export-refresh
+                  data-cursor="pointer"
                   data-tooltip="Re-capture active 3D stage and spectral plots"
                 >${renderShellGlassIcon('status-sync', 14)}<span>Refresh Capture</span></button>
               </div>
             </div>
 
             <div class="export-preview-frame">
-              <canvas
+              <canvas role="img"
                 class="export-preview-canvas"
                 width="${FIGURE_BASE_W}"
                 height="${FIGURE_BASE_H}"
                 data-export-preview
                 aria-label="Publication figure live preview"
               ></canvas>
-              <div class="export-preview-overlay mono" data-slot="preview-overlay">
-                Capturing WebGL2 stage &amp; plots…
+              <div
+                class="export-preview-overlay mono"
+                data-slot="preview-overlay"
+                role="status"
+                aria-live="polite"
+                aria-busy="false"
+                aria-label="Capturing publication figure preview"
+              >
+                <div class="cgs-skeleton-card export-preview-skeleton">
+                  <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:46%"></div>
+                  <div class="cgs-skeleton-line" style="width:82%"></div>
+                  <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:64%"></div>
+                  <div class="export-preview-skeleton-label">Capturing WebGL2 stage &amp; plots…</div>
+                </div>
               </div>
             </div>
 
@@ -1263,9 +1370,10 @@ export class ExportModal {
           </section>
 
           <section
+            id="cgs-export-panel-ensemble"
             class="export-panel"
             role="tabpanel"
-            aria-label="Halo Ensemble Table"
+            aria-labelledby="cgs-export-tab-ensemble"
             data-export-panel="ensemble"
             hidden
           >
@@ -1278,7 +1386,7 @@ export class ExportModal {
               <div class="export-ensemble-controls">
                 <label class="export-ensemble-field">
                   <span class="export-ensemble-field-label">Ion</span>
-                  <select class="export-ensemble-select mono" data-ensemble-ion aria-label="Ensemble ion">
+                  <select class="export-ensemble-select mono" data-ensemble-ion data-cursor="pointer" aria-label="Ensemble ion">
                     <option value="OVI">OVI</option>
                   </select>
                 </label>
@@ -1312,7 +1420,7 @@ export class ExportModal {
 
                 <label class="export-ensemble-field">
                   <span class="export-ensemble-field-label">Bins</span>
-                  <select class="export-ensemble-select mono" data-ensemble-bins aria-label="Radial bin count">
+                  <select class="export-ensemble-select mono" data-ensemble-bins data-cursor="pointer" aria-label="Radial bin count">
                     <option value="4">4 bins</option>
                     <option value="5" selected>5 bins</option>
                     <option value="6">6 bins</option>
@@ -1351,6 +1459,7 @@ export class ExportModal {
                     class="primary-btn"
                     style="height:29px;padding:0 12px;font-size:12px;"
                     data-ensemble-copy-latex
+                    data-cursor="pointer"
                     data-tooltip="Copy ready-to-paste ApJ deluxetable LaTeX to clipboard"
                   >Copy ApJ LaTeX</button>
                   <button
@@ -1358,6 +1467,7 @@ export class ExportModal {
                     class="mini-pill-btn"
                     style="height:29px;padding:0 11px;font-size:12px;"
                     data-ensemble-download-tex
+                    data-cursor="pointer"
                     data-tooltip="Download ApJ deluxetable .tex file"
                   >Download .tex</button>
                   <button
@@ -1365,6 +1475,7 @@ export class ExportModal {
                     class="mini-pill-btn"
                     style="height:29px;padding:0 11px;font-size:12px;"
                     data-ensemble-download-radial-csv
+                    data-cursor="pointer"
                     data-tooltip="Download binned radial summary table as CSV"
                   >Radial Stats CSV</button>
                   <button
@@ -1372,6 +1483,7 @@ export class ExportModal {
                     class="mini-pill-btn"
                     style="height:29px;padding:0 11px;font-size:12px;"
                     data-ensemble-download-catalog-csv
+                    data-cursor="pointer"
                     data-tooltip="Download filtered full sightline catalog CSV"
                   >Full Sightline Catalog CSV</button>
                 </div>
@@ -1381,9 +1493,10 @@ export class ExportModal {
           </section>
 
           <section
+            id="cgs-export-panel-session"
             class="export-panel"
             role="tabpanel"
-            aria-label="Research Session JSON"
+            aria-labelledby="cgs-export-tab-session"
             data-export-panel="session"
             hidden
           >
@@ -1405,9 +1518,10 @@ export class ExportModal {
           </section>
 
           <section
+            id="cgs-export-panel-script"
             class="export-panel"
             role="tabpanel"
-            aria-label="Reproducible Python SDK and CLI Script"
+            aria-labelledby="cgs-export-tab-script"
             data-export-panel="script"
             hidden
           >
@@ -1438,6 +1552,7 @@ export class ExportModal {
                   class="primary-btn"
                   style="height:30px;padding:0 13px;font-size:12px;"
                   data-export-copy-python
+                  data-cursor="pointer"
                   data-tooltip="Copy self-contained cgs_client Python script to clipboard"
                 >Copy Reproducible Python Script</button>
                 <button
@@ -1445,6 +1560,7 @@ export class ExportModal {
                   class="mini-pill-btn"
                   style="height:30px;padding:0 11px;font-size:12px;"
                   data-export-copy-cli
+                  data-cursor="pointer"
                   data-tooltip="Copy equivalent curl CLI command to clipboard"
                 >Copy CLI curl</button>
                 <button
@@ -1452,6 +1568,7 @@ export class ExportModal {
                   class="mini-pill-btn"
                   style="height:30px;padding:0 11px;font-size:12px;"
                   data-export-download-py
+                  data-cursor="pointer"
                   data-tooltip="Download reproducible Python script (.py)"
                 >Download .py</button>
               </div>
@@ -1470,6 +1587,7 @@ export class ExportModal {
               <select
                 class="export-fits-select mono"
                 data-export-fits-field
+                data-cursor="pointer"
                 aria-label="FITS physical field layer"
                 data-tooltip="Physical field or ion layer to export in FITS 4.0 WCS format"
               >
@@ -1485,6 +1603,7 @@ export class ExportModal {
               <select
                 class="export-fits-select mono"
                 data-export-fits-axis
+                data-cursor="pointer"
                 aria-label="2D FITS projection axis"
                 data-tooltip="Line-of-sight projection axis for 2D FITS map"
               >
@@ -1498,12 +1617,14 @@ export class ExportModal {
                 type="button"
                 class="mini-pill-btn export-fits-btn"
                 data-export-fits-2d
+                data-cursor="pointer"
                 data-tooltip="Export 128×128 2D projected physical map as standard FITS 4.0 with kpc WCS headers"
               >Download 2D FITS (WCS)</button>
               <button
                 type="button"
                 class="mini-pill-btn export-fits-btn"
                 data-export-fits-cube
+                data-cursor="pointer"
                 data-tooltip="Export 48×48×48 3D voxelized datacube as standard FITS 4.0 (NAXIS=3) with kpc WCS headers"
               >Download 3D FITS Cube (WCS)</button>
             </div>
@@ -1524,6 +1645,7 @@ export class ExportModal {
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-session-load-btn
+              data-cursor="pointer"
               data-tooltip="Restore workspace from a saved .cgs-session.json file"
             >Load Session</button>
             <button
@@ -1531,6 +1653,7 @@ export class ExportModal {
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-session-save
+              data-cursor="pointer"
               data-tooltip="Download reproducible .cgs-session.json workspace snapshot"
             >Save Session (.json)</button>
             <button
@@ -1538,6 +1661,7 @@ export class ExportModal {
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-export-catalog-csv
+              data-cursor="pointer"
               data-tooltip="Download RFC-4180 CSV catalog of all sightlines in the active halo"
             >Export Catalog CSV</button>
             <button
@@ -1545,6 +1669,7 @@ export class ExportModal {
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-export-copy-citations
+              data-cursor="pointer"
               data-tooltip="Copy verified NASA ADS BibTeX entries for the active galaxy, scale, and atomic data"
             >Copy Citations (BibTeX)</button>
             <button
@@ -1552,6 +1677,7 @@ export class ExportModal {
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-open-vo-interop
+              data-cursor="pointer"
               data-tooltip="Open IVOA VOTable 1.4, SAMP Hub Bridge (TOPCAT/Aladin/DS9), .cgs.json Session Bundles & Auto-BibTeX"
             >VO / SAMP / BibTeX</button>
             <span class="export-status mono" data-export-status role="status" aria-live="polite"></span>
@@ -1563,12 +1689,14 @@ export class ExportModal {
               type="button"
               class="export-paper-package-btn"
               data-export-paper-package
+              data-cursor="pointer"
               data-tooltip="Download reproducible publication bundle (.zip): figure, ApJ deluxetable*, CSV data, reproduce.py, BibTeX, and provenance.json"
             >Paper Package (.zip)</button>
             <button
               type="button"
               class="primary-btn"
               data-export-download-png
+              data-cursor="pointer"
             >Download PNG</button>
           </div>
         </div>
@@ -1576,6 +1704,9 @@ export class ExportModal {
     `;
 
     this.cardEl = this.el.querySelector('.export-card')!;
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="export-loading-hairline"]')!;
+    this.computingPillEl = this.el.querySelector('[data-slot="export-computing-pill"]')!;
+    this.computingTextEl = this.el.querySelector('[data-slot="export-computing-text"]')!;
     this.subtitleEl = this.el.querySelector('[data-slot="subtitle"]')!;
     this.figurePanelEl = this.el.querySelector('[data-export-panel="figure"]')!;
     this.ensemblePanelEl = this.el.querySelector('[data-export-panel="ensemble"]')!;
@@ -1799,18 +1930,22 @@ export class ExportModal {
         suite: ctx.suite,
         scale: ctx.scale,
       });
-      void copyTextToClipboard(bibtex).then(() => {
+      void copyTextToClipboard(bibtex).then((ok) => {
         if (this.destroyed) return;
-        this.setFigureStatus('Copied verified NASA ADS BibTeX');
-        copyCitationsBtn.textContent = 'Copied BibTeX';
-        if (this.copyCitationsTimer !== null) {
-          window.clearTimeout(this.copyCitationsTimer);
+        if (ok) {
+          this.setFigureStatus('Copied verified NASA ADS BibTeX ✓', 'ok');
+          copyCitationsBtn.textContent = 'Copied BibTeX';
+          if (this.copyCitationsTimer !== null) {
+            window.clearTimeout(this.copyCitationsTimer);
+          }
+          this.copyCitationsTimer = window.setTimeout(() => {
+            this.copyCitationsTimer = null;
+            if (this.destroyed) return;
+            copyCitationsBtn.textContent = 'Copy Citations (BibTeX)';
+          }, 1600);
+        } else {
+          this.setFigureStatus('Clipboard unavailable for BibTeX', 'error');
         }
-        this.copyCitationsTimer = window.setTimeout(() => {
-          this.copyCitationsTimer = null;
-          if (this.destroyed) return;
-          copyCitationsBtn.textContent = 'Copy Citations (BibTeX)';
-        }, 1600);
       });
     });
 
@@ -1835,6 +1970,7 @@ export class ExportModal {
   private focusTrap: ModalFocusTrap | null = null;
 
   open(initialMode?: ExportModalMode): void {
+    if (this.destroyed) return;
     const wasOpen = this.openState;
     if (!wasOpen) {
       this.previousFocus =
@@ -1856,7 +1992,6 @@ export class ExportModal {
     if (initialMode) {
       this.activeMode = initialMode;
     }
-    this.syncModeUI();
     this.updateHeaderSubtitle(ctx);
     this.updateFigureMetaLine();
     this.renderSessionSummary(ctx);
@@ -1873,6 +2008,9 @@ export class ExportModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    // Sync roving tablist attributes after revealing the dialog (`aria-hidden="false"`)
+    // so `isRovingTabAvailable` does not treat every tab as hidden.
+    this.syncModeUI();
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
 
     if (!wasOpen) {
@@ -1899,16 +2037,71 @@ export class ExportModal {
   }
 
   private destroyed = false;
+  private pngExportGen = 0;
   private fitsAbortController: AbortController | null = null;
   private packageAbortController: AbortController | null = null;
   private copyCitationsTimer: number | null = null;
   private focusRafId: number | null = null;
+  private activeExports = new Map<string, string>();
+
+  private setExportActivity(key: string, label: string | null): void {
+    const active = (this.activeExports ??= new Map<string, string>());
+    if (label && label.trim().length > 0) {
+      active.set(key, label);
+    } else {
+      active.delete(key);
+    }
+    const busy = active.size > 0;
+    if (this.loadingHairlineEl) {
+      this.loadingHairlineEl.hidden = !busy;
+    }
+    if (this.computingPillEl && this.computingTextEl) {
+      this.computingPillEl.hidden = !busy;
+      if (busy) {
+        const latest = Array.from(active.values())[active.size - 1];
+        this.computingTextEl.textContent = latest;
+      }
+    }
+    if (this.cardEl) {
+      if (busy) {
+        if (this.cardEl.dataset) this.cardEl.dataset.cursor = 'progress';
+      } else {
+        if (this.cardEl.dataset) delete this.cardEl.dataset.cursor;
+      }
+    }
+  }
+
+  private setButtonBusy(btn: HTMLButtonElement | null | undefined, busy: boolean): void {
+    if (!btn) return;
+    btn.disabled = busy;
+    if (btn.dataset) {
+      btn.dataset.cursor = busy ? 'wait' : 'pointer';
+    } else {
+      btn.setAttribute?.('data-cursor', busy ? 'wait' : 'pointer');
+    }
+    if (busy) {
+      btn.setAttribute?.('aria-busy', 'true');
+    } else {
+      btn.removeAttribute?.('aria-busy');
+    }
+  }
 
   private abortPendingExports(): void {
+    this.pngExportGen++;
     this.fitsAbortController?.abort();
     this.fitsAbortController = null;
     this.packageAbortController?.abort();
     this.packageAbortController = null;
+    this.activeExports?.clear();
+    this.setExportActivity('__reset__', null);
+    this.setButtonBusy(this.downloadPngBtn, false);
+    this.setButtonBusy(this.paperPackageBtn, false);
+    this.setButtonBusy(this.fits2dBtn, false);
+    this.setButtonBusy(this.fitsCubeBtn, false);
+    if (this.previewOverlayEl) {
+      this.previewOverlayEl.classList.remove('visible');
+      this.previewOverlayEl.setAttribute('aria-busy', 'false');
+    }
   }
 
   private clearPreviewCache(): void {
@@ -1948,6 +2141,7 @@ export class ExportModal {
   }
 
   setMode(mode: ExportModalMode): void {
+    if (this.destroyed) return;
     this.activeMode = mode;
     this.syncModeUI();
     const ctx = this.opts.getContext();
@@ -2055,11 +2249,11 @@ export class ExportModal {
     this.downloadPngBtn.className = isFigure ? 'primary-btn' : 'mini-pill-btn';
     this.downloadPngBtn.style.height = isFigure ? '' : '28px';
     this.downloadPngBtn.style.padding = isFigure ? '' : '0 11px';
-    this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {
-      const active = btn.dataset.exportMode === this.activeMode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
+    const modeBtns = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]'));
+    modeBtns.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.exportMode === this.activeMode);
     });
+    syncRovingTablistState(modeBtns, (btn) => btn.dataset.exportMode === this.activeMode);
   }
 
   private syncThemeButtons(): void {
@@ -2177,9 +2371,11 @@ export class ExportModal {
             redshift: ctx.redshift,
           };
 
-    this.fits2dBtn.disabled = true;
-    this.fitsCubeBtn.disabled = true;
-    this.setFitsStatus(kind === '2d' ? `Writing ${field} 2D FITS...` : `Voxelizing ${field} 3D FITS...`);
+    this.setButtonBusy(this.fits2dBtn, true);
+    this.setButtonBusy(this.fitsCubeBtn, true);
+    const fitsLabel = kind === '2d' ? `Writing ${field} 2D FITS…` : `Voxelizing ${field} 3D FITS…`;
+    this.setExportActivity('fits', fitsLabel);
+    this.setFitsStatus(fitsLabel);
 
     this.fitsAbortController?.abort();
     const controller = new AbortController();
@@ -2219,10 +2415,11 @@ export class ExportModal {
     } finally {
       if (this.fitsAbortController === controller) {
         this.fitsAbortController = null;
-      }
-      if (!this.destroyed) {
-        this.fits2dBtn.disabled = false;
-        this.fitsCubeBtn.disabled = false;
+        if (!this.destroyed) {
+          this.setExportActivity('fits', null);
+          this.setButtonBusy(this.fits2dBtn, false);
+          this.setButtonBusy(this.fitsCubeBtn, false);
+        }
       }
     }
   }
@@ -2516,10 +2713,13 @@ export class ExportModal {
   }
 
   async refreshPreview(): Promise<void> {
+    if (this.destroyed) return;
     const reqId = ++this.previewReqId;
     const ctx = this.opts.getContext();
     this.updateHeaderSubtitle(ctx);
     this.previewOverlayEl.classList.add('visible');
+    this.previewOverlayEl.setAttribute('aria-busy', 'true');
+    this.setExportActivity('preview', 'Capturing preview…');
 
     let dataUrl: string | null = null;
     try {
@@ -2527,9 +2727,10 @@ export class ExportModal {
     } catch {
       dataUrl = null;
     }
+    if (this.destroyed || reqId !== this.previewReqId) return;
 
     const img3d = await loadImageFromDataUrl(dataUrl);
-    if (reqId !== this.previewReqId) return;
+    if (this.destroyed || reqId !== this.previewReqId) return;
 
     let rightCanvases: HTMLCanvasElement[] = [];
     try {
@@ -2545,6 +2746,8 @@ export class ExportModal {
     this.cached3dImg = img3d;
     this.cachedRightCanvases = rightCanvases;
     this.previewOverlayEl.classList.remove('visible');
+    this.previewOverlayEl.setAttribute('aria-busy', 'false');
+    this.setExportActivity('preview', null);
     this.drawPreviewFromCache(ctx);
   }
 
@@ -2561,13 +2764,18 @@ export class ExportModal {
   }
 
   private async downloadPublicationPng(): Promise<void> {
+    if (this.destroyed) return;
+    const exportGen = ++this.pngExportGen;
+    const isStale = () => this.destroyed || exportGen !== this.pngExportGen;
     const ctx = this.opts.getContext();
-    this.downloadPngBtn.disabled = true;
+    this.setButtonBusy(this.downloadPngBtn, true);
+    this.setExportActivity('png', 'Rendering PNG…');
     this.setFigureStatus('Rendering PNG…');
 
     try {
       if (!this.cached3dDataUrl && !this.cached3dImg) {
         await this.refreshPreview();
+        if (isStale()) return;
       }
 
       const outCanvas = document.createElement('canvas');
@@ -2587,36 +2795,54 @@ export class ExportModal {
       const blob = await new Promise<Blob | null>((resolve) => {
         outCanvas.toBlob((b) => resolve(b), 'image/png');
       });
+      if (isStale()) return;
 
       if (blob) {
         const rawBytes = new Uint8Array(await blob.arrayBuffer());
+        if (isStale()) return;
         const withDpi = injectPngDpi(rawBytes, dpi);
         const dpiCopy = new Uint8Array(withDpi.byteLength);
         dpiCopy.set(withDpi);
         triggerBlobDownload(new Blob([dpiCopy], { type: 'image/png' }), filename);
       } else {
         const dataUrl = outCanvas.toDataURL('image/png');
-        const a = document.createElement('a');
-        a.href = dataUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        const rawFromUrl = dataUrlToPngBytes(dataUrl);
+        if (rawFromUrl) {
+          const withDpi = injectPngDpi(rawFromUrl, dpi);
+          const dpiCopy = new Uint8Array(withDpi.byteLength);
+          dpiCopy.set(withDpi);
+          triggerBlobDownload(new Blob([dpiCopy], { type: 'image/png' }), filename);
+        } else if (dataUrl && dataUrl.startsWith('data:image/')) {
+          const a = document.createElement('a');
+          a.href = dataUrl;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } else {
+          throw new Error('Canvas PNG encoding returned empty output');
+        }
       }
 
+      if (isStale()) return;
       this.setFigureStatus(`Saved ${filename}`, 'ok');
     } catch (err) {
+      if (isStale()) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setFigureStatus(`PNG export failed: ${msg}`, 'error');
     } finally {
-      this.downloadPngBtn.disabled = false;
+      if (!this.destroyed && exportGen === this.pngExportGen) {
+        this.setExportActivity('png', null);
+        this.setButtonBusy(this.downloadPngBtn, false);
+      }
     }
   }
 
   private async downloadPaperPackage(): Promise<void> {
     if (this.destroyed) return;
     const ctx = this.opts.getContext();
-    this.paperPackageBtn.disabled = true;
+    this.setButtonBusy(this.paperPackageBtn, true);
+    this.setExportActivity('paper-package', 'Building Paper Package…');
     this.setFigureStatus('Building Paper Package (.zip)...');
 
     this.packageAbortController?.abort();
@@ -2684,9 +2910,10 @@ export class ExportModal {
     } finally {
       if (this.packageAbortController === controller) {
         this.packageAbortController = null;
-      }
-      if (!this.destroyed) {
-        this.paperPackageBtn.disabled = false;
+        if (!this.destroyed) {
+          this.setExportActivity('paper-package', null);
+          this.setButtonBusy(this.paperPackageBtn, false);
+        }
       }
     }
   }
@@ -3154,12 +3381,12 @@ export class ExportModal {
   private async copyPythonScript(): Promise<void> {
     const scripts = this.buildReproducibleScripts(this.opts.getContext());
     const ok = await copyTextToClipboard(scripts.python);
-    this.scriptStatusEl.classList.remove('ok', 'error');
+    this.scriptStatusEl.classList.remove('ok', 'error', 'is-ok', 'is-error');
     if (ok) {
-      this.scriptStatusEl.classList.add('ok');
+      this.scriptStatusEl.classList.add('ok', 'is-ok');
       this.scriptStatusEl.textContent = 'Copied Python SDK script to clipboard ✓';
     } else {
-      this.scriptStatusEl.classList.add('error');
+      this.scriptStatusEl.classList.add('error', 'is-error');
       this.scriptStatusEl.textContent = 'Clipboard unavailable — use Download .py';
     }
   }
@@ -3167,12 +3394,12 @@ export class ExportModal {
   private async copyCliScript(): Promise<void> {
     const scripts = this.buildReproducibleScripts(this.opts.getContext());
     const ok = await copyTextToClipboard(scripts.cli);
-    this.scriptStatusEl.classList.remove('ok', 'error');
+    this.scriptStatusEl.classList.remove('ok', 'error', 'is-ok', 'is-error');
     if (ok) {
-      this.scriptStatusEl.classList.add('ok');
+      this.scriptStatusEl.classList.add('ok', 'is-ok');
       this.scriptStatusEl.textContent = 'Copied curl CLI snippet to clipboard ✓';
     } else {
-      this.scriptStatusEl.classList.add('error');
+      this.scriptStatusEl.classList.add('error', 'is-error');
       this.scriptStatusEl.textContent = 'Clipboard unavailable';
     }
   }
@@ -3183,8 +3410,8 @@ export class ExportModal {
     const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
     const filename = `halosight-reproduce-${slug}.py`;
     triggerBlobDownload(new Blob([`${scripts.python}\n`], { type: 'text/x-python;charset=utf-8' }), filename);
-    this.scriptStatusEl.classList.remove('error');
-    this.scriptStatusEl.classList.add('ok');
+    this.scriptStatusEl.classList.remove('error', 'is-error');
+    this.scriptStatusEl.classList.add('ok', 'is-ok');
     this.scriptStatusEl.textContent = `Saved ${filename} ✓`;
   }
 
@@ -3210,40 +3437,62 @@ export class ExportModal {
   }
 
   private async handleSessionFileSelected(file: File): Promise<void> {
+    if (file.size > MAX_SESSION_FILE_BYTES) {
+      this.setSessionStatus(
+        `Session file "${file.name}" exceeds maximum allowed size of ${Math.round(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`,
+        'error',
+      );
+      return;
+    }
+    this.setExportActivity('session-load', `Reading ${file.name}…`);
     this.setSessionStatus(`Reading ${file.name}…`);
-    let text = '';
     try {
-      text = await file.text();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setSessionStatus(`Could not read file: ${msg}`, 'error');
-      return;
-    }
+      let text = '';
+      try {
+        text = await file.text();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setSessionStatus(`Could not read file: ${msg}`, 'error');
+        return;
+      }
+      const textBytes = new TextEncoder().encode(text).byteLength;
+      if (textBytes > MAX_SESSION_FILE_BYTES) {
+        this.setSessionStatus(
+          `Session file "${file.name}" exceeds maximum allowed size of ${Math.round(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`,
+          'error',
+        );
+        return;
+      }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      this.setSessionStatus(`Invalid JSON in "${file.name}".`, 'error');
-      return;
-    }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        this.setSessionStatus(`Invalid JSON in "${file.name}".`, 'error');
+        return;
+      }
 
-    const validated = validateSessionPayload(parsed);
-    if (!validated.ok) {
-      this.setSessionStatus(validated.error, 'error');
-      return;
-    }
+      const validated = validateSessionPayload(parsed);
+      if (!validated.ok) {
+        this.setSessionStatus(validated.error, 'error');
+        return;
+      }
 
-    try {
-      await this.opts.onImportSession(validated.data);
-      uisfx.play('select');
-      const nextCtx = this.opts.getContext();
-      this.updateHeaderSubtitle(nextCtx);
-      this.renderSessionSummary(nextCtx);
-      this.setSessionStatus(`Loaded session from ${file.name}`, 'ok');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setSessionStatus(`Failed to apply session: ${msg}`, 'error');
+      try {
+        await this.opts.onImportSession(validated.data);
+        uisfx.play('select');
+        const nextCtx = this.opts.getContext();
+        this.updateHeaderSubtitle(nextCtx);
+        this.renderSessionSummary(nextCtx);
+        this.setSessionStatus(`Loaded session from ${file.name}`, 'ok');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setSessionStatus(`Failed to apply session: ${msg}`, 'error');
+      }
+    } finally {
+      if (!this.destroyed) {
+        this.setExportActivity('session-load', null);
+      }
     }
   }
 }

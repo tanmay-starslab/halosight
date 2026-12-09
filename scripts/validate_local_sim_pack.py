@@ -58,6 +58,8 @@ except ImportError:  # pragma: no cover
 # ---------------------------------------------------------------------------
 
 PACKFILE_EXTENSION = ".cgs-pack"
+# The pack builder and DREAMS bundles write volume.cgspack; cgs-server accepts both.
+PACKFILE_EXTENSIONS = (PACKFILE_EXTENSION, ".cgspack")
 MAX_PACK_FILENAME_BYTES = 255
 
 MIN_REDSHIFT = 0.0
@@ -907,7 +909,7 @@ def validate_pack_filename(filename: str) -> str | None:
     Mirrors ``crates/cgs-server/src/packfile_api.rs::validate_pack_filename``:
     - Valid UTF-8 with encoded length in ``1..=255`` bytes.
     - Must not contain ``\\0``, ``/``, ``\\``, or ``..``.
-    - Must end with ``.cgs-pack`` and have a non-empty stem before the suffix.
+    - Must end with ``.cgs-pack`` or ``.cgspack`` and have a non-empty stem before the suffix.
 
     Returns ``None`` if valid, or a human-readable error message if invalid.
     """
@@ -919,11 +921,28 @@ def validate_pack_filename(filename: str) -> str | None:
         return f"pack filename must be 1..={MAX_PACK_FILENAME_BYTES} UTF-8 bytes"
     if "\0" in filename or "/" in filename or "\\" in filename or ".." in filename:
         return "pack filename must not contain path separators, null bytes, or '..'"
-    if not filename.endswith(PACKFILE_EXTENSION) or len(filename) == len(PACKFILE_EXTENSION):
-        return f"pack filename must end with {PACKFILE_EXTENSION} and have a non-empty stem"
+    if not any(filename.endswith(ext) and len(filename) > len(ext) for ext in PACKFILE_EXTENSIONS):
+        return "pack filename must end with .cgs-pack or .cgspack and have a non-empty stem"
     if filename in (".", ".."):
         return "pack filename must be a single plain filename"
     return None
+
+
+def _invalid_pack_summary(path: Path, msg: str, size: int = 0) -> PackValidationSummary:
+    return PackValidationSummary(
+        filename=path.name,
+        path=str(path),
+        valid=False,
+        entry_count=0,
+        total_bytes=size,
+        total_raw_bytes=0,
+        total_compressed_bytes=0,
+        toc_crc32=None,
+        mean_lookup_us=None,
+        p95_lookup_us=None,
+        keys=(),
+        error=msg,
+    )
 
 
 def validate_pack_file(
@@ -936,34 +955,46 @@ def validate_pack_file(
     path = Path(pack_path)
     issues: list[ValidationIssue] = []
 
-    filename_err = validate_pack_filename(path.name)
-    if filename_err is not None:
-        msg = f"packfile {path.name!r} will be rejected by cgs-server: {filename_err}"
+    def fail(code: str, msg: str, size: int = 0) -> tuple[PackValidationSummary, list[ValidationIssue]]:
         issues.append(
             ValidationIssue(
                 severity="error",
-                code="INVALID_PACK_FILENAME",
+                code=code,
                 location=str(path),
                 message=msg,
             )
         )
-        size = path.stat().st_size if path.exists() and path.is_file() else 0
-        return (
-            PackValidationSummary(
-                filename=path.name,
-                path=str(path),
-                valid=False,
-                entry_count=0,
-                total_bytes=size,
-                total_raw_bytes=0,
-                total_compressed_bytes=0,
-                toc_crc32=None,
-                mean_lookup_us=None,
-                p95_lookup_us=None,
-                keys=(),
-                error=msg,
-            ),
-            issues,
+        return _invalid_pack_summary(path, msg, size=size), issues
+
+    filename_err = validate_pack_filename(path.name)
+    if filename_err is not None:
+        size = path.stat().st_size if not path.is_symlink() and path.exists() and path.is_file() else 0
+        return fail(
+            "INVALID_PACK_FILENAME",
+            f"packfile {path.name!r} will be rejected by cgs-server: {filename_err}",
+            size=size,
+        )
+
+    if path.is_symlink():
+        if pack_dir is not None:
+            try:
+                canon_dir = pack_dir.resolve(strict=True)
+                canon_file = path.resolve(strict=True)
+                canon_file.relative_to(canon_dir)
+            except (OSError, ValueError):
+                return fail(
+                    "PACK_SYMLINK_ESCAPE",
+                    f"packfile {path.name!r} resolves outside pack_dir {pack_dir} (symlink escape)",
+                )
+        return fail(
+            "PACK_SYMLINK_REJECTED",
+            f"packfile {path.name!r} is a symlink (cgs-server rejects all symlinks in CGS_PACK_DIR)",
+        )
+
+    if not path.is_file():
+        return fail(
+            "INVALID_PACK_FILE_TYPE",
+            f"packfile {path.name!r} is not a regular file",
         )
 
     if pack_dir is not None:
@@ -972,31 +1003,9 @@ def validate_pack_file(
             canon_file = path.resolve(strict=True)
             canon_file.relative_to(canon_dir)
         except (OSError, ValueError):
-            msg = f"packfile {path.name!r} resolves outside pack_dir {pack_dir} (symlink escape)"
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    code="PACK_SYMLINK_ESCAPE",
-                    location=str(path),
-                    message=msg,
-                )
-            )
-            return (
-                PackValidationSummary(
-                    filename=path.name,
-                    path=str(path),
-                    valid=False,
-                    entry_count=0,
-                    total_bytes=0,
-                    total_raw_bytes=0,
-                    total_compressed_bytes=0,
-                    toc_crc32=None,
-                    mean_lookup_us=None,
-                    p95_lookup_us=None,
-                    keys=(),
-                    error=msg,
-                ),
-                issues,
+            return fail(
+                "PACK_SYMLINK_ESCAPE",
+                f"packfile {path.name!r} resolves outside pack_dir {pack_dir} (symlink escape)",
             )
 
     try:
@@ -1104,10 +1113,10 @@ def _resolve_catalog_path(sim_dir: Path, explicit: str | os.PathLike[str] | None
 def _resolve_pack_dir(sim_dir: Path, explicit: str | os.PathLike[str] | None) -> Path:
     if explicit is not None:
         return Path(explicit)
-    if any(sim_dir.glob(f"*{PACKFILE_EXTENSION}")):
+    if any(any(sim_dir.glob(f"*{ext}")) for ext in PACKFILE_EXTENSIONS):
         return sim_dir
     packs_subdir = sim_dir / "packs"
-    if packs_subdir.is_dir() and any(packs_subdir.glob(f"*{PACKFILE_EXTENSION}")):
+    if packs_subdir.is_dir() and any(any(packs_subdir.glob(f"*{ext}")) for ext in PACKFILE_EXTENSIONS):
         return packs_subdir
     return sim_dir
 
@@ -1164,7 +1173,7 @@ def validate_local_sim_dir(
         )
     else:
         pack_files = sorted(
-            p for p in resolved_pack_dir.iterdir() if p.name.endswith(PACKFILE_EXTENSION)
+            p for p in resolved_pack_dir.iterdir() if p.name.endswith(PACKFILE_EXTENSIONS)
         )
         if not pack_files:
             issues.append(

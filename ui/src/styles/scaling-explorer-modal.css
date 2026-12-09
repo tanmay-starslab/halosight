@@ -2,14 +2,13 @@
 
 /* ===== Wave 25B: Catalog Scaling Explorer Modal ===== */
 .scaling-explorer-backdrop {
-  align-items: center;
-  padding: 18px;
+  z-index: var(--z-modal);
 }
 
 .scaling-explorer-card {
   width: min(1040px, calc(100vw - 36px));
-  height: min(740px, calc(100vh - 36px));
-  max-height: calc(100vh - 36px);
+  height: min(740px, calc(var(--vh, 100vh) - 36px));
+  max-height: calc(var(--vh, 100vh) - 36px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);

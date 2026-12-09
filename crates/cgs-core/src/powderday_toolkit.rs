@@ -29,6 +29,7 @@
 //!   and `M_star / L_V` with reduced `chi^2_nu`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -51,7 +52,8 @@ const C_UM_S: f64 = 2.997_924_58e14;
 /// Planck constant * c / k_B in um * K.
 const HC_OVER_KB_UM_K: f64 = 14_387.768_77;
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, PowderdayBridgeStatus)>>> = OnceLock::new();
+static BRIDGE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, PowderdayBridgeStatus)>>> =
+    OnceLock::new();
 
 /// Supported cosmological hydrodynamic snapshot suites.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +305,8 @@ pub struct PowderdayBridgeStatus {
     pub powderday_available: bool,
     pub firefly_available: bool,
     pub fsps_available: bool,
+    #[serde(default)]
+    pub hyperion_available: bool,
     pub powderday_version: Option<String>,
     pub firefly_version: Option<String>,
     pub bridge_mode: String,
@@ -1698,39 +1702,106 @@ fn run_firefly_inversion(
     }
 }
 
-/// Bounded local Python (`powderday` / `firefly` / `fsps`) bridge probe via [`crate::subprocess_probe`].
-pub fn detect_local_powderday_bridge() -> PowderdayBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
+/// Clear all cached Powderday/Firefly bridge probe results (e.g. after `/api/backends/install`).
+pub fn invalidate_powderday_bridge_cache() {
+    if let Some(cache) = BRIDGE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
+
+/// Probe whether `fsps` is import-discoverable in a specific Python interpreter without importing
+/// `fsps` (which raises `RuntimeError` when `SPS_HOME` is unset).
+pub fn probe_fsps_in_python(python_exe: &str) -> bool {
+    let trimmed = python_exe.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new(trimmed);
+    cmd.arg("-c").arg(
+        "import importlib.util, json; print(json.dumps(importlib.util.find_spec('fsps') is not None))",
+    );
+    if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        PROBE_TIMEOUT,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        if output.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                return val.as_bool().unwrap_or(false);
+            }
+        }
+    }
+    false
+}
+
+/// Bounded local Python (`powderday` / `firefly` / `fsps` / `hyperion`) bridge probe via
+/// [`crate::subprocess_probe`], honoring an explicit interpreter and `?refresh` bypass.
+pub fn detect_local_powderday_bridge_with_python(
+    python_exe: Option<&str>,
+    refresh: bool,
+) -> PowderdayBridgeStatus {
+    let explicit_py = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("CGS_PYTHON")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let cache_key = explicit_py.clone().unwrap_or_default();
+
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < BRIDGE_CACHE_TTL {
+                    return cached.clone();
+                }
             }
         }
     }
 
     let probe_script = r#"
-import json
-out = {"powderday": None, "firefly": None, "fsps": False}
-for pkg in ("powderday", "firefly"):
+import importlib.metadata, importlib.util, json
+def _probe(mod, dists=()):
     try:
-        m = __import__(pkg)
-        out[pkg] = getattr(m, "__version__", "installed")
+        spec = importlib.util.find_spec(mod)
     except Exception:
-        pass
-try:
-    import fsps
-    out["fsps"] = True
-except Exception:
-    pass
+        spec = None
+    if spec is None:
+        return None
+    for dist in (mod, *dists):
+        try:
+            return importlib.metadata.version(dist)
+        except Exception:
+            continue
+    return "installed"
+
+out = {
+    "powderday": _probe("powderday", ("powderday",)),
+    "firefly": _probe("firefly", ("firefly-stellar-pops", "firefly")),
+    "fsps": _probe("fsps", ("fsps",)) is not None,
+    "hyperion": _probe("hyperion", ("Hyperion", "hyperion")) is not None,
+}
 print(json.dumps(out))
 "#;
 
     let mut powderday_ver: Option<String> = None;
     let mut firefly_ver: Option<String> = None;
     let mut fsps_ok = false;
+    let mut hyperion_ok = false;
 
-    for exe in ["python3", "python"] {
+    let candidates: Vec<String> = match explicit_py {
+        Some(py) => vec![py],
+        None => vec!["python3".to_string(), "python".to_string()],
+    };
+
+    for exe in &candidates {
         let mut cmd = Command::new(exe);
         cmd.arg("-c").arg(probe_script);
         if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
@@ -1750,6 +1821,10 @@ print(json.dumps(out))
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
                     fsps_ok = val.get("fsps").and_then(|v| v.as_bool()).unwrap_or(false);
+                    hyperion_ok = val
+                        .get("hyperion")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     break;
                 }
             }
@@ -1758,18 +1833,25 @@ print(json.dumps(out))
 
     let powderday_available = powderday_ver.is_some();
     let firefly_available = firefly_ver.is_some();
-    // No run path calls powderday or firefly; installing them only enables the exported script.
-    let bridge_mode = if powderday_available || firefly_available {
-        "python_detected_script_export_only"
+    let bridge_mode = if powderday_available {
+        "upstream_ready"
+    } else if firefly_available {
+        "firefly_detected_script_export"
     } else {
         "native_rust_fallback"
     };
 
     let status_message = if powderday_available && firefly_available {
-        "Native Rust 3D dust-RT + Firefly inversion active; local Python powderday & firefly detected."
+        "Native Rust Analytical Preview active; local Python powderday & firefly detected."
+            .to_string()
+    } else if powderday_available {
+        "Native Rust Analytical Preview active; local Python powderday detected for upstream RT."
+            .to_string()
+    } else if firefly_available {
+        "Native Rust Analytical Preview active; local Python firefly detected (install powderday for Hyperion MCRT)."
             .to_string()
     } else {
-        "Native Rust 3D dust-RT + Firefly inversion active (install powderday/firefly to run the exported Hyperion MCRT script)."
+        "Native Rust Analytical Preview active (install powderday/fsps/hyperion for upstream Hyperion MCRT)."
             .to_string()
     };
 
@@ -1779,17 +1861,25 @@ print(json.dumps(out))
         powderday_available,
         firefly_available,
         fsps_available: fsps_ok,
+        hyperion_available: hyperion_ok,
         powderday_version: powderday_ver,
         firefly_version: firefly_ver,
         bridge_mode: bridge_mode.to_string(),
-        install_command: "pip install git+https://github.com/dnarayanan/powderday.git fsps".to_string(),
+        install_command: "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+            .to_string(),
         status_message,
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        guard.insert(cache_key, (Instant::now(), status.clone()));
     }
     status
+}
+
+/// Bounded local Python (`powderday` / `firefly` / `fsps` / `hyperion`) bridge probe via
+/// [`crate::subprocess_probe`].
+pub fn detect_local_powderday_bridge() -> PowderdayBridgeStatus {
+    detect_local_powderday_bridge_with_python(None, false)
 }
 
 /// Generate a canonical reproducible Python script invoking `powderday` + `firefly`.
@@ -2019,7 +2109,39 @@ mod tests {
                 ..Default::default()
             },
             PowderdayToolkitRequest {
+                log10_mstar_msun: f64::INFINITY,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
                 sfr_msun_yr: -5.0,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                metallicity_z_solar: 0.0,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                metallicity_z_solar: 5.0,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                gas_fraction: 0.99,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                r_eff_kpc: 0.05,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                redshift: -0.1,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                redshift: 15.0,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                firefly_snr: 1.0,
                 ..Default::default()
             },
             PowderdayToolkitRequest {
@@ -2036,6 +2158,14 @@ mod tests {
             },
             PowderdayToolkitRequest {
                 image_size: 4,
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                preset_id: String::new(),
+                ..Default::default()
+            },
+            PowderdayToolkitRequest {
+                preset_id: "a".repeat(MAX_PRESET_ID_LEN + 1),
                 ..Default::default()
             },
             PowderdayToolkitRequest {
@@ -2207,5 +2337,104 @@ mod tests {
         assert!((res.summary.energy_balance_ratio - 1.0).abs() <= 1e-9);
         assert_eq!(res.mock_images.len(), 4);
         assert!(res.firefly.reduced_chi2.is_finite() && res.firefly.reduced_chi2 > 0.0);
+    }
+
+    #[test]
+    fn build_powderday_firefly_script_parses_and_executes_in_python() {
+        let req = PowderdayToolkitRequest::default();
+        let res = run_powderday_toolkit(&req).expect("default run");
+        let script = build_powderday_firefly_script(&req, &res.summary);
+
+        let py = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".to_string());
+        let mut parse_cmd = Command::new(&py);
+        parse_cmd.arg("-c").arg(format!(
+            "import ast; ast.parse({:?}); print('AST_OK')",
+            script
+        ));
+        let parse_out = parse_cmd.output().expect("run python3 ast.parse");
+        assert!(
+            parse_out.status.success(),
+            "script failed ast.parse: {}",
+            String::from_utf8_lossy(&parse_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&parse_out.stdout).contains("AST_OK"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-pd-script-test-{}.py",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, &script).expect("write temp script");
+        let run_out = Command::new(&py).arg(&tmp).output().expect("execute script");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            run_out.status.success(),
+            "script execution failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run_out.stdout).contains("Powderday/Firefly config ready"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_local_powderday_bridge_finds_fsps_without_sps_home_and_honors_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-pd-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let site_dir = tmp.join("site");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        // Fake fsps that raises RuntimeError on import (simulating missing SPS_HOME),
+        // proving find_spec detects it without importing.
+        std::fs::write(
+            site_dir.join("fsps.py"),
+            "raise RuntimeError('You need to have the SPS_HOME environment variable')\n",
+        )
+        .unwrap();
+        std::fs::write(site_dir.join("powderday.py"), "__version__ = '0.9.1'\n").unwrap();
+        std::fs::write(site_dir.join("hyperion.py"), "__version__ = '0.9.10'\n").unwrap();
+
+        let py_real = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".to_string());
+        let shim = tmp.join("fake_python.sh");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nPYTHONPATH=\"{}\" exec \"{}\" \"$@\"\n",
+                site_dir.display(),
+                py_real
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        invalidate_powderday_bridge_cache();
+        let st1 = detect_local_powderday_bridge_with_python(Some(shim.to_str().unwrap()), true);
+        assert!(st1.powderday_available, "expected powderday_available=true");
+        assert!(st1.fsps_available, "expected fsps_available=true via find_spec without SPS_HOME");
+        assert!(st1.hyperion_available, "expected hyperion_available=true");
+        assert_eq!(st1.bridge_mode, "upstream_ready");
+        assert!(st1.install_command.contains("hyperion"));
+        assert!(st1.install_command.contains("fsps"));
+
+        // Remove powderday.py; cached call still sees powderday_available=true, refresh=true sees false
+        std::fs::remove_file(site_dir.join("powderday.py")).unwrap();
+        let st_cached =
+            detect_local_powderday_bridge_with_python(Some(shim.to_str().unwrap()), false);
+        assert!(st_cached.powderday_available, "expected cache hit");
+
+        let st_refreshed =
+            detect_local_powderday_bridge_with_python(Some(shim.to_str().unwrap()), true);
+        assert!(!st_refreshed.powderday_available, "expected refresh=true to bypass cache");
+        assert!(st_refreshed.fsps_available);
+
+        invalidate_powderday_bridge_cache();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

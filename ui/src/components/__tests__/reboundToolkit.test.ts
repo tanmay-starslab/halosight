@@ -3,9 +3,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  buildReboundCsvExport,
+  buildReboundJsonExport,
   DEFAULT_REBOUND_PARAMS,
   formatFinite,
   formatSci,
+  parseCustomBodiesText,
+  type ReboundToolkitResponse,
 } from '../ReboundToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, generateCanonicalDeckPreview } from '../../lib/toolkitRegistry';
@@ -100,5 +104,171 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
     assert.match(modalSrc, /e\.key\s*===\s*'ArrowRight'/);
     assert.match(modalSrc, /e\.key\s*===\s*'ArrowLeft'/);
     assert.match(modalSrc, /setAttribute\('tabindex'/);
+
+    // Managed dyn env status probe, honest provenance, 1-click install, exports, warnings, error clearing
+    assert.match(modalSrc, /\/api\/toolkits\/rebound\/status/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /data-action="install-env"/);
+    assert.match(modalSrc, /data-action="export-csv"/);
+    assert.match(modalSrc, /data-action="export-json"/);
+    assert.match(modalSrc, /data-action="upload-ic"/);
+    assert.match(modalSrc, /data-ctrl="tracked_body_index"/);
+    assert.match(modalSrc, /data-ctrl="engine_mode"/);
+    assert.match(modalSrc, /data-slot="warnings"/);
+    assert.match(modalSrc, /data-slot="error"/);
+    assert.match(modalSrc, /id="rebound-tend"[^>]*max="5000"/);
+    assert.match(modalSrc, /id="rebound-inc"[^>]*max="180"/);
+    assert.match(modalSrc, /id="rebound-ecc"[^>]*max="0\.95"/);
+    assert.match(modalSrc, /clearStaleResultsOnError/);
+    assert.match(modalSrc, /errJson\?\.error/);
+  });
+
+  it('parses custom Cartesian and Keplerian N-body CSV/JSON initial conditions and rejects invalid files', () => {
+    const cartCsv = [
+      'name,mass,x,y,z,vx,vy,vz',
+      'Star,1.0,0,0,0,0,0,0',
+      'Planet b,0.001,1.0,0,0,0,1.0,0',
+      'Planet c,0.0005,2.0,0,0,0,0.707,0',
+    ].join('\n');
+    const cartBodies = parseCustomBodiesText('system.csv', cartCsv);
+    assert.equal(cartBodies.length, 3);
+    assert.equal(cartBodies[0].name, 'Star');
+    assert.equal(cartBodies[1].x, 1.0);
+    assert.equal(cartBodies[2].vy, 0.707);
+
+    const kepJson = JSON.stringify({
+      bodies: [
+        { name: 'Primary', mass: 1.0 },
+        { name: 'Outer', mass: 1e-3, a: 2.5, e: 0.15, inc_deg: 12.0 },
+      ],
+    });
+    const kepBodies = parseCustomBodiesText('triple.json', kepJson);
+    assert.equal(kepBodies.length, 2);
+    assert.equal(kepBodies[1].a, 2.5);
+    assert.equal(kepBodies[1].e, 0.15);
+    assert.equal(kepBodies[1].inc_deg, 12.0);
+
+    assert.throws(() => parseCustomBodiesText('empty.csv', ''), /empty/i);
+    assert.throws(
+      () => parseCustomBodiesText('one.json', JSON.stringify([{ name: 'Solo', mass: 1.0 }])),
+      /at least 2 bodies/i,
+    );
+    assert.throws(
+      () =>
+        parseCustomBodiesText(
+          'zero.json',
+          JSON.stringify([
+            { name: 'Zero', mass: 0.0 },
+            { name: 'P', mass: 1e-3, a: 1.0 },
+          ]),
+        ),
+      /mass > 0/i,
+    );
+  });
+
+  it('builds CSV and JSON exports with trajectories, orbital elements, and provenance', () => {
+    const sampleResp: ReboundToolkitResponse = {
+      preset: 'binary_smbh_disk',
+      preset_label: 'Binary SMBH & Circumbinary Disk',
+      integrator: 'velocity_verlet',
+      integrator_label: 'Velocity-Verlet (Cartesian Leapfrog KDK)',
+      length_unit: 'pc',
+      time_unit: 'kyr',
+      mass_unit: '10^8 M_sun',
+      t_end: 10.0,
+      dt: 0.05,
+      times: [0.0, 5.0, 10.0],
+      rel_energy_error: [0.0, 1e-6, -2e-6],
+      rel_angmom_error: [0.0, 1e-13, 2e-13],
+      megno_series: [0.0, 1.8, 2.0],
+      megno_mean_series: [0.0, 1.7, 1.95],
+      bodies: [
+        {
+          name: 'SMBH Primary',
+          color: '#f43f5e',
+          mass: 0.6,
+          x: [0, 0.1, 0.2],
+          y: [0, -0.1, -0.2],
+          z: [0, 0, 0],
+          final_elements: null,
+          a_series: [],
+          e_series: [],
+          inc_deg_series: [],
+          omega_deg_series: [],
+          big_omega_deg_series: [],
+        },
+        {
+          name: 'Disk Ring 2.8 pc',
+          color: '#38bdf8',
+          mass: 1e-6,
+          x: [2.8, 2.7, 2.6],
+          y: [0, 0.5, 1.0],
+          z: [0, 0.01, 0.02],
+          final_elements: {
+            a: 2.81,
+            e: 0.03,
+            inc_deg: 8.0,
+            omega_deg: 22.9,
+            big_omega_deg: 11.5,
+            kozai_integral: 0.989,
+          },
+          a_series: [2.8, 2.805, 2.81],
+          e_series: [0.03, 0.031, 0.03],
+          inc_deg_series: [8.0, 8.01, 8.0],
+          omega_deg_series: [22.9, 23.0, 22.9],
+          big_omega_deg_series: [11.5, 11.5, 11.5],
+        },
+      ],
+      diagnostics: {
+        total_steps: 200,
+        effective_dt: 0.05,
+        energy_initial: -0.12,
+        energy_final: -0.12,
+        max_rel_energy_error: 2e-6,
+        rms_rel_energy_error: 1.3e-6,
+        angmom_initial: 0.24,
+        angmom_final: 0.24,
+        max_rel_angmom_error: 2e-13,
+        megno_final: 2.0,
+        megno_mean_final: 1.95,
+        chaos_regime: 'Quasi-Periodic (Regular)',
+        lyapunov_time: null,
+        tracked_body_name: 'Disk Ring 2.8 pc',
+        kozai_e_min: 0.03,
+        kozai_e_max: 0.031,
+        kozai_inc_min_deg: 8.0,
+        kozai_inc_max_deg: 8.01,
+      },
+      run_rebound_py: 'import rebound\n',
+      bibtex: '@ARTICLE{Rein2012}',
+      presets: [],
+      external_bridge: {
+        available: false,
+        python_path: null,
+        rebound_version: null,
+        engine_mode: 'Analytical Preview',
+        install_hint: 'Install dyn env',
+        env_group: 'dyn',
+      },
+      elapsed_ms: 4.2,
+      execution_mode: 'analytical_preview',
+      tracked_body_index: 1,
+      warnings: ['Step budget cap coarsened effective dt'],
+    };
+
+    const csv = buildReboundCsvExport(sampleResp);
+    assert.ok(csv.includes('t_kyr,rel_energy_error,rel_angmom_error,megno_mean'));
+    assert.ok(csv.includes('Disk_Ring_2_8_pc_a_pc'));
+    assert.ok(csv.includes('Disk_Ring_2_8_pc_e'));
+    assert.equal(csv.trim().split('\n').length, 4);
+
+    const json = buildReboundJsonExport(sampleResp) as {
+      provenance: { execution_mode: string; env_group: string };
+      warnings: string[];
+    };
+    assert.equal(json.provenance.execution_mode, 'analytical_preview');
+    assert.equal(json.provenance.env_group, 'dyn');
+    assert.equal(json.warnings.length, 1);
   });
 });

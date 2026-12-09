@@ -1,6 +1,6 @@
 # Use of Data, Scientific Provenance & Attribution
 
-Every volumetric cube, sightline spectrum, ionization fraction, and line surface brightness map in **HaloSight** traces back to a documented cosmological/hydrodynamical simulation suite, an embedded CLOUDY c17.03 lookup table, or an explicitly labeled synthetic benchmark preset. This document records all upstream data sources, DOIs, physical transformations, and scientific limitations for ApJ, MNRAS, A&A, NASA, and JOSS reproducibility.
+Every volumetric cube, sightline spectrum, ionization fraction, and line surface brightness map in **HaloSight** traces back to a documented cosmological/hydrodynamical simulation suite, an embedded CLOUDY c17.03 / c23.01 lookup table, or an explicitly labeled synthetic benchmark preset. This document records all upstream data sources, DOIs, physical transformations, and scientific limitations for ApJ, MNRAS, A&A, NASA, and JOSS reproducibility.
 
 ---
 
@@ -32,8 +32,8 @@ All hosted volumetric cubes (`5-level 256^3`), sightline catalogs (`catalog.json
 
 | Component | Source &amp; Specification | Reference &amp; DOI |
 | :--- | :--- | :--- |
-| **Photoionization &amp; Emission Tables** | **CLOUDY c17.03** (`cloudy_ions_16.bin`, `cloudy_emissivity_z0.bin`) | Ferland et al. (2017), *RMxAA*, 53, 385 — arXiv:[1705.10877](https://arxiv.org/abs/1705.10877) |
-| **UV Background (UVB)** | **FG11** metagalactic UV/X-ray background (with `temet` `hydrogen.uvbPhotoionAtten` self-shielding) | Faucher-Giguère et al. (2009), *ApJ*, 703, 1416 (2011 update) — DOI [`10.1088/0004-637X/703/2/1416`](https://doi.org/10.1088/0004-637X/703/2/1416); Rahmati et al. (2013), *MNRAS*, 430, 2427 — DOI [`10.1093/mnras/stt066`](https://doi.org/10.1093/mnras/stt066) |
+| **Photoionization &amp; Emission Tables** | **CLOUDY c17.03** (`cloudy_ions_16.bin`, `cloudy_emissivity_z0.bin`) and **CLOUDY c23.01** (`cloudy_ions_16_c23_fg20.bin`) | Ferland et al. (2017), *RMxAA*, 53, 385 — arXiv:[1705.10877](https://arxiv.org/abs/1705.10877); Chatzikos et al. (2023), *RMxAA*, 59, 327 — DOI [`10.22201/ia.01851101p.2023.59.02.12`](https://doi.org/10.22201/ia.01851101p.2023.59.02.12) |
+| **UV Background (UVB)** | **FG11** (for `cloudy_ions_16.bin` / `cloudy_emissivity_z0.bin`) and **FG20** (for `cloudy_ions_16_c23_fg20.bin`) metagalactic UV/X-ray backgrounds (with `temet` `hydrogen.uvbPhotoionAtten` self-shielding) | Faucher-Giguère et al. (2009), *ApJ*, 703, 1416 (2011 update) — DOI [`10.1088/0004-637X/703/2/1416`](https://doi.org/10.1088/0004-637X/703/2/1416); Faucher-Giguère (2020), *MNRAS*, 493, 1614 — DOI [`10.1093/mnras/staa302`](https://doi.org/10.1093/mnras/staa302); Rahmati et al. (2013), *MNRAS*, 430, 2427 — DOI [`10.1093/mnras/stt066`](https://doi.org/10.1093/mnras/stt066) |
 | **Solar Abundances** | **GASS10** (Grevesse et al. 2010 in CLOUDY grids) and **Asplund et al. (2009)** $(X/\mathrm{H})_\odot$ scaling for ion densities and ion-ratio bands | Grevesse et al. (2010), *Ap&amp;SS*, 328, 179 — DOI [`10.1007/s10509-010-0288-z`](https://doi.org/10.1007/s10509-010-0288-z); Asplund et al. (2009), *ARA&amp;A*, 47, 481 — DOI [`10.1146/annurev.astro.46.060407.145222`](https://doi.org/10.1146/annurev.astro.46.060407.145222) |
 | **Atomic Transition Data** | Rest wavelengths $\lambda_0$, oscillator strengths $f_{\mathrm{osc}}$, and damping constants $\Gamma$ for all 16 UV/EUV/X-ray resonance transitions (`HI`–`FeXVII`) | Morton (2003), *ApJS*, 149, 205 — DOI [`10.1086/377639`](https://doi.org/10.1086/377639); Verner, Verner &amp; Ferland (1996), *ADNDT*, 64, 1 — DOI [`10.1006/adnd.1996.0018`](https://doi.org/10.1006/adnd.1996.0018); `FeXVII` 15.01 from the NIST Atomic Spectra Database (see [docs/VALIDATION_THOR_SALSA.md](docs/VALIDATION_THOR_SALSA.md)) |
 | **Voronoi Ray-Tracing &amp; 3D Phases** | Exact SALSA Voronoi bisector ray-stepping (Appendix A) and THOR multiphase transfer function | Nelson et al. (2025), arXiv:[2510.19904](https://arxiv.org/abs/2510.19904); Byrohl &amp; Nelson (2025), THOR Live Display |
@@ -49,9 +49,9 @@ All hosted volumetric cubes (`5-level 256^3`), sightline catalogs (`catalog.json
 
 To keep desktop downloads compact and real-time GPU raymarching smooth without sacrificing quantitative accuracy, HaloSight applies the following documented transformations:
 
-1. **CLOUDY Ionization LUT Quantization (`cloudy_ions_16.bin`):**
+1. **CLOUDY Ionization LUT Quantization (`cloudy_ions_16.bin` [c17.03 / FG11] and `cloudy_ions_16_c23_fg20.bin` [c23.01 / FG20]):**
    - Grid axes: $z \in \{0.0, 0.5, 1.0, 2.0, 3.0\}$, $\log_{10}(n_{\mathrm{H}}/\mathrm{cm}^{-3}) \in [-7, +4]$ (56 points), $\log_{10}(Z/Z_\odot) \in [-3, +1]$ (6 points), $\log_{10}(T/\mathrm{K}) \in [3, 9]$ (61 points).
-   - Quantized to `u8` over $\log_{10} f_{\mathrm{ion}} \in [-12.0, 0.0]$ (`0.047 dex` step), evaluated with quadrilinear interpolation. Validated at **`< 0.02 dex` median $|\Delta \log_{10} f_{\mathrm{ion}}|$** against full-precision FP32 `grid_ions.hdf5` across all 16 ions. Queries outside the grid domain clamp strictly to boundary axes.
+   - Quantized to `u8` over $\log_{10} f_{\mathrm{ion}} \in [-12.0, 0.0]$ (`0.047 dex` step), evaluated with quadrilinear interpolation. Validated at **`< 0.02 dex` median $|\Delta \log_{10} f_{\mathrm{ion}}|$** against full-precision FP32 `grid_ions.hdf5` across all 16 ions (`cloudy_ions_c23_fg20_meta.json` documents the c23.01 / FG20 grid provenance and generator `scripts/cloudy_c23_fg20_grid.py`). The same grid also supplies `cloudy_ions_extra_c23_fg20.bin` (O II, O III, N II; same axes and encoding; meta key `extra`), so c23.01 [O II] 3727, [O III] 5007 and [N II] 6583 use exact CLOUDY fractions. The c17.03 ion table has no O II/O III stages: on c17.03 and external tables, `evaluate_line_emissivity` falls back to an uncited approximation from C II/C III/C IV and reports it in `ion_fraction_source`; the c17.03 `SB_<line>` maps use the CLOUDY emissivity table instead. Queries outside the grid domain clamp strictly to boundary axes.
 2. **CLOUDY Emission LUT Quantization (`cloudy_emissivity_z0.bin`):**
    - 12 lines at $z = 0$ over `(56 nH × 6 Z × 61 T)` quantized to `u8` over $\log_{10} \epsilon \in [-48.0, -12.0]$ (`q == 0` maps to `-60.0` negligible). Surface brightness applies exact solid-angle conversion and cosmological dimming $(1+z)^{-4}$:
      $$\mathrm{SB} = \frac{1}{4\pi (1+z)^4 \cdot 4.254517\times 10^{10}} \int \epsilon\,ds_{\mathrm{cm}} \quad [\mathrm{erg\,s^{-1}\,cm^{-2}\,arcsec^{-2}}]$$
@@ -61,12 +61,17 @@ To keep desktop downloads compact and real-time GPU raymarching smooth without s
    - For local snapshots, `cgs-core::volume` splats unstructured cells into concentric nested `u8` cubes (`128^3` default, `256^3` optional) using fixed per-field display bounds matching `tng50-viz/2`. **Important:** All absorption spectra, column densities, equivalent widths, and 1D `los_profile` measurements are computed directly on the un-voxelized 3D Voronoi/SPH gas cells (`cgs-core::raycast`), never from display-quantized `u8` cubes.
 5. **1D `los_profile` Extrema-Preserving Decimation:**
    - Ray traversals exceeding `256` cells are downsampled to `<= 256` `LosSample` points for UI plotting while explicitly preserving per-bucket density and temperature extrema. Full cell-by-cell arrays are used internally for Voigt optical depth integration.
+6. **Hosted gas-cell bundles (`gas.cgs1`) for custom sightlines:**
+   - `POST /api/hosted/raycast` casts on the object's real gas cells from `<hf_base_url>/gas.cgs1`. The bundle is built by `scripts/build_hosted_cells.py` from the object's public cutout: every cell, no subsampling, with per-cell `GFM_Metals` element fractions and `X_H` (tracked abundances) and the snapshot `NeutralHydrogenAbundance`. Cells are rotated into the viz pack frame (`manifest_v2.json` `frame.rows`), the frame the 3D picker uses.
+   - TNG50-1 subhalo 488530: built from `tanmay-starslab/tng50-sub488530-cgm/cutout_slim_R400_sub488530.hdf5` (2,028,706 cells, r − h < 400 kpc). That slim cutout has no `StarFormationRate`, so star-forming cells are found by the n_H ≥ 0.10 cm⁻³ threshold (Section 3, item 3), not by SFR > 0.
 
 ---
 
 ## 4. Synthetic Demo Presets vs. Cosmological Simulations
 
 HaloSight ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`, default `100,000` cells) generated in `cgs-core::snapshot` for offline unit tests, CI benchmarks, and zero-download quick-start runs. These presets are **never mixed with or labeled as cosmological simulations**; they appear strictly under explicit `demo-*` identifiers and are intended for software verification and interactive pedagogy only.
+
+The PyNeb lab ships one synthetic line file, `toolkits/pyneb/examples/demo-synthetic-nebula.dat`, offered as Demo file in the lab. PyNeb itself generated it (`make_demo_lines.py` next to it) for two made-up objects with known T_e, n_e, ionic abundances and, for one of them, E(B-V) = 0.20. It is not an observation and exists so tests can check that a lab run recovers the input values.
 
 ### STARFORGE Sub-pc GMC Attribution & Public Data Access (CC-BY 4.0)
 
@@ -81,9 +86,30 @@ HaloSight ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `dem
 
 Researchers citing quantitative measurements from HaloSight should note the following physical scope boundaries:
 
-- **Ionization Equilibrium (CIE + PIE Only):** Embedded CLOUDY c17.03 tables assume steady-state collisional and photoionization equilibrium under a spatially uniform FG11 UVB (with `temet` density self-shielding). Non-equilibrium ionization (NEI) in rapid shocks/cooling flows, local ionizing radiation from young star clusters or AGN proximity zones, and cosmic-ray ionization are not modeled.
+- **Ionization Equilibrium (CIE + PIE Only):** Embedded CLOUDY c17.03 / FG11 and CLOUDY c23.01 / FG20 tables assume steady-state collisional and photoionization equilibrium under a spatially uniform FG11 or FG20 UVB (with `temet` density self-shielding). Non-equilibrium ionization (NEI) in rapid shocks/cooling flows, local ionizing radiation from young star clusters or AGN proximity zones, and cosmic-ray ionization are not modeled.
 - **Optically Thin Line Emission:** The 12-line CLOUDY surface brightness engine integrates volume emissivity $\epsilon$ in the optically thin limit. Resonance scattering and radiative transfer effects — particularly for **Ly$\alpha$ 1216 Å** (and to a lesser extent Mg II / C IV in dense disks) — are not modeled; Ly$\alpha$ SB maps represent intrinsic unscattered emission only.
-- **Mock Emission PPV Cubes:** `cgs-core::ppv` spreads each cell's CLOUDY emissivity over velocity with its thermal Doppler profile ($\sigma^2 = k_B T / m$), the relativistic Doppler factor $\gamma (1 + \beta_{\mathrm{LOS}})$ in the halo frame for an observer at $-\hat{l}$ ($\gamma$ from the full speed, so the transverse Doppler shift is kept), and an optional Gaussian instrument LSF; the deposition is the SB map's, so the cube summed over wavelength reproduces it. Same optically thin limit as above (Ly$\alpha$ profiles are intrinsic, not radiatively transferred). Lines tabulated as summed doublets ([O II], Mg II, C IV, O VI, O VIII) are refused because the table has no component ratio. H$\alpha$ and Ly$\alpha$ fine-structure components are not split. No PSF, spaxel resampling, noise or Hubble flow is applied. Air table wavelengths above 2000 Å are converted to vacuum. The relativistic shift sits $\beta^2 c/2$ ($\beta$ the full speed; 1.7 km/s at 1000 km/s) redward of the absorption spectra, whose velocity axis is $v_{\mathrm{LOS}}$ itself. Doppler boosting of the intensity (first order in $\beta$) is not applied, as in the SB maps. The FITS celestial WCS has the sky parity of that observer (East along camera right, so `CDELT1 > 0`), whereas the 2D map FITS export writes `CDELT1 < 0`, so the two are mirror images under a WCS match. When no channel width is given, channels widen from 10 km/s until the window holds 99.9% of the flux.
+- **Mock Emission PPV Cubes:** `cgs-core::ppv` spreads each cell's CLOUDY emissivity over velocity with its thermal Doppler profile ($\sigma^2 = k_B T / m$), the relativistic Doppler factor $\gamma (1 + \beta_{\mathrm{LOS}})$ in the halo frame for an observer at $-\hat{l}$ ($\gamma$ from the full speed, so the transverse Doppler shift is kept), and an optional Gaussian instrument LSF; the deposition is the SB map's, so the cube summed over wavelength reproduces it. Same optically thin limit as above (Ly$\alpha$ profiles are intrinsic, not radiatively transferred). Lines tabulated as summed doublets ([O II], Mg II, C IV, O VI, O VIII) are refused because the table has no component ratio. H$\alpha$ and Ly$\alpha$ fine-structure components are not split. No PSF, spaxel resampling, noise or Hubble flow is applied. Air table wavelengths above 2000 Å are converted to vacuum. The relativistic shift sits $\beta^2 c/2$ ($\beta$ the full speed; 1.7 km/s at 1000 km/s) redward of the absorption spectra, whose velocity axis is $v_{\mathrm{LOS}}$ itself. Doppler boosting of the intensity (first order in $\beta$) is not applied, as in the SB maps. The FITS celestial WCS has the sky parity of that observer (East along camera right, so `CDELT1 > 0` when `(right × up) · los > 0`), matching the 2D map FITS celestial WCS export so the two align without mirroring under a WCS match. When no channel width is given, channels widen from 10 km/s until the window holds 99.9% of the flux.
 - **Emission Table Redshift Baseline:** `cloudy_emissivity_z0.bin` stores emissivities tabulated at $z = 0$ UVB while scaling surface brightness by cosmological $(1+z)^{-4}$; high-redshift ($z > 1$) photoionized emission lines should therefore be interpreted with caution when the UVB intensity differs significantly from $z = 0$.
 - **Single-Element Solar Abundance Ratios:** Ion densities scale linearly with total metallicity $Z/Z_\odot$ assuming solar relative abundance patterns (Asplund et al. 2009 / GASS10) rather than individual tracked nucleosynthetic yields (`[alpha/Fe]`, `[C/O]`) unless provided directly per cell.
 - **Line-of-Sight Kinematics:** Voigt synthesis incorporates bulk cell peculiar velocity $v_{\mathrm{LOS}}$ and thermal broadening $b_{\mathrm{th}} = \sqrt{2 k_B T / m_{\mathrm{ion}}}$; unresolved sub-grid microturbulence is not added artificially unless configured by the user.
+
+---
+
+## 6. Data Attribution & Third-Party Simulation Notice
+
+The MIT License in [LICENSE](LICENSE) applies exclusively to the first-party source code,
+documentation, and vector brand assets of HaloSight.
+
+Hosted volumetric cubes, sightline catalogs, photoionization/emission tables,
+and any locally loaded simulation snapshots remain the scientific intellectual
+property of their respective collaborations and authors, including:
+IllustrisTNG (TNG50-1, TNG100-1, TNG300-1) & TNG-Cluster, Illustris-1, FIRE-2,
+SIMBA, EAGLE / Swift-EAGLE, Auriga, CAMELS, AGORA, TIGRESS, STARFORGE / SILCC,
+Enzo / FOGGIE, Athena++, RAMSES, CLOUDY c17.03 (Ferland et al. 2017; FG11
+UVB), and CLOUDY c23.01 (Chatzikos et al. 2023; FG20 UVB, Faucher-Giguère 2020;
+GASS10 / Asplund et al. 2009 solar abundances; Morton 2003 & Verner et al.
+1996 atomic data).
+
+Publications using derived visualizations, column densities, equivalent widths,
+or synthetic spectra produced with HaloSight must cite the relevant
+upstream simulation papers and CLOUDY release listed in this document.

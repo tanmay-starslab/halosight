@@ -2,14 +2,16 @@
 //!
 //! Endpoints:
 //! - `GET  /api/upstream-spec/status`        — Probes real installed versions of `trident`,
-//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, `pianistpy`, and `astropy`.
+//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, `specutils`, `salsa` (`astro-salsa`), and `astropy`.
 //! - `POST /api/upstream-spec/load-spectrum` — Path-confined loader for real local FITS
-//!   (`x1d`/`spec1d`/1D WCS/table), HDF5, or ASCII/CSV/TSV spectra returning
-//!   `{wave_a, flux, err, continuum, snr_median, metadata}`.
+//!   (`x1d`/`spec1d`/1D WCS/table), ECSV, HDF5, or ASCII/CSV/TSV spectra using real
+//!   `specutils.Spectrum.read` in the managed `cgm` env when available, returning
+//!   `{wave_a, flux, err, continuum, snr_median, metadata, engine_mode, ...}`.
 //! - `POST /api/upstream-spec/run-step`      — Executes step-by-step spectroscopy operations
-//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `pianist_ew`) using
-//!   the real installed upstream Python package when available, with explicit
-//!   `engine_mode: "upstream" | "builtin_preview"` provenance and reproducible Python script.
+//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `salsa_absorbers`,
+//!   `ew_limit`) using the real installed upstream Python package in the managed `cgm` env
+//!   when available, with honest `engine_mode: "upstream" | "builtin_preview"` provenance,
+//!   export/hand-off payloads, and reproducible Python scripts.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -42,8 +44,11 @@ const ALLOWED_STEPS: &[&str] = &[
     "aodm",
     "voigt_fit",
     "trident_ray",
-    "pianist_ew",
+    "salsa_absorbers",
+    "ew_limit",
 ];
+
+const ALLOWED_LINELISTS: &[&str] = &["ISM", "HI", "Strong", "EUV", "Galaxy"];
 
 #[derive(Debug, Deserialize, Default)]
 pub struct StatusQuery {
@@ -63,7 +68,9 @@ pub struct LoadSpectrumRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RunStepRequest {
     pub step: String,
+    #[serde(default)]
     pub wave_a: Vec<f64>,
+    #[serde(default)]
     pub flux: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub err: Option<Vec<f64>>,
@@ -73,6 +80,16 @@ pub struct RunStepRequest {
     pub filename: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ionization_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_start: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_end: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdu: Option<serde_json::Value>,
     // Continuum fit params
@@ -86,7 +103,9 @@ pub struct RunStepRequest {
     pub n_iter: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
-    // Line ID / AODM / Voigt / Trident / PIANIST params
+    // Line ID / AODM / Voigt / Trident / SALSA / EW-limit params
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linelist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_abs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +132,16 @@ pub struct RunStepRequest {
     pub log_n: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlambda_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_res_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorber_min_log_n: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salsa_frac: Option<f64>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub allowed_roots: Option<Vec<String>>,
 }
@@ -122,8 +151,12 @@ fn worker_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_WORKERS))
 }
 
-fn status_cache() -> &'static Mutex<Option<(Instant, serde_json::Value)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
+/// Cached status with the managed envs it was probed in, so an env install or removal is seen
+/// at once rather than after the TTL.
+type StatusCacheEntry = (Instant, Vec<(&'static str, String)>, serde_json::Value);
+
+fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<StatusCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -134,13 +167,7 @@ fn locate_worker_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut candidates = vec![
-        PathBuf::from("scripts/upstream_spec_worker.py"),
-        PathBuf::from("../scripts/upstream_spec_worker.py"),
-        PathBuf::from("../../scripts/upstream_spec_worker.py"),
-    ];
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("../../scripts/upstream_spec_worker.py"));
+    let candidates = crate::api_helpers::script_candidates("upstream_spec_worker.py");
     candidates.into_iter().find(|c| c.is_file())
 }
 
@@ -158,11 +185,70 @@ fn is_allowed_spectrum_extension(path: &Path) -> bool {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .as_deref(),
-        Some("fits" | "fit" | "fts" | "csv" | "tsv" | "txt" | "dat" | "asc" | "ascii" | "h5" | "hdf5")
+        Some(
+            "fits"
+                | "fit"
+                | "fts"
+                | "ecsv"
+                | "csv"
+                | "tsv"
+                | "txt"
+                | "dat"
+                | "asc"
+                | "ascii"
+                | "h5"
+                | "hdf5"
+        )
     )
 }
 
+fn is_allowed_snapshot_or_ray_extension(path: &Path) -> bool {
+    let lower_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_name.starts_with("info_") && lower_name.ends_with(".txt") {
+        return true;
+    }
+    if path.extension().is_none()
+        && (lower_name.starts_with("dd") || lower_name.starts_with("rd"))
+    {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("h5" | "hdf5" | "fits" | "fit" | "txt" | "dat" | "par" | "out" | "bin" | "enzo" | "tipsy")
+    )
+}
+
+/// Package each step runs in upstream: picks the managed env a step runs in (`envs`).
+const STEP_TOOLKITS: &[(&str, &str)] = &[
+    ("continuum_fit", "linetools"),
+    ("line_id", "linetools"),
+    ("aodm", "rbcodes"),
+    ("voigt_fit", "VoigtFit"),
+    ("trident_ray", "trident"),
+    ("salsa_absorbers", "salsa"),
+];
+
+/// Upstream packages the status rows describe (the worker's `UPSTREAM_PACKAGES`).
+const STATUS_TOOLKITS: &[&str] = &[
+    "trident",
+    "linetools",
+    "VoigtFit",
+    "rbcodes",
+    "pyigm",
+    "specutils",
+    "salsa",
+];
+
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn invoke_worker(
+    (python_bin, group): (&str, Option<&str>),
     flag: &str,
     stdin_payload: Option<Vec<u8>>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
@@ -188,9 +274,7 @@ async fn invoke_worker(
             )
         })?;
 
-    let python_bin = crate::resolve_python_executable();
-
-    let mut cmd = tokio::process::Command::new(&python_bin);
+    let mut cmd = tokio::process::Command::new(python_bin);
     cmd.arg(&script)
         .arg(flag)
         .stdin(Stdio::piped())
@@ -198,6 +282,7 @@ async fn invoke_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -327,32 +412,97 @@ fn validate_run_step_request(req: &RunStepRequest) -> Result<(), String> {
             ALLOWED_STEPS.join(", ")
         ));
     }
-    if req.wave_a.len() < 4 {
-        return Err("`wave_a` must contain at least 4 pixels".to_string());
-    }
-    if req.wave_a.len() > MAX_SPECTRUM_PIXELS {
-        return Err(format!(
-            "`wave_a` exceeds maximum allowed length of {MAX_SPECTRUM_PIXELS} pixels"
-        ));
-    }
-    if req.wave_a.len() != req.flux.len() {
-        return Err("`wave_a` and `flux` must have identical lengths".to_string());
-    }
-    if let Some(ref err) = req.err {
-        if err.len() != req.wave_a.len() {
-            return Err("`err` must match `wave_a` length".to_string());
+    let has_sim_input = req
+        .snapshot_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || req
+            .ray_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let allow_empty_spectrum =
+        has_sim_input && matches!(step.as_str(), "trident_ray" | "salsa_absorbers");
+
+    if !(allow_empty_spectrum && req.wave_a.is_empty() && req.flux.is_empty()) {
+        if req.wave_a.len() < 4 {
+            return Err("`wave_a` must contain at least 4 pixels".to_string());
+        }
+        if req.wave_a.len() > MAX_SPECTRUM_PIXELS {
+            return Err(format!(
+                "`wave_a` exceeds maximum allowed length of {MAX_SPECTRUM_PIXELS} pixels"
+            ));
+        }
+        if req.wave_a.len() != req.flux.len() {
+            return Err("`wave_a` and `flux` must have identical lengths".to_string());
+        }
+        if let Some(ref err) = req.err {
+            if err.len() != req.wave_a.len() {
+                return Err("`err` must match `wave_a` length".to_string());
+            }
+            if !err.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return Err("`err` values must be finite and non-negative".to_string());
+            }
+        }
+        if let Some(ref cont) = req.continuum {
+            if cont.len() != req.wave_a.len() {
+                return Err("`continuum` must match `wave_a` length".to_string());
+            }
+            if !cont.iter().all(|v| v.is_finite() && *v > 0.0) {
+                return Err("`continuum` values must be finite and positive".to_string());
+            }
+        }
+        if !req.wave_a.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err("`wave_a` values must be finite and positive".to_string());
+        }
+        if !req.flux.iter().all(|v| v.is_finite()) {
+            return Err("`flux` values must be finite".to_string());
         }
     }
-    if let Some(ref cont) = req.continuum {
-        if cont.len() != req.wave_a.len() {
-            return Err("`continuum` must match `wave_a` length".to_string());
+    if let Some(ref ll) = req.linelist {
+        let trimmed = ll.trim();
+        if !trimmed.is_empty() && !ALLOWED_LINELISTS.contains(&trimmed) {
+            return Err(format!(
+                "Unsupported `linelist` '{}'. Expected one of: {}",
+                trimmed,
+                ALLOWED_LINELISTS.join(", ")
+            ));
         }
     }
-    if !req.wave_a.iter().all(|v| v.is_finite() && *v > 0.0) {
-        return Err("`wave_a` values must be finite and positive".to_string());
+    for (name, coords) in [("ray_start", &req.ray_start), ("ray_end", &req.ray_end)] {
+        if let Some(ref c) = coords {
+            if c.len() != 3 || !c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+                return Err(format!(
+                    "`{name}` must contain 3 finite fractional coordinates in [0.0, 1.0]"
+                ));
+            }
+        }
     }
-    if !req.flux.iter().all(|v| v.is_finite()) {
-        return Err("`flux` values must be finite".to_string());
+    if let Some(dl) = req.dlambda_a {
+        if !dl.is_finite() || dl <= 0.0 || dl > 5.0 {
+            return Err("`dlambda_a` must be finite and within (0.0, 5.0]".to_string());
+        }
+    }
+    if let Some(snr) = req.snr {
+        if !snr.is_finite() || snr <= 0.0 || snr > 1e5 {
+            return Err("`snr` must be finite and within (0.0, 1e5]".to_string());
+        }
+    }
+    if let Some(vres) = req.velocity_res_kms {
+        if !vres.is_finite() || !(0.5..=500.0).contains(&vres) {
+            return Err("`velocity_res_kms` must be finite and within [0.5, 500.0]".to_string());
+        }
+    }
+    if let Some(amin) = req.absorber_min_log_n {
+        if !amin.is_finite() || !(8.0..=22.0).contains(&amin) {
+            return Err("`absorber_min_log_n` must be finite and within [8.0, 22.0]".to_string());
+        }
+    }
+    if let Some(frac) = req.salsa_frac {
+        if !frac.is_finite() || !(0.1..=0.99).contains(&frac) {
+            return Err("`salsa_frac` must be finite and within [0.1, 0.99]".to_string());
+        }
     }
     if let Some(order) = req.poly_order {
         if order > 9 {
@@ -429,20 +579,42 @@ pub async fn upstream_spec_status_handler(
             .into_response();
     }
 
+    let groups = state.envs.managed_groups(STATUS_TOOLKITS.iter().copied());
     if !query.refresh {
         if let Ok(guard) = status_cache().lock() {
-            if let Some((ts, ref cached)) = *guard {
-                if ts.elapsed() < STATUS_CACHE_TTL {
+            if let Some((ts, ref g, ref cached)) = *guard {
+                if ts.elapsed() < STATUS_CACHE_TTL && *g == groups {
                     return (StatusCode::OK, Json(cached.clone())).into_response();
                 }
             }
         }
     }
 
-    match invoke_worker("--status", None).await {
-        Ok(val) => {
+    let default_python = crate::resolve_python_executable();
+    match invoke_worker((&default_python, None), "--status", None).await {
+        Ok(mut val) => {
+            // Rows of packages that run in an installed managed env describe that env.
+            for (g, py) in &groups {
+                let probe = invoke_worker((py, Some(g)), "--status", None)
+                    .await
+                    .map_err(|(_, e)| e);
+                crate::envs::overlay_status_rows(
+                    &mut val,
+                    &probe,
+                    g,
+                    ("packages", "name", "installed"),
+                    crate::envs::group_for_toolkit,
+                );
+            }
+            if !groups.is_empty() {
+                let n = val["packages"]
+                    .as_object()
+                    .map_or(0, |o| o.values().filter(|p| p["installed"] == true).count());
+                val["native_packages_count"] = serde_json::json!(n);
+                val["any_upstream_available"] = serde_json::json!(n > 0);
+            }
             if let Ok(mut guard) = status_cache().lock() {
-                *guard = Some((Instant::now(), val.clone()));
+                *guard = Some((Instant::now(), groups, val.clone()));
             }
             (StatusCode::OK, Json(val)).into_response()
         }
@@ -540,8 +712,17 @@ pub async fn upstream_spec_load_spectrum_handler(
         }
     };
 
-    match invoke_worker("--load-spectrum", Some(payload_bytes)).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+    // Route through the managed cgm env when installed so real specutils.Spectrum.read runs.
+    let (python, group) = state
+        .envs
+        .toolkit_python("specutils", crate::resolve_python_executable);
+    match invoke_worker((&python, group), "--load-spectrum", Some(payload_bytes)).await {
+        Ok(mut val) => {
+            if let Some(o) = val.as_object_mut() {
+                o.insert("env_group".into(), serde_json::json!(group));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -568,47 +749,108 @@ pub async fn upstream_spec_run_step_handler(
             .into_response();
     }
 
-    if let Some(raw_source) = req
+    let raw_source = req
         .source_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(str::to_string);
+    let raw_snapshot = req
+        .snapshot_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_ray = req
+        .ray_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_ion_table = req
+        .ionization_table
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if raw_source.is_some()
+        || raw_snapshot.is_some()
+        || raw_ray.is_some()
+        || raw_ion_table.is_some()
     {
         let cache_root = state.cache.root().to_path_buf();
-        match tokio::task::spawn_blocking(move || -> Result<(PathBuf, Vec<String>), String> {
+        let confine_one =
+            |raw: Option<String>,
+             roots: &[PathBuf],
+             is_spectrum: bool,
+             label_kind: &str|
+             -> Result<Option<String>, String> {
+                let Some(raw_p) = raw else {
+                    return Ok(None);
+                };
+                let canon = crate::security::validate_confined_local_path(&raw_p, roots, true)?;
+                let ext_ok = if is_spectrum {
+                    is_allowed_spectrum_extension(&canon)
+                } else {
+                    is_allowed_snapshot_or_ray_extension(&canon)
+                };
+                if !ext_ok {
+                    let label = crate::security::sanitized_path_label(&canon);
+                    return Err(format!(
+                        "Unsupported {label_kind} file extension for '{label}'"
+                    ));
+                }
+                let meta = std::fs::metadata(&canon).map_err(|_| {
+                    let label = crate::security::sanitized_path_label(&canon);
+                    format!("{label_kind} file '{label}' is not accessible")
+                })?;
+                if !meta.is_file() {
+                    return Err(format!("{label_kind} path must point to a regular file"));
+                }
+                if is_spectrum && meta.len() > MAX_SPECTRUM_FILE_BYTES {
+                    return Err(format!(
+                        "Spectrum file exceeds maximum size of {} MiB",
+                        MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
+                    ));
+                }
+                Ok(Some(canon.to_string_lossy().into_owned()))
+            };
+
+        struct ConfinedStepPaths {
+            source: Option<String>,
+            snapshot: Option<String>,
+            ray: Option<String>,
+            ion_table: Option<String>,
+            roots: Vec<String>,
+        }
+
+        match tokio::task::spawn_blocking(move || -> Result<ConfinedStepPaths, String> {
             let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
-            let canon = crate::security::validate_confined_local_path(&raw_source, &roots, true)?;
-            if !is_allowed_spectrum_extension(&canon) {
-                let label = crate::security::sanitized_path_label(&canon);
-                return Err(format!(
-                    "Unsupported spectrum file extension for '{label}'. Allowed: FITS, HDF5, CSV, TSV, TXT, DAT, ASCII"
-                ));
-            }
-            let meta = std::fs::metadata(&canon).map_err(|_| {
-                let label = crate::security::sanitized_path_label(&canon);
-                format!("Spectrum file '{label}' is not accessible")
-            })?;
-            if !meta.is_file() {
-                return Err("Spectrum path must point to a regular file".to_string());
-            }
-            if meta.len() > MAX_SPECTRUM_FILE_BYTES {
-                return Err(format!(
-                    "Spectrum file exceeds maximum size of {} MiB",
-                    MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
-                ));
-            }
+            let source = confine_one(raw_source, &roots, true, "Spectrum")?;
+            let snapshot = confine_one(raw_snapshot, &roots, false, "Snapshot")?;
+            let ray = confine_one(raw_ray, &roots, false, "LightRay")?;
+            let ion_table = confine_one(raw_ion_table, &roots, false, "Ionization table")?;
             let root_strs = roots
                 .iter()
                 .map(|r| r.to_string_lossy().into_owned())
                 .collect();
-            Ok((canon, root_strs))
+            Ok(ConfinedStepPaths {
+                source,
+                snapshot,
+                ray,
+                ion_table,
+                roots: root_strs,
+            })
         })
         .await
         {
-            Ok(Ok((canon, root_strs))) => {
-                req.source_path = Some(canon.to_string_lossy().into_owned());
-                req.allowed_roots = Some(root_strs);
+            Ok(Ok(paths)) => {
+                req.source_path = paths.source;
+                req.snapshot_path = paths.snapshot;
+                req.ray_path = paths.ray;
+                req.ionization_table = paths.ion_table;
+                req.allowed_roots = Some(paths.roots);
             }
             Ok(Err(msg)) => {
                 return (
@@ -627,6 +869,9 @@ pub async fn upstream_spec_run_step_handler(
         }
     } else {
         req.source_path = None;
+        req.snapshot_path = None;
+        req.ray_path = None;
+        req.ionization_table = None;
     }
 
     let payload_bytes = match serde_json::to_vec(&req) {
@@ -640,8 +885,20 @@ pub async fn upstream_spec_run_step_handler(
         }
     };
 
-    match invoke_worker("--run-step", Some(payload_bytes)).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+    let toolkit = STEP_TOOLKITS
+        .iter()
+        .find(|(st, _)| req.step.trim().eq_ignore_ascii_case(st))
+        .map_or("", |(_, t)| *t);
+    let (python, group) = state
+        .envs
+        .toolkit_python(toolkit, crate::resolve_python_executable);
+    match invoke_worker((&python, group), "--run-step", Some(payload_bytes)).await {
+        Ok(mut val) => {
+            if let Some(o) = val.as_object_mut() {
+                o.insert("env_group".into(), serde_json::json!(group));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -690,7 +947,7 @@ mod tests {
     async fn api_upstream_spec_status_load_and_pipeline_steps() {
         let (app, tmp) = make_test_app();
 
-        // 1. GET /api/upstream-spec/status probes all 7 packages
+        // 1. GET /api/upstream-spec/status probes all 8 packages
         let status_req = Request::builder()
             .method("GET")
             .uri("/api/upstream-spec/status")
@@ -706,7 +963,8 @@ mod tests {
             "VoigtFit",
             "rbcodes",
             "pyigm",
-            "pianistpy",
+            "specutils",
+            "salsa",
             "astropy",
         ] {
             assert!(
@@ -714,7 +972,7 @@ mod tests {
                 "Missing package probe entry for {pkg}"
             );
         }
-        assert_eq!(status_val["total_packages_count"], 7);
+        assert_eq!(status_val["total_packages_count"], 8);
 
         // 2. POST /api/upstream-spec/load-spectrum with real CSV file inside allowed roots
         let csv_path = write_sample_csv(&tmp);
@@ -773,14 +1031,15 @@ mod tests {
         let bad_ext_resp = app.clone().oneshot(bad_ext_req).await.unwrap();
         assert_eq!(bad_ext_resp.status(), StatusCode::BAD_REQUEST);
 
-        // 4. POST /api/upstream-spec/run-step across all 6 pipeline steps
+        // 4. POST /api/upstream-spec/run-step across all 7 pipeline steps
         for step in [
             "continuum_fit",
             "line_id",
             "aodm",
             "voigt_fit",
             "trident_ray",
-            "pianist_ew",
+            "salsa_absorbers",
+            "ew_limit",
         ] {
             let step_body = serde_json::json!({
                 "step": step,
@@ -829,7 +1088,114 @@ mod tests {
             );
         }
 
-        // 5. Invalid run-step payloads & out-of-coverage transition -> 400 BAD_REQUEST
+        // 5. Confined simulation snapshot_path / ray_path / ionization_table / ray_start / ray_end + linelist + salsa params -> 200 OK
+        let snap_file = tmp.join("dd0030");
+        let ray_file = tmp.join("ray0.h5");
+        let ion_file = tmp.join("hm2012.h5");
+        std::fs::write(&snap_file, b"placeholder").unwrap();
+        std::fs::write(&ray_file, b"placeholder").unwrap();
+        std::fs::write(&ion_file, b"placeholder").unwrap();
+
+        for (step, extra) in [
+            (
+                "line_id",
+                serde_json::json!({ "linelist": "HI", "snr_threshold": 2.5, "velocity_tol_kms": 120.0 }),
+            ),
+            (
+                "trident_ray",
+                serde_json::json!({
+                    "snapshot_path": snap_file.to_string_lossy(),
+                    "ionization_table": ion_file.to_string_lossy(),
+                    "ray_start": [0.1, 0.4, 0.5],
+                    "ray_end": [0.9, 0.6, 0.5],
+                    "dlambda_a": 0.05,
+                    "snr": 25.0,
+                    "log_n": 14.3,
+                    "b_kms": 25.0
+                }),
+            ),
+            (
+                "salsa_absorbers",
+                serde_json::json!({
+                    "ray_path": ray_file.to_string_lossy(),
+                    "velocity_res_kms": 12.0,
+                    "absorber_min_log_n": 12.5,
+                    "salsa_frac": 0.85
+                }),
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "step": step,
+                "wave_a": spec["wave_a"],
+                "flux": spec["flux"],
+                "err": spec["err"],
+                "continuum": spec["continuum"],
+                "filename": "sample_qso_ovi.csv",
+                "z_abs": 0.226,
+                "ion_name": "O VI 1031.93",
+                "rest_wave_a": 1031.9261,
+                "f_osc": 0.13254,
+                "gamma_s_inv": 4.149e8,
+                "v_min_kms": -150.0,
+                "v_max_kms": 150.0
+            });
+            if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/upstream-spec/run-step")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "confined sim input failed for {step}");
+        }
+
+        // 6. ?refresh=true cache bypass on GET /api/upstream-spec/status
+        {
+            let mut guard = super::status_cache().lock().unwrap();
+            if let Some((_, _, ref mut val)) = *guard {
+                val["_test_cache_marker"] = serde_json::json!(true);
+            }
+        }
+        let cached_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/upstream-spec/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_resp.status(), StatusCode::OK);
+        let cached_val: serde_json::Value =
+            serde_json::from_slice(&cached_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cached_val["_test_cache_marker"], true);
+
+        let refresh_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/upstream-spec/status?refresh=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refresh_resp.status(), StatusCode::OK);
+        let refresh_val: serde_json::Value =
+            serde_json::from_slice(&refresh_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(refresh_val.get("_test_cache_marker").is_none());
+
+        // 7. Invalid run-step payloads & out-of-coverage transition -> 400 BAD_REQUEST
         for bad_step in [
             serde_json::json!({ "step": "unknown_step", "wave_a": [1,2,3,4], "flux": [1,1,1,1] }),
             serde_json::json!({ "step": "aodm", "wave_a": [1,2], "flux": [1,1] }),
@@ -856,6 +1222,16 @@ mod tests {
                 "rest_wave_a": 1031.9261,
                 "f_osc": 0.13254
             }),
+            serde_json::json!({
+                "step": "trident_ray",
+                "snapshot_path": "/etc/passwd",
+                "ion_name": "H I"
+            }),
+            serde_json::json!({
+                "step": "salsa_absorbers",
+                "ray_path": "../outside.h5",
+                "ion_name": "H I"
+            }),
         ] {
             let bad_req = Request::builder()
                 .method("POST")
@@ -880,12 +1256,18 @@ mod tests {
             continuum: None,
             filename: None,
             source_path: None,
+            snapshot_path: None,
+            ray_path: None,
+            ionization_table: None,
+            ray_start: None,
+            ray_end: None,
             hdu: None,
             poly_order: None,
             sigma_low: None,
             sigma_high: None,
             n_iter: None,
             basis: None,
+            linelist: None,
             z_abs: Some(0.1),
             snr_threshold: None,
             velocity_tol_kms: None,
@@ -899,6 +1281,11 @@ mod tests {
             fwhm_kms: Some(17.0),
             log_n: Some(14.3),
             b_kms: Some(25.0),
+            dlambda_a: None,
+            snr: None,
+            velocity_res_kms: None,
+            absorber_min_log_n: None,
+            salsa_frac: None,
             allowed_roots: None,
         };
         assert!(super::validate_run_step_request(&base).is_ok());
@@ -918,5 +1305,65 @@ mod tests {
         let mut bad_b = base.clone();
         bad_b.b_kms = Some(0.1);
         assert!(super::validate_run_step_request(&bad_b).is_err());
+
+        let mut bad_err_neg = base.clone();
+        bad_err_neg.err = Some(vec![0.05, -0.01, 0.05, 0.05]);
+        assert!(super::validate_run_step_request(&bad_err_neg).is_err());
+
+        let mut bad_err_nan = base.clone();
+        bad_err_nan.err = Some(vec![0.05, f64::NAN, 0.05, 0.05]);
+        assert!(super::validate_run_step_request(&bad_err_nan).is_err());
+
+        let mut bad_cont_zero = base.clone();
+        bad_cont_zero.continuum = Some(vec![1.0, 0.0, 1.0, 1.0]);
+        assert!(super::validate_run_step_request(&bad_cont_zero).is_err());
+
+        let mut bad_cont_inf = base.clone();
+        bad_cont_inf.continuum = Some(vec![1.0, f64::INFINITY, 1.0, 1.0]);
+        assert!(super::validate_run_step_request(&bad_cont_inf).is_err());
+    }
+
+    #[test]
+    fn upstream_spec_status_overlay_routes_cgm_packages_and_counts_installed() {
+        let mut base = serde_json::json!({
+            "packages": {
+                "trident": { "name": "trident", "installed": false, "version": null },
+                "linetools": { "name": "linetools", "installed": false, "version": null },
+                "VoigtFit": { "name": "VoigtFit", "installed": false, "version": null },
+                "rbcodes": { "name": "rbcodes", "installed": false, "version": null },
+                "pyigm": { "name": "pyigm", "installed": false, "version": null },
+                "specutils": { "name": "specutils", "installed": false, "version": null },
+                "salsa": { "name": "salsa", "installed": false, "version": null },
+                "astropy": { "name": "astropy", "installed": true, "version": "6.1.0" }
+            },
+            "native_packages_count": 1,
+            "total_packages_count": 8,
+            "any_upstream_available": true
+        });
+        let cgm_probe = Ok(serde_json::json!({
+            "packages": {
+                "trident": { "name": "trident", "installed": true, "version": "1.3.0" },
+                "linetools": { "name": "linetools", "installed": true, "version": "0.3.2" },
+                "VoigtFit": { "name": "VoigtFit", "installed": true, "version": "3.23.2" },
+                "rbcodes": { "name": "rbcodes", "installed": true, "version": "3.0.1" },
+                "pyigm": { "name": "pyigm", "installed": true, "version": "1.1.0" },
+                "specutils": { "name": "specutils", "installed": true, "version": "1.16.0" },
+                "salsa": { "name": "salsa", "installed": true, "version": "0.5.0" },
+                "astropy": { "name": "astropy", "installed": false, "version": null }
+            }
+        }));
+        crate::envs::overlay_status_rows(
+            &mut base,
+            &cgm_probe,
+            "cgm",
+            ("packages", "name", "installed"),
+            crate::envs::group_for_toolkit,
+        );
+        for pkg in super::STATUS_TOOLKITS {
+            assert_eq!(base["packages"][pkg]["installed"], true, "{pkg} must be overlaid from cgm");
+            assert_eq!(base["packages"][pkg]["env_group"], "cgm", "{pkg} must carry env_group=cgm");
+        }
+        assert_eq!(base["packages"]["astropy"]["installed"], true, "astropy stays on default env");
+        assert!(base["packages"]["astropy"].get("env_group").is_none());
     }
 }

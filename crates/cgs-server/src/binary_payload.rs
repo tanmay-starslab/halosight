@@ -22,13 +22,34 @@
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
-use serde_json::Value;
+use serde::ser::{
+    self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+    SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+};
+use std::fmt;
+use std::io::Write;
 
 pub(crate) const MIME: &str = "application/x-cgs-bin";
 const MAGIC: &[u8; 8] = b"CGSBIN01";
 const MIN_LEN: usize = 16;
 const KEY: &str = "$cgsbin";
+
+#[derive(Debug)]
+pub(crate) struct EncodeError(String);
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+impl ser::Error for EncodeError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
 
 pub(crate) fn wants_binary(headers: &HeaderMap) -> bool {
     headers
@@ -52,10 +73,10 @@ pub(crate) fn wants_binary(headers: &HeaderMap) -> bool {
 /// `Json(payload)` unless the client asked for [`MIME`].
 pub(crate) fn respond<T: Serialize>(headers: &HeaderMap, payload: T) -> Response {
     let mut resp = if wants_binary(headers) {
-        match serde_json::to_value(&payload) {
-            Ok(v) => (
+        match encode(&payload) {
+            Ok(bytes) => (
                 [(header::CONTENT_TYPE, HeaderValue::from_static(MIME))],
-                encode(v),
+                bytes,
             )
                 .into_response(),
             Err(_) => Json(payload).into_response(),
@@ -68,70 +89,933 @@ pub(crate) fn respond<T: Serialize>(headers: &HeaderMap, payload: T) -> Response
     resp
 }
 
-pub(crate) fn encode(mut v: Value) -> Vec<u8> {
-    let mut data = Vec::new();
-    lift(&mut v, &mut data);
-    let mut head = serde_json::to_vec(&v).unwrap_or_else(|_| b"null".to_vec());
-    while !(12 + head.len()).is_multiple_of(8) {
-        head.push(b' ');
+/// Stream `payload` directly into the `CGSBIN01` frame without building an intermediate
+/// `serde_json::Value` tree. Long sequences of floats (and `null`/non-finite values) are
+/// written straight into the raw data section as little-endian `f32` or `f64` blocks.
+pub(crate) fn encode<T: Serialize + ?Sized>(payload: &T) -> Result<Vec<u8>, EncodeError> {
+    let mut state = EncoderState {
+        head: Vec::with_capacity(4096),
+        data: Vec::new(),
+    };
+    payload.serialize(BinarySerializer { state: &mut state })?;
+    while !(12 + state.head.len()).is_multiple_of(8) {
+        state.head.push(b' ');
     }
-    let mut out = Vec::with_capacity(12 + head.len() + data.len());
+    let mut out = Vec::with_capacity(12 + state.head.len() + state.data.len());
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(head.len() as u32).to_le_bytes());
-    out.extend_from_slice(&head);
-    out.extend_from_slice(&data);
-    out
+    out.extend_from_slice(&(state.head.len() as u32).to_le_bytes());
+    out.extend_from_slice(&state.head);
+    out.extend_from_slice(&state.data);
+    Ok(out)
 }
 
-fn lift(v: &mut Value, data: &mut Vec<u8>) {
-    match v {
-        Value::Array(a) => match float_array(a) {
-            Some(fits_f32) => {
-                let off = data.len();
-                for x in a.iter() {
-                    let f = x.as_f64().unwrap_or(f64::NAN);
-                    if fits_f32 {
-                        data.extend_from_slice(&(f as f32).to_le_bytes());
-                    } else {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                }
-                while !data.len().is_multiple_of(8) {
-                    data.push(0);
-                }
-                let dtype = if fits_f32 { "f32" } else { "f64" };
-                *v = serde_json::json!({ KEY: [dtype, off, a.len()] });
-            }
-            None => a.iter_mut().for_each(|x| lift(x, data)),
-        },
-        Value::Object(m) => m.values_mut().for_each(|x| lift(x, data)),
-        _ => {}
+struct EncoderState {
+    head: Vec<u8>,
+    data: Vec<u8>,
+}
+
+#[inline]
+fn write_json<T: Serialize + ?Sized>(head: &mut Vec<u8>, value: &T) -> Result<(), EncodeError> {
+    serde_json::to_writer(head, value).map_err(|e| EncodeError(e.to_string()))
+}
+
+struct BinarySerializer<'a> {
+    state: &'a mut EncoderState,
+}
+
+impl<'a> Serializer for BinarySerializer<'a> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    type SerializeSeq = SeqSerializer<'a>;
+    type SerializeTuple = SeqSerializer<'a>;
+    type SerializeTupleStruct = SeqSerializer<'a>;
+    type SerializeTupleVariant = TupleVariantSerializer<'a>;
+    type SerializeMap = MapSerializer<'a>;
+    type SerializeStruct = StructSerializer<'a>;
+    type SerializeStructVariant = StructVariantSerializer<'a>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), EncodeError> {
+        self.state
+            .head
+            .extend_from_slice(if v { b"true" } else { b"false" });
+        Ok(())
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_i16(self, v: i16) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_i32(self, v: i32) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+
+    fn serialize_char(self, v: char) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, &v)
+    }
+    fn serialize_str(self, v: &str) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, v)
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, v)
+    }
+
+    fn serialize_none(self) -> Result<(), EncodeError> {
+        self.state.head.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), EncodeError> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), EncodeError> {
+        self.state.head.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), EncodeError> {
+        self.state.head.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<(), EncodeError> {
+        write_json(&mut self.state.head, variant)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<(), EncodeError> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), EncodeError> {
+        self.state.head.push(b'{');
+        write_json(&mut self.state.head, variant)?;
+        self.state.head.push(b':');
+        value.serialize(BinarySerializer { state: self.state })?;
+        self.state.head.push(b'}');
+        Ok(())
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, EncodeError> {
+        Ok(SeqSerializer::new(self.state, len))
+    }
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, EncodeError> {
+        Ok(SeqSerializer::new(self.state, Some(len)))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleStruct, EncodeError> {
+        Ok(SeqSerializer::new(self.state, Some(len)))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleVariant, EncodeError> {
+        self.state.head.push(b'{');
+        write_json(&mut self.state.head, variant)?;
+        self.state.head.push(b':');
+        Ok(TupleVariantSerializer {
+            inner: SeqSerializer::new(self.state, Some(len)),
+        })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, EncodeError> {
+        self.state.head.push(b'{');
+        Ok(MapSerializer {
+            state: self.state,
+            first: true,
+        })
+    }
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStruct, EncodeError> {
+        self.state.head.push(b'{');
+        Ok(StructSerializer {
+            state: self.state,
+            first: true,
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, EncodeError> {
+        self.state.head.push(b'{');
+        write_json(&mut self.state.head, variant)?;
+        self.state.head.extend_from_slice(b":{");
+        Ok(StructVariantSerializer {
+            state: self.state,
+            first: true,
+        })
     }
 }
 
-/// `Some(fits_f32)` for a long array of floats and nulls with at least one float.
-fn float_array(a: &[Value]) -> Option<bool> {
-    if a.len() < MIN_LEN {
-        return None;
-    }
-    let (mut any, mut fits_f32) = (false, true);
-    for x in a {
-        match x {
-            Value::Null => {}
-            Value::Number(n) if n.is_f64() => {
-                let f = n.as_f64()?;
-                any = true;
-                fits_f32 &= f64::from(f as f32) == f;
-            }
-            _ => return None,
+/// Probe a single sequence element to see if it is a float (`f32`/`f64`) or `null` (`None`/`()`).
+/// Any non-float/non-null element returns `Err(ProbeError::NotFloat)` without touching output.
+enum Probed {
+    F32(f32),
+    F64(f64),
+    Null,
+}
+
+#[derive(Debug)]
+enum ProbeError {
+    NotFloat,
+    Custom(String),
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFloat => f.write_str("not a float"),
+            Self::Custom(s) => f.write_str(s),
         }
     }
-    any.then_some(fits_f32)
+}
+
+impl std::error::Error for ProbeError {}
+
+impl ser::Error for ProbeError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self::Custom(msg.to_string())
+    }
+}
+
+struct ElemProbe;
+
+impl Serializer for ElemProbe {
+    type Ok = Probed;
+    type Error = ProbeError;
+
+    type SerializeSeq = ser::Impossible<Probed, ProbeError>;
+    type SerializeTuple = ser::Impossible<Probed, ProbeError>;
+    type SerializeTupleStruct = ser::Impossible<Probed, ProbeError>;
+    type SerializeTupleVariant = ser::Impossible<Probed, ProbeError>;
+    type SerializeMap = ser::Impossible<Probed, ProbeError>;
+    type SerializeStruct = ser::Impossible<Probed, ProbeError>;
+    type SerializeStructVariant = ser::Impossible<Probed, ProbeError>;
+
+    fn serialize_f32(self, v: f32) -> Result<Probed, ProbeError> {
+        Ok(if v.is_finite() {
+            Probed::F32(v)
+        } else {
+            Probed::Null
+        })
+    }
+    fn serialize_f64(self, v: f64) -> Result<Probed, ProbeError> {
+        Ok(if v.is_finite() {
+            Probed::F64(v)
+        } else {
+            Probed::Null
+        })
+    }
+    fn serialize_none(self) -> Result<Probed, ProbeError> {
+        Ok(Probed::Null)
+    }
+    fn serialize_unit(self) -> Result<Probed, ProbeError> {
+        Ok(Probed::Null)
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Probed, ProbeError> {
+        Ok(Probed::Null)
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Probed, ProbeError> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<Probed, ProbeError> {
+        value.serialize(self)
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_i8(self, _: i8) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_i16(self, _: i16) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_i32(self, _: i32) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_i64(self, _: i64) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_i128(self, _: i128) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_u8(self, _: u8) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_u16(self, _: u16) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_u32(self, _: u32) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_u64(self, _: u64) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_u128(self, _: u128) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_char(self, _: char) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_str(self, _: &str) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Probed, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, ProbeError> {
+        Err(ProbeError::NotFloat)
+    }
+}
+
+enum SeqMode {
+    Json { count: usize },
+    PendingF32 {
+        data_start: usize,
+        count: usize,
+        any_float: bool,
+    },
+    PendingF64 {
+        data_start: usize,
+        count: usize,
+        any_float: bool,
+    },
+}
+
+struct SeqSerializer<'a> {
+    state: &'a mut EncoderState,
+    mode: SeqMode,
+}
+
+impl<'a> SeqSerializer<'a> {
+    fn new(state: &'a mut EncoderState, len: Option<usize>) -> Self {
+        if len.is_some_and(|n| n < MIN_LEN) {
+            state.head.push(b'[');
+            Self {
+                state,
+                mode: SeqMode::Json { count: 0 },
+            }
+        } else {
+            let data_start = state.data.len();
+            if let Some(n) = len {
+                // Speculatively reserve for f32 blocks (capped to avoid over-reserving on struct vecs).
+                state.data.reserve(n.min(1 << 20) * 4);
+            }
+            Self {
+                state,
+                mode: SeqMode::PendingF32 {
+                    data_start,
+                    count: 0,
+                    any_float: false,
+                },
+            }
+        }
+    }
+
+    fn upgrade_f32_to_f64(&mut self, data_start: usize, count: usize, any_float: bool) {
+        self.state.data.resize(data_start + count * 8, 0);
+        for i in (0..count).rev() {
+            let src = data_start + i * 4;
+            let f = f32::from_le_bytes(self.state.data[src..src + 4].try_into().unwrap());
+            let dst = data_start + i * 8;
+            self.state.data[dst..dst + 8].copy_from_slice(&f64::from(f).to_le_bytes());
+        }
+        self.mode = SeqMode::PendingF64 {
+            data_start,
+            count,
+            any_float,
+        };
+    }
+
+    fn rewind_to_json(&mut self) -> Result<usize, EncodeError> {
+        self.state.head.push(b'[');
+        match self.mode {
+            SeqMode::PendingF32 {
+                data_start, count, ..
+            } => {
+                for i in 0..count {
+                    if i > 0 {
+                        self.state.head.push(b',');
+                    }
+                    let off = data_start + i * 4;
+                    let f = f32::from_le_bytes(self.state.data[off..off + 4].try_into().unwrap());
+                    if f.is_nan() {
+                        self.state.head.extend_from_slice(b"null");
+                    } else {
+                        write_json(&mut self.state.head, &f64::from(f))?;
+                    }
+                }
+                self.state.data.truncate(data_start);
+                self.mode = SeqMode::Json { count };
+                Ok(count)
+            }
+            SeqMode::PendingF64 {
+                data_start, count, ..
+            } => {
+                for i in 0..count {
+                    if i > 0 {
+                        self.state.head.push(b',');
+                    }
+                    let off = data_start + i * 8;
+                    let f = f64::from_le_bytes(self.state.data[off..off + 8].try_into().unwrap());
+                    if f.is_nan() {
+                        self.state.head.extend_from_slice(b"null");
+                    } else {
+                        write_json(&mut self.state.head, &f)?;
+                    }
+                }
+                self.state.data.truncate(data_start);
+                self.mode = SeqMode::Json { count };
+                Ok(count)
+            }
+            SeqMode::Json { count } => Ok(count),
+        }
+    }
+
+    fn push_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
+        match self.mode {
+            SeqMode::Json { ref mut count } => {
+                if *count > 0 {
+                    self.state.head.push(b',');
+                }
+                *count += 1;
+                value.serialize(BinarySerializer { state: self.state })
+            }
+            SeqMode::PendingF32 {
+                data_start,
+                count,
+                any_float,
+            } => match value.serialize(ElemProbe) {
+                Ok(Probed::F32(v)) => {
+                    self.state.data.extend_from_slice(&v.to_le_bytes());
+                    self.mode = SeqMode::PendingF32 {
+                        data_start,
+                        count: count + 1,
+                        any_float: true,
+                    };
+                    Ok(())
+                }
+                Ok(Probed::F64(v)) => {
+                    let v32 = v as f32;
+                    if f64::from(v32) == v {
+                        self.state.data.extend_from_slice(&v32.to_le_bytes());
+                        self.mode = SeqMode::PendingF32 {
+                            data_start,
+                            count: count + 1,
+                            any_float: true,
+                        };
+                    } else {
+                        self.upgrade_f32_to_f64(data_start, count, any_float);
+                        self.state.data.extend_from_slice(&v.to_le_bytes());
+                        self.mode = SeqMode::PendingF64 {
+                            data_start,
+                            count: count + 1,
+                            any_float: true,
+                        };
+                    }
+                    Ok(())
+                }
+                Ok(Probed::Null) => {
+                    self.state.data.extend_from_slice(&f32::NAN.to_le_bytes());
+                    self.mode = SeqMode::PendingF32 {
+                        data_start,
+                        count: count + 1,
+                        any_float,
+                    };
+                    Ok(())
+                }
+                Err(ProbeError::NotFloat) => {
+                    let prev = self.rewind_to_json()?;
+                    if prev > 0 {
+                        self.state.head.push(b',');
+                    }
+                    self.mode = SeqMode::Json { count: prev + 1 };
+                    value.serialize(BinarySerializer { state: self.state })
+                }
+                Err(ProbeError::Custom(msg)) => Err(EncodeError(msg)),
+            },
+            SeqMode::PendingF64 {
+                data_start,
+                count,
+                any_float,
+            } => match value.serialize(ElemProbe) {
+                Ok(Probed::F32(v)) => {
+                    self.state
+                        .data
+                        .extend_from_slice(&f64::from(v).to_le_bytes());
+                    self.mode = SeqMode::PendingF64 {
+                        data_start,
+                        count: count + 1,
+                        any_float: true,
+                    };
+                    Ok(())
+                }
+                Ok(Probed::F64(v)) => {
+                    self.state.data.extend_from_slice(&v.to_le_bytes());
+                    self.mode = SeqMode::PendingF64 {
+                        data_start,
+                        count: count + 1,
+                        any_float: true,
+                    };
+                    Ok(())
+                }
+                Ok(Probed::Null) => {
+                    self.state.data.extend_from_slice(&f64::NAN.to_le_bytes());
+                    self.mode = SeqMode::PendingF64 {
+                        data_start,
+                        count: count + 1,
+                        any_float,
+                    };
+                    Ok(())
+                }
+                Err(ProbeError::NotFloat) => {
+                    let prev = self.rewind_to_json()?;
+                    if prev > 0 {
+                        self.state.head.push(b',');
+                    }
+                    self.mode = SeqMode::Json { count: prev + 1 };
+                    value.serialize(BinarySerializer { state: self.state })
+                }
+                Err(ProbeError::Custom(msg)) => Err(EncodeError(msg)),
+            },
+        }
+    }
+
+    fn finish(mut self) -> Result<&'a mut EncoderState, EncodeError> {
+        match self.mode {
+            SeqMode::Json { .. } => {
+                self.state.head.push(b']');
+            }
+            SeqMode::PendingF32 {
+                data_start,
+                count,
+                any_float,
+            } if count >= MIN_LEN && any_float => {
+                while !self.state.data.len().is_multiple_of(8) {
+                    self.state.data.push(0);
+                }
+                let _ = write!(
+                    self.state.head,
+                    r#"{{"{KEY}":["f32",{data_start},{count}]}}"#
+                );
+            }
+            SeqMode::PendingF64 {
+                data_start,
+                count,
+                any_float,
+            } if count >= MIN_LEN && any_float => {
+                while !self.state.data.len().is_multiple_of(8) {
+                    self.state.data.push(0);
+                }
+                let _ = write!(
+                    self.state.head,
+                    r#"{{"{KEY}":["f64",{data_start},{count}]}}"#
+                );
+            }
+            SeqMode::PendingF32 { .. } | SeqMode::PendingF64 { .. } => {
+                self.rewind_to_json()?;
+                self.state.head.push(b']');
+            }
+        }
+        Ok(self.state)
+    }
+}
+
+impl SerializeSeq for SeqSerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
+        self.push_element(value)
+    }
+
+    fn end(self) -> Result<(), EncodeError> {
+        self.finish().map(|_| ())
+    }
+}
+
+impl SerializeTuple for SeqSerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
+        self.push_element(value)
+    }
+
+    fn end(self) -> Result<(), EncodeError> {
+        self.finish().map(|_| ())
+    }
+}
+
+impl SerializeTupleStruct for SeqSerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
+        self.push_element(value)
+    }
+
+    fn end(self) -> Result<(), EncodeError> {
+        self.finish().map(|_| ())
+    }
+}
+
+struct TupleVariantSerializer<'a> {
+    inner: SeqSerializer<'a>,
+}
+
+impl SerializeTupleVariant for TupleVariantSerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
+        self.inner.push_element(value)
+    }
+
+    fn end(self) -> Result<(), EncodeError> {
+        let state = self.inner.finish()?;
+        state.head.push(b'}');
+        Ok(())
+    }
+}
+
+struct MapKeySerializer<'a> {
+    head: &'a mut Vec<u8>,
+}
+
+impl MapKeySerializer<'_> {
+    fn write_quoted<T: fmt::Display>(self, v: T) -> Result<(), EncodeError> {
+        self.head.push(b'"');
+        let _ = write!(self.head, "{v}");
+        self.head.push(b'"');
+        Ok(())
+    }
+}
+
+impl Serializer for MapKeySerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    type SerializeSeq = ser::Impossible<(), EncodeError>;
+    type SerializeTuple = ser::Impossible<(), EncodeError>;
+    type SerializeTupleStruct = ser::Impossible<(), EncodeError>;
+    type SerializeTupleVariant = ser::Impossible<(), EncodeError>;
+    type SerializeMap = ser::Impossible<(), EncodeError>;
+    type SerializeStruct = ser::Impossible<(), EncodeError>;
+    type SerializeStructVariant = ser::Impossible<(), EncodeError>;
+
+    fn serialize_str(self, v: &str) -> Result<(), EncodeError> {
+        write_json(self.head, v)
+    }
+    fn serialize_char(self, v: char) -> Result<(), EncodeError> {
+        write_json(self.head, &v)
+    }
+    fn serialize_i8(self, v: i8) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_i16(self, v: i16) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_i32(self, v: i32) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_u8(self, v: u8) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), EncodeError> {
+        self.write_quoted(v)
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<(), EncodeError> {
+        write_json(self.head, variant)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<(), EncodeError> {
+        value.serialize(self)
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), EncodeError> {
+        value.serialize(self)
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_none(self) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_unit(self) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, EncodeError> {
+        Err(EncodeError("key must be a string".into()))
+    }
+}
+
+struct MapSerializer<'a> {
+    state: &'a mut EncoderState,
+    first: bool,
+}
+
+impl SerializeMap for MapSerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), EncodeError> {
+        if !self.first {
+            self.state.head.push(b',');
+        }
+        self.first = false;
+        key.serialize(MapKeySerializer {
+            head: &mut self.state.head,
+        })?;
+        self.state.head.push(b':');
+        Ok(())
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
+        value.serialize(BinarySerializer { state: self.state })
+    }
+
+    fn end(self) -> Result<(), EncodeError> {
+        self.state.head.push(b'}');
+        Ok(())
+    }
+}
+
+struct StructSerializer<'a> {
+    state: &'a mut EncoderState,
+    first: bool,
+}
+
+impl SerializeStruct for StructSerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), EncodeError> {
+        if !self.first {
+            self.state.head.push(b',');
+        }
+        self.first = false;
+        write_json(&mut self.state.head, key)?;
+        self.state.head.push(b':');
+        value.serialize(BinarySerializer { state: self.state })
+    }
+
+    fn end(self) -> Result<(), EncodeError> {
+        self.state.head.push(b'}');
+        Ok(())
+    }
+}
+
+struct StructVariantSerializer<'a> {
+    state: &'a mut EncoderState,
+    first: bool,
+}
+
+impl SerializeStructVariant for StructVariantSerializer<'_> {
+    type Ok = ();
+    type Error = EncodeError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), EncodeError> {
+        if !self.first {
+            self.state.head.push(b',');
+        }
+        self.first = false;
+        write_json(&mut self.state.head, key)?;
+        self.state.head.push(b':');
+        value.serialize(BinarySerializer { state: self.state })
+    }
+
+    fn end(self) -> Result<(), EncodeError> {
+        self.state.head.extend_from_slice(b"}}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::Value;
 
     /// Reference decoder; the UI (`ui/src/api/binaryPayload.ts`) and the Python SDK mirror it.
     pub(crate) fn decode(buf: &[u8]) -> Value {
@@ -205,7 +1089,7 @@ pub(crate) mod tests {
     #[test]
     fn round_trip_is_bit_exact_and_matches_the_golden_fixture() {
         let v: Value = serde_json::from_str(FIXTURE_JSON).unwrap();
-        let bin = encode(v.clone());
+        let bin = encode(&v).unwrap();
         if std::env::var_os("CGS_REGEN_FIXTURES").is_some() {
             std::fs::write(
                 concat!(
@@ -244,7 +1128,7 @@ pub(crate) mod tests {
         xs[2] = f32::MIN_POSITIVE / 4.0; // subnormal
         xs[3] = f32::NAN;
         let v = serde_json::to_value(serde_json::json!({ "a": xs })).unwrap();
-        let back = decode(&encode(v.clone()));
+        let back = decode(&encode(&v).unwrap());
         assert_bit_equal(&back, &v, "$");
         assert!(back["a"][3].is_null());
         assert_eq!(
@@ -383,6 +1267,25 @@ pub(crate) mod tests {
                     "maps": ["xray_soft", "compton_y", "frb_dm", "faraday_rm"], "size": 64, "view": "face", "demo_scale": "icm"
                 })),
             ),
+            (
+                "POST",
+                "/api/maps/panel-grid",
+                Some(serde_json::json!({
+                    "panels": ["T", "density"], "resolution": 32, "view": "face", "demo_scale": "cgm"
+                })),
+            ),
+            (
+                "POST",
+                "/api/raycast/compound",
+                Some(with_object(serde_json::json!({
+                    "origin_kpc": [20.0, 5.0, -100.0],
+                    "direction": [0.0, 0.0, 1.0],
+                    "total_length_kpc": 200.0,
+                    "include_samples": true,
+                    "include_spectra": true,
+                    "synthesis": synthesis
+                }))),
+            ),
         ];
         for (method, uri, body) in cases {
             let call = |accept: &'static str| {
@@ -434,5 +1337,131 @@ pub(crate) mod tests {
                 b.len()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn drawn_array_flags_omit_flux_true_and_flux_lsf_without_changing_kinematics() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let app = crate::build_router(crate::AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-binary-drawn-arrays"),
+        ));
+        let base_req = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "ray": {
+                "origin_kpc": [20.0, 5.0, -200.0],
+                "direction": [0.0, 0.0, 1.0],
+                "length_kpc": 400.0,
+                "num_samples": 128
+            },
+            "synthesis": {
+                "v_min_kms": -500.0, "v_max_kms": 500.0, "num_pixels": 201,
+                "b_turb_kms": 5.0, "resolving_power": 20000.0, "snr": 30.0,
+                "noise_seed": 42, "run_voigt_fit": false
+            },
+            "include_samples": false
+        });
+        let mut trimmed_req = base_req.clone();
+        trimmed_req["include_flux_true"] = serde_json::json!(false);
+        trimmed_req["include_flux_lsf"] = serde_json::json!(false);
+
+        let send = |body: Value| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, MIME)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), axum::http::StatusCode::OK);
+                assert_eq!(resp.headers()[header::CONTENT_TYPE], MIME);
+                resp.into_body().collect().await.unwrap().to_bytes()
+            }
+        };
+
+        let full_bytes = send(base_req).await;
+        let trimmed_bytes = send(trimmed_req).await;
+        assert!(
+            trimmed_bytes.len() < full_bytes.len(),
+            "omitting flux_true/flux_lsf should shrink binary payload ({} vs {})",
+            trimmed_bytes.len(),
+            full_bytes.len()
+        );
+
+        let full = decode(&full_bytes);
+        let trimmed = decode(&trimmed_bytes);
+        let full_specs = full["spectra"].as_array().unwrap();
+        let trimmed_specs = trimmed["spectra"].as_array().unwrap();
+        assert_eq!(full_specs.len(), trimmed_specs.len());
+        for (a, b) in full_specs.iter().zip(trimmed_specs.iter()) {
+            assert!(a.get("flux_true").is_some());
+            assert!(a.get("flux_lsf").is_some());
+            assert!(b.get("flux_true").is_none());
+            assert!(b.get("flux_lsf").is_none());
+            assert_bit_equal(&a["kinematics"], &b["kinematics"], "kinematics");
+            assert_bit_equal(&a["flux_observed"], &b["flux_observed"], "flux_observed");
+        }
+    }
+
+    #[test]
+    fn streaming_encoder_handles_f32_f64_upgrade_and_rewind_on_structs() {
+        #[derive(serde::Serialize)]
+        struct SampleStruct {
+            f32_direct: Vec<f32>,
+            f64_upgraded: Vec<f64>,
+            opt_f32: Vec<Option<f32>>,
+            all_none: Vec<Option<f64>>,
+            short_f32: Vec<f32>,
+            nested_rows: Vec<Vec<f64>>,
+            enum_tuple: TestEnum,
+            enum_struct: TestEnum,
+        }
+
+        #[derive(serde::Serialize)]
+        enum TestEnum {
+            Pair(f64, String),
+            Named { vals: Vec<f32> },
+        }
+
+        let mut f64_upgraded = vec![0.5_f64; 20];
+        f64_upgraded[15] = 0.1_f64; // triggers PendingF32 -> PendingF64 mid-stream
+        let payload = SampleStruct {
+            f32_direct: (0..32).map(|i| i as f32 * 0.25).collect(),
+            f64_upgraded,
+            opt_f32: (0..18)
+                .map(|i| if i == 4 { None } else { Some(i as f32 * 0.5) })
+                .collect(),
+            all_none: vec![None; 20],
+            short_f32: vec![1.0, 2.0, 3.0],
+            nested_rows: (0..20)
+                .map(|r| (0..16).map(|c| r as f64 + c as f64 * 0.1).collect())
+                .collect(),
+            enum_tuple: TestEnum::Pair(1.5, "ok".into()),
+            enum_struct: TestEnum::Named {
+                vals: (0..16).map(|i| i as f32).collect(),
+            },
+        };
+
+        let bin = encode(&payload).unwrap();
+        let decoded = decode(&bin);
+        let as_json: Value = serde_json::from_slice(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_wire_equal(&as_json, &decoded, "$");
+        let head = std::str::from_utf8(
+            &bin[12..12 + u32::from_le_bytes(bin[8..12].try_into().unwrap()) as usize],
+        )
+        .unwrap();
+        assert!(head.contains(r#""f32_direct":{"$cgsbin":["f32","#), "{head}");
+        assert!(head.contains(r#""f64_upgraded":{"$cgsbin":["f64","#), "{head}");
+        assert!(head.contains(r#""opt_f32":{"$cgsbin":["f32","#), "{head}");
+        assert!(head.contains(r#""all_none":[null,null,"#), "{head}");
+        assert!(head.contains(r#""vals":{"$cgsbin":["f32","#), "{head}");
     }
 }

@@ -1972,7 +1972,7 @@ pub fn pdr_bibtex_refs() -> Vec<PdrBibtexRef> {
         PdrBibtexRef {
             key: "vanderTak2007".to_string(),
             citation: "van der Tak et al. (2007, A&A 468, 627) — RADEX Non-LTE Escape-Probability Molecular Solver".to_string(),
-            bibtex: "@ARTICLE{vanderTak2007,\n  author = {{van der Tak}, F.~F.~S. and {Black}, J.~H. and {Sch{\"o}ier}, F.~L. and {Jansen}, D.~J. and {van Dishoeck}, E.~F.},\n  title = \"{A Computer Program for Fast Non-LTE Analysis of Interstellar Line Spectra}\",\n  journal = {\\aap},\n  year = 2007,\n  volume = {468},\n  pages = {627-635},\n  doi = {10.1051/0004-6361:20066820}\n}".to_string(),
+            bibtex: "@ARTICLE{vanderTak2007,\n  author = {{van der Tak}, F.~F.~S. and {Black}, J.~H. and {Sch{\\\"o}ier}, F.~L. and {Jansen}, D.~J. and {van Dishoeck}, E.~F.},\n  title = \"{A Computer Program for Fast Non-LTE Analysis of Interstellar Line Spectra}\",\n  journal = {\\aap},\n  year = 2007,\n  volume = {468},\n  pages = {627-635},\n  doi = {10.1051/0004-6361:20066820}\n}".to_string(),
         },
         PdrBibtexRef {
             key: "Kamenetzky2012".to_string(),
@@ -1987,7 +1987,7 @@ pub fn pdr_bibtex_refs() -> Vec<PdrBibtexRef> {
         PdrBibtexRef {
             key: "Peeters2024".to_string(),
             citation: "Peeters et al. (2024, A&A 685, A74) — PDRs4All JWST ERS Observations of the Orion Bar".to_string(),
-            bibtex: "@ARTICLE{Peeters2024,\n  author = {{Peeters}, E. and {Habart}, E. and {Bern{\'e}}, O. and {Sidhu}, A. and {Chown}, R. and {Van De Putte}, D. and {Trahin}, B. and {Schroetter}, I. and {Canin}, A. and {Alarc{\'o}n}, F.},\n  title = \"{PDRs4All. III. JWST's NIR Spectroscopic View of the Orion Bar}\",\n  journal = {\\aap},\n  year = 2024,\n  volume = {685},\n  pages = {A74},\n  doi = {10.1051/0004-6361/202348244}\n}".to_string(),
+            bibtex: "@ARTICLE{Peeters2024,\n  author = {{Peeters}, E. and {Habart}, E. and {Bern{\\'e}}, O. and {Sidhu}, A. and {Chown}, R. and {Van De Putte}, D. and {Trahin}, B. and {Schroetter}, I. and {Canin}, A. and {Alarc{\\'o}n}, F.},\n  title = \"{PDRs4All. III. JWST's NIR Spectroscopic View of the Orion Bar}\",\n  journal = {\\aap},\n  year = 2024,\n  volume = {685},\n  pages = {A74},\n  doi = {10.1051/0004-6361/202348244}\n}".to_string(),
         },
     ]
 }

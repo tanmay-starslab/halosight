@@ -4,8 +4,8 @@
 //! 1. `Disabled` when `CGS_CHAT_CLAUDE=0` (or neither API key nor upstream URL is configured).
 //! 2. `DirectAnthropic` when `ANTHROPIC_API_KEY` is set — calls `https://api.anthropic.com/v1/messages`
 //!    directly with strict `422` validation, model auto-routing, and response sanitization.
-//! 3. `UpstreamProxy` when `CGS_CHAT_UPSTREAM_URL` is configured (defaults to the rate-limited
-//!    OCI A1 proxy `https://137-131-52-19.sslip.io` unless explicitly disabled with `""`/`none`/`off`).
+//! 3. `UpstreamProxy` ONLY when `CGS_CHAT_UPSTREAM_URL` is explicitly configured (no hardcoded
+//!    remote proxy IP is used by default; unset / `""` / `none` / `off` leaves proxy disabled).
 //!
 //! Defense-in-depth server-side rate limiting is ALWAYS enforced in both `DirectAnthropic` and
 //! `UpstreamProxy` modes:
@@ -38,7 +38,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::AppState;
 
-pub const DEFAULT_UPSTREAM_URL: &str = "https://137-131-52-19.sslip.io";
 pub const DEFAULT_ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -476,7 +475,7 @@ impl Default for ChatConfig {
         Self {
             chat_claude: true,
             anthropic_api_key: None,
-            upstream_url: Some(DEFAULT_UPSTREAM_URL.to_string()),
+            upstream_url: None,
             anthropic_api_url: DEFAULT_ANTHROPIC_API_URL.to_string(),
             chat_model: MODEL_AUTO.to_string(),
             large_model: MODEL_SONNET.to_string(),
@@ -516,7 +515,7 @@ impl ChatConfig {
                     Some(t.trim_end_matches('/').to_string())
                 }
             }
-            Err(_) => Some(DEFAULT_UPSTREAM_URL.to_string()),
+            Err(_) => None,
         };
 
         let anthropic_api_url = std::env::var("CGS_ANTHROPIC_API_URL")
@@ -2263,6 +2262,63 @@ pub async fn chat_post_handler(
         output_tokens
     );
 
+    let wants_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+
+    if wants_sse {
+        let mut sse_body = String::new();
+        sse_body.push_str("event: message_start\ndata: ");
+        sse_body.push_str(
+            &json!({
+                "model": effective_model,
+                "mode": mode.as_str(),
+            })
+            .to_string(),
+        );
+        sse_body.push_str("\n\n");
+        for (idx, block) in content.iter().enumerate() {
+            sse_body.push_str("event: content_block\ndata: ");
+            sse_body.push_str(
+                &json!({
+                    "index": idx,
+                    "block": block,
+                })
+                .to_string(),
+            );
+            sse_body.push_str("\n\n");
+        }
+        sse_body.push_str("event: message_stop\ndata: ");
+        sse_body.push_str(
+            &json!({
+                "stop_reason": stop_reason,
+                "usage": usage_json,
+                "model": effective_model,
+                "mode": mode.as_str(),
+                "quota": quota,
+            })
+            .to_string(),
+        );
+        sse_body.push_str("\n\n");
+
+        return (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream; charset=utf-8"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache"),
+                ),
+            ],
+            sse_body,
+        )
+            .into_response();
+    }
+
     Json(json!({
         "content": content,
         "stop_reason": stop_reason,
@@ -3248,5 +3304,73 @@ mod tests {
         // Must recover cleanly instead of panicking and poisoning the mutex.
         assert_eq!(rl.check("client-a", 2.0), 0.0);
         assert_eq!(rl.len(), 1);
+    }
+
+    #[test]
+    fn chat_config_defaults_to_no_hardcoded_upstream_proxy() {
+        let cfg = ChatConfig::default();
+        assert!(
+            cfg.upstream_url.is_none(),
+            "ChatConfig::default must not silently point to a hardcoded remote proxy IP"
+        );
+        assert_eq!(cfg.mode(), ChatMode::Disabled);
+    }
+
+    #[tokio::test]
+    async fn chat_post_handler_supports_opt_in_sse_streaming() {
+        use axum::routing::post as axum_post;
+
+        let mock = axum::Router::new().route(
+            "/v1/messages",
+            axum_post(|| async {
+                Json(json!({
+                    "id": "msg_sse",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-5-5",
+                    "stop_reason": "end_turn",
+                    "content": [{ "type": "text", "text": "Hello from SSE" }],
+                    "usage": { "input_tokens": 10, "output_tokens": 5 }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let cfg = ChatConfig {
+            anthropic_api_key: Some("sk-ant-test".to_string()),
+            anthropic_api_url: format!("http://{addr}/v1/messages"),
+            upstream_url: None,
+            ..Default::default()
+        };
+        let app = build_app_with_chat(ChatState::new(cfg));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/chat")
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .body(axum::body::Body::from(
+                json!({"messages": [{"role": "user", "content": "Hello"}]}).to_string(),
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "expected SSE content-type, got {ct}");
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body_bytes);
+        assert!(text.contains("event: message_start"));
+        assert!(text.contains("event: content_block"));
+        assert!(text.contains("Hello from SSE"));
+        assert!(text.contains("event: message_stop"));
     }
 }

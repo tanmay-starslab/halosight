@@ -23,8 +23,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Conversion factor from keV to erg (`1 keV = 1.602176634e-9 erg`).
@@ -52,8 +53,20 @@ fn finite_clamp(val: f64, default: f64, lo: f64, hi: f64) -> f64 {
 /// Maximum duration allowed for local external-tool availability probes (`<= 3s`).
 const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Cached local external-tool bridge availability report.
-static BRIDGE_STATUS_CACHE: OnceLock<XspecBridgeStatus> = OnceLock::new();
+/// Time-to-live for cached external-tool availability probe results.
+const BRIDGE_STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Cache key for external-tool bridge status so env-var changes (`HEADAS`, `XSPEC_EXE`, `PATH`)
+/// invalidate immediately.
+type BridgeCacheKey = (
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+);
+
+/// TTL-bounded cache for local external-tool bridge availability report.
+static BRIDGE_STATUS_CACHE: Mutex<Option<(BridgeCacheKey, Instant, XspecBridgeStatus)>> =
+    Mutex::new(None);
 
 /// Dual-Engine local external-tool availability report for XSPEC / Sherpa.
 ///
@@ -69,23 +82,27 @@ pub struct XspecBridgeStatus {
     pub export_formats: Vec<String>,
 }
 
-fn has_executable_on_path(binary: &str) -> bool {
+/// Resolve a locally installed HEASoft `xspec` executable via `$HEADAS/bin/xspec`,
+/// `XSPEC_EXE`, or `PATH`, verifying regular-file + executable permissions.
+pub fn resolve_xspec_binary() -> Option<PathBuf> {
     if let Ok(headas) = std::env::var("HEADAS") {
-        let candidate = std::path::Path::new(&headas).join("bin").join(binary);
-        if candidate.is_file() {
-            return true;
+        let trimmed = headas.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed).join("bin").join("xspec");
+            if crate::subprocess_probe::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return true;
-        }
-    }
-    false
+    crate::subprocess_probe::probe_external_binary(Some("XSPEC_EXE"), &["xspec"])
+}
+
+fn current_xspec_cache_key() -> BridgeCacheKey {
+    (
+        std::env::var_os("HEADAS"),
+        std::env::var_os("XSPEC_EXE"),
+        std::env::var_os("PATH"),
+    )
 }
 
 fn run_bounded_stdout_probe(cmd: &mut Command, timeout: Duration) -> Option<String> {
@@ -101,6 +118,60 @@ fn run_bounded_stdout_probe(cmd: &mut Command, timeout: Duration) -> Option<Stri
     }
 }
 
+fn push_unique_candidate(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !out.iter().any(|p| p == &candidate) {
+        out.push(candidate);
+    }
+}
+
+fn push_env_python_candidates(out: &mut Vec<PathBuf>, root: &str) {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = Path::new(trimmed);
+    if path.is_file() {
+        push_unique_candidate(out, path.to_path_buf());
+        return;
+    }
+    push_unique_candidate(out, path.join("bin").join("python3"));
+    push_unique_candidate(out, path.join("bin").join("python"));
+    push_unique_candidate(out, path.join("Scripts").join("python.exe"));
+}
+
+fn resolve_python_candidates_from_env(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique_candidate(&mut out, PathBuf::from(py));
+    }
+    if let Some(env_root) = cgs_python_env {
+        push_env_python_candidates(&mut out, env_root);
+    }
+    if let Some(venv) = virtual_env {
+        push_env_python_candidates(&mut out, venv);
+    }
+    if let Some(conda) = conda_prefix {
+        push_env_python_candidates(&mut out, conda);
+    }
+    push_unique_candidate(&mut out, PathBuf::from("python3"));
+    push_unique_candidate(&mut out, PathBuf::from("python"));
+    out
+}
+
+fn resolve_python_candidates() -> Vec<PathBuf> {
+    resolve_python_candidates_from_env(
+        std::env::var("CGS_PYTHON").ok().as_deref(),
+        std::env::var("CGS_PYTHON_ENV").ok().as_deref(),
+        std::env::var("VIRTUAL_ENV").ok().as_deref(),
+        std::env::var("CONDA_PREFIX").ok().as_deref(),
+    )
+}
+
 fn detect_python_sherpa() -> (bool, Option<String>) {
     const PROBE_CODE: &str = concat!(
         "import importlib.metadata, importlib.util\n",
@@ -111,16 +182,36 @@ fn detect_python_sherpa() -> (bool, Option<String>) {
         "    except importlib.metadata.PackageNotFoundError:\n",
         "        print('installed')\n"
     );
-    let mut cmd = Command::new("python3");
-    cmd.args(["-c", PROBE_CODE]);
-    match run_bounded_stdout_probe(&mut cmd, BRIDGE_PROBE_TIMEOUT) {
-        Some(ver) => (true, Some(ver)),
-        None => (false, None),
+    let deadline = Instant::now() + BRIDGE_PROBE_TIMEOUT;
+    for candidate in resolve_python_candidates() {
+        // Skip explicit filesystem paths that do not exist.
+        if candidate.components().count() > 1 && !candidate.is_file() {
+            continue;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let mut cmd = Command::new(&candidate);
+        cmd.args(["-c", PROBE_CODE]);
+        if let Some(ver) = run_bounded_stdout_probe(&mut cmd, remaining) {
+            return (true, Some(ver));
+        }
+    }
+    (false, None)
+}
+
+/// Clear the TTL-bounded XSPEC/Sherpa bridge status cache so the next call re-probes.
+pub fn invalidate_xspec_bridge_cache() {
+    if let Ok(mut guard) = BRIDGE_STATUS_CACHE.lock() {
+        *guard = None;
     }
 }
 
 fn probe_external_xspec_bridge() -> XspecBridgeStatus {
-    let xspec_available = has_executable_on_path("xspec");
+    let xspec_available = resolve_xspec_binary().is_some();
     let (sherpa_available, sherpa_version) = detect_python_sherpa();
     let active_mode = if xspec_available {
         "dual_engine_xspec".to_string()
@@ -147,11 +238,22 @@ fn probe_external_xspec_bridge() -> XspecBridgeStatus {
 
 /// Detect local HEASoft `xspec` and CIAO/Python `sherpa` installations without shell interpolation.
 ///
-/// The probe is bounded to `<= 2 s` and memoized in a process-wide `OnceLock`.
+/// The probe is bounded to `<= 2 s`, respects `CGS_PYTHON`/`CGS_PYTHON_ENV`/`VIRTUAL_ENV`/`CONDA_PREFIX`,
+/// and caches results for `BRIDGE_STATUS_CACHE_TTL` (30 s) rather than permanently.
 pub fn detect_external_xspec_bridge() -> XspecBridgeStatus {
-    BRIDGE_STATUS_CACHE
-        .get_or_init(probe_external_xspec_bridge)
-        .clone()
+    let key = current_xspec_cache_key();
+    if let Ok(guard) = BRIDGE_STATUS_CACHE.lock() {
+        if let Some((ref cached_key, ts, ref cached)) = *guard {
+            if *cached_key == key && ts.elapsed() < BRIDGE_STATUS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = probe_external_xspec_bridge();
+    if let Ok(mut guard) = BRIDGE_STATUS_CACHE.lock() {
+        *guard = Some((key, Instant::now(), fresh.clone()));
+    }
+    fresh
 }
 
 /// Supported X-ray observatory response matrices.
@@ -407,6 +509,10 @@ pub struct XspecToolkitRequest {
     /// Optional user-supplied observed count rate spectrum (`counts s^-1 keV^-1`, length == `num_bins`).
     #[serde(default)]
     pub observed_counts_per_s_kev: Option<Vec<f64>>,
+    /// When `true`, attempt to execute a locally installed HEASoft `xspec` binary
+    /// (`$HEADAS/bin/xspec`, `XSPEC_EXE`, or `PATH`) in an isolated temp workspace.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 impl Default for XspecToolkitRequest {
@@ -421,6 +527,7 @@ impl Default for XspecToolkitRequest {
             run_fit: Some(true),
             params: None,
             observed_counts_per_s_kev: None,
+            prefer_upstream: false,
         }
     }
 }
@@ -515,6 +622,26 @@ pub struct XspecToolkitResponse {
     /// ADS BibTeX entries (`Arnaud1996ASPC..101...17A`, `Freeman2001SPIE.4477...76F`, `Cash1979ApJ...228..939C`).
     pub bibtex_refs: Vec<XspecBibtexRef>,
     pub elapsed_ms: f64,
+    /// Execution provenance mode (`"analytical_preview"` or `"upstream"`).
+    #[serde(default = "default_xspec_engine_mode")]
+    pub engine_mode: String,
+    /// Path-free human-readable engine label.
+    #[serde(default = "default_xspec_engine_used")]
+    pub engine_used: String,
+    /// `true` iff a real local HEASoft `xspec` binary executed and produced parseable outputs.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Optional provenance / fallback explanation (never contains raw host paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_note: Option<String>,
+}
+
+fn default_xspec_engine_mode() -> String {
+    "analytical_preview".to_string()
+}
+
+fn default_xspec_engine_used() -> String {
+    "Analytical Preview (cgs-core::xspec_toolkit)".to_string()
 }
 
 /// Morrison & McCammon (1983, ApJ 270, 119) photoelectric absorption cross section
@@ -571,20 +698,28 @@ pub fn powerlaw_photon_flux(energy_kev: f64, gamma: f64, norm: f64) -> f64 {
     norm * energy_kev.powf(-gamma)
 }
 
+/// Physical XSPEC `apec` thermal bremsstrahlung prefactor for cosmic H+He plasma
+/// (`sum(Z_i^2 n_i)/n_H = 1.4`, `C_ff = 6.842e-38 erg cm^3 s^-1 Hz^-1 K^0.5`):
+/// `10^14 * (C_ff / h) * (1.1604518e7)^(-1/2) * 1.4 * g_ff(1) ≈ 0.4583`,
+/// where `g_ff(E/kT) ≈ 1.08 * (E/kT)^(-0.35)` yields `~0.169 ph cm^-2 s^-1 keV^-1`
+/// at `norm = 1, kT = 1 keV, E = 1 keV` (matching XSPEC `apec` normalization).
+const APEC_BREM_PREFACTOR: f64 = 0.458_3;
+
 /// Optically-thin collisionally ionized thermal plasma (`apec`) photon flux
-/// Major atomic line complexes: `(E_line_keV, T_peak_keV, sigma_T_dex, base_ew_strength, width_keV)`.
+/// Major atomic line complexes: `(E_line_keV, T_peak_keV, sigma_T_dex, base_ew_kev, width_keV)`
+/// where `base_ew_kev` is the physical equivalent width in keV at `Z = 1 Z_sun`, `kT = T_peak`.
 const APEC_LINES: [(f64, f64, f64, f64, f64); 11] = [
-    (0.574, 0.25, 0.35, 0.28, 0.015), // O VII triplet
-    (0.654, 0.35, 0.35, 0.36, 0.015), // O VIII Ly-alpha
-    (0.830, 0.65, 0.30, 0.45, 0.035), // Fe XVII
-    (1.022, 0.90, 0.32, 0.38, 0.025), // Ne X + Fe XXI
-    (1.352, 1.20, 0.35, 0.22, 0.020), // Mg XI
-    (1.472, 1.50, 0.35, 0.18, 0.020), // Mg XII
-    (1.865, 1.80, 0.35, 0.26, 0.022), // Si XIII
-    (2.006, 2.50, 0.35, 0.20, 0.022), // Si XIV
-    (2.460, 2.80, 0.35, 0.15, 0.025), // S XV
-    (6.700, 5.50, 0.42, 0.55, 0.022), // Fe XXV He-alpha complex
-    (6.966, 8.50, 0.42, 0.24, 0.020), // Fe XXVI Ly-alpha
+    (0.574, 0.25, 0.35, 0.35, 0.015), // O VII triplet
+    (0.654, 0.35, 0.35, 0.45, 0.015), // O VIII Ly-alpha
+    (0.830, 0.65, 0.30, 0.55, 0.035), // Fe XVII
+    (1.022, 0.90, 0.32, 0.45, 0.025), // Ne X + Fe XXI
+    (1.352, 1.20, 0.35, 0.25, 0.020), // Mg XI
+    (1.472, 1.50, 0.35, 0.22, 0.020), // Mg XII
+    (1.865, 1.80, 0.35, 0.32, 0.022), // Si XIII
+    (2.006, 2.50, 0.35, 0.25, 0.022), // Si XIV
+    (2.460, 2.80, 0.35, 0.18, 0.025), // S XV
+    (6.700, 5.50, 0.42, 0.80, 0.022), // Fe XXV He-alpha complex (~800 eV EW at Z=1, kT=5.5 keV)
+    (6.966, 8.50, 0.42, 0.38, 0.020), // Fe XXVI Ly-alpha
 ];
 
 /// Precomputed energy-independent APEC line amplitudes and continuum constants.
@@ -594,7 +729,7 @@ struct ApecPrepared {
     ln_kt: f64,
     norm_div_sqrt_kt: f64,
     /// Active lines: `(e0, inv_width, precomputed_coeff)` where
-    /// `precomputed_coeff = z_solar * ion_weight * strength * 0.12 * cont_at_e0 / (width * sqrt(2*pi))`.
+    /// `precomputed_coeff = z_solar * ion_weight * base_ew_kev * cont_at_e0 / (width * sqrt(2*pi))`.
     lines: [(f64, f64, f64); 11],
     n_active_lines: usize,
 }
@@ -614,14 +749,14 @@ impl ApecPrepared {
         let inv_kt = 1.0 / kt_kev;
         let ln_kt = kt_kev.ln();
         let sqrt_kt = kt_kev.sqrt();
-        let norm_div_sqrt_kt = norm / sqrt_kt;
+        let norm_div_sqrt_kt = APEC_BREM_PREFACTOR * norm / sqrt_kt;
         let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
         let mut lines = [(0.0, 0.0, 0.0); 11];
         let mut n_active_lines = 0usize;
 
         if z_solar > 0.0 {
             let log_kt = kt_kev.log10();
-            for &(e0, t_peak, sig_logt, strength, width) in &APEC_LINES {
+            for &(e0, t_peak, sig_logt, base_ew_kev, width) in &APEC_LINES {
                 let d_logt = (log_kt - t_peak.log10()) / sig_logt;
                 let ion_weight = (-0.5 * d_logt * d_logt).exp();
                 if ion_weight < 1.0e-4 {
@@ -631,7 +766,7 @@ impl ApecPrepared {
                     * (e0 * inv_kt).clamp(0.02, 50.0).powf(-0.35)
                     * (-e0 * inv_kt).exp()
                     / e0;
-                let coeff = z_solar * ion_weight * strength * 0.12 * cont_at_e0 * inv_sqrt_2pi / width;
+                let coeff = z_solar * ion_weight * base_ew_kev * cont_at_e0 * inv_sqrt_2pi / width;
                 lines[n_active_lines] = (e0, 1.0 / width, coeff);
                 n_active_lines += 1;
             }
@@ -1224,18 +1359,42 @@ fn pack_params(p: XspecModelParams, free: &[FreeParam]) -> Vec<f64> {
         .collect()
 }
 
+#[inline]
+fn param_packed_bounds(fp: FreeParam) -> (f64, f64) {
+    match fp {
+        FreeParam::Nh => (-12.0, 50.0_f64.ln()),
+        FreeParam::ApecKt => (0.1_f64.ln(), 20.0_f64.ln()),
+        FreeParam::ApecZ => (0.0, 5.0),
+        FreeParam::ApecNorm => (-18.0, 10.0_f64.ln()),
+        FreeParam::PlGamma => (0.5, 4.5),
+        FreeParam::PlNorm => (-18.0, 10.0_f64.ln()),
+        FreeParam::DiskTin => (0.08_f64.ln(), 5.0_f64.ln()),
+        FreeParam::DiskNorm => (-18.0, 1.0e5_f64.ln()),
+    }
+}
+
+#[inline]
+fn project_packed(free: &[FreeParam], x: &mut [f64]) {
+    for (fp, v) in free.iter().zip(x.iter_mut()) {
+        let (lo, hi) = param_packed_bounds(*fp);
+        *v = if v.is_finite() { v.clamp(lo, hi) } else { lo };
+    }
+}
+
 fn unpack_params(base: XspecModelParams, free: &[FreeParam], x: &[f64]) -> XspecModelParams {
     let mut p = base;
     for (fp, &v) in free.iter().zip(x.iter()) {
+        let (lo, hi) = param_packed_bounds(*fp);
+        let vc = v.clamp(lo, hi);
         match fp {
-            FreeParam::Nh => p.nh_1e22 = v.clamp(-12.0, 3.9).exp(),
-            FreeParam::ApecKt => p.apec_kt_kev = v.clamp(-2.3, 3.0).exp(),
-            FreeParam::ApecZ => p.apec_z_solar = v.clamp(0.0, 5.0),
-            FreeParam::ApecNorm => p.apec_norm = v.clamp(-18.0, 2.3).exp(),
-            FreeParam::PlGamma => p.pl_gamma = v.clamp(0.5, 4.5),
-            FreeParam::PlNorm => p.pl_norm = v.clamp(-18.0, 2.3).exp(),
-            FreeParam::DiskTin => p.diskbb_tin_kev = v.clamp(-2.5, 1.6).exp(),
-            FreeParam::DiskNorm => p.diskbb_norm = v.clamp(-18.0, 11.5129).exp(),
+            FreeParam::Nh => p.nh_1e22 = vc.exp(),
+            FreeParam::ApecKt => p.apec_kt_kev = vc.exp(),
+            FreeParam::ApecZ => p.apec_z_solar = vc,
+            FreeParam::ApecNorm => p.apec_norm = vc.exp(),
+            FreeParam::PlGamma => p.pl_gamma = vc,
+            FreeParam::PlNorm => p.pl_norm = vc.exp(),
+            FreeParam::DiskTin => p.diskbb_tin_kev = vc.exp(),
+            FreeParam::DiskNorm => p.diskbb_norm = vc.exp(),
         }
     }
     p.clamped()
@@ -1338,6 +1497,7 @@ pub fn fit_xspec_model(
     let x0_vec = pack_params(initial, &free);
     let mut x0 = [0.0_f64; MAX_DIM];
     x0[..dim].copy_from_slice(&x0_vec);
+    project_packed(&free, &mut x0[..dim]);
 
     let mut simplex: [([f64; MAX_DIM], f64); MAX_DIM + 1] = [([0.0_f64; MAX_DIM], 0.0); MAX_DIM + 1];
     simplex[0] = (x0, eval_obj(&x0[..dim]));
@@ -1348,7 +1508,13 @@ pub fn fit_xspec_model(
             FreeParam::ApecZ => 0.12,
             _ => 0.18,
         };
-        xi[i] += step;
+        let (lo, hi) = param_packed_bounds(free[i]);
+        xi[i] = if x0[i] + step <= hi {
+            x0[i] + step
+        } else {
+            (x0[i] - step).max(lo)
+        };
+        project_packed(&free, &mut xi[..dim]);
         let fi = eval_obj(&xi[..dim]);
         simplex[i + 1] = (xi, fi);
     }
@@ -1363,7 +1529,17 @@ pub fn fit_xspec_model(
 
         let f_best = simplex_slice[0].1;
         let f_worst = simplex_slice[dim].1;
-        if (f_worst - f_best).abs() < 1.0e-6 * (1.0 + f_best.abs()) {
+        let mut max_diam = 0.0_f64;
+        for vertex in &simplex_slice[1..] {
+            for k in 0..dim {
+                let d = (vertex.0[k] - simplex_slice[0].0[k]).abs();
+                if d > max_diam {
+                    max_diam = d;
+                }
+            }
+        }
+        let f_tol = (f_worst - f_best).abs() < 1.0e-6 * (1.0 + f_best.abs());
+        if (f_tol && max_diam < 1.0e-2) || max_diam < 1.0e-5 {
             converged = true;
             break;
         }
@@ -1385,6 +1561,7 @@ pub fn fit_xspec_model(
         for k in 0..dim {
             xr[k] = centroid[k] + (centroid[k] - simplex_slice[dim].0[k]);
         }
+        project_packed(&free, &mut xr[..dim]);
         let fr = eval_obj(&xr[..dim]);
 
         if fr < simplex_slice[0].1 {
@@ -1393,6 +1570,7 @@ pub fn fit_xspec_model(
             for k in 0..dim {
                 xe[k] = centroid[k] + 2.0 * (xr[k] - centroid[k]);
             }
+            project_packed(&free, &mut xe[..dim]);
             let fe = eval_obj(&xe[..dim]);
             if fe < fr {
                 simplex_slice[dim] = (xe, fe);
@@ -1413,6 +1591,7 @@ pub fn fit_xspec_model(
                     xc[k] = centroid[k] + 0.5 * (simplex_slice[dim].0[k] - centroid[k]);
                 }
             }
+            project_packed(&free, &mut xc[..dim]);
             let fc = eval_obj(&xc[..dim]);
             if fc < simplex_slice[dim].1.min(fr) {
                 simplex_slice[dim] = (xc, fc);
@@ -1423,6 +1602,7 @@ pub fn fit_xspec_model(
                     for k in 0..dim {
                         vertex.0[k] = best[k] + 0.5 * (vertex.0[k] - best[k]);
                     }
+                    project_packed(&free, &mut vertex.0[..dim]);
                     vertex.1 = eval_obj(&vertex.0[..dim]);
                 }
             }
@@ -1458,8 +1638,8 @@ pub fn format_xspec_xcm(
     let _ = writeln!(out, "arf 1:1 {}", instrument.arf_filename());
     let _ = writeln!(out, "ignore **-0.3 10.0-**");
     let _ = writeln!(out, "statistic {}", statistic.xspec_name());
-    let _ = writeln!(out, "abund wilm");
-    let _ = writeln!(out, "xsect vern");
+    let _ = writeln!(out, "abund angr");
+    let _ = writeln!(out, "xsect bcmc");
     let _ = write!(out, "model phabs*(");
     let mut first = true;
     if has_apec {
@@ -1651,22 +1831,57 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> Result<XspecToolkitRespon
     };
 
     let (fitted_params, fit_iterations, converged, n_free_params) = if run_fit {
-        // Perturb initial guess slightly when fitting synthetic data so optimizer genuinely fits
+        // Perturb only active (`norm > 0` / `nh > 0`) component parameters when fitting
+        // synthetic data so disabled components remain untouched.
         let start = if req.observed_counts_per_s_kev.is_some() {
             input_params
         } else {
             XspecModelParams {
-                nh_1e22: (input_params.nh_1e22 * 1.12).clamp(0.0, 50.0),
-                apec_kt_kev: (input_params.apec_kt_kev * 0.92).clamp(0.1, 20.0),
-                apec_z_solar: (input_params.apec_z_solar * 1.08).clamp(0.0, 5.0),
-                apec_norm: input_params.apec_norm * 0.9,
-                pl_gamma: (input_params.pl_gamma + 0.12).clamp(0.5, 4.5),
-                pl_norm: input_params.pl_norm * 1.1,
-                diskbb_tin_kev: (input_params.diskbb_tin_kev * 0.94).clamp(0.08, 5.0),
-                diskbb_norm: input_params.diskbb_norm * 1.08,
+                nh_1e22: if input_params.nh_1e22 > 0.0 {
+                    (input_params.nh_1e22 * 1.12).clamp(0.0, 50.0)
+                } else {
+                    0.0
+                },
+                apec_kt_kev: if input_params.apec_norm > 0.0 {
+                    (input_params.apec_kt_kev * 0.92).clamp(0.1, 20.0)
+                } else {
+                    input_params.apec_kt_kev
+                },
+                apec_z_solar: if input_params.apec_norm > 0.0 {
+                    (input_params.apec_z_solar * 1.08).clamp(0.0, 5.0)
+                } else {
+                    input_params.apec_z_solar
+                },
+                apec_norm: if input_params.apec_norm > 0.0 {
+                    input_params.apec_norm * 0.9
+                } else {
+                    0.0
+                },
+                pl_gamma: if input_params.pl_norm > 0.0 {
+                    (input_params.pl_gamma + 0.12).clamp(0.5, 4.5)
+                } else {
+                    input_params.pl_gamma
+                },
+                pl_norm: if input_params.pl_norm > 0.0 {
+                    input_params.pl_norm * 1.1
+                } else {
+                    0.0
+                },
+                diskbb_tin_kev: if input_params.diskbb_norm > 0.0 {
+                    (input_params.diskbb_tin_kev * 0.94).clamp(0.08, 5.0)
+                } else {
+                    input_params.diskbb_tin_kev
+                },
+                diskbb_norm: if input_params.diskbb_norm > 0.0 {
+                    input_params.diskbb_norm * 1.08
+                } else {
+                    0.0
+                },
             }
             .clamped()
         };
+        let n_active = active_free_params(start).len();
+        let max_iters = (250 * n_active.max(1)).max(400);
         fit_xspec_model(
             start,
             instrument,
@@ -1676,7 +1891,7 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> Result<XspecToolkitRespon
             &arf,
             &obs_counts,
             exposure_s,
-            260,
+            max_iters,
         )
     } else {
         (input_params, 0, true, 0)
@@ -1768,7 +1983,418 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> Result<XspecToolkitRespon
         sherpa_py,
         bibtex_refs,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        engine_mode: default_xspec_engine_mode(),
+        engine_used: default_xspec_engine_used(),
+        upstream_executed: false,
+        upstream_note: None,
     })
+}
+
+/// Default bounded wall-clock timeout for local HEASoft `xspec` execution.
+pub const LOCAL_XSPEC_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCAL_XSPEC_MAX_STDOUT_BYTES: usize = 512 * 1024;
+const LOCAL_XSPEC_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Format a non-interactive batch XSPEC command script that loads the staged OGIP `spectrum.pha`,
+/// builds a matching in-memory `dummyrsp` over `[0.3, 10.0]` keV (removing external RMF/ARF
+/// references that are not present in the isolated workspace), sets `cpd /null`, and ends cleanly
+/// with `show fit`, `show parameters`, and `exit`.
+fn format_xspec_batch_xcm(raw_xcm: &str, num_bins: usize, e_min: f64, e_max: f64) -> String {
+    let mut out = String::with_capacity(raw_xcm.len() + 192);
+    out.push_str("query yes\n");
+    out.push_str("cpd /null\n");
+    let mut emitted_dummyrsp = false;
+    for line in raw_xcm.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("cpd ")
+            || lower.starts_with("plot ")
+            || lower.starts_with("setplot ")
+            || lower.starts_with("arf ")
+        {
+            continue;
+        }
+        if lower.starts_with("response ") {
+            if !emitted_dummyrsp {
+                let _ = writeln!(out, "dummyrsp {e_min:.4} {e_max:.4} {num_bins} lin");
+                emitted_dummyrsp = true;
+            }
+            continue;
+        }
+        out.push_str(&trimmed.replace('\0', ""));
+        out.push('\n');
+    }
+    if !emitted_dummyrsp {
+        let _ = writeln!(out, "dummyrsp {e_min:.4} {e_max:.4} {num_bins} lin");
+    }
+    out.push_str("show fit\n");
+    out.push_str("show parameters\n");
+    out.push_str("exit\n");
+    out
+}
+
+fn write_fits_card_80(buf: &mut Vec<u8>, card: &str) {
+    let mut fixed = [b' '; 80];
+    let bytes = card.as_bytes();
+    let n = bytes.len().min(80);
+    fixed[..n].copy_from_slice(&bytes[..n]);
+    buf.extend_from_slice(&fixed);
+}
+
+fn pad_fits_block(buf: &mut Vec<u8>, fill: u8) {
+    let rem = buf.len() % 2880;
+    if rem != 0 {
+        buf.resize(buf.len() + (2880 - rem), fill);
+    }
+}
+
+/// Write a standards-compliant OGIP Type-I FITS `spectrum.pha` (Primary HDU + `SPECTRUM`
+/// BINTABLE with `CHANNEL`, `COUNTS`, `STAT_ERR`) for real local HEASoft XSPEC ingestion.
+fn write_ogip_spectrum_pha(
+    path: &Path,
+    spectrum: &[XspecSpectralBin],
+    exposure_s: f64,
+) -> Result<(), String> {
+    let n_rows = spectrum.len();
+    let mut out = Vec::with_capacity(2880 * 3 + n_rows * 12);
+
+    // Primary HDU (empty)
+    write_fits_card_80(&mut out, "SIMPLE  =                    T / Standard FITS format");
+    write_fits_card_80(&mut out, "BITPIX  =                    8 / Binary data");
+    write_fits_card_80(&mut out, "NAXIS   =                    0 / No primary image");
+    write_fits_card_80(&mut out, "EXTEND  =                    T / Extensions present");
+    write_fits_card_80(&mut out, "END");
+    pad_fits_block(&mut out, b' ');
+
+    // SPECTRUM BINTABLE extension (3 columns: 1J CHANNEL + 1E COUNTS + 1E STAT_ERR = 12 bytes/row)
+    write_fits_card_80(&mut out, "XTENSION= 'BINTABLE'           / Binary table extension");
+    write_fits_card_80(&mut out, "BITPIX  =                    8 / 8-bit bytes");
+    write_fits_card_80(&mut out, "NAXIS   =                    2 / 2D binary table");
+    write_fits_card_80(&mut out, "NAXIS1  =                   12 / Width of table in bytes");
+    write_fits_card_80(&mut out, &format!("NAXIS2  = {n_rows:>20} / Number of channels"));
+    write_fits_card_80(&mut out, "PCOUNT  =                    0 / No heap");
+    write_fits_card_80(&mut out, "GCOUNT  =                    1 / One group");
+    write_fits_card_80(&mut out, "TFIELDS =                    3 / Columns: CHANNEL, COUNTS, STAT_ERR");
+    write_fits_card_80(&mut out, "EXTNAME = 'SPECTRUM'           / OGIP Type-I PHA spectrum");
+    write_fits_card_80(&mut out, "HDUCLASS= 'OGIP    '           / Format conforms to OGIP standard");
+    write_fits_card_80(&mut out, "HDUCLAS1= 'SPECTRUM'           / PHA dataset");
+    write_fits_card_80(&mut out, "HDUVERS = '1.2.1   '           / OGIP PHA version");
+    write_fits_card_80(&mut out, "TTYPE1  = 'CHANNEL '           / Channel number");
+    write_fits_card_80(&mut out, "TFORM1  = '1J      '           / 32-bit signed integer");
+    write_fits_card_80(&mut out, "TTYPE2  = 'COUNTS  '           / Counts per channel");
+    write_fits_card_80(&mut out, "TFORM2  = '1E      '           / 32-bit IEEE float");
+    write_fits_card_80(&mut out, "TTYPE3  = 'STAT_ERR'           / Statistical uncertainty");
+    write_fits_card_80(&mut out, "TFORM3  = '1E      '           / 32-bit IEEE float");
+    write_fits_card_80(&mut out, &format!("EXPOSURE= {exposure_s:>20.6E} / Exposure time (s)"));
+    write_fits_card_80(&mut out, "BACKSCAL=                  1.0 / Background scaling");
+    write_fits_card_80(&mut out, "AREASCAL=                  1.0 / Area scaling");
+    write_fits_card_80(&mut out, "CORRSCAL=                  0.0 / Correction scaling");
+    write_fits_card_80(&mut out, &format!("DETCHANS= {n_rows:>20} / Total detector channels"));
+    write_fits_card_80(&mut out, "CHANTYPE= 'PI      '           / Pulse invariant channels");
+    write_fits_card_80(&mut out, "POISSERR=                    F / Explicit STAT_ERR column");
+    write_fits_card_80(&mut out, "RESPFILE= 'none    '           / Using batch dummyrsp");
+    write_fits_card_80(&mut out, "ANCRFILE= 'none    '           / Using batch dummyrsp");
+    write_fits_card_80(&mut out, "END");
+    pad_fits_block(&mut out, b' ');
+
+    for (idx, b) in spectrum.iter().enumerate() {
+        let ch = (idx as i32) + 1;
+        let counts = (b.observed_rate * b.d_energy_kev * exposure_s).max(0.0) as f32;
+        let err = (b.observed_err * b.d_energy_kev * exposure_s).max(1.0) as f32;
+        out.extend_from_slice(&ch.to_be_bytes());
+        out.extend_from_slice(&counts.to_be_bytes());
+        out.extend_from_slice(&err.to_be_bytes());
+    }
+    pad_fits_block(&mut out, 0u8);
+    std::fs::write(path, out).map_err(|e| format!("Could not write spectrum.pha ({e})"))
+}
+
+#[derive(Debug, Default)]
+struct ParsedXspecOutput {
+    c_stat: Option<f64>,
+    chi2: Option<f64>,
+    dof: Option<usize>,
+    nh_1e22: Option<f64>,
+    apec_kt_kev: Option<f64>,
+    apec_z_solar: Option<f64>,
+    apec_norm: Option<f64>,
+    pl_gamma: Option<f64>,
+    pl_norm: Option<f64>,
+    diskbb_tin_kev: Option<f64>,
+    diskbb_norm: Option<f64>,
+    flux_05_2_cgs: Option<f64>,
+    flux_2_10_cgs: Option<f64>,
+}
+
+fn parse_first_f64_after(haystack: &str, needle: &str) -> Option<f64> {
+    let lower = haystack.to_ascii_lowercase();
+    let idx = lower.find(&needle.to_ascii_lowercase())?;
+    let rest = &haystack[idx + needle.len()..];
+    for tok in rest.split_whitespace() {
+        let cleaned = tok.trim_matches(['=', ':', '(', ')', ',', ';']);
+        if let Ok(v) = cleaned.parse::<f64>() {
+            if v.is_finite() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_xspec_stdout(text: &str) -> ParsedXspecOutput {
+    let mut parsed = ParsedXspecOutput::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("c-statistic") {
+            if let Some(v) = parse_first_f64_after(trimmed, "c-statistic") {
+                if v >= 0.0 {
+                    parsed.c_stat = Some(v);
+                }
+            }
+        } else if lower.contains("chi-squared") && !lower.contains("reduced") {
+            if let Some(v) = parse_first_f64_after(trimmed, "chi-squared") {
+                if v >= 0.0 {
+                    parsed.chi2 = Some(v);
+                }
+            }
+        }
+        if lower.contains("degrees of freedom") {
+            if let Some(for_idx) = lower.find(" for ") {
+                if let Some(tok) = trimmed[for_idx + 5..].split_whitespace().next() {
+                    if let Ok(d) = tok.parse::<usize>() {
+                        if d > 0 {
+                            parsed.dof = Some(d);
+                        }
+                    }
+                }
+            }
+        }
+        if lower.contains("model flux") && lower.contains("ergs/cm^2/s") {
+            if let Some(paren_start) = trimmed.find('(') {
+                if let Some(val_tok) = trimmed[paren_start + 1..].split_whitespace().next() {
+                    if let Ok(f_cgs) = val_tok.parse::<f64>() {
+                        if f_cgs.is_finite() && f_cgs >= 0.0 {
+                            if lower.contains("0.5") && lower.contains("2.0") {
+                                parsed.flux_05_2_cgs = Some(f_cgs);
+                            } else if lower.contains("2.0") && lower.contains("10.0") {
+                                parsed.flux_2_10_cgs = Some(f_cgs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Canonical XSPEC `show parameters` row:
+        //   par  comp  component   param    [unit]   value   +/-  err
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 5 && cols[0].parse::<usize>().is_ok() && cols[1].parse::<usize>().is_ok() {
+            let comp = cols[2].to_ascii_lowercase();
+            let param = cols[3].to_ascii_lowercase();
+            // Value is at cols[4] (if unitless) or cols[5] (if unit column is present)
+            let val = cols[4]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .or_else(|| {
+                    cols.get(5)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
+                });
+            if let Some(v) = val {
+                match (comp.as_str(), param.as_str()) {
+                    ("phabs" | "tbabs" | "wabs", "nh") if (0.0..=50.0).contains(&v) => {
+                        parsed.nh_1e22 = Some(v);
+                    }
+                    ("apec", "kt") if (0.1..=20.0).contains(&v) => {
+                        parsed.apec_kt_kev = Some(v);
+                    }
+                    ("apec", "abundanc" | "abund") if (0.0..=5.0).contains(&v) => {
+                        parsed.apec_z_solar = Some(v);
+                    }
+                    ("apec", "norm") if v >= 0.0 => {
+                        parsed.apec_norm = Some(v);
+                    }
+                    ("powerlaw", "phoindex") if (0.5..=4.5).contains(&v) => {
+                        parsed.pl_gamma = Some(v);
+                    }
+                    ("powerlaw", "norm") if v >= 0.0 => {
+                        parsed.pl_norm = Some(v);
+                    }
+                    ("diskbb", "tin") if (0.08..=5.0).contains(&v) => {
+                        parsed.diskbb_tin_kev = Some(v);
+                    }
+                    ("diskbb", "norm") if v >= 0.0 => {
+                        parsed.diskbb_norm = Some(v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    parsed
+}
+
+/// Execute a locally installed HEASoft `xspec` binary in an isolated temp directory on a
+/// sanitized non-interactive `xspec_fit.xcm` batch script with bounded wall-clock timeout.
+pub fn execute_local_xspec_binary(
+    bin_path: &Path,
+    resp: &mut XspecToolkitResponse,
+    timeout: Duration,
+) -> Result<(), String> {
+    let bin_label = crate::subprocess_probe::path_free_binary_label(bin_path, "xspec");
+    let tmp_dir = crate::subprocess_probe::IsolatedTempDir::create("halosight_xspec_run")
+        .map_err(|e| format!("Could not create isolated temp workspace for local XSPEC ({e})"))?;
+
+    let batch_xcm = format_xspec_batch_xcm(
+        &resp.xspec_xcm,
+        resp.spectrum.len().max(MIN_NUM_BINS),
+        resp.energy_min_kev,
+        resp.energy_max_kev,
+    );
+    let xcm_path = tmp_dir.path().join("xspec_fit.xcm");
+    std::fs::write(&xcm_path, &batch_xcm)
+        .map_err(|e| format!("Could not write xspec_fit.xcm in temp workspace ({e})"))?;
+
+    // Stage genuine OGIP Type-I FITS spectrum.pha referenced by `data 1:1 spectrum.pha`
+    write_ogip_spectrum_pha(
+        &tmp_dir.path().join("spectrum.pha"),
+        &resp.spectrum,
+        resp.exposure_ks * 1000.0,
+    )?;
+
+    // Also export ASCII spectrum.dat table for diagnostics/inspection
+    let mut spec_buf = String::with_capacity(resp.spectrum.len() * 48);
+    spec_buf.push_str("# energy_kev d_energy_kev observed_rate observed_err\n");
+    for b in &resp.spectrum {
+        let _ = writeln!(
+            spec_buf,
+            "{:.6} {:.6} {:.6e} {:.6e}",
+            b.energy_kev, b.d_energy_kev, b.observed_rate, b.observed_err
+        );
+    }
+    let _ = std::fs::write(tmp_dir.path().join("spectrum.dat"), spec_buf);
+
+    let mut cmd = Command::new(bin_path);
+    cmd.args(["-", "xspec_fit.xcm"])
+        .current_dir(tmp_dir.path())
+        .env("PGPLOT_DEV", "/null");
+
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        LOCAL_XSPEC_MAX_STDOUT_BYTES,
+        LOCAL_XSPEC_MAX_STDERR_BYTES,
+    )
+    .map_err(|err| match err {
+        crate::subprocess_probe::BoundedProbeError::Timeout => {
+            let msg = format!(
+                "Local XSPEC binary ('{bin_label}') timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs()
+            );
+            resp.upstream_note = Some(msg.clone());
+            msg
+        }
+        crate::subprocess_probe::BoundedProbeError::Spawn(e) => {
+            let msg = format!(
+                "Failed to spawn local XSPEC binary ('{bin_label}'): {e}; showing Analytical Preview."
+            );
+            resp.upstream_note = Some(msg.clone());
+            msg
+        }
+        crate::subprocess_probe::BoundedProbeError::Io(e) => {
+            let msg = format!(
+                "I/O error while reading local XSPEC binary ('{bin_label}') output: {e}; showing Analytical Preview."
+            );
+            resp.upstream_note = Some(msg.clone());
+            msg
+        }
+    })?;
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let msg = format!(
+            "Local XSPEC binary ('{bin_label}') exited with status {code}; showing Analytical Preview."
+        );
+        resp.upstream_note = Some(msg.clone());
+        return Err(msg);
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let parsed = parse_xspec_stdout(&stdout_str);
+
+    // Require genuine fit-statistic or flux output from XSPEC (never accept printed initial
+    // parameter echoes alone as a completed upstream fit).
+    let has_fit_evidence = parsed.c_stat.is_some()
+        || parsed.chi2.is_some()
+        || parsed.flux_05_2_cgs.is_some()
+        || parsed.flux_2_10_cgs.is_some();
+    if !has_fit_evidence {
+        let msg = format!(
+            "Local XSPEC binary ('{bin_label}') exited 0 without parseable fit-statistic or flux outputs; showing Analytical Preview."
+        );
+        resp.upstream_note = Some(msg.clone());
+        return Err(msg);
+    }
+
+    if let Some(v) = parsed.nh_1e22 {
+        resp.fitted_params.nh_1e22 = v;
+    }
+    if let Some(v) = parsed.apec_kt_kev {
+        resp.fitted_params.apec_kt_kev = v;
+    }
+    if let Some(v) = parsed.apec_z_solar {
+        resp.fitted_params.apec_z_solar = v;
+    }
+    if let Some(v) = parsed.apec_norm {
+        resp.fitted_params.apec_norm = v;
+    }
+    if let Some(v) = parsed.pl_gamma {
+        resp.fitted_params.pl_gamma = v;
+    }
+    if let Some(v) = parsed.pl_norm {
+        resp.fitted_params.pl_norm = v;
+    }
+    if let Some(v) = parsed.diskbb_tin_kev {
+        resp.fitted_params.diskbb_tin_kev = v;
+    }
+    if let Some(v) = parsed.diskbb_norm {
+        resp.fitted_params.diskbb_norm = v;
+    }
+    if let Some(dof) = parsed.dof {
+        resp.fit_stats.dof = dof;
+    }
+    if let Some(cstat) = parsed.c_stat {
+        resp.fit_stats.c_stat = cstat;
+        resp.fit_stats.c_stat_reduced = cstat / (resp.fit_stats.dof.max(1) as f64);
+    }
+    if let Some(chi2) = parsed.chi2 {
+        resp.fit_stats.chi2 = chi2;
+        resp.fit_stats.chi2_reduced = chi2 / (resp.fit_stats.dof.max(1) as f64);
+    }
+    if let Some(f05) = parsed.flux_05_2_cgs {
+        resp.fluxes.absorbed_05_2_cgs = f05;
+    }
+    if let Some(f210) = parsed.flux_2_10_cgs {
+        resp.fluxes.absorbed_2_10_cgs = f210;
+    }
+
+    resp.xspec_xcm = format_xspec_xcm(resp.fitted_params, resp.instrument, resp.statistic);
+    resp.engine_mode = "upstream".to_string();
+    resp.engine_used = format!("upstream_xspec ({bin_label})");
+    resp.upstream_executed = true;
+    resp.upstream_note = Some(format!(
+        "Executed real local HEASoft XSPEC binary ('{bin_label}') on batch xspec_fit.xcm in an isolated temp workspace and parsed fit outputs."
+    ));
+    Ok(())
 }
 
 fn synthesize_obs_counts(
@@ -1909,6 +2535,7 @@ mod tests {
                 run_fit: Some(true),
                 params: None,
                 observed_counts_per_s_kev: None,
+                prefer_upstream: false,
             };
             let resp = run_xspec_toolkit(&req).expect("valid preset request should succeed");
             assert_eq!(resp.spectrum.len(), 100);
@@ -1958,6 +2585,7 @@ mod tests {
                 diskbb_norm: f64::NAN,
             }),
             observed_counts_per_s_kev: Some(obs),
+            prefer_upstream: false,
         };
 
         let resp = run_xspec_toolkit(&req).expect("matching-length observed spectrum should succeed");
@@ -1984,6 +2612,7 @@ mod tests {
             run_fit: Some(false),
             params: None,
             observed_counts_per_s_kev: Some(vec![1.0; 55]),
+            prefer_upstream: false,
         };
         let err = run_xspec_toolkit(&req).expect_err("mismatched observed spectrum must fail");
         assert!(err.contains("55") && err.contains("100"));
@@ -2311,5 +2940,229 @@ mod tests {
                 "folded component linearity mismatch at i={i}"
             );
         }
+    }
+
+    #[test]
+    fn test_r19_apec_normalization_and_fe_xxv_ew_calibration() {
+        // At norm = 1, kT = 1 keV, Z = 0, E = 1 keV, physical XSPEC apec bremsstrahlung
+        // for cosmic H+He plasma is ~0.156–0.187 ph cm^-2 s^-1 keV^-1.
+        let brem_1kev = apec_photon_flux(1.0, 1.0, 0.0, 1.0);
+        assert!(
+            (0.15..=0.20).contains(&brem_1kev),
+            "APEC continuum at norm=1, kT=1, E=1 should be in [0.15, 0.20], got {brem_1kev}"
+        );
+
+        // Fe XXV 6.700 keV He-alpha complex EW at Z = 1, kT = 5.5 keV should be ~700–900 eV
+        let cont_67 = apec_photon_flux(6.700, 5.5, 0.0, 1.0);
+        let n_steps = 400;
+        let e_lo = 6.50;
+        let e_hi = 6.90;
+        let de = (e_hi - e_lo) / (n_steps as f64);
+        let mut line_integral = 0.0;
+        for i in 0..n_steps {
+            let e = e_lo + (i as f64 + 0.5) * de;
+            let total = apec_photon_flux(e, 5.5, 1.0, 1.0);
+            let cont = apec_photon_flux(e, 5.5, 0.0, 1.0);
+            line_integral += (total - cont).max(0.0) * de;
+        }
+        let ew_ev = (line_integral / cont_67) * 1000.0;
+        assert!(
+            (650.0..=950.0).contains(&ew_ev),
+            "Fe XXV 6.700 keV EW at Z=1, kT=5.5 keV should be ~700–900 eV, got {ew_ev:.1} eV"
+        );
+    }
+
+    #[test]
+    fn test_r19_all_presets_converge_and_preserve_disabled_components() {
+        for preset in [
+            XspecPreset::SeyfertAgn,
+            XspecPreset::GalaxyCluster,
+            XspecPreset::BhXrbSoft,
+            XspecPreset::ObscuredAgn,
+        ] {
+            for stat in [FitStatistic::Cstat, FitStatistic::Chi2] {
+                let req = XspecToolkitRequest {
+                    preset: Some(preset),
+                    instrument: Some(preset.default_instrument()),
+                    statistic: Some(stat),
+                    exposure_ks: Some(60.0),
+                    num_bins: Some(120),
+                    noise_seed: Some(42),
+                    run_fit: Some(true),
+                    params: None,
+                    observed_counts_per_s_kev: None,
+                    prefer_upstream: false,
+                };
+                let resp = run_xspec_toolkit(&req).expect("preset fit should succeed");
+                assert!(
+                    resp.fit_stats.converged,
+                    "Preset {:?} with {:?} failed to converge (iters={})",
+                    preset,
+                    stat,
+                    resp.fit_stats.fit_iterations
+                );
+                // Disabled components (norm == 0) must preserve exact input parameters
+                if resp.input_params.pl_norm == 0.0 {
+                    assert_eq!(
+                        resp.fitted_params.pl_gamma, resp.input_params.pl_gamma,
+                        "Disabled powerlaw pl_gamma was corrupted on {:?}",
+                        preset
+                    );
+                    assert_eq!(resp.fitted_params.pl_norm, 0.0);
+                }
+                if resp.input_params.apec_norm == 0.0 {
+                    assert_eq!(resp.fitted_params.apec_kt_kev, resp.input_params.apec_kt_kev);
+                    assert_eq!(resp.fitted_params.apec_z_solar, resp.input_params.apec_z_solar);
+                    assert_eq!(resp.fitted_params.apec_norm, 0.0);
+                }
+                if resp.input_params.diskbb_norm == 0.0 {
+                    assert_eq!(
+                        resp.fitted_params.diskbb_tin_kev,
+                        resp.input_params.diskbb_tin_kev
+                    );
+                    assert_eq!(resp.fitted_params.diskbb_norm, 0.0);
+                }
+                // XCM export must match Morrison & McCammon (1983) cross sections
+                assert!(resp.xspec_xcm.contains("abund angr"));
+                assert!(resp.xspec_xcm.contains("xsect bcmc"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_r19_custom_observed_spectrum_fit_and_enum_parsers() {
+        let base_req = XspecToolkitRequest {
+            preset: Some(XspecPreset::GalaxyCluster),
+            instrument: Some(XrayInstrument::XrismResolve),
+            statistic: Some(FitStatistic::Chi2),
+            exposure_ks: Some(50.0),
+            num_bins: Some(80),
+            noise_seed: Some(7),
+            run_fit: Some(false),
+            params: None,
+            observed_counts_per_s_kev: None,
+            prefer_upstream: false,
+        };
+        let eval_resp = run_xspec_toolkit(&base_req).expect("eval");
+        let obs_rates: Vec<f64> = eval_resp.spectrum.iter().map(|b| b.model_rate).collect();
+
+        let fit_req = XspecToolkitRequest {
+            run_fit: Some(true),
+            observed_counts_per_s_kev: Some(obs_rates),
+            ..base_req
+        };
+        let fit_resp = run_xspec_toolkit(&fit_req).expect("custom observed fit");
+        assert!(fit_resp.fit_stats.converged);
+        assert_eq!(fit_resp.spectrum.len(), 80);
+        assert!(fit_resp.fit_stats.chi2 < 1.0);
+
+        // Enum parser coverage
+        assert_eq!(XspecPreset::from_name("seyfert_agn"), Some(XspecPreset::SeyfertAgn));
+        assert_eq!(XspecPreset::from_name("perseus"), Some(XspecPreset::GalaxyCluster));
+        assert_eq!(XspecPreset::from_name("xrb"), Some(XspecPreset::BhXrbSoft));
+        assert_eq!(XspecPreset::from_name("seyfert2"), Some(XspecPreset::ObscuredAgn));
+        assert_eq!(XspecPreset::from_name("unknown"), None);
+
+        assert_eq!(XrayInstrument::from_name("acis-s"), Some(XrayInstrument::ChandraAcis));
+        assert_eq!(XrayInstrument::from_name("epic-pn"), Some(XrayInstrument::XmmEpic));
+        assert_eq!(XrayInstrument::from_name("resolve"), Some(XrayInstrument::XrismResolve));
+        assert_eq!(XrayInstrument::from_name("invalid"), None);
+
+        assert_eq!(FitStatistic::from_name("cash"), Some(FitStatistic::Cstat));
+        assert_eq!(FitStatistic::from_name("chisq"), Some(FitStatistic::Chi2));
+        assert_eq!(FitStatistic::from_name("invalid"), None);
+    }
+
+    #[test]
+    fn test_r19_python_sherpa_env_candidate_resolution_and_cache_invalidation() {
+        let cands = resolve_python_candidates_from_env(
+            Some("/opt/custom/bin/python3"),
+            Some("/opt/cgs-env"),
+            Some("/opt/venv"),
+            Some("/opt/conda"),
+        );
+        assert_eq!(cands[0], PathBuf::from("/opt/custom/bin/python3"));
+        assert!(cands.contains(&PathBuf::from("/opt/cgs-env/bin/python3")));
+        assert!(cands.contains(&PathBuf::from("/opt/venv/bin/python3")));
+        assert!(cands.contains(&PathBuf::from("/opt/conda/bin/python3")));
+        assert!(cands.contains(&PathBuf::from("python3")));
+
+        // Verify cache invalidation does not panic and returns a valid bridge status
+        invalidate_xspec_bridge_cache();
+        let status = detect_external_xspec_bridge();
+        assert!(status.native_available);
+        assert_eq!(status.native_engine, "cgs-core::xspec_toolkit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_local_xspec_binary_parses_fit_output_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock_dir =
+            crate::subprocess_probe::IsolatedTempDir::create("cgs_xspec_mock_bin").unwrap();
+        let ok_bin = mock_dir.path().join("xspec");
+        std::fs::write(
+            &ok_bin,
+            r#"#!/bin/sh
+set -e
+# Verify batch xspec_fit.xcm is non-interactive and spectrum.dat exists
+test "$PGPLOT_DEV" = "/null"
+test -f xspec_fit.xcm
+test -f spectrum.pha
+head -c 9 spectrum.pha | grep -q "SIMPLE  ="
+test -f spectrum.dat
+grep -q "cpd /null" xspec_fit.xcm
+grep -q "dummyrsp " xspec_fit.xcm
+grep -q "^exit$" xspec_fit.xcm
+! grep -q "cpd /xs" xspec_fit.xcm
+cat <<'EOF'
+Test statistic : C-Statistic  131.45  using 140 PHA bins.
+Reduced chi-squared = 0.966 for 136 degrees of freedom
+Model Flux  1.12e-03 photons (4.2500e-12 ergs/cm^2/s) range (0.50000 - 2.0000 keV)
+Model Flux  6.80e-04 photons (7.8500e-12 ergs/cm^2/s) range (2.0000 - 10.000 keV)
+   1    1   phabs      nH         10^22    0.18500      +/-  0.012
+   2    2   powerlaw   PhoIndex            1.9250       +/-  0.045
+   3    2   powerlaw   norm                2.4500e-03   +/-  1.1e-04
+EOF
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resp = run_xspec_toolkit(&XspecToolkitRequest::default()).unwrap();
+        assert_eq!(resp.engine_mode, "analytical_preview");
+        assert!(!resp.upstream_executed);
+
+        execute_local_xspec_binary(&ok_bin, &mut resp, Duration::from_secs(5))
+            .expect("mock xspec should succeed");
+        assert_eq!(resp.engine_mode, "upstream");
+        assert_eq!(resp.engine_used, "upstream_xspec (xspec)");
+        assert!(resp.upstream_executed);
+        assert!((resp.fit_stats.c_stat - 131.45).abs() < 1e-6);
+        assert_eq!(resp.fit_stats.dof, 136);
+        assert!((resp.fitted_params.nh_1e22 - 0.185).abs() < 1e-6);
+        assert!((resp.fitted_params.pl_gamma - 1.925).abs() < 1e-6);
+        assert!((resp.fluxes.absorbed_05_2_cgs - 4.25e-12).abs() < 1e-18);
+        assert!((resp.fluxes.absorbed_2_10_cgs - 7.85e-12).abs() < 1e-18);
+        assert!(
+            !resp
+                .upstream_note
+                .as_deref()
+                .unwrap_or("")
+                .contains(mock_dir.path().to_str().unwrap()),
+            "upstream_note must never leak raw host paths"
+        );
+
+        // Verify timeout enforcement kills hung binary
+        let hang_bin = mock_dir.path().join("xspec_hang");
+        std::fs::write(&hang_bin, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resp_hang = run_xspec_toolkit(&XspecToolkitRequest::default()).unwrap();
+        let err = execute_local_xspec_binary(&hang_bin, &mut resp_hang, Duration::from_millis(200))
+            .expect_err("hung xspec must time out");
+        assert!(err.contains("timed out"));
+        assert!(!resp_hang.upstream_executed);
+        assert_eq!(resp_hang.engine_mode, "analytical_preview");
     }
 }

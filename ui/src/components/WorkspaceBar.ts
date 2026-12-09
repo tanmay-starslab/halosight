@@ -1,5 +1,5 @@
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
-import { getBrandLogoOption, settingsStore } from '../state/settings';
+import { getBrandLogoOption, getBrandLogoSrcSet, settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { WORKSPACES, type WorkspaceId, workspaceRouter } from '../state/workspaceRouter';
 import type { StudioState } from '../types';
@@ -182,7 +182,7 @@ function ensureWorkspaceBarStyles(): void {
       background: var(--bg-hover);
       border-color: var(--border-hairline);
     }
-    @media (max-width: 1280px) {
+    @media (max-width: 1439px) {
       .cgs-ws-popout-label {
         display: none;
       }
@@ -425,6 +425,11 @@ export class WorkspaceBar {
   private unsubWs: (() => void) | null = null;
   private unsubPeers: (() => void) | null = null;
   private unbindRoving: (() => void) | null = null;
+  private ro: ResizeObserver | null = null;
+  private readonly repositionActiveIndicator = (): void => {
+    const effective = resolveEffectiveWorkspaceTab(workspaceRouter.getActive());
+    this.positionIndicator(this.tabEls.get(effective) ?? null);
+  };
 
   constructor(actions: WorkspaceBarActions) {
     ensureWorkspaceBarStyles();
@@ -438,6 +443,13 @@ export class WorkspaceBar {
 
     this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws));
     this.unsubPeers = workspaceRouter.onPeerCountChange((count) => this.syncPeers(count));
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => this.repositionActiveIndicator());
+      this.ro.observe(this.tablistEl);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', this.repositionActiveIndicator);
+    }
   }
 
   private render(): void {
@@ -541,6 +553,11 @@ export class WorkspaceBar {
     this.unsubWs?.();
     this.unsubPeers?.();
     this.unbindRoving?.();
+    this.ro?.disconnect();
+    this.ro = null;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', this.repositionActiveIndicator);
+    }
   }
 }
 
@@ -584,6 +601,7 @@ export class PopoutToolbar {
           <img
             class="cgs-popout-logo-img"
             src="${initialLogo.faviconSrc}"
+            srcset="${getBrandLogoSrcSet(initialLogo)}"
             alt="HaloSight"
             width="18"
             height="18"
@@ -663,9 +681,15 @@ export class PopoutToolbar {
 
   private syncSettings(): void {
     const logoOpt = getBrandLogoOption(settingsStore.get().brandLogo);
+    const desiredSrcSet = getBrandLogoSrcSet(logoOpt);
     const logoImg = this.el.querySelector<HTMLImageElement>('.cgs-popout-logo-img');
-    if (logoImg && logoImg.getAttribute('src') !== logoOpt.faviconSrc) {
-      logoImg.src = logoOpt.faviconSrc;
+    if (logoImg) {
+      if (logoImg.getAttribute('src') !== logoOpt.faviconSrc) {
+        logoImg.src = logoOpt.faviconSrc;
+      }
+      if (logoImg.srcset !== desiredSrcSet) {
+        logoImg.srcset = desiredSrcSet;
+      }
     }
   }
 

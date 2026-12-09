@@ -222,6 +222,55 @@ describe('Wave 112C: All embedded portals cookie-free desktop auth parity & secu
     const learnMainSrc = readRepoFile('portals/learn/how-a-spectrum-is-made/js/main.js');
     assert.match(learnMainSrc, /cu\.searchParams\.delete\("token"\)/, 'main.js share must strip token');
     assert.match(learnMainSrc, /resolveEmbedParentOrigin\(\)/, 'main.js must resolve Tauri embed parent origin');
+    assert.match(learnMainSrc, /__CGS_PORTAL_TOKEN__/, 'main.js explorerHref/pick must fall back to __CGS_PORTAL_TOKEN__');
+
+    // Execute cgs-hf-cache.js so ?token= is scrubbed from location.search before caseHref runs
+    const hfCacheJs = readRepoFile('portals/shared/js/cgs-hf-cache.js');
+    const locObj = {
+      href: 'http://127.0.0.1:49152/portals/learn/how-a-spectrum-is-made/index.html?embed=1&theme=light&token=scrubbed-tok',
+      origin: 'http://127.0.0.1:49152',
+      pathname: '/portals/learn/how-a-spectrum-is-made/index.html',
+      search: '?embed=1&theme=light&token=scrubbed-tok',
+      hash: '',
+    };
+    const simWin: Record<string, unknown> = {
+      location: locObj,
+      history: {
+        state: null,
+        replaceState: (_state: unknown, _title: string, nextUrl: string) => {
+          const parsed = new URL(nextUrl, locObj.origin);
+          locObj.href = parsed.href;
+          locObj.pathname = parsed.pathname;
+          locObj.search = parsed.search;
+          locObj.hash = parsed.hash;
+        },
+      },
+      fetch: async () => new Response('{}', { status: 200 }),
+    };
+    (globalThis as Record<string, unknown>).window = simWin;
+    (globalThis as Record<string, unknown>).location = locObj;
+    new Function('window', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response', hfCacheJs)(
+      simWin,
+      URL,
+      URLSearchParams,
+      Headers,
+      Request,
+      Response,
+    );
+    assert.equal(locObj.search, '?embed=1&theme=light', 'cgs-hf-cache.js must scrub token from location.search');
+    assert.equal(simWin.__CGS_PORTAL_TOKEN__, 'scrubbed-tok');
+    assert.equal(
+      caseHref('clean', index),
+      'index.html?story=clean&embed=1&theme=light&token=scrubbed-tok',
+      'caseHref must preserve scrubbed token via window.__CGS_PORTAL_TOKEN__',
+    );
+
+    for (const scale of ['cgm', 'icm', 'igm', 'ism']) {
+      const appSrc = readRepoFile(`portals/${scale}/js/app.js`);
+      assert.match(appSrc, /window\.__CGS_PORTAL_TOKEN__/, `portals/${scale}/js/app.js storyEntry must fall back to __CGS_PORTAL_TOKEN__`);
+      const htmlSrc = readRepoFile(`portals/${scale}/index.html`);
+      assert.match(htmlSrc, /window\.__CGS_PORTAL_TOKEN__/, `portals/${scale}/index.html storyQuery must fall back to __CGS_PORTAL_TOKEN__`);
+    }
 
     for (const learnHtmlRel of [
       'portals/learn/how-a-spectrum-is-made/index.html',

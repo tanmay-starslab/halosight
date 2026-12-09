@@ -3,13 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as CGM_FRAG } from '../../../../portals/cgm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as ICM_FRAG } from '../../../../portals/icm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as IGM_FRAG } from '../../../../portals/igm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as ISM_FRAG } from '../../../../portals/ism/js/raymarch.js';
+import { FRAG as SHARED_FRAG } from '../../../../portals/shared/js/raymarch.js';
 // @ts-expect-error -- plain JS portal module without type declarations
 import { FRAG as LEARN_FRAG } from '../../../../portals/learn/shared/js/raymarch.js';
 
@@ -19,7 +13,7 @@ import { FRAG as LEARN_FRAG } from '../../../../portals/learn/shared/js/raymarch
 
 const REPO_ROOT = resolve(process.cwd(), '..');
 const read = (p: string) => readFileSync(resolve(REPO_ROOT, p), 'utf8');
-const FRAGS: Record<string, string> = { cgm: CGM_FRAG, icm: ICM_FRAG, igm: IGM_FRAG, ism: ISM_FRAG, learn: LEARN_FRAG };
+const FRAGS: Record<string, string> = { shared: SHARED_FRAG, learn: LEARN_FRAG };
 
 type V3 = [number, number, number];
 const Y: V3 = [0.299, 0.587, 0.114];
@@ -117,5 +111,5 @@ for (const p of ['cgm', 'icm', 'igm', 'ism']) test(`${p} viewer3d.js decides the
   assert.ok(s.includes('  if (kvRaw >= 0.0) return kvRaw;\n  if (uDustObj == 1) return 0.0;\n'), 'dustDiskKv draws no analytic disk once dust is deposited');
   assert.ok(s.includes('if (d[i] > 0 && d[i] < 255) { hasDust = true; break; }\n      if (hasDust) U.uDustObj.value = 1;\n'), 'any dust-bearing level flips the object flag');
   // the shader patch target must still exist in the raymarch source, or the uniform is never declared
-  assert.ok(FRAGS[p].includes('in vec3 vPos;'));
+  assert.ok(SHARED_FRAG.includes('in vec3 vPos;'));
 });

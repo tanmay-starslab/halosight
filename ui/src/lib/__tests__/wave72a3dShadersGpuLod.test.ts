@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG, FRAG_STORY, makeMaterial } from '../../../../portals/cgm/js/raymarch.js';
+import { FRAG, FRAG_STORY, makeMaterial } from '../../../../portals/shared/js/raymarch.js';
 // @ts-expect-error -- plain JS portal module without type declarations
 import { histogram, histogram2D } from '../../../../portals/shared/js/tf.js';
 

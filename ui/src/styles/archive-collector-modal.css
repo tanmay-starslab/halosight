@@ -7,7 +7,7 @@
   display: none;
   align-items: center;
   justify-content: center;
-  padding: 18px;
+  padding: 16px;
   background: var(--modal-scrim);
   backdrop-filter: blur(10px);
 }

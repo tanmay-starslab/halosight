@@ -48,14 +48,14 @@
 .arch-backdrop > .arch-card,
 .ion-zoom-backdrop > .ion-zoom-card,
 .vo-backdrop > .vo-card {
-  max-height: calc(100vh - 32px) !important;
+  max-height: calc(var(--vh, 100vh) - 32px) !important;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
 .modal-backdrop > .sim-modal-card {
-  max-height: calc(100vh - 32px) !important;
+  max-height: calc(var(--vh, 100vh) - 32px) !important;
   display: flex;
   flex-direction: column;
   overflow-x: hidden;
@@ -64,7 +64,7 @@
 }
 
 .modal-backdrop > .agent-ws-dialog {
-  max-height: calc(100vh - 32px) !important;
+  max-height: calc(var(--vh, 100vh) - 32px) !important;
   overflow: hidden;
 }
 
@@ -82,7 +82,6 @@
 .modal-backdrop > [class$='-card'] > .of-grid,
 .modal-backdrop > .labs-hub-window > .labs-hub-body,
 .arch-backdrop > .arch-card > .arch-body,
-.ion-zoom-backdrop > .ion-zoom-card > .ion-zoom-body,
 .vo-backdrop > .vo-card > .vo-body {
   flex: 1 1 auto;
   min-height: 0;

@@ -8,10 +8,12 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4173",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/run-tests.mjs"
+    "test": "node scripts/run-tests.mjs",
+    "build:tooltip": "node scripts/build-standalone-tooltip.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",
+    "happy-dom": "^21.0.4",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
   },

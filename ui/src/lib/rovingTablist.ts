@@ -36,8 +36,13 @@ export function resolveRovingTabIndex(
 }
 
 export interface TabElementLike {
-  classList: { toggle(token: string, force?: boolean): boolean };
+  classList: {
+    toggle(token: string, force?: boolean): boolean;
+    contains?(token: string): boolean;
+  };
   setAttribute(name: string, value: string): void;
+  getAttribute?(name: string): string | null;
+  hasAttribute?(name: string): boolean;
   tabIndex: number;
   disabled?: boolean;
   hidden?: boolean;
@@ -46,25 +51,77 @@ export interface TabElementLike {
 }
 
 /**
+ * Returns true iff a tab element is enabled and visible (not disabled,
+ * `aria-disabled="true"`, `hidden`, `aria-hidden="true"`, `.hidden`, or
+ * CSS-hidden via `display: none` / `visibility: hidden` on itself or an ancestor).
+ */
+export function isRovingTabAvailable(tab: TabElementLike | null | undefined): boolean {
+  if (!tab) return false;
+  if (tab.disabled || tab.hidden) return false;
+  if (typeof tab.getAttribute === 'function') {
+    if (tab.getAttribute('aria-disabled') === 'true') return false;
+    if (tab.getAttribute('aria-hidden') === 'true') return false;
+    const hiddenAttr = tab.getAttribute('hidden');
+    if (hiddenAttr !== null && hiddenAttr !== undefined) return false;
+  }
+  if (typeof tab.hasAttribute === 'function' && tab.hasAttribute('hidden')) {
+    return false;
+  }
+  if (typeof tab.classList?.contains === 'function' && tab.classList.contains('hidden')) {
+    return false;
+  }
+  if (typeof Element !== 'undefined' && tab instanceof Element) {
+    if (tab.closest('[hidden], [aria-hidden="true"]')) return false;
+    let cur: Element | null = tab;
+    while (cur) {
+      const htmlEl = cur as HTMLElement;
+      if (htmlEl.hidden) return false;
+      if (htmlEl.style?.display === 'none' || htmlEl.style?.visibility === 'hidden') {
+        return false;
+      }
+      if (
+        cur.isConnected &&
+        typeof window !== 'undefined' &&
+        typeof window.getComputedStyle === 'function'
+      ) {
+        try {
+          const cs = window.getComputedStyle(cur);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        } catch {
+          // ignore getComputedStyle errors in partial DOM shims
+        }
+      }
+      cur = cur.parentElement;
+    }
+  }
+  return true;
+}
+
+/**
  * Synchronize `.active`, `aria-selected`, and roving `tabIndex` (0 vs -1)
- * across all tabs in a tablist.
+ * across all tabs in a tablist, ensuring hidden or disabled tabs never receive `tabindex="0"`.
  */
 export function syncRovingTablistState<T extends TabElementLike>(
   tabs: readonly T[],
   isSelected: (tab: T, index: number) => boolean,
 ): void {
   let hasActive = false;
+  let firstAvailableIdx = -1;
   for (let i = 0; i < tabs.length; i++) {
-    const active = isSelected(tabs[i], i);
+    const available = isRovingTabAvailable(tabs[i]);
+    if (available && firstAvailableIdx < 0) {
+      firstAvailableIdx = i;
+    }
+    const active = available && isSelected(tabs[i], i);
     if (active) hasActive = true;
     tabs[i].classList.toggle('active', active);
     tabs[i].setAttribute('aria-selected', String(active));
     tabs[i].tabIndex = active ? 0 : -1;
     tabs[i].setAttribute('tabindex', active ? '0' : '-1');
   }
-  if (!hasActive && tabs.length > 0) {
-    tabs[0].tabIndex = 0;
-    tabs[0].setAttribute('tabindex', '0');
+  if (!hasActive && firstAvailableIdx >= 0) {
+    tabs[firstAvailableIdx].tabIndex = 0;
+    tabs[firstAvailableIdx].setAttribute('tabindex', '0');
   }
 }
 
@@ -90,7 +147,7 @@ export function handleRovingTablistKeydown<T extends TabElementLike>(
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
     return null;
   }
-  const enabledTabs = tabs.filter((t) => !t.disabled && !t.hidden);
+  const enabledTabs = tabs.filter((t) => isRovingTabAvailable(t));
   if (enabledTabs.length <= 1 || !currentTab) return null;
   const idx = enabledTabs.indexOf(currentTab);
   if (idx < 0) return null;
@@ -156,18 +213,29 @@ export function installDelegatedRovingTablist(
     if (!tablist) return;
     const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     if (tabs.length <= 1) return;
+    const availableIndices: number[] = [];
+    for (let i = 0; i < tabs.length; i++) {
+      if (isRovingTabAvailable(tabs[i])) availableIndices.push(i);
+    }
     const anyNegative = tabs.some((t) => t.getAttribute('tabindex') === '-1');
-    if (!anyNegative) {
-      const activeIdx = tabs.findIndex(
-        (t) =>
-          t.getAttribute('aria-selected') === 'true' ||
-          t.classList.contains('active') ||
-          t.classList.contains('is-active'),
-      );
-      const selectedIdx = activeIdx >= 0 ? activeIdx : 0;
+    const hasValidZero = availableIndices.some((i) => tabs[i].getAttribute('tabindex') === '0');
+    const hasInvalidZero = tabs.some(
+      (t, i) => t.getAttribute('tabindex') === '0' && !availableIndices.includes(i),
+    );
+    const activeIdx = availableIndices.find(
+      (i) =>
+        tabs[i].getAttribute('aria-selected') === 'true' ||
+        tabs[i].classList.contains('active') ||
+        tabs[i].classList.contains('is-active'),
+    );
+    const selectedMismatch =
+      activeIdx !== undefined && tabs[activeIdx].getAttribute('tabindex') !== '0';
+    if (!anyNegative || !hasValidZero || hasInvalidZero || selectedMismatch) {
+      const selectedIdx = activeIdx ?? availableIndices[0] ?? -1;
       for (let i = 0; i < tabs.length; i++) {
-        tabs[i].tabIndex = i === selectedIdx ? 0 : -1;
-        tabs[i].setAttribute('tabindex', i === selectedIdx ? '0' : '-1');
+        const isFocusTarget = i === selectedIdx;
+        tabs[i].tabIndex = isFocusTarget ? 0 : -1;
+        tabs[i].setAttribute('tabindex', isFocusTarget ? '0' : '-1');
       }
     }
   };

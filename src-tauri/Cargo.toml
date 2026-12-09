@@ -9,13 +9,18 @@ description = "HaloSight — Tauri v2 Native Desktop Application Shell"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# The window `onNewWindow` config in tauri.conf.json needs it (read in tauri 2.13 / tauri-utils 2.11)
+tauri = { version = "2.13", features = [] }
 axum = { version = "0.8" }
 cgs-core = { path = "../crates/cgs-core" }
 cgs-server = { path = "../crates/cgs-server", default-features = false }
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 tauri-plugin-updater = "2"
+# External https links (target=_blank, window.open) open in the system browser
+tauri-plugin-opener = "2.7"
+# Launch token from the OS CSPRNG on every platform
+getrandom = "0.3"
 # generate_context! emits serde_json code for the plugins.updater config
 serde_json = "1.0"
 

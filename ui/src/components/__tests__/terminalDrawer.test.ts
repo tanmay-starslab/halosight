@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { ModalManager } from '../../state/modalManager';
 import {
+  MAX_TERMINAL_DRAWER_ENTRIES,
   OPT_IN_COMMAND_SNIPPET,
   TERMINAL_PRESETS,
+  TerminalDrawer,
   buildTerminalArtifactPayload,
   navigateCommandHistory,
 } from '../TerminalDrawer';
@@ -112,5 +116,131 @@ describe('TerminalDrawer (Phase B Opt-In Local Terminal)', () => {
     assert.ok(code.includes('private destroyed = false'));
     assert.ok(code.includes('this.savingEntryIds.has(entry.id)'));
     assert.ok(code.includes('if (this.destroyed) return;'));
+  });
+
+  it('integrates with happy-dom + ModalManager, caps entries, updates log incrementally, and resets openState on destroy', async () => {
+    await withDom(async ({ document }) => {
+      const prevFetch = globalThis.fetch;
+      let execCounter = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/terminal/status')) {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              shell: '/bin/sh',
+              cwd: '/tmp/work',
+              requires_auth: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/exec')) {
+          execCounter += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { command: string };
+          return new Response(
+            JSON.stringify({
+              command: body.command,
+              cwd: '/tmp/work',
+              exit_code: 0,
+              stdout: `out-${execCounter}\n`,
+              stderr: '',
+              truncated: false,
+              timed_out: false,
+              duration_ms: 5,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/ai/artifacts')) {
+          return new Response(
+            JSON.stringify({ artifact: { name: 'terminal-cmd.txt', version: 1 } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch;
+
+      const openerBtn = document.createElement('button');
+      openerBtn.textContent = 'Open Terminal';
+      document.body.appendChild(openerBtn);
+      openerBtn.focus();
+
+      const modalManager = new ModalManager();
+      const drawer = new TerminalDrawer({
+        apiBase: 'http://127.0.0.1:8790',
+        restoreFocusOnClose: false,
+        onClose: () => {
+          modalManager.close('terminalDrawer', { silent: true });
+        },
+      });
+      document.body.appendChild(drawer.el);
+
+      const unregister = modalManager.register({
+        id: 'terminalDrawer',
+        el: drawer.el,
+        isOpen: () => drawer.isOpen(),
+        close: (opts) => drawer.close(opts),
+      });
+
+      try {
+        assert.equal(drawer.el.getAttribute('aria-modal'), 'true');
+        modalManager.open('terminalDrawer', () => drawer.open());
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(drawer.isOpen(), true);
+        assert.equal(modalManager.shouldSuppressGlobalShortcuts(), true);
+
+        await drawer.runCommand('echo first');
+        const firstCard = drawer.el.querySelector('.terminal-entry[data-entry-id="term-1"]');
+        assert.ok(firstCard, 'first entry card must be mounted');
+
+        // Saving artifact updates button in place without rebuilding the entry card DOM node.
+        const saveBtn = firstCard.querySelector<HTMLButtonElement>('[data-save-artifact="term-1"]')!;
+        await drawer.saveAsArtifact(
+          {
+            id: 'term-1',
+            command: 'echo first',
+            cwd: '/tmp/work',
+            exit_code: 0,
+            stdout: 'out-1\n',
+            stderr: '',
+            truncated: false,
+            timed_out: false,
+            duration_ms: 5,
+          },
+          saveBtn,
+        );
+        await drawer.runCommand('echo second');
+        assert.equal(
+          drawer.el.querySelector('.terminal-entry[data-entry-id="term-1"]'),
+          firstCard,
+          'existing entry card DOM node must be preserved on subsequent commands',
+        );
+
+        // Escape inside drawer routes through onClose -> ModalManager without leaving stale stack entry.
+        drawer.el.dispatchEvent(
+          new globalThis.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        );
+        assert.equal(drawer.isOpen(), false);
+        assert.equal(modalManager.shouldSuppressGlobalShortcuts(), false);
+        assert.equal(modalManager.dismissTopOnEscape(), false);
+
+        // Reopen and verify entry cap at MAX_TERMINAL_DRAWER_ENTRIES.
+        modalManager.open('terminalDrawer', () => drawer.open());
+        for (let i = 0; i < MAX_TERMINAL_DRAWER_ENTRIES + 5; i += 1) {
+          await drawer.runCommand(`echo cap-${i}`);
+        }
+        const cards = drawer.el.querySelectorAll('.terminal-entry');
+        assert.equal(cards.length, MAX_TERMINAL_DRAWER_ENTRIES);
+
+        // destroy() while open resets openState to false.
+        drawer.destroy();
+        assert.equal(drawer.isOpen(), false);
+      } finally {
+        unregister();
+        drawer.destroy();
+        globalThis.fetch = prevFetch;
+      }
+    });
   });
 });

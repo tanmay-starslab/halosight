@@ -17,16 +17,21 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "HaloSight",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
         "minHeight": 700,
-        "resizable": true
+        "resizable": true,
+        "onNewWindow": {
+          "action": "allowTauriWindow",
+          "urls": ["tauri://localhost/**", "http://tauri.localhost/**", "http://127.0.0.1:*/**"]
+        }
       }
     ],
     "security": {
-      "csp": "default-src 'self' tauri: asset: http://127.0.0.1:*; script-src 'self' tauri: asset: http://127.0.0.1:*; style-src 'self' 'unsafe-inline' tauri: asset: http://127.0.0.1:*; img-src 'self' data: blob: asset: http://127.0.0.1:*; font-src 'self' data: asset: http://127.0.0.1:*; connect-src 'self' tauri: ipc: http://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:* https://huggingface.co https://*.huggingface.co https://*.hf.co https://*.xethub.hf.co; frame-src 'self' http://127.0.0.1:*; worker-src 'self' blob:; object-src 'none'"
+      "csp": "default-src 'self' tauri:; script-src 'self' tauri:; style-src 'self' 'unsafe-inline' tauri: http://127.0.0.1:*; img-src 'self' data: blob: http://127.0.0.1:*; font-src 'self' data: http://127.0.0.1:*; connect-src 'self' tauri: ipc: http://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:* https://huggingface.co https://*.huggingface.co https://*.hf.co https://*.xethub.hf.co; frame-src 'self' http://127.0.0.1:*; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
     }
   },
   "bundle": {
@@ -34,7 +39,11 @@
     "targets": "all",
     "resources": {
       "../portals": "portals",
-      "../docs-site": "docs-site"
+      "../docs-site": "docs-site",
+      "../toolkits": "toolkits",
+      "../scripts": "scripts",
+      "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md",
+      "../LICENSE": "LICENSE"
     },
     "icon": [
       "icons/32x32.png",
@@ -42,6 +51,32 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["fits", "fit", "fts"],
+        "name": "FITS Astronomical Data",
+        "description": "Flexible Image Transport System (FITS) image or data cube",
+        "mimeType": "application/fits",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["hdf5", "h5"],
+        "name": "HDF5 Simulation Snapshot",
+        "description": "Hierarchical Data Format 5 cosmological simulation snapshot",
+        "mimeType": "application/x-hdf5",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["cgs1", "cgs-snap"],
+        "name": "HaloSight Binary Snapshot",
+        "description": "HaloSight native binary simulation snapshot",
+        "mimeType": "application/x-halosight-cgs1",
+        "role": "Viewer",
+        "rank": "Owner"
+      }
     ],
     "macOS": {
       "entitlements": "Entitlements.plist"

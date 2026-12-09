@@ -32,21 +32,35 @@ export async function installBackendPackage(
     }
     return { ok: false, code: null, error };
   }
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
   let result: BackendInstallResult = { ok: false, code: null, error: 'Install stream ended early' };
-  const handle = (raw: string) => {
-    if (!raw.trim()) return;
-    let frame: { t?: string; line?: string; ok?: boolean; code?: number | null; error?: string | null };
-    try {
-      frame = JSON.parse(raw);
-    } catch {
-      return;
-    }
+  await readNdjson(resp.body, (frame) => {
     if (frame.t === 'log' && typeof frame.line === 'string') onLine(frame.line);
     if (frame.t === 'done') {
-      result = { ok: frame.ok === true, code: frame.code ?? null, error: frame.error ?? null };
+      result = {
+        ok: frame.ok === true,
+        code: typeof frame.code === 'number' ? frame.code : null,
+        error: typeof frame.error === 'string' ? frame.error : null,
+      };
+    }
+  });
+  return result;
+}
+
+/** Read an NDJSON body, calling `onFrame` for each parsed object (unparseable lines are skipped). */
+export async function readNdjson(
+  body: ReadableStream<Uint8Array>,
+  onFrame: (frame: Record<string, unknown>) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const handle = (raw: string) => {
+    if (!raw.trim()) return;
+    try {
+      const frame = JSON.parse(raw);
+      if (frame && typeof frame === 'object') onFrame(frame as Record<string, unknown>);
+    } catch {
+      // not JSON
     }
   };
   for (;;) {
@@ -61,7 +75,6 @@ export async function installBackendPackage(
     }
   }
   handle(buffer + decoder.decode());
-  return result;
 }
 
 /** Text for a failed install: the server error, else pip's own last line (its reason), else the exit code. */

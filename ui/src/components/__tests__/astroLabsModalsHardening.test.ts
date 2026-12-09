@@ -5,11 +5,16 @@ import { describe, it } from 'node:test';
 
 import { ChemEvoModal } from '../ChemEvoModal';
 import { CosmicRaysModal } from '../CosmicRaysModal';
+import { JwstAlmaModal } from '../JwstAlmaModal';
 import { LssBaoModal } from '../LssBaoModal';
+import { LyaMcrtModal } from '../LyaMcrtModal';
+import { MultiSimCompareModal } from '../MultiSimCompareModal';
 import { ProtoDiskModal } from '../ProtoDiskModal';
 import { StarforgeGmcModal } from '../StarforgeGmcModal';
 import { StellarEvoModal } from '../StellarEvoModal';
 import { StellarWindModal } from '../StellarWindModal';
+import { SubstructureLabModal } from '../SubstructureLabModal';
+import { withDom } from '../../test/domHarness';
 
 const UI_SRC = resolve(process.cwd(), 'src');
 
@@ -417,5 +422,90 @@ describe('Astrophysics labs UI modals hardening (XSS, AbortController, races, le
       assert.match(src, /setAttribute\('aria-hidden',\s*'true'\)/, `${file}: must set aria-hidden="true"`);
       assert.match(src, /setAttribute\('aria-hidden',\s*'false'\)/, `${file}: must set aria-hidden="false"`);
     }
+  });
+
+  it('aborts in-flight fetches on close() and suppresses post-close DOM updates and error toasts in LyaMcrt, MultiSimCompare, JwstAlma, and SubstructureLab', async () => {
+    await withDom(async ({ document }) => {
+      const prevFetch = globalThis.fetch;
+      const recordedSignals: AbortSignal[] = [];
+      let pendingRejects: Array<(err: unknown) => void> = [];
+      let pendingResolves: Array<(resp: Response) => void> = [];
+
+      globalThis.fetch = ((_url: unknown, init?: RequestInit) => {
+        if (init?.signal) recordedSignals.push(init.signal);
+        return new Promise<Response>((res, rej) => {
+          pendingResolves.push(res);
+          pendingRejects.push(rej);
+        });
+      }) as typeof fetch;
+
+      try {
+        // 1. LyaMcrtModal
+        recordedSignals.length = 0;
+        pendingRejects = [];
+        pendingResolves = [];
+        const lya = new LyaMcrtModal();
+        document.body.appendChild(lya.el);
+        lya.open();
+        assert.equal(recordedSignals.length, 2, 'LyaMcrtModal must pass AbortSignals to benchmarks and run fetches');
+        assert.ok(recordedSignals.every((s) => !s.aborted));
+        lya.close({ silent: true });
+        assert.ok(recordedSignals.every((s) => s.aborted), 'LyaMcrtModal.close() must abort in-flight fetches');
+        const statusBefore = (lya as unknown as { statusEl: HTMLElement }).statusEl.textContent;
+        for (const rej of pendingRejects) rej(new Error('late network error'));
+        for (const res of pendingResolves) res(makeJsonResponse({}));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal((lya as unknown as { result: unknown }).result, null);
+        assert.equal((lya as unknown as { statusEl: HTMLElement }).statusEl.textContent, statusBefore);
+        lya.destroy();
+
+        // 2. MultiSimCompareModal
+        recordedSignals.length = 0;
+        pendingRejects = [];
+        pendingResolves = [];
+        const compareNotices: string[] = [];
+        const msc = new MultiSimCompareModal({ onNotify: (msg) => compareNotices.push(msg) });
+        document.body.appendChild(msc.el);
+        msc.open();
+        assert.equal(recordedSignals.length, 1);
+        msc.close({ silent: true });
+        assert.equal(recordedSignals[0].aborted, true, 'MultiSimCompareModal.close() must abort comparison fetch');
+        for (const rej of pendingRejects) rej(new Error('late compare failure'));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.deepEqual(compareNotices, [], 'MultiSimCompareModal must not toast after close()');
+        msc.destroy();
+
+        // 3. JwstAlmaModal
+        recordedSignals.length = 0;
+        pendingRejects = [];
+        const ja = new JwstAlmaModal();
+        document.body.appendChild(ja.el);
+        ja.open();
+        assert.equal(recordedSignals.length, 1);
+        ja.close({ silent: true });
+        assert.equal(recordedSignals[0].aborted, true, 'JwstAlmaModal.close() must abort analysis fetch');
+        for (const rej of pendingRejects) rej(new Error('late jwst error'));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal((ja as unknown as { data: unknown }).data, null);
+        ja.destroy();
+
+        // 4. SubstructureLabModal
+        recordedSignals.length = 0;
+        pendingRejects = [];
+        const subNotices: string[] = [];
+        const sub = new SubstructureLabModal({ onNotify: (msg) => subNotices.push(msg) });
+        document.body.appendChild(sub.el);
+        sub.open();
+        assert.equal(recordedSignals.length, 1);
+        sub.close({ silent: true });
+        assert.equal(recordedSignals[0].aborted, true, 'SubstructureLabModal.close() must abort analysis fetch');
+        for (const rej of pendingRejects) rej(new Error('late substructure failure'));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.deepEqual(subNotices, [], 'SubstructureLabModal must not toast after close()');
+        sub.destroy();
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    });
   });
 });

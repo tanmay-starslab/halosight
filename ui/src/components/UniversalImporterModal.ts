@@ -43,6 +43,7 @@ interface UnitConversionSpec {
   mu: number;
   hydrogen_mass_fraction: number;
   solar_metallicity: number;
+  hsml_kernel_gamma?: number;
 }
 
 interface SchemaMapping {
@@ -128,6 +129,8 @@ interface ImportInspectionReport {
   discovered_columns: DiscoveredColumn[];
   suggested_mapping: SchemaMapping;
   suggested_units: UnitConversionSpec;
+  /** Native snapshots are already physical; the server ignores unit overrides for them. */
+  units_locked?: boolean;
   diagnostics: ImportDiagnostics;
   preview_rows: Record<string, number>[];
   notes: string[];
@@ -199,8 +202,8 @@ const MAPPING_FIELDS: readonly MappingFieldSpec[] = [
   { key: 'x', label: 'Position X', required: true, hint: 'x_kpc' },
   { key: 'y', label: 'Position Y', required: true, hint: 'y_kpc' },
   { key: 'z', label: 'Position Z', required: true, hint: 'z_kpc' },
-  { key: 'density', label: 'Density (ρ / nₕ)', required: false, hint: 'cm⁻³' },
-  { key: 'temperature', label: 'Temp / Int. Energy (T / u)', required: false, hint: 'K' },
+  { key: 'density', label: 'Density (ρ / nₕ)', required: true, hint: 'cm⁻³' },
+  { key: 'temperature', label: 'Temp / Int. Energy (T / u)', required: true, hint: 'K' },
   { key: 'mass', label: 'Cell / Particle Mass', required: false, hint: 'Msun' },
   { key: 'metallicity', label: 'Metallicity (Z)', required: false, hint: 'Z☉' },
   { key: 'hsml', label: 'Smoothing / Cell Size', required: false, hint: 'kpc' },
@@ -287,6 +290,21 @@ const FALLBACK_DEMOS: DemoFixtureInfo[] = [
   },
 ];
 
+/** Mirrors `MAX_UPLOAD_BYTES` in `crates/cgs-server/src/universal_import_api.rs`. */
+export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+const UPLOAD_TOO_LARGE_MSG = `File is larger than ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB. Enter its path instead.`;
+/** Native snapshots are read on the server from a local path, never uploaded. */
+const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.athdf', '.npz', '.npy', '.cgs-snap'];
+const BINARY_UPLOAD_EXTS = ['.tipsy', '.std', '.bin', '.snap', '.arrow', '.ipc', '.cgsarrow'];
+const COLUMNAR_EXTS = ['.arrow', '.ipc', '.cgsarrow'];
+const TEXT_UPLOAD_EXTS = ['.txt', '.enzo', '.ecsv', '.csv', '.tsv', '.tab', '.ipac', '.tbl', '.dat', '.json'];
+
+async function responseError(resp: Response): Promise<string> {
+  if (resp.status === 413) return UPLOAD_TOO_LARGE_MSG;
+  const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+  return errBody?.error || `HTTP ${resp.status}`;
+}
+
 function formatMassMsun(msun: number): string {
   if (!Number.isFinite(msun) || msun <= 0) return '0 Msun';
   const exp = Math.floor(Math.log10(msun));
@@ -349,9 +367,12 @@ export class UniversalImporterModal {
   private statusEl!: HTMLElement;
   private presetSelectEl!: HTMLSelectElement;
   private lengthUnitEl!: HTMLSelectElement;
+  private massUnitEl!: HTMLSelectElement;
+  private velocityUnitEl!: HTMLSelectElement;
   private densityUnitEl!: HTMLSelectElement;
   private thermalUnitEl!: HTMLSelectElement;
   private metUnitEl!: HTMLSelectElement;
+  private bfieldUnitEl!: HTMLSelectElement;
   private scaleFactorEl!: HTMLInputElement;
   private hubbleEl!: HTMLInputElement;
   private comovingAEl!: HTMLInputElement;
@@ -363,6 +384,8 @@ export class UniversalImporterModal {
   private warningsEl!: HTMLElement;
   private loadBtnEl!: HTMLButtonElement;
   private resetBtnEl!: HTMLButtonElement;
+  private exportArrowBtnEl!: HTMLButtonElement;
+  private unitsNoteEl!: HTMLElement;
 
   constructor(private callbacks: UniversalImporterModalCallbacks = {}) {
     this.el = document.createElement('div');
@@ -382,15 +405,36 @@ export class UniversalImporterModal {
     return this.openState;
   }
 
-  open(initialDemoId?: string): void {
+  private openModalShell(): void {
     this.el.setAttribute('aria-hidden', 'false');
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     uisfx.play('popover-open');
+  }
+
+  open(initialDemoId?: string): void {
+    this.openModalShell();
     if (initialDemoId) {
       this.activeSource = { kind: 'demo', demo_id: initialDemoId };
     }
+    void this.ensureCatalogAndInspect();
+  }
+
+  openWithFile(file: File): void {
+    this.openModalShell();
+    void this.ensureCatalog();
+    void this.handleUploadedFile(file);
+  }
+
+  openWithPath(path: string): void {
+    this.openModalShell();
+    const trimmed = path.trim();
+    if (this.pathInputEl) {
+      this.pathInputEl.value = trimmed;
+    }
+    this.activeSource = { kind: 'path', path: trimmed };
+    this.syncActiveDemoPills();
     void this.ensureCatalogAndInspect();
   }
 
@@ -405,7 +449,7 @@ export class UniversalImporterModal {
     this.loadingSnapshot = false;
     if (this.loadBtnEl) {
       this.loadBtnEl.disabled = !this.hasValidReportForActiveSource();
-      this.loadBtnEl.textContent = 'Load into 3D Studio';
+      this.loadBtnEl.textContent = 'Load into 3D';
     }
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
@@ -423,7 +467,7 @@ export class UniversalImporterModal {
             <span class="uimp-icon">${iconSvg('folder-layers', 16)}</span>
             <div>
               <h2 id="uimp-title" class="uimp-title">Universal Multi-Code Simulation Importer</h2>
-              <p class="uimp-subtitle">Pure-Rust format fingerprinting, unit conversion &amp; live schema mapping into 3D Studio</p>
+              <p class="uimp-subtitle">Pure-Rust format fingerprinting, unit conversion &amp; live schema mapping into 3D</p>
             </div>
           </div>
           <div class="uimp-header-right">
@@ -442,7 +486,7 @@ export class UniversalImporterModal {
 
           <div class="uimp-input-row">
             <div class="uimp-drop-zone" data-slot="drop-zone" tabindex="0" role="button" aria-label="Drop or select simulation file">
-              <input type="file" class="uimp-file-input" data-slot="file-input" accept=".tipsy,.std,.txt,.enzo,.ecsv,.csv,.tsv,.ipac,.tbl,.json,.bin,.cgs-snap,.npz,.hdf5,.h5" hidden />
+              <input type="file" class="uimp-file-input" data-slot="file-input" accept="${[...BINARY_UPLOAD_EXTS, ...TEXT_UPLOAD_EXTS].join(',')}" hidden />
               <span class="uimp-drop-icon">${iconSvg('file', 14)}</span>
               <span class="uimp-drop-text">Drop file or click to browse (.tipsy, info_*.txt, .enzo, .ecsv, .csv, .tsv, .json)</span>
             </div>
@@ -461,6 +505,7 @@ export class UniversalImporterModal {
             </div>
 
             <div class="uimp-units-grid">
+              <p class="uimp-units-note" data-slot="units-note" hidden>Native snapshot: already in physical units.</p>
               <label class="uimp-field uimp-field-wide">
                 <span>Unit System Preset</span>
                 <select class="uimp-select" data-slot="unit-preset">
@@ -482,6 +527,25 @@ export class UniversalImporterModal {
                   <option value="pc">pc</option>
                   <option value="cm">cm</option>
                   <option value="code_unit">Code Unit (U_L)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>Mass Unit</span>
+                <select class="uimp-select" data-slot="mass-unit">
+                  <option value="msun">M☉</option>
+                  <option value="msun1e10">10¹⁰ M☉</option>
+                  <option value="gram">g</option>
+                  <option value="code_unit">Code Unit (U_M)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>Velocity Unit</span>
+                <select class="uimp-select" data-slot="velocity-unit">
+                  <option value="km_per_s">km s⁻¹</option>
+                  <option value="cm_per_s">cm s⁻¹</option>
+                  <option value="code_unit">Code Unit (U_v)</option>
                 </select>
               </label>
 
@@ -513,6 +577,15 @@ export class UniversalImporterModal {
                   <option value="z_solar">Z / Z☉</option>
                   <option value="mass_fraction">Mass Fraction</option>
                   <option value="log_z_solar">log₁₀(Z / Z☉)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>B-Field Unit</span>
+                <select class="uimp-select" data-slot="bfield-unit">
+                  <option value="micro_gauss">μG</option>
+                  <option value="gauss">G</option>
+                  <option value="code_unit">Code Unit</option>
                 </select>
               </label>
 
@@ -555,7 +628,7 @@ export class UniversalImporterModal {
             <div class="uimp-kpi-strip" data-slot="kpi-strip"></div>
 
             <div class="uimp-hist-box">
-              <canvas class="uimp-hist-canvas" data-slot="hist-canvas"></canvas>
+              <canvas role="img" class="uimp-hist-canvas" data-slot="hist-canvas" aria-label="Universal Importer histogram plot"></canvas>
             </div>
 
             <div class="uimp-meta-box" data-slot="meta-box"></div>
@@ -567,8 +640,9 @@ export class UniversalImporterModal {
         <div class="uimp-footer">
           <div class="uimp-status" data-slot="status" role="status" aria-live="polite">Ready to inspect multi-code simulation snapshots.</div>
           <div class="uimp-footer-actions">
+            <button type="button" class="uimp-btn uimp-btn-secondary" data-action="export-columnar" data-tooltip="Export active loaded snapshot as CGSARROW Arrow IPC stream">Export Arrow IPC</button>
             <button type="button" class="uimp-btn uimp-btn-secondary" data-action="reset-map">Reset Auto-Map</button>
-            <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D Studio</button>
+            <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D</button>
           </div>
         </div>
       </div>
@@ -582,9 +656,12 @@ export class UniversalImporterModal {
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.presetSelectEl = this.el.querySelector('[data-slot="unit-preset"]')!;
     this.lengthUnitEl = this.el.querySelector('[data-slot="length-unit"]')!;
+    this.massUnitEl = this.el.querySelector('[data-slot="mass-unit"]')!;
+    this.velocityUnitEl = this.el.querySelector('[data-slot="velocity-unit"]')!;
     this.densityUnitEl = this.el.querySelector('[data-slot="density-unit"]')!;
     this.thermalUnitEl = this.el.querySelector('[data-slot="thermal-unit"]')!;
     this.metUnitEl = this.el.querySelector('[data-slot="met-unit"]')!;
+    this.bfieldUnitEl = this.el.querySelector('[data-slot="bfield-unit"]')!;
     this.scaleFactorEl = this.el.querySelector('[data-slot="scale-a"]')!;
     this.hubbleEl = this.el.querySelector('[data-slot="hubble-h"]')!;
     this.comovingAEl = this.el.querySelector('[data-slot="comoving-a"]')!;
@@ -596,6 +673,8 @@ export class UniversalImporterModal {
     this.warningsEl = this.el.querySelector('[data-slot="warnings-box"]')!;
     this.loadBtnEl = this.el.querySelector('[data-action="load-studio"]')!;
     this.resetBtnEl = this.el.querySelector('[data-action="reset-map"]')!;
+    this.exportArrowBtnEl = this.el.querySelector('[data-action="export-columnar"]')!;
+    this.unitsNoteEl = this.el.querySelector('[data-slot="units-note"]')!;
 
     this.renderDemoPills(FALLBACK_DEMOS);
   }
@@ -640,6 +719,7 @@ export class UniversalImporterModal {
     });
     this.dropZoneEl.addEventListener('dragover', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropZoneEl.classList.add('is-dragover');
     });
     this.dropZoneEl.addEventListener('dragleave', () => {
@@ -647,6 +727,7 @@ export class UniversalImporterModal {
     });
     this.dropZoneEl.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropZoneEl.classList.remove('is-dragover');
       const file = e.dataTransfer?.files?.[0];
       if (file) void this.handleUploadedFile(file);
@@ -673,9 +754,12 @@ export class UniversalImporterModal {
       this.currentUnits = {
         ...this.currentUnits,
         length_unit: this.lengthUnitEl.value as UnitConversionSpec['length_unit'],
+        mass_unit: this.massUnitEl.value as UnitConversionSpec['mass_unit'],
+        velocity_unit: this.velocityUnitEl.value as UnitConversionSpec['velocity_unit'],
         density_unit: this.densityUnitEl.value as UnitConversionSpec['density_unit'],
         thermal_unit: this.thermalUnitEl.value as UnitConversionSpec['thermal_unit'],
         metallicity_unit: this.metUnitEl.value as UnitConversionSpec['metallicity_unit'],
+        bfield_unit: this.bfieldUnitEl.value as UnitConversionSpec['bfield_unit'],
         scale_factor_a: Math.max(0.01, Number(this.scaleFactorEl.value) || 1.0),
         hubble_h: Math.max(0.1, Number(this.hubbleEl.value) || 0.6774),
         comoving_a_scaling: this.comovingAEl.checked,
@@ -686,9 +770,12 @@ export class UniversalImporterModal {
 
     for (const el of [
       this.lengthUnitEl,
+      this.massUnitEl,
+      this.velocityUnitEl,
       this.densityUnitEl,
       this.thermalUnitEl,
       this.metUnitEl,
+      this.bfieldUnitEl,
       this.scaleFactorEl,
       this.hubbleEl,
       this.comovingAEl,
@@ -696,6 +783,11 @@ export class UniversalImporterModal {
     ]) {
       el.addEventListener('change', onUnitFieldChange);
     }
+
+    this.exportArrowBtnEl.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.exportColumnarArrow();
+    });
 
     this.resetBtnEl.addEventListener('click', () => {
       uisfx.play('click');
@@ -743,7 +835,7 @@ export class UniversalImporterModal {
     });
   }
 
-  private async ensureCatalogAndInspect(): Promise<void> {
+  private async ensureCatalog(): Promise<void> {
     if (!this.catalog) {
       try {
         const res = await fetch(`${API_BASE}/api/import/formats`);
@@ -762,24 +854,36 @@ export class UniversalImporterModal {
         // Fallback demo list already rendered
       }
     }
+  }
+
+  private async ensureCatalogAndInspect(): Promise<void> {
+    await this.ensureCatalog();
     await this.runInspect(false);
   }
 
   private async handleUploadedFile(file: File): Promise<void> {
     const lower = file.name.toLowerCase();
-    const isBinary =
-      lower.endsWith('.tipsy') ||
-      lower.endsWith('.std') ||
-      lower.endsWith('.bin') ||
-      lower.endsWith('.hdf5') ||
-      lower.endsWith('.h5') ||
-      lower.endsWith('.npz') ||
-      lower.endsWith('.cgs-snap');
+    if (NATIVE_PATH_EXTS.some((ext) => lower.endsWith(ext))) {
+      this.setStatus(
+        `${file.name} is a native binary snapshot (local path required). Enter its path to inspect it.`,
+        true,
+      );
+      this.pathInputEl?.focus();
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      this.setStatus(UPLOAD_TOO_LARGE_MSG, true);
+      return;
+    }
+    const isBinary = BINARY_UPLOAD_EXTS.some((ext) => lower.endsWith(ext));
     try {
       if (isBinary) {
         const buf = await file.arrayBuffer();
         const b64 = uint8ToBase64(new Uint8Array(buf));
         this.activeSource = { kind: 'binary', filename: file.name, content_base64: b64 };
+        if (COLUMNAR_EXTS.some((ext) => lower.endsWith(ext))) {
+          void this.inspectColumnarMetadata(b64, file.name);
+        }
       } else {
         const text = await file.text();
         this.activeSource = { kind: 'text', filename: file.name, content_text: text };
@@ -807,7 +911,36 @@ export class UniversalImporterModal {
   }
 
   private hasValidReportForActiveSource(): boolean {
-    return this.report !== null && this.isSameSource(this.reportSource, this.activeSource);
+    return (
+      this.report !== null &&
+      this.isSameSource(this.reportSource, this.activeSource) &&
+      this.requiredFieldsMapped()
+    );
+  }
+
+  /** Load refuses placeholder values, so every REQ row must point at a column. */
+  private requiredFieldsMapped(): boolean {
+    return MAPPING_FIELDS.every((f) => !f.required || Boolean(this.currentMapping[f.key]));
+  }
+
+  private applyUnitsLock(locked: boolean): void {
+    for (const el of [
+      this.presetSelectEl,
+      this.lengthUnitEl,
+      this.massUnitEl,
+      this.velocityUnitEl,
+      this.densityUnitEl,
+      this.thermalUnitEl,
+      this.metUnitEl,
+      this.bfieldUnitEl,
+      this.scaleFactorEl,
+      this.hubbleEl,
+      this.comovingAEl,
+      this.littleHEl,
+    ]) {
+      if (el) el.disabled = locked;
+    }
+    if (this.unitsNoteEl) this.unitsNoteEl.hidden = !locked;
   }
 
   private buildSourceBody(source: ActiveSourcePayload = this.activeSource): Record<string, unknown> {
@@ -854,9 +987,9 @@ export class UniversalImporterModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const msg = await responseError(resp);
         if (!isCurrent()) return;
-        throw new Error(errBody?.error || `HTTP ${resp.status}`);
+        throw new Error(msg);
       }
 
       const report = (await resp.json()) as ImportInspectionReport;
@@ -886,9 +1019,12 @@ export class UniversalImporterModal {
   private syncUnitInputsFromSpec(u: UnitConversionSpec): void {
     this.presetSelectEl.value = u.preset;
     this.lengthUnitEl.value = u.length_unit;
+    if (this.massUnitEl && u.mass_unit) this.massUnitEl.value = u.mass_unit;
+    if (this.velocityUnitEl && u.velocity_unit) this.velocityUnitEl.value = u.velocity_unit;
     this.densityUnitEl.value = u.density_unit;
     this.thermalUnitEl.value = u.thermal_unit;
     this.metUnitEl.value = u.metallicity_unit;
+    if (this.bfieldUnitEl && u.bfield_unit) this.bfieldUnitEl.value = u.bfield_unit;
     this.scaleFactorEl.value = u.scale_factor_a.toFixed(3);
     this.hubbleEl.value = u.hubble_h.toFixed(4);
     this.comovingAEl.checked = u.comoving_a_scaling;
@@ -898,6 +1034,7 @@ export class UniversalImporterModal {
   private renderReport(rep: ImportInspectionReport): void {
     this.formatBadgeEl.textContent = `${rep.detection.display_name} (${Math.round(rep.detection.confidence * 100)}%)`;
     this.syncUnitInputsFromSpec(rep.suggested_units);
+    this.applyUnitsLock(Boolean(rep.units_locked));
 
     const colMap = new Map<string, DiscoveredColumn>();
     for (const c of rep.discovered_columns) {
@@ -909,9 +1046,11 @@ export class UniversalImporterModal {
       const colInfo = selected ? colMap.get(selected) : undefined;
       const rangeStr = colInfo
         ? `${formatCompact(colInfo.sample_min)} to ${formatCompact(colInfo.sample_max)}${colInfo.inferred_unit ? ` [${colInfo.inferred_unit}]` : ''}`
-        : 'Default fallback';
+        : field.required
+          ? 'Placeholder in preview'
+          : 'Default fallback';
       const optionsHtml = [
-        `<option value="">-- Unmapped (auto default) --</option>`,
+        `<option value="">${field.required ? 'Unmapped (preview only)' : 'Unmapped (default)'}</option>`,
         ...rep.discovered_columns.map(
           (c) =>
             `<option value="${escapeHtml(c.name)}"${c.name === selected ? ' selected' : ''}>${escapeHtml(c.name)}${c.inferred_unit ? ` (${escapeHtml(c.inferred_unit)})` : ''}</option>`,
@@ -996,12 +1135,22 @@ export class UniversalImporterModal {
       .slice(0, 2)
       .map((ev) => `<span class="uimp-ev-chip">${escapeHtml(ev)}</span>`)
       .join('');
+    const notesHtml =
+      rep.notes && rep.notes.length > 0
+        ? `<div class="uimp-notes-list">${rep.notes
+            .map((note) => {
+              const isWarn = /^warning:/i.test(note.trim());
+              return `<div class="uimp-note-item${isWarn ? ' is-warning' : ''}">${escapeHtml(note)}</div>`;
+            })
+            .join('')}</div>`
+        : '';
     this.metaBoxEl.innerHTML = `
       <div class="uimp-bbox-line">
         <span class="uimp-bbox-label">Bounding Box [kpc]</span>
         <span class="mono">[${escapeHtml(bmin)}] to [${escapeHtml(bmax)}]</span>
       </div>
       <div class="uimp-ev-row">${evidenceHtml}</div>
+      ${notesHtml}
     `;
 
     if (d.warnings.length === 0) {
@@ -1214,9 +1363,9 @@ export class UniversalImporterModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const msg = await responseError(resp);
         if (!isCurrent()) return;
-        throw new Error(errBody?.error || `HTTP ${resp.status}`);
+        throw new Error(msg);
       }
       const loaded = (await resp.json()) as ImportLoadResponse;
       if (!isCurrent()) return;
@@ -1250,7 +1399,7 @@ export class UniversalImporterModal {
 
       uisfx.play('select');
       this.callbacks.onNotify?.(
-        `Loaded ${obj.name} into 3D Studio`,
+        `Loaded ${obj.name} into 3D`,
         `${obj.cells.toLocaleString()} cells | ${loaded.diagnostics.format_label} | KD-tree ${loaded.kdtree_build_ms.toFixed(1)} ms`,
       );
       this.close({ silent: true });
@@ -1262,8 +1411,81 @@ export class UniversalImporterModal {
         if (this.loadAbortCtrl === ctrl) this.loadAbortCtrl = null;
         this.loadingSnapshot = false;
         this.loadBtnEl.disabled = !this.hasValidReportForActiveSource() || this.busy;
-        this.loadBtnEl.textContent = 'Load into 3D Studio';
+        this.loadBtnEl.textContent = 'Load into 3D';
       }
+    }
+  }
+
+  private async inspectColumnarMetadata(contentBase64: string, filename: string): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/import/columnar/inspect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content_base64: contentBase64, sample_rows: 4 }),
+      });
+      if (!resp.ok) return;
+      const info = (await resp.json()) as {
+        row_count?: number;
+        col_count?: number;
+        batch_count?: number;
+        compression_ratio_vs_csv?: number;
+      };
+      if (typeof info.row_count === 'number' && typeof info.col_count === 'number') {
+        const ratio =
+          typeof info.compression_ratio_vs_csv === 'number'
+            ? ` (${info.compression_ratio_vs_csv.toFixed(1)}x smaller than CSV)`
+            : '';
+        this.setStatus(
+          `Arrow IPC ${filename}: ${info.row_count.toLocaleString()} rows × ${info.col_count} cols across ${info.batch_count ?? 1} batch(es)${ratio}`,
+          false,
+        );
+      }
+    } catch {
+      // Non-fatal; standard /api/import/inspect still runs.
+    }
+  }
+
+  private async exportColumnarArrow(): Promise<void> {
+    if (this.exportArrowBtnEl.disabled) return;
+    this.exportArrowBtnEl.disabled = true;
+    this.exportArrowBtnEl.textContent = 'Exporting Arrow...';
+    this.setStatus('Exporting active loaded snapshot to Arrow IPC (.arrow)...', false);
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/import/columnar/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ include_stars: true }),
+      });
+      if (!resp.ok) {
+        const msg = await responseError(resp);
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const rows = resp.headers.get('x-cgs-columnar-rows') ?? '?';
+      const cols = resp.headers.get('x-cgs-columnar-cols') ?? '?';
+      const batches = resp.headers.get('x-cgs-columnar-batches') ?? '1';
+      const disp = resp.headers.get('content-disposition') ?? '';
+      const nameMatch = disp.match(/filename="([^"]+)"/i);
+      const downloadName = nameMatch?.[1] || 'halosight_snapshot.arrow';
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = downloadName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      const summary = `Exported ${downloadName} (${rows} rows × ${cols} cols, ${batches} batch(es))`;
+      this.setStatus(summary, false);
+      this.callbacks.onNotify?.('Exported Arrow IPC Snapshot', summary);
+    } catch (err) {
+      this.setStatus(`Arrow export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      this.exportArrowBtnEl.disabled = false;
+      this.exportArrowBtnEl.textContent = 'Export Arrow IPC';
     }
   }
 

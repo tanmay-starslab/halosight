@@ -81,3 +81,29 @@ export function resolveRemoteDisplayTarget(
   const host = (st.remote_node || st.profile?.ssh_host || '').trim() || null;
   return host ? { mode: 'remote', host } : { mode: 'local', host: null };
 }
+
+const GPU_TYPE_RE = /^[A-Za-z][A-Za-z0-9._:-]{0,47}$/;
+
+/**
+ * Extract a validated Slurm GPU model name from a GRES specification such as
+ * `gpu:a100:4(S:0-1)` or `gpu:2(S:0-1)`. Returns `null` when no model is specified
+ * or the token fails the C5 allowlist (`validate_optional_gpu_type`).
+ */
+export function parseSlurmGpuTypeFromGres(gres: string): string | null {
+  for (const rawEntry of gres.split(',')) {
+    // Strip Slurm topology/socket suffixes like `(S:0-1)` before splitting on `:`.
+    const cleaned = rawEntry.trim().replace(/\([^)]*\)/g, '').trim();
+    if (!cleaned.toLowerCase().startsWith('gpu:')) continue;
+    const parts = cleaned.split(':');
+    if (parts.length < 2) continue;
+    const candidate = parts[1].trim();
+    if (!candidate || /^\d+$/.test(candidate)) continue;
+    if (candidate.startsWith('-') || candidate.includes('..') || SHELL_META_RE.test(candidate)) {
+      continue;
+    }
+    if (GPU_TYPE_RE.test(candidate)) {
+      return candidate.toLowerCase();
+    }
+  }
+  return null;
+}

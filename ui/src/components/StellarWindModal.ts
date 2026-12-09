@@ -10,7 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type StellarWindTabId = 'parker' | 'magnetopause' | 'photoevap' | 'benchmarks';
 export type StellarWindPresetId =
   | 'earth_sun_1au'
@@ -444,16 +444,16 @@ export class StellarWindModal {
         </header>
 
         <nav class="swind-tabs" role="tablist" aria-label="Stellar Wind and Photoevaporation Views">
-          <button type="button" class="swind-tab-btn active" role="tab" aria-selected="true" data-tab="parker">
+          <button type="button" class="swind-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="parker">
             1. Parker Wind &amp; Alfv&#233;n Surface
           </button>
-          <button type="button" class="swind-tab-btn" role="tab" aria-selected="false" data-tab="magnetopause">
+          <button type="button" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="magnetopause">
             2. Magnetopause &amp; Ram Pressure
           </button>
-          <button type="button" class="swind-tab-btn" role="tab" aria-selected="false" data-tab="photoevap">
+          <button type="button" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="photoevap">
             3. XUV Photoevaporation &amp; Fulton Valley
           </button>
-          <button type="button" class="swind-tab-btn" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button type="button" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
             4. Star-Planet Benchmarks &amp; Escape Budget
           </button>
         </nav>
@@ -557,7 +557,7 @@ export class StellarWindModal {
                     <span class="swind-badge mono" data-slot="badge-wind">Parker 1958</span>
                   </div>
                   <div class="swind-canvas-wrap swind-tall-wrap">
-                    <canvas class="swind-canvas" data-canvas="wind"></canvas>
+                    <canvas role="img" class="swind-canvas" data-canvas="wind" aria-label="Stellar Wind wind plot"></canvas>
                   </div>
                 </div>
 
@@ -567,7 +567,7 @@ export class StellarWindModal {
                     <span class="swind-badge mono" data-slot="badge-spiral">Weber-Davis</span>
                   </div>
                   <div class="swind-canvas-wrap swind-tall-wrap">
-                    <canvas class="swind-canvas" data-canvas="spiral"></canvas>
+                    <canvas role="img" class="swind-canvas" data-canvas="spiral" aria-label="Stellar Wind spiral plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -582,7 +582,7 @@ export class StellarWindModal {
                     <span class="swind-badge mono" data-slot="badge-pressure">CGS Dyn/cm<sup>2</sup></span>
                   </div>
                   <div class="swind-canvas-wrap swind-tall-wrap">
-                    <canvas class="swind-canvas" data-canvas="pressure"></canvas>
+                    <canvas role="img" class="swind-canvas" data-canvas="pressure" aria-label="Stellar Wind pressure plot"></canvas>
                   </div>
                 </div>
 
@@ -592,7 +592,7 @@ export class StellarWindModal {
                     <span class="swind-badge mono" data-slot="badge-mag">Mead-Beard 1964</span>
                   </div>
                   <div class="swind-canvas-wrap swind-tall-wrap">
-                    <canvas class="swind-canvas" data-canvas="mag"></canvas>
+                    <canvas role="img" class="swind-canvas" data-canvas="mag" aria-label="Stellar Wind mag plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -607,7 +607,7 @@ export class StellarWindModal {
                     <span class="swind-badge mono" data-slot="badge-evo">10 Myr to 5 Gyr</span>
                   </div>
                   <div class="swind-canvas-wrap swind-tall-wrap">
-                    <canvas class="swind-canvas" data-canvas="evo"></canvas>
+                    <canvas role="img" class="swind-canvas" data-canvas="evo" aria-label="Stellar Wind evo plot"></canvas>
                   </div>
                 </div>
 
@@ -617,7 +617,7 @@ export class StellarWindModal {
                     <span class="swind-badge mono" data-slot="badge-fulton">Owen &amp; Wu 2017</span>
                   </div>
                   <div class="swind-canvas-wrap swind-tall-wrap">
-                    <canvas class="swind-canvas" data-canvas="fulton"></canvas>
+                    <canvas role="img" class="swind-canvas" data-canvas="fulton" aria-label="Stellar Wind fulton plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -659,7 +659,7 @@ export class StellarWindModal {
                   <span class="swind-badge mono" data-slot="badge-score">Habitability &amp; Shielding</span>
                 </div>
                 <div class="swind-canvas-wrap swind-score-wrap">
-                  <canvas class="swind-canvas" data-canvas="score"></canvas>
+                  <canvas role="img" class="swind-canvas" data-canvas="score" aria-label="Stellar Wind score plot"></canvas>
                 </div>
               </div>
             </section>
@@ -800,11 +800,7 @@ export class StellarWindModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

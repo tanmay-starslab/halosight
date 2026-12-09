@@ -2,6 +2,7 @@ import '../styles/arepo-sublink-toolkit-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -11,6 +12,13 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export { fmtSciHtml };
 export type ArepoSublinkPresetId =
   | 'tng50_mw_analog'
@@ -105,6 +113,11 @@ export interface ArepoSublinkResponse {
   param_arepo_txt: string;
   run_sublink_py: string;
   bibtex: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_executed?: boolean;
+  upstream_version?: string | null;
+  provenance_note?: string;
 }
 
 export interface ArepoSublinkExternalStatus {
@@ -143,6 +156,8 @@ export interface ArepoSublinkParams {
   log10FEdd: number;
   majorMergers: number;
   minorMergers: number;
+  numSnapshots: number;
+  numDensityBins: number;
 }
 
 export const PRESET_DEFAULTS: Record<ArepoSublinkPresetId, ArepoSublinkParams> = {
@@ -163,6 +178,8 @@ export const PRESET_DEFAULTS: Record<ArepoSublinkPresetId, ArepoSublinkParams> =
     log10FEdd: -1.92,
     majorMergers: 1,
     minorMergers: 3,
+    numSnapshots: 40,
+    numDensityBins: 36,
   },
   tng100_quenched_elliptical: {
     preset: 'tng100_quenched_elliptical',
@@ -181,6 +198,8 @@ export const PRESET_DEFAULTS: Record<ArepoSublinkPresetId, ArepoSublinkParams> =
     log10FEdd: -2.74,
     majorMergers: 2,
     minorMergers: 5,
+    numSnapshots: 40,
+    numDensityBins: 36,
   },
   tng300_bcg_cluster: {
     preset: 'tng300_bcg_cluster',
@@ -199,6 +218,8 @@ export const PRESET_DEFAULTS: Record<ArepoSublinkPresetId, ArepoSublinkParams> =
     log10FEdd: -3.4,
     majorMergers: 4,
     minorMergers: 8,
+    numSnapshots: 40,
+    numDensityBins: 36,
   },
   tng50_highz_starburst: {
     preset: 'tng50_highz_starburst',
@@ -217,6 +238,8 @@ export const PRESET_DEFAULTS: Record<ArepoSublinkPresetId, ArepoSublinkParams> =
     log10FEdd: -0.66,
     majorMergers: 2,
     minorMergers: 3,
+    numSnapshots: 40,
+    numDensityBins: 36,
   },
   tng50_dwarf_disk: {
     preset: 'tng50_dwarf_disk',
@@ -235,6 +258,8 @@ export const PRESET_DEFAULTS: Record<ArepoSublinkPresetId, ArepoSublinkParams> =
     log10FEdd: -1.46,
     majorMergers: 0,
     minorMergers: 1,
+    numSnapshots: 40,
+    numDensityBins: 36,
   },
 };
 
@@ -257,9 +282,6 @@ export function fmtPct(frac: number, digits = 1): string {
   return `${(frac * 100).toFixed(digits)}%`;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
 export class ArepoSublinkToolkitModal {
   readonly el: HTMLElement;
   private focusTrap: ModalFocusTrap | null = null;
@@ -268,11 +290,13 @@ export class ArepoSublinkToolkitModal {
   private activeTab: ArepoSublinkTabId = 'voronoi';
   private activeExportTab: ArepoExportTabId = 'param';
   private lastResponse: ArepoSublinkResponse | null = null;
+  private lastStatus: ArepoSublinkExternalStatus | null = null;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
-  private previouslyFocused: HTMLElement | null = null;
+  private upstreamAbort: AbortController | null = null;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private unbindTablist: (() => void) | null = null;
   private unbindExportTablist: (() => void) | null = null;
   private readonly onResizeBound = () => this.drawActiveCanvas();
@@ -292,11 +316,6 @@ export class ArepoSublinkToolkitModal {
   }
 
   open(openOpts?: { presetId?: string | null }): void {
-    if (!this.openFlag) {
-      this.previouslyFocused =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
-
     if (openOpts?.presetId && isValidArepoPreset(openOpts.presetId)) {
       this.params = { ...PRESET_DEFAULTS[openOpts.presetId] };
       this.syncControlsFromParams();
@@ -304,12 +323,9 @@ export class ArepoSublinkToolkitModal {
 
     this.openFlag = true;
     this.el.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     uisfx.play('popover-open');
-
-    const dialogCard = this.el.querySelector<HTMLElement>('[role="dialog"]');
-    dialogCard?.focus();
 
     window.addEventListener('resize', this.onResizeBound);
     document.addEventListener('keydown', this.onKeyDownBound);
@@ -319,8 +335,10 @@ export class ArepoSublinkToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
-    if (!this.openFlag) return;
+    if (!this.openFlag) {
+      this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+      return;
+    }
     this.openFlag = false;
     this.reqSeq += 1;
     if (this.fetchTimer !== null) {
@@ -331,23 +349,23 @@ export class ArepoSublinkToolkitModal {
     this.runAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
 
     window.removeEventListener('resize', this.onResizeBound);
     document.removeEventListener('keydown', this.onKeyDownBound);
 
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
-
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
-    this.previouslyFocused = null;
     this.opts.onClose?.();
   }
 
   destroy(): void {
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.close({ silent: true });
     this.unbindTablist?.();
     this.unbindTablist = null;
@@ -364,26 +382,6 @@ export class ArepoSublinkToolkitModal {
       ev.stopPropagation();
       ev.stopImmediatePropagation();
       this.close();
-      return;
-    }
-    if (ev.key === 'Tab') {
-      const dialog = this.el.querySelector<HTMLElement>('[role="dialog"]');
-      if (!dialog) return;
-      const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (node) => node.offsetParent !== null,
-      );
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (ev.shiftKey) {
-        if (document.activeElement === first || !dialog.contains(document.activeElement)) {
-          ev.preventDefault();
-          last.focus();
-        }
-      } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
-        ev.preventDefault();
-        first.focus();
-      }
     }
   }
 
@@ -392,6 +390,7 @@ export class ArepoSublinkToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-arepo-responsive-styles';
       style.textContent = `
+        .arepo-mini-tab { min-height: 24px; }
         @media (max-width: 1024px) {
           .arepo-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .arepo-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -402,20 +401,21 @@ export class ArepoSublinkToolkitModal {
       document.head.appendChild(style);
     }
     this.el.innerHTML = `
-      <div class="arepo-card" role="dialog" aria-modal="true" aria-label="AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio" tabindex="-1">
+      <div class="arepo-card" role="dialog" aria-modal="true" aria-label="AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree" tabindex="-1">
         <header class="arepo-header">
           <div class="arepo-title-group">
             <span class="arepo-icon">${iconSvg('history-tree')}</span>
             <div>
-              <h2>AREPO / SubLink Voronoi &amp; Merger-Tree Studio</h2>
-              <span class="arepo-subtitle" role="status" aria-live="polite">Springel (2010), Rodriguez-Gomez+15, Weinberger+17, Nelson+19</span>
+              <h2>AREPO / SubLink Voronoi &amp; Merger-Tree</h2>
+              <span class="arepo-subtitle">Springel (2010), Rodriguez-Gomez+15, Weinberger+17, Nelson+19</span>
             </div>
           </div>
           <div class="arepo-header-actions">
-            <button type="button" class="arepo-btn arepo-btn-primary" data-action="download-param">Export param_arepo.txt</button>
-            <button type="button" class="arepo-btn" data-action="download-sublink">Export run_sublink.py</button>
-            <button type="button" class="arepo-btn" data-action="copy-bibtex">Copy BibTeX</button>
-            <button type="button" class="arepo-close" data-action="close" aria-label="Close AREPO / SubLink Studio">&times;</button>
+            <span class="arepo-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical Voronoi and merger-tree preview; switches to Real Upstream when illustris_python executes">Analytical Preview</span>
+            <button type="button" class="arepo-btn arepo-btn-primary" data-action="download-param" data-cursor="pointer">Export param_arepo.txt</button>
+            <button type="button" class="arepo-btn" data-action="download-sublink" data-cursor="pointer">Export run_sublink.py</button>
+            <button type="button" class="arepo-btn" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
+            <button type="button" class="arepo-close" data-action="close" data-cursor="pointer" aria-label="Close AREPO / SubLink">&times;</button>
           </div>
         </header>
 
@@ -423,7 +423,7 @@ export class ArepoSublinkToolkitModal {
           <aside class="arepo-controls" aria-label="AREPO and SubLink Parameters">
             <div class="arepo-field">
               <label for="arepo-preset">IllustrisTNG Preset</label>
-              <select id="arepo-preset" data-param="preset">
+              <select id="arepo-preset" data-param="preset" data-cursor="pointer">
                 <option value="tng50_mw_analog">TNG50-1 Milky Way Analog</option>
                 <option value="tng100_quenched_elliptical">TNG100-1 Quenched Elliptical</option>
                 <option value="tng300_bcg_cluster">TNG300-1 Cluster BCG</option>
@@ -433,13 +433,34 @@ export class ArepoSublinkToolkitModal {
               </select>
             </div>
 
+            <div class="arepo-field">
+              <label for="arepo-run-name">Run Identifier</label>
+              <input id="arepo-run-name" type="text" value="TNG50_1_MW_Analog" maxlength="48" data-param="runName" />
+            </div>
+
             <div class="arepo-slider-group">
+              <div class="arepo-slider">
+                <div class="arepo-slider-head">
+                  <label for="arepo-zfinal">Target Redshift <em>z</em><sub>final</sub></label>
+                  <span data-val="zFinal">0.00</span>
+                </div>
+                <input id="arepo-zfinal" type="range" min="0.0" max="5.0" step="0.1" value="0.0" data-param="zFinal" data-cursor="pointer" />
+              </div>
+
+              <div class="arepo-slider">
+                <div class="arepo-slider-head">
+                  <label for="arepo-zstart">Tree Start Redshift <em>z</em><sub>start</sub></label>
+                  <span data-val="zStart">4.00</span>
+                </div>
+                <input id="arepo-zstart" type="range" min="0.5" max="10.0" step="0.25" value="4.0" data-param="zStart" data-cursor="pointer" />
+              </div>
+
               <div class="arepo-slider">
                 <div class="arepo-slider-head">
                   <label for="arepo-m200">log<sub>10</sub>(<em>M</em><sub>200c</sub> / M<sub>☉</sub>)</label>
                   <span data-val="log10M200">12.10</span>
                 </div>
-                <input id="arepo-m200" type="range" min="10.0" max="15.0" step="0.05" value="12.1" data-param="log10M200" />
+                <input id="arepo-m200" type="range" min="10.0" max="15.0" step="0.05" value="12.1" data-param="log10M200" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -447,7 +468,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-mstar">log<sub>10</sub>(<em>M</em><sub>★</sub> / M<sub>☉</sub>)</label>
                   <span data-val="log10Mstar">10.65</span>
                 </div>
-                <input id="arepo-mstar" type="range" min="8.0" max="12.2" step="0.05" value="10.65" data-param="log10Mstar" />
+                <input id="arepo-mstar" type="range" min="8.0" max="12.2" step="0.05" value="10.65" data-param="log10Mstar" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -455,7 +476,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-mbh">log<sub>10</sub>(<em>M</em><sub>BH</sub> / M<sub>☉</sub>)</label>
                   <span data-val="log10Mbh">7.45</span>
                 </div>
-                <input id="arepo-mbh" type="range" min="5.5" max="10.2" step="0.05" value="7.45" data-param="log10Mbh" />
+                <input id="arepo-mbh" type="range" min="5.5" max="10.2" step="0.05" value="7.45" data-param="log10Mbh" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -463,7 +484,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-mtarget">log<sub>10</sub>(<em>m</em><sub>target</sub> / M<sub>☉</sub>)</label>
                   <span data-val="targetGasMassLog10">4.93</span>
                 </div>
-                <input id="arepo-mtarget" type="range" min="3.5" max="7.5" step="0.05" value="4.93" data-param="targetGasMassLog10" />
+                <input id="arepo-mtarget" type="range" min="3.5" max="7.5" step="0.05" value="4.93" data-param="targetGasMassLog10" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -471,7 +492,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-cfl">Courant Factor <em>C</em><sub>CFL</sub></label>
                   <span data-val="courantFac">0.30</span>
                 </div>
-                <input id="arepo-cfl" type="range" min="0.10" max="0.60" step="0.02" value="0.30" data-param="courantFac" />
+                <input id="arepo-cfl" type="range" min="0.10" max="0.60" step="0.02" value="0.30" data-param="courantFac" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -479,7 +500,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-reg">Lloyd Regularization</label>
                   <span data-val="meshReg">0.25</span>
                 </div>
-                <input id="arepo-reg" type="range" min="0.0" max="1.0" step="0.05" value="0.25" data-param="meshReg" />
+                <input id="arepo-reg" type="range" min="0.0" max="1.0" step="0.05" value="0.25" data-param="meshReg" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -487,7 +508,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-fedd">log<sub>10</sub>(<em>f</em><sub>Edd</sub>)</label>
                   <span data-val="log10FEdd">-1.92</span>
                 </div>
-                <input id="arepo-fedd" type="range" min="-4.5" max="0.0" step="0.05" value="-1.92" data-param="log10FEdd" />
+                <input id="arepo-fedd" type="range" min="-4.5" max="0.0" step="0.05" value="-1.92" data-param="log10FEdd" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -495,7 +516,23 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-epskin">Kinetic Coupling <em>&epsilon;</em><sub>f,kin</sub></label>
                   <span data-val="epsKinMax">0.20</span>
                 </div>
-                <input id="arepo-epskin" type="range" min="0.05" max="0.40" step="0.01" value="0.20" data-param="epsKinMax" />
+                <input id="arepo-epskin" type="range" min="0.05" max="0.40" step="0.01" value="0.20" data-param="epsKinMax" data-cursor="pointer" />
+              </div>
+
+              <div class="arepo-slider">
+                <div class="arepo-slider-head">
+                  <label for="arepo-chi0">Weinberger Threshold <em>&chi;</em><sub>0</sub></label>
+                  <span data-val="chi0">0.0020</span>
+                </div>
+                <input id="arepo-chi0" type="range" min="0.0005" max="0.0200" step="0.0005" value="0.002" data-param="chi0" data-cursor="pointer" />
+              </div>
+
+              <div class="arepo-slider">
+                <div class="arepo-slider-head">
+                  <label for="arepo-chibeta">Weinberger Slope <em>&beta;</em></label>
+                  <span data-val="chiBeta">2.00</span>
+                </div>
+                <input id="arepo-chibeta" type="range" min="0.5" max="3.5" step="0.1" value="2.0" data-param="chiBeta" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -503,7 +540,7 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-major">Major Mergers (&mu; &ge; 1/4)</label>
                   <span data-val="majorMergers">1</span>
                 </div>
-                <input id="arepo-major" type="range" min="0" max="6" step="1" value="1" data-param="majorMergers" />
+                <input id="arepo-major" type="range" min="0" max="6" step="1" value="1" data-param="majorMergers" data-cursor="pointer" />
               </div>
 
               <div class="arepo-slider">
@@ -511,8 +548,44 @@ export class ArepoSublinkToolkitModal {
                   <label for="arepo-minor">Minor Mergers (1/10 &le; &mu; &lt; 1/4)</label>
                   <span data-val="minorMergers">3</span>
                 </div>
-                <input id="arepo-minor" type="range" min="0" max="10" step="1" value="3" data-param="minorMergers" />
+                <input id="arepo-minor" type="range" min="0" max="10" step="1" value="3" data-param="minorMergers" data-cursor="pointer" />
               </div>
+
+              <div class="arepo-slider">
+                <div class="arepo-slider-head">
+                  <label for="arepo-nsnap">MPB Snapshots</label>
+                  <span data-val="numSnapshots">40</span>
+                </div>
+                <input id="arepo-nsnap" type="range" min="16" max="100" step="4" value="40" data-param="numSnapshots" data-cursor="pointer" />
+              </div>
+
+              <div class="arepo-slider">
+                <div class="arepo-slider-head">
+                  <label for="arepo-nbins">Voronoi Density Bins</label>
+                  <span data-val="numDensityBins">36</span>
+                </div>
+                <input id="arepo-nbins" type="range" min="16" max="80" step="4" value="36" data-param="numDensityBins" data-cursor="pointer" />
+              </div>
+            </div>
+
+            <div class="arepo-upstream-box">
+              <h4>Upstream illustris_python Runner</h4>
+              <div class="arepo-field">
+                <label for="arepo-upstream-basepath">IllustrisTNG Snapshot Base Path</label>
+                <input id="arepo-upstream-basepath" type="text" placeholder="/path/to/TNG50-1/output" data-role="upstream-basepath" />
+              </div>
+              <div class="arepo-upstream-row">
+                <div class="arepo-field">
+                  <label for="arepo-upstream-snap">Snap Num</label>
+                  <input id="arepo-upstream-snap" type="number" min="0" max="99" step="1" value="99" data-role="upstream-snapnum" />
+                </div>
+                <div class="arepo-field">
+                  <label for="arepo-upstream-subhalo">Subhalo ID (opt)</label>
+                  <input id="arepo-upstream-subhalo" type="number" min="0" step="1" placeholder="header" data-role="upstream-subhaloid" />
+                </div>
+              </div>
+              <button type="button" class="arepo-btn" data-action="run-upstream-illustris" data-cursor="pointer">Run Upstream illustris_python</button>
+              <div class="arepo-upstream-result" data-role="upstream-result" aria-live="polite"></div>
             </div>
           </aside>
 
@@ -520,13 +593,13 @@ export class ArepoSublinkToolkitModal {
             <div class="arepo-kpi-strip" data-role="kpi"></div>
 
             <div class="arepo-tablist" role="tablist" aria-label="AREPO and SubLink Diagnostic Views" data-role="main-tablist">
-              <button type="button" role="tab" id="arepo-tab-voronoi" aria-selected="true" tabindex="0" class="arepo-tab active" data-tab="voronoi">Voronoi Mesh &amp; CFL</button>
-              <button type="button" role="tab" id="arepo-tab-smbh" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="smbh">SMBH Feedback &amp; Quenching</button>
-              <button type="button" role="tab" id="arepo-tab-merger" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="merger">SubLink Tree &amp; Ex-Situ</button>
+              <button type="button" role="tab" id="arepo-tab-voronoi" aria-controls="arepo-plot-panel" aria-selected="true" tabindex="0" class="arepo-tab active" data-tab="voronoi" data-cursor="pointer">Voronoi Mesh &amp; CFL</button>
+              <button type="button" role="tab" id="arepo-tab-smbh" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="smbh" data-cursor="pointer">SMBH Feedback &amp; Quenching</button>
+              <button type="button" role="tab" id="arepo-tab-merger" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="merger" data-cursor="pointer">SubLink Tree &amp; Ex-Situ</button>
             </div>
 
-            <div class="arepo-plot-wrap" role="tabpanel" aria-labelledby="arepo-tab-voronoi" data-role="plot-panel">
-              <canvas class="arepo-canvas" aria-label="AREPO and SubLink Diagnostic Plot"></canvas>
+            <div class="arepo-plot-wrap" id="arepo-plot-panel" role="tabpanel" aria-labelledby="arepo-tab-voronoi" data-role="plot-panel">
+              <canvas role="img" class="arepo-canvas" data-cursor="crosshair" aria-label="AREPO and SubLink Diagnostic Plot"></canvas>
             </div>
 
             <div class="arepo-lower-grid">
@@ -552,22 +625,115 @@ export class ArepoSublinkToolkitModal {
                 <div class="arepo-export-head">
                   <h3>Reproducible Export</h3>
                   <div class="arepo-export-tabs" role="tablist" aria-label="Export Script Format" data-role="export-tablist">
-                    <button type="button" role="tab" aria-selected="true" tabindex="0" class="arepo-mini-tab active" data-export-tab="param">param_arepo.txt</button>
-                    <button type="button" role="tab" aria-selected="false" tabindex="-1" class="arepo-mini-tab" data-export-tab="sublink">run_sublink.py</button>
+                    <button type="button" role="tab" id="arepo-export-tab-param" aria-controls="arepo-export-panel" aria-selected="true" tabindex="0" class="arepo-mini-tab active" data-export-tab="param" data-cursor="pointer">param_arepo.txt</button>
+                    <button type="button" role="tab" id="arepo-export-tab-sublink" aria-controls="arepo-export-panel" aria-selected="false" tabindex="-1" class="arepo-mini-tab" data-export-tab="sublink" data-cursor="pointer">run_sublink.py</button>
                   </div>
                 </div>
-                <pre class="arepo-code-pre" data-role="code-preview"></pre>
+                <pre class="arepo-code-pre" id="arepo-export-panel" role="tabpanel" aria-labelledby="arepo-export-tab-param" data-role="code-preview"></pre>
               </section>
             </div>
           </main>
         </div>
 
         <footer class="arepo-footer">
-          <span data-role="engine-status">Checking local AREPO and illustris_python bridge...</span>
+          <span data-role="engine-status" role="status" aria-live="polite">Analytical Preview | Checking local AREPO and illustris_python bridge...</span>
           <span data-role="conservation-status">Exact mass and volume conservation verified</span>
         </footer>
       </div>
     `;
+
+    const card = this.el.querySelector<HTMLElement>('.arepo-card');
+    const bodyEl = this.el.querySelector<HTMLElement>('.arepo-body');
+    if (card && bodyEl) {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'arepo-sublink',
+        toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree',
+        upstreamLabel: 'AREPO / illustris_python',
+        envGroup: 'cgm',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          const dp = res.detected_params;
+          let changed = false;
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.params.zFinal = Math.max(0, Math.min(5, dp.redshift));
+            if (this.params.zStart < this.params.zFinal + 0.5) {
+              this.params.zStart = Math.min(10, this.params.zFinal + 0.5);
+            }
+            this.params.preset = null;
+            changed = true;
+          }
+          if (typeof dp.z_start === 'number' && Number.isFinite(dp.z_start)) {
+            this.params.zStart = Math.max(this.params.zFinal + 0.5, Math.min(10, dp.z_start));
+            this.params.preset = null;
+            changed = true;
+          }
+          if (typeof dp.courant_fac === 'number' && Number.isFinite(dp.courant_fac)) {
+            this.params.courantFac = Math.max(0.05, Math.min(0.8, dp.courant_fac));
+            this.params.preset = null;
+            changed = true;
+          }
+          if (
+            typeof dp.target_gas_mass_msun === 'number' &&
+            Number.isFinite(dp.target_gas_mass_msun) &&
+            dp.target_gas_mass_msun > 0
+          ) {
+            this.params.targetGasMassLog10 = Math.max(
+              3.5,
+              Math.min(7.5, Math.log10(dp.target_gas_mass_msun)),
+            );
+            this.params.preset = null;
+            changed = true;
+          }
+          if (typeof dp.chi_0 === 'number' && Number.isFinite(dp.chi_0) && dp.chi_0 > 0) {
+            this.params.chi0 = Math.max(0.0005, Math.min(0.02, dp.chi_0));
+            this.params.preset = null;
+            changed = true;
+          }
+          if (typeof dp.chi_beta === 'number' && Number.isFinite(dp.chi_beta) && dp.chi_beta > 0) {
+            this.params.chiBeta = Math.max(0.5, Math.min(3.5, dp.chi_beta));
+            this.params.preset = null;
+            changed = true;
+          }
+          if (
+            typeof dp.eps_kin_max === 'number' &&
+            Number.isFinite(dp.eps_kin_max) &&
+            dp.eps_kin_max > 0
+          ) {
+            this.params.epsKinMax = Math.max(0.05, Math.min(0.4, dp.eps_kin_max));
+            this.params.preset = null;
+            changed = true;
+          }
+          if (changed) {
+            this.syncControlsFromParams();
+            this.scheduleRun();
+          }
+        },
+        onEnvReady: () => {
+          void this.fetchStatus(true);
+        },
+        onExportHandoff: () => {
+          if (!this.lastResponse) return null;
+          return {
+            toolkit: 'arepo-sublink',
+            toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: 'cgm',
+            params: { ...this.params },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_sublink.py',
+            scriptContent: augmentScriptWithUpload(
+              this.lastResponse.run_sublink_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.lastResponse.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.opts.onNotify?.(title, subtitle),
+      });
+      card.insertBefore(this.realBridge.element, bodyEl);
+    }
+    this.renderColdSkeletons();
   }
 
   private bindEvents(): void {
@@ -581,8 +747,18 @@ export class ArepoSublinkToolkitModal {
         const action = btn.dataset.action;
         if (action === 'close') this.close();
         if (action === 'download-param') this.downloadTextFile('param_arepo.txt', this.lastResponse?.param_arepo_txt);
-        if (action === 'download-sublink') this.downloadTextFile('run_sublink.py', this.lastResponse?.run_sublink_py);
+        if (action === 'download-sublink') {
+          const script = this.lastResponse
+            ? augmentScriptWithUpload(
+                this.lastResponse.run_sublink_py,
+                this.realBridge?.getUpload() ?? null,
+                'python',
+              )
+            : undefined;
+          this.downloadTextFile('run_sublink.py', script);
+        }
         if (action === 'copy-bibtex') void this.copyBibtex();
+        if (action === 'run-upstream-illustris') void this.runUpstreamIllustris();
         return;
       }
 
@@ -619,6 +795,14 @@ export class ArepoSublinkToolkitModal {
           void this.runModel();
           return;
         }
+        if (key === 'runName') {
+          this.params.runName = input.value.trim() || 'AREPO_TNG_Run';
+          this.params.preset = null;
+          const presetSelect = this.el.querySelector<HTMLSelectElement>('[data-param="preset"]');
+          if (presetSelect) presetSelect.value = '';
+          this.scheduleRun();
+          return;
+        }
         const num = Number.parseFloat(input.value);
         if (!Number.isFinite(num)) return;
         // Clear preset to null whenever the user manually edits any numeric slider
@@ -626,6 +810,14 @@ export class ArepoSublinkToolkitModal {
         const presetSelect = this.el.querySelector<HTMLSelectElement>('[data-param="preset"]');
         if (presetSelect) presetSelect.value = '';
         (this.params as unknown as Record<string, number>)[key] = num;
+        if (key === 'zFinal' && this.params.zStart < this.params.zFinal + 0.5) {
+          this.params.zStart = Math.min(10, this.params.zFinal + 0.5);
+          const zStartInput = this.el.querySelector<HTMLInputElement>('[data-param="zStart"]');
+          if (zStartInput) zStartInput.value = String(this.params.zStart);
+        } else if (key === 'zStart' && this.params.zStart < this.params.zFinal + 0.5) {
+          this.params.zStart = Math.min(10, this.params.zFinal + 0.5);
+          input.value = String(this.params.zStart);
+        }
         this.updateSliderReadouts();
         this.scheduleRun();
       });
@@ -649,6 +841,8 @@ export class ArepoSublinkToolkitModal {
       this.el.querySelectorAll<HTMLButtonElement>('[data-role="export-tablist"] [role="tab"]'),
     );
     syncRovingTablistState(tabs, (t) => t.dataset.exportTab === tab);
+    const panel = this.el.querySelector<HTMLElement>('[data-role="code-preview"]');
+    panel?.setAttribute('aria-labelledby', `arepo-export-tab-${tab}`);
     this.renderExportPreview();
   }
 
@@ -656,7 +850,12 @@ export class ArepoSublinkToolkitModal {
     const presetSelect = this.el.querySelector<HTMLSelectElement>('[data-param="preset"]');
     if (presetSelect) presetSelect.value = this.params.preset ?? '';
 
+    const runNameInput = this.el.querySelector<HTMLInputElement>('[data-param="runName"]');
+    if (runNameInput) runNameInput.value = this.params.runName;
+
     const numericKeys: (keyof ArepoSublinkParams)[] = [
+      'zFinal',
+      'zStart',
       'log10M200',
       'log10Mstar',
       'log10Mbh',
@@ -665,8 +864,12 @@ export class ArepoSublinkToolkitModal {
       'meshReg',
       'log10FEdd',
       'epsKinMax',
+      'chi0',
+      'chiBeta',
       'majorMergers',
       'minorMergers',
+      'numSnapshots',
+      'numDensityBins',
     ];
     for (const key of numericKeys) {
       const el = this.el.querySelector<HTMLInputElement>(`[data-param="${key}"]`);
@@ -680,6 +883,8 @@ export class ArepoSublinkToolkitModal {
       const node = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (node) node.textContent = text;
     };
+    set('zFinal', fmtFixed(this.params.zFinal, 2));
+    set('zStart', fmtFixed(this.params.zStart, 2));
     set('log10M200', fmtFixed(this.params.log10M200, 2));
     set('log10Mstar', fmtFixed(this.params.log10Mstar, 2));
     set('log10Mbh', fmtFixed(this.params.log10Mbh, 2));
@@ -688,8 +893,12 @@ export class ArepoSublinkToolkitModal {
     set('meshReg', fmtFixed(this.params.meshReg, 2));
     set('log10FEdd', fmtFixed(this.params.log10FEdd, 2));
     set('epsKinMax', fmtFixed(this.params.epsKinMax, 2));
+    set('chi0', fmtFixed(this.params.chi0, 4));
+    set('chiBeta', fmtFixed(this.params.chiBeta, 2));
     set('majorMergers', String(Math.round(this.params.majorMergers)));
     set('minorMergers', String(Math.round(this.params.minorMergers)));
+    set('numSnapshots', String(Math.round(this.params.numSnapshots)));
+    set('numDensityBins', String(Math.round(this.params.numDensityBins)));
   }
 
   private scheduleRun(): void {
@@ -702,18 +911,28 @@ export class ArepoSublinkToolkitModal {
     }, 90);
   }
 
-  private async fetchStatus(): Promise<void> {
+  private async fetchStatus(refresh = false): Promise<void> {
     this.statusAbort?.abort();
     const ac = new AbortController();
     this.statusAbort = ac;
     try {
-      const res = await fetch(`${API_BASE}/api/toolkits/arepo-sublink/status`, {
+      const qs = refresh ? '?refresh=1' : '';
+      const res = await fetch(`${API_BASE}/api/toolkits/arepo-sublink/status${qs}`, {
         signal: ac.signal,
       });
       if (!res.ok) return;
       const data = (await res.json()) as ArepoSublinkExternalStatus;
       if (!this.openFlag || this.statusAbort !== ac) return;
+      this.lastStatus = data;
       const el = this.el.querySelector<HTMLElement>('[data-role="engine-status"]');
+      const anyUpstream = data.arepo_available || data.illustris_python_available;
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: 'AREPO / illustris_python',
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion: data.illustris_python_version ?? data.arepo_version,
+        envGroup: 'cgm',
+      });
       if (el) {
         const arepoTag = data.arepo_available
           ? `AREPO${data.arepo_version ? ` ${data.arepo_version}` : ''} detected`
@@ -721,10 +940,114 @@ export class ArepoSublinkToolkitModal {
         const pyTag = data.illustris_python_available
           ? `illustris_python${data.illustris_python_version ? ` ${data.illustris_python_version}` : ''} detected`
           : 'illustris_python offline';
-        el.textContent = `Native Rust | ${arepoTag} | ${pyTag}`;
+        el.textContent = `${prov.modeLabel} | ${arepoTag} | ${pyTag}`;
+      }
+      const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+      if (pillEl) {
+        pillEl.textContent = 'Analytical Preview';
+        pillEl.dataset.tooltip = prov.tooltip;
+      }
+      this.realBridge?.setProvenance({
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion: data.illustris_python_version ?? data.arepo_version,
+      });
+      void this.realBridge?.refreshEnvStatus();
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+    }
+  }
+
+  private async runUpstreamIllustris(): Promise<void> {
+    const baseInput = this.el.querySelector<HTMLInputElement>('[data-role="upstream-basepath"]');
+    const snapInput = this.el.querySelector<HTMLInputElement>('[data-role="upstream-snapnum"]');
+    const subhaloInput = this.el.querySelector<HTMLInputElement>('[data-role="upstream-subhaloid"]');
+    const resultEl = this.el.querySelector<HTMLElement>('[data-role="upstream-result"]');
+    const basePath = baseInput?.value.trim() ?? '';
+    if (!basePath) {
+      if (resultEl) resultEl.textContent = 'Enter a local IllustrisTNG basePath first.';
+      return;
+    }
+    const snapNum = Math.max(0, Math.min(99, Math.round(Number.parseInt(snapInput?.value ?? '99', 10) || 99)));
+    const subhaloRaw = subhaloInput?.value.trim() ?? '';
+    const hasSubhalo = subhaloRaw.length > 0 && Number.isFinite(Number(subhaloRaw));
+    const method = hasSubhalo ? 'loadSingle' : 'loadHeader';
+    const kwargs: Record<string, unknown> = hasSubhalo
+      ? { basePath, snapNum, subhaloID: Math.max(0, Math.round(Number(subhaloRaw))) }
+      : { basePath, snapNum };
+
+    this.upstreamAbort?.abort();
+    const ac = new AbortController();
+    this.upstreamAbort = ac;
+    if (resultEl) resultEl.textContent = `Running illustris_python.groupcat.${method}...`;
+
+    try {
+      const startRes = await fetch(`${API_BASE}/api/upstream/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          module: 'illustris_python.groupcat',
+          method,
+          kwargs,
+        }),
+        signal: ac.signal,
+      });
+      if (!startRes.ok) {
+        const errText = await startRes.text();
+        throw new Error(errText || `HTTP ${startRes.status}`);
+      }
+      const started = (await startRes.json()) as { job_id?: string; status?: string; result?: unknown; error?: string };
+      let finalPayload: { status?: string; result?: unknown; error?: string } = started;
+
+      if (started.job_id && started.status !== 'succeeded' && started.status !== 'failed') {
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          if (ac.signal.aborted || !this.openFlag) return;
+          const pollRes = await fetch(`${API_BASE}/api/upstream/jobs/${encodeURIComponent(started.job_id)}`, {
+            signal: ac.signal,
+          });
+          if (!pollRes.ok) break;
+          finalPayload = (await pollRes.json()) as { status?: string; result?: unknown; error?: string };
+          if (finalPayload.status === 'succeeded' || finalPayload.status === 'failed' || finalPayload.status === 'cancelled') {
+            break;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 150));
+        }
+      }
+
+      if (!this.openFlag || this.upstreamAbort !== ac) return;
+      if (finalPayload.status === 'succeeded') {
+        const ver = this.lastStatus?.illustris_python_version ?? null;
+        this.realBridge?.setProvenance({
+          upstreamExecuted: true,
+          upstreamDetected: true,
+          upstreamVersion: ver,
+        });
+        const statusEl = this.el.querySelector<HTMLElement>('[data-role="engine-status"]');
+        if (statusEl) {
+          statusEl.textContent = `Upstream | illustris_python${ver ? ` ${ver}` : ''} executed groupcat.${method}`;
+        }
+        const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+        if (pillEl) {
+          pillEl.textContent = `Real Upstream (illustris_python${ver ? ` ${ver}` : ''})`;
+        }
+        if (resultEl) {
+          const preview =
+            typeof finalPayload.result === 'string'
+              ? finalPayload.result
+              : JSON.stringify(finalPayload.result ?? {}, null, 2);
+          resultEl.textContent = preview.slice(0, 600);
+        }
+        this.opts.onNotify?.('Upstream illustris_python succeeded', `groupcat.${method} (snap ${snapNum})`);
+      } else {
+        const errMsg = finalPayload.error || `Upstream job ended with status ${finalPayload.status ?? 'unknown'}`;
+        if (resultEl) resultEl.textContent = errMsg;
+        this.opts.onNotify?.('Upstream illustris_python error', errMsg);
       }
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
+      const msg = (err as Error).message;
+      if (resultEl) resultEl.textContent = msg;
+      this.opts.onNotify?.('Upstream illustris_python error', msg);
     }
   }
 
@@ -751,8 +1074,11 @@ export class ArepoSublinkToolkitModal {
       f_edd_now: 10 ** this.params.log10FEdd,
       major_merger_count: Math.round(this.params.majorMergers),
       minor_merger_count: Math.round(this.params.minorMergers),
+      num_snapshots: Math.round(this.params.numSnapshots),
+      num_density_bins: Math.round(this.params.numDensityBins),
     };
 
+    this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/toolkits/arepo-sublink/run`, {
         method: 'POST',
@@ -767,6 +1093,41 @@ export class ArepoSublinkToolkitModal {
       const data = (await res.json()) as ArepoSublinkResponse;
       if (!this.openFlag || seq !== this.reqSeq) return;
       this.lastResponse = data;
+      const upstreamExecuted = Boolean(
+        data.upstream_executed || data.engine_mode === 'upstream',
+      );
+      const anyUpstream = Boolean(
+        upstreamExecuted ||
+          this.lastStatus?.arepo_available ||
+          this.lastStatus?.illustris_python_available,
+      );
+      const upstreamVersion =
+        data.upstream_version ??
+        this.lastStatus?.illustris_python_version ??
+        this.lastStatus?.arepo_version ??
+        null;
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: 'AREPO / illustris_python',
+        upstreamExecuted,
+        upstreamDetected: anyUpstream,
+        upstreamVersion,
+        envGroup: 'cgm',
+      });
+      const pillEl = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+      if (pillEl) {
+        if (upstreamExecuted) {
+          pillEl.textContent = 'Real Upstream';
+        } else {
+          pillEl.textContent = 'Analytical Preview';
+        }
+        pillEl.dataset.tooltip = prov.tooltip;
+      }
+      this.realBridge?.setProvenance({
+        upstreamExecuted,
+        upstreamDetected: anyUpstream,
+        upstreamVersion:
+          this.lastStatus?.illustris_python_version ?? this.lastStatus?.arepo_version ?? null,
+      });
       this.renderKpis(data);
       this.renderMergersTable(data);
       this.renderExportPreview();
@@ -774,9 +1135,53 @@ export class ArepoSublinkToolkitModal {
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       if (this.openFlag && seq === this.reqSeq) {
+        this.clearColdSkeletons();
         this.opts.onNotify?.('AREPO / SubLink solver error', (err as Error).message);
       }
+    } finally {
+      if (this.runAbort === ac) {
+        this.runAbort = null;
+      }
     }
+  }
+
+  private renderColdSkeletons(): void {
+    if (this.lastResponse) return;
+    const kpiEl = this.el.querySelector<HTMLElement>('[data-role="kpi"]');
+    if (kpiEl) {
+      kpiEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading AREPO Voronoi mesh and SubLink merger-tree telemetry',
+        cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+    }
+    const mergersBody = this.el.querySelector<HTMLElement>('[data-role="mergers-body"]');
+    if (mergersBody) {
+      mergersBody.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
+        label: 'Loading SubLink main-progenitor merger catalog',
+        cards: [
+          { titleWidth: 46, lineWidths: [82], compact: true },
+          { titleWidth: 38, lineWidths: [72], compact: true },
+        ],
+      })}</td></tr>`;
+    }
+    const codePre = this.el.querySelector<HTMLElement>('[data-role="code-preview"]');
+    if (codePre) {
+      codePre.innerHTML = renderSkeletonLines({
+        label: 'Generating AREPO and SubLink export scripts',
+        widths: [56, 86, 74, 62],
+        includeTitle: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (this.lastResponse) return;
+    const kpiEl = this.el.querySelector<HTMLElement>('[data-role="kpi"]');
+    if (kpiEl) kpiEl.innerHTML = '';
+    const mergersBody = this.el.querySelector<HTMLElement>('[data-role="mergers-body"]');
+    if (mergersBody) mergersBody.innerHTML = '';
+    const codePre = this.el.querySelector<HTMLElement>('[data-role="code-preview"]');
+    if (codePre) codePre.textContent = '';
   }
 
   private renderKpis(data: ArepoSublinkResponse): void {
@@ -875,7 +1280,7 @@ export class ArepoSublinkToolkitModal {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
 
-    const pad = { left: 58, right: 56, top: 28, bottom: 40 };
+    const pad = { left: 64, right: 66, top: 30, bottom: 44 };
     const pw = width - pad.left - pad.right;
     const ph = height - pad.top - pad.bottom;
 
@@ -889,6 +1294,16 @@ export class ArepoSublinkToolkitModal {
       ctx.stroke();
     }
 
+    // Plot frame axes (left, bottom, right)
+    ctx.strokeStyle = muted;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, pad.top);
+    ctx.lineTo(pad.left, pad.top + ph);
+    ctx.lineTo(pad.left + pw, pad.top + ph);
+    ctx.lineTo(pad.left + pw, pad.top);
+    ctx.stroke();
+
     if (this.activeTab === 'voronoi') {
       this.drawVoronoiPlot(ctx, this.lastResponse, pad, pw, ph, text, muted);
     } else if (this.activeTab === 'smbh') {
@@ -896,6 +1311,76 @@ export class ArepoSublinkToolkitModal {
     } else {
       this.drawMergerPlot(ctx, this.lastResponse, pad, pw, ph, text, muted);
     }
+  }
+
+  private drawAxisTicksAndLabels(
+    ctx: CanvasRenderingContext2D,
+    pad: { left: number; right: number; top: number; bottom: number },
+    pw: number,
+    ph: number,
+    opts: {
+      xTicks: Array<{ frac: number; label: string }>;
+      leftTicks: Array<{ frac: number; label: string }>;
+      rightTicks: Array<{ frac: number; label: string }>;
+      leftLabel: string;
+      rightLabel: string;
+      muted: string;
+      rightColor: string;
+    },
+  ): void {
+    ctx.save();
+    ctx.font = `10px ${UI_SANS}`;
+
+    // X-axis numeric ticks
+    ctx.fillStyle = opts.muted;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (const t of opts.xTicks) {
+      const px = pad.left + t.frac * pw;
+      ctx.fillText(t.label, px, pad.top + ph + 5);
+    }
+
+    // Left Y-axis numeric ticks
+    ctx.fillStyle = opts.muted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const t of opts.leftTicks) {
+      const py = pad.top + ph - t.frac * ph;
+      ctx.fillText(t.label, pad.left - 6, py);
+    }
+
+    // Right Y-axis numeric ticks
+    ctx.fillStyle = opts.rightColor;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (const t of opts.rightTicks) {
+      const py = pad.top + ph - t.frac * ph;
+      ctx.fillText(t.label, pad.left + pw + 6, py);
+    }
+
+    // Rotated left Y-axis label
+    ctx.save();
+    ctx.translate(14, pad.top + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, opts.leftLabel, 0, 0, {
+      color: opts.muted,
+      align: 'center',
+      baseline: 'middle',
+    });
+    ctx.restore();
+
+    // Rotated right Y-axis label
+    ctx.save();
+    ctx.translate(pad.left + pw + pad.right - 12, pad.top + ph * 0.5);
+    ctx.rotate(Math.PI / 2);
+    drawMathText(ctx, opts.rightLabel, 0, 0, {
+      color: opts.rightColor,
+      align: 'center',
+      baseline: 'middle',
+    });
+    ctx.restore();
+
+    ctx.restore();
   }
 
   private drawVoronoiPlot(
@@ -927,6 +1412,11 @@ export class ArepoSublinkToolkitModal {
     ctx.lineTo(sfX, pad.top + ph);
     ctx.stroke();
     ctx.setLineDash([]);
+    ctx.font = `10px ${UI_SANS}`;
+    drawMathText(ctx, 'n_{H,SF} = 0.106 cm^{-3}', Math.min(sfX + 4, pad.left + pw - 118), pad.top + 28, {
+      color: '#f59e0b',
+      align: 'left',
+    });
 
     // Mass fraction curve
     ctx.strokeStyle = '#38bdf8';
@@ -970,12 +1460,32 @@ export class ArepoSublinkToolkitModal {
     ctx.stroke();
     ctx.setLineDash([]);
 
+    const yTop = maxFrac * 1.12;
+    this.drawAxisTicksAndLabels(ctx, pad, pw, ph, {
+      xTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: (xMin + frac * (xMax - xMin)).toFixed(1),
+      })),
+      leftTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: (frac * yTop).toFixed(2),
+      })),
+      rightTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: (rMin + frac * (rMax - rMin)).toFixed(1),
+      })),
+      leftLabel: 'Mass / Volume Fraction',
+      rightLabel: 'log_{10}(R_{cell} / kpc)',
+      muted,
+      rightColor: '#34d399',
+    });
+
     ctx.fillStyle = text;
     ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText('AREPO Moving-Mesh Voronoi Distribution (Mass, Volume, Cell Radius)', pad.left, 16);
     ctx.fillStyle = muted;
     ctx.font = `10px ${UI_SANS}`;
-    drawMathText(ctx, 'log_{10}(n_{H} / cm^{-3})', pad.left + pw * 0.42, pad.top + ph + 30, {
+    drawMathText(ctx, 'log_{10}(n_{H} / cm^{-3})', pad.left + pw * 0.42, pad.top + ph + 34, {
       color: muted,
       align: 'left',
     });
@@ -1048,12 +1558,31 @@ export class ArepoSublinkToolkitModal {
     });
     ctx.stroke();
 
+    this.drawAxisTicksAndLabels(ctx, pad, pw, ph, {
+      xTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: (zMax - frac * (zMax - zMin)).toFixed(1),
+      })),
+      leftTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: (eMin + frac * (eMax - eMin)).toFixed(1),
+      })),
+      rightTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: frac.toFixed(2),
+      })),
+      leftLabel: 'log_{10}(E / erg)',
+      rightLabel: 'Gas Fraction f_{gas}',
+      muted,
+      rightColor: '#22d3ee',
+    });
+
     ctx.fillStyle = text;
     ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText('TNG SMBH Cumulative Energy Balance & Gas-Depletion Track', pad.left, 16);
     ctx.fillStyle = muted;
     ctx.font = `10px ${UI_SANS}`;
-    ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
+    ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 34);
     this.drawWrappedLegend(
       ctx,
       [
@@ -1134,12 +1663,31 @@ export class ArepoSublinkToolkitModal {
       ctx.fill();
     }
 
+    this.drawAxisTicksAndLabels(ctx, pad, pw, ph, {
+      xTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: (zMax - frac * (zMax - zMin)).toFixed(1),
+      })),
+      leftTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: (mMin + frac * (mMax - mMin)).toFixed(1),
+      })),
+      rightTicks: [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
+        frac,
+        label: frac.toFixed(2),
+      })),
+      leftLabel: 'log_{10}(M / M_{sun})',
+      rightLabel: 'Ex-Situ Fraction f_{exsitu}',
+      muted,
+      rightColor: '#f472b6',
+    });
+
     ctx.fillStyle = text;
     ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText('SubLink Main-Progenitor Branch & Ex-Situ Assembly', pad.left, 16);
     ctx.fillStyle = muted;
     ctx.font = `10px ${UI_SANS}`;
-    ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
+    ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 34);
     this.drawWrappedLegend(
       ctx,
       [

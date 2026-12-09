@@ -1,19 +1,40 @@
 import '../styles/fits-workspace-tactile.css';
+import { sanitizeErrorMessage } from './ErrorBoundary';
 import { hashSeed } from '../utils/sharedHelpers';
 import {
   API_BASE,
   fetchHostedCatalog,
+  fetchLocalPackfileVolumeCube,
   fetchVolumeCube,
   hostedEntryInclinationDeg,
   hostedSelectionRay,
+  isPreferLocalOfflinePacksEnabled,
   selectHostedSightlineEntry,
   formatPhysicalLength,
   getCanonicalUnit,
   getPhysicalRayBounds,
+  inFlightTracker,
   unitToKpcFactor,
 } from '../api/client';
 import type { HostedSightlineEntry } from '../api/client';
-import { lut } from '../engine/colormaps';
+import {
+  lockGlobalCursor,
+  resolve2DMapCursor,
+  setElementCursor,
+  type CursorToken,
+} from '../lib/cursorState';
+import { customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
+import {
+  COLORMAP_2D_CATEGORIES,
+  clampVminVmax,
+  colormap2DCssGradient,
+  computeDataRange,
+  computePercentileRange,
+  computeSymmetricMaxRange,
+  getColormap2DLut,
+  isColormap2DId,
+  type Colormap2DId,
+} from '../lib/colormaps2d';
 import {
   decompressGzipBuffer,
   isGzipBuffer,
@@ -25,8 +46,10 @@ import {
 } from '../lib/fileDropRouter';
 import {
   buildLive2DMapRequest,
+  formatIon2DProvenanceTag,
   formatMapUnitUnicode,
   getVolume2DUnit,
+  isIon2DField,
   isMap2DAxisId,
   isMap2DFieldId,
   Live2DSyncController,
@@ -42,7 +65,10 @@ import {
 } from '../lib/fitsWorkspaceSync';
 import {
   clampSliceIndex,
+  computeNestedVolumeSlice2D,
+  computeVolumePvSlice,
   computeVolumeSlice2D,
+  computeVolumeVelSigma2D,
   formatVolume2DProvenance,
   type Volume2DDisplayMode,
   type Volume2DResult,
@@ -50,20 +76,39 @@ import {
 import {
   cancelVolume2DProjection,
   disposeVolume2DProjection,
+  projectNestedVolume2DOffThread,
   projectVolume2DOffThread,
 } from '../workers/volume2dProjectionClient';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
+import { gateControl } from '../lib/controlGate';
+import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
+import { FIELDS } from '../data/catalog';
+import {
+  axisPlaneLabel,
+  effectiveMaps2DMode,
+  map2DFieldReason,
+  maps2DControlRules,
+  rayLabels,
+  type ControlRules,
+} from '../lib/mapSpectraRules';
 import {
   fetchHostedGasCube,
   formatHostedImpactKpc,
+  hasHostedManifestFields,
   hasHostedVizPack,
+  hostedAxisVelocityFields,
   hostedCubeFrame,
+  hostedCubeLevelKey,
+  listHostedGasLevels,
+  peekHostedManifestHasFields,
   projectHostedRayTo2D,
+  selectHostedLevelForViewport,
+  type HostedGasLevelInfo,
 } from '../lib/hostedVizCube';
 import { store } from '../state/store';
 import type { CosmicObject, FieldId, VolumeCube } from '../types';
-import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
-import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+import { getCappedDpr, isValidImageDataDimensions } from '../utils/canvasHiDpi';
+import { drawMathText, escapeHtml, formatSciUnicode, measureMathText } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
   renderControlGlassIcon,
@@ -77,7 +122,7 @@ import {
   prepareStretchContext,
   type StretchContext,
 } from './Observatory2DInspector';
-import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
+import { BINARY_ACCEPT, isNumericArray, readPayload } from '../api/binaryPayload';
 
 function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
   if (axis === 'xz') return 'map-axis-xz';
@@ -90,6 +135,9 @@ export interface FitsWorkspaceStatusSnapshot {
   fieldLabel: string;
   liveSync: boolean;
   pvSlitActive: boolean;
+  /** Reasons from the 2D Maps rule table (null when the control applies). */
+  pvReason?: string | null;
+  exportReason?: string | null;
 }
 
 export interface FitsCanvasRect {
@@ -128,10 +176,10 @@ export function computeFitsCanvasHudLayout(
   const safeW = Math.max(200, Math.floor(cssW));
   const safeH = Math.max(180, Math.floor(cssH));
   const compact = safeW < 680 || safeH < 360;
-  const padL = compact ? 12 : 18;
-  const padR = compact ? 82 : 102;
-  const padT = compact ? 28 : 30;
-  const padB = compact ? 12 : 16;
+  const padL = compact ? 8 : 12;
+  const padR = compact ? 78 : 96;
+  const padT = compact ? 26 : 28;
+  const padB = compact ? 8 : 10;
 
   const availW = Math.max(48, safeW - padL - padR);
   const availH = Math.max(48, safeH - padT - padB);
@@ -146,7 +194,10 @@ export function computeFitsCanvasHudLayout(
 
   const mapW = Math.max(1, Math.min(availW, Math.round(rw)));
   const mapH = Math.max(1, Math.min(availH, Math.round(rh)));
-  const mapX = Math.max(padL, Math.floor(padL + (availW - mapW) * 0.5));
+  // Center the (map + right colorbar gutter) composite symmetrically across the stage width
+  const compositeW = mapW + padR;
+  const idealMapX = Math.floor((safeW - compositeW) * 0.5);
+  const mapX = Math.max(padL, Math.min(safeW - padR - mapW, idealMapX));
   const mapY = Math.max(padT, Math.floor(padT + (availH - mapH) * 0.5));
   const mapRect: FitsCanvasRect = { x: mapX, y: mapY, w: mapW, h: mapH };
 
@@ -164,7 +215,7 @@ export function computeFitsCanvasHudLayout(
     h: provH,
   };
 
-  const cbGap = compact ? 10 : 14;
+  const cbGap = compact ? 10 : 12;
   const cbW = compact ? 10 : 12;
   const cbX = mapX + mapW + cbGap;
   const colorbarBarRect: FitsCanvasRect = { x: cbX, y: mapY, w: cbW, h: mapH };
@@ -196,6 +247,143 @@ export function computeFitsCanvasHudLayout(
   };
 }
 
+export interface Map2DViewport {
+  /** Zoom factor >= 1.0 (1.0 = full map fits in mapRect). */
+  zoom: number;
+  /** Pan center in normalized map coordinates [0, 1] (0.5, 0.5 = map center). */
+  centerX: number;
+  centerY: number;
+}
+
+export const DEFAULT_MAP_2D_VIEWPORT: Readonly<Map2DViewport> = Object.freeze({
+  zoom: 1,
+  centerX: 0.5,
+  centerY: 0.5,
+});
+
+export function clampMap2DViewport(vp: Map2DViewport, maxZoom = 512): Map2DViewport {
+  const safeMax = Number.isFinite(maxZoom) && maxZoom >= 1 ? maxZoom : 512;
+  const zoom = Number.isFinite(vp.zoom) ? Math.max(1, Math.min(safeMax, vp.zoom)) : 1;
+  const halfSpan = 0.5 / zoom;
+  const rawCx = Number.isFinite(vp.centerX) ? vp.centerX : 0.5;
+  const rawCy = Number.isFinite(vp.centerY) ? vp.centerY : 0.5;
+  const centerX = Math.max(halfSpan, Math.min(1 - halfSpan, rawCx));
+  const centerY = Math.max(halfSpan, Math.min(1 - halfSpan, rawCy));
+  return { zoom, centerX, centerY };
+}
+
+/**
+ * Compute the zoomed & panned destination rect for the full base map given the
+ * fixed viewport clip rect `mapRect`.
+ */
+export function computeViewMapRect(
+  mapRect: FitsCanvasRect,
+  vp?: Map2DViewport | null,
+): FitsCanvasRect {
+  const zoom = vp && Number.isFinite(vp.zoom) && vp.zoom > 1 ? vp.zoom : 1;
+  if (zoom <= 1.0001) return { ...mapRect };
+  const w = mapRect.w * zoom;
+  const h = mapRect.h * zoom;
+  const x = mapRect.x + mapRect.w * 0.5 - vp!.centerX * w;
+  const y = mapRect.y + mapRect.h * 0.5 - vp!.centerY * h;
+  return { x, y, w, h };
+}
+
+/**
+ * Zoom `vp` by `factor` anchored at canvas CSS pixel `(cursorX, cursorY)` so the map point
+ * under the cursor remains stationary.
+ */
+export function zoomMap2DViewportAt(
+  vp: Map2DViewport,
+  mapRect: FitsCanvasRect,
+  cursorX: number,
+  cursorY: number,
+  factor: number,
+  maxZoom = 512,
+): Map2DViewport {
+  if (!Number.isFinite(factor) || factor <= 0 || mapRect.w <= 0 || mapRect.h <= 0) {
+    return clampMap2DViewport(vp, maxZoom);
+  }
+  const cur = clampMap2DViewport(vp, maxZoom);
+  const view = computeViewMapRect(mapRect, cur);
+  const nx = (cursorX - view.x) / Math.max(1e-9, view.w);
+  const ny = (cursorY - view.y) / Math.max(1e-9, view.h);
+  const nextZoom = Math.max(1, Math.min(Math.max(1, maxZoom), cur.zoom * factor));
+  const nextW = mapRect.w * nextZoom;
+  const nextH = mapRect.h * nextZoom;
+  const nextCenterX = nx + (mapRect.x + mapRect.w * 0.5 - cursorX) / nextW;
+  const nextCenterY = ny + (mapRect.y + mapRect.h * 0.5 - cursorY) / nextH;
+  return clampMap2DViewport({ zoom: nextZoom, centerX: nextCenterX, centerY: nextCenterY }, maxZoom);
+}
+
+/** Pan `vp` by `(dxPx, dyPx)` canvas CSS pixels (dragging right moves the image right -> centerX decreases). */
+export function panMap2DViewportBy(
+  vp: Map2DViewport,
+  mapRect: FitsCanvasRect,
+  dxPx: number,
+  dyPx: number,
+  maxZoom = 512,
+): Map2DViewport {
+  const cur = clampMap2DViewport(vp, maxZoom);
+  if (cur.zoom <= 1.0001 || mapRect.w <= 0 || mapRect.h <= 0) return cur;
+  const viewW = mapRect.w * cur.zoom;
+  const viewH = mapRect.h * cur.zoom;
+  return clampMap2DViewport(
+    {
+      zoom: cur.zoom,
+      centerX: cur.centerX - dxPx / viewW,
+      centerY: cur.centerY - dyPx / viewH,
+    },
+    maxZoom,
+  );
+}
+
+/**
+ * Compute the destination rect of a centered nested level `Lk` (half-extent `fineHalfKpc`)
+ * inside the base `L0` map's `viewMapRect` (half-extent `coarseHalfKpc`).
+ */
+export function computeFootprintRect(
+  viewMapRect: FitsCanvasRect,
+  fineHalfKpc: number,
+  coarseHalfKpc: number,
+): FitsCanvasRect {
+  const ratio =
+    Number.isFinite(fineHalfKpc) && Number.isFinite(coarseHalfKpc) && coarseHalfKpc > 0
+      ? Math.max(0, Math.min(1, fineHalfKpc / coarseHalfKpc))
+      : 1;
+  const w = viewMapRect.w * ratio;
+  const h = viewMapRect.h * ratio;
+  return {
+    x: viewMapRect.x + (viewMapRect.w - w) * 0.5,
+    y: viewMapRect.y + (viewMapRect.h - h) * 0.5,
+    w,
+    h,
+  };
+}
+
+/**
+ * Draw `img` nominally mapped to `destRect`, cropped cleanly to `clipRect` via 9-arg `drawImage`
+ * so deep zoom (e.g. 300x for L4) never passes huge off-screen coordinates to the canvas backend.
+ */
+export function drawImageCroppedToRect(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLCanvasElement,
+  destRect: FitsCanvasRect,
+  clipRect: FitsCanvasRect,
+): void {
+  if (destRect.w <= 0 || destRect.h <= 0 || img.width <= 0 || img.height <= 0) return;
+  const ix0 = Math.max(clipRect.x, destRect.x);
+  const iy0 = Math.max(clipRect.y, destRect.y);
+  const ix1 = Math.min(clipRect.x + clipRect.w, destRect.x + destRect.w);
+  const iy1 = Math.min(clipRect.y + clipRect.h, destRect.y + destRect.h);
+  if (ix1 <= ix0 || iy1 <= iy0) return;
+  const sx = ((ix0 - destRect.x) / destRect.w) * img.width;
+  const sy = ((iy0 - destRect.y) / destRect.h) * img.height;
+  const sw = ((ix1 - ix0) / destRect.w) * img.width;
+  const sh = ((iy1 - iy0) / destRect.h) * img.height;
+  ctx.drawImage(img, sx, sy, sw, sh, ix0, iy0, ix1 - ix0, iy1 - iy0);
+}
+
 /**
  * Evaluate the normalized LUT lookup coordinate for a linear colorbar position
  * `frac` in [0, 1] spanning `[vLo, vHi]` under the active stretch context.
@@ -212,6 +400,30 @@ export function sampleColorbarStretchFraction(
   }
   const val = vLo + clampedFrac * (vHi - vLo);
   return Math.max(0, Math.min(1, evalStretchValue(stretchCtx, val)));
+}
+
+/** Paint a vertical colorbar ramp consistent with `evalStretchValue` and `sampleColorbarStretchFraction`. */
+export function paintStretchColorbarRamp(
+  ctx: CanvasRenderingContext2D,
+  cbX: number,
+  cbY: number,
+  cbW: number,
+  cbH: number,
+  cmapName: string,
+  vLo: number,
+  vHi: number,
+  stretchCtx: StretchContext | null,
+  inverted = false,
+): void {
+  const table = getColormap2DLut(cmapName, inverted);
+  const denom = Math.max(1, cbH - 1);
+  for (let i = 0; i < cbH; i++) {
+    const frac = 1 - i / denom;
+    const u = sampleColorbarStretchFraction(stretchCtx, vLo, vHi, frac);
+    const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+    ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
+    ctx.fillRect(cbX, cbY + i, cbW, 1);
+  }
 }
 
 /**
@@ -292,7 +504,10 @@ interface BackendFieldMapResponse {
   half_extent_kpc?: number;
   p5?: number;
   p99?: number;
-  values: Array<number | null>;
+  values: ArrayLike<number | null>;
+  model?: string;
+  model_label?: string;
+  hi_source?: string;
 }
 
 let fitsWorkspaceStylesInjected = false;
@@ -306,6 +521,8 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-workspace {
       display: none;
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-width: 0;
       min-height: 0;
       flex-direction: column;
@@ -440,6 +657,16 @@ function ensureFitsWorkspaceStyles(): void {
     [data-theme='light'] .cgs-fits-sync-pill.is-synced .cgs-fits-sync-dot {
       background: #126e34;
     }
+    .cgs-fits-sync-pill.is-partial {
+      border-color: rgba(245, 158, 11, 0.5);
+      background: rgba(245, 158, 11, 0.12);
+    }
+    .cgs-fits-sync-pill.is-partial .cgs-fits-sync-dot {
+      background: #f59e0b;
+    }
+    [data-theme='light'] .cgs-fits-sync-pill.is-partial .cgs-fits-sync-dot {
+      background: #b45309;
+    }
     .cgs-fits-sync-pill.is-loading .cgs-fits-sync-dot {
       background: #38bdf8;
     }
@@ -483,7 +710,7 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-slice-slider {
       width: 78px;
-      height: 4px;
+      height: 24px;
       accent-color: var(--accent, #38bdf8);
       cursor: pointer;
     }
@@ -501,6 +728,8 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-body {
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-height: 0;
       min-width: 0;
       display: flex;
@@ -512,7 +741,7 @@ function ensureFitsWorkspaceStyles(): void {
       flex-shrink: 0;
       height: clamp(148px, 24vh, 220px);
       min-height: 140px;
-      margin: 0 10px 8px;
+      margin: 0 6px 6px;
     }
     .cgs-fits-body > .obs2d-pv-panel.visible {
       height: 168px;
@@ -532,10 +761,12 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-body > .obs2d-drawer {
       flex-shrink: 0;
-      margin: 0 10px 10px;
+      margin: 0 6px 6px;
     }
     .cgs-fits-canvas-stage {
       flex: 1 1 auto;
+      width: 100%;
+      max-width: none;
       min-width: 0;
       min-height: 0;
       position: relative;
@@ -543,7 +774,7 @@ function ensureFitsWorkspaceStyles(): void {
       align-items: center;
       justify-content: center;
       background: var(--bg-canvas);
-      padding: 8px 10px;
+      padding: 4px 6px;
       overflow: hidden;
     }
     .cgs-fits-canvas {
@@ -554,13 +785,311 @@ function ensureFitsWorkspaceStyles(): void {
       border: 1px solid var(--border-hairline);
       background: var(--canvas-bg, #171717);
       box-shadow: none;
+      touch-action: none;
     }
     [data-theme='light'] .cgs-fits-canvas {
       background: var(--canvas-bg, #f4f4f4);
     }
     .cgs-fits-workspace.is-loading .cgs-fits-canvas {
-      opacity: 0.72;
+      opacity: 0.88;
+      pointer-events: auto;
       transition: opacity 140ms ease;
+    }
+    .cgs-fits-cmap-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-surface, #212121);
+      flex-shrink: 0;
+      max-width: 100%;
+      box-sizing: border-box;
+      font-family: var(--font-sans);
+    }
+    [data-theme='light'] .cgs-fits-cmap-bar {
+      background: var(--bg-surface, #ffffff);
+      border-bottom-color: var(--border-subtle);
+    }
+    .obs2d-more-menu .cgs-fits-cmap-bar,
+    [data-theme='light'] .obs2d-more-menu .cgs-fits-cmap-bar {
+      padding: 6px 0 0;
+      border-bottom: none;
+      border-top: 1px solid var(--border-subtle);
+      background: transparent;
+    }
+    .cgs-fits-cmap-group {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      min-width: 0;
+    }
+    .cgs-fits-cmap-picker {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .cgs-fits-cmap-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 26px;
+      min-width: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail, #171717);
+      color: var(--text-primary);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 110ms ease, border-color 110ms ease;
+    }
+    [data-theme='light'] .cgs-fits-cmap-trigger {
+      background: var(--bg-card, #f4f4f4);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.14));
+      color: var(--text-primary);
+    }
+    .cgs-fits-cmap-trigger:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong, rgba(255, 255, 255, 0.28));
+    }
+    .cgs-fits-cmap-swatch {
+      display: inline-block;
+      width: 44px;
+      height: 11px;
+      border-radius: 3px;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      flex-shrink: 0;
+    }
+    .cgs-fits-cmap-name {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+    }
+    .cgs-fits-cmap-caret {
+      font-size: 9px;
+      color: var(--text-secondary);
+      margin-left: 1px;
+    }
+    .cgs-fits-cmap-popover {
+      position: absolute;
+      top: calc(100% + 4px);
+      left: 0;
+      z-index: 60;
+      min-width: 236px;
+      max-width: min(320px, calc(100vw - 24px));
+      max-height: 320px;
+      overflow-y: auto;
+      padding: 6px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface, #1d1d1f);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    }
+    [data-theme='light'] .cgs-fits-cmap-popover {
+      background: var(--bg-surface, #ffffff);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.14));
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+    }
+    .cgs-fits-cmap-popover[hidden] {
+      display: none;
+    }
+    .cgs-fits-cmap-cat {
+      margin-bottom: 6px;
+    }
+    .cgs-fits-cmap-cat:last-child {
+      margin-bottom: 0;
+    }
+    .cgs-fits-cmap-cat-label {
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      padding: 2px 6px 4px;
+    }
+    .cgs-fits-cmap-opt {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      min-height: 26px;
+      padding: 3px 6px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 11px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 100ms ease, border-color 100ms ease;
+    }
+    .cgs-fits-cmap-opt:hover {
+      background: var(--bg-hover);
+    }
+    .cgs-fits-cmap-opt[aria-selected='true'] {
+      background: var(--bg-active, rgba(56, 189, 248, 0.14));
+      border-color: var(--accent-blue, #38bdf8);
+    }
+    .cgs-fits-cmap-opt .cgs-fits-cmap-swatch {
+      width: 64px;
+      height: 12px;
+    }
+    .cgs-fits-cmap-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 26px;
+      min-width: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail, #171717);
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+    }
+    [data-theme='light'] .cgs-fits-cmap-btn {
+      background: var(--bg-card, #f4f4f4);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.14));
+      color: var(--text-secondary);
+    }
+    .cgs-fits-cmap-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+    .cgs-fits-cmap-btn[aria-pressed='true'] {
+      color: var(--text-primary);
+      background: var(--bg-active, rgba(56, 189, 248, 0.16));
+      border-color: var(--accent-blue, #38bdf8);
+    }
+    .cgs-fits-scale-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .cgs-fits-scale-lbl {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .cgs-fits-num {
+      width: 72px;
+      min-height: 24px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail, #171717);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      box-sizing: border-box;
+    }
+    [data-theme='light'] .cgs-fits-num {
+      background: var(--bg-card, #f4f4f4);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.16));
+      color: var(--text-primary);
+    }
+    .cgs-fits-range {
+      width: 68px;
+      min-height: 24px;
+      accent-color: var(--accent-blue, #38bdf8);
+      cursor: pointer;
+    }
+    .cgs-fits-cmap-trigger:focus-visible,
+    .cgs-fits-cmap-opt:focus-visible,
+    .cgs-fits-cmap-btn:focus-visible,
+    .cgs-fits-num:focus-visible,
+    .cgs-fits-range:focus-visible {
+      outline: 2px solid var(--accent-blue, #38bdf8);
+      outline-offset: 1px;
+    }
+    .cgs-fits-empty-state {
+      position: absolute;
+      inset: 16px;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 20px;
+      text-align: center;
+      pointer-events: auto;
+    }
+    .cgs-fits-empty-state[hidden] {
+      display: none !important;
+    }
+    .cgs-fits-empty-card {
+      max-width: 440px;
+      padding: 18px 20px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.28));
+      background: var(--bg-surface, #171a21);
+      color: var(--text-primary, #f3f4f6);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    }
+    .cgs-fits-empty-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary, #f3f4f6);
+    }
+    .cgs-fits-empty-desc {
+      margin: 0;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--text-secondary, #cbd5e1);
+    }
+    .cgs-fits-empty-actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .cgs-fits-empty-btn {
+      min-height: 28px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.35));
+      background: var(--bg-surface-2, #1f2430);
+      color: var(--text-primary, #f3f4f6);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .cgs-fits-empty-btn:hover {
+      background: var(--bg-hover, #2a3140);
+    }
+    .cgs-fits-empty-btn.is-primary {
+      background: #1d5fa3;
+      border-color: #1d5fa3;
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .cgs-fits-empty-btn.is-primary:hover {
+      background: #174d85;
+    }
+    .cgs-fits-empty-btn:focus-visible {
+      outline: 2px solid var(--accent, #38bdf8);
+      outline-offset: 2px;
     }
     @media (max-width: 1320px) {
       .cgs-fits-header {
@@ -575,10 +1104,10 @@ function ensureFitsWorkspaceStyles(): void {
         font-size: 11px;
       }
       .cgs-fits-canvas-stage {
-        padding: 6px 8px;
+        padding: 4px 6px;
       }
       .cgs-fits-body > .obs2d-drawer {
-        margin: 0 8px 8px;
+        margin: 0 6px 6px;
       }
     }
     @media (max-width: 960px) {
@@ -592,12 +1121,101 @@ function ensureFitsWorkspaceStyles(): void {
       .cgs-fits-select,
       .cgs-fits-btn,
       .cgs-fits-sync-pill {
-        height: 23px;
+        height: 24px;
         padding: 0 6px;
         font-size: 10.5px;
       }
       .cgs-fits-canvas-stage {
+        padding: 4px 4px;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        margin: 0 4px 4px;
+      }
+      .cgs-fits-cmap-bar {
+        padding: 4px 8px;
+        gap: 4px 6px;
+      }
+      .cgs-fits-cmap-trigger,
+      .cgs-fits-cmap-btn {
+        min-height: 24px;
+        padding: 0 6px;
+        font-size: 10px;
+      }
+      .cgs-fits-num {
+        width: 62px;
+      }
+      .cgs-fits-range {
+        width: 54px;
+      }
+    }
+    /* Desktop (>= 1024px): dock inspector & PV panel in a collapsible right rail so the
+       2D map canvas claims full vertical height and eliminates wasted left/right whitespace. */
+    @media (min-width: 1024px) {
+      .cgs-fits-body {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) clamp(280px, 24vw, 380px);
+        grid-template-rows: minmax(0, 1fr) auto;
+        gap: 0;
+      }
+      .cgs-fits-body.is-rail-collapsed,
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed):not(:has(> .obs2d-pv-panel.visible)) {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .cgs-fits-body > .cgs-fits-canvas-stage {
+        grid-column: 1;
+        grid-row: 1 / -1;
         padding: 4px 6px;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        grid-column: 2;
+        grid-row: 1;
+        display: flex;
+        flex-direction: column;
+        height: auto;
+        min-height: 0;
+        margin: 0;
+        padding: 6px 8px;
+        gap: 8px;
+        border-top: none;
+        border-left: 1px solid var(--border-subtle);
+        overflow-y: auto;
+        overflow-x: hidden;
+      }
+      .cgs-fits-body > .obs2d-drawer.collapsed {
+        display: none;
+      }
+      .cgs-fits-body > .obs2d-drawer > .obs2d-card {
+        flex: 1 1 0;
+        min-height: 176px;
+      }
+      .cgs-fits-body > .obs2d-drawer .obs2d-profiler-body {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+        padding: 6px;
+      }
+      .cgs-fits-body > .obs2d-drawer .obs2d-stats-body {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(76px, 1fr);
+        gap: 6px;
+        padding: 6px;
+      }
+      .cgs-fits-body > .obs2d-pv-panel.visible {
+        grid-column: 2;
+        grid-row: 2;
+        height: clamp(168px, 30vh, 260px);
+        min-height: 136px;
+        margin: 0;
+        border-radius: 0;
+        border: none;
+        border-top: 1px solid var(--border-subtle);
+        border-left: 1px solid var(--border-subtle);
+      }
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed) > .obs2d-pv-panel.visible {
+        grid-row: 1 / -1;
+        height: auto;
+        min-height: 0;
+        border-top: none;
       }
     }
   
@@ -605,6 +1223,9 @@ function ensureFitsWorkspaceStyles(): void {
       .cgs-fits-select,
       .cgs-fits-btn,
       .cgs-fits-sync-pill,
+      .cgs-fits-cmap-trigger,
+      .cgs-fits-cmap-opt,
+      .cgs-fits-cmap-btn,
       .cgs-fits-workspace.is-loading .cgs-fits-canvas {
         animation: none !important;
         transition: none !important;
@@ -736,9 +1357,11 @@ export class FitsWorkspace {
   private loadedFits: ParsedSimpleFits2D | null = null;
   private currentMap: Map2DDescriptor | null = null;
   private referenceMap: Map2DDescriptor | null = null;
-  private fallbackBlinkRefMap: { key: string; map: Map2DDescriptor } | null = null;
+  private currentMapReal = false;
   private blinkFrameIdx = 0;
   private inspector: Observatory2DInspector;
+  private bodyEl!: HTMLElement;
+  private canvasStageEl!: HTMLElement;
   private canvasEl!: HTMLCanvasElement;
   private titleEl!: HTMLElement;
   private metaEl!: HTMLElement;
@@ -752,11 +1375,33 @@ export class FitsWorkspace {
   private sliceOffsetLabelEl!: HTMLElement;
   private sliceOffsetSliderEl!: HTMLInputElement;
   private fileInputEl!: HTMLInputElement;
+  private cmapBarEl!: HTMLElement;
+  private cmapTriggerEl!: HTMLButtonElement;
+  private cmapTriggerSwatchEl!: HTMLElement;
+  private cmapTriggerLabelEl!: HTMLElement;
+  private cmapPopoverEl!: HTMLElement;
+  private cmapInvertBtnEl!: HTMLButtonElement;
+  private vminInputEl!: HTMLInputElement;
+  private vminSliderEl!: HTMLInputElement;
+  private vmaxInputEl!: HTMLInputElement;
+  private vmaxSliderEl!: HTMLInputElement;
+  private customColormap: Colormap2DId | null = null;
+  private cmapInverted = false;
+  private customLimits: [number, number] | null = null;
+  private sliderBounds: [number, number] = [0, 1];
+  private cmapPopoverOpen = false;
+  private lastSyncedCmapKey = '';
+  private detachCmapDocListeners: (() => void) | null = null;
+  private emptyStateEl!: HTMLElement;
+  private emptyTitleEl!: HTMLElement;
+  private emptyDescEl!: HTMLElement;
+  private emptySwitchNhBtn!: HTMLButtonElement;
   private ytMode: Volume2DDisplayMode = 'column';
   private ytModePinnedByUser = false;
   private sliceOffsetFrac = 0.5;
   private activeVolumeCube: VolumeCube | null = null;
   private activeWeightCube: VolumeCube | null = null;
+  private activeSigmaCube: VolumeCube | null = null;
   private activeVolumeMeta: {
     objId: string;
     field: Map2DFieldId;
@@ -769,9 +1414,11 @@ export class FitsWorkspace {
   /** Shown instead of a map when the selected object has no map for this field. */
   private noMapText: string | null = null;
   private detachCanvas: (() => void) | null = null;
+  private detachViewport: (() => void) | null = null;
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
   private fetchAbort: AbortController | null = null;
+  private levelsAbort: AbortController | null = null;
   private fetchGen = 0;
   /** Bumped by every volume-cube map request; a projection result is applied only if it is still the latest. */
   private projGen = 0;
@@ -779,10 +1426,40 @@ export class FitsWorkspace {
   private projInFlight = 0;
   private fetching = false;
   private loading = false;
+  private inFlightDone: (() => void) | null = null;
+  private loadingHairlineEl: HTMLElement | null = null;
+  private computingPillEl: HTMLElement | null = null;
   private needsRefresh = true;
   private rafId: number | null = null;
+  private redrawRafId: number | null = null;
   private destroyed = false;
   private ds9LoadGen = 0;
+  private viewport: Map2DViewport = { ...DEFAULT_MAP_2D_VIEWPORT };
+  private hostedLevels: { objId: string; field: Map2DFieldId; levels: HostedGasLevelInfo[] } | null = null;
+  private fineOverlay: {
+    objId: string;
+    field: Map2DFieldId;
+    axis: Map2DAxisId;
+    mode: Volume2DDisplayMode;
+    sliceIndex?: number;
+    levelKey: string;
+    halfExtentKpc: number;
+    coarseHalfKpc: number;
+    width: number;
+    height: number;
+    values: Float64Array;
+    yUp: boolean;
+    fineCube: VolumeCube;
+    fineWeightCube: VolumeCube | null;
+  } | null = null;
+  private fineRasterCache: {
+    overlay: NonNullable<FitsWorkspace['fineOverlay']>;
+    key: string;
+    canvas: HTMLCanvasElement;
+  } | null = null;
+  private fineLevelAbort: AbortController | null = null;
+  private fineLevelTimer: ReturnType<typeof setTimeout> | null = null;
+  private fineGen = 0;
   private rasterCache: {
     map: Map2DDescriptor;
     key: string;
@@ -818,8 +1495,14 @@ export class FitsWorkspace {
         this.blinkFrameIdx = frameIdx;
         this.updateHeaderMeta();
       },
-      onRedraw: () => this.redrawCanvas(),
-      onToolChange: () => this.emitStatusChange(),
+      onRedraw: () => {
+        this.redrawCanvas();
+        this.syncColorbarStudioUi();
+      },
+      onToolChange: () => {
+        this.syncCanvasCursor();
+        this.emitStatusChange();
+      },
       onNotify: this.opts.onNotify,
     });
 
@@ -831,12 +1514,18 @@ export class FitsWorkspace {
         let needsFetch = false;
         if (changed.has('activeField')) {
           const res = this.syncCtrl.onStoreFieldChanged(st.activeField);
-          if (res.changed) {
-            this.syncToolbarUi();
-            needsFetch = true;
-          }
+          // Also refreshes the sync pill when the 3D field has no 2D map (field kept, no fetch).
+          this.syncToolbarUi();
+          if (res.changed) needsFetch = true;
         }
         if (changed.has('activeObject') || changed.has('activeScale') || changed.has('engineMode')) {
+          if (changed.has('activeObject')) {
+            this.resetViewport(false);
+            this.hostedLevels = null;
+          }
+          needsFetch = true;
+        }
+        if (changed.has('cloudyModel') && !this.loadedFits && isIon2DField(this.syncCtrl.getSnapshot().field)) {
           needsFetch = true;
         }
         if (needsFetch) {
@@ -850,12 +1539,23 @@ export class FitsWorkspace {
         if (changed.has('ray') && this.active) {
           this.redrawCanvas();
         }
+      } else if (changed.has('cloudyModel') && !this.loadedFits && isIon2DField(this.syncCtrl.getSnapshot().field)) {
+        if (this.active) {
+          this.refreshFromActiveObject();
+        } else {
+          this.needsRefresh = true;
+        }
+        return;
       }
 
+      if (changed.has('colorblindSafe') && st.colorblindSafe) {
+        this.customColormap = null;
+      }
       if (
         this.active &&
         (changed.has('theme') || changed.has('colorblindSafe') || changed.has('transfer'))
       ) {
+        this.syncColorbarStudioUi();
         this.redrawCanvas();
         this.inspector.redrawInspectorCanvases();
       }
@@ -923,11 +1623,12 @@ export class FitsWorkspace {
             class="cgs-fits-select"
             data-slot="yt-mode-select"
             aria-label="2D yt projection or slice mode"
-            data-tooltip="Choose yt 2D map mode: Column Projection (LOS integral), Density-Weighted Projection, or 1-voxel SlicePlot"
+            data-tooltip="Choose yt 2D map mode: Column Projection (LOS integral), Density-Weighted Projection, 1-voxel SlicePlot, or Max-Intensity Projection"
           >
             <option value="column">Projection (Column)</option>
             <option value="density_weighted">Density-Weighted</option>
             <option value="slice">Slice (yt)</option>
+            <option value="max">Max (MIP)</option>
           </select>
           <span class="cgs-fits-slice-group" data-slot="slice-offset-group" hidden>
             <span class="cgs-fits-slice-label" data-slot="slice-offset-label">Slice 128/256</span>
@@ -973,8 +1674,24 @@ export class FitsWorkspace {
         </div>
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
-        <div class="cgs-fits-canvas-stage" data-slot="canvas-stage">
-          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
+        <div class="cgs-fits-canvas-stage cgs-stale-surface" data-slot="canvas-stage">
+          <div class="cgs-loading-hairline" data-slot="fits-loading-hairline" hidden aria-hidden="true"></div>
+          <div class="cgs-computing-pill" data-slot="fits-computing-pill" role="status" aria-live="polite" hidden>
+            <span class="cgs-computing-dot" aria-hidden="true"></span>
+            <span data-slot="fits-computing-text">Computing…</span>
+          </div>
+          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" tabindex="0" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
+          <div class="cgs-fits-empty-state" data-slot="fits-empty-state" role="status" aria-live="polite" hidden>
+            <div class="cgs-fits-empty-card">
+              <p class="cgs-fits-empty-title" data-slot="fits-empty-title">No 2D map available</p>
+              <p class="cgs-fits-empty-desc" data-slot="fits-empty-desc">Load a local FITS image or HDF5 snapshot, or switch to a supported field.</p>
+              <div class="cgs-fits-empty-actions">
+                <button type="button" class="cgs-fits-empty-btn is-primary" data-action="empty-open-fits">Open Local FITS</button>
+                <button type="button" class="cgs-fits-empty-btn" data-action="empty-switch-nh">Switch to nH</button>
+                <button type="button" class="cgs-fits-empty-btn" data-action="empty-retry">Retry</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     `;
@@ -988,20 +1705,62 @@ export class FitsWorkspace {
     this.fieldSelectEl = this.el.querySelector('[data-slot="field-select"]')!;
     this.ytModeSelectEl = this.el.querySelector('[data-slot="yt-mode-select"]')!;
     this.sliceOffsetGroupEl = this.el.querySelector('[data-slot="slice-offset-group"]')!;
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="fits-loading-hairline"]');
+    this.computingPillEl = this.el.querySelector('[data-slot="fits-computing-pill"]');
     this.sliceOffsetLabelEl = this.el.querySelector('[data-slot="slice-offset-label"]')!;
     this.sliceOffsetSliderEl = this.el.querySelector('[data-slot="slice-offset-slider"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
+    this.bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
+    this.canvasStageEl = this.el.querySelector('[data-slot="canvas-stage"]')!;
     this.canvasEl = this.el.querySelector('[data-slot="fits-canvas"]')!;
+    this.emptyStateEl = this.el.querySelector('[data-slot="fits-empty-state"]')!;
+    this.emptyTitleEl = this.el.querySelector('[data-slot="fits-empty-title"]')!;
+    this.emptyDescEl = this.el.querySelector('[data-slot="fits-empty-desc"]')!;
+    this.emptySwitchNhBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-switch-nh"]')!;
+
+    this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-open-fits"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.fileInputEl.click();
+    });
+    this.emptySwitchNhBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      const res = this.syncCtrl.setField('nH');
+      if (res.returnedFromFits) {
+        this.loadedFits = null;
+        this.opts.onFitsChange?.(null);
+      }
+      this.syncToolbarUi();
+      this.refreshFromActiveObject();
+    });
+    this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-retry"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.refreshFromActiveObject();
+    });
 
     const headerEl = this.el.querySelector('.cgs-fits-header')!;
-    const bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
+    const bodyEl = this.bodyEl;
 
     headerEl.insertAdjacentElement('afterend', this.inspector.toolbarEl);
+    this.cmapBarEl = this.buildColorbarStudioBar();
+    // One toolbar row: the colormap picker sits beside the stretch; invert, limits and
+    // quick-scale presets go in the inspector's More menu.
+    const mainRow = this.inspector.toolbarMainEl;
+    mainRow.insertBefore(this.cmapTriggerEl.closest('.cgs-fits-cmap-picker')!, mainRow.querySelector('[data-obs2d-more]'));
+    this.inspector.overflowMenuEl.appendChild(this.cmapBarEl);
+    this.syncColorbarStudioUi();
     bodyEl.appendChild(this.inspector.pvPanelEl);
     bodyEl.appendChild(this.inspector.drawerEl);
     this.el.appendChild(this.inspector.ds9OverlayEl);
+    this.syncBodyRailState();
 
-    this.detachCanvas = this.inspector.attachCanvas(this.canvasEl, (w, h) => this.computeMapRect(w, h));
+    this.detachCanvas = this.inspector.attachCanvas(
+      this.canvasEl,
+      (w, h) => this.computeMapRect(w, h),
+      undefined,
+      () => this.canvasEl.focus?.({ preventScroll: true }),
+      (w, h) => this.computeViewMapRectForCanvas(w, h),
+    );
+    this.detachViewport = this.attachViewportGestures();
 
     this.syncBtnEl.addEventListener('click', () => {
       uisfx.play('select');
@@ -1011,15 +1770,7 @@ export class FitsWorkspace {
     const selectAxis = (nextAxis: string | undefined): void => {
       if (!nextAxis || !isMap2DAxisId(nextAxis)) return;
       uisfx.play('select');
-      const res = this.syncCtrl.setAxis(nextAxis);
-      if (res.returnedFromFits) {
-        this.loadedFits = null;
-        this.opts.onFitsChange?.(null);
-      }
-      this.syncToolbarUi();
-      if (res.shouldFetch) {
-        this.refreshFromActiveObject();
-      }
+      this.setAxis(nextAxis);
     };
 
     this.axisGroupEl.addEventListener('click', (e) => {
@@ -1070,9 +1821,9 @@ export class FitsWorkspace {
 
     this.ytModeSelectEl.addEventListener('change', () => {
       const nextMode = this.ytModeSelectEl.value;
-      if (nextMode !== 'column' && nextMode !== 'density_weighted' && nextMode !== 'slice') return;
+      if (nextMode !== 'column' && nextMode !== 'density_weighted' && nextMode !== 'slice' && nextMode !== 'max') return;
       uisfx.play('select');
-      this.ytMode = nextMode;
+      this.ytMode = effectiveMaps2DMode(nextMode, this.fieldExtensive());
       this.ytModePinnedByUser = true;
       this.syncToolbarUi();
       const st = store.get();
@@ -1088,13 +1839,16 @@ export class FitsWorkspace {
           ? (volFieldNow === 'nH' ? this.activeVolumeCube : this.activeWeightCube)
           : null;
       const needsWeight = nextMode === 'density_weighted' && effectiveWeight === null;
-      if (hasCachedPrimary && !needsWeight && !this.loadedFits) {
+      const needsSigma = snapNow.field === 'velsigma_los' && this.activeSigmaCube === null;
+      if (hasCachedPrimary && !needsWeight && !needsSigma && !this.loadedFits) {
         void this.applyVolumeCubeMap(
           st.activeObject,
           snapNow.field,
           snapNow.axis,
           this.activeVolumeCube!,
           effectiveWeight,
+          undefined,
+          this.activeSigmaCube,
         ).catch(() => {});
       } else {
         this.refreshFromActiveObject();
@@ -1109,7 +1863,15 @@ export class FitsWorkspace {
       if (this.ytMode === 'slice' && this.activeVolumeCube && !this.loadedFits) {
         const st = store.get();
         const snapNow = this.syncCtrl.getSnapshot();
-        void this.applyVolumeCubeMap(st.activeObject, snapNow.field, snapNow.axis, this.activeVolumeCube, null);
+        void this.applyVolumeCubeMap(
+          st.activeObject,
+          snapNow.field,
+          snapNow.axis,
+          this.activeVolumeCube,
+          this.activeWeightCube,
+          undefined,
+          this.activeSigmaCube,
+        );
       }
     });
 
@@ -1148,11 +1910,19 @@ export class FitsWorkspace {
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
         if (this.active) {
-          this.redrawCanvas();
+          this.scheduleRedraw();
         }
       });
+      this.ro.observe(this.canvasStageEl);
       this.ro.observe(this.canvasEl);
     }
+  }
+
+  private syncBodyRailState(): void {
+    if (!this.bodyEl || !this.inspector) return;
+    const drawerCollapsed = this.inspector.drawerEl?.classList?.contains('collapsed') ?? false;
+    const pvVisible = this.inspector.pvPanelEl?.classList?.contains('visible') ?? false;
+    this.bodyEl.classList.toggle('is-rail-collapsed', drawerCollapsed && !pvVisible);
   }
 
   toggleLiveSync(): void {
@@ -1180,6 +1950,7 @@ export class FitsWorkspace {
 
   getStatusSnapshot(): FitsWorkspaceStatusSnapshot {
     const snap = this.syncCtrl.getSnapshot();
+    const rules = this.mapRules();
     const axis = snap.axis.toUpperCase() as 'XY' | 'XZ' | 'YZ';
     const fieldLabel = MAP_2D_FIELD_BY_ID[snap.field]?.label ?? snap.field;
     return {
@@ -1187,11 +1958,28 @@ export class FitsWorkspace {
       fieldLabel,
       liveSync: this.syncCtrl.isLiveSynced(),
       pvSlitActive: this.inspector.getTool() === 'slit',
+      pvReason: rules.pvSlit,
+      exportReason: rules.export,
     };
+  }
+
+  setAxis(axis: Map2DAxisId | 'XY' | 'XZ' | 'YZ'): void {
+    const normalized = axis.toLowerCase();
+    if (!isMap2DAxisId(normalized)) return;
+    const res = this.syncCtrl.setAxis(normalized);
+    if (res.returnedFromFits) {
+      this.loadedFits = null;
+      this.opts.onFitsChange?.(null);
+    }
+    this.syncToolbarUi();
+    if (res.shouldFetch) {
+      this.refreshFromActiveObject();
+    }
   }
 
   togglePvSlit(): void {
     const nextTool = this.inspector.getTool() === 'slit' ? 'cursor' : 'slit';
+    if (nextTool === 'slit' && this.mapRules().pvSlit) return;
     this.inspector.setTool(nextTool);
   }
 
@@ -1200,9 +1988,20 @@ export class FitsWorkspace {
   }
 
   private syncToolbarUi(): void {
+    if (this.destroyed) return;
     const snap = this.syncCtrl.getSnapshot();
+    const obj = store.get().activeObject;
     const isSynced = this.syncCtrl.isLiveSynced();
-    this.syncBtnEl.classList.toggle('is-synced', isSynced);
+    const unsynced = isSynced ? snap.unsyncedStoreField : null;
+    this.syncBtnEl.classList.toggle('is-synced', isSynced && !unsynced);
+    this.syncBtnEl.classList.toggle('is-partial', Boolean(unsynced));
+    const unsyncedLabel = unsynced ? (FIELDS.find((f) => f.id === unsynced)?.label ?? unsynced) : '';
+    this.syncBtnEl.setAttribute(
+      'data-tooltip',
+      unsynced
+        ? `${unsyncedLabel} has no 2D map; showing ${MAP_2D_FIELD_BY_ID[snap.field]?.label ?? snap.field}`
+        : 'Live 3D Sync: automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection.',
+    );
     this.syncBtnEl.classList.toggle('is-loading', this.loading);
     this.syncBtnEl.setAttribute('aria-pressed', String(isSynced));
     if (snap.loadedFitsPath) {
@@ -1223,24 +2022,84 @@ export class FitsWorkspace {
       btn.setAttribute('aria-checked', String(isSelected));
       btn.tabIndex = isSelected ? 0 : -1;
       if (isSelected) activeAxisBtn = btn;
+      const axisId = btn.dataset.axis;
+      if (axisId && isMap2DAxisId(axisId)) {
+        btn.setAttribute('data-tooltip', `Project 2D map onto the ${axisPlaneLabel(axisId, obj.scale)}`);
+      }
     });
     syncSwipePillIndicator(this.axisGroupEl, activeAxisBtn);
     if (this.fieldSelectEl.value !== snap.field) {
       this.fieldSelectEl.value = snap.field;
     }
+    const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const axisVel = hostedAxisVelocityFields(snap.axis);
+    const fieldReasons: string[] = [];
+    this.fieldSelectEl.querySelectorAll<HTMLOptionElement>('option').forEach((opt) => {
+      if (!isMap2DFieldId(opt.value)) return;
+      const hasCube =
+        opt.value === 'vel_los'
+          ? peekHostedManifestHasFields(obj, ['rho', axisVel.velKey])
+          : opt.value === 'velsigma_los'
+            ? peekHostedManifestHasFields(obj, ['rho', axisVel.velKey, axisVel.sigKey])
+            : map2DFieldToVolumeField(opt.value) !== null;
+      const reason = map2DFieldReason(hasCube, isLocalSnapshot);
+      gateControl(opt, reason);
+      if (reason) fieldReasons.push(opt.textContent ?? opt.value);
+    });
+    // Disabled options never show a tooltip, so the select names them.
+    this.fieldSelectEl.setAttribute(
+      'data-tooltip',
+      fieldReasons.length > 0
+        ? `Select physical field or ion column density for 2D projection. ${fieldReasons.join(', ')}: needs a loaded snapshot`
+        : 'Select physical field or ion column density for 2D projection',
+    );
+    const rules = this.mapRules();
+    this.ytMode = effectiveMaps2DMode(this.ytMode, this.fieldExtensive());
     if (this.ytModeSelectEl) {
       if (this.ytModeSelectEl.value !== this.ytMode) {
         this.ytModeSelectEl.value = this.ytMode;
       }
-      this.ytModeSelectEl.disabled = snap.loadedFitsPath !== null;
+      gateControl(this.ytModeSelectEl, rules.mode);
+      gateControl(this.ytModeSelectEl.querySelector<HTMLElement>('option[value="column"]'), rules['mode:column']);
+      // Disabled options never show a tooltip, so the select carries the Column reason (no colon: shown in full).
+      if (!rules.mode) {
+        const base =
+          'Choose yt 2D map mode: Column Projection (LOS integral), Density-Weighted Projection, 1-voxel SlicePlot, or Max-Intensity Projection';
+        this.ytModeSelectEl.setAttribute(
+          'data-tooltip',
+          rules['mode:column'] ?? base,
+        );
+      }
     }
     if (this.sliceOffsetGroupEl) {
-      const showSliceSlider =
-        this.ytMode === 'slice' && this.activeVolumeCube !== null && snap.loadedFitsPath === null;
-      this.sliceOffsetGroupEl.hidden = !showSliceSlider;
+      this.sliceOffsetGroupEl.hidden = !(this.ytMode === 'slice' && snap.loadedFitsPath === null);
+      gateControl(this.sliceOffsetSliderEl, rules.sliceDepth);
       this.updateSliceOffsetLabel();
     }
+    this.el.querySelectorAll<HTMLElement>('[data-action="export-fits"], [data-action="export-png"]').forEach((b) =>
+      gateControl(b, rules.export),
+    );
+    this.inspector.applyControlRules(rules);
     this.emitStatusChange();
+  }
+
+  private fieldExtensive(): boolean {
+    const meta = MAP_2D_FIELD_BY_ID[this.syncCtrl.getSnapshot().field] ?? MAP_2D_FIELD_BY_ID.nH;
+    return meta.extensive;
+  }
+
+  private mapRules(): ControlRules {
+    const snap = this.syncCtrl.getSnapshot();
+    const map = this.currentMap;
+    return maps2DControlRules({
+      hasRealMap: map !== null && snap.dataSource !== 'procedural-fallback',
+      loadedFits: snap.loadedFitsPath !== null,
+      pvSource: map?.pvSource ?? null,
+      pvNoneReason: map?.pvNoneReason ?? null,
+      fieldExtensive: this.fieldExtensive(),
+      hasVolumeCube: this.activeVolumeCube !== null,
+      hasReferenceMap: this.referenceMap !== null,
+    });
   }
 
   private updateSliceOffsetLabel(): void {
@@ -1288,6 +2147,35 @@ export class FitsWorkspace {
     }
   }
 
+  /** Apply recorded macro FITS export parameters (kind, output_path, field). */
+  applyMacroExportConfig(params: {
+    kind?: string;
+    outputPath?: string;
+    field?: string | null;
+  }): void {
+    if (typeof params.field === 'string' && params.field.trim()) {
+      const f = params.field.trim();
+      if (f in MAP_2D_FIELD_BY_ID) {
+        this.syncCtrl.setField(f as Map2DFieldId);
+        this.needsRefresh = true;
+      }
+    }
+    if (typeof params.kind === 'string' && params.kind.trim()) {
+      const k = params.kind.trim().toLowerCase();
+      if (k === 'density_weighted' || k === 'column') {
+        this.ytModePinnedByUser = true;
+        this.ytMode = k as Volume2DDisplayMode;
+      }
+    }
+    if (typeof params.outputPath === 'string' && params.outputPath.trim()) {
+      this.el.dataset.macroOutputPath = params.outputPath.trim();
+    }
+    this.syncToolbarUi();
+    if (this.active && this.needsRefresh && !this.loadedFits) {
+      this.refreshFromActiveObject();
+    }
+  }
+
   isActive(): boolean {
     return this.active;
   }
@@ -1310,7 +2198,7 @@ export class FitsWorkspace {
 
   private exportCanvasPng(): void {
     const desc = this.currentMap;
-    if (!desc) {
+    if (!desc || this.mapRules().export) {
       this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting PNG');
       return;
     }
@@ -1425,27 +2313,17 @@ export class FitsWorkspace {
       ctx.restore();
 
       // Quantitative colorbar with active colormap + min/max ticks + physical units
-      const cmapName = st.colorblindSafe
-        ? 'cividis'
-        : desc.diverging
-          ? 'coolwarm'
-          : st.transfer.colormap || 'inferno';
-      const table = lut(cmapName);
+      const activeCmap = this.resolveActiveColormap(desc);
+      const cmapName = activeCmap.name;
+      const cmapInverted = activeCmap.inverted;
       const cbX = mapRect.x + mapRect.w + 18;
       const cbW = 14;
       const cbY = mapRect.y;
       const cbH = mapRect.h;
-      for (let i = 0; i < cbH; i++) {
-        const u = 1 - i / Math.max(1, cbH - 1);
-        const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
-        ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
-        ctx.fillRect(cbX, cbY + i, cbW, 1);
-      }
-      ctx.strokeStyle = axisStroke;
-      ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
 
       let vLo: number;
       let vHi: number;
+      let cbStretch: StretchContext | null = null;
       if (
         this.rasterCache &&
         this.rasterCache.map === desc &&
@@ -1455,6 +2333,7 @@ export class FitsWorkspace {
       ) {
         vLo = this.rasterCache.stretchLo;
         vHi = this.rasterCache.stretchHi;
+        cbStretch = this.rasterCache.stretchCtx;
       } else {
         let rawLo = Infinity;
         let rawHi = -Infinity;
@@ -1480,7 +2359,11 @@ export class FitsWorkspace {
         );
         vLo = Number.isFinite(sctx.lo) ? sctx.lo : rawLo;
         vHi = Number.isFinite(sctx.hi) && sctx.hi > vLo ? sctx.hi : rawHi;
+        cbStretch = sctx;
       }
+      paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, cbStretch, cmapInverted);
+      ctx.strokeStyle = axisStroke;
+      ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
       const fmtCb = (v: number) =>
         Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
           ? formatSciUnicode(v, 1)
@@ -1523,7 +2406,7 @@ export class FitsWorkspace {
       a.remove();
       this.opts.onNotify?.('Exported 2x HiDPI 2D Map PNG', filename);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err, 'Unable to export PNG.');
       this.opts.onNotify?.('PNG export failed', msg);
     }
   }
@@ -1566,12 +2449,15 @@ export class FitsWorkspace {
         return false;
       }
       this.stopLoading();
+      this.resetViewport(false);
+      this.hostedLevels = null;
       this.needsRefresh = false;
       this.loadedFits = parsed;
       this.syncCtrl.onFitsLoaded(file.name);
       this.syncToolbarUi();
       this.opts.onFitsChange?.(file.name);
-      const fitsRedshift = parsed.redshift ?? store.get().activeObject.redshift;
+      // Do not attach unrelated active 3D object redshift to standalone dropped FITS files
+      const fitsRedshift = parsed.redshift ?? 0;
       let halfExtentKpc = Math.max(10, Math.max(parsed.width, parsed.height) * 0.25);
       if (parsed.pixScaleKpc && parsed.pixScaleKpc > 0) {
         halfExtentKpc = Math.max(0.1, Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleKpc);
@@ -1596,6 +2482,7 @@ export class FitsWorkspace {
         pvSource: 'none',
         wcs: parsed.wcs,
       });
+      this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       this.redrawCanvas();
@@ -1603,10 +2490,41 @@ export class FitsWorkspace {
       return true;
     } catch (err) {
       if (this.destroyed || loadGen !== this.fetchGen) return false;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err, 'Unable to parse FITS file.');
       this.opts.onNotify?.('Failed to read FITS file', msg);
       return false;
     }
+  }
+
+  /** Undo the last 2D aperture or region edit. */
+  undoAperture(): boolean {
+    return this.inspector.undoRegion();
+  }
+
+  /** Redo the last undone 2D aperture or region edit. */
+  redoAperture(): boolean {
+    return this.inspector.redoRegion();
+  }
+
+  /** Delete the currently selected 2D aperture or region. */
+  deleteSelectedAperture(): boolean {
+    return this.inspector.deleteActiveRegion();
+  }
+
+  /** Clear all drawn 2D apertures and regions (undoable). */
+  clearApertures(): void {
+    this.inspector.clearRegions();
+  }
+
+  loadDs9RegionsText(text: string, label: string): boolean {
+    if (this.destroyed) return false;
+    const imported = this.inspector.importDs9Text(text, { notify: false });
+    if (!imported) {
+      this.opts.onNotify?.('No valid DS9 regions found', label);
+      return false;
+    }
+    this.opts.onNotify?.('Imported DS9 Regions', label);
+    return true;
   }
 
   async loadDs9RegionsFile(file: File): Promise<boolean> {
@@ -1620,16 +2538,10 @@ export class FitsWorkspace {
       }
       const text = await file.text();
       if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
-      const imported = this.inspector.importDs9Text(text, { notify: false });
-      if (!imported) {
-        this.opts.onNotify?.('No valid DS9 regions found', file.name);
-        return false;
-      }
-      this.opts.onNotify?.('Imported DS9 Regions', file.name);
-      return true;
+      return this.loadDs9RegionsText(text, file.name);
     } catch (err) {
       if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err, 'Unable to parse DS9 region file.');
       this.opts.onNotify?.('Failed to read DS9 region file', msg);
       return false;
     }
@@ -1643,14 +2555,616 @@ export class FitsWorkspace {
   private stopLoading(): void {
     this.fetching = false;
     ++this.projGen;
+    this.cancelFineLevelWork();
     cancelVolume2DProjection();
     this.setLoading(false);
+  }
+
+  private cancelFineLevelWork(): void {
+    if (this.fineLevelTimer !== null) {
+      clearTimeout(this.fineLevelTimer);
+      this.fineLevelTimer = null;
+    }
+    this.fineLevelAbort?.abort();
+    this.fineLevelAbort = null;
+    ++this.fineGen;
+  }
+
+  private clearFineOverlay(redraw = false): void {
+    this.cancelFineLevelWork();
+    const had = this.fineOverlay !== null;
+    this.fineOverlay = null;
+    this.fineRasterCache = null;
+    if (redraw && had && this.active) {
+      this.redrawCanvas();
+    }
+  }
+
+  private getMaxZoom(): number {
+    const levels = this.hostedLevels?.levels;
+    if (levels && levels.length >= 2) {
+      const coarseHalf = levels[0].halfKpc;
+      const finestHalf = levels[levels.length - 1].halfKpc;
+      if (coarseHalf > 0 && finestHalf > 0 && finestHalf < coarseHalf) {
+        return Math.max(32, Math.min(4096, Math.ceil((coarseHalf / finestHalf) * 4)));
+      }
+    }
+    return 64;
+  }
+
+  getViewport(): Readonly<Map2DViewport> {
+    return this.viewport;
+  }
+
+  resetViewport(redraw = true): void {
+    this.viewport = { ...DEFAULT_MAP_2D_VIEWPORT };
+    this.clearFineOverlay(false);
+    lockGlobalCursor(null);
+    this.syncCanvasCursor();
+    if (redraw && this.active) {
+      this.redrawCanvas();
+    }
+  }
+
+  private hitTestApertureHandle(
+    mx: number,
+    my: number,
+    viewRect: FitsCanvasRect,
+  ): 'move' | 'resize' | null {
+    const map = this.getDisplayMap();
+    if (!map || map.width <= 0 || map.height <= 0) return null;
+    const regions = this.inspector.getRegions();
+    if (!regions.length) return null;
+    const toCssX = (px: number) => viewRect.x + (px / map.width) * viewRect.w;
+    const toCssY = (py: number) =>
+      viewRect.y + (map.yUp ? 1 - py / map.height : py / map.height) * viewRect.h;
+    const scaleX = viewRect.w / map.width;
+    const scaleY = viewRect.h / map.height;
+
+    for (let i = regions.length - 1; i >= 0; i -= 1) {
+      const reg = regions[i];
+      if (reg.kind === 'circle' || reg.kind === 'annulus') {
+        const cx = toCssX(reg.cx);
+        const cy = toCssY(reg.cy);
+        const r = (reg.kind === 'circle' ? reg.r : reg.r_outer) * Math.min(scaleX, scaleY);
+        const dist = Math.hypot(mx - cx, my - cy);
+        if (Math.abs(dist - r) <= 7) return 'resize';
+        if (dist <= 9) return 'move';
+      } else if (reg.kind === 'box' || reg.kind === 'ellipse') {
+        const cx = toCssX(reg.cx);
+        const cy = toCssY(reg.cy);
+        const hw = (reg.kind === 'box' ? reg.width * 0.5 : reg.rx) * scaleX;
+        const hh = (reg.kind === 'box' ? reg.height * 0.5 : reg.ry) * scaleY;
+        const corners: Array<[number, number]> = [
+          [cx - hw, cy - hh],
+          [cx + hw, cy - hh],
+          [cx + hw, cy + hh],
+          [cx - hw, cy + hh],
+        ];
+        if (corners.some(([kx, ky]) => Math.hypot(mx - kx, my - ky) <= 8)) return 'resize';
+        if (Math.hypot(mx - cx, my - cy) <= 9) return 'move';
+      }
+    }
+    return null;
+  }
+
+  private syncCanvasCursor(opts?: {
+    panning?: boolean;
+    mx?: number;
+    my?: number;
+    mapRect?: FitsCanvasRect;
+    viewRect?: FitsCanvasRect;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+  }): CursorToken {
+    if (!this.canvasEl) return 'default';
+    const tool = this.inspector.getTool();
+    const inMapRect =
+      opts?.mx !== undefined && opts?.my !== undefined && opts?.mapRect
+        ? opts.mx >= opts.mapRect.x &&
+          opts.mx <= opts.mapRect.x + opts.mapRect.w &&
+          opts.my >= opts.mapRect.y &&
+          opts.my <= opts.mapRect.y + opts.mapRect.h
+        : true;
+    const apertureHandle =
+      !opts?.panning &&
+      tool === 'cursor' &&
+      inMapRect &&
+      opts?.mx !== undefined &&
+      opts?.my !== undefined &&
+      opts?.viewRect
+        ? this.hitTestApertureHandle(opts.mx, opts.my, opts.viewRect)
+        : null;
+    const zoomTool: 'in' | 'out' | null =
+      inMapRect && opts?.altKey ? 'out' : inMapRect && opts?.ctrlKey ? 'in' : null;
+    const token = resolve2DMapCursor({
+      tool,
+      panning: Boolean(opts?.panning),
+      canPan: this.viewport.zoom > 1.001,
+      inMapRect,
+      zoomTool,
+      apertureHandle,
+    });
+    setElementCursor(this.canvasEl, token);
+    return token;
+  }
+
+  private computeViewMapRectForCanvas(w: number, h: number): FitsCanvasRect {
+    return computeViewMapRect(this.computeMapRect(w, h), this.viewport);
+  }
+
+  private attachViewportGestures(): () => void {
+    const canvas = this.canvasEl;
+    const touchPts = new Map<number, { x: number; y: number }>();
+    let pinchPrevDist = 0;
+    let pinchPrevMid: { x: number; y: number } | null = null;
+    let mousePanId: number | null = null;
+    let mousePanPrev: { x: number; y: number } | null = null;
+
+    const getLocalPos = (ev: MouseEvent | PointerEvent | WheelEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        rect,
+        x: ev.clientX - rect.left,
+        y: ev.clientY - rect.top,
+      };
+    };
+
+    const inRect = (x: number, y: number, r: FitsCanvasRect) =>
+      x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+
+    const updateCursor = (
+      mx?: number,
+      my?: number,
+      mapRect?: FitsCanvasRect,
+      ev?: MouseEvent | PointerEvent | WheelEvent,
+    ) => {
+      const viewRect =
+        mapRect && canvas.getBoundingClientRect().width > 0
+          ? computeViewMapRect(mapRect, this.viewport)
+          : undefined;
+      this.syncCanvasCursor({
+        panning: mousePanId !== null,
+        mx,
+        my,
+        mapRect,
+        viewRect,
+        ctrlKey: Boolean(ev?.ctrlKey || ev?.metaKey),
+        altKey: Boolean(ev?.altKey),
+      });
+    };
+
+    const applyViewport = (next: Map2DViewport, debounceMs = 120) => {
+      const changed =
+        Math.abs(next.zoom - this.viewport.zoom) > 1e-6 ||
+        Math.abs(next.centerX - this.viewport.centerX) > 1e-6 ||
+        Math.abs(next.centerY - this.viewport.centerY) > 1e-6;
+      if (!changed) return;
+      this.viewport = next;
+      if (next.zoom <= 1.001) {
+        this.clearFineOverlay(false);
+      } else {
+        this.scheduleHostedLevelSync(debounceMs);
+      }
+      if (this.active) {
+        this.scheduleRedraw();
+      }
+    };
+
+    const onWheel = (ev: WheelEvent) => {
+      if (!this.currentMap) return;
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (!inRect(x, y, mapRect)) return;
+      ev.preventDefault();
+      const rawDy =
+        ev.deltaMode === 1 ? ev.deltaY * 16 : ev.deltaMode === 2 ? ev.deltaY * 240 : ev.deltaY;
+      const coeff = ev.ctrlKey ? 0.01 : 0.0022;
+      const factor = Math.max(0.5, Math.min(2.0, Math.exp(-rawDy * coeff)));
+      const next = zoomMap2DViewportAt(this.viewport, mapRect, x, y, factor, this.getMaxZoom());
+      applyViewport(next, 120);
+      updateCursor(x, y, mapRect, ev);
+    };
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (!this.currentMap) return;
+      if (ev.defaultPrevented || this.inspector.isInteractingWithRegion()) return;
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (ev.pointerType === 'touch') {
+        if (!inRect(x, y, mapRect) && touchPts.size === 0) return;
+        touchPts.set(ev.pointerId, { x, y });
+        if (touchPts.size === 2) {
+          const pts = Array.from(touchPts.values());
+          pinchPrevDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          pinchPrevMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+          mousePanId = null;
+          mousePanPrev = null;
+          ev.preventDefault();
+        }
+        return;
+      }
+      const canPan =
+        this.viewport.zoom > 1.001 &&
+        inRect(x, y, mapRect) &&
+        (ev.button === 1 || (ev.button === 0 && this.inspector.getTool() === 'cursor'));
+      if (canPan) {
+        mousePanId = ev.pointerId;
+        mousePanPrev = { x, y };
+        canvas.setPointerCapture?.(ev.pointerId);
+        lockGlobalCursor('grabbing');
+        updateCursor(x, y, mapRect, ev);
+        if (ev.button === 1) ev.preventDefault();
+      }
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (ev.pointerType === 'touch' && touchPts.has(ev.pointerId)) {
+        touchPts.set(ev.pointerId, { x, y });
+        if (touchPts.size === 2 && pinchPrevMid) {
+          ev.preventDefault();
+          const pts = Array.from(touchPts.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+          let next = this.viewport;
+          if (pinchPrevDist > 4 && dist > 4) {
+            const factor = Math.max(0.5, Math.min(2.0, dist / pinchPrevDist));
+            next = zoomMap2DViewportAt(next, mapRect, mid.x, mid.y, factor, this.getMaxZoom());
+          }
+          next = panMap2DViewportBy(next, mapRect, mid.x - pinchPrevMid.x, mid.y - pinchPrevMid.y, this.getMaxZoom());
+          pinchPrevDist = dist;
+          pinchPrevMid = mid;
+          applyViewport(next, 140);
+        }
+        return;
+      }
+      if (mousePanId === ev.pointerId && mousePanPrev) {
+        const dx = x - mousePanPrev.x;
+        const dy = y - mousePanPrev.y;
+        mousePanPrev = { x, y };
+        const next = panMap2DViewportBy(this.viewport, mapRect, dx, dy, this.getMaxZoom());
+        applyViewport(next, 120);
+        return;
+      }
+      updateCursor(x, y, mapRect, ev);
+    };
+
+    const endPointer = (ev: PointerEvent) => {
+      if (ev.pointerType === 'touch') {
+        touchPts.delete(ev.pointerId);
+        if (touchPts.size < 2) {
+          pinchPrevDist = 0;
+          pinchPrevMid = null;
+        }
+      }
+      if (mousePanId === ev.pointerId) {
+        mousePanId = null;
+        mousePanPrev = null;
+        lockGlobalCursor(null);
+        const { rect, x, y } = getLocalPos(ev);
+        if (rect.width > 0 && rect.height > 0) {
+          updateCursor(x, y, this.computeMapRect(rect.width, rect.height), ev);
+        } else {
+          this.syncCanvasCursor();
+        }
+      }
+    };
+
+    const onDblClick = (ev: MouseEvent) => {
+      if (!this.currentMap || this.viewport.zoom <= 1.001) return;
+      if (this.inspector.getTool() === 'polygon') return;
+      const { rect, x, y } = getLocalPos(ev);
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mapRect = this.computeMapRect(rect.width, rect.height);
+      if (!inRect(x, y, mapRect)) return;
+      ev.preventDefault();
+      this.resetViewport(true);
+    };
+
+    this.syncCanvasCursor();
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', endPointer);
+    canvas.addEventListener('pointercancel', endPointer);
+    canvas.addEventListener('dblclick', onDblClick);
+
+    return () => {
+      lockGlobalCursor(null);
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', endPointer);
+      canvas.removeEventListener('pointercancel', endPointer);
+      canvas.removeEventListener('dblclick', onDblClick);
+    };
+  }
+
+  private scheduleHostedLevelSync(delayMs = 120): void {
+    if (this.destroyed || this.loadedFits) return;
+    if (this.fineLevelTimer !== null) {
+      clearTimeout(this.fineLevelTimer);
+      this.fineLevelTimer = null;
+    }
+    if (delayMs <= 0) {
+      void this.syncHostedFineLevel();
+      return;
+    }
+    this.fineLevelTimer = setTimeout(() => {
+      this.fineLevelTimer = null;
+      void this.syncHostedFineLevel();
+    }, delayMs);
+  }
+
+  private async getOrFetchHostedLevelCube(
+    obj: CosmicObject,
+    field: FieldId,
+    levelKey: string,
+    signal: AbortSignal,
+  ): Promise<VolumeCube> {
+    const cacheKey = `${obj.id}:${field}:hosted:${levelKey}`;
+    const cached = this.volumeCubeCache.get(cacheKey);
+    if (cached) {
+      this.volumeCubeCache.delete(cacheKey);
+      this.volumeCubeCache.set(cacheKey, cached);
+      return cached;
+    }
+    const cube = await fetchHostedGasCube(obj, field, signal, levelKey);
+    if (cube.source !== 'synthetic') {
+      this.volumeCubeCache.set(cacheKey, cube);
+      while (this.volumeCubeCache.size > 8) {
+        const oldestKey = this.volumeCubeCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.volumeCubeCache.delete(oldestKey);
+      }
+    }
+    return cube;
+  }
+
+  private async syncHostedFineLevel(): Promise<void> {
+    if (this.destroyed || this.loadedFits) return;
+    const st = store.get();
+    const obj = st.activeObject;
+    const snap = this.syncCtrl.getSnapshot();
+    const field = snap.field;
+    const axis = snap.axis;
+    const mode = this.ytMode;
+    const coarseCube = this.activeVolumeCube;
+    if (
+      !coarseCube ||
+      !hasHostedVizPack(obj) ||
+      this.activeVolumeMeta?.objId !== obj.id ||
+      this.activeVolumeMeta?.field !== field ||
+      !this.currentMap
+    ) {
+      this.clearFineOverlay(true);
+      return;
+    }
+    const volField = map2DFieldToVolumeField(field);
+    if (!volField) {
+      this.clearFineOverlay(true);
+      return;
+    }
+
+    let levels =
+      this.hostedLevels && this.hostedLevels.objId === obj.id && this.hostedLevels.field === field
+        ? this.hostedLevels.levels
+        : null;
+    if (!levels) {
+      try {
+        this.levelsAbort?.abort();
+        const ac = new AbortController();
+        this.levelsAbort = ac;
+        levels = await listHostedGasLevels(obj, volField, ac.signal);
+        if (ac.signal.aborted || this.destroyed) return;
+        this.hostedLevels = { objId: obj.id, field, levels };
+      } catch {
+        return;
+      }
+    }
+    if (levels.length < 2) {
+      this.clearFineOverlay(true);
+      return;
+    }
+
+    const coarseHalfKpc = this.currentMap.halfExtentKpc;
+    const visibleHalfKpc = coarseHalfKpc / Math.max(1, this.viewport.zoom);
+    const centerOffsetX = (2 * this.viewport.centerX - 1) * coarseHalfKpc;
+    const centerOffsetY = (1 - 2 * this.viewport.centerY) * coarseHalfKpc;
+    const target = selectHostedLevelForViewport(levels, visibleHalfKpc, centerOffsetX, centerOffsetY);
+    if (!target || target.levelKey === hostedCubeLevelKey.get(coarseCube)) {
+      this.clearFineOverlay(true);
+      return;
+    }
+
+    const [cNx, cNy, cNz] = coarseCube.dims ?? [coarseCube.dim, coarseCube.dim, coarseCube.dim];
+    const coarseDepth = axis === 'xy' ? cNz : axis === 'xz' ? cNy : cNx;
+    const sliceIdx =
+      mode === 'slice'
+        ? clampSliceIndex(Math.round(this.sliceOffsetFrac * Math.max(0, coarseDepth - 1)), coarseDepth)
+        : undefined;
+
+    if (
+      this.fineOverlay &&
+      this.fineOverlay.objId === obj.id &&
+      this.fineOverlay.field === field &&
+      this.fineOverlay.axis === axis &&
+      this.fineOverlay.mode === mode &&
+      this.fineOverlay.levelKey === target.levelKey &&
+      this.fineOverlay.sliceIndex === sliceIdx
+    ) {
+      return;
+    }
+
+    const gen = ++this.fineGen;
+    this.fineLevelAbort?.abort();
+    const ctrl = new AbortController();
+    this.fineLevelAbort = ctrl;
+
+    const isWeighted = mode === 'density_weighted';
+    const needSeparateWeight = isWeighted && volField !== 'nH';
+    let fineCube: VolumeCube;
+    let fineWeightCube: VolumeCube | null = null;
+    try {
+      if (needSeparateWeight) {
+        const [fc, fw] = await Promise.all([
+          this.getOrFetchHostedLevelCube(obj, volField, target.levelKey, ctrl.signal),
+          this.getOrFetchHostedLevelCube(obj, 'nH', target.levelKey, ctrl.signal).catch(() => null),
+        ]);
+        fineCube = fc;
+        fineWeightCube = fw;
+      } else {
+        fineCube = await this.getOrFetchHostedLevelCube(obj, volField, target.levelKey, ctrl.signal);
+        fineWeightCube = isWeighted ? fineCube : null;
+      }
+    } catch {
+      return;
+    }
+    if (ctrl.signal.aborted || gen !== this.fineGen || this.destroyed || this.loadedFits) return;
+    if (isWeighted && !fineWeightCube) return;
+
+    const [fNx, fNy, fNz] = fineCube.dims ?? [fineCube.dim, fineCube.dim, fineCube.dim];
+    const kpcScale = unitToKpcFactor(getCanonicalUnit(obj));
+    const fineHalfKpc = Math.max(1e-9, fineCube.halfExtent * kpcScale);
+    const coarseRange: [number, number] = [coarseCube.minVal, coarseCube.maxVal];
+    const fineRange: [number, number] = [fineCube.minVal, fineCube.maxVal];
+
+    let res: Volume2DResult | null;
+    if (mode === 'slice') {
+      res = computeNestedVolumeSlice2D(
+        coarseDepth,
+        coarseHalfKpc,
+        sliceIdx ?? Math.floor(coarseDepth / 2),
+        fineCube.data,
+        fNx,
+        fNy,
+        fNz,
+        fineHalfKpc,
+        axis,
+        fineRange,
+      );
+      if (!res) {
+        // Slice plane lies outside [-fineHalfKpc, +fineHalfKpc]: show L0 cleanly without stale fine overlay.
+        this.fineOverlay = null;
+        this.fineRasterCache = null;
+        if (this.active) this.redrawCanvas();
+        return;
+      }
+    } else {
+      const coarseWeightCube = isWeighted
+        ? volField === 'nH'
+          ? coarseCube
+          : this.activeWeightCube
+        : null;
+      if (isWeighted && !coarseWeightCube) return;
+
+      this.projInFlight++;
+      this.syncLoading();
+      try {
+        res = await projectNestedVolume2DOffThread(
+          [
+            coarseCube.data,
+            cNx,
+            cNy,
+            cNz,
+            coarseHalfKpc,
+            coarseRange,
+            fineCube.data,
+            fNx,
+            fNy,
+            fNz,
+            fineHalfKpc,
+            fineRange,
+            axis,
+            mode,
+            coarseWeightCube ? coarseWeightCube.data : null,
+            fineWeightCube ? fineWeightCube.data : null,
+            {
+              coarseWeightPhysicalRange: coarseWeightCube
+                ? [coarseWeightCube.minVal, coarseWeightCube.maxVal]
+                : coarseRange,
+              fineWeightPhysicalRange: fineWeightCube
+                ? [fineWeightCube.minVal, fineWeightCube.maxVal]
+                : fineRange,
+            },
+          ],
+          ctrl.signal,
+        );
+      } catch {
+        return;
+      } finally {
+        this.projInFlight--;
+        this.syncLoading();
+      }
+    }
+
+    const snapNow = this.syncCtrl.getSnapshot();
+    if (
+      ctrl.signal.aborted ||
+      gen !== this.fineGen ||
+      this.destroyed ||
+      this.loadedFits ||
+      this.activeVolumeCube !== coarseCube ||
+      this.ytMode !== mode ||
+      snapNow.field !== field ||
+      snapNow.axis !== axis ||
+      store.get().activeObject.id !== obj.id
+    ) {
+      return;
+    }
+
+    this.fineOverlay = {
+      objId: obj.id,
+      field,
+      axis,
+      mode,
+      sliceIndex: sliceIdx,
+      levelKey: target.levelKey,
+      halfExtentKpc: fineHalfKpc,
+      coarseHalfKpc,
+      width: res.width,
+      height: res.height,
+      values: res.values,
+      yUp: true,
+      fineCube,
+      fineWeightCube,
+    };
+    this.fineRasterCache = null;
+    if (this.active) {
+      this.redrawCanvas();
+    }
   }
 
   private setLoading(next: boolean): void {
     this.loading = next;
     this.el.classList.toggle('is-loading', next);
     this.syncBtnEl?.classList.toggle('is-loading', next);
+    this.canvasStageEl?.classList.toggle('is-stale-loading', next && this.currentMap !== null);
+    if (next) {
+      this.canvasStageEl?.setAttribute('aria-busy', 'true');
+    } else {
+      this.canvasStageEl?.removeAttribute('aria-busy');
+    }
+    if (this.loadingHairlineEl) this.loadingHairlineEl.hidden = !next;
+    if (this.computingPillEl) this.computingPillEl.hidden = !next;
+    if (next) {
+      if (!this.inFlightDone) {
+        this.inFlightDone = inFlightTracker.begin({
+          key: 'fits-2d-map',
+          label: 'Computing 2D map…',
+          workspace: 'fits',
+        });
+      }
+    } else if (this.inFlightDone) {
+      const done = this.inFlightDone;
+      this.inFlightDone = null;
+      done();
+    }
   }
 
   private async getOrFetchVolumeCube(
@@ -1658,7 +3172,15 @@ export class FitsWorkspace {
     field: FieldId,
     signal: AbortSignal,
   ): Promise<VolumeCube> {
-    const cacheKey = `${obj.id}:${field}`;
+    const model = store.get().cloudyModel;
+    const hostedPack = hasHostedVizPack(obj);
+    const preferLocal = isPreferLocalOfflinePacksEnabled();
+    const cacheKey =
+      !hasHostedVizPack(obj) && isIon2DField(field)
+        ? `${obj.id}:${field}:${model}`
+        : hostedPack
+          ? `${obj.id}:${field}:${preferLocal ? 'local' : 'hosted'}`
+          : `${obj.id}:${field}`;
     const cached = this.volumeCubeCache.get(cacheKey);
     if (cached) {
       // Refresh LRU insertion order
@@ -1666,21 +3188,63 @@ export class FitsWorkspace {
       this.volumeCubeCache.set(cacheKey, cached);
       return cached;
     }
-    // Catalog objects: the object's own hosted viz pack (the cubes the 3D View renders).
-    const cube = hasHostedVizPack(obj)
-      ? await fetchHostedGasCube(obj, field, signal)
-      : await fetchVolumeCube({
+    // Check local CGSPACK1 archives first when Prefer Local Offline Packs is enabled,
+    // falling back to the object's hosted viz pack (tng50-viz/2) or fetchVolumeCube.
+    let cube: VolumeCube | null = null;
+    if (hostedPack) {
+      if (preferLocal) {
+        cube = await fetchLocalPackfileVolumeCube({
           engineMode: 'hf-cloud',
           object: obj,
           field,
           center: [0, 0, 0],
-          halfExtent: Math.max(1e-3, obj.boxSize * 0.5),
+          halfExtent: Math.max(1e-9, obj.boxSize * 0.5),
           lodLevel: 4,
           signal,
         });
+      }
+      if (!cube) {
+        cube = await fetchHostedGasCube(obj, field, signal);
+      }
+    } else {
+      cube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: obj,
+        field,
+        center: [0, 0, 0],
+        halfExtent: Math.max(1e-9, obj.boxSize * 0.5),
+        lodLevel: 4,
+        model,
+        signal,
+      });
+    }
     if (cube.source !== 'synthetic') {
       this.volumeCubeCache.set(cacheKey, cube);
-      while (this.volumeCubeCache.size > 3) {
+      while (this.volumeCubeCache.size > 8) {
+        const oldestKey = this.volumeCubeCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.volumeCubeCache.delete(oldestKey);
+      }
+    }
+    return cube;
+  }
+
+  private async getOrFetchHostedFieldCube(
+    obj: CosmicObject,
+    fieldKey: string,
+    signal: AbortSignal,
+  ): Promise<VolumeCube> {
+    const cacheKey = `${obj.id}:hosted:${fieldKey}`;
+    const cached = this.volumeCubeCache.get(cacheKey);
+    if (cached) {
+      this.volumeCubeCache.delete(cacheKey);
+      this.volumeCubeCache.set(cacheKey, cached);
+      return cached;
+    }
+    const cube = await fetchHostedGasCube(obj, fieldKey, signal);
+    if (cube.source !== 'synthetic') {
+      this.volumeCubeCache.set(cacheKey, cube);
+      while (this.volumeCubeCache.size > 8) {
         const oldestKey = this.volumeCubeCache.keys().next().value;
         if (oldestKey === undefined) break;
         this.volumeCubeCache.delete(oldestKey);
@@ -1697,22 +3261,59 @@ export class FitsWorkspace {
     cube: VolumeCube,
     weightCube: VolumeCube | null,
     signal?: AbortSignal,
+    sigmaCube: VolumeCube | null = null,
   ): Promise<void> {
     const gen = ++this.projGen;
-    const dim = cube.dim;
+    const [nx, ny, nz] = cube.dims ?? [cube.dim, cube.dim, cube.dim];
+    const dim = Math.max(nx, ny, nz);
     const kpcScale = unitToKpcFactor(getCanonicalUnit(obj));
     // Geometry of the cube itself: a hosted cube spans its level's half_kpc, not the object's boxSize.
-    const boxKpc = Math.max(1e-3, 2 * cube.halfExtent * kpcScale);
+    const boxKpc = Math.max(1e-9, 2 * cube.halfExtent * kpcScale);
     const halfExtentKpc = boxKpc * 0.5;
-    const voxelKpc = boxKpc / Math.max(1, dim);
+    const maxDim = Math.max(1, nx, ny, nz);
+    const voxelKpc = boxKpc / maxDim;
     const physicalRange: [number, number] = [cube.minVal, cube.maxVal];
-    const sliceIdx = clampSliceIndex(Math.round(this.sliceOffsetFrac * (dim - 1)), dim);
+    const axisDepth = axis === 'xy' ? nz : axis === 'xz' ? ny : nx;
+    const sliceIdx = clampSliceIndex(Math.round(this.sliceOffsetFrac * Math.max(0, axisDepth - 1)), axisDepth);
+    const axisVel = hostedAxisVelocityFields(axis);
+    const isLinearVelocity = field === 'vel_los' || cube.isLinear === true;
+    const valueScale = field === 'vel_los' ? axisVel.sign : 1;
 
     const mode = this.ytMode;
     let res: Volume2DResult;
-    if (mode === 'slice') {
+    if (field === 'velsigma_los' && sigmaCube) {
+      if (mode === 'slice') {
+        cancelVolume2DProjection();
+        res = computeVolumeSlice2D(
+          sigmaCube.data,
+          nx,
+          ny,
+          nz,
+          axis,
+          sliceIdx,
+          [sigmaCube.minVal, sigmaCube.maxVal],
+        );
+      } else if (weightCube) {
+        cancelVolume2DProjection();
+        res = computeVolumeVelSigma2D(
+          cube.data,
+          sigmaCube.data,
+          weightCube.data,
+          nx,
+          ny,
+          nz,
+          axis,
+          physicalRange,
+          [sigmaCube.minVal, sigmaCube.maxVal],
+          [weightCube.minVal, weightCube.maxVal],
+          { sliceIndex: sliceIdx },
+        );
+      } else {
+        throw new Error('velsigma_los requires mass density weight cube');
+      }
+    } else if (mode === 'slice') {
       cancelVolume2DProjection();
-      res = computeVolumeSlice2D(cube.data, dim, dim, dim, axis, sliceIdx, physicalRange);
+      res = computeVolumeSlice2D(cube.data, nx, ny, nz, axis, sliceIdx, physicalRange, valueScale);
     } else {
       this.projInFlight++;
       this.syncLoading();
@@ -1720,9 +3321,9 @@ export class FitsWorkspace {
         res = await projectVolume2DOffThread(
           [
             cube.data,
-            dim,
-            dim,
-            dim,
+            nx,
+            ny,
+            nz,
             axis,
             mode,
             voxelKpc,
@@ -1732,6 +3333,8 @@ export class FitsWorkspace {
               sliceIndex: sliceIdx,
               weightPhysicalRange:
                 mode === 'density_weighted' && weightCube ? [weightCube.minVal, weightCube.maxVal] : physicalRange,
+              isLogField: !isLinearVelocity,
+              valueScale,
             },
           ],
           signal,
@@ -1756,19 +3359,82 @@ export class FitsWorkspace {
     }
 
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
-    const provenance = formatVolume2DProvenance(dim, this.ytMode, cube.source);
+    const baseProvenance = formatVolume2DProvenance(dim, this.ytMode, cube.source);
+    const ionTag = formatIon2DProvenanceTag(
+      field,
+      cube.ionizationModel,
+      cube.hiSource,
+      cube.source === 'hf-cloud',
+    );
+    const provenance = joinInlineParts([baseProvenance, ionTag]);
     const unitLabel = getVolume2DUnit(field, this.ytMode);
     const modeTag =
       this.ytMode === 'slice'
         ? `Slice k=${res.sliceIndex}`
         : this.ytMode === 'density_weighted'
           ? 'Density-Weighted'
-          : 'Column';
+          : this.ytMode === 'max'
+            ? 'Max'
+            : 'Column';
 
     this.activeVolumeCube = cube;
     this.activeWeightCube = weightCube;
+    this.activeSigmaCube = sigmaCube;
     this.activeVolumeMeta = { objId: obj.id, field, dim, source: cube.source };
+    if (
+      this.fineOverlay &&
+      (this.fineOverlay.objId !== obj.id ||
+        this.fineOverlay.field !== field ||
+        this.fineOverlay.axis !== axis ||
+        this.fineOverlay.mode !== mode ||
+        this.fineOverlay.sliceIndex !== (mode === 'slice' ? res.sliceIndex : undefined))
+    ) {
+      this.clearFineOverlay(false);
+    }
     this.syncCtrl.setDataSource('volume-cube');
+    const canComputeHostedPv =
+      hasHostedVizPack(obj) && peekHostedManifestHasFields(obj, ['rho', axisVel.velKey, axisVel.sigKey]);
+    const pvFields: Pick<Map2DDescriptor, 'pvSource' | 'pvNoneReason' | 'computeHostedPv'> = canComputeHostedPv
+      ? {
+          pvSource: 'hosted-cube',
+          computeHostedPv: async (slit, pvSignal) => {
+            const t0 = performance.now();
+            const [rhoC, velC, sigC] = await Promise.all([
+              this.getOrFetchHostedFieldCube(obj, 'rho', pvSignal),
+              this.getOrFetchHostedFieldCube(obj, axisVel.velKey, pvSignal),
+              this.getOrFetchHostedFieldCube(obj, axisVel.sigKey, pvSignal),
+            ]);
+            const [pnx, pny, pnz] = rhoC.dims ?? [rhoC.dim, rhoC.dim, rhoC.dim];
+            const pv = computeVolumePvSlice({
+              rhoCube: rhoC.data,
+              velCube: velC.data,
+              sigCube: sigC.data,
+              nx: pnx,
+              ny: pny,
+              nz: pnz,
+              axis,
+              halfExtentKpc,
+              rhoRange: [rhoC.minVal, rhoC.maxVal],
+              velRange: [velC.minVal, velC.maxVal],
+              sigRange: [sigC.minVal, sigC.maxVal],
+              velSign: axisVel.sign,
+              slit,
+              mapWidth: res.width,
+              mapHeight: res.height,
+            });
+            return {
+              cube_name: `${obj.name} (hosted ${axis})`,
+              flux_unit: 'Msun / (kpc km/s)',
+              pv,
+              elapsed_ms: performance.now() - t0,
+            };
+          },
+        }
+      : {
+          // The server PV slit would cut its own (demo) snapshot, not this object; the pack has no cell velocities.
+          pvSource: 'none',
+          pvNoneReason: PV_NONE_HOSTED,
+        };
     this.setActiveMap({
       width: res.width,
       height: res.height,
@@ -1783,9 +3449,7 @@ export class FitsWorkspace {
       volumeMode: this.ytMode,
       sliceIndex: this.ytMode === 'slice' ? res.sliceIndex : undefined,
       volumeProvenance: provenance,
-      // The server PV slit would cut its own (demo) snapshot, not this object; the pack has no cell velocities.
-      pvSource: 'none',
-      pvNoneReason: PV_NONE_HOSTED,
+      ...pvFields,
     });
     this.syncToolbarUi();
     this.updateHeaderMeta();
@@ -1793,6 +3457,26 @@ export class FitsWorkspace {
     if (this.active) {
       this.redrawCanvas();
       this.inspector.redrawInspectorCanvases();
+    }
+    if (hasHostedVizPack(obj)) {
+      const volField = map2DFieldToVolumeField(field);
+      if (volField) {
+        this.levelsAbort?.abort();
+        const ac = new AbortController();
+        this.levelsAbort = ac;
+        void listHostedGasLevels(obj, volField, ac.signal)
+          .then((levels) => {
+            if (this.destroyed || ac.signal.aborted) return;
+            this.hostedLevels = { objId: obj.id, field, levels };
+            if (this.viewport.zoom > 1.001) {
+              this.scheduleHostedLevelSync(0);
+            }
+          })
+          .catch(() => {});
+      }
+    } else {
+      this.hostedLevels = null;
+      this.clearFineOverlay(false);
     }
   }
 
@@ -1806,18 +3490,20 @@ export class FitsWorkspace {
     const axis = snap.axis;
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
 
-    if (!this.ytModePinnedByUser) {
-      const autoMode: Volume2DDisplayMode = meta.extensive ? 'column' : 'density_weighted';
-      if (this.ytMode !== autoMode) {
-        this.ytMode = autoMode;
-        this.syncToolbarUi();
-      }
+    // A pinned Column falls back to Density-Weighted for intensive fields (a LOS integral of T has no meaning).
+    const autoMode: Volume2DDisplayMode = this.ytModePinnedByUser
+      ? effectiveMaps2DMode(this.ytMode, meta.extensive)
+      : meta.extensive ? 'column' : 'density_weighted';
+    if (this.ytMode !== autoMode) {
+      this.ytMode = autoMode;
+      this.syncToolbarUi();
     }
 
     // Seed procedural map immediately if nothing is rendered yet so canvas is never blank
     if (!this.currentMap) {
       this.syncCtrl.setDataSource('procedural-fallback');
       this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
+      this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       if (this.active) {
@@ -1846,6 +3532,7 @@ export class FitsWorkspace {
         2.0,
         isLocalSnapshot,
         this.ytMode,
+        st.cloudyModel,
       );
       const res = await fetch(`${API_BASE}/api/maps/render`, {
         method: 'POST',
@@ -1867,7 +3554,7 @@ export class FitsWorkspace {
         h <= 0 ||
         w > 4096 ||
         h > 4096 ||
-        !Array.isArray(resp.values) ||
+        !isNumericArray(resp.values) ||
         resp.values.length < w * h
       ) {
         throw new Error('Invalid backend 2D map payload');
@@ -1892,8 +3579,21 @@ export class FitsWorkspace {
               ? 'Max'
               : 'Column';
 
+      const ionTag = formatIon2DProvenanceTag(
+        field,
+        resp.model ?? st.cloudyModel,
+        resp.hi_source,
+        false,
+      );
+      const baseBadge =
+        identity.dataSource === 'live-backend'
+          ? 'Live Backend Projection'
+          : 'Backend Demo Projection';
+      const backendProvenance = ionTag ? joinInlineParts([baseBadge, ionTag]) : undefined;
+
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
+      this.activeSigmaCube = null;
       this.activeVolumeMeta = null;
       this.syncCtrl.setDataSource(identity.dataSource);
       this.setActiveMap({
@@ -1907,6 +3607,7 @@ export class FitsWorkspace {
         redshift: obj.redshift,
         diverging: meta.signed,
         projectionAxis: axis,
+        volumeProvenance: backendProvenance,
         pvSource: 'snapshot',
         pvSnapshot: {
           view: axis,
@@ -1926,16 +3627,61 @@ export class FitsWorkspace {
     };
 
     const runPipeline = async (): Promise<void> => {
-      // Wave 92A: When viewing any catalog halo without a local HDF5 snapshot loaded,
+      // Wave 92A / #1496: When viewing any catalog halo without a local HDF5 snapshot loaded,
       // compute crisp yt-grade ProjectionPlot / SlicePlot directly from the real 256^3 volume cube.
+      if (!isLocalSnapshot && hasHostedVizPack(obj) && (field === 'vel_los' || field === 'velsigma_los')) {
+        try {
+          const axisVel = hostedAxisVelocityFields(axis);
+          if (field === 'vel_los') {
+            if (await hasHostedManifestFields(obj, ['rho', axisVel.velKey], ctrl.signal)) {
+              const [velCube, rhoCube] = await Promise.all([
+                this.getOrFetchHostedFieldCube(obj, axisVel.velKey, ctrl.signal),
+                this.getOrFetchHostedFieldCube(obj, 'rho', ctrl.signal),
+              ]);
+              if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+              if (velCube.source !== 'synthetic' && rhoCube.source !== 'synthetic') {
+                await this.applyVolumeCubeMap(obj, field, axis, velCube, rhoCube, ctrl.signal, null);
+                return;
+              }
+            }
+          } else if (await hasHostedManifestFields(obj, ['rho', axisVel.velKey, axisVel.sigKey], ctrl.signal)) {
+            const [velCube, sigCube, rhoCube] = await Promise.all([
+              this.getOrFetchHostedFieldCube(obj, axisVel.velKey, ctrl.signal),
+              this.getOrFetchHostedFieldCube(obj, axisVel.sigKey, ctrl.signal),
+              this.getOrFetchHostedFieldCube(obj, 'rho', ctrl.signal),
+            ]);
+            if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+            if (
+              velCube.source !== 'synthetic' &&
+              sigCube.source !== 'synthetic' &&
+              rhoCube.source !== 'synthetic'
+            ) {
+              await this.applyVolumeCubeMap(obj, field, axis, velCube, rhoCube, ctrl.signal, sigCube);
+              return;
+            }
+          }
+        } catch (err) {
+          if (ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            return;
+          }
+          // Fall through cleanly to /api/maps/render -> honest empty state if cubes unavailable.
+        }
+      }
+
       if (!isLocalSnapshot && volField !== null) {
         try {
           const isWeighted = this.ytMode === 'density_weighted';
           const needSeparateWeight = isWeighted && volField !== 'nH';
+          const useHostedRhoWeight =
+            needSeparateWeight &&
+            hasHostedVizPack(obj) &&
+            (await hasHostedManifestFields(obj, ['rho'], ctrl.signal));
           const [primaryCube, fetchedWeightCube] = needSeparateWeight
             ? await Promise.all([
                 this.getOrFetchVolumeCube(obj, volField, ctrl.signal),
-                this.getOrFetchVolumeCube(obj, 'nH', ctrl.signal).catch(() => null),
+                useHostedRhoWeight
+                  ? this.getOrFetchHostedFieldCube(obj, 'rho', ctrl.signal).catch(() => null)
+                  : this.getOrFetchVolumeCube(obj, 'nH', ctrl.signal).catch(() => null),
               ])
             : [await this.getOrFetchVolumeCube(obj, volField, ctrl.signal), null];
 
@@ -1945,12 +3691,12 @@ export class FitsWorkspace {
             if (isWeighted) {
               const weightCube = volField === 'nH' ? primaryCube : fetchedWeightCube;
               if (weightCube && weightCube.source !== 'synthetic') {
-                await this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube, ctrl.signal);
+                await this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube, ctrl.signal, null);
                 return;
               }
-              // Required real nH weight cube unavailable: do not publish an unweighted mean labeled Density-Weighted.
+              // Required real weight cube unavailable: do not publish an unweighted mean labeled Density-Weighted.
             } else {
-              await this.applyVolumeCubeMap(obj, field, axis, primaryCube, null, ctrl.signal);
+              await this.applyVolumeCubeMap(obj, field, axis, primaryCube, null, ctrl.signal, null);
               return;
             }
           }
@@ -1970,6 +3716,7 @@ export class FitsWorkspace {
         if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
         this.activeVolumeCube = null;
         this.activeWeightCube = null;
+        this.activeSigmaCube = null;
         this.activeVolumeMeta = null;
         this.syncCtrl.setDataSource('procedural-fallback');
         this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
@@ -1992,12 +3739,22 @@ export class FitsWorkspace {
   private showNoMap(obj: CosmicObject, fieldLabel: string): void {
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
+    this.activeSigmaCube = null;
     this.activeVolumeMeta = null;
+    this.hostedLevels = null;
+    this.resetViewport(false);
     this.syncCtrl.setDataSource('backend-demo');
     this.currentMap = null;
     this.noMapText = `No ${fieldLabel} map for this object`;
-    this.titleEl.textContent = `${obj.name} | ${fieldLabel}`;
+    setInlineParts(this.titleEl, [obj.name, fieldLabel]);
     this.metaEl.textContent = '';
+    if (this.emptyStateEl) {
+      this.emptyTitleEl.textContent = `No ${fieldLabel} map for ${obj.name}`;
+      this.emptyDescEl.textContent =
+        'This field requires a loaded local HDF5 snapshot or FITS image. Open a local FITS file, switch to a supported field, or retry.';
+      this.emptySwitchNhBtn.hidden = this.syncCtrl.getSnapshot().field === 'nH';
+      this.emptyStateEl.hidden = false;
+    }
     this.syncToolbarUi();
     this.inspector.onMapDataUpdated();
     if (this.active) this.redrawCanvas();
@@ -2005,26 +3762,23 @@ export class FitsWorkspace {
 
   private setActiveMap(next: Map2DDescriptor): void {
     this.noMapText = null;
-    if (this.currentMap && this.currentMap.label !== next.label) {
+    if (this.emptyStateEl) {
+      this.emptyStateEl.hidden = true;
+    }
+    if (this.currentMap && this.currentMapReal && this.currentMap.label !== next.label) {
       this.referenceMap = this.currentMap;
     }
+    if (!this.currentMap || this.currentMap.label !== next.label) {
+      this.customLimits = null;
+    }
     this.currentMap = next;
+    // Callers set the data source first, so a procedural placeholder never becomes a blink reference.
+    this.currentMapReal = this.syncCtrl.getSnapshot().dataSource !== 'procedural-fallback';
   }
 
+  /** The previous real map; never a procedural stand-in (Blink must compare real data). */
   private getBlinkReferenceMap(): Map2DDescriptor | null {
-    if (this.referenceMap) return this.referenceMap;
-    if (!this.currentMap) return null;
-    const st = store.get();
-    const snap = this.syncCtrl.getSnapshot();
-    const altAxis: Map2DAxisId = snap.axis === 'xy' ? 'xz' : 'xy';
-    const key = `${st.activeObject.id}:${snap.field}:${altAxis}`;
-    if (!this.fallbackBlinkRefMap || this.fallbackBlinkRefMap.key !== key) {
-      this.fallbackBlinkRefMap = {
-        key,
-        map: buildHaloProjectionMap(st.activeObject, snap.field, altAxis),
-      };
-    }
-    return this.fallbackBlinkRefMap.map;
+    return this.referenceMap;
   }
 
   private getDisplayMap(): Map2DDescriptor | null {
@@ -2034,6 +3788,21 @@ export class FitsWorkspace {
     return this.currentMap;
   }
 
+  private getActiveFineOverlay(desc: Map2DDescriptor): NonNullable<FitsWorkspace['fineOverlay']> | null {
+    const zoom = this.viewport?.zoom ?? 1;
+    if (!this.fineOverlay || desc !== this.currentMap || zoom <= 1.001) return null;
+    const snap = this.syncCtrl.getSnapshot();
+    if (
+      this.fineOverlay.objId !== store.get().activeObject.id ||
+      this.fineOverlay.field !== snap.field ||
+      this.fineOverlay.axis !== snap.axis ||
+      this.fineOverlay.mode !== this.ytMode
+    ) {
+      return null;
+    }
+    return this.fineOverlay;
+  }
+
   private getProvenanceBadgeText(desc: Map2DDescriptor): string {
     const snap = this.syncCtrl?.getSnapshot();
     if (!snap) return desc.volumeProvenance ?? '';
@@ -2041,34 +3810,39 @@ export class FitsWorkspace {
       return `FITS: ${snap.loadedFitsPath ?? 'local'}`;
     }
     if (snap.dataSource === 'volume-cube') {
-      return (
+      const base =
         desc.volumeProvenance ??
         formatVolume2DProvenance(
           this.activeVolumeMeta?.dim ?? 256,
           this.ytMode,
           this.activeVolumeMeta?.source ?? 'hf-cloud',
-        )
-      );
+        );
+      const fine = this.getActiveFineOverlay(desc);
+      if (!fine) return base;
+      const coarseKey =
+        (this.activeVolumeCube ? hostedCubeLevelKey.get(this.activeVolumeCube) : undefined) ?? 'L0';
+      const levelTag =
+        fine.mode === 'slice'
+          ? fine.levelKey
+          : `${coarseKey}+${fine.levelKey} (±${formatPhysicalLength(fine.coarseHalfKpc, 'kpc', true)})`;
+      return joinInlineParts([base, levelTag]);
     }
-    if (snap.dataSource === 'live-backend') return 'Live Backend Projection';
-    if (snap.dataSource === 'backend-demo') return 'Backend Demo Projection';
+    if (snap.dataSource === 'live-backend') return desc.volumeProvenance ?? 'Live Backend Projection';
+    if (snap.dataSource === 'backend-demo') return desc.volumeProvenance ?? 'Backend Demo Projection';
     return 'Procedural Projection';
   }
 
   private updateHeaderMeta(): void {
     const desc = this.getDisplayMap();
     if (!desc) return;
-    this.titleEl.textContent = desc.label;
-    const sourceBadge = this.getProvenanceBadgeText(desc);
-    const metaParts = [
-      sourceBadge,
-      `${desc.width} x ${desc.height}`,
-      desc.unit,
-    ];
+    // label keeps 'object | field' for FITS OBJECT and filenames; the header shows them as two items.
+    setInlineParts(this.titleEl, desc.label.split(' | '));
+    // Provenance is drawn once, as the canvas badge; the header keeps size and unit.
+    const metaParts = [`${desc.width} × ${desc.height}`, desc.unit];
     if (desc.raDeg !== undefined && desc.decDeg !== undefined) {
       metaParts.push(`RA ${desc.raDeg.toFixed(2)} deg Dec ${desc.decDeg.toFixed(2)} deg`);
     }
-    this.metaEl.textContent = metaParts.join(' | ');
+    setInlineParts(this.metaEl, metaParts);
   }
 
   private computeMapRect(w: number, h: number): { x: number; y: number; w: number; h: number } {
@@ -2129,20 +3903,14 @@ export class FitsWorkspace {
     unit: string,
     isLight: boolean,
     stretchCtx: StretchContext | null,
+    cmapInverted = false,
   ): void {
     const { colorbarBarRect, colorbarGroupRect, compact } = layout;
     const { x: cbX, y: cbY, w: cbW, h: cbH } = colorbarBarRect;
     if (cbH < 24 || cbW < 6 || typeof ctx.fillText !== 'function') return;
 
-    const table = lut(cmapName);
     ctx.save();
-    for (let i = 0; i < cbH; i++) {
-      const frac = 1 - i / Math.max(1, cbH - 1);
-      const u = sampleColorbarStretchFraction(stretchCtx, vLo, vHi, frac);
-      const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
-      ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
-      ctx.fillRect(cbX, cbY + i, cbW, 1);
-    }
+    paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, stretchCtx, cmapInverted);
 
     ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.28)' : 'rgba(255, 255, 255, 0.24)';
     ctx.lineWidth = 1;
@@ -2193,8 +3961,9 @@ export class FitsWorkspace {
     const { scalebarRect, mapRect, compact } = layout;
     const padX = 7;
     if (scalebarRect.h < 18 || scalebarRect.w < padX * 2 + 18) return;
+    const visibleHalfKpc = desc.halfExtentKpc / Math.max(1, this.viewport?.zoom ?? 1);
     const metrics = computeNicePhysicalScalebar(
-      desc.halfExtentKpc,
+      visibleHalfKpc,
       mapRect.w,
       scalebarRect.w - padX * 2,
     );
@@ -2245,9 +4014,13 @@ export class FitsWorkspace {
     const rect = this.canvasEl.getBoundingClientRect();
     const cssW = Math.max(1, Math.floor(rect.width));
     const cssH = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    this.canvasEl.width = Math.round(cssW * dpr);
-    this.canvasEl.height = Math.round(cssH * dpr);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (this.canvasEl.width !== targetW || this.canvasEl.height !== targetH) {
+      this.canvasEl.width = targetW;
+      this.canvasEl.height = targetH;
+    }
     const ctx = this.canvasEl.getContext('2d');
     if (!ctx) return;
     const isLight = store.get().theme === 'light';
@@ -2311,7 +4084,9 @@ export class FitsWorkspace {
   private drawSightlineOverlay(
     ctx: CanvasRenderingContext2D,
     mapRect: { x: number; y: number; w: number; h: number },
+    clipRect?: { x: number; y: number; w: number; h: number },
   ): void {
+    const clip = clipRect ?? mapRect;
     if (!this.syncCtrl.isLiveSynced() || !this.currentMap) return;
     const st = store.get();
     const obj = st.activeObject;
@@ -2321,6 +4096,7 @@ export class FitsWorkspace {
     let proj: ProjectedRay2D;
     let bText: string;
     let bProjText: string;
+    const customRay = customRayFor(obj.id, store.getSelectedSightlineId());
     if (hasHostedVizPack(obj)) {
       // Catalog object: draw the selected hosted ray (the one in Spectra and 3D View) on its own cube, or nothing.
       const rows =
@@ -2332,6 +4108,11 @@ export class FitsWorkspace {
       proj = projectHostedRayTo2D(entry.p0, entry.p1, rows, axis, mapHalfExtentKpc);
       bText = formatHostedImpactKpc(entry.b_kpc, obj);
       bProjText = formatHostedImpactKpc(proj.bProjNorm * mapHalfExtentKpc, obj);
+    } else if (customRay?.p0 && customRay.p1) {
+      // Two-point ray picked in 3D: draw its exact segment, not a full-box line through its b.
+      proj = projectEndpointsTo2DMap(customRay.p0, customRay.p1, axis, mapHalfExtentKpc);
+      bText = formatPhysicalLength(customRay.b_kpc, 'kpc', true);
+      bProjText = formatPhysicalLength(proj.bProjNorm * mapHalfExtentKpc, 'kpc', true);
     } else {
       proj = projectRayTo2DMap(st.ray, axis, bounds.halfBox * bounds.toKpc, mapHalfExtentKpc);
       const bPhys = st.ray.impactB * bounds.halfBox;
@@ -2355,7 +4136,7 @@ export class FitsWorkspace {
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
     ctx.clip();
 
     // Projected 3D ray trajectory line across the active 2D plane
@@ -2430,22 +4211,26 @@ export class FitsWorkspace {
 
     // Compact physical impact-parameter tag (show projected b when foreshortened on this plane)
     const foreshortened = proj.bNorm > 1e-4 && Math.abs(proj.bProjNorm - proj.bNorm) > 0.02;
-    const baseTag = foreshortened ? `Sightline b = ${bText} (b_proj = ${bProjText})` : `Sightline b = ${bText}`;
-    const tag = proj.inBounds ? baseTag : `${baseTag} (off-map)`;
+    const tagName = rayLabels(store.get().activeObject.scale).mapTag;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const textW = ctx.measureText(tag).width;
-    const padX = 6;
-    const boxW = textW + padX * 2;
-    const boxH = 18;
-    let tx = proj.inBounds ? rx + 12 : mapRect.x + 8;
-    let ty = proj.inBounds ? ry - 22 : mapRect.y + 8;
-    if (tx + boxW > mapRect.x + mapRect.w - 6) tx = rx - boxW - 12;
-    if (tx < mapRect.x + 6) tx = mapRect.x + 6;
-    if (ty < mapRect.y + 6) ty = proj.inBounds ? ry + 10 : mapRect.y + 8;
-    const bottomReserve = tx < mapRect.x + mapRect.w * 0.52 ? 36 : 6;
-    if (ty + boxH > mapRect.y + mapRect.h - bottomReserve) {
-      ty = Math.max(mapRect.y + 6, mapRect.y + mapRect.h - boxH - bottomReserve);
-    }
+    const reticleVisible =
+      proj.inBounds &&
+      rx >= clip.x &&
+      rx <= clip.x + clip.w &&
+      ry >= clip.y &&
+      ry <= clip.y + clip.h;
+    const layout = layoutSightlineTag({
+      tagName,
+      bText,
+      bProjText,
+      foreshortened,
+      inBounds: reticleVisible,
+      rx,
+      ry,
+      mapRect: clip,
+      measureWidth: (text) => measureMathText(ctx, text).width,
+    });
+    const { lines, tx, ty, boxW, boxH, padX, lineH } = layout;
 
     const isLight = st.theme === 'light';
     ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.88)';
@@ -2458,9 +4243,420 @@ export class FitsWorkspace {
 
     ctx.fillStyle = isLight ? '#171717' : '#ececec';
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(tag, tx + padX, ty + boxH * 0.5);
+    if (lines.length === 1) {
+      drawMathText(ctx, lines[0], tx + padX, ty + boxH * 0.5, { align: 'left', baseline: 'middle' });
+    } else {
+      for (let i = 0; i < lines.length; i++) {
+        drawMathText(ctx, lines[i], tx + padX, ty + 3 + lineH * (i + 0.5), {
+          align: 'left',
+          baseline: 'middle',
+        });
+      }
+    }
     ctx.restore();
+  }
+
+  private formatScaleInputVal(v: number): string {
+    if (!Number.isFinite(v)) return '0';
+    if (v === 0) return '0';
+    const abs = Math.abs(v);
+    if (abs >= 1e4 || abs < 1e-2) return v.toExponential(3);
+    if (abs >= 100) return v.toFixed(1);
+    return v.toFixed(3);
+  }
+
+  private resolveActiveColormap(desc: Map2DDescriptor | null): {
+    name: string;
+    inverted: boolean;
+    displayName: string;
+  } {
+    const st = store.get();
+    const base = this.customColormap
+      ? this.customColormap
+      : st.colorblindSafe
+        ? 'cividis'
+        : desc?.diverging
+          ? 'coolwarm'
+          : st.transfer.colormap || 'inferno';
+    return {
+      name: base,
+      inverted: this.cmapInverted,
+      displayName: this.cmapInverted ? `${base}_r` : base,
+    };
+  }
+
+  /** Programmatic API: set active 2D colormap (zero network round-trip). */
+  setColormap2D(id: Colormap2DId, inverted?: boolean): void {
+    if (!isColormap2DId(id)) return;
+    this.customColormap = id;
+    if (typeof inverted === 'boolean') this.cmapInverted = inverted;
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  /** Programmatic API: toggle or set colormap inversion (`_r`) (zero network round-trip). */
+  setColormapInverted(inverted: boolean): void {
+    this.cmapInverted = Boolean(inverted);
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  /** Programmatic API: read active 2D colormap state. */
+  getColormap2D(): { name: string; inverted: boolean; displayName: string } {
+    return this.resolveActiveColormap(this.getDisplayMap());
+  }
+
+  /** Programmatic API: set explicit `[vmin, vmax]` bounds (zero network round-trip). */
+  setVminVmax(vmin: number, vmax: number): void {
+    const desc = this.getDisplayMap();
+    const raw = desc ? computeDataRange(desc.values) : { min: 0, max: 1, finiteCount: 0 };
+    const clamped = clampVminVmax(vmin, vmax, raw.min, raw.max);
+    this.customLimits = clamped;
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  /** Programmatic API: read currently active `[vmin, vmax]` limits. */
+  getVminVmax(): [number, number] | null {
+    if (this.customLimits) return [this.customLimits[0], this.customLimits[1]];
+    if (this.rasterCache && Number.isFinite(this.rasterCache.stretchLo) && Number.isFinite(this.rasterCache.stretchHi)) {
+      return [this.rasterCache.stretchLo, this.rasterCache.stretchHi];
+    }
+    const desc = this.getDisplayMap();
+    if (!desc) return null;
+    const sctx = this.buildStretchContext(desc, null);
+    return [sctx.lo, sctx.hi];
+  }
+
+  /** Programmatic API: 1-click quick-scale presets (100% client-side, zero fetch). */
+  applyQuickScale(preset: 'auto_1_99' | 'minmax' | 'sym_max' | 'reset'): void {
+    const desc = this.getDisplayMap();
+    if (preset === 'reset') {
+      this.customLimits = null;
+      this.customColormap = null;
+      this.cmapInverted = false;
+      this.inspector.resetStretchControls('zscale', true);
+      this.syncColorbarStudioUi();
+      this.redrawCanvas();
+      return;
+    }
+    if (!desc) return;
+    if (preset === 'auto_1_99') {
+      this.customLimits = computePercentileRange(desc.values, 1, 99);
+    } else if (preset === 'minmax') {
+      const { min, max } = computeDataRange(desc.values);
+      this.customLimits = clampVminVmax(min, max, 0, 1);
+    } else if (preset === 'sym_max') {
+      this.customLimits = computeSymmetricMaxRange(desc.values);
+    }
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  private setCmapPopoverOpen(open: boolean): void {
+    this.cmapPopoverOpen = open;
+    if (this.cmapPopoverEl) this.cmapPopoverEl.hidden = !open;
+    if (this.cmapTriggerEl) this.cmapTriggerEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  private buildColorbarStudioBar(): HTMLElement {
+    const bar = document.createElement('div');
+    bar.className = 'cgs-fits-cmap-bar';
+    bar.dataset.slot = 'colorbar-studio';
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', '2D colormap and intensity scale controls');
+
+    const categoriesHtml = COLORMAP_2D_CATEGORIES.map((cat) => {
+      const optsHtml = cat.maps
+        .map(
+          (m) => `
+          <button
+            type="button"
+            class="cgs-fits-cmap-opt"
+            role="option"
+            aria-selected="false"
+            data-cmap-id="${m.id}"
+            data-tip="Apply ${m.label} colormap (${cat.label})"
+          >
+            <span class="cgs-fits-cmap-swatch" data-cmap-swatch="${m.id}" style="background:${colormap2DCssGradient(m.id, false)}"></span>
+            <span class="cgs-fits-cmap-name">${m.label}</span>
+          </button>`,
+        )
+        .join('');
+      return `
+        <div class="cgs-fits-cmap-cat" role="group" aria-label="${escapeHtml(cat.label)}">
+          <div class="cgs-fits-cmap-cat-label">${escapeHtml(cat.label)}</div>
+          ${optsHtml}
+        </div>`;
+    }).join('');
+
+    bar.innerHTML = `
+      <div class="cgs-fits-cmap-group">
+        <div class="cgs-fits-cmap-picker">
+          <button
+            type="button"
+            class="cgs-fits-cmap-trigger"
+            data-action="cmap-trigger"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            aria-label="Choose 2D colormap"
+            data-tip="Select publication-grade 2D colormap"
+          >
+            <span class="cgs-fits-cmap-swatch" data-slot="cmap-trigger-swatch"></span>
+            <span class="cgs-fits-cmap-name" data-slot="cmap-trigger-label">inferno</span>
+            <span class="cgs-fits-cmap-caret" aria-hidden="true">&#9662;</span>
+          </button>
+          <div
+            class="cgs-fits-cmap-popover"
+            data-slot="cmap-popover"
+            role="listbox"
+            aria-label="2D Colormap Library"
+            hidden
+          >
+            ${categoriesHtml}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="cmap-invert"
+          aria-pressed="false"
+          data-tip="Invert active colormap (_r)"
+        >Invert (_r)</button>
+      </div>
+
+      <div class="cgs-fits-cmap-group">
+        <label class="cgs-fits-scale-field" data-tip="Minimum value mapped to bottom of colorbar">
+          <span class="cgs-fits-scale-lbl">vmin</span>
+          <input
+            type="number"
+            class="cgs-fits-num"
+            data-slot="vmin-input"
+            step="any"
+            aria-label="Colorbar minimum value (vmin)"
+          />
+          <input
+            type="range"
+            class="cgs-fits-range"
+            data-slot="vmin-slider"
+            min="0"
+            max="1000"
+            step="1"
+            value="0"
+            aria-label="Colorbar minimum slider (vmin)"
+          />
+        </label>
+
+        <label class="cgs-fits-scale-field" data-tip="Maximum value mapped to top of colorbar">
+          <span class="cgs-fits-scale-lbl">vmax</span>
+          <input
+            type="number"
+            class="cgs-fits-num"
+            data-slot="vmax-input"
+            step="any"
+            aria-label="Colorbar maximum value (vmax)"
+          />
+          <input
+            type="range"
+            class="cgs-fits-range"
+            data-slot="vmax-slider"
+            min="0"
+            max="1000"
+            step="1"
+            value="1000"
+            aria-label="Colorbar maximum slider (vmax)"
+          />
+        </label>
+      </div>
+
+      <div class="cgs-fits-cmap-group">
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-auto-p1-99"
+          data-tip="Auto-scale vmin and vmax to 1st and 99th percentiles"
+        >Auto (1–99%)</button>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-minmax"
+          data-tip="Scale colorbar to full finite data min and max"
+        >Min–Max</button>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-sym"
+          data-tip="Symmetric scale around zero (ideal for velocity and residual maps)"
+        >Sym ±max</button>
+        <button
+          type="button"
+          class="cgs-fits-cmap-btn"
+          data-action="scale-reset"
+          data-tip="Reset colormap, invert, stretch, bias, contrast, and vmin/vmax to defaults"
+        >Reset</button>
+      </div>
+    `;
+
+    this.cmapTriggerEl = bar.querySelector('[data-action="cmap-trigger"]')!;
+    this.cmapTriggerSwatchEl = bar.querySelector('[data-slot="cmap-trigger-swatch"]')!;
+    this.cmapTriggerLabelEl = bar.querySelector('[data-slot="cmap-trigger-label"]')!;
+    this.cmapPopoverEl = bar.querySelector('[data-slot="cmap-popover"]')!;
+    this.cmapInvertBtnEl = bar.querySelector('[data-action="cmap-invert"]')!;
+    this.vminInputEl = bar.querySelector('[data-slot="vmin-input"]')!;
+    this.vminSliderEl = bar.querySelector('[data-slot="vmin-slider"]')!;
+    this.vmaxInputEl = bar.querySelector('[data-slot="vmax-input"]')!;
+    this.vmaxSliderEl = bar.querySelector('[data-slot="vmax-slider"]')!;
+
+    this.cmapTriggerEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      uisfx.play('select');
+      this.setCmapPopoverOpen(!this.cmapPopoverOpen);
+    });
+
+    this.cmapPopoverEl.addEventListener('click', (e) => {
+      const opt = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cmap-id]');
+      const id = opt?.dataset.cmapId;
+      if (!id || !isColormap2DId(id)) return;
+      uisfx.play('select');
+      this.setCmapPopoverOpen(false);
+      this.setColormap2D(id);
+    });
+
+    this.cmapInvertBtnEl.addEventListener('click', () => {
+      uisfx.play('select');
+      this.setColormapInverted(!this.cmapInverted);
+    });
+
+    const onSliderChange = (which: 'vmin' | 'vmax'): void => {
+      const [sLo, sHi] = this.sliderBounds;
+      const span = Math.max(sHi - sLo, 1e-38);
+      let loVal = sLo + (Number(this.vminSliderEl.value) / 1000) * span;
+      let hiVal = sLo + (Number(this.vmaxSliderEl.value) / 1000) * span;
+      if (which === 'vmin' && loVal >= hiVal) {
+        hiVal = Math.min(sHi, loVal + span * 0.002);
+        if (loVal >= hiVal) loVal = Math.max(sLo, hiVal - span * 0.002);
+      } else if (which === 'vmax' && hiVal <= loVal) {
+        loVal = Math.max(sLo, hiVal - span * 0.002);
+        if (hiVal <= loVal) hiVal = Math.min(sHi, loVal + span * 0.002);
+      }
+      this.customLimits = clampVminVmax(loVal, hiVal, sLo, sHi);
+      this.vminInputEl.value = this.formatScaleInputVal(this.customLimits[0]);
+      this.vmaxInputEl.value = this.formatScaleInputVal(this.customLimits[1]);
+      this.redrawCanvas();
+    };
+
+    this.vminSliderEl.addEventListener('input', () => onSliderChange('vmin'));
+    this.vmaxSliderEl.addEventListener('input', () => onSliderChange('vmax'));
+
+    const onNumericCommit = (): void => {
+      const loRaw = Number(this.vminInputEl.value);
+      const hiRaw = Number(this.vmaxInputEl.value);
+      if (!Number.isFinite(loRaw) || !Number.isFinite(hiRaw)) return;
+      if (loRaw >= hiRaw) return;
+      this.setVminVmax(loRaw, hiRaw);
+    };
+
+    this.vminInputEl.addEventListener('change', onNumericCommit);
+    this.vmaxInputEl.addEventListener('change', onNumericCommit);
+    this.vminInputEl.addEventListener('input', onNumericCommit);
+    this.vmaxInputEl.addEventListener('input', onNumericCommit);
+
+    bar.querySelector('[data-action="scale-auto-p1-99"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('auto_1_99');
+    });
+    bar.querySelector('[data-action="scale-minmax"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('minmax');
+    });
+    bar.querySelector('[data-action="scale-sym"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('sym_max');
+    });
+    bar.querySelector('[data-action="scale-reset"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyQuickScale('reset');
+    });
+
+    const onDocClick = (e: MouseEvent): void => {
+      if (!this.cmapPopoverOpen) return;
+      if (!this.cmapPopoverEl.contains(e.target as Node) && !this.cmapTriggerEl.contains(e.target as Node)) {
+        this.setCmapPopoverOpen(false);
+      }
+    };
+    const onDocKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && this.cmapPopoverOpen) {
+        this.setCmapPopoverOpen(false);
+        this.cmapTriggerEl.focus();
+      }
+    };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onDocKeyDown);
+    this.detachCmapDocListeners = () => {
+      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+
+    return bar;
+  }
+
+  private syncColorbarStudioUi(): void {
+    if (!this.cmapTriggerEl) return;
+    const desc = this.getDisplayMap();
+    const active = this.resolveActiveColormap(desc);
+
+    const cmapSyncKey = `${active.name}|${active.inverted ? 'r' : 'n'}`;
+    if (cmapSyncKey !== this.lastSyncedCmapKey) {
+      this.lastSyncedCmapKey = cmapSyncKey;
+      this.cmapTriggerSwatchEl.style.background = colormap2DCssGradient(active.name, active.inverted);
+      this.cmapTriggerLabelEl.textContent = active.displayName;
+      this.cmapInvertBtnEl.setAttribute('aria-pressed', active.inverted ? 'true' : 'false');
+
+      this.cmapPopoverEl.querySelectorAll<HTMLButtonElement>('[data-cmap-id]').forEach((opt) => {
+        const id = opt.dataset.cmapId || '';
+        opt.setAttribute('aria-selected', id === active.name ? 'true' : 'false');
+        const sw = opt.querySelector<HTMLElement>('[data-cmap-swatch]');
+        if (sw) sw.style.background = colormap2DCssGradient(id, active.inverted);
+      });
+    }
+
+    if (!desc) return;
+    const raw = computeDataRange(desc.values);
+    const activeLo = this.customLimits
+      ? this.customLimits[0]
+      : this.rasterCache?.map === desc
+        ? this.rasterCache.stretchLo
+        : raw.min;
+    const activeHi = this.customLimits
+      ? this.customLimits[1]
+      : this.rasterCache?.map === desc
+        ? this.rasterCache.stretchHi
+        : raw.max;
+
+    const [safeLo, safeHi] = clampVminVmax(activeLo, activeHi, raw.min, raw.max);
+    let sLo = Math.min(raw.min, safeLo);
+    let sHi = Math.max(raw.max, safeHi);
+    if (desc.diverging) {
+      const m = Math.max(Math.abs(sLo), Math.abs(sHi));
+      if (m > 0) {
+        sLo = Math.min(sLo, -m);
+        sHi = Math.max(sHi, m);
+      }
+    }
+    this.sliderBounds = clampVminVmax(sLo, sHi, safeLo, safeHi);
+    const span = Math.max(this.sliderBounds[1] - this.sliderBounds[0], 1e-38);
+
+    const loPos = Math.max(0, Math.min(1000, Math.round(((safeLo - this.sliderBounds[0]) / span) * 1000)));
+    const hiPos = Math.max(0, Math.min(1000, Math.round(((safeHi - this.sliderBounds[0]) / span) * 1000)));
+    this.vminSliderEl.value = String(loPos);
+    this.vmaxSliderEl.value = String(hiPos);
+
+    if (document.activeElement !== this.vminInputEl) {
+      this.vminInputEl.value = this.formatScaleInputVal(safeLo);
+    }
+    if (document.activeElement !== this.vmaxInputEl) {
+      this.vmaxInputEl.value = this.formatScaleInputVal(safeHi);
+    }
   }
 
   private buildStretchContext(
@@ -2480,6 +4676,7 @@ export class FitsWorkspace {
       lo = 0;
       hi = 1;
     }
+    const effectiveLocked = lockedLimits ?? this.customLimits;
     return prepareStretchContext(
       values,
       lo,
@@ -2489,7 +4686,7 @@ export class FitsWorkspace {
       false,
       this.inspector.getContrast(),
       this.inspector.getBias(),
-      lockedLimits,
+      effectiveLocked,
     );
   }
 
@@ -2498,15 +4695,37 @@ export class FitsWorkspace {
     const frameA = this.currentMap;
     if (!frameA || desc === frameA) return null;
     if (!this.inspector.isBlinking() || !this.inspector.isFrameScaleMatched()) return null;
-    const key = this.inspector.getStretchCacheKey();
+    const customKey = this.customLimits ? this.customLimits.join(',') : '';
+    const key = `${this.inspector.getStretchCacheKey()}|${customKey}`;
     if (this.frameALimits?.map !== frameA || this.frameALimits.key !== key) {
       const sctx = this.buildStretchContext(frameA, null);
-      this.frameALimits = { map: frameA, key, limits: [sctx.lo, sctx.hi] };
+      let limits: [number, number] = [sctx.lo, sctx.hi];
+      if (sctx.diverging && !sctx.customLimits) {
+        const vmax = Math.max(Math.abs(sctx.lo), Math.abs(sctx.hi), 1e-38);
+        limits = [-vmax, vmax];
+      }
+      this.frameALimits = { map: frameA, key, limits };
     }
     return this.frameALimits.limits;
   }
 
+  /** Coalesce rapid pan/zoom/resize redraws into one animation frame per vsync. */
+  scheduleRedraw(): void {
+    if (this.destroyed) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawCanvas();
+      return;
+    }
+    if (this.redrawRafId !== null) return;
+    this.redrawRafId = requestAnimationFrame(() => {
+      this.redrawRafId = null;
+      if (this.destroyed || !this.active) return;
+      this.redrawCanvas();
+    });
+  }
+
   redrawCanvas(): void {
+    this.syncBodyRailState();
     const desc = this.getDisplayMap();
     if (!desc) {
       if (this.noMapText) this.drawNoMap(this.noMapText);
@@ -2515,10 +4734,12 @@ export class FitsWorkspace {
     const rect = this.canvasEl.getBoundingClientRect();
     const cssW = Math.max(1, Math.floor(rect.width));
     const cssH = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    if (this.canvasEl.width !== Math.round(cssW * dpr) || this.canvasEl.height !== Math.round(cssH * dpr)) {
-      this.canvasEl.width = Math.round(cssW * dpr);
-      this.canvasEl.height = Math.round(cssH * dpr);
+    const dpr = getCappedDpr();
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (this.canvasEl.width !== targetW || this.canvasEl.height !== targetH) {
+      this.canvasEl.width = targetW;
+      this.canvasEl.height = targetH;
     }
 
     const ctx = this.canvasEl.getContext('2d');
@@ -2536,13 +4757,12 @@ export class FitsWorkspace {
       const hudLayout = computeFitsCanvasHudLayout(cssW, cssH, width / Math.max(1, height));
       const mapRect = hudLayout.mapRect;
 
-      const cmapName = st.colorblindSafe
-        ? 'cividis'
-        : desc.diverging
-          ? 'coolwarm'
-          : st.transfer.colormap || 'inferno';
+      const activeCmap = this.resolveActiveColormap(desc);
+      const cmapName = activeCmap.name;
+      const cmapInverted = activeCmap.inverted;
       const locked = this.getBlinkMatchedLimits(desc);
-      const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}|${locked ? locked.join(',') : ''}`;
+      const effectiveLimits = locked ?? this.customLimits;
+      const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}|${cmapInverted ? 'r' : 'n'}|${effectiveLimits ? effectiveLimits.join(',') : ''}`;
 
       let offscreen: HTMLCanvasElement | null = null;
       if (
@@ -2554,7 +4774,7 @@ export class FitsWorkspace {
       } else {
         const sctx = this.buildStretchContext(desc, locked);
 
-        const table = lut(cmapName);
+        const table = getColormap2DLut(cmapName, cmapInverted);
 
         const nextCanvas = document.createElement('canvas');
         nextCanvas.width = width;
@@ -2596,22 +4816,93 @@ export class FitsWorkspace {
         }
       }
 
+      const viewMapRect = computeViewMapRect(mapRect, this.viewport);
       if (offscreen) {
+        const fine = this.getActiveFineOverlay(desc);
+        const isZoomed = (this.viewport?.zoom ?? 1) > 1.001;
+        ctx.save();
+        if (
+          (isZoomed || fine) &&
+          typeof ctx.beginPath === 'function' &&
+          typeof ctx.rect === 'function' &&
+          typeof ctx.clip === 'function'
+        ) {
+          ctx.beginPath();
+          ctx.rect(mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+          ctx.clip();
+        }
         ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+        if (isZoomed) {
+          drawImageCroppedToRect(ctx, offscreen, viewMapRect, mapRect);
+        } else {
+          ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+        }
+
+        // Composite finer hosted level Lk strictly within its [-h_k, +h_k]^2 footprint over L0,
+        // using L0's exact StretchContext so there is zero color seam at the level boundary.
+        const baseStretch = this.rasterCache?.map === desc ? this.rasterCache.stretchCtx : null;
+        if (fine && baseStretch && isValidImageDataDimensions(fine.width, fine.height)) {
+          let fineCanvas: HTMLCanvasElement | null = null;
+          if (
+            this.fineRasterCache &&
+            this.fineRasterCache.overlay === fine &&
+            this.fineRasterCache.key === cacheKey
+          ) {
+            fineCanvas = this.fineRasterCache.canvas;
+          } else {
+            const table = getColormap2DLut(cmapName, cmapInverted);
+            const fc = document.createElement('canvas');
+            fc.width = fine.width;
+            fc.height = fine.height;
+            const fctx = fc.getContext('2d');
+            if (fctx) {
+              const img = fctx.createImageData(fine.width, fine.height);
+              const data = img.data;
+              for (let iy = 0; iy < fine.height; iy++) {
+                const srcRow = fine.yUp ? fine.height - 1 - iy : iy;
+                for (let ix = 0; ix < fine.width; ix++) {
+                  const val = fine.values[srcRow * fine.width + ix];
+                  const pxIdx = (iy * fine.width + ix) * 4;
+                  if (!Number.isFinite(val)) {
+                    data[pxIdx] = 12;
+                    data[pxIdx + 1] = 16;
+                    data[pxIdx + 2] = 24;
+                    data[pxIdx + 3] = 255;
+                  } else {
+                    const u = evalStretchValue(baseStretch, val);
+                    const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+                    data[pxIdx] = table[lutIdx];
+                    data[pxIdx + 1] = table[lutIdx + 1];
+                    data[pxIdx + 2] = table[lutIdx + 2];
+                    data[pxIdx + 3] = 255;
+                  }
+                }
+              }
+              fctx.putImageData(img, 0, 0);
+              fineCanvas = fc;
+              this.fineRasterCache = { overlay: fine, key: cacheKey, canvas: fc };
+            }
+          }
+          if (fineCanvas) {
+            const footprintRect = computeFootprintRect(viewMapRect, fine.halfExtentKpc, desc.halfExtentKpc);
+            drawImageCroppedToRect(ctx, fineCanvas, footprintRect, mapRect);
+          }
+        }
+        ctx.restore();
       }
 
       ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(255,255,255,0.18)';
       ctx.lineWidth = 1;
       ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
 
-      this.drawSightlineOverlay(ctx, mapRect);
-      this.inspector.drawMapOverlays(ctx, mapRect, desc);
+      this.drawSightlineOverlay(ctx, viewMapRect, mapRect);
+      this.inspector.drawMapOverlays(ctx, viewMapRect, desc, mapRect);
 
       const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;
       const cbHi = this.rasterCache?.map === desc ? this.rasterCache.stretchHi : 1;
       const cbStretch = this.rasterCache?.map === desc ? this.rasterCache.stretchCtx : null;
-      this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight, cbStretch);
+      this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight, cbStretch, cmapInverted);
+      this.syncColorbarStudioUi();
       this.drawCanvasScalebar(ctx, hudLayout, desc, isLight);
       this.drawCanvasProvenanceBadge(ctx, hudLayout, this.getProvenanceBadgeText(desc), isLight);
     } finally {
@@ -2622,23 +4913,127 @@ export class FitsWorkspace {
   destroy(): void {
     this.destroyed = true;
     this.fetchAbort?.abort();
+    this.levelsAbort?.abort();
+    this.levelsAbort = null;
+    if (this.inFlightDone) {
+      const done = this.inFlightDone;
+      this.inFlightDone = null;
+      done();
+    }
+    this.cancelFineLevelWork();
     disposeVolume2DProjection();
     this.rasterCache = null;
+    this.fineOverlay = null;
+    this.fineRasterCache = null;
+    this.hostedLevels = null;
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
+    this.activeSigmaCube = null;
     this.activeVolumeMeta = null;
     this.volumeCubeCache.clear();
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.redrawRafId !== null) {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
     this.fetchGen = (this.fetchGen ?? 0) + 1;
     this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
+    this.detachCmapDocListeners?.();
+    this.detachCmapDocListeners = null;
+    this.detachViewport?.();
+    this.detachViewport = null;
     this.detachCanvas?.();
     this.ro?.disconnect();
+    disconnectSwipePillIndicator(this.axisGroupEl);
     this.unsubStore?.();
     this.inspector.destroy();
   }
+}
+
+export interface SightlineTagLayout {
+  lines: string[];
+  tx: number;
+  ty: number;
+  boxW: number;
+  boxH: number;
+  padX: number;
+  lineH: number;
+}
+
+/**
+ * Compute sightline impact-parameter tag text and box geometry strictly inside `mapRect`.
+ * Compacts the leading "Sightline " prefix or wraps to two lines on narrow (e.g. 390px phone)
+ * maps so the tag is never clipped at the map edge.
+ */
+export function layoutSightlineTag(params: {
+  tagName: string;
+  bText: string;
+  bProjText: string;
+  foreshortened: boolean;
+  inBounds: boolean;
+  rx: number;
+  ry: number;
+  mapRect: { x: number; y: number; w: number; h: number };
+  measureWidth: (text: string) => number;
+}): SightlineTagLayout {
+  const { tagName, bText, bProjText, foreshortened, inBounds, rx, ry, mapRect, measureWidth } = params;
+  const padX = 6;
+  const lineH = 14;
+  const margin = 6;
+  const maxBoxW = Math.max(40, mapRect.w - margin * 2);
+  const maxTextW = Math.max(20, maxBoxW - padX * 2);
+
+  const baseFull = foreshortened
+    ? `${tagName} = ${bText} (b_{proj} = ${bProjText})`
+    : `${tagName} = ${bText}`;
+  const fullTag = inBounds ? baseFull : `${baseFull} (off-map)`;
+
+  const compactPrefix = tagName.replace(/^Sightline\s+/i, '').trim() || 'b';
+  const baseCompact = foreshortened
+    ? `${compactPrefix} = ${bText} (b_{proj} = ${bProjText})`
+    : `${compactPrefix} = ${bText}`;
+  const compactTag = inBounds ? baseCompact : `${baseCompact} (off-map)`;
+
+  let lines: string[];
+  if (measureWidth(fullTag) <= maxTextW) {
+    lines = [fullTag];
+  } else if (measureWidth(compactTag) <= maxTextW) {
+    lines = [compactTag];
+  } else if (foreshortened) {
+    lines = [
+      `${compactPrefix} = ${bText}`,
+      inBounds ? `b_{proj} = ${bProjText}` : `b_{proj} = ${bProjText} (off-map)`,
+    ];
+  } else if (!inBounds) {
+    lines = [`${compactPrefix} = ${bText}`, '(off-map)'];
+  } else {
+    lines = [compactTag];
+  }
+
+  const widest = Math.max(...lines.map((line) => measureWidth(line)));
+  const boxW = Math.min(maxBoxW, widest + padX * 2);
+  const boxH = lines.length === 1 ? 18 : lines.length * lineH + 6;
+
+  const minX = mapRect.x + margin;
+  const maxX = Math.max(minX, mapRect.x + mapRect.w - margin - boxW);
+  let tx = inBounds ? rx + 12 : mapRect.x + 8;
+  if (tx > maxX) {
+    const leftCandidate = rx - boxW - 12;
+    tx = inBounds && leftCandidate >= minX && leftCandidate <= maxX ? leftCandidate : maxX;
+  }
+  if (tx < minX) tx = minX;
+
+  let ty = inBounds ? ry - boxH - 4 : mapRect.y + 8;
+  if (ty < mapRect.y + margin) ty = inBounds ? ry + 10 : mapRect.y + 8;
+  const bottomReserve = tx < mapRect.x + mapRect.w * 0.52 ? 36 : margin;
+  if (ty + boxH > mapRect.y + mapRect.h - bottomReserve) {
+    ty = Math.max(mapRect.y + margin, mapRect.y + mapRect.h - boxH - bottomReserve);
+  }
+
+  return { lines, tx, ty, boxW, boxH, padX, lineH };
 }

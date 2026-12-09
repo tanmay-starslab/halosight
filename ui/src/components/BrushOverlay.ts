@@ -171,8 +171,9 @@ export function ensureBrushStyles(): void {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      height: 22px;
-      padding: 0 6px 0 7px;
+      min-height: 24px;
+      height: 24px;
+      padding: 0 4px 0 7px;
       border-radius: 999px;
       border: 1px solid var(--border-strong);
       background: var(--bg-surface-2);
@@ -191,6 +192,9 @@ export function ensureBrushStyles(): void {
       flex-shrink: 0;
     }
     .cgs-subset-chip-op {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
       font-size: 10.5px;
       font-weight: 700;
       color: var(--text-secondary);
@@ -203,6 +207,9 @@ export function ensureBrushStyles(): void {
       color: var(--text-primary);
     }
     .cgs-subset-chip-name {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
       font-weight: 600;
       color: var(--text-primary);
       cursor: pointer;
@@ -214,8 +221,10 @@ export function ensureBrushStyles(): void {
       white-space: nowrap;
     }
     .cgs-subset-chip-del {
-      width: 15px;
-      height: 15px;
+      width: 24px;
+      height: 24px;
+      min-width: 24px;
+      min-height: 24px;
       border-radius: 50%;
       display: inline-flex;
       align-items: center;

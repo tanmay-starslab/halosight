@@ -261,6 +261,7 @@ async fn audit66a_02_upstream_workbenches_enforce_execution_policy() {
 
     let cases = vec![
         (Method::GET, "/api/yt-workbench/status", None),
+        (Method::GET, "/api/yt-workbench/browse", None),
         (
             Method::POST,
             "/api/yt-workbench/load",

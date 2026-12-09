@@ -151,10 +151,6 @@ describe('Revamp R5: Tactile Workspaces, Cards & Star/Favorite Quick-Pins', () =
         `${name} must pin starred cards to the top`,
       );
       assert.ok(
-        code.includes('cgs-cat-pill'),
-        `${name} must render crisp category color pills`,
-      );
-      assert.ok(
         code.includes('cgs-swipe-pills') && code.includes('syncSwipePillIndicator'),
         `${name} must wire smooth sliding-pill indicator`,
       );

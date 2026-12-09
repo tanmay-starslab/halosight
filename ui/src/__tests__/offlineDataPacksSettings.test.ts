@@ -5,9 +5,13 @@ import { describe, it } from 'node:test';
 import {
   clearClientDatasetCache,
   fetchHostedCatalog,
+  fetchLocalPackfileVolumeCube,
+  fetchPackfileStatusCached,
+  fetchVolumeCube,
   getClientCacheBytes,
   toServerAssetUrl,
 } from '../api/coreClient';
+import { CATALOG_OBJECTS } from '../data/catalog';
 import {
   OFFLINE_PACK_CLI_COMMAND,
   OFFLINE_PACK_TIERS,
@@ -150,23 +154,13 @@ describe('Wave 84E: Offline Data Packs status probing and graceful degradation',
     assert.match(renderOfflinePackTiersHtml(status), /Ready Offline/);
   });
 
-  it('falls back to /api/offline-packs/status when /api/packfile/status returns 404', async () => {
+  it('does not probe nonexistent /api/offline-packs/status when /api/packfile/status returns 404', async () => {
+    const requestedPaths: string[] = [];
     const mockFetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
+      requestedPaths.push(url);
       if (url.endsWith('/api/packfile/status')) {
         return { ok: false, status: 404 } as unknown as Response;
-      }
-      if (url.endsWith('/api/offline-packs/status')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            pack_count: 3,
-            preview_pack_ready: true,
-            total_mb: 142.5,
-            cache_dir: '~/.cache/cosmic-gas-studio',
-          }),
-        } as unknown as Response;
       }
       return {
         ok: true,
@@ -181,12 +175,35 @@ describe('Wave 84E: Offline Data Packs status probing and graceful degradation',
 
     const status = await probeOfflinePacksStatus('http://127.0.0.1:8790', mockFetch);
     assert.equal(status.serverReachable, true);
-    assert.equal(status.localPackCount, 3);
+    assert.equal(status.localPackCount, null);
     assert.equal(status.cacheFiles, 12);
     assert.equal(status.cacheMb, 142.5);
-    assert.equal(status.previewPackReady, true);
-    assert.match(status.summaryLine, /3 local packs detected/);
-    assert.match(status.summaryLine, /142\.5 MB local cache/);
+    assert.equal(
+      requestedPaths.some((p) => p.endsWith('/api/offline-packs/status')),
+      false,
+      'Must never probe removed /api/offline-packs/status endpoint',
+    );
+  });
+
+  it('preserves pack total_size_bytes when telemetry cache_mb > 0 and avoids false mmap copy', () => {
+    const summary = buildOfflinePacksStatusSummary({
+      telemetry: { cache_files: 5, cache_mb: 10.0 },
+      packStatus: {
+        file_count: 1,
+        files: [{ filename: 'tng50_256.cgs-pack', valid: true }],
+        total_entries: 12,
+        total_size_bytes: 20 * 1024 * 1024,
+        offline_ready: true,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+      browserMemoryCacheBytes: 0,
+    });
+    assert.equal(summary.packMb, 20);
+    assert.equal(summary.cacheMb, 30);
+    assert.equal(summary.previewPackReady, false, 'Tier 2 pack alone must not mark Tier 1 preview ready');
+    const tiersHtml = renderOfflinePackTiersHtml(summary);
+    assert.equal(tiersHtml.toLowerCase().includes('mmap'), false, 'Tier copy must not claim mmap reads');
   });
 
   it('degrades cleanly and marks previewPackReady unknown when pack endpoints return 404', async () => {
@@ -299,7 +316,7 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
     assert.equal(OFFLINE_PACK_TIERS.length, 3);
     const html = renderOfflinePackTiersHtml();
     assert.match(html, /Tier 1: Built-in Analytic \+ 64\^3 Preview Pack \(~15 MB\)/);
-    assert.match(html, /Tier 2: Local 256\^3 Packfile Cache \(microsecond mmap reads\)/);
+    assert.match(html, /Tier 2: Local 256\^3 Packfile Cache \(indexed SSD reads\)/);
     assert.match(html, /Tier 3: On-Demand Archive Streaming/);
     assert.equal(/\stitle=/.test(html), false, 'Tier HTML must not contain raw title=');
     assert.equal(html.includes('\u00b7'), false, 'Tier HTML must not contain middle dots');
@@ -379,6 +396,239 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
         'In-flight load started before clearClientDatasetCache() must not repopulate cache',
       );
     } finally {
+      globalThis.fetch = prevFetch;
+      if (prevStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        (globalThis as Record<string, unknown>).localStorage = prevStorage;
+      }
+    }
+  });
+
+  it('detects volume.cgspack 64^3 preview readiness, handles pack_dir_configured=false, guards packfileStatusCache, and respects preferLocalPacks=false', async () => {
+    // 1. volume.cgspack with 64^3 lod=0 entries marks previewPackReady = true
+    const volSummary = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        pack_dir_configured: true,
+        pack_dir_exists: true,
+        files: [
+          {
+            filename: 'volume.cgspack',
+            valid: true,
+            entry_count: 1,
+            entries: [{ object_id: 'dreams/0892', level: 0, field: 'density', dims: [64, 64, 64], dtype: 'u8' }],
+          },
+        ],
+        total_entries: 1,
+        offline_ready: true,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(volSummary.previewPackReady, true);
+
+    // 2. pack_dir_configured=false keeps previewPackReady = null (Analytic Ready, not Analytic Only)
+    const unconfiguredSummary = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        pack_dir_configured: false,
+        pack_dir_exists: false,
+        files: [],
+        file_count: 0,
+        total_entries: 0,
+        offline_ready: false,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(unconfiguredSummary.previewPackReady, null);
+
+    // 3. fetchPackfileStatusCached generation guard + preferLocalPacks=false skips /api/packfile/entry
+    const prevStorage = (globalThis as Record<string, unknown>).localStorage;
+    const prevFetch = globalThis.fetch;
+    const storage = new MemoryStorage();
+    (globalThis as Record<string, unknown>).localStorage = storage;
+
+    try {
+      clearClientDatasetCache();
+      let releaseStatus!: () => void;
+      const statusGate = new Promise<void>((resolve) => {
+        releaseStatus = resolve;
+      });
+      let statusFetchCount = 0;
+      const requestedUrls: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.includes('/api/packfile/status')) {
+          statusFetchCount += 1;
+          await statusGate;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ offline_ready: true, files: [] }),
+          } as unknown as Response;
+        }
+        return { ok: false, status: 404 } as unknown as Response;
+      }) as typeof fetch;
+
+      const inflightStatus = fetchPackfileStatusCached();
+      clearClientDatasetCache();
+      releaseStatus();
+      await inflightStatus;
+      // Next call must re-fetch because clearClientDatasetCache invalidated the in-flight write
+      await fetchPackfileStatusCached();
+      assert.equal(statusFetchCount, 2);
+
+      // preferLocalPacks=false must skip /api/packfile/status and /api/packfile/entry in fetchVolumeCube
+      requestedUrls.length = 0;
+      clearClientDatasetCache();
+      setPreferLocalOfflinePacks(false, storage);
+      const syntheticCube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: CATALOG_OBJECTS[0],
+        field: 'nH',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 2,
+      });
+      assert.equal(syntheticCube.source, 'synthetic');
+      assert.equal(
+        requestedUrls.some((u) => u.includes('/api/packfile/')),
+        false,
+        'preferLocalPacks=false must not query /api/packfile/*',
+      );
+
+      // 4. Truncated >128-entry packs whose level=0 preview entries appear after index 128
+      const truncOnly = buildOfflinePacksStatusSummary({
+        telemetry: null,
+        packStatus: {
+          pack_dir_configured: true,
+          pack_dir_exists: true,
+          files: [
+            {
+              filename: 'archive_200.cgs-pack',
+              valid: true,
+              entry_count: 200,
+              entries_truncated: true,
+              entries: [{ object_id: 'other-halo', level: 2, field: 'nH', dims: [128, 128, 128], dtype: 'u8' }],
+            },
+          ],
+          total_entries: 200,
+          offline_ready: true,
+        },
+        browserOnline: true,
+        preferLocalPacks: true,
+      });
+      assert.equal(
+        truncOnly.previewPackReady,
+        null,
+        'truncated >128-entry pack without preview in prefix must not falsely report previewPackReady=false',
+      );
+
+      // probeOfflinePacksStatus paginates ?offset=128&limit=128 and detects level=0 <=64^3 past index 128
+      const pagedMockFetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/api/telemetry')) {
+          return new Response(JSON.stringify({ cache_files: 0, cache_mb: 0 }), { status: 200 });
+        }
+        if (u.includes('/api/packfile/status')) {
+          const parsed = new URL(u, 'http://127.0.0.1');
+          const offset = Number(parsed.searchParams.get('offset') ?? '0');
+          return new Response(
+            JSON.stringify({
+              pack_dir_configured: true,
+              pack_dir_exists: true,
+              offline_ready: true,
+              total_entries: 200,
+              files: [
+                {
+                  filename: 'archive_200.cgs-pack',
+                  valid: true,
+                  entry_count: 200,
+                  entries_truncated: offset === 0,
+                  entries:
+                    offset === 0
+                      ? [{ object_id: 'other-halo', level: 2, field: 'nH', dims: [128, 128, 128], dtype: 'u8' }]
+                      : [{ object_id: 'halo-preview', level: 0, field: 'nH', dims: [64, 64, 64], dtype: 'u8' }],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+      const probedTrunc = await probeOfflinePacksStatus('http://127.0.0.1:8790', pagedMockFetch);
+      assert.equal(
+        probedTrunc.previewPackReady,
+        true,
+        'probeOfflinePacksStatus must paginate truncated packs and detect level=0 preview past index 128',
+      );
+
+      // 5. Catalog object with vizBaseUrl/vizManifestUrl resolves local CGSPACK1 pack before remote manifest/cubes
+      clearClientDatasetCache();
+      setPreferLocalOfflinePacks(true, storage);
+      const hostedObj = CATALOG_OBJECTS.find((o) => Boolean(o.vizBaseUrl && o.vizManifestUrl));
+      assert.ok(hostedObj, 'expected catalog object with vizBaseUrl/vizManifestUrl');
+      const seenUrls: string[] = [];
+      const packVoxels = new Uint8Array([10, 40, 80, 120, 160, 200, 220, 250]);
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        seenUrls.push(u);
+        if (u.includes('/api/packfile/status')) {
+          return new Response(
+            JSON.stringify({
+              offline_ready: true,
+              files: [
+                {
+                  filename: 'catalog_local.cgs-pack',
+                  valid: true,
+                  entry_count: 1,
+                  entries: [{ object_id: hostedObj.id, level: 4, field: 'nH', dims: [2, 2, 2], dtype: 'u8' }],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/api/packfile/entry')) {
+          return new Response(packVoxels.buffer, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-pack-dims': '2x2x2',
+              'x-cgs-pack-dtype': 'u8',
+            },
+          });
+        }
+        throw new Error(`Unexpected remote fetch: ${u}`);
+      }) as typeof fetch;
+
+      const localPackCube = await fetchLocalPackfileVolumeCube({
+        engineMode: 'hf-cloud',
+        object: hostedObj,
+        field: 'nH',
+        center: [0, 0, 0],
+        halfExtent: hostedObj.boxSize * 0.5,
+        lodLevel: 4,
+      });
+      assert.ok(localPackCube, 'fetchLocalPackfileVolumeCube must resolve catalog object from local CGSPACK1');
+      assert.equal(localPackCube.dim, 2);
+      assert.equal(seenUrls.some((u) => u.includes('huggingface.co') || u.includes('manifest_v2.json')), false);
+
+      // Verify FitsWorkspace, Viewport3D, unified3d, and vizload wire CGSPACK1 local pack resolution
+      const fitsSrc = readFileSync(resolve(process.cwd(), 'src/components/FitsWorkspace.ts'), 'utf8');
+      assert.match(fitsSrc, /fetchLocalPackfileVolumeCube\(/);
+      const vpSrc = readFileSync(resolve(process.cwd(), 'src/components/Viewport3D.ts'), 'utf8');
+      assert.match(vpSrc, /prefer_local:/);
+      const u3dSrc = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
+      assert.match(u3dSrc, /\/api\/packfile\/status/);
+      const vizloadSrc = readFileSync(resolve(process.cwd(), '..', 'portals/shared/js/vizload.js'), 'utf8');
+      assert.match(vizloadSrc, /\/api\/packfile\/entry/);
+    } finally {
+      clearClientDatasetCache();
       globalThis.fetch = prevFetch;
       if (prevStorage === undefined) {
         delete (globalThis as Record<string, unknown>).localStorage;

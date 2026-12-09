@@ -1,8 +1,8 @@
 /* ===== Wave 45A: Dark Matter Halo & SPARC Mass-Model Lab ===== */
 .dmh-card {
   width: min(1380px, calc(100vw - 24px));
-  height: min(824px, calc(100vh - 28px));
-  max-height: calc(100vh - 28px);
+  height: min(824px, calc(var(--vh, 100vh) - 28px));
+  max-height: calc(var(--vh, 100vh) - 28px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);

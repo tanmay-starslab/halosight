@@ -7,6 +7,8 @@ import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathForm
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { lockGlobalCursor, setElementCursor } from '../lib/cursorState';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 export type MhdSourceId = 'demo_turbulent_dynamo' | 'demo_icm_cluster' | 'demo_burn_slab' | 'active';
@@ -261,6 +263,7 @@ export class MhdTopologyModal {
   private rmBand: MhdRmBandId = 'vla_ls';
   private panel4Mode: MhdPanel4Mode = 'radial';
   private showLicLines = true;
+  private gridSize = 32;
 
   private sightlineNx = 0.56;
   private sightlineNy = 0.54;
@@ -345,35 +348,35 @@ export class MhdTopologyModal {
           <div class="mhd-header-left">
             <span class="mhd-header-icon">${iconSvg('mhd-field', 17)}</span>
             <div class="mhd-title-block">
-              <h2 id="mhd-modal-title" class="mhd-title">3D MHD Topology, LIC &amp; Faraday RM Synthesis Studio</h2>
+              <h2 id="mhd-modal-title" class="mhd-title">3D MHD Topology, LIC &amp; Faraday RM Synthesis</h2>
               <span class="mhd-status" data-mhd-status role="status" aria-live="polite">Ready</span>
             </div>
           </div>
           <div class="mhd-header-controls">
-            <select class="mhd-select" data-mhd-source aria-label="MHD simulation source">
+            <select class="mhd-select" data-mhd-source data-cursor="pointer" aria-label="MHD simulation source">
               <option value="demo_turbulent_dynamo" selected>Turbulent Dynamo Disk</option>
               <option value="demo_icm_cluster">Magnetized ICM Cluster</option>
               <option value="demo_burn_slab">Faraday Burn Slab</option>
               <option value="active">Active Snapshot</option>
             </select>
-            <select class="mhd-select" data-mhd-band aria-label="Radio polarimetry band">
+            <select class="mhd-select" data-mhd-band data-cursor="pointer" aria-label="Radio polarimetry band">
               <option value="vla_ls" selected>VLA L+S (1.0-4.0 GHz)</option>
               <option value="meerkat_l">MeerKAT L (0.86-1.71 GHz)</option>
               <option value="lofar_hba">LOFAR HBA (120-168 MHz)</option>
               <option value="ska_mid">SKA-Mid (0.35-1.76 GHz)</option>
             </select>
             <div class="mhd-seg-group" role="group" aria-label="LIC slice plane">
-              <button type="button" class="mhd-seg-btn active" data-mhd-axis="z">XY</button>
-              <button type="button" class="mhd-seg-btn" data-mhd-axis="y">XZ</button>
-              <button type="button" class="mhd-seg-btn" data-mhd-axis="x">YZ</button>
+              <button type="button" class="mhd-seg-btn active" data-mhd-axis="z" data-cursor="pointer">XY</button>
+              <button type="button" class="mhd-seg-btn" data-mhd-axis="y" data-cursor="pointer">XZ</button>
+              <button type="button" class="mhd-seg-btn" data-mhd-axis="x" data-cursor="pointer">YZ</button>
             </div>
-            <button type="button" class="mhd-action-btn" data-mhd-csv data-tooltip="Export turbulence spectra, radial profile, and RM synthesis CSV">CSV</button>
-            <button type="button" class="mhd-action-btn mhd-action-secondary" data-mhd-latex data-tooltip="Copy ApJ deluxetable LaTeX summary">ApJ LaTeX</button>
-            <button type="button" class="modal-close" data-mhd-close aria-label="Close MHD studio">${iconSvg('close', 14)}</button>
+            <button type="button" class="mhd-action-btn" data-mhd-csv data-cursor="pointer" data-tooltip="Export turbulence spectra, radial profile, and RM synthesis CSV">CSV</button>
+            <button type="button" class="mhd-action-btn mhd-action-secondary" data-mhd-latex data-cursor="pointer" data-tooltip="Copy ApJ deluxetable LaTeX summary">ApJ LaTeX</button>
+            <button type="button" class="modal-close" data-mhd-close data-cursor="pointer" aria-label="Close MHD studio">${iconSvg('close', 14)}</button>
           </div>
         </div>
 
-        <div class="mhd-kpi-strip" data-mhd-kpis></div>
+        <div class="mhd-kpi-strip" data-mhd-kpis><div style="grid-column:1/-1;">${renderSkeletonCardStack({ label: 'Computing 3D MHD topology metrics', cards: [{ titleWidth: 46, lineWidths: [72], compact: true }, { titleWidth: 52, lineWidths: [68], compact: true }] })}</div></div>
 
         <div class="mhd-grid">
           <section class="mhd-panel">
@@ -381,17 +384,18 @@ export class MhdTopologyModal {
               <div class="mhd-panel-title-row">
                 <span class="mhd-panel-title">${formatMathHtml('B-Field LIC Drapery Map')}</span>
                 <div class="mhd-seg-group mhd-seg-compact" role="group" aria-label="LIC scalar overlay">
-                  <button type="button" class="mhd-seg-btn active" data-mhd-overlay="b_mag">${formatMathHtml('|B|')}</button>
-                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="plasma_beta">${formatMathHtml('β')}</button>
-                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="alfven_mach">${formatMathHtml('$M_A$')}</button>
-                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="current_density">${formatMathHtml('$|J|$')}</button>
+                  <button type="button" class="mhd-seg-btn active" data-mhd-overlay="b_mag" data-cursor="pointer">${formatMathHtml('|B|')}</button>
+                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="plasma_beta" data-cursor="pointer">${formatMathHtml('β')}</button>
+                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="alfven_mach" data-cursor="pointer">${formatMathHtml('$M_A$')}</button>
+                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="current_density" data-cursor="pointer">${formatMathHtml('$|J|$')}</button>
                 </div>
-                <button type="button" class="mhd-toggle-btn active" data-mhd-lines-toggle data-tooltip="Toggle projected 3D RK4 magnetic field lines">RK4 Lines</button>
+                <button type="button" class="mhd-toggle-btn active" data-mhd-lines-toggle data-cursor="pointer" data-tooltip="Toggle projected 3D RK4 magnetic field lines">RK4 Lines</button>
               </div>
               <span class="mhd-panel-readout" data-mhd-lic-readout>Click map to probe sightline RM</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas mhd-lic-canvas" data-mhd-lic-canvas></canvas>
+              <canvas role="img" class="mhd-canvas mhd-lic-canvas" data-mhd-lic-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <div data-mhd-skeleton="lic" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing 2D LIC magnetic drapery map', cards: [{ titleWidth: 48, lineWidths: [82, 68], compact: true }] })}</div>
             </div>
           </section>
 
@@ -403,7 +407,8 @@ export class MhdTopologyModal {
               <span class="mhd-badge" data-mhd-rm-badge>Faraday-Thin</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas" data-mhd-rm-canvas></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-rm-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <div data-mhd-skeleton="rm" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing Faraday depth spectrum', cards: [{ titleWidth: 52, lineWidths: [80, 62], compact: true }] })}</div>
             </div>
           </section>
 
@@ -415,7 +420,8 @@ export class MhdTopologyModal {
               <span class="mhd-panel-readout" data-mhd-turb-meta>${formatMathHtml('Kolmogorov $k^{-5/3}$ | Burgers $k^{-2}$')}</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas" data-mhd-turb-canvas></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-turb-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <div data-mhd-skeleton="turb" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing 3D FFT MHD power spectra', cards: [{ titleWidth: 50, lineWidths: [84, 66], compact: true }] })}</div>
             </div>
           </section>
 
@@ -425,12 +431,13 @@ export class MhdTopologyModal {
                 <span class="mhd-panel-title" data-mhd-radial-title>${formatMathHtml('Radial Magnetic Energy & Plasma-$\\beta$ Profile')}</span>
               </div>
               <div class="mhd-seg-group mhd-seg-compact" role="group" aria-label="Panel 4 mode">
-                <button type="button" class="mhd-seg-btn active" data-mhd-p4="radial">${formatMathHtml('Radial $u_B$ & $\\beta$')}</button>
-                <button type="button" class="mhd-seg-btn" data-mhd-p4="streamlines3d">3D RK4 Lines</button>
+                <button type="button" class="mhd-seg-btn active" data-mhd-p4="radial" data-cursor="pointer">${formatMathHtml('Radial $u_B$ & $\\beta$')}</button>
+                <button type="button" class="mhd-seg-btn" data-mhd-p4="streamlines3d" data-cursor="pointer">3D RK4 Lines</button>
               </div>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas" data-mhd-radial-canvas></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-radial-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <div data-mhd-skeleton="radial" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing radial magnetic energy profile', cards: [{ titleWidth: 46, lineWidths: [78, 64], compact: true }] })}</div>
             </div>
           </section>
         </div>
@@ -521,6 +528,7 @@ export class MhdTopologyModal {
           mode === 'radial'
             ? formatMathHtml('Radial Magnetic Energy & Plasma-$\\beta$ Profile')
             : formatMathHtml('3D RK4 Magnetic Streamlines & Curvature $\\kappa_B$');
+        setElementCursor(this.radialCanvasEl, mode === 'streamlines3d' ? 'grab' : 'crosshair');
         uisfx.play('click');
         this.drawPanel4();
       });
@@ -572,6 +580,8 @@ export class MhdTopologyModal {
       this.isDragging3d = true;
       this.lastDragX = ev.clientX;
       this.lastDragY = ev.clientY;
+      setElementCursor(this.radialCanvasEl, 'grabbing');
+      lockGlobalCursor('grabbing');
       this.radialCanvasEl.setPointerCapture(ev.pointerId);
     });
     this.radialCanvasEl.addEventListener('pointermove', (ev) => {
@@ -585,7 +595,10 @@ export class MhdTopologyModal {
       this.drawPanel4();
     });
     const endDrag = () => {
+      if (!this.isDragging3d) return;
       this.isDragging3d = false;
+      lockGlobalCursor(null);
+      setElementCursor(this.radialCanvasEl, this.panel4Mode === 'streamlines3d' ? 'grab' : 'crosshair');
     };
     this.radialCanvasEl.addEventListener('pointerup', endDrag);
     this.radialCanvasEl.addEventListener('pointercancel', endDrag);
@@ -620,8 +633,53 @@ export class MhdTopologyModal {
     }
   }
 
+  /** Apply recorded macro parameters (field, grid_size, compute_rm) and recompute. */
+  applyMacroParams(params: {
+    field?: string;
+    gridSize?: number;
+    computeRm?: boolean;
+  }): void {
+    if (typeof params.field === 'string' && params.field.trim()) {
+      const f = params.field.trim().toLowerCase();
+      const mapped: MhdOverlayId =
+        f === 'plasma_beta' || f === 'beta'
+          ? 'plasma_beta'
+          : f === 'alfven_mach' || f === 'mach'
+            ? 'alfven_mach'
+            : f === 'current_density' || f === 'j'
+              ? 'current_density'
+              : 'b_mag';
+      this.overlay = mapped;
+      this.licCacheKey = '';
+      this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-overlay]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mhdOverlay === mapped);
+      });
+    }
+    if (typeof params.gridSize === 'number' && Number.isFinite(params.gridSize) && params.gridSize > 0) {
+      this.gridSize = Math.max(16, Math.min(128, Math.round(params.gridSize)));
+    }
+    if (params.computeRm) {
+      this.panel4Mode = 'radial';
+      setElementCursor(this.radialCanvasEl, 'crosshair');
+      this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-p4]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mhdP4 === 'radial');
+      });
+    }
+    if (this.openState) {
+      void this.fetchAll();
+      if (params.computeRm) {
+        void this.fetchRmOnly();
+      }
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    if (this.isDragging3d) {
+      this.isDragging3d = false;
+      lockGlobalCursor(null);
+      setElementCursor(this.radialCanvasEl, this.panel4Mode === 'streamlines3d' ? 'grab' : 'crosshair');
+    }
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -633,11 +691,22 @@ export class MhdTopologyModal {
   }
 
   dispose(): void {
+    if (this.isDragging3d) {
+      this.isDragging3d = false;
+      lockGlobalCursor(null);
+    }
     this.abortCtrl?.abort();
     this.rmAbortCtrl?.abort();
     this.ro?.disconnect();
     this.themeMo?.disconnect();
     this.unsubStore?.();
+  }
+
+  private setCanvasSkeletonsVisible(visible: boolean): void {
+    this.el?.querySelectorAll<HTMLElement>('[data-mhd-skeleton]').forEach((el) => {
+      el.hidden = !visible;
+      el.style.display = visible ? 'flex' : 'none';
+    });
   }
 
   private async fetchAll(): Promise<void> {
@@ -646,6 +715,16 @@ export class MhdTopologyModal {
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing 3D MHD LIC, FFT & RM Synthesis...';
+    if (!this.data) {
+      this.kpiEl.innerHTML = `<div style="grid-column:1/-1;">${renderSkeletonCardStack({
+        label: 'Computing 3D MHD topology metrics',
+        cards: [
+          { titleWidth: 46, lineWidths: [72], compact: true },
+          { titleWidth: 52, lineWidths: [68], compact: true },
+        ],
+      })}</div>`;
+      this.setCanvasSkeletonsVisible(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/mhd/analyze`, {
@@ -657,7 +736,7 @@ export class MhdTopologyModal {
           axis: this.axis,
           lic_size: 128,
           lic_kernel_len: 14,
-          grid_n: 32,
+          grid_n: this.gridSize,
           num_streamlines: 28,
           rm_band: this.rmBand,
           sightline_nx: this.sightlineNx,
@@ -670,12 +749,17 @@ export class MhdTopologyModal {
       this.data = json;
       this.rmData = json.rm_synthesis;
       this.licCacheKey = '';
+      this.setCanvasSkeletonsVisible(false);
       this.statusEl.textContent = `${json.snapshot_name} | ${json.turbulence.grid_n}³ MHD grid | ${json.elapsed_ms.toFixed(0)} ms`;
       this.renderKpis();
       this.updateLicReadout();
       requestAnimationFrame(() => this.redrawAll());
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
+      this.setCanvasSkeletonsVisible(false);
+      if (!this.data) {
+        this.kpiEl.innerHTML = '';
+      }
       this.statusEl.textContent = `Analysis failed: ${(err as Error).message}`;
     }
   }
@@ -696,7 +780,7 @@ export class MhdTopologyModal {
           source: this.source,
           axis: this.axis,
           rm_band: this.rmBand,
-          grid_n: 32,
+          grid_n: this.gridSize,
           sightline_nx: this.sightlineNx,
           sightline_ny: this.sightlineNy,
         }),
@@ -908,10 +992,6 @@ export class MhdTopologyModal {
     ctx.fillRect(0, 0, w, h);
 
     if (!this.data) {
-      ctx.fillStyle = th.textMuted;
-      ctx.font = `12px ${UI_SANS}`;
-      ctx.textAlign = 'center';
-      ctx.fillText('Loading 2D LIC magnetic drapery map...', w / 2, h / 2);
       return;
     }
 
@@ -1080,6 +1160,7 @@ export class MhdTopologyModal {
 
     const rm = this.rmData ?? this.data?.rm_synthesis;
     if (!rm || rm.phi_rad_m2.length < 2) {
+      if (!this.data) return;
       ctx.fillStyle = th.textMuted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1302,10 +1383,6 @@ export class MhdTopologyModal {
 
     const turb = this.data?.turbulence;
     if (!turb) {
-      ctx.fillStyle = th.textMuted;
-      ctx.font = `12px ${UI_SANS}`;
-      ctx.textAlign = 'center';
-      ctx.fillText('Computing 3D FFT MHD power spectra...', w / 2, h / 2);
       return;
     }
     if (turb.bins.length < 2) {
@@ -1502,6 +1579,7 @@ export class MhdTopologyModal {
 
     const prof = this.data?.turbulence.radial_profile;
     if (!prof || prof.length < 2) {
+      if (!this.data) return;
       ctx.fillStyle = th.textMuted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';

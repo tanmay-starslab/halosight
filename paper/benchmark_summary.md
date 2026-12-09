@@ -4,7 +4,7 @@
 - **Generated (UTC):** `2026-12-04T11:04:34Z`
 - **Reproduction Command:** `python3 scripts/reproduce_paper_benchmarks.py`
 - **Benchmarks Passed:** `10 / 10` (100%)
-- **JOSS Citations Resolved:** `68 / 68` (0 unresolved)
+- **JOSS Citations Resolved:** `69 / 69` (0 unresolved)
 
 | Verification Benchmark | `cgs-core` Module | Measured Metric | Acceptance Bound | Status |
 | :--- | :--- | :--- | :--- | :---: |

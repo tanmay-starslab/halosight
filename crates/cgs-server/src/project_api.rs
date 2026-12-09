@@ -13,7 +13,8 @@ use axum::{
     Json,
 };
 use cgs_core::project_bundle::{
-    builtin_project_templates, validate_and_normalize_bundle, CgsProjectBundle,
+    builtin_project_templates, halosight_software_bibtex, validate_and_normalize_bundle,
+    CgsProjectBundle,
     ProjectTemplateEntry, PROJECT_BUNDLE_SCHEMA_VERSION,
 };
 use cgs_core::ENGINE_VERSION;
@@ -146,29 +147,63 @@ pub async fn project_export_citation_handler(
         )
             .into_response();
     }
-    let bundle = req.bundle.unwrap_or_default();
+    let Some(bundle) = req.bundle else {
+        // No project supplied (e.g. the AI `export_citations` tool): cite the software only,
+        // never a dataset the caller did not name.
+        let bib = halosight_software_bibtex(ENGINE_VERSION, None);
+        let (format, ext, content) = match fmt_key.as_str() {
+            "bibtex" | "bib" => ("bibtex", "bib", bib),
+            "methods" | "text" | "txt" => (
+                "methods",
+                "txt",
+                format!("Analysis used HaloSight v{ENGINE_VERSION} (Singh et al., JOSS in prep.). No project bundle was supplied, so no dataset or simulation suite is cited."),
+            ),
+            _ => (
+                "markdown",
+                "md",
+                format!("# HaloSight Citation\n\nNo project bundle was supplied, so only the software is cited.\n\n```bibtex\n{bib}\n```\n"),
+            ),
+        };
+        return Json(ProjectExportCitationApiResponse {
+            format: format.to_string(),
+            filename: format!("cgs_halosight_citation.{ext}"),
+            fingerprint: String::new(),
+            short_fnv1a: String::new(),
+            suite_citation_key: String::new(),
+            content,
+        })
+        .into_response();
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let report = validate_and_normalize_bundle(bundle);
+        if !report.valid {
+            return Err(report.errors.join(" "));
+        }
         let slug = slugify_filename(&report.normalized.title);
         let (format, ext, content) = match fmt_key.as_str() {
             "bibtex" | "bib" => ("bibtex", "bib", report.reproducibility.bibtex),
             "methods" | "text" | "txt" => ("methods", "txt", report.reproducibility.methods_text),
             _ => ("markdown", "md", report.reproducibility.markdown),
         };
-        ProjectExportCitationApiResponse {
+        Ok(ProjectExportCitationApiResponse {
             format: format.to_string(),
             filename: format!("cgs_{slug}_reproducibility.{ext}"),
             fingerprint: report.computed_fingerprint,
             short_fnv1a: report.short_fnv1a,
             suite_citation_key: report.reproducibility.suite_citation_key,
             content,
-        }
+        })
     })
     .await;
 
     match res {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Invalid project bundle: {msg}") })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Citation export failed: {e}") })),
@@ -272,5 +307,120 @@ mod tests {
                 .ends_with(expected_ext));
             assert!(json_exp["content"].as_str().unwrap().contains(marker));
         }
+    }
+
+    async fn post_json(app: &axum::Router, uri: &str, body: String) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Audit r1: empty input must not become a valid, verified TNG50 Subhalo 488530 project.
+    #[tokio::test]
+    async fn empty_or_unsigned_project_bundles_are_not_reported_as_verified() {
+        let app = build_router(AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r1-project-empty"),
+        ));
+
+        for body in ["{}", "[]", r#"{"bundle":{}}"#] {
+            let (status, rep) = post_json(&app, "/api/project/validate", body.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(rep["valid"], false, "{body}: {rep}");
+            assert_eq!(rep["fingerprint_verified"], false, "{body}");
+            assert_eq!(rep["fingerprint_status"], "absent", "{body}");
+            assert_eq!(rep["normalized"]["dataset"]["id"], "", "{body}");
+            assert_eq!(rep["normalized"]["dataset"]["simulation_code"], "", "{body}");
+            let errors = rep["errors"].to_string();
+            assert!(errors.contains("dataset.id"), "{body}: {errors}");
+            let text = rep.to_string();
+            assert!(!text.contains("488530") && !text.contains("Nelson2019"), "{body}: {text}");
+        }
+
+        // A template with its fingerprint removed and the title edited is valid but unverified.
+        let (_, tpl) = {
+            let req = Request::builder()
+                .uri("/api/project/templates")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            ((), serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        };
+        let mut unsigned = tpl["templates"][0]["bundle"].clone();
+        unsigned.as_object_mut().unwrap().remove("fingerprint");
+        unsigned["title"] = serde_json::json!("Edited title");
+        let (status, rep) = post_json(&app, "/api/project/validate", unsigned.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rep["valid"], true, "{rep}");
+        assert_eq!(rep["fingerprint_verified"], false);
+        assert_eq!(rep["fingerprint_status"], "absent");
+        assert_eq!(rep["tamper_detected"], false);
+
+        // An unknown suite is not cited as TNG50.
+        let mut other = unsigned.clone();
+        other["dataset"] = serde_json::json!({ "id": "my-run", "simulation_code": "Custom SPH run", "halo_id": "h1" });
+        let (status, rep) = post_json(&app, "/api/project/validate", other.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rep["reproducibility"]["suite_citation_key"], "");
+        let bib = rep["reproducibility"]["bibtex"].as_str().unwrap();
+        assert!(!bib.contains("Nelson2019"), "{bib}");
+        let methods = rep["reproducibility"]["methods_text"].as_str().unwrap();
+        assert!(!methods.contains("follow ."), "{methods}");
+
+        // Malformed JSON is a client error.
+        let (status, _) = post_json(&app, "/api/project/validate", "{not json".to_string()).await;
+        assert!(status.is_client_error(), "{status}");
+    }
+
+    /// Malformed and oversized bodies are refused with a JSON error, never parsed as a project.
+    #[tokio::test]
+    async fn malformed_and_oversized_project_bodies_return_json_errors() {
+        let app = build_router(AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r1-project-limits"),
+        ));
+        for uri in ["/api/project/validate", "/api/project/export-citation"] {
+            let (status, json) = post_json(&app, uri, "{not json".to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
+            assert!(json["error"].is_string(), "{uri}: {json}");
+
+            // axum's default 2 MiB body limit applies to these routes
+            let big = format!(r#"{{"notes":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
+            let (status, json) = post_json(&app, uri, big).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}: {json}");
+            assert!(json["error"].is_string(), "{uri}: {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn export_citation_without_bundle_cites_software_only_and_rejects_invalid_bundles() {
+        let app = build_router(AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r1-project-cite"),
+        ));
+        // No bundle (the AI export_citations tool sends only a format): software only.
+        for fmt in ["bibtex", "markdown", "methods"] {
+            let body = serde_json::json!({ "format": fmt }).to_string();
+            let (status, json) = post_json(&app, "/api/project/export-citation", body).await;
+            assert_eq!(status, StatusCode::OK, "{fmt}: {json}");
+            let content = json["content"].as_str().unwrap();
+            assert!(content.contains("HaloSight"), "{fmt}: {content}");
+            assert!(!content.contains("488530") && !content.contains("TNG") && !content.contains("Nelson"), "{fmt}: {content}");
+            assert_eq!(json["suite_citation_key"], "");
+            assert_eq!(json["fingerprint"], "");
+        }
+        // An empty or invalid bundle is refused instead of filled in.
+        let (status, json) =
+            post_json(&app, "/api/project/export-citation", r#"{"format":"bibtex","bundle":{}}"#.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"].as_str().unwrap().contains("dataset.id"), "{json}");
     }
 }

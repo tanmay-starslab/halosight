@@ -1,0 +1,10 @@
+# Lint config for the Python bridge, scripts and SDK (CI job: .github/workflows/ruff.yml).
+line-length = 120
+target-version = "py39"
+extend-exclude = ["portals", "toolkits", "ui", "src-tauri", "crates", "paper"]
+
+[lint]
+# Ruff's long-standing default set: syntax errors, undefined names, unused imports/variables.
+select = ["E4", "E7", "E9", "F"]
+# E741 (variable named `l`): kept on purpose, `l` is the usual name for line and angular-momentum indices here.
+ignore = ["E741"]

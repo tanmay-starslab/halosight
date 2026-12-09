@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { escapeHtml } from '../utils/mathFormat';
 
 export type SlurmToolkitId =
@@ -1078,19 +1079,15 @@ export class ClusterWorkbenchPanel {
       ? `<div class="agent-ws-status is-error" role="alert">${escapeHtml(this.statusError)}</div>`
       : '';
 
-    card.innerHTML = `
-      <div class="agent-ws-section-head">
-        <div class="cluster-wb-head-group">
-          <h4>Cluster Status and Host Telemetry</h4>
-          ${availBadge}
-        </div>
-        <div class="agent-ws-form-actions">
-          <button type="button" class="agent-ws-btn" data-cluster-refresh data-tooltip="Re-probe Slurm binaries, partitions, and active queue" ${this.loadingStatus ? 'disabled' : ''}>
-            ${this.loadingStatus ? 'Probing...' : 'Refresh Status'}
-          </button>
-        </div>
-      </div>
-      ${errorHtml}
+    const isColdStatusLoad = !st && this.loadingStatus;
+    const statusBodyHtml = isColdStatusLoad
+      ? renderSkeletonLines({
+          label: 'Probing cluster status and host telemetry',
+          widths: [42, 78, 64, 52],
+          includeTitle: true,
+          compact: true,
+        })
+      : `
       <div class="cluster-wb-metrics-grid">
         <div class="cluster-wb-metric">
           <span class="cluster-wb-metric-label">Hostname</span>
@@ -1111,10 +1108,26 @@ export class ClusterWorkbenchPanel {
       </div>
       <div class="cluster-wb-bin-row">
         <span class="cluster-wb-metric-label">Slurm Binaries</span>
-        <div class="cluster-wb-bin-list">${binSummary || '<span class="cluster-wb-muted">Checking PATH...</span>'}</div>
+        <div class="cluster-wb-bin-list">${binSummary || '<span class="cluster-wb-muted">Unavailable</span>'}</div>
       </div>
       ${st ? `<div class="cluster-wb-path-line"><span class="cluster-wb-metric-label">Workspace Jobs Dir</span><code>${escapeHtml(st.workspace_jobs_dir)}</code></div>` : ''}
       ${warningsHtml}
+    `;
+
+    card.innerHTML = `
+      <div class="agent-ws-section-head">
+        <div class="cluster-wb-head-group">
+          <h4>Cluster Status and Host Telemetry</h4>
+          ${availBadge}
+        </div>
+        <div class="agent-ws-form-actions">
+          <button type="button" class="agent-ws-btn" data-cluster-refresh data-cursor="${this.loadingStatus ? 'not-allowed' : 'pointer'}" data-tooltip="Re-probe Slurm binaries, partitions, and active queue" ${this.loadingStatus ? 'disabled' : ''}>
+            ${this.loadingStatus ? 'Probing...' : 'Refresh Status'}
+          </button>
+        </div>
+      </div>
+      ${errorHtml}
+      ${statusBodyHtml}
     `;
 
     card.querySelector<HTMLButtonElement>('[data-cluster-refresh]')?.addEventListener('click', () => {
@@ -1135,8 +1148,16 @@ export class ClusterWorkbenchPanel {
     const jobs = this.status?.active_jobs ?? [];
     const canCancel = this.status?.binaries.scancel !== false;
 
-    const jobsBody =
-      jobs.length === 0
+    const isColdQueueLoad = !this.status && this.loadingStatus;
+    const jobsBody = isColdQueueLoad
+      ? renderSkeletonCardStack({
+          label: 'Loading active Slurm queue',
+          cards: [
+            { titleWidth: 46, lineWidths: [82, 58], compact: true },
+            { titleWidth: 38, lineWidths: [74, 48], compact: true },
+          ],
+        })
+      : jobs.length === 0
         ? `<div class="cluster-wb-empty">${
             this.status?.slurm_available
               ? 'No active Slurm jobs for the current user.'
@@ -1166,14 +1187,14 @@ export class ClusterWorkbenchPanel {
                     <td>${j.nodes}N ${j.cpus}C</td>
                     <td>
                       <div class="agent-ws-form-actions">
-                        <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(j.job_id)}" data-tooltip="${
+                        <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(j.job_id)}" data-cursor="${j.log_available ? 'pointer' : 'not-allowed'}" data-tooltip="${
                           j.log_available
                             ? `Load bounded stdout and stderr tail for job ${escapeHtml(j.job_id)}`
                             : `No workspace log files found yet for job ${escapeHtml(j.job_id)}`
                         }" ${j.log_available ? '' : 'disabled'}>
                           ${j.log_available ? 'Tail Logs' : 'No Logs'}
                         </button>
-                        <button type="button" class="agent-ws-btn is-danger cluster-wb-btn-sm" data-cluster-cancel-job="${escapeHtml(j.job_id)}" data-tooltip="${
+                        <button type="button" class="agent-ws-btn is-danger cluster-wb-btn-sm" data-cluster-cancel-job="${escapeHtml(j.job_id)}" data-cursor="${!canCancel || this.cancellingJobId === j.job_id ? 'not-allowed' : 'pointer'}" data-tooltip="${
                           canCancel
                             ? `Cancel Slurm job ${escapeHtml(j.job_id)} via scancel`
                             : 'scancel binary is unavailable on this host'
@@ -1219,7 +1240,7 @@ export class ClusterWorkbenchPanel {
                       <td><code>${escapeHtml(rj.exit_code)}</code></td>
                       <td>${escapeHtml(rj.elapsed)}</td>
                       <td>
-                        <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(rj.job_id)}" data-tooltip="${
+                        <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(rj.job_id)}" data-cursor="${rj.log_available ? 'pointer' : 'not-allowed'}" data-tooltip="${
                           rj.log_available
                             ? `Load stdout and stderr tail for completed job ${escapeHtml(rj.job_id)}`
                             : `No workspace log files found for job ${escapeHtml(rj.job_id)}`
@@ -1265,8 +1286,15 @@ export class ClusterWorkbenchPanel {
     partCard.setAttribute('aria-label', 'Slurm Partitions');
     const parts = this.status?.partitions ?? [];
 
-    const partsBody =
-      parts.length === 0
+    const partsBody = isColdQueueLoad
+      ? renderSkeletonCardStack({
+          label: 'Loading Slurm partitions',
+          cards: [
+            { titleWidth: 42, lineWidths: [76, 54], compact: true },
+            { titleWidth: 50, lineWidths: [68, 46], compact: true },
+          ],
+        })
+      : parts.length === 0
         ? `<div class="cluster-wb-empty">${
             this.status?.slurm_available
               ? 'No partition rows returned by sinfo.'
@@ -1287,7 +1315,7 @@ export class ClusterWorkbenchPanel {
             <tbody>
               ${parts
                 .map(
-                  (p) => `<tr class="cluster-wb-part-row" tabindex="0" role="button" aria-label="Use partition ${escapeHtml(p.name)} in sbatch builder" data-cluster-pick-part="${escapeHtml(p.name)}" data-tooltip="Click or press Enter to use partition ${escapeHtml(p.name)} in sbatch builder">
+                  (p) => `<tr class="cluster-wb-part-row" tabindex="0" role="button" data-cursor="pointer" aria-label="Use partition ${escapeHtml(p.name)} in sbatch builder" data-cluster-pick-part="${escapeHtml(p.name)}" data-tooltip="Click or press Enter to use partition ${escapeHtml(p.name)} in sbatch builder">
                     <td><strong>${escapeHtml(p.name)}</strong>${p.is_default ? ' <span class="cluster-wb-state-badge" data-cluster-default-part>default</span>' : ''}</td>
                     <td>${escapeHtml(p.availability)}</td>
                     <td>${escapeHtml(p.state)}</td>
@@ -1346,7 +1374,7 @@ export class ClusterWorkbenchPanel {
             <strong>Focused DAG Node: ${escapeHtml(focused.nodeLabel)}</strong>
             <span class="cluster-wb-muted"> (${escapeHtml(focused.dagName)}${focused.slurmJobId ? ` | Job ${escapeHtml(focused.slurmJobId)}` : ''})</span>
           </div>
-          <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-handoff-dismiss data-tooltip="Dismiss focused DAG node highlight">Dismiss</button>
+          <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-handoff-dismiss data-cursor="pointer" data-tooltip="Dismiss focused DAG node highlight">Dismiss</button>
         </div>`
       : '';
     const bodyHtml =
@@ -1369,7 +1397,7 @@ export class ClusterWorkbenchPanel {
                         <span class="cluster-wb-state-badge">${escapeHtml(item.slurmStatus)}</span>
                         ${
                           item.slurmJobId
-                            ? `<button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-dag-job="${escapeHtml(item.slurmJobId)}" data-tooltip="Tail stdout and stderr logs for DAG Slurm job ${escapeHtml(item.slurmJobId)}">Tail Job ${escapeHtml(item.slurmJobId)}</button>`
+                            ? `<button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-dag-job="${escapeHtml(item.slurmJobId)}" data-cursor="pointer" data-tooltip="Tail stdout and stderr logs for DAG Slurm job ${escapeHtml(item.slurmJobId)}">Tail Job ${escapeHtml(item.slurmJobId)}</button>`
                             : ''
                         }
                       </div>
@@ -1378,7 +1406,7 @@ export class ClusterWorkbenchPanel {
                     ${
                       item.sbatchPreview && item.status === 'pending_approval'
                         ? `<details class="cluster-wb-dag-preview" open>
-                            <summary>Pending Approval Gate: sbatch Script Preview</summary>
+                            <summary data-cursor="pointer">Pending Approval Gate: sbatch Script Preview</summary>
                             <pre class="cluster-wb-code" data-cluster-dag-sbatch-preview><code>${escapeHtml(item.sbatchPreview)}</code></pre>
                           </details>`
                         : ''
@@ -1430,14 +1458,23 @@ export class ClusterWorkbenchPanel {
     const slurmCanSubmit = Boolean(this.status?.binaries.sbatch);
     const canSubmit = slurmCanSubmit && previewCurrent && this.confirmChecked && !this.submitting;
 
-    const previewBlock = this.preview
-      ? `
+    const previewBlock = this.previewLoading && !this.preview
+      ? `<div class="cluster-wb-preview-box" data-cluster-preview-box>
+          ${renderSkeletonLines({
+            label: 'Generating sbatch script preview',
+            widths: [48, 86, 72, 64],
+            includeTitle: true,
+            compact: true,
+          })}
+        </div>`
+      : this.preview
+        ? `
         <div class="cluster-wb-preview-box" data-cluster-preview-box>
           <div class="agent-ws-section-head">
             <h4>Generated Script Preview (${escapeHtml(this.preview.script_filename)})</h4>
             <div class="agent-ws-form-actions">
-              <button type="button" class="agent-ws-btn" data-cluster-copy-script data-tooltip="Copy generated sbatch script to clipboard">Copy Script</button>
-              <button type="button" class="agent-ws-btn" data-cluster-download-script data-tooltip="Download reproducible .sbatch file">Download .sbatch</button>
+              <button type="button" class="agent-ws-btn" data-cluster-copy-script data-cursor="pointer" data-tooltip="Copy generated sbatch script to clipboard">Copy Script</button>
+              <button type="button" class="agent-ws-btn" data-cluster-download-script data-cursor="pointer" data-tooltip="Download reproducible .sbatch file">Download .sbatch</button>
             </div>
           </div>
           ${
@@ -1448,7 +1485,7 @@ export class ClusterWorkbenchPanel {
           <pre class="cluster-wb-code"><code>${escapeHtml(this.preview.script)}</code></pre>
         </div>
       `
-      : '';
+        : '';
 
     const submitSuccessHtml = this.submitResult
       ? `<div class="cluster-wb-success" role="status" data-cluster-submit-result>
@@ -1474,7 +1511,7 @@ export class ClusterWorkbenchPanel {
       <div class="agent-ws-form-row">
         <label class="agent-ws-field agent-ws-grow">
           <span>Astrophysics Toolkit</span>
-          <select data-cluster-field="toolkit">${toolkitOptions}</select>
+          <select data-cluster-field="toolkit" data-cursor="pointer">${toolkitOptions}</select>
         </label>
         <label class="agent-ws-field agent-ws-grow">
           <span>Job Name</span>
@@ -1562,7 +1599,7 @@ export class ClusterWorkbenchPanel {
       ${this.previewError ? `<div class="agent-ws-status is-error" role="alert">${escapeHtml(this.previewError)}</div>` : ''}
 
       <div class="agent-ws-form-actions">
-        <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-cluster-preview-btn data-tooltip="Validate parameters and render reproducible sbatch script" ${this.previewLoading ? 'disabled' : ''}>
+        <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-cluster-preview-btn data-cursor="${this.previewLoading ? 'not-allowed' : 'pointer'}" data-tooltip="Validate parameters and render reproducible sbatch script" ${this.previewLoading ? 'disabled' : ''}>
           ${this.previewLoading ? 'Generating...' : 'Generate sbatch Preview'}
         </button>
       </div>
@@ -1570,11 +1607,11 @@ export class ClusterWorkbenchPanel {
       ${previewBlock}
 
       <div class="cluster-wb-confirm-gate">
-        <label class="agent-ws-check">
-          <input type="checkbox" data-cluster-confirm-check ${previewCurrent && this.confirmChecked ? 'checked' : ''} ${previewCurrent ? '' : 'disabled'} />
+        <label class="agent-ws-check" data-cursor="${previewCurrent ? 'pointer' : 'not-allowed'}">
+          <input type="checkbox" data-cluster-confirm-check data-cursor="${previewCurrent ? 'pointer' : 'not-allowed'}" ${previewCurrent && this.confirmChecked ? 'checked' : ''} ${previewCurrent ? '' : 'disabled'} />
           <span>I have reviewed the generated sbatch script and resource limits and confirm Slurm submission.</span>
         </label>
-        <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-cluster-submit-btn data-tooltip="${
+        <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-cluster-submit-btn data-cursor="${canSubmit ? 'pointer' : 'not-allowed'}" data-tooltip="${
           !previewCurrent
             ? 'Generate a current sbatch preview for these settings before confirming submission'
             : slurmCanSubmit
@@ -1612,6 +1649,7 @@ export class ClusterWorkbenchPanel {
       const previewBtn = card.querySelector<HTMLButtonElement>('[data-cluster-preview-btn]');
       if (previewBtn) {
         previewBtn.disabled = false;
+        previewBtn.dataset.cursor = 'pointer';
         previewBtn.textContent = 'Generate sbatch Preview';
       }
       const previewBox = card.querySelector<HTMLElement>('[data-cluster-preview-box]');
@@ -1620,10 +1658,14 @@ export class ClusterWorkbenchPanel {
       if (confirmEl) {
         confirmEl.checked = false;
         confirmEl.disabled = true;
+        confirmEl.dataset.cursor = 'not-allowed';
+        const confirmLabel = confirmEl.closest<HTMLElement>('.agent-ws-check');
+        if (confirmLabel) confirmLabel.dataset.cursor = 'not-allowed';
       }
       const submitEl = card.querySelector<HTMLButtonElement>('[data-cluster-submit-btn]');
       if (submitEl) {
         submitEl.disabled = true;
+        submitEl.dataset.cursor = 'not-allowed';
         submitEl.setAttribute(
           'data-tooltip',
           'Generate a current sbatch preview for these settings before confirming submission',
@@ -1701,6 +1743,7 @@ export class ClusterWorkbenchPanel {
         const currentPreview = this.hasCurrentPreview();
         const canSub = Boolean(this.status?.binaries.sbatch) && currentPreview && this.confirmChecked && !this.submitting;
         submitEl.disabled = !canSub;
+        submitEl.dataset.cursor = canSub ? 'pointer' : 'not-allowed';
       }
     });
 
@@ -1716,8 +1759,15 @@ export class ClusterWorkbenchPanel {
     card.className = 'agent-ws-card cluster-wb-card';
     card.setAttribute('aria-label', 'Slurm Job Log Viewer');
 
-    const logsHtml = this.logData
-      ? `
+    const logsHtml = this.logLoading
+      ? renderSkeletonLines({
+          label: 'Loading Slurm job logs',
+          widths: [40, 88, 76, 62],
+          includeTitle: true,
+          compact: true,
+        })
+      : this.logData
+        ? `
         <div class="cluster-wb-logs-grid">
           <div class="cluster-wb-log-pane">
             <div class="cluster-wb-log-head">
@@ -1735,7 +1785,7 @@ export class ClusterWorkbenchPanel {
           </div>
         </div>
       `
-      : '<div class="cluster-wb-empty">Select a job from the queue or enter a Slurm Job ID to tail bounded stdout and stderr logs.</div>';
+        : '<div class="cluster-wb-empty">Select a job from the queue or enter a Slurm Job ID to tail bounded stdout and stderr logs.</div>';
 
     card.innerHTML = `
       <div class="agent-ws-section-head">
@@ -1747,8 +1797,8 @@ export class ClusterWorkbenchPanel {
           <input type="text" data-cluster-log-job-id value="${escapeHtml(this.selectedLogJobId)}" placeholder="e.g. 3004123" />
         </label>
         <div class="agent-ws-form-actions">
-          <button type="button" class="agent-ws-btn" data-cluster-load-logs data-tooltip="Fetch bounded tail of stdout and stderr logs for this job" ${this.logLoading ? 'disabled' : ''}>
-            ${this.logLoading ? 'Loading...' : 'Tail Logs'}
+          <button type="button" class="agent-ws-btn" data-cluster-load-logs data-cursor="${this.logLoading ? 'not-allowed' : 'pointer'}" data-tooltip="Fetch bounded tail of stdout and stderr logs for this job" ${this.logLoading ? 'disabled' : ''}>
+            ${this.logLoading ? 'Tailing...' : 'Tail Logs'}
           </button>
         </div>
       </div>

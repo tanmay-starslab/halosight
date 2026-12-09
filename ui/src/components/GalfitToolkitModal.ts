@@ -13,8 +13,15 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import {
+  McmcSimRealToolsBar,
+  type EngineProvenanceMode,
+  type UploadedDatasetInspection,
+  type UpstreamRunResponse,
+} from '../lib/mcmcSimRealTools';
 export interface GalfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -98,6 +105,14 @@ export interface GalfitRadialPoint {
 export interface GalfitToolkitResponse {
   preset_id: string;
   object_name: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_package?: string;
+  upstream_version?: string;
+  compiled_galfit_binary_used?: boolean;
+  provenance_note?: string;
+  upstream_result?: Record<string, unknown>;
+  env_group?: string | null;
   width: number;
   height: number;
   plate_scale_arcsec: number;
@@ -158,8 +173,8 @@ function ensureGalfitStyles(): void {
     }
     .gf-card {
       width: min(1320px, calc(100vw - 28px));
-      height: min(820px, calc(100vh - 28px));
-      max-height: calc(100vh - 28px);
+      height: min(820px, calc(var(--vh, 100vh) - 28px));
+      max-height: calc(var(--vh, 100vh) - 28px);
       background: rgba(13, 17, 24, 0.98);
       border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.16));
       border-radius: 14px;
@@ -171,8 +186,8 @@ function ensureGalfitStyles(): void {
     }
     .gf-backdrop.gf-fullwindow .gf-card {
       width: 100vw;
-      height: 100vh;
-      max-height: 100vh;
+      height: var(--vh, 100vh);
+      max-height: var(--vh, 100vh);
       border-radius: 0;
       border: none;
       box-shadow: none;
@@ -230,6 +245,7 @@ function ensureGalfitStyles(): void {
       flex-wrap: wrap;
     }
     .gf-select, .gf-input-num {
+      min-height: 28px;
       background: rgba(255, 255, 255, 0.06);
       border: 1px solid rgba(255, 255, 255, 0.16);
       color: inherit;
@@ -255,6 +271,7 @@ function ensureGalfitStyles(): void {
       color: #465063;
     }
     .gf-btn {
+      min-height: 28px;
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.16);
       color: inherit;
@@ -345,6 +362,29 @@ function ensureGalfitStyles(): void {
     [data-theme='light'] .gf-panel-title {
       color: #465063;
     }
+    .gf-canvas-stage {
+      position: relative;
+    }
+    .gf-plot-skeleton {
+      position: absolute;
+      inset: 6px;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      padding: 10px;
+      border-radius: 6px;
+      background: #080b10;
+    }
+    [data-theme='light'] .gf-plot-skeleton {
+      background: #f5f7fa;
+    }
+    .gf-plot-skeleton[hidden],
+    .gf-code-skeleton[hidden] {
+      display: none;
+    }
+    .gf-metrics-skeleton {
+      grid-column: 1 / -1;
+    }
     .gf-canvas-triptych {
       width: 100%;
       height: 250px;
@@ -395,6 +435,7 @@ function ensureGalfitStyles(): void {
       gap: 6px;
     }
     .gf-tab {
+      min-height: 28px;
       background: transparent;
       border: 1px solid rgba(255, 255, 255, 0.14);
       color: inherit;
@@ -513,6 +554,141 @@ function fmtFinite(v: number, digits: number): string {
   return Number.isFinite(v) ? v.toFixed(digits) : '--';
 }
 
+export function decodeBase64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+/**
+ * Decode an uploaded 2D FITS or 2D numeric CSV/TSV/TXT/DAT/ECSV cutout from base64
+ * into a flat row-major pixel array suitable for `POST /api/toolkits/galfit/run`.
+ */
+export function decodeUploaded2dImage(
+  upload: UploadedDatasetInspection | null,
+): { image: number[]; width: number; height: number; filename: string } | null {
+  if (!upload || !upload.contentBase64) return null;
+  const filename = upload.filename || 'uploaded.fits';
+  const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.')).toLowerCase() : '';
+  let bytes: Uint8Array;
+  try {
+    bytes = decodeBase64ToBytes(upload.contentBase64);
+  } catch {
+    return null;
+  }
+
+  if (ext === '.fits' || ext === '.fit') {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0;
+    while (offset + 2880 <= bytes.length) {
+      let bitpix = 0;
+      let naxis = 0;
+      let naxis1 = 0;
+      let naxis2 = 0;
+      let bscale = 1.0;
+      let bzero = 0.0;
+      let foundEnd = false;
+      let headerBlocks = 0;
+      while (offset + headerBlocks * 2880 + 2880 <= bytes.length) {
+        const blockStart = offset + headerBlocks * 2880;
+        headerBlocks += 1;
+        for (let c = 0; c < 36; c++) {
+          const cardStart = blockStart + c * 80;
+          let card = '';
+          for (let k = 0; k < 80; k++) card += String.fromCharCode(bytes[cardStart + k]);
+          const key = card.slice(0, 8).trim();
+          if (key === 'END') {
+            foundEnd = true;
+            break;
+          }
+          if (card[8] === '=' && card[9] === ' ') {
+            const valStr = card.slice(10).split('/')[0].trim();
+            const num = Number(valStr);
+            if (Number.isFinite(num)) {
+              if (key === 'BITPIX') bitpix = num;
+              else if (key === 'NAXIS') naxis = num;
+              else if (key === 'NAXIS1') naxis1 = num;
+              else if (key === 'NAXIS2') naxis2 = num;
+              else if (key === 'BSCALE') bscale = num;
+              else if (key === 'BZERO') bzero = num;
+            }
+          }
+        }
+        if (foundEnd) break;
+      }
+      if (!foundEnd) break;
+      const dataOffset = offset + headerBlocks * 2880;
+      const bytesPerPix = Math.abs(bitpix) / 8;
+      const npix = naxis === 2 && naxis1 >= 4 && naxis2 >= 4 ? naxis1 * naxis2 : 0;
+      const dataBytes = npix * bytesPerPix;
+      if (npix > 0 && naxis1 <= 256 && naxis2 <= 256 && dataOffset + dataBytes <= bytes.length) {
+        const image = new Array<number>(npix);
+        for (let i = 0; i < npix; i++) {
+          const pos = dataOffset + i * bytesPerPix;
+          let raw = 0;
+          if (bitpix === 8) raw = view.getUint8(pos);
+          else if (bitpix === 16) raw = view.getInt16(pos, false);
+          else if (bitpix === 32) raw = view.getInt32(pos, false);
+          else if (bitpix === -32) raw = view.getFloat32(pos, false);
+          else if (bitpix === -64) raw = view.getFloat64(pos, false);
+          else return null;
+          const v = raw * bscale + bzero;
+          image[i] = Number.isFinite(v) ? v : 0;
+        }
+        return { image, width: naxis1, height: naxis2, filename };
+      }
+      const paddedData = dataBytes > 0 ? Math.ceil(dataBytes / 2880) * 2880 : 0;
+      offset = dataOffset + paddedData;
+    }
+    return null;
+  }
+
+  if (['.csv', '.tsv', '.txt', '.dat', '.ecsv'].includes(ext)) {
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    const lines = text
+      .split(/\r?\n/)
+      .map((ln) => ln.trim())
+      .filter((ln) => ln.length > 0 && !ln.startsWith('#'));
+    if (lines.length < 4) return null;
+    const parseRow = (ln: string): number[] | null => {
+      const parts = ln.includes('\t')
+        ? ln.split('\t').map((s) => s.trim()).filter(Boolean)
+        : ln.includes(',')
+          ? ln.split(',').map((s) => s.trim()).filter(Boolean)
+          : ln.split(/\s+/).filter(Boolean);
+      if (parts.length < 4 || parts.length > 256) return null;
+      const nums = parts.map((p) => Number(p));
+      return nums.every((n) => Number.isFinite(n)) ? nums : null;
+    };
+    let start = 0;
+    let first = parseRow(lines[0]);
+    if (!first && lines.length > 1) {
+      start = 1;
+      first = parseRow(lines[1]);
+    }
+    if (!first) return null;
+    const width = first.length;
+    const rows: number[][] = [first];
+    for (let i = start + 1; i < lines.length; i++) {
+      const r = parseRow(lines[i]);
+      if (!r || r.length !== width) return null;
+      rows.push(r);
+      if (rows.length > 256) return null;
+    }
+    if (rows.length < 4) return null;
+    const image: number[] = [];
+    for (const r of rows) {
+      for (const v of r) image.push(v);
+    }
+    return { image, width, height: rows.length, filename };
+  }
+
+  return null;
+}
+
 export class GalfitToolkitModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
@@ -545,8 +721,13 @@ export class GalfitToolkitModal {
   private stretch: StretchMode = 'asinh';
   private exportTab: ExportTab = 'feedme';
   private lastResult: GalfitToolkitResponse | null = null;
+  private uploadedDataset: UploadedDatasetInspection | null = null;
+  private uploadedImage: { image: number[]; width: number; height: number; filename: string } | null = null;
+  private upstreamStatmorph: Record<string, unknown> | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
   private bridgeChecked = false;
   private resizeObserver: ResizeObserver | null = null;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
     if (!ev.defaultPrevented && ev.key === 'Escape' && this.isOpenFlag && !this.fullWindowMode) {
       consumeEscapeEvent(ev);
@@ -563,9 +744,9 @@ export class GalfitToolkitModal {
     this.el = this.buildDom();
     this.bindEvents();
     this.resizeObserver = observeElementResize(
-      this.el.querySelector('.gf-main') ?? this.el,
+      this.el.querySelector('.gf-body') ?? this.el.querySelector('.gf-card') ?? this.el,
       () => {
-        if (this.isOpenFlag && this.lastResult) {
+        if (this.isOpenFlag && (this.lastResult || this.upstreamStatmorph)) {
           this.renderTriptych();
           this.renderGiniM20();
         }
@@ -613,6 +794,7 @@ export class GalfitToolkitModal {
     if (!this.bridgeChecked) {
       void this.probeExternalBridge();
     }
+    void this.realToolsBar?.refreshEnvStatus();
     if (!this.lastResult || presetOverride) {
       void this.runFit();
     } else {
@@ -623,7 +805,7 @@ export class GalfitToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.fitRequestGen += 1;
@@ -631,6 +813,7 @@ export class GalfitToolkitModal {
     this.fitAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+    this.setColdLoading(false);
     window.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -655,6 +838,8 @@ export class GalfitToolkitModal {
     this.fitAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
   }
 
@@ -665,7 +850,7 @@ export class GalfitToolkitModal {
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-hidden', 'true');
-    backdrop.setAttribute('aria-label', 'GALFIT / statmorph 2D Morphology Studio');
+    backdrop.setAttribute('aria-label', 'GALFIT / statmorph 2D Morphology');
 
     backdrop.addEventListener('click', (ev) => {
       if (ev.target === backdrop && !this.fullWindowMode) {
@@ -682,17 +867,17 @@ export class GalfitToolkitModal {
         <div class="gf-header">
           <div class="gf-title-wrap">
             <span class="gf-icon-badge" aria-hidden="true">${iconSvg('scatter', 15)}</span>
-            <h2 class="gf-title">GALFIT / statmorph 2D Morphology Studio</h2>
-            <span class="gf-engine-pill" data-gf-engine>Native Rust</span>
+            <h2 class="gf-title">GALFIT / statmorph 2D Morphology</h2>
+            <span class="gf-engine-pill" data-gf-engine>Analytical Preview</span>
             <span class="gf-status" data-gf-status role="status" aria-live="polite">Ready</span>
           </div>
           <div class="gf-controls">
             <label class="gf-field">
               <span>Preset</span>
-              <select class="gf-select" data-gf-preset>${presetOptionsHtml}</select>
+              <select class="gf-select" data-gf-preset data-cursor="pointer">${presetOptionsHtml}</select>
             </label>
-            <label class="gf-field">
-              <input type="checkbox" data-gf-twocomp />
+            <label class="gf-field" data-cursor="pointer">
+              <input type="checkbox" data-gf-twocomp data-cursor="pointer" />
               <span>Bulge + Disk</span>
             </label>
             <label class="gf-field">
@@ -703,16 +888,17 @@ export class GalfitToolkitModal {
               <span>S/N</span>
               <input type="number" class="gf-input-num" data-gf-snr min="0" max="500" step="10" value="80" style="width:60px" />
             </label>
-            <select class="gf-select" data-gf-stretch aria-label="Image stretch">
+            <select class="gf-select" data-gf-stretch data-cursor="pointer" aria-label="Image stretch">
               <option value="asinh">asinh</option>
               <option value="log">log</option>
               <option value="linear">linear</option>
             </select>
-            <button type="button" class="gf-btn gf-btn-primary" data-gf-run>Fit 2D</button>
-            <button type="button" class="gf-btn" data-gf-popout data-tooltip="Open full-window pop-out">Pop-out</button>
-            <button type="button" class="gf-btn" data-gf-close aria-label="Close">Close</button>
+            <button type="button" class="gf-btn gf-btn-primary" data-gf-run data-cursor="pointer">Fit 2D</button>
+            <button type="button" class="gf-btn" data-gf-popout data-cursor="pointer" data-tooltip="Open full-window pop-out">Pop-out</button>
+            <button type="button" class="gf-btn" data-gf-close data-cursor="pointer" aria-label="Close">Close</button>
           </div>
         </div>
+        <div data-gf-realtools-slot></div>
         <div class="gf-body">
           <div class="gf-col">
             <div class="gf-panel">
@@ -720,7 +906,10 @@ export class GalfitToolkitModal {
                 <span class="gf-panel-title">Data / Model / Residual (2D Cutout)</span>
                 <span class="gf-status" data-gf-fit-badge></span>
               </div>
-              <canvas class="gf-canvas-triptych" data-gf-triptych></canvas>
+              <div class="gf-canvas-stage">
+                <div class="gf-plot-skeleton" data-gf-triptych-skeleton hidden></div>
+                <canvas role="img" class="gf-canvas-triptych" data-gf-triptych data-cursor="crosshair" aria-label="Galfit diagnostic plot"></canvas>
+              </div>
             </div>
             <div class="gf-panel">
               <div class="gf-panel-head">
@@ -735,26 +924,136 @@ export class GalfitToolkitModal {
                 <span class="gf-panel-title">Gini vs M<sub>20</sub> (Lotz+04/08)</span>
                 <span class="gf-status" data-gf-morph-class></span>
               </div>
-              <canvas class="gf-canvas-gm20" data-gf-gm20></canvas>
+              <div class="gf-canvas-stage">
+                <div class="gf-plot-skeleton" data-gf-gm20-skeleton hidden></div>
+                <canvas role="img" class="gf-canvas-gm20" data-gf-gm20 data-cursor="crosshair" aria-label="Galfit diagnostic plot"></canvas>
+              </div>
             </div>
             <div class="gf-panel" style="flex:1 1 auto;">
               <div class="gf-panel-head">
                 <div class="gf-tabs" role="tablist" aria-label="Export deck format">
-                  <button type="button" class="gf-tab active" role="tab" aria-selected="true" data-gf-tab="feedme">galfit.feedme</button>
-                  <button type="button" class="gf-tab" role="tab" aria-selected="false" data-gf-tab="statmorph">run_statmorph.py</button>
-                  <button type="button" class="gf-tab" role="tab" aria-selected="false" data-gf-tab="bibtex">BibTeX</button>
+                  <button type="button" class="gf-tab active" id="gf-tab-feedme" role="tab" aria-selected="true" aria-controls="gf-export-tabpanel" tabindex="0" data-gf-tab="feedme" data-cursor="pointer">galfit.feedme</button>
+                  <button type="button" class="gf-tab" id="gf-tab-statmorph" role="tab" aria-selected="false" aria-controls="gf-export-tabpanel" tabindex="-1" data-gf-tab="statmorph" data-cursor="pointer">run_statmorph.py</button>
+                  <button type="button" class="gf-tab" id="gf-tab-bibtex" role="tab" aria-selected="false" aria-controls="gf-export-tabpanel" tabindex="-1" data-gf-tab="bibtex" data-cursor="pointer">BibTeX</button>
                 </div>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gf-btn" data-gf-copy>Copy</button>
-                  <button type="button" class="gf-btn" data-gf-download>Download</button>
+                  <button type="button" class="gf-btn" data-gf-copy data-cursor="pointer">Copy</button>
+                  <button type="button" class="gf-btn" data-gf-download data-cursor="pointer">Download</button>
                 </div>
               </div>
-              <pre class="gf-code" data-gf-code></pre>
+              <div class="gf-code-skeleton" data-gf-code-skeleton hidden></div>
+              <pre class="gf-code" id="gf-export-tabpanel" role="tabpanel" aria-labelledby="gf-tab-feedme" data-gf-code></pre>
             </div>
           </div>
         </div>
       </div>
     `;
+
+    const rtSlot = backdrop.querySelector<HTMLElement>('[data-gf-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'galfit',
+        envGroup: 'sed',
+        upstreamLabel: 'statmorph + photutils',
+        acceptExtensions: ['.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.ecsv'],
+        uploadHint: 'FITS Image / CSV',
+        extraNote: 'GALFIT binary is user-installed only (no redistribution grant); statmorph installs via sed env.',
+        getParams: () => ({
+          preset: this.presetId,
+          include_exp_disk: this.includeExpDisk,
+          psf_fwhm_px: this.psfFwhmPx,
+          snr: this.snr,
+          stretch: this.stretch,
+        }),
+        getScriptExport: (upload) => {
+          const script = this.buildStatmorphScript(upload);
+          return script ? { filename: 'run_statmorph.py', content: script } : null;
+        },
+        getJsonExport: (_prov, upload, upstreamResult) => {
+          const stem = upload?.filename
+            ? upload.filename.replace(/\.[^.]+$/, '')
+            : this.presetId;
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            return {
+              filename: `galfit_statmorph_${stem}.json`,
+              data: null,
+            };
+          }
+          return this.lastResult
+            ? { filename: `galfit_statmorph_${stem}.json`, data: this.lastResult }
+            : null;
+        },
+        getCsvExport: (upload, upstreamResult) => {
+          const stem = upload?.filename
+            ? upload.filename.replace(/\.[^.]+$/, '')
+            : this.presetId;
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            const ur = upstreamResult.result;
+            const rows: Array<Array<string | number | boolean | null>> = [];
+            const keys = [
+              'filename',
+              'source',
+              'preset',
+              'gini',
+              'm20',
+              'concentration',
+              'asymmetry',
+              'smoothness',
+              's_g_m20',
+              'is_merger',
+              'morph_class',
+              'sersic_n',
+              'sersic_rhalf',
+              'sersic_q',
+              'sersic_pa_deg',
+              'rpetro_circ',
+              'rhalf_circ',
+              'gain',
+              'psf_fwhm_px',
+              'flag',
+            ];
+            for (const k of keys) {
+              if (ur[k] !== undefined && ur[k] !== null) {
+                rows.push([k, ur[k] as string | number | boolean, 'upstream_statmorph']);
+              }
+            }
+            return {
+              filename: `galfit_statmorph_upstream_${stem}.csv`,
+              headers: ['metric', 'value', 'source'],
+              rows,
+            };
+          }
+          if (!this.lastResult) return null;
+          return {
+            filename: `galfit_radial_profile_${stem}.csv`,
+            headers: ['r_px', 'data_flux', 'model_flux', 'residual_flux'],
+            rows: this.lastResult.radial_profile.map((pt) => [
+              pt.r_px,
+              pt.data_flux,
+              pt.model_flux,
+              pt.residual_flux,
+            ]),
+          };
+        },
+        onUploadChanged: (upload) => {
+          this.handleUploadChanged(upload);
+        },
+        onUpstreamResult: (res) => {
+          this.handleUpstreamResult(res);
+        },
+        onStatusChanged: (mode, label) => {
+          this.activeEngineMode = mode;
+          if (mode !== 'upstream') {
+            this.upstreamStatmorph = null;
+          }
+          const pill = this.el?.querySelector<HTMLElement>('[data-gf-engine]');
+          if (pill) {
+            pill.textContent = label;
+          }
+        },
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     return backdrop;
   }
@@ -816,16 +1115,17 @@ export class GalfitToolkitModal {
       this.close();
     });
 
-    root.querySelectorAll<HTMLButtonElement>('[data-gf-tab]').forEach((btn) => {
+    const exportTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-gf-tab]'));
+    exportTabs.forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.gfTab as ExportTab;
         if (!tab) return;
         this.exportTab = tab;
-        root.querySelectorAll<HTMLButtonElement>('[data-gf-tab]').forEach((b) => {
-          const active = b.dataset.gfTab === tab;
-          b.classList.toggle('active', active);
-          b.setAttribute('aria-selected', active ? 'true' : 'false');
-        });
+        syncRovingTablistState(exportTabs, (b) => b.dataset.gfTab === tab);
+        const panel = root.querySelector<HTMLElement>('[data-gf-code]');
+        if (panel && btn.id) {
+          panel.setAttribute('aria-labelledby', btn.id);
+        }
         this.renderExportCode();
       });
     });
@@ -850,10 +1150,95 @@ export class GalfitToolkitModal {
     });
   }
 
+  private buildStatmorphScript(upload: UploadedDatasetInspection | null): string {
+    const base = this.lastResult?.run_statmorph_py ?? '';
+    if (!base) return '';
+    const fname = upload?.filename ?? this.uploadedDataset?.filename ?? null;
+    if (!fname) return base;
+    return base.replace(/['"][^'"]*_cutout\.fits['"]/, JSON.stringify(fname));
+  }
+
+  private handleUploadChanged(upload: UploadedDatasetInspection | null): void {
+    this.uploadedDataset = upload;
+    this.upstreamStatmorph = null;
+    this.activeEngineMode = 'analytical_preview';
+    if (!upload) {
+      this.uploadedImage = null;
+      if (this.isOpenFlag) {
+        void this.runFit();
+      }
+      return;
+    }
+    this.uploadedImage = decodeUploaded2dImage(upload);
+    if (this.isOpenFlag) {
+      if (this.uploadedImage) {
+        void this.runFit();
+      } else {
+        this.renderExportCode();
+      }
+    }
+  }
+
+  private handleUpstreamResult(res: UpstreamRunResponse): void {
+    this.activeEngineMode = res.engine_mode;
+    if (res.engine_mode !== 'upstream' || !res.result) {
+      this.upstreamStatmorph = null;
+      if (this.lastResult) this.renderAll();
+      return;
+    }
+    const ur = res.result;
+    this.upstreamStatmorph = ur;
+    const asNum = (v: unknown, fallback: number): number =>
+      typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+    if (this.lastResult) {
+      const prevSt = this.lastResult.statmorph;
+      const gini = asNum(ur.gini, prevSt.gini);
+      const m20 = asNum(ur.m20, prevSt.m20);
+      const conc = asNum(ur.concentration, prevSt.concentration_c);
+      const asym = asNum(ur.asymmetry, prevSt.asymmetry_a);
+      const smooth = asNum(ur.smoothness, prevSt.smoothness_s);
+      const sgm20 = asNum(ur.s_g_m20, gini + 0.14 * m20 - 0.33);
+      const isMerger =
+        typeof ur.is_merger === 'boolean' ? ur.is_merger : sgm20 > 0 || asym > 0.35;
+      const morphClass =
+        typeof ur.morph_class === 'string' && ur.morph_class.trim()
+          ? ur.morph_class
+          : prevSt.morph_class;
+      this.lastResult = {
+        ...this.lastResult,
+        fitted_model: {
+          ...this.lastResult.fitted_model,
+          sersic: {
+            ...this.lastResult.fitted_model.sersic,
+            n: asNum(ur.sersic_n, this.lastResult.fitted_model.sersic.n),
+            r_e: asNum(ur.sersic_rhalf, this.lastResult.fitted_model.sersic.r_e),
+            q: asNum(ur.sersic_q, this.lastResult.fitted_model.sersic.q),
+            pa_deg: asNum(ur.sersic_pa_deg, this.lastResult.fitted_model.sersic.pa_deg),
+          },
+        },
+        statmorph: {
+          ...prevSt,
+          concentration_c: conc,
+          asymmetry_a: asym,
+          smoothness_s: smooth,
+          gini,
+          m20,
+          s_g_m20: sgm20,
+          is_merger: isMerger,
+          morph_class: morphClass,
+          r_petrosian_px: asNum(ur.rpetro_circ, prevSt.r_petrosian_px),
+          r_half_px: asNum(ur.rhalf_circ, prevSt.r_half_px),
+        },
+      };
+    }
+    this.setStatus('Upstream statmorph complete');
+    this.renderAll();
+  }
+
   private currentExportText(): string {
     if (!this.lastResult) return '';
     if (this.exportTab === 'feedme') return this.lastResult.galfit_feedme;
-    if (this.exportTab === 'statmorph') return this.lastResult.run_statmorph_py;
+    if (this.exportTab === 'statmorph') return this.buildStatmorphScript(this.uploadedDataset);
     return this.lastResult.bibtex;
   }
 
@@ -882,13 +1267,14 @@ export class GalfitToolkitModal {
       const status = (await res.json()) as ExternalMorphologyBridgeStatus;
       if (controller.signal.aborted || !this.isOpenFlag) return;
       this.bridgeChecked = true;
+      if (this.activeEngineMode === 'upstream') return;
       if (status.engine_mode === 'dual_engine') {
         const parts: string[] = [];
         if (status.galfit_available) parts.push('GALFIT');
         if (status.statmorph_available) parts.push('statmorph');
         setDetectedOnlyBadge(pill, parts.join(', '));
       } else {
-        pill.textContent = 'Native Rust';
+        pill.textContent = 'Analytical Preview';
         pill.dataset.tooltip = status.install_hint;
       }
     } catch {
@@ -900,27 +1286,107 @@ export class GalfitToolkitModal {
     }
   }
 
+  private setColdLoading(active: boolean): void {
+    const triptychSkel = this.el.querySelector<HTMLElement>('[data-gf-triptych-skeleton]');
+    if (triptychSkel) {
+      if (active) {
+        triptychSkel.hidden = false;
+        triptychSkel.innerHTML = renderSkeletonCardStack({
+          label: 'Fitting 2D GALFIT cutout and residual model',
+          cards: [
+            { titleWidth: 44, lineWidths: [92, 84, 74] },
+            { titleWidth: 36, lineWidths: [68], compact: true },
+          ],
+        });
+      } else {
+        triptychSkel.hidden = true;
+        triptychSkel.innerHTML = '';
+      }
+    }
+
+    const gm20Skel = this.el.querySelector<HTMLElement>('[data-gf-gm20-skeleton]');
+    if (gm20Skel) {
+      if (active) {
+        gm20Skel.hidden = false;
+        gm20Skel.innerHTML = renderSkeletonCardStack({
+          label: 'Computing Gini-M20 morphological diagnostics',
+          cards: [{ titleWidth: 42, lineWidths: [86, 72], compact: true }],
+        });
+      } else {
+        gm20Skel.hidden = true;
+        gm20Skel.innerHTML = '';
+      }
+    }
+
+    const metricsGrid = this.el.querySelector<HTMLElement>('[data-gf-metrics]');
+    if (metricsGrid) {
+      if (active) {
+        metricsGrid.innerHTML = renderSkeletonCardStack({
+          label: 'Computing GALFIT and statmorph metrics',
+          className: 'gf-metrics-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [84, 68], compact: true }],
+        });
+      } else if (metricsGrid.innerHTML.includes('cgs-skeleton-stack')) {
+        metricsGrid.innerHTML = '';
+      }
+    }
+
+    const codeSkel = this.el.querySelector<HTMLElement>('[data-gf-code-skeleton]');
+    const codePre = this.el.querySelector<HTMLElement>('[data-gf-code]');
+    if (codeSkel) {
+      if (active) {
+        codeSkel.hidden = false;
+        codeSkel.innerHTML = renderSkeletonLines({
+          label: 'Generating GALFIT feedme and statmorph export script',
+          widths: [68, 90, 82, 64],
+          includeTitle: true,
+        });
+      } else {
+        codeSkel.hidden = true;
+        codeSkel.innerHTML = '';
+      }
+    }
+    if (codePre) {
+      codePre.hidden = active;
+    }
+  }
+
   private async runFit(): Promise<void> {
     this.fitAbortController?.abort();
     const controller = new AbortController();
     this.fitAbortController = controller;
     const reqGen = ++this.fitRequestGen;
     this.setStatus('Fitting 2D model...');
+    if (!this.lastResult && !this.upstreamStatmorph) {
+      this.setColdLoading(true);
+    }
 
     try {
+      const payload = this.uploadedImage
+        ? {
+            image: this.uploadedImage.image,
+            width: this.uploadedImage.width,
+            height: this.uploadedImage.height,
+            object_name: this.uploadedImage.filename,
+            psf_fwhm_px: this.psfFwhmPx,
+            snr: 0,
+            include_exp_disk: this.includeExpDisk,
+            max_iter: 40,
+          }
+        : {
+            preset: this.presetId,
+            width: 64,
+            height: 64,
+            psf_fwhm_px: this.psfFwhmPx,
+            snr: this.snr,
+            include_exp_disk: this.includeExpDisk,
+            max_iter: 40,
+          };
       const res = await fetch(`${API_BASE}/api/toolkits/galfit/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          preset: this.presetId,
-          width: 64,
-          height: 64,
-          psf_fwhm_px: this.psfFwhmPx,
-          snr: this.snr,
-          include_exp_disk: this.includeExpDisk,
-          max_iter: 40,
-        }),
+        body: JSON.stringify(payload),
       });
       if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
       if (!res.ok) {
@@ -930,6 +1396,19 @@ export class GalfitToolkitModal {
       const data = (await res.json()) as GalfitToolkitResponse;
       if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
       this.lastResult = data;
+      if (data.engine_mode === 'upstream' && data.upstream_result) {
+        this.handleUpstreamResult({
+          engine_mode: 'upstream',
+          upstream_available: true,
+          env_group: data.env_group ?? 'sed',
+          packages: [],
+          warnings: [],
+          result: data.upstream_result,
+        });
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.upstreamStatmorph = null;
+      }
       this.setStatus(
         this.lastResult.fit_stats.converged
           ? `Converged (${this.lastResult.fit_stats.iterations} iter)`
@@ -944,6 +1423,7 @@ export class GalfitToolkitModal {
         return;
       }
       if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
+      this.setColdLoading(false);
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Fit error: ${msg}`);
       this.opts.onNotify?.('GALFIT fit failed', msg);
@@ -955,6 +1435,7 @@ export class GalfitToolkitModal {
   }
 
   private renderAll(): void {
+    this.setColdLoading(false);
     this.renderMetrics();
     this.renderTriptych();
     this.renderGiniM20();
@@ -966,15 +1447,48 @@ export class GalfitToolkitModal {
     const grid = this.el.querySelector<HTMLElement>('[data-gf-metrics]');
     const badge = this.el.querySelector<HTMLElement>('[data-gf-fit-badge]');
     const mClass = this.el.querySelector<HTMLElement>('[data-gf-morph-class]');
-    if (!r || !grid) return;
+    if (!grid) return;
+
+    if (!r && this.upstreamStatmorph) {
+      const ur = this.upstreamStatmorph;
+      const numVal = (v: unknown): number => (typeof v === 'number' ? v : Number.NaN);
+      if (badge) {
+        badge.textContent = `Upstream statmorph | flag = ${String(ur.flag ?? 0)}`;
+      }
+      if (mClass && typeof ur.morph_class === 'string') {
+        mClass.textContent = ur.morph_class;
+      }
+      const items: Array<{ k: string; v: string }> = [
+        { k: 'Sérsic n (statmorph)', v: fmtFinite(numVal(ur.sersic_n), 2) },
+        { k: 'R<sub>e</sub> (px)', v: fmtFinite(numVal(ur.sersic_rhalf), 2) },
+        { k: 'Concentration C', v: fmtFinite(numVal(ur.concentration), 2) },
+        { k: 'Asymmetry A', v: fmtFinite(numVal(ur.asymmetry), 3) },
+        { k: 'Smoothness S', v: fmtFinite(numVal(ur.smoothness), 3) },
+        { k: 'Gini G', v: fmtFinite(numVal(ur.gini), 3) },
+        { k: 'M<sub>20</sub>', v: fmtFinite(numVal(ur.m20), 3) },
+        { k: 'S(G, M<sub>20</sub>)', v: fmtFinite(numVal(ur.s_g_m20), 3) },
+        { k: 'r<sub>P</sub> (px)', v: fmtFinite(numVal(ur.rpetro_circ), 1) },
+      ];
+      grid.innerHTML = items
+        .map(
+          (it) =>
+            `<div class="gf-metric"><div class="gf-metric-k">${it.k}</div><div class="gf-metric-v">${escapeHtml(it.v)}</div></div>`,
+        )
+        .join('');
+      return;
+    }
+
+    if (!r) return;
 
     const s = r.fitted_model.sersic;
+    const d = r.fitted_model.exp_disk;
     const u = r.uncertainties;
     const st = r.statmorph;
     const fs = r.fit_stats;
 
     if (badge) {
-      badge.innerHTML = `χ²<sub>ν</sub> = ${fmtFinite(fs.reduced_chi2, 2)} | B/T = ${fmtFinite(fs.bulge_to_total, 2)}`;
+      const modeTag = this.activeEngineMode === 'upstream' ? ' | Upstream statmorph' : '';
+      badge.innerHTML = `χ²<sub>ν</sub> = ${fmtFinite(fs.reduced_chi2, 2)} | B/T = ${fmtFinite(fs.bulge_to_total, 2)}${modeTag}`;
     }
     if (mClass) {
       mClass.textContent = st.morph_class;
@@ -994,6 +1508,14 @@ export class GalfitToolkitModal {
       { k: 'S(G, M<sub>20</sub>)', v: fmtFinite(st.s_g_m20, 3) },
       { k: 'r<sub>P</sub> (px)', v: fmtFinite(st.r_petrosian_px, 1) },
     ];
+    if (d) {
+      items.push(
+        { k: 'Disk R<sub>s</sub> (px)', v: fmtFinite(d.r_s, 2) },
+        { k: 'Disk m<sub>tot</sub> (AB)', v: fmtFinite(d.m_tot, 2) },
+        { k: 'Disk q', v: fmtFinite(d.q, 2) },
+        { k: 'Disk PA (°)', v: fmtFinite(d.pa_deg, 1) },
+      );
+    }
 
     grid.innerHTML = items
       .map(
@@ -1110,8 +1632,20 @@ export class GalfitToolkitModal {
 
   private renderGiniM20(): void {
     const r = this.lastResult;
+    const ur = this.upstreamStatmorph;
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-gf-gm20]');
-    if (!r || !canvas) return;
+    if ((!r && !ur) || !canvas) return;
+    const activeM20 = r
+      ? r.statmorph.m20
+      : typeof ur?.m20 === 'number' && Number.isFinite(ur.m20)
+        ? ur.m20
+        : -2.0;
+    const activeGini = r
+      ? r.statmorph.gini
+      : typeof ur?.gini === 'number' && Number.isFinite(ur.gini)
+        ? ur.gini
+        : 0.5;
+    const activeIsMerger = r ? r.statmorph.is_merger : Boolean(ur?.is_merger);
 
     const isLight = store.get().theme === 'light';
     const setup = prepareHiDpiCanvas(canvas, {
@@ -1218,9 +1752,9 @@ export class GalfitToolkitModal {
     ctx.restore();
 
     // Active galaxy point
-    const gx = Math.max(ml + 4, Math.min(ml + pw - 4, toX(r.statmorph.m20)));
-    const gy = Math.max(mt + 4, Math.min(mt + ph - 4, toY(r.statmorph.gini)));
-    ctx.fillStyle = r.statmorph.is_merger ? '#ef4444' : '#22c55e';
+    const gx = Math.max(ml + 4, Math.min(ml + pw - 4, toX(activeM20)));
+    const gy = Math.max(mt + 4, Math.min(mt + ph - 4, toY(activeGini)));
+    ctx.fillStyle = activeIsMerger ? '#ef4444' : '#22c55e';
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 1.8;
     ctx.beginPath();

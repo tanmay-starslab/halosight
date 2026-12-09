@@ -7,7 +7,7 @@
  * overrides from `settingsStore.get().backendModeByToolkit`.
  */
 
-import { API_BASE } from '../api/coreClient';
+import { API_BASE, onStatusCacheInvalidated } from '../api/coreClient';
 import type {
   BackendPackageStatusItem,
   BackendsStatusPayload,
@@ -16,7 +16,9 @@ import {
   settingsStore,
   type BackendExecutionMode,
 } from '../state/settings';
-import { TOOLKIT_ID_ALIASES } from './toolkitIds';
+import { BUILTIN_TOOLKIT_IDS, TOOLKIT_ID_ALIASES } from './toolkitIds';
+
+const BUILTIN_TOOLKIT_SET = new Set<string>(BUILTIN_TOOLKIT_IDS);
 
 export type BackendProvenanceKind = 'native' | 'preview';
 
@@ -38,8 +40,28 @@ type BackendsStatusListener = (payload: BackendsStatusPayload | null) => void;
 
 let cachedPayload: BackendsStatusPayload | null = null;
 let cachedAtMs = 0;
+let cacheGeneration = 0;
+let lastProbeReachable: boolean | null = null;
 let inflightFetch: Promise<BackendsStatusPayload | null> | null = null;
 const listeners = new Set<BackendsStatusListener>();
+
+// Automatically expire cached backend status when an env mutation or explicit
+// status cache invalidation occurs.
+onStatusCacheInvalidated((keyOrPrefix) => {
+  if (!keyOrPrefix || keyOrPrefix.includes('/api/backends/status')) {
+    cacheGeneration += 1;
+    cachedAtMs = 0;
+    inflightFetch = null;
+  }
+});
+
+/**
+ * Returns whether the most recent `/api/backends/status` probe reached the
+ * backend (`true`), failed/timed out (`false`), or has not yet run (`null`).
+ */
+export function isBackendsStatusReachable(): boolean | null {
+  return lastProbeReachable;
+}
 
 function emitStatusChange(): void {
   for (const fn of listeners) {
@@ -74,12 +96,17 @@ export function matchPackagesForToolkit(
   return packages.filter((pkg) => {
     const pkgId = pkg.id.trim().toLowerCase();
     const pkgToolkit = pkg.toolkit_id.trim().toLowerCase();
-    return (
-      pkgId === rawKey ||
-      pkgToolkit === rawKey ||
-      normalizeBackendToolkitKey(pkgId) === canonicalKey ||
-      normalizeBackendToolkitKey(pkgToolkit) === canonicalKey
-    );
+    const pkgCanonical = normalizeBackendToolkitKey(pkgId);
+    if (pkgId === rawKey || pkgCanonical === canonicalKey) {
+      return true;
+    }
+    if (pkgToolkit === rawKey) {
+      return true;
+    }
+    if (normalizeBackendToolkitKey(pkgToolkit) === canonicalKey) {
+      return !BUILTIN_TOOLKIT_SET.has(pkgCanonical) || pkgCanonical === canonicalKey;
+    }
+    return false;
   });
 }
 
@@ -119,7 +146,7 @@ function resolveModeForPackage(
   };
   pushUnique(pkgId);
   for (const k of [pkgTk, rawKey, canonicalKey]) {
-    if (k && (k === pkgId || !otherPkgIds.has(k))) {
+    if (k && (k === pkgId || k === rawKey || !otherPkgIds.has(k))) {
       pushUnique(k);
     }
   }
@@ -224,13 +251,18 @@ export function resolveToolkitBackendProvenance(
   }
 
   if (installed) {
-    // At least one matched package is installed, yet none are native -> all installed packages are forced to preview.
+    // At least one matched package is installed, yet none are native (forced to preview or non-executable).
     const version = pickVersion(installedStates);
+    const mode: BackendExecutionMode = installedStates.every((s) => s.mode === 'preview')
+      ? 'preview'
+      : installedStates.some((s) => s.mode === 'upstream')
+        ? 'upstream'
+        : 'auto';
     return {
       toolkitId,
       kind: 'preview',
       label: 'Built-in Preview',
-      mode: 'preview',
+      mode,
       installed: true,
       probed,
       version,
@@ -302,6 +334,8 @@ export function subscribeBackendsStatus(listener: BackendsStatusListener): () =>
 
 export interface FetchBackendsStatusOptions {
   force?: boolean;
+  /** Alias for `force`: bypass client TTL cache and request fresh server probe. */
+  refresh?: boolean;
   fetcher?: typeof fetch;
   apiBase?: string;
 }
@@ -312,11 +346,12 @@ export interface FetchBackendsStatusOptions {
 export async function fetchBackendsStatus(
   opts: FetchBackendsStatusOptions = {},
 ): Promise<BackendsStatusPayload | null> {
+  const force = Boolean(opts.force || opts.refresh);
   const now = Date.now();
-  if (!opts.force && cachedPayload && now - cachedAtMs < CACHE_TTL_MS) {
+  if (!force && cachedPayload && now - cachedAtMs < CACHE_TTL_MS) {
     return cachedPayload;
   }
-  if (!opts.force && inflightFetch) {
+  if (!force && inflightFetch) {
     return inflightFetch;
   }
 
@@ -324,21 +359,30 @@ export async function fetchBackendsStatus(
   if (!fetcher) return cachedPayload;
 
   const base = opts.apiBase ?? API_BASE;
-  const url = opts.force ? `${base}/api/backends/status?refresh=1` : `${base}/api/backends/status`;
+  const url = force ? `${base}/api/backends/status?refresh=1` : `${base}/api/backends/status`;
+  const startGen = cacheGeneration;
+
+  const markUnreachable = (): BackendsStatusPayload | null => {
+    const changed = lastProbeReachable !== false;
+    lastProbeReachable = false;
+    if (changed) emitStatusChange();
+    return cachedPayload;
+  };
 
   let req: Promise<BackendsStatusPayload | null> | null = null;
   req = (async (): Promise<BackendsStatusPayload | null> => {
     try {
       const resp = await fetcher(url);
-      if (!resp.ok) return cachedPayload;
+      if (!resp.ok) return markUnreachable();
       const data = (await resp.json()) as BackendsStatusPayload;
-      if (!data || !Array.isArray(data.packages)) return cachedPayload;
+      if (!data || !Array.isArray(data.packages)) return markUnreachable();
       cachedPayload = cloneBackendsStatusPayload(data);
-      cachedAtMs = Date.now();
+      cachedAtMs = cacheGeneration === startGen ? Date.now() : 0;
+      lastProbeReachable = true;
       emitStatusChange();
       return cachedPayload;
     } catch {
-      return cachedPayload;
+      return markUnreachable();
     } finally {
       if (inflightFetch === req) {
         inflightFetch = null;
@@ -356,6 +400,7 @@ export async function fetchBackendsStatus(
 export function resetBackendsStatusCacheForTests(): void {
   cachedPayload = null;
   cachedAtMs = 0;
+  lastProbeReachable = null;
   inflightFetch = null;
   listeners.clear();
 }

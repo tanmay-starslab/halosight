@@ -113,14 +113,23 @@ export function poseAtTime(keys: readonly CameraKeyframe[], t: number): CameraPo
   const dist = Math.max(1e-9, catmullRom(d0, d(k1), d(k2), d3, u));
   const v1 = unit(sub(k1.position, k1.target));
   const v2 = unit(sub(k2.position, k2.target));
+  const orthogonalTo = (candidate: Vec3, v: Vec3): Vec3 | null => {
+    const proj = sub(candidate, scale(v, dot(candidate, v)));
+    return norm(proj) >= 1e-6 ? unit(proj) : null;
+  };
   const view = slerpUnit(v1, v2, u, k1.up);
   const upRaw = slerpUnit(unit(k1.up), unit(k2.up), u, view);
-  let up = sub(upRaw, scale(view, dot(upRaw, view)));
-  if (norm(up) < 1e-9) up = upRaw;
+  const up =
+    orthogonalTo(upRaw, view) ??
+    orthogonalTo(unit(k1.up), view) ??
+    orthogonalTo(unit(k2.up), view) ??
+    orthogonalTo([0, 0, 1], view) ??
+    orthogonalTo([0, 1, 0], view) ??
+    orthogonalTo([1, 0, 0], view)!;
   return {
     position: add(target, scale(view, dist)),
     target,
-    up: unit(up),
+    up,
     fov: k1.fov + (k2.fov - k1.fov) * u,
   };
 }

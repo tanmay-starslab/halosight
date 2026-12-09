@@ -10,8 +10,9 @@
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -38,12 +39,37 @@ pub const CGS1_FLAG_STAR_KINEMATICS: u32 = 1 << 4;
 pub const CGS1_FLAG_BLACK_HOLES: u32 = 1 << 5;
 /// CGS1 v4 optional block bitmask: per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]`.
 pub const CGS1_FLAG_ELEMENT_ABUNDANCES: u32 = 1 << 6;
+/// CGS1 v4 optional block bitmask (only with [`CGS1_FLAG_ELEMENT_ABUNDANCES`], written right after
+/// it): per-cell hydrogen mass fraction `X_H`, the one `nh_cm3` was built with.
+pub const CGS1_FLAG_H_MASS_FRACTION: u32 = 1 << 7;
+/// CGS1 v4 optional metadata bitmask: snapshot is a true periodic box (`meta.periodic == true`).
+pub const CGS1_FLAG_PERIODIC: u32 = 1 << 8;
+/// CGS1 v4 optional metadata trailer: flat LCDM cosmology `(h0_kms_mpc, omega_m, omega_l)` [3x f64].
+pub const CGS1_FLAG_COSMOLOGY: u32 = 1 << 9;
+/// CGS1 v4 optional metadata trailer: systemic velocity `vsys_kms` [3x f64].
+pub const CGS1_FLAG_VSYS: u32 = 1 << 10;
+/// CGS1 v4 optional metadata trailer: pre-rotation provenance basis `file_to_local_basis` [9x f64].
+pub const CGS1_FLAG_FILE_BASIS: u32 = 1 << 11;
+/// CGS1 v4 optional metadata trailer: explicit periodic box origin `periodic_origin_kpc` [3x f64].
+pub const CGS1_FLAG_PERIODIC_ORIGIN: u32 = 1 << 12;
+/// CGS1 v4 optional metadata trailer: explicit crop / cutout radius `crop_radius_kpc` [1x f64].
+pub const CGS1_FLAG_CROP_RADIUS: u32 = 1 << 13;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// n_H floor for cells that carry SFR > 0. TNG applies its 0.1 cm^-3 threshold to total density
 /// with X_H = 0.76, but `nh_cm3` uses each cell's own X_H (down to ~0.66 in metal-rich gas), so
 /// genuinely star-forming cells can sit at n_H ~ 0.093.
 pub const EEOS_SF_NH_FLOOR_CM3: f32 = 0.085;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
+/// SIMBA / MUFASA pressurized-ISM hydrogen number-density threshold [cm^-3]
+/// (Davé et al. 2016, MNRAS 462, 3265; Davé et al. 2019, MNRAS 486, 2827, Sec. 2.4).
+pub const SIMBA_ISM_NH_THRESHOLD_CM3: f32 = 0.13;
+/// Warm-neutral ISM cold-phase temperature [K] for SIMBA's artificial Jeans-pressurized ISM
+/// floor (`T_floor(n_H) ~ 10^4 (n_H / 0.13)^(1/3) K`; Rahmati et al. 2013, MNRAS 430, 2427;
+/// Davé et al. 2019, MNRAS 486, 2827; Davé et al. 2020, MNRAS 497, 146).
+pub const SIMBA_ISM_TCOLD_K: f32 = 1.0e4;
+/// Upper margin above SIMBA's pressurized ISM temperature floor (`0.5 dex`, i.e. `10^0.5`)
+/// used to identify pressurized ISM gas when per-cell SFR is absent (Davé et al. 2019, Sec. 2.4).
+pub const SIMBA_ISM_FLOOR_MAX_DEX: f64 = 0.5;
 /// Canonical solar metal mass fraction $Z_\odot$ used to normalize `GasSnapshot::metallicity_zsun`
 /// (Wiersma et al. 2009 / IllustrisTNG / EAGLE standard: $Z_\odot = 0.0127$).
 pub const Z_SOLAR_MASS_FRAC: f64 = crate::cosmology::Z_SOLAR_WIERSMA09;
@@ -62,6 +88,114 @@ pub enum SnapshotError {
     UnsupportedExtension(String),
 }
 
+/// Sub-grid star-forming / pressurized ISM equation-of-state model for a simulation format.
+///
+/// Determines whether dense star-forming gas carries an artificial effective temperature
+/// that must be reconstructed to a physical cold/warm ISM temperature before CLOUDY
+/// ionization lookups, together with the format-specific density threshold and cold-phase
+/// temperature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SfGasModel {
+    /// Explicit multi-phase cooling with no sub-grid effective EOS (grid/AMR codes,
+    /// FIRE-2, yt-generic, FITS cubes). Cell temperatures are preserved untouched.
+    None,
+    /// Springel & Hernquist (2003, MNRAS 339, 289) two-phase effective EOS
+    /// (IllustrisTNG/AREPO, Gadget-4, CGS1, NPZ, Synthetic):
+    /// `n_H >= 0.085 cm^-3` with `SFR > 0` (`0.10 cm^-3` without `SFR`), `T_cold = 10^3 K`.
+    SpringelHernquist03,
+    /// EAGLE / SWIFT-EAGLE metallicity-dependent polytropic EOS
+    /// (Schaye 2004; Schaye et al. 2015, MNRAS 446, 521):
+    /// `n_H*(Z) = min(0.1 * (Z / 0.002)^-0.64, 10) cm^-3`, `T_cold = 10^3 K`.
+    EaglePolytrope,
+    /// SIMBA / MUFASA artificial Jeans-mass pressurized ISM floor
+    /// (Davé et al. 2016, MNRAS 462, 3265; Davé et al. 2019, MNRAS 486, 2827, Sec. 2.2 & 2.4):
+    /// `n_H >= 0.13 cm^-3` (`SFR > 0`, or within `0.5 dex` of the `gamma_eos = 4/3`
+    /// pressurized ISM floor `T_floor(n_H) = 10^4 * (n_H / 0.13)^(1/3) K` when `SFR` is
+    /// absent), reconstructed to the warm-neutral ISM baseline `T_cold = 10^4 K`
+    /// (Rahmati et al. 2013, MNRAS 430, 2427; Davé et al. 2020, MNRAS 497, 146).
+    SimbaPressurizedIsm,
+}
+
+impl SfGasModel {
+    /// Stable machine-readable provenance identifier for this SF-gas model.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SpringelHernquist03 => "sh03_eeos",
+            Self::EaglePolytrope => "eagle_polytrope",
+            Self::SimbaPressurizedIsm => "simba_pressurized_ism",
+        }
+    }
+
+    /// True if this model applies sub-grid cold/warm-ISM temperature reconstruction.
+    pub const fn applies_cold_phase(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Cold/warm ISM reconstruction temperature [K] for this model, or `None` when no clamp applies.
+    pub const fn cold_phase_temp_k(self) -> Option<f32> {
+        match self {
+            Self::None => None,
+            Self::SpringelHernquist03 | Self::EaglePolytrope => Some(EEOS_TCOLD_K),
+            Self::SimbaPressurizedIsm => Some(SIMBA_ISM_TCOLD_K),
+        }
+    }
+
+    /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` under this model.
+    pub fn sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
+        match self {
+            Self::None => f64::INFINITY,
+            Self::SpringelHernquist03 => EEOS_SF_NH_FLOOR_CM3 as f64,
+            Self::EaglePolytrope => {
+                let base = EEOS_SF_NH_FLOOR_CM3 as f64;
+                if metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
+                    let z_mass_frac = (metallicity_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-6);
+                    let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
+                    (0.85 * eagle_thresh).clamp(1.0e-3, base)
+                } else {
+                    base
+                }
+            }
+            Self::SimbaPressurizedIsm => SIMBA_ISM_NH_THRESHOLD_CM3 as f64,
+        }
+    }
+
+    /// SIMBA Jeans-pressurized ISM temperature floor `T_floor(n_H)` [K] for `gamma_eos = 4/3`
+    /// normalized at `n_H = 0.13 cm^-3`, `T_0 = 10^4 K` (Davé et al. 2016, 2019).
+    #[inline]
+    pub fn simba_pressurized_floor_temp_k(nh_cm3: f64) -> f64 {
+        let ratio = (nh_cm3 / SIMBA_ISM_NH_THRESHOLD_CM3 as f64).max(1.0);
+        (SIMBA_ISM_TCOLD_K as f64) * ratio.powf(1.0 / 3.0)
+    }
+
+    /// Whether a cell without per-cell SFR belongs to this model's pressurized / eEOS ISM regime.
+    #[inline]
+    pub fn is_nosfr_cold_phase(self, nh_cm3: f64, temp_k: f64, eeos_applied: bool) -> bool {
+        if !nh_cm3.is_finite() || nh_cm3 <= 0.0 {
+            return false;
+        }
+        match self {
+            Self::None => false,
+            Self::SpringelHernquist03 | Self::EaglePolytrope => {
+                nh_cm3 >= (EEOS_NH_THRESHOLD_CM3 as f64)
+                    || (eeos_applied
+                        && temp_k.is_finite()
+                        && temp_k <= (EEOS_TCOLD_K as f64) + 5.0
+                        && nh_cm3 >= 0.05)
+            }
+            Self::SimbaPressurizedIsm => {
+                if nh_cm3 < SIMBA_ISM_NH_THRESHOLD_CM3 as f64 || !temp_k.is_finite() || temp_k <= 0.0
+                {
+                    return false;
+                }
+                let t_max = Self::simba_pressurized_floor_temp_k(nh_cm3)
+                    * 10.0_f64.powf(SIMBA_ISM_FLOOR_MAX_DEX);
+                temp_k <= t_max
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SimFormat {
     ArepoTng,
@@ -77,10 +211,14 @@ pub enum SimFormat {
     Enzo,
     /// Any other code read through yt by the bridge (FLASH, Gadget binary, AMReX, Tipsy, ...).
     YtGeneric,
+    /// 3D FITS data cube (observational/synthetic grid cube, never eEOS-clamped).
+    FitsCube,
+    /// SWIFT cosmological / idealized SPH snapshot (EAGLE/COLIBRE/FLAMINGO).
+    Swift,
 }
 
 impl SimFormat {
-    fn from_code_id(id: u32) -> Self {
+    pub fn from_code_id(id: u32) -> Self {
         match id {
             0 => Self::ArepoTng,
             1 => Self::Gadget4,
@@ -93,6 +231,8 @@ impl SimFormat {
             8 => Self::NumpyNpz,
             10 => Self::Enzo,
             11 => Self::YtGeneric,
+            12 => Self::FitsCube,
+            13 => Self::Swift,
             _ => Self::Synthetic,
         }
     }
@@ -111,45 +251,72 @@ impl SimFormat {
             Self::Synthetic => 9,
             Self::Enzo => 10,
             Self::YtGeneric => 11,
+            Self::FitsCube => 12,
+            Self::Swift => 13,
         }
     }
 
-    /// Whether this simulation format can carry Springel & Hernquist (2003) effective
-    /// equation of state (eEOS) star-forming gas cells.
+    /// Sub-grid star-forming / pressurized ISM equation-of-state model for this simulation format.
     ///
-    /// Grid and AMR codes (`Ramses`, `Enzo`, `AthenaPP`) evolve dense gas directly on a
-    /// mesh without the SPH/AREPO sub-grid eEOS, so clamping dense cells would falsely
-    /// cool physically hot, feedback-heated gas.
-    pub const fn uses_eeos(self) -> bool {
+    /// - `ArepoTng`, `Gadget4`, `CgsBinary`, `NumpyNpz`, `Synthetic`: [`SfGasModel::SpringelHernquist03`]
+    ///   (`n_H >= 0.085 cm^-3` with SFR / `0.10` without, `T_cold = 10^3 K`).
+    /// - `Eagle`, `Swift`: [`SfGasModel::EaglePolytrope`] (Schaye 2004 / Schaye et al. 2015
+    ///   metallicity-dependent floor, `T_cold = 10^3 K`).
+    /// - `Simba`: [`SfGasModel::SimbaPressurizedIsm`] (Davé et al. 2016, 2019: `n_H >= 0.13 cm^-3`,
+    ///   within `0.5 dex` of the `gamma_eos = 4/3` Jeans floor when SFR is absent, `T_cold = 10^4 K`).
+    /// - Grid/AMR codes (`Ramses`, `Enzo`, `AthenaPP`), `GizmoFire` (Hopkins et al. 2018),
+    ///   `YtGeneric`, and `FitsCube`: [`SfGasModel::None`].
+    pub const fn sf_gas_model(self) -> SfGasModel {
         match self {
             Self::ArepoTng
             | Self::Gadget4
-            | Self::GizmoFire
-            | Self::Simba
-            | Self::Eagle
             | Self::CgsBinary
             | Self::NumpyNpz
-            | Self::Synthetic => true,
-            // yt-read data carries no SFR, and the code may not use an eEOS: never clamp.
-            Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric => false,
+            | Self::Synthetic => SfGasModel::SpringelHernquist03,
+            Self::Eagle | Self::Swift => SfGasModel::EaglePolytrope,
+            Self::Simba => SfGasModel::SimbaPressurizedIsm,
+            Self::AthenaPP
+            | Self::Ramses
+            | Self::Enzo
+            | Self::YtGeneric
+            | Self::FitsCube
+            | Self::GizmoFire => SfGasModel::None,
         }
     }
 
-    /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` to be classified as
-    /// eEOS star-forming gas.
+    /// Whether this simulation format applies a sub-grid star-forming / pressurized-ISM
+    /// cold-phase temperature reconstruction (SH03 eEOS, EAGLE polytrope, or SIMBA pressurized ISM).
     ///
-    /// - Most SPH/AREPO formats use [`EEOS_SF_NH_FLOOR_CM3`] (`0.085 cm^-3`).
-    /// - EAGLE / SWIFT-EAGLE uses the Schaye (2004) / Schaye et al. (2015) metallicity-dependent
-    ///   threshold `n_H*(Z) = min(0.1 * (Z / 0.002)^-0.64, 10) cm^-3`, which drops below `0.085`
-    ///   in metal-rich gas (e.g. `~0.024 cm^-3` at `Z = 1.5 Z_sun`).
+    /// Grid and AMR codes (`Ramses`, `Enzo`, `AthenaPP`) and `GizmoFire` (FIRE-2, Hopkins et al.
+    /// 2018) evolve dense gas explicitly without an effective equation of state, so this returns
+    /// `false` for them. See [`SimFormat::sf_gas_model`] for the exact per-format model.
+    pub const fn uses_eeos(self) -> bool {
+        self.sf_gas_model().applies_cold_phase()
+    }
+
+    /// Whether this simulation format stores axis-aligned Cartesian/AMR grid cells
+    /// (`AthenaPP`, `Ramses`, `Enzo`) rather than SPH particles or unstructured Voronoi cells.
+    ///
+    /// Volume deposition integrates exact cube-voxel overlap for these formats instead of
+    /// spherical M4 kernels, eliminating the 4-voxel coarse-lattice ripple while leaving
+    /// `hsml_kpc` (used by the ray caster) untouched.
+    pub const fn is_cartesian_grid(self) -> bool {
+        matches!(self, Self::AthenaPP | Self::Ramses | Self::Enzo)
+    }
+
+    /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` to be classified as
+    /// sub-grid eEOS / pressurized-ISM star-forming gas.
+    ///
+    /// - SH03 formats (`ArepoTng`, `Gadget4`, etc.): [`EEOS_SF_NH_FLOOR_CM3`] (`0.085 cm^-3`).
+    /// - EAGLE / SWIFT-EAGLE: Schaye (2004) / Schaye et al. (2015) metallicity-dependent threshold
+    ///   `n_H*(Z) = min(0.1 * (Z / 0.002)^-0.64, 10) cm^-3`.
+    /// - SIMBA: [`SIMBA_ISM_NH_THRESHOLD_CM3`] (`0.13 cm^-3`, Davé et al. 2019, Sec. 2.4).
     pub fn eeos_sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
-        let base = EEOS_SF_NH_FLOOR_CM3 as f64;
-        if matches!(self, Self::Eagle) && metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
-            let z_mass_frac = (metallicity_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-6);
-            let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
-            (0.85 * eagle_thresh).clamp(1.0e-3, base)
+        let model = self.sf_gas_model();
+        if model.applies_cold_phase() {
+            model.sf_nh_floor_cm3(metallicity_zsun)
         } else {
-            base
+            EEOS_SF_NH_FLOOR_CM3 as f64
         }
     }
 }
@@ -178,6 +345,16 @@ pub struct SnapshotMeta {
     /// false; compound light-rays never tile them.
     #[serde(default)]
     pub periodic: bool,
+    /// Explicit periodic box origin `[x0, y0, z0]` [kpc] when `periodic` is true and the box
+    /// is not in canonical `[0, box_size_kpc)^3` coordinates (for example `[-L/2, -L/2, -L/2]`
+    /// for a box centered on the origin). `None` means `[0, 0, 0]` for periodic boxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic_origin_kpc: Option<[f64; 3]>,
+    /// Explicit spherical crop / cutout radius [kpc] (or particle-cloud bounding radius for
+    /// boxless formats such as NPZ), kept separate from `box_size_kpc` so the parent simulation
+    /// box size is not overwritten with `2r`. View-extent helpers prefer `2 * crop_radius_kpc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_radius_kpc: Option<f64>,
     pub center_kpc: [f64; 3],
     pub rvir_kpc: f64,
     pub eeos_reconstructed_cells: usize,
@@ -192,12 +369,99 @@ pub struct SnapshotMeta {
     /// synthetic presets, non-cosmological runs). See [`SnapshotMeta::cosmology_or_planck18`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
+    /// Systemic / bulk velocity of the halo in the snapshot's current velocity frame [km/s].
+    /// `Some([0.0, 0.0, 0.0])` indicates velocities are already shifted into the halo rest frame;
+    /// `None` lets downstream kinematics estimate bulk velocity from inner gas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsys_kms: Option<[f64; 3]>,
+    /// Pre-rotation simulation-box disk basis `[xhat, yhat, lhat]` recorded for provenance when
+    /// a loader (such as `hdf5_mmap_bridge.py`) pre-rotated particles into the local disk frame
+    /// (where current particle-space `xhat/yhat/lhat` is `I_3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_to_local_basis: Option<[[f64; 3]; 3]>,
+    /// Per-field count of non-finite or out-of-range particle values replaced during load
+    /// or sanitization (CONTRIBUTING invariant 5). Empty when all inputs were clean.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sanitized_counts: BTreeMap<String, usize>,
 }
 
 impl SnapshotMeta {
     /// Header cosmology, else Planck 2018 (Planck Collaboration VI 2020, Table 2).
     pub fn cosmology_or_planck18(&self) -> crate::cosmology::FlatLcdmCosmology {
         self.cosmology.unwrap_or(crate::cosmology::FlatLcdmCosmology::PLANCK18)
+    }
+
+    /// Effective view extent [kpc] for camera framing, default map widths, and ROI sizing.
+    /// Returns `2 * crop_radius_kpc` when an explicit crop/cutout radius is recorded, otherwise
+    /// falls back to `box_size_kpc`.
+    #[inline]
+    pub fn view_extent_kpc(&self) -> f64 {
+        if let Some(r) = self.crop_radius_kpc.filter(|r| r.is_finite() && *r > 0.0) {
+            return (2.0 * r).max(1.0);
+        }
+        self.box_size_kpc
+    }
+}
+
+/// Element-wise sanitization rule shared by fused `read_cgs1` decode and `sanitize_particles`.
+#[derive(Clone, Copy)]
+enum SanitizeRule {
+    /// Non-finite -> 0.
+    Finite,
+    /// Non-finite or negative -> 0.
+    NonNeg,
+    /// Non-finite or non-positive -> fallback.
+    Positive(f32),
+    /// Non-finite -> 0, else clamp to [0, 1].
+    Unit,
+}
+
+impl SanitizeRule {
+    #[inline(always)]
+    fn apply_one(self, v: f32) -> (f32, bool) {
+        match self {
+            Self::Finite => {
+                if !v.is_finite() {
+                    (0.0, true)
+                } else {
+                    (v, false)
+                }
+            }
+            Self::NonNeg => {
+                if !v.is_finite() || v < 0.0 {
+                    (0.0, true)
+                } else {
+                    (v, false)
+                }
+            }
+            Self::Positive(fallback) => {
+                if !v.is_finite() || v <= 0.0 {
+                    (fallback, true)
+                } else {
+                    (v, false)
+                }
+            }
+            Self::Unit => {
+                if !v.is_finite() {
+                    (0.0, true)
+                } else if !(0.0..=1.0).contains(&v) {
+                    (v.clamp(0.0, 1.0), true)
+                } else {
+                    (v.clamp(0.0, 1.0), false)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_slice(self, slice: &mut [f32]) -> usize {
+        let mut replaced = 0usize;
+        for v in slice.iter_mut() {
+            let (out, changed) = self.apply_one(*v);
+            *v = out;
+            replaced += usize::from(changed);
+        }
+        replaced
     }
 }
 
@@ -235,17 +499,31 @@ impl StarParticles {
         self.x_kpc.is_empty()
     }
 
-    /// True if all 6 CGS1 v3 stellar kinematics/age/metallicity columns are populated.
+    /// True if 3D positions, 3D velocities, and stellar masses are populated (sufficient for
+    /// dynamical/kinematic analysis even when stellar ages/metallicities are absent).
     #[inline]
-    pub fn has_kinematics(&self) -> bool {
+    pub fn has_phase_space_kinematics(&self) -> bool {
         let n = self.len();
         n > 0
+            && self.y_kpc.len() == n
+            && self.z_kpc.len() == n
             && self.vx_kms.len() == n
             && self.vy_kms.len() == n
             && self.vz_kms.len() == n
             && self.mass_msun.len() == n
-            && self.age_gyr.len() == n
-            && self.metallicity_zsun.len() == n
+    }
+
+    /// True if stellar population ages and metallicities are populated.
+    #[inline]
+    pub fn has_stellar_pops(&self) -> bool {
+        let n = self.len();
+        n > 0 && self.age_gyr.len() == n && self.metallicity_zsun.len() == n
+    }
+
+    /// True if all 6 CGS1 v3 stellar kinematics/age/metallicity columns are populated.
+    #[inline]
+    pub fn has_kinematics(&self) -> bool {
+        self.has_phase_space_kinematics() && self.has_stellar_pops()
     }
 }
 
@@ -283,6 +561,47 @@ impl BlackHoleParticles {
 pub const HI_SOURCE_SNAPSHOT: &str = "snapshot_x_HI";
 /// `hi_source` value: H I from the selected CLOUDY ionization table.
 pub const HI_SOURCE_CLOUDY: &str = "cloudy_table";
+/// `abundance_source` value: metals from the snapshot's per-cell element mass fractions.
+pub const ABUNDANCE_SOURCE_TRACKED: &str = "tracked_element_fractions";
+/// `abundance_source` value: metals from solar ratios scaled by the cell's `Z / Z_sun`.
+pub const ABUNDANCE_SOURCE_SOLAR_SCALED: &str = "solar_scaled_Z";
+
+/// Explicit neutral-hydrogen (`H I`) modeling mode for sightline ray-casting and spectra (#1494).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HiModel {
+    /// Use the snapshot's own `x_HI` (`NeutralHydrogenAbundance`) when present (except synthetic
+    /// demos and eEOS star-forming cells), falling back to the selected CLOUDY table otherwise.
+    #[default]
+    Snapshot,
+    /// Force the selected CLOUDY ionization table for H I even when the snapshot carries `x_HI`.
+    Cloudy,
+}
+
+impl HiModel {
+    /// Parse `"snapshot"` or `"cloudy"` (case-insensitive, trimmed).
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "snapshot" | "snapshot_x_hi" | "native" => Some(Self::Snapshot),
+            "cloudy" | "cloudy_table" | "table" => Some(Self::Cloudy),
+            _ => None,
+        }
+    }
+
+    /// Canonical CLI/API identifier (`"snapshot"` or `"cloudy"`).
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::Cloudy => "cloudy",
+        }
+    }
+}
+
+impl std::fmt::Display for HiModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.canonical_name())
+    }
+}
 
 /// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes,
 /// rays and spectra, `n_e`).
@@ -306,6 +625,23 @@ pub fn neutral_hydrogen_fraction(x_hi: f64, nh_cm3: f64, temp_k: f64, z_zsun: f6
     .clamp(0.0, 1.0)
 }
 
+/// Lightweight metadata extracted from a `CGS1` v1–v4 header (and optional star/BH/cosmology
+/// offsets via `Seek`) without allocating or reading bulk particle arrays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cgs1HeaderSummary {
+    pub version: u32,
+    pub num_cells: u64,
+    pub redshift: f64,
+    pub box_size_kpc: f64,
+    pub center_kpc: [f64; 3],
+    pub rvir_kpc: f64,
+    pub format: SimFormat,
+    pub flags: u32,
+    pub num_stars: u64,
+    pub num_bh: u64,
+    pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
+}
+
 /// Optional SoA per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]` (CGS1 v4).
 #[derive(Debug, Clone, Default)]
 pub struct ElementAbundances {
@@ -316,6 +652,9 @@ pub struct ElementAbundances {
     pub mg_frac: Vec<f32>,
     pub si_frac: Vec<f32>,
     pub fe_frac: Vec<f32>,
+    /// Per-cell hydrogen mass fraction `X_H` used for `nh_cm3`; empty when the source did not
+    /// store it (then [`crate::ionization::X_H_DEFAULT`] applies).
+    pub h_frac: Vec<f32>,
 }
 
 impl ElementAbundances {
@@ -339,6 +678,12 @@ impl ElementAbundances {
             && self.mg_frac.len() == num_cells
             && self.si_frac.len() == num_cells
             && self.fe_frac.len() == num_cells
+    }
+
+    /// `X_H` of cell `idx`, NaN when not stored (callers then use the default).
+    #[inline]
+    pub fn h_mass_fraction(&self, idx: usize) -> f64 {
+        self.h_frac.get(idx).map_or(f64::NAN, |&x| x as f64)
     }
 
     #[inline]
@@ -401,44 +746,195 @@ pub struct GasSnapshot {
 }
 
 impl GasSnapshot {
+    /// Return `Some(box_size_kpc)` when `meta.periodic` is true and `box_size_kpc` is a valid
+    /// finite positive period; otherwise `None`.
+    #[inline]
+    pub fn periodic_box_kpc(&self) -> Option<f64> {
+        let l = self.meta.box_size_kpc;
+        (self.meta.periodic && l.is_finite() && l > 0.0).then_some(l)
+    }
+
+    /// Minimum-image 3D displacement `pos - center` [kpc], wrapping into `[-L/2, L/2)` along
+    /// each axis when `self.periodic_box_kpc()` is `Some(L)`.
+    #[inline]
+    pub fn delta_kpc(&self, pos: [f64; 3], center: [f64; 3]) -> [f64; 3] {
+        if let Some(l) = self.periodic_box_kpc() {
+            crate::io::multifile::periodic_displacement(pos, center, l)
+        } else {
+            [pos[0] - center[0], pos[1] - center[1], pos[2] - center[2]]
+        }
+    }
+
+    /// Effective half-span [kpc] of the loaded gas distribution around `center`.
+    ///
+    /// For true periodic boxes, returns `0.5 * box_size_kpc`. For cutouts whose `meta.box_size_kpc`
+    /// records the parent simulation box (e.g. `51_653 kpc`) while loaded cells only span a local
+    /// cutout (e.g. `±200 kpc`), caps the span to the actual loaded cell extent so ROI slabs and
+    /// voxel grids do not stretch across tens of Mpc.
+    pub fn effective_half_span_kpc(&self, center: [f64; 3]) -> f64 {
+        if let Some(l) = self.periodic_box_kpc() {
+            return (0.5 * l).max(1e-3);
+        }
+        let meta_half = if let Some(r) = self.meta.crop_radius_kpc.filter(|r| r.is_finite() && *r > 0.0) {
+            r
+        } else if self.meta.box_size_kpc.is_finite() && self.meta.box_size_kpc > 0.0 {
+            0.5 * self.meta.box_size_kpc
+        } else {
+            0.0
+        };
+        let n = self.len();
+        if n == 0 {
+            return meta_half.max(1e-3);
+        }
+        let stride = (n / 4096).max(1);
+        let mut max_abs = 0.0_f64;
+        let mut i = 0usize;
+        while i < n {
+            let [dx, dy, dz] = [
+                self.x_kpc[i] as f64 - center[0],
+                self.y_kpc[i] as f64 - center[1],
+                self.z_kpc[i] as f64 - center[2],
+            ];
+            if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+                max_abs = max_abs.max(dx.abs()).max(dy.abs()).max(dz.abs());
+            }
+            i += stride;
+        }
+        if max_abs <= 0.0 {
+            return meta_half.max(1e-3);
+        }
+        if meta_half > 0.0 && meta_half <= 4.0 * max_abs {
+            meta_half.max(1e-3)
+        } else {
+            max_abs.max(1e-3)
+        }
+    }
+
+    /// Systemic / bulk velocity [km/s] of the halo in the snapshot's current velocity frame.
+    ///
+    /// Returns `meta.vsys_kms` directly when explicitly stored and finite; otherwise computes the
+    /// mass-weighted mean gas velocity inside `r_vir` (or across all gas cells if none fall inside
+    /// `r_vir`), using minimum-image distances on periodic boxes.
+    pub fn bulk_velocity_kms(&self) -> [f64; 3] {
+        use rayon::prelude::*;
+        if let Some(v) = self.meta.vsys_kms {
+            if v.iter().all(|x| x.is_finite()) {
+                return v;
+            }
+        }
+        let n = self.len();
+        if n == 0 {
+            return [0.0; 3];
+        }
+        let c = self.effective_center_kpc();
+        let period = self.periodic_box_kpc();
+        let r2_max = if self.meta.rvir_kpc.is_finite() && self.meta.rvir_kpc > 0.0 {
+            self.meta.rvir_kpc.powi(2)
+        } else {
+            f64::INFINITY
+        };
+        let sum = |r2_limit: f64| -> [f64; 4] {
+            let accum = |mut a: [f64; 4], i: usize| -> [f64; 4] {
+                let m = self.mass_msun[i] as f64;
+                let p = [
+                    self.x_kpc[i] as f64,
+                    self.y_kpc[i] as f64,
+                    self.z_kpc[i] as f64,
+                ];
+                let [dx, dy, dz] = if let Some(l) = period {
+                    crate::io::multifile::periodic_displacement(p, c, l)
+                } else {
+                    [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+                };
+                let v = [
+                    self.vx_kms[i] as f64,
+                    self.vy_kms[i] as f64,
+                    self.vz_kms[i] as f64,
+                ];
+                if m > 0.0
+                    && m.is_finite()
+                    && dx.is_finite()
+                    && dy.is_finite()
+                    && dz.is_finite()
+                    && v.iter().all(|x| x.is_finite())
+                    && dx * dx + dy * dy + dz * dz <= r2_limit
+                {
+                    a[0] += m * v[0];
+                    a[1] += m * v[1];
+                    a[2] += m * v[2];
+                    a[3] += m;
+                }
+                a
+            };
+            if n >= 16_384 {
+                (0..n).into_par_iter().fold(|| [0.0_f64; 4], accum).reduce(
+                    || [0.0_f64; 4],
+                    |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
+                )
+            } else {
+                (0..n).fold([0.0_f64; 4], accum)
+            }
+        };
+        let mut s = sum(r2_max);
+        if s[3] == 0.0 && r2_max.is_finite() {
+            s = sum(f64::INFINITY);
+        }
+        if s[3] > 0.0 {
+            [s[0] / s[3], s[1] / s[3], s[2] / s[3]]
+        } else {
+            [0.0; 3]
+        }
+    }
+
     /// Resolve the effective halo center in the snapshot's actual cell coordinate frame.
     /// HDF5 bridge snapshots center cell coordinates around `[0, 0, 0]` while storing the
     /// original cosmological box coordinate in `meta.center_kpc`; honor `meta.center_kpc`
-    /// only when it lies inside the cell bounding box.
+    /// only when it lies inside the cell bounding box (and is not an uncentered `[0,0,0]`
+    /// corner on a periodic `[0, L)^3` box).
     pub fn effective_center_kpc(&self) -> [f64; 3] {
-        let n = self.len();
-        if n == 0 {
-            return self.meta.center_kpc;
-        }
-        let stride = (n / 4096).max(1);
         let mut min_c = [f64::INFINITY; 3];
         let mut max_c = [f64::NEG_INFINITY; 3];
         let mut sum_c = [0.0_f64; 3];
         let mut count = 0usize;
 
-        let mut i = 0usize;
-        while i < n {
-            let p = [
-                self.x_kpc[i] as f64,
-                self.y_kpc[i] as f64,
-                self.z_kpc[i] as f64,
-            ];
-            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                for k in 0..3 {
-                    if p[k] < min_c[k] {
-                        min_c[k] = p[k];
-                    }
-                    if p[k] > max_c[k] {
-                        max_c[k] = p[k];
-                    }
-                    sum_c[k] += p[k];
-                }
-                count += 1;
+        let mut sample_xyz = |xs: &[f32], ys: &[f32], zs: &[f32]| {
+            let n = xs.len().min(ys.len()).min(zs.len());
+            if n == 0 {
+                return;
             }
-            i += stride;
+            let stride = (n / 4096).max(1);
+            let mut i = 0usize;
+            while i < n {
+                let p = [xs[i] as f64, ys[i] as f64, zs[i] as f64];
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    for k in 0..3 {
+                        if p[k] < min_c[k] {
+                            min_c[k] = p[k];
+                        }
+                        if p[k] > max_c[k] {
+                            max_c[k] = p[k];
+                        }
+                        sum_c[k] += p[k];
+                    }
+                    count += 1;
+                }
+                i += stride;
+            }
+        };
+
+        if !self.is_empty() {
+            sample_xyz(&self.x_kpc, &self.y_kpc, &self.z_kpc);
+        } else if let Some(s) = self.stars.as_ref() {
+            sample_xyz(&s.x_kpc, &s.y_kpc, &s.z_kpc);
         }
+
         if count == 0 {
-            return [0.0, 0.0, 0.0];
+            let c_meta = self.meta.center_kpc;
+            return if c_meta.iter().all(|v| v.is_finite()) {
+                c_meta
+            } else {
+                [0.0, 0.0, 0.0]
+            };
         }
 
         let in_bbox = |p: [f64; 3]| -> bool {
@@ -450,8 +946,11 @@ impl GasSnapshot {
         };
 
         let c_meta = self.meta.center_kpc;
-        let is_zero =
-            c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
+        let meta_finite = c_meta.iter().all(|v| v.is_finite());
+        let is_zero = meta_finite
+            && c_meta[0].abs() < 1.0e-9
+            && c_meta[1].abs() < 1.0e-9
+            && c_meta[2].abs() < 1.0e-9;
         let inv = 1.0 / (count as f64);
         let centroid = [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv];
         let max_half_span = 0.5
@@ -459,14 +958,28 @@ impl GasSnapshot {
                 .abs()
                 .max((max_c[1] - min_c[1]).abs())
                 .max((max_c[2] - min_c[2]).abs());
-        let local_scale = (2.0 * self.meta.rvir_kpc).max(max_half_span).max(1.0);
+        let safe_rvir = if self.meta.rvir_kpc.is_finite() && self.meta.rvir_kpc > 0.0 {
+            self.meta.rvir_kpc
+        } else {
+            0.0
+        };
+        let local_scale = (2.0 * safe_rvir).max(max_half_span).max(1.0);
         let centroid_dist =
             (centroid[0] * centroid[0] + centroid[1] * centroid[1] + centroid[2] * centroid[2])
                 .sqrt();
+        // On a periodic [0, L)^3 box whose sampled cells all lie in the non-negative octant,
+        // `meta.center_kpc == [0, 0, 0]` is the uncentered box corner rather than a centered origin.
+        let periodic_uncentered_corner = self.periodic_box_kpc().is_some()
+            && is_zero
+            && min_c.iter().all(|&m| m >= -1.0e-3)
+            && centroid_dist > 1.0e-3;
+        if periodic_uncentered_corner {
+            return centroid;
+        }
         let zero_in_local_frame = is_zero && centroid_dist <= local_scale;
-        if in_bbox(c_meta) || zero_in_local_frame {
+        if meta_finite && (in_bbox(c_meta) || zero_in_local_frame) {
             c_meta
-        } else if in_bbox([0.0, 0.0, 0.0]) {
+        } else if in_bbox([0.0, 0.0, 0.0]) && self.periodic_box_kpc().is_none() {
             [0.0, 0.0, 0.0]
         } else {
             centroid
@@ -527,20 +1040,39 @@ impl GasSnapshot {
         (x.is_finite() && x > 0.0).then(|| x.min(1.0))
     }
 
-    /// Star-forming cell under the Springel & Hernquist (2003) eEOS: with per-cell SFR,
-    /// `SFR > 0` and `n_H >=` the format's floor; without it, `n_H >= 0.10 cm^-3`. Always `false`
-    /// for formats without an eEOS (grid/AMR).
+    /// Effective sub-grid star-forming / pressurized-ISM model for this snapshot.
+    #[inline]
+    pub const fn sf_gas_model(&self) -> SfGasModel {
+        self.meta.format.sf_gas_model()
+    }
+
+    /// Star-forming / pressurized-ISM cell under this snapshot's [`SfGasModel`].
+    ///
+    /// - `SpringelHernquist03` / `EaglePolytrope`: with per-cell SFR, `SFR > 0` and
+    ///   `n_H >= model.sf_nh_floor_cm3(Z)`; without SFR, `n_H >= 0.10 cm^-3`.
+    /// - `SimbaPressurizedIsm`: with per-cell SFR, `SFR > 0` and `n_H >= 0.13 cm^-3`;
+    ///   without SFR, `n_H >= 0.13 cm^-3` and `T` within `0.5 dex` of SIMBA's `gamma_eos = 4/3`
+    ///   Jeans-pressurized floor `T_floor(n_H) = 10^4 (n_H / 0.13)^(1/3) K`
+    ///   (Davé et al. 2019, Sec. 2.4).
+    /// - `None` (grid/AMR, FIRE-2, FITS, yt-generic): always `false`.
     #[inline]
     pub fn is_eeos_star_forming(&self, i: usize) -> bool {
-        if !self.meta.format.uses_eeos() {
+        self.is_eeos_star_forming_with_model(i, self.sf_gas_model())
+    }
+
+    /// Same as [`Self::is_eeos_star_forming`], evaluated under an explicit [`SfGasModel`] override.
+    #[inline]
+    pub fn is_eeos_star_forming_with_model(&self, i: usize, model: SfGasModel) -> bool {
+        if !model.applies_cold_phase() {
             return false;
         }
         let Some(&nh) = self.nh_cm3.get(i) else { return false };
         if self.has_sfr() {
-            let nh_floor = self.meta.format.eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
+            let nh_floor = model.sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
             self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
         } else {
-            nh >= EEOS_NH_THRESHOLD_CM3
+            let temp = self.temp_k.get(i).copied().unwrap_or(f32::NAN) as f64;
+            model.is_nosfr_cold_phase(nh as f64, temp, false)
         }
     }
 
@@ -553,6 +1085,104 @@ impl GasSnapshot {
         }
     }
 
+    /// Per-cell `X_H` from the element block, NaN when not stored.
+    #[inline]
+    fn h_mass_fraction(&self, i: usize) -> f64 {
+        self.element_abundances.as_ref().map_or(f64::NAN, |el| el.h_mass_fraction(i))
+    }
+
+    /// Per-cell hydrogen mass fraction `X_H` used when `nh_cm3` was built, falling back to
+    /// [`crate::ionization::X_H_DEFAULT`] (`0.76`) when absent or outside `(0.1, 1.0]`.
+    #[inline]
+    pub fn cell_x_h(&self, i: usize) -> f64 {
+        let x_h = self.h_mass_fraction(i);
+        if x_h.is_finite() && x_h > 0.1 && x_h <= 1.0 {
+            x_h
+        } else {
+            crate::ionization::X_H_DEFAULT
+        }
+    }
+
+    /// Tracked element mass fractions of cell `i`, when the snapshot carries a complete set.
+    #[inline]
+    fn tracked_elements(&self, i: usize) -> Option<crate::ionization::ElementMassFractions> {
+        let el = self.element_abundances.as_ref()?;
+        if el.is_valid_for(self.len()) {
+            el.cell(i)
+        } else {
+            None
+        }
+    }
+
+    /// Factor turning the solar-scaled density of metal `ion` in cell `i` (evaluated at
+    /// metallicity `z_zsun`) into the cell's tracked abundance; 1.0 without tracked elements.
+    #[inline]
+    pub fn tracked_abundance_scale(&self, i: usize, ion: crate::ionization::IonId, z_zsun: f64) -> f64 {
+        self.tracked_elements(i).map_or(1.0, |el| {
+            crate::ionization::tracked_abundance_scale(ion, z_zsun, self.h_mass_fraction(i), el)
+        })
+    }
+
+    /// Rescale the metal ions in `dens` (solar ratios x `Z/Z_sun`, the table path) to cell `i`'s
+    /// tracked element mass fractions (`GFM_Metals`, FIRE-2 / EAGLE element fractions) when the
+    /// snapshot carries them, so rays, spectra, maps and volumes use the same abundances (#1448).
+    #[inline]
+    pub fn apply_tracked_abundances(&self, i: usize, dens: &mut [f64; crate::ionization::NUM_IONS]) {
+        let Some(el) = self.tracked_elements(i) else { return };
+        let (z, x_h) = (self.metallicity_zsun[i] as f64, self.h_mass_fraction(i));
+        for (d, spec) in dens.iter_mut().zip(crate::ionization::ION_SPECS.iter()) {
+            *d *= crate::ionization::tracked_abundance_scale(spec.id, z, x_h, el);
+        }
+    }
+
+    /// All 16 ion densities [cm^-3] of cell `i` at `redshift`: the one per-cell rule of rays,
+    /// compound rays and surveys. The pre-sliced `lut` when given (its own model and redshift),
+    /// else the CLOUDY c17.03 / FG11 table at `redshift`; then snapshot H I (when `hi_model` is
+    /// [`HiModel::Snapshot`]), then tracked metal abundances.
+    #[inline]
+    pub fn cell_ion_densities_with_hi_model(
+        &self,
+        i: usize,
+        redshift: f64,
+        lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+        hi_model: HiModel,
+    ) -> [f64; crate::ionization::NUM_IONS] {
+        let nh = self.nh_cm3[i] as f64;
+        let temp = self.temp_k[i] as f64;
+        let z_met = self.metallicity_zsun[i] as f64;
+        let mut dens = match lut {
+            Some(lut) => lut.all_16_ion_densities(nh, temp, z_met),
+            None => crate::ionization::all_16_ion_densities(nh, temp, z_met, redshift),
+        };
+        if hi_model == HiModel::Snapshot {
+            self.apply_snapshot_hi(i, &mut dens);
+        }
+        self.apply_tracked_abundances(i, &mut dens);
+        dens
+    }
+
+    /// All 16 ion densities [cm^-3] of cell `i` at `redshift` using the default
+    /// [`HiModel::Snapshot`] H I rule.
+    #[inline]
+    pub fn cell_ion_densities(
+        &self,
+        i: usize,
+        redshift: f64,
+        lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+    ) -> [f64; crate::ionization::NUM_IONS] {
+        self.cell_ion_densities_with_hi_model(i, redshift, lut, HiModel::Snapshot)
+    }
+
+    /// Where metal abundances come from: [`ABUNDANCE_SOURCE_TRACKED`] when the snapshot carries
+    /// per-cell element fractions, else [`ABUNDANCE_SOURCE_SOLAR_SCALED`].
+    pub fn abundance_source(&self) -> &'static str {
+        if self.element_abundances.as_ref().is_some_and(|e| e.is_valid_for(self.len())) {
+            ABUNDANCE_SOURCE_TRACKED
+        } else {
+            ABUNDANCE_SOURCE_SOLAR_SCALED
+        }
+    }
+
     /// Where H I comes from for this snapshot: [`HI_SOURCE_SNAPSHOT`] when any cell carries `x_HI`
     /// (cells without it still use the table), else [`HI_SOURCE_CLOUDY`].
     pub fn hi_source(&self) -> &'static str {
@@ -562,6 +1192,14 @@ impl GasSnapshot {
             HI_SOURCE_SNAPSHOT
         } else {
             HI_SOURCE_CLOUDY
+        }
+    }
+
+    /// Effective `hi_source` label when evaluating sightlines under `hi_model`.
+    pub fn hi_source_for(&self, hi_model: HiModel) -> &'static str {
+        match hi_model {
+            HiModel::Cloudy => HI_SOURCE_CLOUDY,
+            HiModel::Snapshot => self.hi_source(),
         }
     }
 
@@ -608,8 +1246,16 @@ impl GasSnapshot {
 
     #[inline]
     fn electron_density_from_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
-        let nh = (self.nh_cm3[i] as f64).max(0.0);
-        nh * (1.0 - x_hi).max(1.0e-4) * 1.16
+        let nh_raw = self.nh_cm3[i] as f64;
+        if !nh_raw.is_finite() || nh_raw <= 0.0 {
+            return 0.0;
+        }
+        let x_safe = if x_hi.is_finite() {
+            x_hi.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        nh_raw * (1.0 - x_safe).max(1.0e-4) * crate::profiles::NE_OVER_NH_IONIZED
     }
 
     /// Physical magnetic field vector `[Bx, By, Bz]` [uG] for cell `i` (`[0, 0, 0]` if absent).
@@ -636,25 +1282,37 @@ impl GasSnapshot {
         (bx * bx + by * by + bz * bz).sqrt()
     }
 
-    /// Apply Springel & Hernquist (2003) effective equation of state (eEOS) cold-phase reconstruction:
-    /// star-forming gas cells are assigned cold-phase temperature `T_cold = 10^3 K`. With per-cell
-    /// SFR, a cell is star-forming if `SFR > 0` and `n_H >= 0.085 cm^-3` (see
-    /// [`EEOS_SF_NH_FLOOR_CM3`]); without it, if `n_H >= 0.10 cm^-3`. Non-star-forming gas keeps
-    /// its simulated temperature whatever its neutral fraction.
+    /// Apply sub-grid star-forming / pressurized-ISM cold-phase temperature reconstruction using
+    /// this snapshot's [`SfGasModel`] (`self.sf_gas_model()`):
     ///
-    /// Grid/AMR formats (`Ramses`, `Enzo`, `AthenaPP`) skip the clamp completely and report zero
-    /// reconstructed cells so physically hot dense gas is never artificially cooled.
+    /// - `SpringelHernquist03` (TNG, Gadget-4, CGS1, NPZ, Synthetic): `T_cold = 10^3 K` for
+    ///   `SFR > 0 && n_H >= 0.085 cm^-3` (or `n_H >= 0.10 cm^-3` without SFR).
+    /// - `EaglePolytrope` (EAGLE, SWIFT): `T_cold = 10^3 K` using Schaye (2004) / Schaye et al.
+    ///   (2015) metallicity-dependent `n_H*(Z)`.
+    /// - `SimbaPressurizedIsm` (SIMBA): `T_cold = 10^4 K` for `SFR > 0 && n_H >= 0.13 cm^-3`
+    ///   (or `n_H >= 0.13 cm^-3` within `0.5 dex` of SIMBA's `gamma_eos = 4/3` floor when SFR is
+    ///   absent; Davé et al. 2016, 2019; Rahmati et al. 2013).
+    /// - `None` (grid/AMR, FIRE-2, FITS, yt-generic): no clamp, zero reconstructed cells.
+    ///
+    /// Call [`Self::apply_eeos_cold_phase_with_model`] to explicitly override the model (e.g., to
+    /// disable clamping with [`SfGasModel::None`] or force SH03 `10^3 K` clamping).
     pub fn apply_eeos_cold_phase(&mut self) -> usize {
-        if !self.meta.format.uses_eeos() {
+        self.apply_eeos_cold_phase_with_model(self.sf_gas_model())
+    }
+
+    /// Apply sub-grid cold-phase temperature reconstruction under an explicit [`SfGasModel`]
+    /// override.
+    pub fn apply_eeos_cold_phase_with_model(&mut self, model: SfGasModel) -> usize {
+        let Some(t_cold) = model.cold_phase_temp_k() else {
             self.meta.eeos_reconstructed_cells = 0;
             self.meta.eeos_cold_fraction = 0.0;
             return 0;
-        }
+        };
         let mut count = 0usize;
         for i in 0..self.len() {
-            if self.is_eeos_star_forming(i) {
-                if self.temp_k[i] > EEOS_TCOLD_K {
-                    self.temp_k[i] = EEOS_TCOLD_K;
+            if self.is_eeos_star_forming_with_model(i, model) {
+                if self.temp_k[i] > t_cold {
+                    self.temp_k[i] = t_cold;
                 }
                 count += 1;
             }
@@ -668,7 +1326,7 @@ impl GasSnapshot {
         count
     }
 
-    /// Load a snapshot from disk by inspecting its extension (`.cgs-snap`, `.bin`, `.npz`, `.hdf5`, `.h5`).
+    /// Load a snapshot from disk by inspecting its extension (`.cgs-snap`, `.bin`, `.npz`, `.hdf5`, `.h5`, `.athdf`).
     /// Automatically applies Springel & Hernquist (2003) eEOS cold-phase reconstruction for
     /// SPH/AREPO formats (skipping grid/AMR codes such as RAMSES, Enzo, and Athena++).
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SnapshotError> {
@@ -680,9 +1338,9 @@ impl GasSnapshot {
             .to_ascii_lowercase();
 
         let mut snap = match ext.as_str() {
-            "cgs-snap" | "bin" => Self::load_cgs1_file(path)?,
+            "cgs-snap" | "cgs1" | "bin" => Self::load_cgs1_file(path)?,
             "npz" => Self::load_npz_file(path)?,
-            "hdf5" | "h5" => Self::load_hdf5_via_bridge(path, None)?,
+            "hdf5" | "h5" | "athdf" => Self::load_hdf5_via_bridge(path, None)?,
             other => return Err(SnapshotError::UnsupportedExtension(other.to_string())),
         };
         snap.apply_eeos_cold_phase();
@@ -895,6 +1553,43 @@ impl GasSnapshot {
             .is_some_and(|e| e.is_valid_for(self.len()))
         {
             flags |= CGS1_FLAG_ELEMENT_ABUNDANCES;
+            if self.element_abundances.as_ref().is_some_and(|e| e.h_frac.len() == self.len()) {
+                flags |= CGS1_FLAG_H_MASS_FRACTION;
+            }
+        }
+        if self.meta.periodic {
+            flags |= CGS1_FLAG_PERIODIC;
+        }
+        if self.meta.cosmology.is_some() {
+            flags |= CGS1_FLAG_COSMOLOGY;
+        }
+        if self
+            .meta
+            .vsys_kms
+            .is_some_and(|v| v.iter().all(|x| x.is_finite()))
+        {
+            flags |= CGS1_FLAG_VSYS;
+        }
+        if self
+            .meta
+            .file_to_local_basis
+            .is_some_and(|b| b.iter().flatten().all(|x| x.is_finite()))
+        {
+            flags |= CGS1_FLAG_FILE_BASIS;
+        }
+        if self
+            .meta
+            .periodic_origin_kpc
+            .is_some_and(|o| o.iter().all(|x| x.is_finite()))
+        {
+            flags |= CGS1_FLAG_PERIODIC_ORIGIN;
+        }
+        if self
+            .meta
+            .crop_radius_kpc
+            .is_some_and(|r| r.is_finite() && r > 0.0)
+        {
+            flags |= CGS1_FLAG_CROP_RADIUS;
         }
         flags
     }
@@ -984,6 +1679,11 @@ impl GasSnapshot {
                         w.write_f32::<LittleEndian>(val)?;
                     }
                 }
+                if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
+                    for &val in &el.h_frac {
+                        w.write_f32::<LittleEndian>(val)?;
+                    }
+                }
             }
         }
 
@@ -1049,6 +1749,43 @@ impl GasSnapshot {
                 w.write_u64::<LittleEndian>(0)?;
             }
         }
+
+        // Optional CGS1 v4 metadata trailers (backwards-compatible via header flag bits 9..11)
+        if flags & CGS1_FLAG_COSMOLOGY != 0 {
+            if let Some(c) = self.meta.cosmology {
+                w.write_f64::<LittleEndian>(c.h0_kms_mpc)?;
+                w.write_f64::<LittleEndian>(c.omega_m)?;
+                w.write_f64::<LittleEndian>(c.omega_l)?;
+            }
+        }
+        if flags & CGS1_FLAG_VSYS != 0 {
+            if let Some(v) = self.meta.vsys_kms {
+                for x in v {
+                    w.write_f64::<LittleEndian>(x)?;
+                }
+            }
+        }
+        if flags & CGS1_FLAG_FILE_BASIS != 0 {
+            if let Some(basis) = self.meta.file_to_local_basis {
+                for row in basis {
+                    for x in row {
+                        w.write_f64::<LittleEndian>(x)?;
+                    }
+                }
+            }
+        }
+        if flags & CGS1_FLAG_PERIODIC_ORIGIN != 0 {
+            if let Some(origin) = self.meta.periodic_origin_kpc {
+                for x in origin {
+                    w.write_f64::<LittleEndian>(x)?;
+                }
+            }
+        }
+        if flags & CGS1_FLAG_CROP_RADIUS != 0 {
+            if let Some(r) = self.meta.crop_radius_kpc {
+                w.write_f64::<LittleEndian>(r)?;
+            }
+        }
         Ok(())
     }
 
@@ -1099,7 +1836,15 @@ impl GasSnapshot {
             0u32
         };
 
-        let read_vec = |reader: &mut R, n: usize| -> Result<Vec<f32>, SnapshotError> {
+        let mut sanitized_counts = BTreeMap::<String, usize>::new();
+
+        // Fused decode + sanitize in 64 KiB L1-resident chunks, eliminating a second full-RAM
+        // pass over all particle arrays while recording per-field replacement counts in `meta`.
+        let mut read_vec = |reader: &mut R,
+                            n: usize,
+                            field: &'static str,
+                            rule: SanitizeRule|
+         -> Result<Vec<f32>, SnapshotError> {
             let _total_bytes = n.checked_mul(4).ok_or_else(|| {
                 SnapshotError::InvalidFormat(format!("CGS1 vector length overflow: {n}"))
             })?;
@@ -1107,65 +1852,78 @@ impl GasSnapshot {
             let mut out = Vec::with_capacity(n.min(65_536));
             let mut buf = vec![0u8; n.min(CHUNK_ELEMS) * 4];
             let mut remaining = n;
+            let mut replaced = 0usize;
             while remaining > 0 {
                 let take = remaining.min(CHUNK_ELEMS);
                 let byte_len = take * 4;
                 reader.read_exact(&mut buf[..byte_len])?;
                 for chunk in buf[..byte_len].as_chunks::<4>().0 {
-                    out.push(f32::from_le_bytes(*chunk));
+                    let (v, changed) = rule.apply_one(f32::from_le_bytes(*chunk));
+                    out.push(v);
+                    replaced += usize::from(changed);
                 }
                 remaining -= take;
+            }
+            if replaced > 0 {
+                sanitized_counts.insert(field.to_string(), replaced);
             }
             Ok(out)
         };
 
-        let x_kpc = read_vec(&mut r, num_cells)?;
-        let y_kpc = read_vec(&mut r, num_cells)?;
-        let z_kpc = read_vec(&mut r, num_cells)?;
-        let vx_kms = read_vec(&mut r, num_cells)?;
-        let vy_kms = read_vec(&mut r, num_cells)?;
-        let vz_kms = read_vec(&mut r, num_cells)?;
-        let nh_cm3 = read_vec(&mut r, num_cells)?;
-        let temp_k = read_vec(&mut r, num_cells)?;
-        let metallicity_zsun = read_vec(&mut r, num_cells)?;
-        let hsml_kpc = read_vec(&mut r, num_cells)?;
-        let mass_msun = read_vec(&mut r, num_cells)?;
-        let x_hi = read_vec(&mut r, num_cells)?;
+        use SanitizeRule::{Finite, NonNeg, Positive, Unit};
+
+        let x_kpc = read_vec(&mut r, num_cells, "x_kpc", Finite)?;
+        let y_kpc = read_vec(&mut r, num_cells, "y_kpc", Finite)?;
+        let z_kpc = read_vec(&mut r, num_cells, "z_kpc", Finite)?;
+        let vx_kms = read_vec(&mut r, num_cells, "vx_kms", Finite)?;
+        let vy_kms = read_vec(&mut r, num_cells, "vy_kms", Finite)?;
+        let vz_kms = read_vec(&mut r, num_cells, "vz_kms", Finite)?;
+        let nh_cm3 = read_vec(&mut r, num_cells, "nh_cm3", Positive(1.0e-12))?;
+        let temp_k = read_vec(&mut r, num_cells, "temp_k", Positive(1.0e4))?;
+        let metallicity_zsun = read_vec(&mut r, num_cells, "metallicity_zsun", NonNeg)?;
+        let hsml_kpc = read_vec(&mut r, num_cells, "hsml_kpc", Positive(1.0e-3))?;
+        let mass_msun = read_vec(&mut r, num_cells, "mass_msun", Positive(1.0))?;
+        let x_hi = read_vec(&mut r, num_cells, "x_hi", Unit)?;
 
         let (bx_ug, by_ug, bz_ug) = if version >= 3 && (flags & CGS1_FLAG_BFIELD != 0) {
             (
-                read_vec(&mut r, num_cells)?,
-                read_vec(&mut r, num_cells)?,
-                read_vec(&mut r, num_cells)?,
+                read_vec(&mut r, num_cells, "bx_ug", Finite)?,
+                read_vec(&mut r, num_cells, "by_ug", Finite)?,
+                read_vec(&mut r, num_cells, "bz_ug", Finite)?,
             )
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
         let ne_cm3 = if version >= 3 && (flags & CGS1_FLAG_NE != 0) {
-            read_vec(&mut r, num_cells)?
+            read_vec(&mut r, num_cells, "ne_cm3", NonNeg)?
         } else {
             Vec::new()
         };
         let sfr_msun_yr = if version >= 3 && (flags & CGS1_FLAG_SFR != 0) {
-            read_vec(&mut r, num_cells)?
+            read_vec(&mut r, num_cells, "sfr_msun_yr", NonNeg)?
         } else {
             Vec::new()
         };
         let dust_msun = if version >= 3 && (flags & CGS1_FLAG_DUST != 0) {
-            read_vec(&mut r, num_cells)?
+            read_vec(&mut r, num_cells, "dust_msun", NonNeg)?
         } else {
             Vec::new()
         };
         let element_abundances =
             if version >= 4 && (flags & CGS1_FLAG_ELEMENT_ABUNDANCES != 0) {
                 Some(ElementAbundances {
-                    c_frac: read_vec(&mut r, num_cells)?,
-                    n_frac: read_vec(&mut r, num_cells)?,
-                    o_frac: read_vec(&mut r, num_cells)?,
-                    ne_frac: read_vec(&mut r, num_cells)?,
-                    mg_frac: read_vec(&mut r, num_cells)?,
-                    si_frac: read_vec(&mut r, num_cells)?,
-                    fe_frac: read_vec(&mut r, num_cells)?,
+                    c_frac: read_vec(&mut r, num_cells, "element_abundances.c_frac", Unit)?,
+                    n_frac: read_vec(&mut r, num_cells, "element_abundances.n_frac", Unit)?,
+                    o_frac: read_vec(&mut r, num_cells, "element_abundances.o_frac", Unit)?,
+                    ne_frac: read_vec(&mut r, num_cells, "element_abundances.ne_frac", Unit)?,
+                    mg_frac: read_vec(&mut r, num_cells, "element_abundances.mg_frac", Unit)?,
+                    si_frac: read_vec(&mut r, num_cells, "element_abundances.si_frac", Unit)?,
+                    fe_frac: read_vec(&mut r, num_cells, "element_abundances.fe_frac", Unit)?,
+                    h_frac: if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
+                        read_vec(&mut r, num_cells, "element_abundances.h_frac", Unit)?
+                    } else {
+                        Vec::new()
+                    },
                 })
             } else {
                 None
@@ -1203,22 +1961,22 @@ impl GasSnapshot {
             }
             let num_stars = num_stars_u64 as usize;
             let stars_opt = if num_stars > 0 {
-                let sx = read_vec(&mut r, num_stars)?;
-                let sy = read_vec(&mut r, num_stars)?;
-                let sz = read_vec(&mut r, num_stars)?;
-                let sh = read_vec(&mut r, num_stars)?;
-                let slg = read_vec(&mut r, num_stars)?;
-                let slr = read_vec(&mut r, num_stars)?;
-                let sli = read_vec(&mut r, num_stars)?;
+                let sx = read_vec(&mut r, num_stars, "stars.x_kpc", Finite)?;
+                let sy = read_vec(&mut r, num_stars, "stars.y_kpc", Finite)?;
+                let sz = read_vec(&mut r, num_stars, "stars.z_kpc", Finite)?;
+                let sh = read_vec(&mut r, num_stars, "stars.hsml_kpc", Positive(1.0e-3))?;
+                let slg = read_vec(&mut r, num_stars, "stars.lum_g", NonNeg)?;
+                let slr = read_vec(&mut r, num_stars, "stars.lum_r", NonNeg)?;
+                let sli = read_vec(&mut r, num_stars, "stars.lum_i", NonNeg)?;
                 let (svx, svy, svz, smass, sage, smet) =
                     if version >= 3 && (flags & CGS1_FLAG_STAR_KINEMATICS != 0) {
                         (
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
+                            read_vec(&mut r, num_stars, "stars.vx_kms", Finite)?,
+                            read_vec(&mut r, num_stars, "stars.vy_kms", Finite)?,
+                            read_vec(&mut r, num_stars, "stars.vz_kms", Finite)?,
+                            read_vec(&mut r, num_stars, "stars.mass_msun", NonNeg)?,
+                            read_vec(&mut r, num_stars, "stars.age_gyr", NonNeg)?,
+                            read_vec(&mut r, num_stars, "stars.metallicity_zsun", NonNeg)?,
                         )
                     } else {
                         (
@@ -1263,17 +2021,22 @@ impl GasSnapshot {
             let num_bh = num_bh_u64 as usize;
             if num_bh > 0 {
                 Some(BlackHoleParticles {
-                    x_kpc: read_vec(&mut r, num_bh)?,
-                    y_kpc: read_vec(&mut r, num_bh)?,
-                    z_kpc: read_vec(&mut r, num_bh)?,
-                    vx_kms: read_vec(&mut r, num_bh)?,
-                    vy_kms: read_vec(&mut r, num_bh)?,
-                    vz_kms: read_vec(&mut r, num_bh)?,
-                    mass_msun: read_vec(&mut r, num_bh)?,
-                    mdot_msun_yr: read_vec(&mut r, num_bh)?,
-                    cum_egy_therm: read_vec(&mut r, num_bh)?,
-                    cum_egy_kin: read_vec(&mut r, num_bh)?,
-                    eddington_ratio: read_vec(&mut r, num_bh)?,
+                    x_kpc: read_vec(&mut r, num_bh, "black_holes.x_kpc", Finite)?,
+                    y_kpc: read_vec(&mut r, num_bh, "black_holes.y_kpc", Finite)?,
+                    z_kpc: read_vec(&mut r, num_bh, "black_holes.z_kpc", Finite)?,
+                    vx_kms: read_vec(&mut r, num_bh, "black_holes.vx_kms", Finite)?,
+                    vy_kms: read_vec(&mut r, num_bh, "black_holes.vy_kms", Finite)?,
+                    vz_kms: read_vec(&mut r, num_bh, "black_holes.vz_kms", Finite)?,
+                    mass_msun: read_vec(&mut r, num_bh, "black_holes.mass_msun", NonNeg)?,
+                    mdot_msun_yr: read_vec(&mut r, num_bh, "black_holes.mdot_msun_yr", NonNeg)?,
+                    cum_egy_therm: read_vec(&mut r, num_bh, "black_holes.cum_egy_therm", NonNeg)?,
+                    cum_egy_kin: read_vec(&mut r, num_bh, "black_holes.cum_egy_kin", NonNeg)?,
+                    eddington_ratio: read_vec(
+                        &mut r,
+                        num_bh,
+                        "black_holes.eddington_ratio",
+                        NonNeg,
+                    )?,
                 })
             } else {
                 None
@@ -1282,9 +2045,71 @@ impl GasSnapshot {
             None
         };
 
-        let mut snap = Self {
+        let periodic = version >= 4 && (flags & CGS1_FLAG_PERIODIC != 0);
+        let cosmology = if version >= 4 && (flags & CGS1_FLAG_COSMOLOGY != 0) {
+            let h0 = r.read_f64::<LittleEndian>()?;
+            let om = r.read_f64::<LittleEndian>()?;
+            let ol = r.read_f64::<LittleEndian>()?;
+            crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(h0, om, ol)
+        } else {
+            None
+        };
+        let vsys_kms = if version >= 4 && (flags & CGS1_FLAG_VSYS != 0) {
+            let vx = r.read_f64::<LittleEndian>()?;
+            let vy = r.read_f64::<LittleEndian>()?;
+            let vz = r.read_f64::<LittleEndian>()?;
+            if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                Some([vx, vy, vz])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let file_to_local_basis = if version >= 4 && (flags & CGS1_FLAG_FILE_BASIS != 0) {
+            let mut b = [[0.0_f64; 3]; 3];
+            for row in &mut b {
+                for x in row.iter_mut() {
+                    *x = r.read_f64::<LittleEndian>()?;
+                }
+            }
+            if b.iter().flatten().all(|x| x.is_finite()) {
+                Some(b)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let periodic_origin_kpc = if version >= 4 && (flags & CGS1_FLAG_PERIODIC_ORIGIN != 0) {
+            let ox = r.read_f64::<LittleEndian>()?;
+            let oy = r.read_f64::<LittleEndian>()?;
+            let oz = r.read_f64::<LittleEndian>()?;
+            if ox.is_finite() && oy.is_finite() && oz.is_finite() {
+                Some([ox, oy, oz])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let crop_radius_kpc = if version >= 4 && (flags & CGS1_FLAG_CROP_RADIUS != 0) {
+            let cr = r.read_f64::<LittleEndian>()?;
+            if cr.is_finite() && cr > 0.0 {
+                Some(cr)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let snap = Self {
             meta: SnapshotMeta {
-                periodic: false,
+                periodic,
+                periodic_origin_kpc,
+                crop_radius_kpc,
                 name,
                 format: SimFormat::from_code_id(code_id),
                 num_cells,
@@ -1297,7 +2122,10 @@ impl GasSnapshot {
                 xhat,
                 yhat,
                 lhat,
-                cosmology: None,
+                cosmology,
+                vsys_kms,
+                file_to_local_basis,
+                sanitized_counts,
             },
             x_kpc,
             y_kpc,
@@ -1321,101 +2149,281 @@ impl GasSnapshot {
             black_holes,
             element_abundances,
         };
-        snap.sanitize_particles();
         Ok(snap)
     }
 
     /// Sanitize all particle arrays in place so non-finite (`NaN`/`Inf`) or physically
     /// invalid (non-positive density/temperature/smoothing-length/mass) entries cannot
     /// poison downstream SVO, voxelization, or bounding-box kernels.
+    ///
+    /// Per-field replacement counts are recorded in `self.meta.sanitized_counts`
+    /// (CONTRIBUTING invariant 5).
     pub fn sanitize_particles(&mut self) {
         use rayon::prelude::*;
-        #[derive(Clone, Copy)]
-        enum Rule {
-            /// Non-finite -> 0.
-            Finite,
-            /// Non-finite or negative -> 0.
-            NonNeg,
-            /// Non-finite or non-positive -> fallback.
-            Positive(f32),
-            /// Non-finite -> 0, else clamp to [0, 1].
-            Unit,
-        }
-        fn apply(slice: &mut [f32], rule: Rule) {
-            for v in slice.iter_mut() {
-                match rule {
-                    Rule::Finite if !v.is_finite() => *v = 0.0,
-                    Rule::NonNeg if !v.is_finite() || *v < 0.0 => *v = 0.0,
-                    Rule::Positive(fallback) if !v.is_finite() || *v <= 0.0 => *v = fallback,
-                    Rule::Unit => {
-                        *v = if v.is_finite() {
-                            v.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        use Rule::{Finite, NonNeg, Positive, Unit};
+        use SanitizeRule::{Finite, NonNeg, Positive, Unit};
 
         // One task per array in a single fork-join: each element is fixed independently, so the
         // result is bit-identical to the serial pass whatever the thread count.
-        let mut jobs: Vec<(&mut [f32], Rule)> = vec![
-            (&mut self.x_kpc, Finite),
-            (&mut self.y_kpc, Finite),
-            (&mut self.z_kpc, Finite),
-            (&mut self.vx_kms, Finite),
-            (&mut self.vy_kms, Finite),
-            (&mut self.vz_kms, Finite),
-            (&mut self.nh_cm3, Positive(1.0e-12)),
-            (&mut self.temp_k, Positive(1.0e4)),
-            (&mut self.metallicity_zsun, NonNeg),
-            (&mut self.hsml_kpc, Positive(1.0e-3)),
-            (&mut self.mass_msun, Positive(1.0)),
-            (&mut self.x_hi, Unit),
-            (&mut self.bx_ug, Finite),
-            (&mut self.by_ug, Finite),
-            (&mut self.bz_ug, Finite),
-            (&mut self.ne_cm3, NonNeg),
-            (&mut self.sfr_msun_yr, NonNeg),
-            (&mut self.dust_msun, NonNeg),
+        let mut jobs: Vec<(&'static str, &mut [f32], SanitizeRule)> = vec![
+            ("x_kpc", &mut self.x_kpc, Finite),
+            ("y_kpc", &mut self.y_kpc, Finite),
+            ("z_kpc", &mut self.z_kpc, Finite),
+            ("vx_kms", &mut self.vx_kms, Finite),
+            ("vy_kms", &mut self.vy_kms, Finite),
+            ("vz_kms", &mut self.vz_kms, Finite),
+            ("nh_cm3", &mut self.nh_cm3, Positive(1.0e-12)),
+            ("temp_k", &mut self.temp_k, Positive(1.0e4)),
+            ("metallicity_zsun", &mut self.metallicity_zsun, NonNeg),
+            ("hsml_kpc", &mut self.hsml_kpc, Positive(1.0e-3)),
+            ("mass_msun", &mut self.mass_msun, Positive(1.0)),
+            ("x_hi", &mut self.x_hi, Unit),
+            ("bx_ug", &mut self.bx_ug, Finite),
+            ("by_ug", &mut self.by_ug, Finite),
+            ("bz_ug", &mut self.bz_ug, Finite),
+            ("ne_cm3", &mut self.ne_cm3, NonNeg),
+            ("sfr_msun_yr", &mut self.sfr_msun_yr, NonNeg),
+            ("dust_msun", &mut self.dust_msun, NonNeg),
         ];
         if let Some(stars) = &mut self.stars {
             jobs.extend([
-                (&mut stars.x_kpc[..], Finite),
-                (&mut stars.y_kpc, Finite),
-                (&mut stars.z_kpc, Finite),
-                (&mut stars.hsml_kpc, Positive(1.0e-3)),
-                (&mut stars.lum_g, NonNeg),
-                (&mut stars.lum_r, NonNeg),
-                (&mut stars.lum_i, NonNeg),
-                (&mut stars.vx_kms, Finite),
-                (&mut stars.vy_kms, Finite),
-                (&mut stars.vz_kms, Finite),
-                (&mut stars.mass_msun, NonNeg),
-                (&mut stars.age_gyr, NonNeg),
-                (&mut stars.metallicity_zsun, NonNeg),
+                ("stars.x_kpc", &mut stars.x_kpc[..], Finite),
+                ("stars.y_kpc", &mut stars.y_kpc, Finite),
+                ("stars.z_kpc", &mut stars.z_kpc, Finite),
+                ("stars.hsml_kpc", &mut stars.hsml_kpc, Positive(1.0e-3)),
+                ("stars.lum_g", &mut stars.lum_g, NonNeg),
+                ("stars.lum_r", &mut stars.lum_r, NonNeg),
+                ("stars.lum_i", &mut stars.lum_i, NonNeg),
+                ("stars.vx_kms", &mut stars.vx_kms, Finite),
+                ("stars.vy_kms", &mut stars.vy_kms, Finite),
+                ("stars.vz_kms", &mut stars.vz_kms, Finite),
+                ("stars.mass_msun", &mut stars.mass_msun, NonNeg),
+                ("stars.age_gyr", &mut stars.age_gyr, NonNeg),
+                ("stars.metallicity_zsun", &mut stars.metallicity_zsun, NonNeg),
             ]);
         }
         if let Some(bhs) = &mut self.black_holes {
             jobs.extend([
-                (&mut bhs.x_kpc[..], Finite),
-                (&mut bhs.y_kpc, Finite),
-                (&mut bhs.z_kpc, Finite),
-                (&mut bhs.vx_kms, Finite),
-                (&mut bhs.vy_kms, Finite),
-                (&mut bhs.vz_kms, Finite),
-                (&mut bhs.mass_msun, NonNeg),
-                (&mut bhs.mdot_msun_yr, NonNeg),
-                (&mut bhs.cum_egy_therm, NonNeg),
-                (&mut bhs.cum_egy_kin, NonNeg),
-                (&mut bhs.eddington_ratio, NonNeg),
+                ("black_holes.x_kpc", &mut bhs.x_kpc[..], Finite),
+                ("black_holes.y_kpc", &mut bhs.y_kpc, Finite),
+                ("black_holes.z_kpc", &mut bhs.z_kpc, Finite),
+                ("black_holes.vx_kms", &mut bhs.vx_kms, Finite),
+                ("black_holes.vy_kms", &mut bhs.vy_kms, Finite),
+                ("black_holes.vz_kms", &mut bhs.vz_kms, Finite),
+                ("black_holes.mass_msun", &mut bhs.mass_msun, NonNeg),
+                ("black_holes.mdot_msun_yr", &mut bhs.mdot_msun_yr, NonNeg),
+                ("black_holes.cum_egy_therm", &mut bhs.cum_egy_therm, NonNeg),
+                ("black_holes.cum_egy_kin", &mut bhs.cum_egy_kin, NonNeg),
+                (
+                    "black_holes.eddington_ratio",
+                    &mut bhs.eddington_ratio,
+                    NonNeg,
+                ),
             ]);
         }
-        jobs.into_par_iter()
-            .for_each(|(slice, rule)| apply(slice, rule));
+        if let Some(el) = &mut self.element_abundances {
+            jobs.extend([
+                ("element_abundances.c_frac", &mut el.c_frac[..], Unit),
+                ("element_abundances.n_frac", &mut el.n_frac, Unit),
+                ("element_abundances.o_frac", &mut el.o_frac, Unit),
+                ("element_abundances.ne_frac", &mut el.ne_frac, Unit),
+                ("element_abundances.mg_frac", &mut el.mg_frac, Unit),
+                ("element_abundances.si_frac", &mut el.si_frac, Unit),
+                ("element_abundances.fe_frac", &mut el.fe_frac, Unit),
+                ("element_abundances.h_frac", &mut el.h_frac, Unit),
+            ]);
+        }
+        let counts: Vec<(&'static str, usize)> = jobs
+            .into_par_iter()
+            .filter_map(|(name, slice, rule)| {
+                let replaced = rule.apply_slice(slice);
+                (replaced > 0).then_some((name, replaced))
+            })
+            .collect();
+        for (name, count) in counts {
+            *self
+                .meta
+                .sanitized_counts
+                .entry(name.to_string())
+                .or_insert(0) += count;
+        }
+    }
+
+    /// Sanitize only `element_abundances` mass fractions into `[0, 1]` and record replacement counts.
+    pub fn sanitize_element_abundances(&mut self) {
+        let Some(el) = &mut self.element_abundances else {
+            return;
+        };
+        let rule = SanitizeRule::Unit;
+        for (name, slice) in [
+            ("element_abundances.c_frac", &mut el.c_frac[..]),
+            ("element_abundances.n_frac", &mut el.n_frac[..]),
+            ("element_abundances.o_frac", &mut el.o_frac[..]),
+            ("element_abundances.ne_frac", &mut el.ne_frac[..]),
+            ("element_abundances.mg_frac", &mut el.mg_frac[..]),
+            ("element_abundances.si_frac", &mut el.si_frac[..]),
+            ("element_abundances.fe_frac", &mut el.fe_frac[..]),
+            ("element_abundances.h_frac", &mut el.h_frac[..]),
+        ] {
+            let replaced = rule.apply_slice(slice);
+            if replaced > 0 {
+                *self
+                    .meta
+                    .sanitized_counts
+                    .entry(name.to_string())
+                    .or_insert(0) += replaced;
+            }
+        }
+    }
+
+    /// Read only header + seek-indexed star/BH/cosmology counts from a `CGS1` v1–v4 file
+    /// without allocating or decoding bulk particle arrays.
+    pub fn inspect_cgs1_header(path: &Path) -> Result<Cgs1HeaderSummary, SnapshotError> {
+        let file = File::open(path)?;
+        let mut r = BufReader::new(file);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != CGS1_MAGIC {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "expected magic CGS1, got {:?}",
+                magic
+            )));
+        }
+        let version = r.read_u32::<LittleEndian>()?;
+        if !(1..=4).contains(&version) {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "unsupported CGS1 version {version}"
+            )));
+        }
+        let num_cells = r.read_u64::<LittleEndian>()?;
+        if num_cells > MAX_CGS1_CELLS as u64 {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "CGS1 num_cells {num_cells} exceeds maximum allowed ({MAX_CGS1_CELLS})"
+            )));
+        }
+        let redshift = r.read_f64::<LittleEndian>()?;
+        let box_size_kpc = r.read_f64::<LittleEndian>()?;
+        let cx = r.read_f64::<LittleEndian>()?;
+        let cy = r.read_f64::<LittleEndian>()?;
+        let cz = r.read_f64::<LittleEndian>()?;
+        let rvir_kpc = r.read_f64::<LittleEndian>()?;
+        if !redshift.is_finite()
+            || !box_size_kpc.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+            || !cz.is_finite()
+            || !rvir_kpc.is_finite()
+        {
+            return Err(SnapshotError::InvalidFormat(
+                "CGS1 header contains non-finite f64 field".to_string(),
+            ));
+        }
+        let code_id = r.read_u32::<LittleEndian>()?;
+        let flags = if version >= 3 {
+            r.read_u32::<LittleEndian>()?
+        } else {
+            0u32
+        };
+
+        let mut num_stars = 0u64;
+        let mut num_bh = 0u64;
+        let mut cosmology = None;
+
+        if version >= 2 {
+            let mut gas_arrays = 12u64;
+            if version >= 3 {
+                if flags & CGS1_FLAG_BFIELD != 0 {
+                    gas_arrays += 3;
+                }
+                if flags & CGS1_FLAG_NE != 0 {
+                    gas_arrays += 1;
+                }
+                if flags & CGS1_FLAG_SFR != 0 {
+                    gas_arrays += 1;
+                }
+                if flags & CGS1_FLAG_DUST != 0 {
+                    gas_arrays += 1;
+                }
+                if version >= 4 && (flags & CGS1_FLAG_ELEMENT_ABUNDANCES != 0) {
+                    gas_arrays += 7;
+                    if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
+                        gas_arrays += 1;
+                    }
+                }
+            }
+            let skip_gas_and_basis = num_cells
+                .checked_mul(gas_arrays * 4)
+                .and_then(|b| b.checked_add(9 * 8))
+                .and_then(|b| i64::try_from(b).ok())
+                .ok_or_else(|| {
+                    SnapshotError::InvalidFormat("CGS1 gas payload offset overflow".to_string())
+                })?;
+            r.seek(SeekFrom::Current(skip_gas_and_basis))?;
+
+            num_stars = r.read_u64::<LittleEndian>()?;
+            if num_stars > MAX_CGS1_STARS as u64 {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "CGS1 num_stars {num_stars} exceeds maximum allowed ({MAX_CGS1_STARS})"
+                )));
+            }
+
+            let need_bh = version >= 3 && (flags & CGS1_FLAG_BLACK_HOLES != 0);
+            let need_cosmo = version >= 4 && (flags & CGS1_FLAG_COSMOLOGY != 0);
+            if need_bh || need_cosmo {
+                let star_arrays = if version >= 3 && (flags & CGS1_FLAG_STAR_KINEMATICS != 0) {
+                    13u64
+                } else {
+                    7u64
+                };
+                let skip_stars = num_stars
+                    .checked_mul(star_arrays * 4)
+                    .and_then(|b| i64::try_from(b).ok())
+                    .ok_or_else(|| {
+                        SnapshotError::InvalidFormat("CGS1 star payload offset overflow".to_string())
+                    })?;
+                if skip_stars > 0 {
+                    r.seek(SeekFrom::Current(skip_stars))?;
+                }
+                if need_bh {
+                    num_bh = r.read_u64::<LittleEndian>()?;
+                    if num_bh > MAX_CGS1_BHS as u64 {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "CGS1 num_bh {num_bh} exceeds maximum allowed ({MAX_CGS1_BHS})"
+                        )));
+                    }
+                    if need_cosmo && num_bh > 0 {
+                        let skip_bh = num_bh
+                            .checked_mul(11 * 4)
+                            .and_then(|b| i64::try_from(b).ok())
+                            .ok_or_else(|| {
+                                SnapshotError::InvalidFormat(
+                                    "CGS1 BH payload offset overflow".to_string(),
+                                )
+                            })?;
+                        r.seek(SeekFrom::Current(skip_bh))?;
+                    }
+                }
+                if need_cosmo {
+                    let h0 = r.read_f64::<LittleEndian>()?;
+                    let om = r.read_f64::<LittleEndian>()?;
+                    let ol = r.read_f64::<LittleEndian>()?;
+                    cosmology = crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(h0, om, ol);
+                }
+            }
+        }
+
+        Ok(Cgs1HeaderSummary {
+            version,
+            num_cells,
+            redshift,
+            box_size_kpc,
+            center_kpc: [cx, cy, cz],
+            rvir_kpc,
+            format: SimFormat::from_code_id(code_id),
+            flags,
+            num_stars,
+            num_bh,
+            cosmology,
+        })
     }
 
     pub fn load_cgs1_file(path: &Path) -> Result<Self, SnapshotError> {
@@ -1431,13 +2439,23 @@ impl GasSnapshot {
 
     /// Pure-Rust `.npz` reader supporting standard astrophysical array names.
     pub fn load_npz_file(path: &Path) -> Result<Self, SnapshotError> {
-        Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS)
+        Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS, &mut Vec::new())
+    }
+
+    /// [`Self::load_npz_file`] plus one message per column that was missing and filled with a
+    /// placeholder value.
+    pub fn load_npz_file_reporting(path: &Path) -> Result<(Self, Vec<String>), SnapshotError> {
+        let mut defaulted = Vec::new();
+        let snap =
+            Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS, &mut defaulted)?;
+        Ok((snap, defaulted))
     }
 
     fn load_npz_file_with_limits(
         path: &Path,
         max_entry_bytes: u64,
         max_cells: usize,
+        defaulted: &mut Vec<String>,
     ) -> Result<Self, SnapshotError> {
         let file = File::open(path)?;
         let mut archive = zip::ZipArchive::new(file)?;
@@ -1476,12 +2494,12 @@ impl GasSnapshot {
             read_npy(&["y_kpc", "y"])?,
             read_npy(&["z_kpc", "z"])?,
         ) {
-            if y.data.len() != x.data.len() || z.data.len() != x.data.len() {
+            let nx = ensure_1d_npy_shape(&x, "x_kpc")?;
+            let ny = ensure_1d_npy_shape(&y, "y_kpc")?;
+            let nz = ensure_1d_npy_shape(&z, "z_kpc")?;
+            if ny != nx || nz != nx {
                 return Err(SnapshotError::InvalidFormat(format!(
-                    "NPZ coordinate column lengths mismatch: x={}, y={}, z={}",
-                    x.data.len(),
-                    y.data.len(),
-                    z.data.len()
+                    "NPZ coordinate column lengths mismatch: x={nx}, y={ny}, z={nz}"
                 )));
             }
             (x.data, y.data, z.data)
@@ -1504,12 +2522,12 @@ impl GasSnapshot {
             read_npy(&["vy_kms", "vy"])?,
             read_npy(&["vz_kms", "vz"])?,
         ) {
-            if vx.data.len() != n || vy.data.len() != n || vz.data.len() != n {
+            let nvx = ensure_1d_npy_shape(&vx, "vx_kms")?;
+            let nvy = ensure_1d_npy_shape(&vy, "vy_kms")?;
+            let nvz = ensure_1d_npy_shape(&vz, "vz_kms")?;
+            if nvx != n || nvy != n || nvz != n {
                 return Err(SnapshotError::InvalidFormat(format!(
-                    "NPZ velocity column lengths ({}, {}, {}) do not match x_kpc length {n}",
-                    vx.data.len(),
-                    vy.data.len(),
-                    vz.data.len()
+                    "NPZ velocity column lengths ({nvx}, {nvy}, {nvz}) do not match x_kpc length {n}"
                 )));
             }
             (vx.data, vy.data, vz.data)
@@ -1523,41 +2541,68 @@ impl GasSnapshot {
             }
             split_vec3_npy(&vels, "Velocities")?
         } else {
+            defaulted.push("NPZ velocities not found; set to 0 km/s".to_string());
             (vec![0.0; n], vec![0.0; n], vec![0.0; n])
         };
 
-        let mut read_checked_col =
-            |label: &str, names: &[&str], default_val: f32| -> Result<Vec<f32>, SnapshotError> {
-                match read_npy(names)? {
-                    Some(col) => {
-                        if col.data.len() != n {
+        // `native` names are simulation-file names whose values carry code units (Density in
+        // g/cm^3 or code units, Metallicity as a mass fraction, Masses in 1e10 Msun/h, a cell radius
+        // rather than the kernel support radius H), so they are refused instead of read as physical.
+        let mut read_checked_col = |label: &str,
+                                    names: &[&str],
+                                    native: &[&str],
+                                    default_val: f32|
+         -> Result<Vec<f32>, SnapshotError> {
+            match read_npy(names)? {
+                Some(col) => {
+                    let col_n = ensure_1d_npy_shape(&col, label)?;
+                    if col_n != n {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "NPZ column '{label}' length {col_n} does not match x_kpc length {n}"
+                        )));
+                    }
+                    Ok(col.data)
+                }
+                None => {
+                    for &nat in native {
+                        if read_npy(&[nat])?.is_some() {
                             return Err(SnapshotError::InvalidFormat(format!(
-                                "NPZ column '{label}' length {} does not match x_kpc length {n}",
-                                col.data.len()
+                                "NPZ column '{nat}' is a simulation-native name in code units; \
+                                 convert it and store it as '{label}'"
                             )));
                         }
-                        Ok(col.data)
                     }
-                    None => Ok(vec![default_val; n]),
+                    if label != "x_hi" {
+                        defaulted.push(format!(
+                            "NPZ column {label} not found; placeholder {default_val} for every cell"
+                        ));
+                    }
+                    Ok(vec![default_val; n])
                 }
-            };
+            }
+        };
 
-        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "Density", "nh"], 1e-4)?;
-        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], 1e5)?;
+        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "nh"], &["Density"], 1e-4)?;
+        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], &[], 1e5)?;
         let metallicity_zsun = read_checked_col(
             "metallicity_zsun",
-            &["metallicity_zsun", "Z", "Metallicity", "Z_Zsun"],
+            &["metallicity_zsun", "Z", "Z_Zsun"],
+            &["Metallicity"],
             0.3,
         )?;
         let hsml_kpc = read_checked_col(
             "hsml_kpc",
-            &["hsml_kpc", "SmoothingLength", "hsml", "cell_radius_kpc"],
+            &["hsml_kpc", "hsml"],
+            &["SmoothingLength", "cell_radius_kpc"],
             2.0,
         )?;
-        let mass_msun =
-            read_checked_col("mass_msun", &["mass_msun", "Masses", "mass"], 1e5)?;
-        let x_hi =
-            read_checked_col("x_hi", &["x_hi", "NeutralHydrogenAbundance", "xHI"], 0.0)?;
+        let mass_msun = read_checked_col("mass_msun", &["mass_msun", "mass"], &["Masses"], 1e5)?;
+        let x_hi = read_checked_col(
+            "x_hi",
+            &["x_hi", "NeutralHydrogenAbundance", "xHI"],
+            &[],
+            0.0,
+        )?;
 
         let name = path
             .file_name()
@@ -1568,11 +2613,13 @@ impl GasSnapshot {
         let mut snap = Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name,
                 format: SimFormat::NumpyNpz,
                 num_cells: n,
                 redshift: 0.0,
-                box_size_kpc: 2.0,
+                box_size_kpc: 0.0,
                 center_kpc: [0.0, 0.0, 0.0],
                 rvir_kpc: 0.85,
                 eeos_reconstructed_cells: 0,
@@ -1581,6 +2628,9 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -1620,7 +2670,10 @@ impl GasSnapshot {
                 r.is_finite().then_some(r)
             })
             .fold(1.0_f64, f64::max);
-        snap.meta.box_size_kpc = max_r * 2.0;
+        // Keep particle-cloud bounding radius in `crop_radius_kpc` rather than synthesizing a
+        // fake simulation `box_size_kpc` (`view_extent_kpc()` returns `2 * crop_radius_kpc`).
+        snap.meta.crop_radius_kpc = Some(max_r);
+        snap.meta.box_size_kpc = 0.0;
         snap.meta.rvir_kpc = max_r * 0.85;
 
         Ok(snap)
@@ -1873,6 +2926,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-cgm (TNG50-like Milky Way Halo)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -1886,6 +2941,9 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2004,6 +3062,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-icm (TNG-Cluster Cool-Core Halo)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2017,6 +3077,9 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2123,6 +3186,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-ism (1 kpc Multiphase Turbulent ISM)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2136,6 +3201,9 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2243,6 +3311,8 @@ impl GasSnapshot {
         Self {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "demo-igm (25 Mpc Cosmic Web WHIM & Lya Forest)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2256,6 +3326,9 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2296,12 +3369,19 @@ pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // CGS_SCRIPTS_DIR first: the desktop app and container images set it to the bundled scripts/.
+    let scripts_dir = std::env::var_os("CGS_SCRIPTS_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("hdf5_mmap_bridge.py"));
     let candidates = [
         PathBuf::from("scripts/hdf5_mmap_bridge.py"),
         PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
         PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
     ];
-    candidates.into_iter().find(|c| c.exists())
+    scripts_dir
+        .into_iter()
+        .chain(candidates)
+        .find(|c| c.exists())
 }
 
 struct ParsedNpyArray {
@@ -2408,8 +3488,49 @@ fn split_vec3_npy(arr: &ParsedNpyArray, label: &str) -> Result<Vec3Columns, Snap
     }
 }
 
-/// Minimal pure-Rust `.npy` v1/v2/v3 parser supporting `<f4`, `>f4`, `<f8`, `>f8`, `<i4`, `>i4`,
-/// `<i8`, `>i8` dtypes and Fortran/C memory order.
+fn ensure_1d_npy_shape(arr: &ParsedNpyArray, label: &str) -> Result<usize, SnapshotError> {
+    match arr.shape.as_slice() {
+        [n] | [n, 1] => Ok(*n),
+        _ => Err(SnapshotError::InvalidFormat(format!(
+            "NPZ column '{label}' must be 1D (N,) or (N, 1), got shape {:?}",
+            arr.shape
+        ))),
+    }
+}
+
+fn header_descr(header_str: &str) -> Result<&str, SnapshotError> {
+    let key_pos = header_str
+        .find("'descr'")
+        .or_else(|| header_str.find("\"descr\""))
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!("Missing 'descr' in NPY header: {header_str}"))
+        })?;
+    let rest = &header_str[key_pos + 7..];
+    let colon = rest.find(':').ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!("Malformed 'descr' in NPY header: {header_str}"))
+    })?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let quote = after_colon
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&b| b == b'\'' || b == b'"')
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!(
+                "Unsupported non-scalar or structured NPY 'descr' in header: {header_str}"
+            ))
+        })?;
+    let inner = &after_colon[1..];
+    let end = inner.find(quote as char).ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!(
+            "Unterminated 'descr' string in NPY header: {header_str}"
+        ))
+    })?;
+    Ok(&inner[..end])
+}
+
+/// Minimal pure-Rust `.npy` v1/v2/v3 parser supporting `<f4`, `>f4`, `=f4`, `<f8`, `>f8`, `=f8`,
+/// `<i4`, `>i4`, `=i4`, `<i8`, `>i8`, `=i8` dtypes and Fortran/C memory order.
 fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
     if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
         return Err(SnapshotError::InvalidFormat("Invalid NPY magic".into()));
@@ -2437,63 +3558,8 @@ fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     let fortran_order = header_is_fortran_order(header_str);
     let shape = header_shape(header_str)?;
+    let descr = header_descr(header_str)?;
     let payload = &bytes[data_offset..];
-
-    let has_dtype = |toks: &[&str]| toks.iter().any(|t| header_str.contains(t));
-
-    let data = if has_dtype(&["'<f4'", "\"<f4\"", "'f4'", "\"f4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(f32::from_le_bytes(*c));
-        }
-        out
-    } else if has_dtype(&["'>f4'", "\">f4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(f32::from_be_bytes(*c));
-        }
-        out
-    } else if has_dtype(&["'<f8'", "\"<f8\"", "'f8'", "\"f8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(f64::from_le_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'>f8'", "\">f8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(f64::from_be_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'<i4'", "\"<i4\"", "'i4'", "\"i4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(i32::from_le_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'>i4'", "\">i4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(i32::from_be_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'<i8'", "\"<i8\"", "'i8'", "\"i8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(i64::from_le_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'>i8'", "\">i8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(i64::from_be_bytes(*c) as f32);
-        }
-        out
-    } else {
-        return Err(SnapshotError::InvalidFormat(format!(
-            "Unsupported NPY dtype in header: {header_str}"
-        )));
-    };
 
     let expected_len = shape
         .iter()
@@ -2501,11 +3567,114 @@ fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
         .ok_or_else(|| {
             SnapshotError::InvalidFormat(format!("Overflow computing NPY shape {shape:?}"))
         })?;
-    if data.len() != expected_len {
+
+    enum NpyDtype {
+        LeF32,
+        BeF32,
+        NeF32,
+        LeF64,
+        BeF64,
+        NeF64,
+        LeI32,
+        BeI32,
+        NeI32,
+        LeI64,
+        BeI64,
+        NeI64,
+    }
+    let (dtype, elem_size) = match descr {
+        "<f4" => (NpyDtype::LeF32, 4usize),
+        ">f4" => (NpyDtype::BeF32, 4usize),
+        "f4" | "=f4" => (NpyDtype::NeF32, 4usize),
+        "<f8" => (NpyDtype::LeF64, 8usize),
+        ">f8" => (NpyDtype::BeF64, 8usize),
+        "f8" | "=f8" => (NpyDtype::NeF64, 8usize),
+        "<i4" => (NpyDtype::LeI32, 4usize),
+        ">i4" => (NpyDtype::BeI32, 4usize),
+        "i4" | "=i4" => (NpyDtype::NeI32, 4usize),
+        "<i8" => (NpyDtype::LeI64, 8usize),
+        ">i8" => (NpyDtype::BeI64, 8usize),
+        "i8" | "=i8" => (NpyDtype::NeI64, 8usize),
+        _ => {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "Unsupported NPY dtype '{descr}' in header: {header_str}"
+            )));
+        }
+    };
+    let expected_bytes = expected_len.checked_mul(elem_size).ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!(
+            "Overflow computing NPY payload size for shape {shape:?}"
+        ))
+    })?;
+    if payload.len() != expected_bytes {
         return Err(SnapshotError::InvalidFormat(format!(
-            "NPY payload length {} does not match header shape {shape:?} (expected {expected_len})",
-            data.len()
+            "NPY payload size {} bytes does not match shape {shape:?} * {elem_size} bytes (expected {expected_bytes})",
+            payload.len()
         )));
+    }
+
+    let mut data = Vec::with_capacity(expected_len);
+    match dtype {
+        NpyDtype::LeF32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(f32::from_le_bytes(*c));
+            }
+        }
+        NpyDtype::BeF32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(f32::from_be_bytes(*c));
+            }
+        }
+        NpyDtype::NeF32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(f32::from_ne_bytes(*c));
+            }
+        }
+        NpyDtype::LeF64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(f64::from_le_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::BeF64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(f64::from_be_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::NeF64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(f64::from_ne_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::LeI32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(i32::from_le_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::BeI32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(i32::from_be_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::NeI32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(i32::from_ne_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::LeI64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(i64::from_le_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::BeI64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(i64::from_be_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::NeI64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(i64::from_ne_bytes(*c) as f32);
+            }
+        }
     }
 
     Ok(ParsedNpyArray {
@@ -2599,7 +3768,6 @@ mod tests {
         for fmt in [
             SimFormat::ArepoTng,
             SimFormat::Gadget4,
-            SimFormat::GizmoFire,
             SimFormat::Simba,
             SimFormat::Eagle,
             SimFormat::CgsBinary,
@@ -2608,7 +3776,13 @@ mod tests {
         ] {
             assert!(fmt.uses_eeos(), "{fmt:?} should allow eEOS");
         }
-        for fmt in [SimFormat::Ramses, SimFormat::Enzo, SimFormat::AthenaPP, SimFormat::YtGeneric] {
+        for fmt in [
+            SimFormat::Ramses,
+            SimFormat::Enzo,
+            SimFormat::AthenaPP,
+            SimFormat::YtGeneric,
+            SimFormat::GizmoFire,
+        ] {
             assert!(!fmt.uses_eeos(), "{fmt:?} must skip eEOS");
         }
 
@@ -2625,7 +3799,7 @@ mod tests {
             (SimFormat::Enzo, false),
             (SimFormat::AthenaPP, false),
             (SimFormat::ArepoTng, true),
-            (SimFormat::GizmoFire, true),
+            (SimFormat::GizmoFire, false),
             (SimFormat::Eagle, true),
         ] {
             let mut snap = GasSnapshot::generate_synthetic_cgm(4, 17);
@@ -2737,7 +3911,7 @@ mod tests {
         // Verify graceful n_e fallback when ne_cm3 is empty
         let expected_ne = (dec_v1.nh_cm3[5] as f64)
             * (1.0 - (dec_v1.x_hi[5] as f64).clamp(0.0, 1.0)).max(1e-4)
-            * 1.16;
+            * crate::profiles::NE_OVER_NH_IONIZED;
         assert!((dec_v1.electron_density(5) - expected_ne).abs() < 1e-12);
 
         // 2. Construct a legacy CGS1 v2 stream (with disk frame + 7-column stars) and decode it
@@ -2866,14 +4040,12 @@ mod tests {
     #[test]
     #[ignore = "needs local HPC HDF5 data (set HALOSIGHT_TEST_TNG50_CUTOUT or CGS_SOL_DATA_DIR)"]
     fn test_real_tng50_cutout_cgs1_v3_bridge_if_available() {
-        let tng_path = std::env::var("HALOSIGHT_TEST_TNG50_CUTOUT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| {
-                let base = std::env::var("CGS_SOL_DATA_DIR")
-                    .unwrap_or_else(|_| "/data/simulations".to_string());
-                std::path::PathBuf::from(base).join("FIRE_FINESST/cutout_590218.hdf5")
-            });
-        assert!(tng_path.exists(), "needs local HDF5 data: {}", tng_path.display());
+        let Some(tng_path) = crate::sol_test::sol_data_path(
+            "HALOSIGHT_TEST_TNG50_CUTOUT",
+            "FIRE_FINESST/cutout_590218.hdf5",
+        ) else {
+            return;
+        };
         let snap = GasSnapshot::load_hdf5_via_bridge(&tng_path, Some(25_000))
             .expect("TNG50-1 cutout_590218.hdf5 should stream cleanly via CGS1 v3 bridge");
         assert!(snap.len() > 1_000 && snap.len() <= 25_000);
@@ -3152,6 +4324,76 @@ mod tests {
     }
 
     #[test]
+    fn test_npz_refuses_native_names_and_reports_placeholder_columns() {
+        let col = |v: &[f32]| {
+            let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            build_npy_bytes("<f4", false, &format!("({},)", v.len()), &raw)
+        };
+        let write = |tag: &str, entries: &[(String, Vec<u8>)]| {
+            let path = std::env::temp_dir().join(format!(
+                "cgs_npz_units_{tag}_{}_{}.npz",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut zw = zip::ZipWriter::new(File::create(&path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in entries {
+                zw.start_file(name.as_str(), opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+            path
+        };
+        let xyz = || {
+            vec![
+                ("x_kpc.npy".to_string(), col(&[1.0, 2.0])),
+                ("y_kpc.npy".to_string(), col(&[0.0, 0.0])),
+                ("z_kpc.npy".to_string(), col(&[0.0, 0.0])),
+            ]
+        };
+
+        // Only coordinates: every physical column is a placeholder, and each one is reported.
+        let p = write("bare", &xyz());
+        let (_snap, defaulted) = GasSnapshot::load_npz_file_reporting(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let joined = defaulted.join("\n");
+        for label in ["velocities", "nh_cm3", "temp_k", "metallicity_zsun", "hsml_kpc", "mass_msun"] {
+            assert!(joined.contains(label), "{label} missing from {defaulted:?}");
+        }
+
+        // Physical names load with nothing reported for them.
+        let mut full = xyz();
+        for name in ["nh_cm3.npy", "temp_k.npy", "metallicity_zsun.npy", "hsml_kpc.npy", "mass_msun.npy"] {
+            full.push((name.to_string(), col(&[1.0, 1.0])));
+        }
+        let p = write("full", &full);
+        let (snap, defaulted) = GasSnapshot::load_npz_file_reporting(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(defaulted, vec!["NPZ velocities not found; set to 0 km/s".to_string()]);
+        assert_eq!(snap.hsml_kpc, vec![1.0, 1.0]);
+
+        // Simulation-native names carry code units and are refused with the name to use instead.
+        for (native, want) in [
+            ("Density", "nh_cm3"),
+            ("Metallicity", "metallicity_zsun"),
+            ("Masses", "mass_msun"),
+            ("SmoothingLength", "hsml_kpc"),
+            ("cell_radius_kpc", "hsml_kpc"),
+        ] {
+            let mut entries = xyz();
+            entries.push((format!("{native}.npy"), col(&[0.02, 0.02])));
+            let p = write(native, &entries);
+            let err = GasSnapshot::load_npz_file(&p).unwrap_err().to_string();
+            let _ = std::fs::remove_file(&p);
+            assert!(err.contains(native) && err.contains(want), "{native}: {err}");
+        }
+    }
+
+    #[test]
     fn test_read_cgs1_bounds_chunking_and_non_finite_headers() {
         let build_cgs1_header = |version: u32,
                                  num_cells: u64,
@@ -3284,7 +4526,7 @@ mod tests {
             zw.write_all(&big).unwrap();
             zw.finish().unwrap();
         }
-        let err = GasSnapshot::load_npz_file_with_limits(&bomb_path, 16 * 1024, MAX_CGS1_CELLS)
+        let err = GasSnapshot::load_npz_file_with_limits(&bomb_path, 16 * 1024, MAX_CGS1_CELLS, &mut Vec::new())
             .unwrap_err();
         assert!(
             matches!(err, SnapshotError::InvalidFormat(_))
@@ -3330,6 +4572,7 @@ mod tests {
             &over_cells_path,
             MAX_NPZ_ENTRY_BYTES,
             5,
+            &mut Vec::new(),
         )
         .unwrap_err();
         assert!(
@@ -3522,5 +4765,590 @@ mod tests {
             assert!(a.nh_cm3.iter().all(|v| v.is_finite() && *v > 0.0));
             assert!(a.temp_k.iter().all(|v| v.is_finite() && *v > 0.0));
         }
+    }
+
+    #[test]
+    fn test_load_from_path_accepts_athdf() {
+        let python = std::env::var("CGS_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "python3".to_string());
+        let has_h5py = std::process::Command::new(&python)
+            .args(["-c", "import h5py, numpy"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_h5py {
+            return;
+        }
+        let has_yt = std::process::Command::new(&python)
+            .args(["-c", "import yt"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-core-athdf-load-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let athdf_path = dir.join("blast.out1.00005.athdf");
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests");
+
+        let status = std::process::Command::new(&python)
+            .args([
+                "-c",
+                "import sys, json; sys.path.insert(0, sys.argv[1]); from athdf_fixture import write_athdf; write_athdf(sys.argv[2])",
+                fixture_dir.to_str().unwrap(),
+                athdf_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke python to write synthetic .athdf");
+        assert!(status.success(), "synthetic .athdf writer failed");
+
+        std::fs::write(
+            dir.join("athena_units.json"),
+            r#"{"length_unit":[1.0,"kpc"],"mass_unit":[1.0e6,"Msun"],"time_unit":[1.0,"Myr"]}"#,
+        )
+        .unwrap();
+
+        let res = GasSnapshot::load_from_path(&athdf_path);
+        assert!(
+            !matches!(res, Err(SnapshotError::UnsupportedExtension(_))),
+            "load_from_path must dispatch .athdf to the bridge, got {res:?}"
+        );
+
+        if has_yt {
+            let snap = res.expect("synthetic .athdf should load via bridge when yt is installed");
+            assert_eq!(snap.meta.format, SimFormat::AthenaPP);
+            assert_eq!(snap.len(), 1024);
+            assert_eq!(snap.meta.redshift, 0.0);
+            assert_eq!(snap.meta.eeos_reconstructed_cells, 0);
+            assert!(snap.nh_cm3.iter().all(|v| v.is_finite() && *v > 0.0));
+            assert!(snap.temp_k.iter().all(|v| v.is_finite() && *v > 0.0));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgs1_round_trips_periodic_cosmology_vsys_and_file_basis() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+        snap.meta.periodic = true;
+        snap.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology {
+            h0_kms_mpc: 70.4,
+            omega_m: 0.2726,
+            omega_l: 0.7274,
+        });
+        snap.meta.vsys_kms = Some([120.5, -45.25, 30.75]);
+        let basis = [
+            [0.8, 0.6, 0.0],
+            [-0.6, 0.8, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        snap.meta.file_to_local_basis = Some(basis);
+
+        let bytes = snap.to_cgs1_bytes().expect("serialize cgs1");
+        let rt = GasSnapshot::from_cgs1_bytes(&bytes, "rt".to_string()).expect("deserialize cgs1");
+        assert!(rt.meta.periodic);
+        assert_eq!(rt.meta.cosmology, snap.meta.cosmology);
+        assert_eq!(rt.meta.vsys_kms, snap.meta.vsys_kms);
+        assert_eq!(rt.meta.file_to_local_basis, Some(basis));
+    }
+
+    #[test]
+    fn effective_center_periodic_box_rejects_uncentered_corner_and_handles_stars_only() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        snap.meta.periodic = true;
+        snap.meta.box_size_kpc = 100.0;
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        snap.meta.rvir_kpc = 200.0;
+        for i in 0..snap.len() {
+            let offset = (i as f32 / snap.len() as f32) * 10.0 - 5.0;
+            snap.x_kpc[i] = 50.0 + offset;
+            snap.y_kpc[i] = 50.0 + offset;
+            snap.z_kpc[i] = 50.0 + offset;
+        }
+        let c = snap.effective_center_kpc();
+        assert!(
+            (c[0] - 50.0).abs() < 1.0 && (c[1] - 50.0).abs() < 1.0 && (c[2] - 50.0).abs() < 1.0,
+            "periodic [0,100]^3 box centered at [50,50,50] must not return [0,0,0] corner, got {c:?}"
+        );
+
+        // Stars-only snapshot with NaN meta.center_kpc and NaN rvir_kpc
+        snap.x_kpc.clear();
+        snap.y_kpc.clear();
+        snap.z_kpc.clear();
+        snap.meta.periodic = false;
+        snap.meta.center_kpc = [f64::NAN; 3];
+        snap.meta.rvir_kpc = f64::NAN;
+        snap.stars = Some(StarParticles {
+            x_kpc: vec![12.0, 14.0],
+            y_kpc: vec![-4.0, -6.0],
+            z_kpc: vec![2.0, 4.0],
+            hsml_kpc: vec![0.1, 0.1],
+            lum_g: vec![1.0, 1.0],
+            lum_r: vec![1.0, 1.0],
+            lum_i: vec![1.0, 1.0],
+            vx_kms: vec![0.0, 0.0],
+            vy_kms: vec![0.0, 0.0],
+            vz_kms: vec![0.0, 0.0],
+            mass_msun: vec![1e6, 1e6],
+            age_gyr: Vec::new(),
+            metallicity_zsun: Vec::new(),
+        });
+        let cs = snap.effective_center_kpc();
+        assert!(cs.iter().all(|v| v.is_finite()));
+        assert!((cs[0] - 13.0).abs() < 1e-6 && (cs[1] + 5.0).abs() < 1e-6 && (cs[2] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cgs1_read_and_sanitize_particles_clean_element_abundances_nans() {
+        let mut raw = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        raw.element_abundances = Some(ElementAbundances {
+            c_frac: vec![f32::NAN, 0.003, -0.1, 0.002],
+            n_frac: vec![0.001, f32::INFINITY, 0.001, 1.5],
+            o_frac: vec![0.005; 4],
+            ne_frac: vec![0.001; 4],
+            mg_frac: vec![0.001; 4],
+            si_frac: vec![0.001; 4],
+            fe_frac: vec![0.001; 4],
+            h_frac: vec![f32::NAN, 0.76, 0.76, 0.76],
+        });
+
+        let bytes = raw.to_cgs1_bytes().expect("encode cgs1 v4");
+        let decoded = GasSnapshot::read_cgs1(&bytes[..], "elem-nan".into()).expect("decode cgs1 v4");
+        let mut separate = raw.clone();
+        separate.sanitize_particles();
+
+        for s in [&decoded, &separate] {
+            let el = s.element_abundances.as_ref().unwrap();
+            assert_eq!(el.c_frac[0], 0.0);
+            assert_eq!(el.c_frac[2], 0.0);
+            assert_eq!(el.n_frac[1], 0.0);
+            assert_eq!(el.n_frac[3], 1.0);
+            assert_eq!(el.h_frac[0], 0.0);
+            assert_eq!(s.meta.sanitized_counts.get("element_abundances.c_frac"), Some(&2));
+            assert_eq!(s.meta.sanitized_counts.get("element_abundances.n_frac"), Some(&2));
+            assert_eq!(s.meta.sanitized_counts.get("element_abundances.h_frac"), Some(&1));
+        }
+    }
+
+    fn build_npy_bytes_with_version(
+        major: u8,
+        raw_descr_expr: &str,
+        fortran_order: bool,
+        shape: &str,
+        raw_payload: &[u8],
+    ) -> Vec<u8> {
+        let f_str = if fortran_order { "True" } else { "False" };
+        let mut hdr = format!(
+            "{{'descr': {raw_descr_expr}, 'fortran_order': {f_str}, 'shape': {shape}, }}"
+        );
+        let prefix_len = if major == 1 { 10 } else { 12 };
+        while !(prefix_len + hdr.len() + 1).is_multiple_of(16) {
+            hdr.push(' ');
+        }
+        hdr.push('\n');
+        let mut out = Vec::with_capacity(prefix_len + hdr.len() + raw_payload.len());
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(major);
+        out.push(0);
+        if major == 1 {
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(raw_payload);
+        out
+    }
+
+    #[test]
+    fn test_parse_npy_v2_v3_native_endian_and_rejections() {
+        // <f8
+        let mut p_lf8 = Vec::new();
+        for v in [1.25_f64, -3.5] {
+            p_lf8.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("<f8", false, "(2,)", &p_lf8)).unwrap(),
+            vec![1.25, -3.5]
+        );
+
+        // <i4
+        let mut p_li4 = Vec::new();
+        for v in [-7_i32, 99] {
+            p_li4.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("<i4", false, "(2,)", &p_li4)).unwrap(),
+            vec![-7.0, 99.0]
+        );
+
+        // Native-endian =f4 / =f8 / =i4 / =i8
+        let mut p_nef4 = Vec::new();
+        for v in [2.5_f32, -4.0] {
+            p_nef4.extend_from_slice(&v.to_ne_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("=f4", false, "(2,)", &p_nef4)).unwrap(),
+            vec![2.5, -4.0]
+        );
+        let mut p_nei8 = Vec::new();
+        for v in [7_i64, -8] {
+            p_nei8.extend_from_slice(&v.to_ne_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("=i8", false, "(2,)", &p_nei8)).unwrap(),
+            vec![7.0, -8.0]
+        );
+
+        // NPY v2 and v3 headers
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes_with_version(2, "'<f4'", false, "(2,)", &p_nef4))
+                .unwrap(),
+            vec![2.5, -4.0]
+        );
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes_with_version(3, "'<i4'", false, "(2,)", &p_li4))
+                .unwrap(),
+            vec![-7.0, 99.0]
+        );
+
+        // Reject |O (object/pickle), <f2, <c8
+        for bad_descr in ["'|O'", "'<f2'", "'<c8'"] {
+            let bytes = build_npy_bytes_with_version(1, bad_descr, false, "(1,)", &[0u8; 8]);
+            assert!(
+                parse_npy_array(&bytes).is_err(),
+                "must reject NPY dtype {bad_descr}"
+            );
+        }
+
+        // Reject structured dtypes even when containing '<f4' or 'f4' substrings
+        for structured in ["[('f4', '<f8')]", "[('x', '<f4'), ('y', '<f4')]"] {
+            let bytes = build_npy_bytes_with_version(1, structured, false, "(1,)", &[0u8; 8]);
+            assert!(
+                parse_npy_array(&bytes).is_err(),
+                "must reject structured NPY dtype {structured}"
+            );
+        }
+
+        // Reject trailing remainder payload bytes (expected 8 bytes + 1..3 trailing bytes)
+        let mut with_tail = p_nef4.clone();
+        with_tail.push(0xAA);
+        assert!(
+            parse_npy_array(&build_npy_bytes("<f4", false, "(2,)", &with_tail)).is_err(),
+            "must reject 1 trailing remainder byte"
+        );
+        with_tail.extend_from_slice(&[0xBB, 0xCC]);
+        assert!(
+            parse_npy_array(&build_npy_bytes("<f4", false, "(2,)", &with_tail)).is_err(),
+            "must reject 3 trailing remainder bytes"
+        );
+    }
+
+    #[test]
+    fn test_load_npz_rejects_2d_scalar_and_coordinate_columns_and_supports_load_from_path() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs_npz_shape_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_npz = |name: &str, entries: &[(&str, Vec<u8>)]| -> PathBuf {
+            let path = dir.join(name);
+            let f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (ename, data) in entries {
+                zw.start_file(*ename, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+            path
+        };
+
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // 2D (2, 3) x_kpc must be rejected
+        let bad_x = write_npz(
+            "bad_x_2d.npz",
+            &[
+                (
+                    "x_kpc.npy",
+                    build_npy_bytes("<f4", false, "(2, 3)", &f32_bytes(&[1.0; 6])),
+                ),
+                (
+                    "y_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[2.0; 6])),
+                ),
+                (
+                    "z_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[3.0; 6])),
+                ),
+            ],
+        );
+        assert!(GasSnapshot::load_npz_file(&bad_x).is_err());
+
+        // 2D (2, 3) scalar nh_cm3 must be rejected
+        let bad_nh = write_npz(
+            "bad_nh_2d.npz",
+            &[
+                (
+                    "x_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[1.0; 6])),
+                ),
+                (
+                    "y_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[2.0; 6])),
+                ),
+                (
+                    "z_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[3.0; 6])),
+                ),
+                (
+                    "nh_cm3.npy",
+                    build_npy_bytes("<f4", false, "(2, 3)", &f32_bytes(&[0.01; 6])),
+                ),
+            ],
+        );
+        assert!(GasSnapshot::load_npz_file(&bad_nh).is_err());
+
+        // Valid .npz and CGS1 .bin round-trip through GasSnapshot::load_from_path
+        let good_npz = write_npz(
+            "valid.npz",
+            &[
+                (
+                    "x_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1.0, 2.0, 3.0])),
+                ),
+                (
+                    "y_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[0.0, 1.0, -1.0])),
+                ),
+                (
+                    "z_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[0.5, -0.5, 0.0])),
+                ),
+                (
+                    "nh_cm3.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[0.01, 0.02, 0.03])),
+                ),
+                (
+                    "temp_k.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
+                ),
+            ],
+        );
+        let loaded_npz = GasSnapshot::load_from_path(&good_npz).unwrap();
+        assert_eq!(loaded_npz.len(), 3);
+        assert_eq!(loaded_npz.meta.format, SimFormat::NumpyNpz);
+
+        let bin_path = dir.join("valid_cgs1.bin");
+        std::fs::write(&bin_path, loaded_npz.to_cgs1_bytes().unwrap()).unwrap();
+        let loaded_bin = GasSnapshot::load_from_path(&bin_path).unwrap();
+        assert_eq!(loaded_bin.len(), 3);
+        assert_eq!(loaded_bin.meta.format, SimFormat::NumpyNpz);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cgs1_v4_element_abundances_sanitization_and_invalid_cosmology() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        snap.element_abundances = Some(ElementAbundances {
+            c_frac: vec![f32::NAN, 0.01, -0.5, 1.5],
+            n_frac: vec![0.001, f32::INFINITY, 0.002, 0.003],
+            o_frac: vec![0.005; 4],
+            ne_frac: vec![0.001; 4],
+            mg_frac: vec![0.0005; 4],
+            si_frac: vec![0.0005; 4],
+            fe_frac: vec![0.001; 4],
+            h_frac: vec![0.75, -0.2, 1.4, f32::NEG_INFINITY],
+        });
+        // Negative omega_m in serialized CGS1 v4 trailer must be rejected on read
+        snap.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology {
+            h0_kms_mpc: 67.74,
+            omega_m: -0.3,
+            omega_l: 1.3,
+        });
+
+        let bytes = snap.to_cgs1_bytes().unwrap();
+        let rt = GasSnapshot::from_cgs1_bytes(&bytes, "poisoned".into()).unwrap();
+        assert_eq!(
+            rt.meta.cosmology, None,
+            "negative omega_m must be rejected by read_cgs1"
+        );
+        let el = rt.element_abundances.as_ref().unwrap();
+        assert_eq!(el.c_frac, vec![0.0, 0.01, 0.0, 1.0]);
+        assert_eq!(el.n_frac, vec![0.001, 0.0, 0.002, 0.003]);
+        assert_eq!(el.h_frac, vec![0.75, 0.0, 1.0, 0.0]);
+        assert_eq!(rt.meta.sanitized_counts.get("element_abundances.c_frac"), Some(&3));
+        assert_eq!(rt.meta.sanitized_counts.get("element_abundances.n_frac"), Some(&1));
+        assert_eq!(rt.meta.sanitized_counts.get("element_abundances.h_frac"), Some(&3));
+
+        // Direct sanitize_particles() also sanitizes element_abundances and updates sanitized_counts
+        let mut direct = snap.clone();
+        direct.meta.sanitized_counts.clear();
+        direct.sanitize_particles();
+        let direct_el = direct.element_abundances.as_ref().unwrap();
+        assert_eq!(direct_el.c_frac, vec![0.0, 0.01, 0.0, 1.0]);
+        assert_eq!(direct_el.h_frac, vec![0.75, 0.0, 1.0, 0.0]);
+        assert_eq!(
+            direct.meta.sanitized_counts.get("element_abundances.c_frac"),
+            Some(&3)
+        );
+        assert_eq!(
+            direct.meta.sanitized_counts.get("element_abundances.h_frac"),
+            Some(&3)
+        );
+    }
+
+    #[test]
+    fn r23_read_cgs1_rejects_malformed_cosmology_trailers() {
+        let base = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+
+        // Valid flat cosmology round-trips intact.
+        let mut valid = base.clone();
+        valid.meta.cosmology = crate::cosmology::FlatLcdmCosmology::from_header(0.702, 0.272, 0.728);
+        let mut buf = Vec::new();
+        valid.write_cgs1(&mut buf).unwrap();
+        let decoded = GasSnapshot::read_cgs1(buf.as_slice(), "valid".into()).unwrap();
+        assert_eq!(decoded.meta.cosmology, valid.meta.cosmology);
+
+        // Malformed trailers (zeroed, negative, non-flat, out-of-range H0) must decode to None.
+        let bad_cases = [
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.0, omega_l: 0.0 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: -0.3, omega_l: 1.3 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.3, omega_l: 0.5 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 250.0, omega_m: 0.3, omega_l: 0.7 },
+        ];
+        for bad in bad_cases {
+            let mut s = base.clone();
+            s.meta.cosmology = Some(bad);
+            let mut bytes = Vec::new();
+            s.write_cgs1(&mut bytes).unwrap();
+            let rt = GasSnapshot::read_cgs1(bytes.as_slice(), "bad".into()).unwrap();
+            assert_eq!(
+                rt.meta.cosmology, None,
+                "malformed CGS1 cosmology trailer {bad:?} must be rejected to None"
+            );
+        }
+    }
+
+    #[test]
+    fn sim_format_swift_code_id_and_eeos_floor_match_eagle() {
+        assert_eq!(SimFormat::Swift.to_code_id(), 13);
+        assert_eq!(SimFormat::from_code_id(13), SimFormat::Swift);
+        assert!(SimFormat::Swift.uses_eeos());
+        assert!(!SimFormat::Swift.is_cartesian_grid());
+        for z in [0.1, 1.0, 1.5, 3.0] {
+            assert_eq!(
+                SimFormat::Swift.eeos_sf_nh_floor_cm3(z),
+                SimFormat::Eagle.eeos_sf_nh_floor_cm3(z)
+            );
+        }
+        assert!(SimFormat::Swift.eeos_sf_nh_floor_cm3(1.5) < EEOS_SF_NH_FLOOR_CM3 as f64);
+    }
+
+    #[test]
+    fn cgs1_roundtrips_periodic_origin_and_crop_radius_kpc() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(32)).unwrap();
+        snap.meta.periodic = true;
+        snap.meta.box_size_kpc = 200.0;
+        snap.meta.periodic_origin_kpc = Some([-100.0, -100.0, -100.0]);
+        snap.meta.crop_radius_kpc = Some(75.0);
+        assert!((snap.meta.view_extent_kpc() - 150.0).abs() < 1e-12);
+
+        let bytes = snap.to_cgs1_bytes().unwrap();
+        let decoded = GasSnapshot::from_cgs1_bytes(&bytes, "rt".into()).unwrap();
+        assert!(decoded.meta.periodic);
+        assert_eq!(decoded.meta.box_size_kpc, 200.0);
+        assert_eq!(decoded.meta.periodic_origin_kpc, Some([-100.0, -100.0, -100.0]));
+        assert_eq!(decoded.meta.crop_radius_kpc, Some(75.0));
+        assert!((decoded.meta.view_extent_kpc() - 150.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_simba_pressurized_ism_sf_gas_model_and_overrides() {
+        // Per-format SF-gas model metadata
+        assert_eq!(SimFormat::Simba.sf_gas_model(), SfGasModel::SimbaPressurizedIsm);
+        assert_eq!(SimFormat::ArepoTng.sf_gas_model(), SfGasModel::SpringelHernquist03);
+        assert_eq!(SimFormat::Eagle.sf_gas_model(), SfGasModel::EaglePolytrope);
+        assert_eq!(SimFormat::Swift.sf_gas_model(), SfGasModel::EaglePolytrope);
+        assert_eq!(SimFormat::GizmoFire.sf_gas_model(), SfGasModel::None);
+        assert_eq!(SimFormat::Ramses.sf_gas_model(), SfGasModel::None);
+        assert!((SimFormat::Simba.eeos_sf_nh_floor_cm3(1.0) - SIMBA_ISM_NH_THRESHOLD_CM3 as f64).abs() < 1e-12);
+        assert!((SimFormat::ArepoTng.eeos_sf_nh_floor_cm3(1.0) - EEOS_SF_NH_FLOOR_CM3 as f64).abs() < 1e-12);
+
+        // With per-cell SFR:
+        // 0: n_H = 0.10 (between TNG 0.085 and SIMBA 0.13), SFR > 0 -> untouched in SIMBA, clamped to 1e3 K in TNG
+        // 1: n_H = 3.0 (>= 0.13), SFR > 0, T = 3e4 K -> clamped to 1e4 K in SIMBA, 1e3 K in TNG
+        // 2: n_H = 3.0 (>= 0.13), SFR > 0, T = 5e3 K -> already cooler than 1e4 K, stays 5e3 K in SIMBA
+        // 3: n_H = 3.0 (>= 0.13), SFR = 0, T = 1e6 K -> non-SF hot dense gas untouched in both
+        let mut simba = GasSnapshot::generate_synthetic_cgm(4, 99);
+        simba.meta.format = SimFormat::Simba;
+        simba.nh_cm3.copy_from_slice(&[0.10, 3.0, 3.0, 3.0]);
+        simba.temp_k.copy_from_slice(&[2.0e4, 3.0e4, 5.0e3, 1.0e6]);
+        simba.sfr_msun_yr.copy_from_slice(&[0.02, 0.5, 0.1, 0.0]);
+        simba.x_hi.copy_from_slice(&[0.4, 0.005, 0.9, 1e-6]);
+
+        let mut tng = simba.clone();
+        tng.meta.format = SimFormat::ArepoTng;
+
+        assert_eq!(simba.apply_eeos_cold_phase(), 2);
+        assert_eq!(simba.temp_k, [2.0e4, SIMBA_ISM_TCOLD_K, 5.0e3, 1.0e6]);
+        // SIMBA SF cells above 0.13 cm^-3 bypass Grackle's floor-T x_HI; below 0.13 keeps snapshot x_HI
+        assert!(simba.snapshot_x_hi(0).is_some());
+        assert!(simba.snapshot_x_hi(1).is_none());
+        assert!(simba.snapshot_x_hi(2).is_none());
+        assert!(simba.snapshot_x_hi(3).is_some());
+
+        // TNG retains exact SH03 behavior (0.085 cm^-3 floor, 1e3 K clamp)
+        assert_eq!(tng.apply_eeos_cold_phase(), 3);
+        assert_eq!(tng.temp_k, [EEOS_TCOLD_K, EEOS_TCOLD_K, EEOS_TCOLD_K, 1.0e6]);
+
+        // Without per-cell SFR: SIMBA selects n_H >= 0.13 AND within 0.5 dex of T_floor(n_H)
+        let mut simba_nosfr = GasSnapshot::generate_synthetic_cgm(4, 101);
+        simba_nosfr.meta.format = SimFormat::Simba;
+        simba_nosfr.sfr_msun_yr.clear();
+        // 0: n_H = 0.11 (< 0.13) -> untouched
+        // 1: n_H = 1.0, T = 2.5e4 K (within 0.5 dex of T_floor(1.0) = 1.97e4 K) -> clamped to 1e4 K
+        // 2: n_H = 1.0, T = 1.0e6 K (> 0.5 dex above T_floor -> hot feedback/wind gas) -> untouched
+        // 3: n_H = 10.0, T = 5.0e4 K (within 0.5 dex of T_floor(10.0) = 4.25e4 K) -> clamped to 1e4 K
+        simba_nosfr.nh_cm3.copy_from_slice(&[0.11, 1.0, 1.0, 10.0]);
+        simba_nosfr.temp_k.copy_from_slice(&[1.5e4, 2.5e4, 1.0e6, 5.0e4]);
+        assert_eq!(simba_nosfr.apply_eeos_cold_phase(), 2);
+        assert_eq!(simba_nosfr.temp_k, [1.5e4, SIMBA_ISM_TCOLD_K, 1.0e6, SIMBA_ISM_TCOLD_K]);
+        // Idempotent after clamping
+        assert!(!simba_nosfr.is_eeos_star_forming(0));
+        assert!(simba_nosfr.is_eeos_star_forming(1));
+        assert!(!simba_nosfr.is_eeos_star_forming(2));
+        assert!(simba_nosfr.is_eeos_star_forming(3));
+
+        // Explicit override API: SfGasModel::None disables clamping; SpringelHernquist03 opts into 1e3 K
+        let mut raw_override = GasSnapshot::generate_synthetic_cgm(2, 102);
+        raw_override.meta.format = SimFormat::Simba;
+        raw_override.nh_cm3.copy_from_slice(&[3.0, 0.10]);
+        raw_override.temp_k.copy_from_slice(&[3.0e4, 2.0e4]);
+        raw_override.sfr_msun_yr.copy_from_slice(&[0.5, 0.1]);
+        assert_eq!(raw_override.apply_eeos_cold_phase_with_model(SfGasModel::None), 0);
+        assert_eq!(raw_override.temp_k, [3.0e4, 2.0e4]);
+        assert_eq!(
+            raw_override.apply_eeos_cold_phase_with_model(SfGasModel::SpringelHernquist03),
+            2
+        );
+        assert_eq!(raw_override.temp_k, [EEOS_TCOLD_K, EEOS_TCOLD_K]);
     }
 }

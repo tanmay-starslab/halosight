@@ -8,7 +8,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ChemPresetId =
   | 'milky_way_disk'
   | 'jwst_highz_starburst'
@@ -454,7 +454,7 @@ export class ChemEvoModal {
             <button
               type="button"
               class="ce-tab-btn active"
-              role="tab"
+              role="tab" tabindex="0"
               aria-selected="true"
               data-ce-tab="alpha_fe"
               data-tip-title="[alpha/Fe] vs [Fe/H] Knee &amp; APOGEE DR17"
@@ -464,7 +464,7 @@ export class ChemEvoModal {
             <button
               type="button"
               class="ce-tab-btn"
-              role="tab"
+              role="tab" tabindex="-1"
               aria-selected="false"
               data-ce-tab="no_co"
               data-tip-title="[N/O] &amp; [C/O] vs JWST High-z Galaxies"
@@ -474,7 +474,7 @@ export class ChemEvoModal {
             <button
               type="button"
               class="ce-tab-btn"
-              role="tab"
+              role="tab" tabindex="-1"
               aria-selected="false"
               data-ce-tab="metal_budget"
               data-tip-title="Peeples et al. (2014) CGM Metal Budget"
@@ -484,7 +484,7 @@ export class ChemEvoModal {
             <button
               type="button"
               class="ce-tab-btn"
-              role="tab"
+              role="tab" tabindex="-1"
               aria-selected="false"
               data-ce-tab="yield_channels"
               data-tip-title="Nucleosynthesis Yield Channels Over Time"
@@ -539,7 +539,7 @@ export class ChemEvoModal {
               <span class="ce-pane-readout mono" data-slot="ce-alpha-readout">Hover plot to inspect cosmic epoch</span>
             </div>
             <div class="ce-canvas-wrap">
-              <canvas class="ce-canvas" data-slot="ce-alpha-canvas"></canvas>
+              <canvas role="img" class="ce-canvas" data-slot="ce-alpha-canvas" aria-label="Chem Evo ce alpha plot"></canvas>
             </div>
             <div class="ce-pane-foot">
               <div class="ce-legend-row" data-slot="ce-alpha-legend"></div>
@@ -554,10 +554,10 @@ export class ChemEvoModal {
             </div>
             <div class="ce-dual-grid">
               <div class="ce-canvas-wrap">
-                <canvas class="ce-canvas" data-slot="ce-no-canvas"></canvas>
+                <canvas role="img" class="ce-canvas" data-slot="ce-no-canvas" aria-label="Chem Evo ce no plot"></canvas>
               </div>
               <div class="ce-canvas-wrap">
-                <canvas class="ce-canvas" data-slot="ce-co-canvas"></canvas>
+                <canvas role="img" class="ce-canvas" data-slot="ce-co-canvas" aria-label="Chem Evo ce co plot"></canvas>
               </div>
             </div>
             <div class="ce-pane-foot">
@@ -573,7 +573,7 @@ export class ChemEvoModal {
             </div>
             <div class="ce-budget-stacked" data-slot="ce-budget-stacked"></div>
             <div class="ce-canvas-wrap">
-              <canvas class="ce-canvas" data-slot="ce-budget-canvas"></canvas>
+              <canvas role="img" class="ce-canvas" data-slot="ce-budget-canvas" aria-label="Chem Evo ce budget plot"></canvas>
             </div>
           </section>
 
@@ -594,7 +594,7 @@ export class ChemEvoModal {
               </div>
             </div>
             <div class="ce-canvas-wrap">
-              <canvas class="ce-canvas" data-slot="ce-yield-canvas"></canvas>
+              <canvas role="img" class="ce-canvas" data-slot="ce-yield-canvas" aria-label="Chem Evo ce yield plot"></canvas>
             </div>
             <div class="ce-pane-foot">
               <div class="ce-legend-row" data-slot="ce-yield-legend"></div>
@@ -805,11 +805,7 @@ export class ChemEvoModal {
 
   setActiveTab(tab: ChemTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-ce-tab]').forEach((b) => {
-      const on = b.dataset.ceTab === tab;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', String(on));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-ce-tab]')), (b) => b.dataset.ceTab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-ce-pane]').forEach((p) => {
       p.classList.toggle('active', p.dataset.cePane === tab);
     });

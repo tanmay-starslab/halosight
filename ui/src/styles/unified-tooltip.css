@@ -6,7 +6,7 @@
   top: -9999px;
   left: -9999px;
   z-index: var(--z-tooltip);
-  max-width: 300px;
+  max-width: min(300px, calc(100vw - 76px));
   min-width: 110px;
   padding: 8px 11px;
   border-radius: 9px;

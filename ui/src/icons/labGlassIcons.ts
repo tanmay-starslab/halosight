@@ -1118,20 +1118,21 @@ export const LAB_GLASS_ICONS: Readonly<Record<string, string>> = Object.freeze(
   ),
 );
 
+let labIconInstanceSeq = 0;
+
 /**
  * Returns the bespoke glossy prismatic-glass SVG icon for a Science Lab ID,
  * scaled to `size` px, or `null` if the ID is not a Science Lab (e.g. a Dual-Engine Toolkit),
  * allowing clean composition with toolkit icon lookup or fallback sprite icons.
- * Pass `scope` (e.g. `'hub'` or `'studio'`) when mounting the same icon in multiple
- * DOM containers simultaneously so `<defs>` IDs remain disjoint across hidden/visible surfaces.
+ * Every invocation appends a unique instance token (`-i<seq>`) so multiple DOM
+ * mounts of the same lab icon (including inside `hidden` / `display: none`
+ * containers or across repeated sections) never collide on `url(#...)` resolution.
  */
 export function getLabGlassIcon(id: string, size = 28, scope?: string): string | null {
   const spec = LAB_GLASS_SPECS[id];
   if (!spec) return null;
   const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 28;
   const safeScope = scope ? scope.replace(/[^a-zA-Z0-9_-]/g, '') : '';
-  if (safeSize === 28 && !safeScope) {
-    return LAB_GLASS_ICONS[id];
-  }
-  return buildGlassLabSvg(id, spec, safeSize, safeScope || undefined);
+  const instanceScope = safeScope ? `${safeScope}-i${++labIconInstanceSeq}` : `i${++labIconInstanceSeq}`;
+  return buildGlassLabSvg(id, spec, safeSize, instanceScope);
 }

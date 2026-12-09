@@ -10,7 +10,8 @@ import {createSpectra} from "./spectra.js";
 import {createGallery, kindOf, nShow, sightLabel, sightTip, copyText} from "./gallery.js";
 import {createInstrument} from "./instrument.js";
 import * as FITM from "./fit.js";
-import {initTips, ION_TIPS} from "./tips.js";
+import {installUnifiedTooltip} from "./unifiedTooltip.js";
+import {ION_TIPS} from "./ionTips.js";
 import {initFeatures} from "./features.js";   /* ux4 features: share, keys, random, undo, solo, CSV, loading */
 import {initLiquidTabs, initLiquidSeg, initLiquidButtons} from "./liquidtabs.js";   /* CSS-only liquid drop (tabs, segmented rows) and glossy top-bar buttons */
 import {initLiquidBg} from "./liquidbg.js";   /* liquid metal shader background (3D tab; Spectra only with SPECTRA_BG) */
@@ -1430,7 +1431,7 @@ const storyEntry = (() => {
     p.push("from=explorer"); return p.join("&");
   }
   const href = () => {
-    const tok = (new URLSearchParams(location.search).get("token") || "").trim();
+    const tok = (new URLSearchParams(location.search).get("token") || (typeof window !== "undefined" && window.__CGS_PORTAL_TOKEN__) || "").trim();
     return BASE + (tok ? `?token=${encodeURIComponent(tok)}` : "") + "#" + hash();
   };
   const reqBase = ($("#req-link")?.getAttribute("href") || "../").split("#")[0];
@@ -1585,7 +1586,7 @@ const FEAT = initFeatures({get S() { return S; }, ION, note, save, writeHash, op
 window.tngApp._debug.features = FEAT;
 
 /* ---------------- start ---------------- */
-initTips();
+installUnifiedTooltip();
 (async function init() {
   if (new URLSearchParams(location.search).has("debug")) document.body.classList.add("debug");   // shows the 3D LOD line (B_fix F8)
   const H = parseHash(location.hash, reg, S); const hashId = H.id; Object.assign(S, H, {id: null, tab: "spectra"});

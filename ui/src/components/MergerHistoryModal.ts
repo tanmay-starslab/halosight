@@ -192,8 +192,8 @@ function ensureMergerHistoryStyles(): void {
     }
     .mh-card {
       width: min(1320px, calc(100vw - 36px));
-      height: min(800px, calc(100vh - 36px));
-      max-height: calc(100vh - 36px);
+      height: min(800px, calc(var(--vh, 100vh) - 36px));
+      max-height: calc(var(--vh, 100vh) - 36px);
       background: rgba(14, 18, 26, 0.97);
       border: 1px solid var(--border-strong);
       border-radius: 14px;
@@ -713,7 +713,7 @@ export class MergerHistoryModal {
               <span class="mh-pane-readout mono" data-slot="mh-timeline-readout">Hover timeline to inspect epoch</span>
             </div>
             <div class="mh-canvas-wrap" data-slot="mh-timeline-wrap">
-              <canvas class="mh-canvas" data-slot="mh-timeline-canvas"></canvas>
+              <canvas role="img" class="mh-canvas" data-slot="mh-timeline-canvas" aria-label="Merger History mh timeline plot"></canvas>
             </div>
           </section>
 
@@ -723,7 +723,7 @@ export class MergerHistoryModal {
               <span class="mh-pane-readout mono" data-slot="mh-dag-readout">${formatMathHtml('Radius: log M★ | Color: f_gas')}</span>
             </div>
             <div class="mh-canvas-wrap" data-slot="mh-dag-wrap">
-              <canvas class="mh-canvas" data-slot="mh-dag-canvas"></canvas>
+              <canvas role="img" class="mh-canvas" data-slot="mh-dag-canvas" aria-label="Merger History mh dag plot"></canvas>
             </div>
             <div class="mh-event-card" data-slot="mh-event-card"></div>
           </section>

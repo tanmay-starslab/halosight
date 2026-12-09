@@ -9,7 +9,12 @@ import {
   fmtFinite,
   fmtMassSci,
   normalizeLenstronomyPresetId,
+  parseObservedLensTableText,
+  serializeLenstronomyCsv,
+  serializeLenstronomyJson,
+  serializeLenstronomyLatex,
   type LenstronomyPresetId,
+  type LenstronomyResponse,
 } from '../LenstronomyToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 
@@ -139,5 +144,125 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
     assert.match(mainSrc, /createLazyModal\(\s*'lenstronomyToolkit'/);
     assert.match(mainSrc, /onOpenLenstronomyToolkit:\s*\(\)\s*=>\s*openLenstronomyToolkit\(\)/);
     assert.match(mainSrc, /case 'lenstronomy-toolkit':/);
+  });
+
+  it('exposes honest engine badge, upload/export controls, subhalo (x,y), light-theme labels, and no silent z_source coercion', () => {
+    const modalSrc = src('components/LenstronomyToolkitModal.ts');
+    assert.ok(!modalSrc.includes('Dual-Engine Strong Lensing Studio'));
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /data-role="obs-upload"/);
+    assert.match(modalSrc, /accept="\.fits,\.fit,\.hdf5,\.h5,\.csv,\.dat,\.txt,\.json"/);
+    assert.match(modalSrc, /data-action="download-csv"/);
+    assert.match(modalSrc, /data-action="download-json"/);
+    assert.match(modalSrc, /data-action="download-tex"/);
+    assert.match(modalSrc, /data-action="download-png"/);
+    assert.match(modalSrc, /data-param="subhaloX"/);
+    assert.match(modalSrc, /data-param="subhaloY"/);
+    assert.match(modalSrc, /data-param="gammaExtPaDeg"/);
+    assert.match(modalSrc, /data-param="fovHalfArcsec"/);
+    // Light-theme contrast-safe label fill + halo stroke
+    assert.match(modalSrc, /const labelFill = isLight \? '#0f172a' : '#ffffff'/);
+    assert.match(modalSrc, /ctx\.strokeText\(img\.label/);
+
+    // buildLenstronomyRunPayload must NOT silently coerce z_source
+    const rawParams = { ...LENSTRONOMY_PRESETS.rxj1131_quad, zLens: 1.0, zSource: 0.5, preset: null };
+    const payload = buildLenstronomyRunPayload(rawParams, 64);
+    assert.equal(payload.z_lens, 1.0);
+    assert.equal(payload.z_source, 0.5);
+  });
+
+  it('parses observed lens tables (.csv/.dat/.json) and serializes CSV/JSON/LaTeX exports', () => {
+    const csvRows = parseObservedLensTableText('label,x_arcsec,y_arcsec,flux_ratio,time_delay_days\nA,-1.55,0.62,1.0,0.0\nB,1.21,-0.98,0.84,12.4\n', 'obs.csv');
+    assert.equal(csvRows.length, 2);
+    assert.equal(csvRows[0].label, 'A');
+    assert.equal(csvRows[1].time_delay_days, 12.4);
+
+    const datRows = parseObservedLensTableText('# comment\n-0.9 0.3\n1.1 -0.4\n', 'obs.dat');
+    assert.equal(datRows.length, 2);
+    assert.equal(datRows[0].label, 'A');
+
+    const jsonRows = parseObservedLensTableText(JSON.stringify({ images: [{ label: 'Q1', x_arcsec: 0.4, y_arcsec: -0.2 }] }), 'obs.json');
+    assert.equal(jsonRows.length, 1);
+    assert.equal(jsonRows[0].label, 'Q1');
+
+    const sampleResp: LenstronomyResponse = {
+      preset_id: 'rxj1131_quad',
+      preset_label: 'RXJ1131-1231',
+      engine_mode: 'upstream',
+      engine_used: 'upstream',
+      upstream_version: '1.14.3',
+      grid_size: 4,
+      fov_half_arcsec: 3.6,
+      pixel_scale_arcsec: 2.4,
+      cosmology: {
+        z_lens: 0.295,
+        z_source: 0.654,
+        h0_kms_mpc: 73.3,
+        omega_m: 0.3,
+        d_l_mpc: 900,
+        d_s_mpc: 1400,
+        d_ls_mpc: 700,
+        d_dt_mpc: 2096,
+        sigma_crit_msun_kpc2: 3e9,
+        r_einstein_kpc: 7.2,
+        m_einstein_msun: 5e11,
+        sigma_v_kms: 300,
+        subhalo_rs_arcsec: 0.1,
+        subhalo_kappa_s: 0.05,
+      },
+      summary: {
+        image_configuration: 'Quadruple Image (Cusp / Fold)',
+        num_images: 1,
+        total_magnification: 12.3,
+        max_time_delay_days: 91.4,
+        max_fermat_diff_arcsec2: 0.8,
+        e1_ellipticity: 0.1,
+        e2_ellipticity: -0.05,
+        gamma1_ext: 0.05,
+        gamma2_ext: 0.06,
+        peak_convergence: 10.0,
+        source_flux_magnification: 9.5,
+      },
+      images: [
+        {
+          label: 'A',
+          x_arcsec: -1.55,
+          y_arcsec: 0.62,
+          radius_arcsec: 1.67,
+          kappa: 0.45,
+          gamma: 0.42,
+          magnification: 7.5,
+          abs_magnification: 7.5,
+          flux_ratio_vs_first: 1.0,
+          parity: 'minimum',
+          fermat_potential_arcsec2: -1.2,
+          delta_fermat_arcsec2: 0.0,
+          time_delay_days: 0.0,
+          residual_arcsec: 1e-8,
+        },
+      ],
+      tangential_critical: [],
+      radial_critical: [],
+      tangential_caustic: [],
+      radial_caustic: [],
+      h0_delay_curve: [],
+      lensed_image: [],
+      convergence_map: [],
+      magnification_map: [],
+      fermat_potential_map: [],
+      deflection_mag_map: [],
+      run_lenstronomy_py: '',
+      bibtex: '',
+    };
+
+    const csv = serializeLenstronomyCsv(sampleResp);
+    assert.ok(csv.includes('engine_mode=upstream'));
+    assert.ok(csv.includes('A,-1.55000,0.62000'));
+    const tex = serializeLenstronomyLatex(sampleResp);
+    assert.ok(tex.includes('\\begin{deluxetable}'));
+    assert.ok(tex.includes('RXJ1131-1231'));
+    const js = JSON.parse(serializeLenstronomyJson(sampleResp));
+    assert.equal(js.engine_mode, 'upstream');
+    assert.equal(js.images.length, 1);
   });
 });

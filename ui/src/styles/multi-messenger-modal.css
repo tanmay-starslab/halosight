@@ -1,13 +1,12 @@
 /* ===== Wave 31B: Multi-Messenger & X-Ray Microcalorimeter Studio ===== */
 .mm-studio-backdrop {
-  align-items: center;
-  padding: 14px;
+  z-index: var(--z-modal);
 }
 
 .mm-studio-card {
   width: min(1240px, calc(100vw - 28px));
-  height: min(820px, calc(100vh - 28px));
-  max-height: calc(100vh - 28px);
+  height: min(820px, calc(var(--vh, 100vh) - 28px));
+  max-height: calc(var(--vh, 100vh) - 28px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -209,7 +208,7 @@
 .mm-map-select {
   min-width: 0;
   max-width: 58%;
-  height: 22px;
+  height: 24px;
   padding: 0 5px;
   border-radius: 5px;
   border: 1px solid var(--border-hairline);

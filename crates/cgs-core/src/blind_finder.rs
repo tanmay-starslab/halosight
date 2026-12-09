@@ -337,16 +337,28 @@ pub fn estimate_continuum(
     }
     let order = cfg.poly_order.clamp(1, 10).min(n / 4);
     let m = order + 1;
-    let clip_lo = cfg.clip_low_sigma.clamp(1.0, 6.0);
-    let clip_hi = cfg.clip_high_sigma.clamp(1.5, 10.0);
+    let clip_lo = if cfg.clip_low_sigma.is_finite() {
+        cfg.clip_low_sigma.clamp(1.0, 6.0)
+    } else {
+        2.5
+    };
+    let clip_hi = if cfg.clip_high_sigma.is_finite() {
+        cfg.clip_high_sigma.clamp(1.5, 10.0)
+    } else {
+        3.5
+    };
     let max_iter = cfg.max_iter.clamp(1, 30);
 
     let (w_min, w_max) = wave_a[..n]
         .iter()
         .copied()
+        .filter(|w| w.is_finite())
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), w| {
             (lo.min(w), hi.max(w))
         });
+    if !w_min.is_finite() || !w_max.is_finite() {
+        return Err("Spectrum contains no finite wavelength samples".into());
+    }
     let w_span = (w_max - w_min).max(1e-9);
     let inv_w_span_2 = 2.0 / w_span;
 
@@ -397,13 +409,16 @@ pub fn estimate_continuum(
     let mut next_kept = vec![false; n];
     let mut deep_dips = vec![false; n];
     let mut iterations = 0usize;
+    let mut needs_refit = false;
 
-    for iter in 0..max_iter {
-        iterations = iter + 1;
+    let fit_chebyshev = |mask: &[bool],
+                         normal_out: &mut [[f64; MAX_CHEB_M]; MAX_CHEB_M],
+                         cont_out: &mut [f64]|
+     -> bool {
         let mut ata = [[0.0_f64; MAX_CHEB_M]; MAX_CHEB_M];
         let mut aty = [0.0_f64; MAX_CHEB_M];
         for i in 0..n {
-            if !kept[i] {
+            if !mask[i] {
                 continue;
             }
             let b_row = &basis_table[i * m..(i + 1) * m];
@@ -423,15 +438,11 @@ pub fn estimate_continuum(
             }
             ata[r][r] += 1e-10;
         }
-
-        let coeffs = if let Some(c_sol) = solve_linear_stack(ata, aty, m) {
-            normal_mat = ata;
-            c_sol
-        } else {
-            break;
+        let Some(coeffs) = solve_linear_stack(ata, aty, m) else {
+            return false;
         };
-
-        for (i, cont_slot) in continuum_s.iter_mut().enumerate().take(n) {
+        *normal_out = ata;
+        for (i, cont_slot) in cont_out.iter_mut().enumerate().take(n) {
             let b_row = &basis_table[i * m..(i + 1) * m];
             let mut val = 0.0;
             for k in 0..m {
@@ -439,6 +450,15 @@ pub fn estimate_continuum(
             }
             *cont_slot = val;
         }
+        true
+    };
+
+    for iter in 0..max_iter {
+        iterations = iter + 1;
+        if !fit_chebyshev(&kept, &mut normal_mat, &mut continuum_s) {
+            break;
+        }
+        needs_refit = false;
 
         // Compute robust residual scatter across currently kept pixels (dimensionless units)
         kept_res.clear();
@@ -506,6 +526,13 @@ pub fn estimate_continuum(
             break;
         }
         std::mem::swap(&mut kept, &mut next_kept);
+        needs_refit = true;
+    }
+
+    // If max_iter exited immediately after swapping `kept`, refit once so `continuum_s`
+    // and `normal_mat` match the final `kept` mask.
+    if needs_refit {
+        let _ = fit_chebyshev(&kept, &mut normal_mat, &mut continuum_s);
     }
 
     // Final continuum statistics & covariance uncertainty
@@ -642,7 +669,11 @@ pub fn detect_absorption_lines(
     if scales.is_empty() {
         scales = DEFAULT_FILTER_SCALES_KMS.to_vec();
     }
-    let sigma_thresh = sigma_thresh.clamp(2.0, 20.0);
+    let sigma_thresh = if sigma_thresh.is_finite() {
+        sigma_thresh.clamp(2.0, 20.0)
+    } else {
+        5.0
+    };
 
     if n < 5 {
         return MatchedFilterResult {
@@ -665,7 +696,7 @@ pub fn detect_absorption_lines(
         } else {
             0.5 * (wave_a[i + 1] - wave_a[i - 1]).abs()
         };
-        dlam[i] = dl.max(1e-6);
+        dlam[i] = if dl.is_finite() { dl.max(1e-6) } else { 1e-6 };
         let dv = C_KMS * dlam[i] / wave_a[i].abs().max(1.0);
         if dv.is_finite() && dv > 0.0 {
             dvs.push(dv);
@@ -784,26 +815,30 @@ pub fn detect_absorption_lines(
         }
     }
 
-    // 3-pixel smoothed normalized flux for reliable continuum-recovery detection
+    // 3-pixel smoothed normalized flux for reliable continuum-recovery detection,
+    // skipping non-finite or non-positive-error pixels so a single NaN cannot poison neighbors.
     let mut flux_sm = vec![1.0_f64; n];
     let mut err_sm = vec![0.03_f64; n];
-    {
-        const INV_3: f64 = 1.0 / 3.0;
-        let e0 = flux_norm_err[0];
-        let e1 = flux_norm_err[1];
-        flux_sm[0] = 0.5 * (flux_norm[0] + flux_norm[1]);
-        err_sm[0] = 0.5 * (e0 * e0 + e1 * e1).sqrt();
-        for i in 1..(n - 1) {
-            let em = flux_norm_err[i - 1];
-            let ec = flux_norm_err[i];
-            let ep = flux_norm_err[i + 1];
-            flux_sm[i] = (flux_norm[i - 1] + flux_norm[i] + flux_norm[i + 1]) * INV_3;
-            err_sm[i] = (em * em + ec * ec + ep * ep).sqrt() * INV_3;
+    for i in 0..n {
+        let lo_j = i.saturating_sub(1);
+        let hi_j = (i + 1).min(n - 1);
+        let mut f_sum = 0.0_f64;
+        let mut e2_sum = 0.0_f64;
+        let mut cnt = 0usize;
+        for j in lo_j..=hi_j {
+            let fj = flux_norm[j];
+            let ej = flux_norm_err[j];
+            if fj.is_finite() && ej.is_finite() && ej > 0.0 {
+                f_sum += fj;
+                e2_sum += ej * ej;
+                cnt += 1;
+            }
         }
-        let el0 = flux_norm_err[n - 2];
-        let el1 = flux_norm_err[n - 1];
-        flux_sm[n - 1] = 0.5 * (flux_norm[n - 2] + flux_norm[n - 1]);
-        err_sm[n - 1] = 0.5 * (el0 * el0 + el1 * el1).sqrt();
+        if cnt > 0 {
+            let inv_cnt = 1.0 / (cnt as f64);
+            flux_sm[i] = f_sum * inv_cnt;
+            err_sm[i] = (e2_sum.sqrt() * inv_cnt).max(1e-6);
+        }
     }
 
     // Extract contiguous above-threshold runs, splitting across clear continuum recovery gaps
@@ -923,57 +958,81 @@ pub fn detect_absorption_lines(
     let mut detections: Vec<DetectedLine> = Vec::with_capacity(merged.len());
     for (lo, hi) in merged {
         let mut pk_idx = lo;
-        let mut pk_snr = snr_profile[lo];
-        let mut f_min = flux_norm[lo];
+        let mut pk_snr = f64::NEG_INFINITY;
+        let mut f_min = f64::INFINITY;
         let mut ew = 0.0_f64;
         let mut ew_var = 0.0_f64;
         let mut w_lam_num = 0.0_f64;
         let mut w_lam_den = 0.0_f64;
+        let mut lam_lo = f64::INFINITY;
+        let mut lam_hi = f64::NEG_INFINITY;
 
         for k in lo..=hi {
-            if snr_profile[k] > pk_snr {
+            if snr_profile[k].is_finite() && snr_profile[k] > pk_snr {
                 pk_snr = snr_profile[k];
                 pk_idx = k;
             }
-            if flux_norm[k] < f_min {
-                f_min = flux_norm[k];
+            let wk = wave_a[k];
+            let fk = flux_norm[k];
+            let ek = flux_norm_err[k];
+            if !wk.is_finite() || !fk.is_finite() || !ek.is_finite() || ek <= 0.0 {
+                continue;
             }
-            let def = 1.0 - flux_norm[k];
+            if wk < lam_lo {
+                lam_lo = wk;
+            }
+            if wk > lam_hi {
+                lam_hi = wk;
+            }
+            if fk < f_min {
+                f_min = fk;
+            }
+            let def = 1.0 - fk;
             let dl = dlam[k];
             ew += def * dl;
-            let e_pix = flux_norm_err[k] * dl;
+            let e_pix = ek * dl;
             ew_var += e_pix * e_pix;
 
             let pos_def = def.max(0.0);
             let wt = pos_def * inv_var[k];
-            w_lam_num += wt * wave_a[k];
+            w_lam_num += wt * wk;
             w_lam_den += wt;
         }
 
+        if !f_min.is_finite() || !lam_lo.is_finite() || !lam_hi.is_finite() {
+            continue;
+        }
         let ew_err = ew_var.sqrt().max(1e-6);
         let ew_snr = ew / ew_err;
-        // Require positive absorption EW and genuine matched-filter peak
-        if ew <= 0.0 || pk_snr < sigma_thresh {
+        // Require positive finite absorption EW and genuine matched-filter peak
+        if !ew.is_finite() || ew <= 0.0 || !pk_snr.is_finite() || pk_snr < sigma_thresh {
             continue;
         }
 
-        let lam_obs = if w_lam_den > 0.0 {
+        let lam_obs = if w_lam_den > 0.0 && w_lam_num.is_finite() {
             w_lam_num / w_lam_den
-        } else {
+        } else if wave_a[pk_idx].is_finite() {
             wave_a[pk_idx]
+        } else {
+            0.5 * (lam_lo + lam_hi)
         };
 
         // Centroid variance from weighted second moment / SNR
         let mut m2 = 0.0_f64;
         if w_lam_den > 0.0 {
             for k in lo..=hi {
-                let pos_def = (1.0 - flux_norm[k]).max(0.0);
+                let wk = wave_a[k];
+                let fk = flux_norm[k];
+                if !wk.is_finite() || !fk.is_finite() {
+                    continue;
+                }
+                let pos_def = (1.0 - fk).max(0.0);
                 let wt = pos_def * inv_var[k];
-                let dw = wave_a[k] - lam_obs;
+                let dw = wk - lam_obs;
                 m2 += wt * dw * dw;
             }
         }
-        let rms_w = if w_lam_den > 0.0 {
+        let rms_w = if w_lam_den > 0.0 && m2.is_finite() && m2 >= 0.0 {
             (m2 / w_lam_den).sqrt()
         } else {
             dlam[pk_idx]
@@ -983,35 +1042,38 @@ pub fn detect_absorption_lines(
         // Measure FWHM from half-maximum depth of (1 - F)
         let depth_max = (1.0 - f_min).max(1e-4);
         let half_depth = 0.5 * depth_max;
-        let mut left_w = wave_a[lo];
+        let mut left_w = lam_lo;
         for k in lo..=hi {
-            if 1.0 - flux_norm[k] >= half_depth {
+            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            {
                 left_w = wave_a[k];
                 break;
             }
         }
-        let mut right_w = wave_a[hi];
+        let mut right_w = lam_hi;
         for k in (lo..=hi).rev() {
-            if 1.0 - flux_norm[k] >= half_depth {
+            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            {
                 right_w = wave_a[k];
                 break;
             }
         }
         let fwhm_a = (right_w - left_w)
+            .abs()
             .max(2.3548 * rms_w)
             .max(1.5 * dlam[pk_idx]);
         let fwhm_kms = C_KMS * fwhm_a / lam_obs.max(1.0);
 
-        let v_min = C_KMS * (wave_a[lo] - lam_obs) / lam_obs.max(1.0);
-        let v_max = C_KMS * (wave_a[hi] - lam_obs) / lam_obs.max(1.0);
+        let v_min = C_KMS * (lam_lo - lam_obs) / lam_obs.max(1.0);
+        let v_max = C_KMS * (lam_hi - lam_obs) / lam_obs.max(1.0);
         let peak_tau = -(f_min.clamp(0.005, 1.0)).ln();
 
         detections.push(DetectedLine {
             index: detections.len(),
             lambda_obs_a: lam_obs,
             lambda_err_a: lam_err,
-            lambda_min_a: wave_a[lo],
-            lambda_max_a: wave_a[hi],
+            lambda_min_a: lam_lo,
+            lambda_max_a: lam_hi,
             pix_start: lo,
             pix_end: hi,
             significance_sigma: pk_snr.max(ew_snr),
@@ -1290,7 +1352,11 @@ pub fn identify_doublet_systems(
     if detections.len() < 2 {
         return Vec::new();
     }
-    let vel_tol = vel_tol_kms.clamp(15.0, 200.0);
+    let vel_tol = if vel_tol_kms.is_finite() {
+        vel_tol_kms.clamp(15.0, 200.0)
+    } else {
+        50.0
+    };
     let doublet_specs = resolved_doublet_specs();
 
     // 1. Seed candidate redshifts from all ordered detection pairs matching canonical doublets
@@ -1353,9 +1419,14 @@ pub fn identify_doublet_systems(
                         + (d_weak.ew_obs_err_a / d_weak.ew_obs_a.max(1e-6)).powi(2))
                     .sqrt();
 
+                let is_damped_hi = (spec.long_id == "HI_1216" || spec.short_id == "HI_1216")
+                    && (d_strong.ew_obs_a / (1.0 + z).max(0.1) > 1.5 || d_strong.peak_tau_a > 4.0);
                 let ratio_ok = if spec.is_canonical_2to1 {
-                    (ew_ratio + 1.5 * ew_ratio_err >= 0.95)
-                        && (ew_ratio - 1.5 * ew_ratio_err <= 2.35)
+                    (0.90..=2.35).contains(&ew_ratio)
+                        || ((ew_ratio + 2.5 * ew_ratio_err >= 1.0)
+                            && (ew_ratio - 1.5 * ew_ratio_err <= 2.35))
+                } else if is_damped_hi {
+                    ew_ratio + 2.0 * ew_ratio_err >= 0.85
                 } else {
                     (ew_ratio + 1.5 * ew_ratio_err >= 0.85)
                         && (ew_ratio - 1.5 * ew_ratio_err <= spec.thin_ratio_strong_over_weak * 1.45)
@@ -1518,9 +1589,19 @@ pub fn identify_doublet_systems(
                         + (m_weak.ew_rest_err_ma / m_weak.ew_rest_ma.max(1e-3)).powi(2))
                     .sqrt();
 
+                let strong_peak_tau = detections
+                    .iter()
+                    .find(|d| d.index == m_strong.detection_index)
+                    .map(|d| d.peak_tau_a)
+                    .unwrap_or(0.0);
+                let is_damped_hi = (spec.long_id == "HI_1216" || spec.short_id == "HI_1216")
+                    && (m_strong.ew_rest_ma > 1500.0 || strong_peak_tau > 4.0);
+
                 let consistent = if spec.is_canonical_2to1 {
-                    (1.0..=2.3).contains(&ratio)
-                        || ((ratio + 1.5 * ratio_err >= 1.0) && (ratio - 1.5 * ratio_err <= 2.3))
+                    (0.90..=2.3).contains(&ratio)
+                        || ((ratio + 2.5 * ratio_err >= 1.0) && (ratio - 1.5 * ratio_err <= 2.3))
+                } else if is_damped_hi {
+                    ratio + 2.0 * ratio_err >= 0.90
                 } else {
                     (ratio + 1.5 * ratio_err >= 0.90)
                         && (ratio - 1.5 * ratio_err <= spec.thin_ratio_strong_over_weak * 1.45)
@@ -1536,6 +1617,8 @@ pub fn identify_doublet_systems(
                     } else {
                         "Saturated (1:1)".to_string()
                     }
+                } else if is_damped_hi && ratio > spec.thin_ratio_strong_over_weak {
+                    "Damped H I (Lyα wings)".to_string()
                 } else if ratio >= 0.75 * spec.thin_ratio_strong_over_weak {
                     "Optically thin multiplet".to_string()
                 } else {
@@ -1684,7 +1767,8 @@ pub struct AutoDeblendRequest {
     /// Optional preset ID if caller wants to deblend a preset directly without resending arrays.
     #[serde(default)]
     pub preset: Option<String>,
-    /// Absorber redshift $z_{\rm abs}$.
+    /// Absorber redshift $z_{\rm abs}$ (default `0`).
+    #[serde(default)]
     pub redshift: f64,
     /// Transition line IDs to jointly deblend (e.g. `["CIV_1548", "CIV_1551"]`).
     pub line_ids: Vec<String>,
@@ -1703,6 +1787,18 @@ pub struct AutoDeblendRequest {
     /// Optional object/target name for export metadata.
     #[serde(default)]
     pub object_name: Option<String>,
+    /// Velocity-space transitions with their own atomic data, used instead of
+    /// `wave_a`/`line_ids` (e.g. a synthetic sightline whose ion is not in the line catalog).
+    #[serde(default)]
+    pub transitions: Vec<TransitionSpectrumInput>,
+    /// Optional tabulated HST/COS LSF, passed to [`fit_voigt_lm`] for covered transitions.
+    #[serde(default)]
+    pub lsf: Option<crate::cos_lsf::CosLsf>,
+    /// Also test the no-absorption model ($k = 0$, $\mathrm{BIC} = \chi^2_0$) and return zero
+    /// components when one component does not lower the BIC by `delta_bic_threshold`.
+    /// Defaults to `true` so blind/automated invocations do not force a Voigt component onto noise.
+    #[serde(default = "default_null_test")]
+    pub null_test: bool,
 }
 
 fn default_v_window() -> f64 {
@@ -1713,6 +1809,9 @@ fn default_max_bic_components() -> usize {
 }
 fn default_delta_bic_threshold() -> f64 {
     DEFAULT_DELTA_BIC_THRESHOLD
+}
+fn default_null_test() -> bool {
+    true
 }
 
 /// One point on the $\mathrm{BIC}(k)$ vs $N_{\rm comp}$ model-selection curve.
@@ -1742,6 +1841,10 @@ pub struct DeblendedComponent {
     /// Rest-frame equivalent width of this component in the primary transition [mÅ].
     pub ew_rest_ma: f64,
     pub ew_rest_err_ma: f64,
+    /// True when all fitted transitions for this component are optically thick/saturated
+    /// (and not damped), so `log10_n_cm2` should be treated as a lower limit.
+    #[serde(default)]
+    pub is_saturated: bool,
 }
 
 /// Complete output of automatic BIC multi-component Voigt deblending.
@@ -1763,6 +1866,9 @@ pub struct AutoDeblendResult {
     pub log10_n_total_err: f64,
     pub converged: bool,
     pub bic_curve: Vec<BicModelPoint>,
+    /// $\mathrm{BIC}(0) = \chi^2_0$ of the no-absorption model when `null_test` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bic_null: Option<f64>,
     pub components: Vec<DeblendedComponent>,
     pub transitions: Vec<TransitionFitOutput>,
     pub elapsed_ms: f64,
@@ -1804,6 +1910,7 @@ fn extract_transition_slice(
         flux_err: err,
         resolving_power,
         lsf: None,
+        redshift: Some(redshift),
     })
 }
 
@@ -1869,27 +1976,66 @@ fn find_deepest_residual_velocity(
     best_idx.map(|idx| (primary.vel_kms[idx], deficit[idx].clamp(0.05, 0.95)))
 }
 
+fn sort_spectrum_ascending(
+    x: Vec<f64>,
+    y: Vec<f64>,
+    err: Vec<f64>,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = x.len().min(y.len()).min(err.len());
+    if n <= 1 || x[..n].windows(2).all(|w| w[0] <= w[1]) {
+        return (x, y, err);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let xs = order.iter().map(|&i| x[i]).collect();
+    let ys = order.iter().map(|&i| y[i]).collect();
+    let es = order.iter().map(|&i| err[i]).collect();
+    (xs, ys, es)
+}
+
 /// Automatically fit `1` to `max_components` (up to `6`) Voigt components jointly across
 /// the requested transitions and select the optimal component count via
 /// $\mathrm{BIC}(k) = \chi^2 + 3k \ln N_{\rm pix}$, stopping when $\Delta\mathrm{BIC} > -6$.
 pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult, String> {
     let t0 = std::time::Instant::now();
     let max_k = req.max_components.clamp(1, 6);
-    let delta_bic_thresh = req.delta_bic_threshold.clamp(2.0, 30.0);
-    let v_win = req.v_window_kms.clamp(60.0, 1200.0);
+    let delta_bic_thresh = if req.delta_bic_threshold.is_finite() {
+        req.delta_bic_threshold.clamp(2.0, 30.0)
+    } else {
+        6.0
+    };
+    let v_win = if req.v_window_kms.is_finite() {
+        req.v_window_kms.clamp(60.0, 1200.0)
+    } else {
+        300.0
+    };
 
     // Resolve spectrum arrays (either supplied directly or from preset)
-    let (wave_a, flux_norm, flux_norm_err, r_default, obj_default) = if !req.wave_a.is_empty()
+    let (wave_a, flux_norm, flux_norm_err, r_default, obj_default) = if !req.transitions.is_empty() {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            req.resolving_power,
+            req.object_name
+                .clone()
+                .unwrap_or_else(|| "Sightline".to_string()),
+        )
+    } else if !req.wave_a.is_empty()
         && !req.flux_norm.is_empty()
     {
+        let n = req.wave_a.len().min(req.flux_norm.len());
+        let raw_err = if req.flux_norm_err.len() >= n {
+            req.flux_norm_err[..n].to_vec()
+        } else {
+            vec![0.03; n]
+        };
+        let (ws, fs, es) =
+            sort_spectrum_ascending(req.wave_a[..n].to_vec(), req.flux_norm[..n].to_vec(), raw_err);
         (
-            req.wave_a.clone(),
-            req.flux_norm.clone(),
-            if req.flux_norm_err.len() == req.flux_norm.len() {
-                req.flux_norm_err.clone()
-            } else {
-                vec![0.03; req.flux_norm.len()]
-            },
+            ws,
+            fs,
+            es,
             req.resolving_power,
             req.object_name
                 .clone()
@@ -1914,13 +2060,13 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         return Err("Provide either (wave_a, flux_norm, flux_norm_err) or a preset ID".into());
     };
 
-    if req.line_ids.is_empty() {
+    if req.line_ids.is_empty() && req.transitions.is_empty() {
         return Err("Provide at least one transition line_id to deblend".into());
     }
-    if req.line_ids.len() > MAX_VOIGT_FIT_TRANSITIONS {
+    if req.line_ids.len().max(req.transitions.len()) > MAX_VOIGT_FIT_TRANSITIONS {
         return Err(format!(
             "Too many transition line_ids ({}, maximum allowed is {MAX_VOIGT_FIT_TRANSITIONS})",
-            req.line_ids.len()
+            req.line_ids.len().max(req.transitions.len())
         ));
     }
 
@@ -1928,7 +2074,57 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
     let mut primary_ion = String::new();
     let mut resolved_ids: Vec<String> = Vec::new();
 
+    for t in &req.transitions {
+        let cat = t.line_id.as_deref().and_then(lookup_line);
+        let lambda = t
+            .lambda_rest_a
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .or(cat.map(|c| c.lambda_rest_a));
+        let f_osc = t
+            .f_osc
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .or(cat.map(|c| c.f_osc));
+        let (Some(lambda), Some(f_osc)) = (lambda, f_osc) else {
+            return Err("Each transition needs lambda_rest_a and f_osc, or a catalog line_id".into());
+        };
+        if t.vel_kms.len().min(t.flux.len()) < 5 {
+            return Err("Each transition needs at least 5 velocity/flux pixels".into());
+        }
+        let id = t
+            .line_id
+            .clone()
+            .or_else(|| t.label.clone())
+            .unwrap_or_else(|| format!("LINE_{lambda:.2}"));
+        if primary_ion.is_empty() {
+            primary_ion = t.label.clone().unwrap_or_else(|| id.clone());
+        }
+        resolved_ids.push(id);
+        let n_t = t.vel_kms.len().min(t.flux.len());
+        let raw_t_err = if t.flux_err.len() >= n_t {
+            t.flux_err[..n_t].to_vec()
+        } else {
+            vec![0.03; n_t]
+        };
+        let (vel_s, flux_s, err_s) = sort_spectrum_ascending(
+            t.vel_kms[..n_t].to_vec(),
+            t.flux[..n_t].to_vec(),
+            raw_t_err,
+        );
+        transitions.push(TransitionSpectrumInput {
+            lambda_rest_a: Some(lambda),
+            f_osc: Some(f_osc),
+            gamma_s: t.gamma_s.or(cat.map(|c| c.gamma_s)),
+            vel_kms: vel_s,
+            flux: flux_s,
+            flux_err: err_s,
+            ..t.clone()
+        });
+    }
+
     for lid in &req.line_ids {
+        if !req.transitions.is_empty() {
+            break;
+        }
         if let Some(entry) = lookup_line(lid) {
             if let Some(slice) = extract_transition_slice(
                 &wave_a,
@@ -1955,9 +2151,13 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         ));
     }
 
-    let primary_entry = lookup_line(&resolved_ids[0]).unwrap_or(&LINE_ID_CATALOG[7]);
-    let lambda_cm = primary_entry.lambda_rest_a * 1e-8;
-    let coeff_tau = SQRT_PI_E2_OVER_MEC * primary_entry.f_osc * lambda_cm;
+    // Seed column densities from the primary transition's own atomic data (both paths fill it).
+    let lambda_cm = transitions[0]
+        .lambda_rest_a
+        .unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a)
+        * 1e-8;
+    let coeff_tau =
+        SQRT_PI_E2_OVER_MEC * transitions[0].f_osc.unwrap_or(LINE_ID_CATALOG[7].f_osc) * lambda_cm;
 
     // Seed k = 1 at deepest smoothed optical depth peak of primary transition
     let p_vel = &transitions[0].vel_kms;
@@ -1989,7 +2189,8 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         let mut best_fit_k = fit_voigt_lm(&VoigtLmRequest {
             transitions: transitions.clone(),
             resolving_power: r_default,
-            lsf: None,
+            lsf: req.lsf,
+            redshift: Some(req.redshift),
             initial_components: current_guesses.clone(),
             max_iterations: Some(70),
             v_fit_min_kms: None,
@@ -2023,7 +2224,8 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
                     if let Ok(alt_fit) = fit_voigt_lm(&VoigtLmRequest {
                         transitions: transitions.clone(),
                         resolving_power: r_default,
-                        lsf: None,
+                        lsf: req.lsf,
+                        redshift: Some(req.redshift),
                         initial_components: split_guesses,
                         max_iterations: Some(70),
                         v_fit_min_kms: None,
@@ -2095,6 +2297,52 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         }
     }
 
+    // k = 0: no absorption, model F = 1 with no free parameters, so BIC(0) = chi2_0 on the same pixels.
+    let bic_null = req.null_test.then(|| {
+        fit_results[0]
+            .transitions
+            .iter()
+            .flat_map(|t| t.flux_obs.iter().zip(t.flux_err.iter()))
+            .map(|(&f, &e)| ((f - 1.0) / e).powi(2))
+            .sum::<f64>()
+    });
+    if let Some(b0) = bic_null.filter(|&b0| bic_points[0].bic - b0 > -delta_bic_thresh) {
+        let mut transitions = fit_results[0].transitions.clone();
+        for t in &mut transitions {
+            t.residuals_sigma = t
+                .flux_obs
+                .iter()
+                .zip(&t.flux_err)
+                .map(|(&f, &e)| (f - 1.0) / e)
+                .collect();
+            t.model_flux = vec![1.0; t.model_flux.len()];
+            t.component_fluxes.clear();
+        }
+        let n_pix = fit_results[0].n_data;
+        return Ok(AutoDeblendResult {
+            object_name: obj_default,
+            ion: primary_ion,
+            redshift: req.redshift,
+            line_ids: resolved_ids,
+            resolving_power: r_default,
+            optimal_n_comp: 0,
+            delta_bic_threshold: delta_bic_thresh,
+            n_pix,
+            chi2: b0,
+            chi2_red: b0 / n_pix.max(1) as f64,
+            bic: b0,
+            aic: b0,
+            log10_n_total: 0.0,
+            log10_n_total_err: 0.0,
+            converged: true,
+            bic_curve: bic_points,
+            bic_null,
+            components: Vec::new(),
+            transitions,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
     bic_points[optimal_idx].selected = true;
     let best = &fit_results[optimal_idx];
     let best_bic = &bic_points[optimal_idx];
@@ -2109,30 +2357,109 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
     });
 
     let primary_tr = &best.transitions[0];
-    let dv_primary = if primary_tr.vel_kms.len() >= 2 {
-        (primary_tr.vel_kms[primary_tr.vel_kms.len() - 1] - primary_tr.vel_kms[0]).abs()
-            / ((primary_tr.vel_kms.len() - 1) as f64)
+    let n_pv = primary_tr.vel_kms.len();
+    let dv_local: Vec<f64> = if n_pv >= 2 {
+        let steps: Vec<f64> = primary_tr
+            .vel_kms
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .collect();
+        let dv_med = if steps.is_empty() {
+            2.0
+        } else {
+            median_f64(&steps).max(0.05)
+        };
+        let max_half = 2.0 * dv_med;
+        (0..n_pv)
+            .map(|i| {
+                let left = if i > 0 {
+                    (primary_tr.vel_kms[i] - primary_tr.vel_kms[i - 1]).abs()
+                } else {
+                    (primary_tr.vel_kms[1] - primary_tr.vel_kms[0]).abs()
+                };
+                let right = if i + 1 < n_pv {
+                    (primary_tr.vel_kms[i + 1] - primary_tr.vel_kms[i]).abs()
+                } else {
+                    (primary_tr.vel_kms[n_pv - 1] - primary_tr.vel_kms[n_pv - 2]).abs()
+                };
+                let l_clamped = if left.is_finite() && left > 0.0 {
+                    left.min(max_half)
+                } else {
+                    dv_med
+                };
+                let r_clamped = if right.is_finite() && right > 0.0 {
+                    right.min(max_half)
+                } else {
+                    dv_med
+                };
+                0.5 * (l_clamped + r_clamped)
+            })
+            .collect()
     } else {
-        2.0
+        vec![2.0; n_pv]
     };
+    let ew_scale_ma = (primary_tr.lambda_rest_a / C_KMS) * 1000.0;
+    let chi2_err_scale = best.chi2_red.max(1.0).sqrt();
 
     let mut deblended_comps: Vec<DeblendedComponent> = Vec::with_capacity(comp_order.len());
     for (out_idx, &src_idx) in comp_order.iter().enumerate() {
         let c = &best.components[src_idx];
         let z_comp = req.redshift + (1.0 + req.redshift) * c.v_center_kms / C_KMS;
-        let ew_rest_ma = if let Some(c_flux) = primary_tr.component_fluxes.get(src_idx) {
-            let w_a: f64 = c_flux
-                .iter()
-                .map(|&f| (1.0 - f).max(0.0) * dv_primary)
-                .sum::<f64>()
-                * (primary_tr.lambda_rest_a / C_KMS);
-            w_a * 1000.0
+        let (ew_rest_ma, ew_rest_err_ma) = if let Some(c_flux) =
+            primary_tr.component_fluxes.get(src_idx)
+        {
+            let mut w_ma = 0.0_f64;
+            let mut ew_var_ma2 = 0.0_f64;
+            let mut n_win = 0usize;
+            let win_half_v = (2.5 * c.b_kms).max(10.0);
+            for (i, &f) in c_flux.iter().enumerate().take(n_pv) {
+                let depth = (1.0 - f).max(0.0);
+                let dv_i = dv_local[i];
+                w_ma += depth * dv_i * ew_scale_ma;
+                if depth > 0.01 || (primary_tr.vel_kms[i] - c.v_center_kms).abs() <= win_half_v {
+                    let e_i = primary_tr
+                        .flux_err
+                        .get(i)
+                        .copied()
+                        .filter(|e| e.is_finite() && *e > 0.0)
+                        .unwrap_or(0.03);
+                    let sig_pix_ma = e_i * dv_i * ew_scale_ma;
+                    ew_var_ma2 += sig_pix_ma * sig_pix_ma;
+                    n_win += 1;
+                }
+            }
+            let err_ma = if n_win > 0 {
+                (ew_var_ma2.sqrt() * chi2_err_scale).max(0.1)
+            } else {
+                0.5
+            };
+            (w_ma, err_ma)
         } else {
-            0.0
+            (0.0, 0.5)
         };
-        // Propagate column uncertainty linearly to rest EW uncertainty (exact in optically thin limit)
-        let frac_err = (c.log_n_err_dex * std::f64::consts::LN_10).clamp(0.01, 0.85);
-        let ew_rest_err_ma = (ew_rest_ma * frac_err).max(0.5);
+
+        // Flag component as saturated lower limit when all fitted transitions are optically
+        // thick (line-centre tau0 >= 5 or core flux < 0.05) and not in the damped wing regime.
+        let is_saturated = c.log10_n_cm2 < 19.0
+            && !best.transitions.is_empty()
+            && best.transitions.iter().all(|tr| {
+                let tau0 = (1.4975e-15 * 10_f64.powf(c.log10_n_cm2) * tr.f_osc * tr.lambda_rest_a)
+                    / c.b_kms.max(1e-3);
+                let min_core_f = tr
+                    .component_fluxes
+                    .get(src_idx)
+                    .map(|cf| {
+                        tr.vel_kms
+                            .iter()
+                            .zip(cf.iter())
+                            .filter(|(&v, _)| (v - c.v_center_kms).abs() <= c.b_kms.max(5.0))
+                            .map(|(_, &f)| f)
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .unwrap_or(f64::INFINITY);
+                tau0 >= 5.0 || min_core_f < 0.05
+            });
 
         deblended_comps.push(DeblendedComponent {
             index: out_idx + 1,
@@ -2145,6 +2472,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
             b_err_kms: c.b_err_kms,
             ew_rest_ma,
             ew_rest_err_ma,
+            is_saturated,
         });
     }
 
@@ -2165,6 +2493,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         log10_n_total_err: best.log10_n_total_err,
         converged: best.converged,
         bic_curve: bic_points,
+        bic_null,
         components: deblended_comps,
         transitions: best.transitions.clone(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2195,6 +2524,8 @@ pub struct BenchmarkSpectrum {
     pub title: String,
     pub instrument: String,
     pub resolving_power: f64,
+    /// Continuum S/N per resolution element (FWHM = c / `resolving_power`); pixels narrower
+    /// than the FWHM get the per-pixel S/N from `voigt::snr_per_pixel`.
     pub snr: f64,
     pub true_redshift: f64,
     pub wave_a: Vec<f64>,
@@ -2494,7 +2825,7 @@ pub fn parse_blind_spectrum_text(text: &str) -> Result<ParsedBlindSpectrum, Stri
     let mut wave = Vec::new();
     let mut flux = Vec::new();
     let mut err = Vec::new();
-    let mut has_err = true;
+    let mut any_missing_err = false;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -2527,12 +2858,12 @@ pub fn parse_blind_spectrum_text(text: &str) -> Result<ParsedBlindSpectrum, Stri
             if e.is_finite() && e > 0.0 {
                 err.push(e);
             } else {
-                has_err = false;
-                err.push(0.03);
+                any_missing_err = true;
+                err.push(f64::NAN);
             }
         } else {
-            has_err = false;
-            err.push(0.03);
+            any_missing_err = true;
+            err.push(f64::NAN);
         }
     }
 
@@ -2550,9 +2881,13 @@ pub fn parse_blind_spectrum_text(text: &str) -> Result<ParsedBlindSpectrum, Stri
     let flux_s: Vec<f64> = order.iter().map(|&i| flux[i]).collect();
     let mut err_s: Vec<f64> = order.iter().map(|&i| err[i]).collect();
 
-    if !has_err {
+    if any_missing_err {
         let sigma = estimate_der_sigma(&flux_s);
-        err_s.fill(sigma);
+        for e in &mut err_s {
+            if !e.is_finite() || *e <= 0.0 {
+                *e = sigma;
+            }
+        }
     }
 
     Ok((wave_s, flux_s, err_s))
@@ -2645,11 +2980,16 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
     let (source_id, object_name, instrument, r_opt, wave_a, flux_raw, flux_err) =
         if !req.wave_a.is_empty() && !req.flux_raw.is_empty() {
             let n = req.wave_a.len().min(req.flux_raw.len());
-            let err = if req.flux_err.len() >= n {
+            let raw_err = if req.flux_err.len() >= n {
                 req.flux_err[..n].to_vec()
             } else {
                 vec![estimate_der_sigma(&req.flux_raw[..n]); n]
             };
+            let (ws, fs, es) = sort_spectrum_ascending(
+                req.wave_a[..n].to_vec(),
+                req.flux_raw[..n].to_vec(),
+                raw_err,
+            );
             (
                 req.preset
                     .clone()
@@ -2659,9 +2999,9 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
                     .unwrap_or_else(|| "Custom 1D Spectrum".to_string()),
                 "User Spectrum".to_string(),
                 req.resolving_power.or(Some(25_000.0)),
-                req.wave_a[..n].to_vec(),
-                req.flux_raw[..n].to_vec(),
-                err,
+                ws,
+                fs,
+                es,
             )
         } else if let Some(txt) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let (w, f, e) = parse_blind_spectrum_text(txt)?;
@@ -2718,6 +3058,9 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
                 max_components: req.max_components,
                 delta_bic_threshold: req.delta_bic_threshold,
                 object_name: Some(object_name.clone()),
+                transitions: Vec::new(),
+                lsf: None,
+                null_test: true,
             })
             .ok()
         } else {
@@ -2755,6 +3098,59 @@ pub struct FinderExportPayload {
     pub deblend: Option<AutoDeblendResult>,
 }
 
+/// Escape a CSV cell per RFC-4180 (quoting values containing `,`, `"`, `\r`, or `\n`).
+fn escape_csv_cell(raw: &str) -> String {
+    if raw.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Strip CR/LF from text interpolated into single-line `#` CSV comment headers.
+fn sanitize_csv_comment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect()
+}
+
+/// Format a finite float with fixed precision for CSV, returning empty string for NaN/Inf.
+fn fmt_csv_f64(val: f64, decimals: usize) -> String {
+    if val.is_finite() {
+        format!("{val:.decimals$}")
+    } else {
+        String::new()
+    }
+}
+
+/// Format a finite float for LaTeX, returning `\nodata` if non-finite.
+fn fmt_latex_f64(val: f64, decimals: usize) -> String {
+    if val.is_finite() {
+        format!("{val:.decimals$}")
+    } else {
+        "\\nodata".to_string()
+    }
+}
+
+/// Format a signed `val ± err` pair in LaTeX math mode, returning `\nodata` if non-finite.
+fn fmt_latex_pm(val: f64, err: f64, decimals: usize, signed: bool) -> String {
+    if val.is_finite() && err.is_finite() {
+        if signed {
+            format!("${val:+.decimals$} \\pm {err:.decimals$}$")
+        } else {
+            format!("${val:.decimals$} \\pm {err:.decimals$}$")
+        }
+    } else if val.is_finite() {
+        if signed {
+            format!("${val:+.decimals$}$")
+        } else {
+            format!("${val:.decimals$}$")
+        }
+    } else {
+        "\\nodata".to_string()
+    }
+}
+
 /// Format fitted Voigt components (and/or blind-identified systems) as a publication CSV line list.
 pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
     let mut out = String::with_capacity(2048);
@@ -2765,11 +3161,11 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
     let _ = writeln!(
         out,
         "# Target: {} | Instrument: {}",
-        payload.object_name,
+        sanitize_csv_comment(&payload.object_name),
         if payload.instrument.is_empty() {
-            "QSO Spectrum"
+            "QSO Spectrum".to_string()
         } else {
-            payload.instrument.as_str()
+            sanitize_csv_comment(&payload.instrument)
         }
     );
     let _ = writeln!(
@@ -2778,24 +3174,25 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
     );
 
     if let Some(ref deb) = payload.deblend {
+        let ion_csv = escape_csv_cell(&deb.ion);
         for c in &deb.components {
             let _ = writeln!(
                 out,
-                "{:.6},{},{},{:.6},{:.2},{:.2},{:.3},{:.3},{:.2},{:.2},{:.1},{:.1},{:.3},{:.2}",
-                deb.redshift,
-                deb.ion,
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                fmt_csv_f64(deb.redshift, 6),
+                ion_csv,
                 c.index,
-                c.z_comp,
-                c.v_center_kms,
-                c.v_err_kms,
-                c.log10_n_cm2,
-                c.log_n_err_dex,
-                c.b_kms,
-                c.b_err_kms,
-                c.ew_rest_ma,
-                c.ew_rest_err_ma,
-                deb.chi2_red,
-                deb.bic
+                fmt_csv_f64(c.z_comp, 6),
+                fmt_csv_f64(c.v_center_kms, 2),
+                fmt_csv_f64(c.v_err_kms, 2),
+                fmt_csv_f64(c.log10_n_cm2, 3),
+                fmt_csv_f64(c.log_n_err_dex, 3),
+                fmt_csv_f64(c.b_kms, 2),
+                fmt_csv_f64(c.b_err_kms, 2),
+                fmt_csv_f64(c.ew_rest_ma, 1),
+                fmt_csv_f64(c.ew_rest_err_ma, 1),
+                fmt_csv_f64(deb.chi2_red, 3),
+                fmt_csv_f64(deb.bic, 2)
             );
         }
     } else {
@@ -2803,14 +3200,14 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
             for (idx, ml) in sys.matched_lines.iter().enumerate() {
                 let _ = writeln!(
                     out,
-                    "{:.6},{},{},{:.6},{:.2},0.00,0.000,0.000,0.00,0.00,{:.1},{:.1},0.000,0.00",
-                    sys.z_abs,
-                    ml.ion,
+                    "{},{},{},{},{},0.00,0.000,0.000,0.00,0.00,{},{},0.000,0.00",
+                    fmt_csv_f64(sys.z_abs, 6),
+                    escape_csv_cell(&ml.ion),
                     idx + 1,
-                    sys.z_abs,
-                    ml.delta_v_kms,
-                    ml.ew_rest_ma,
-                    ml.ew_rest_err_ma
+                    fmt_csv_f64(sys.z_abs, 6),
+                    fmt_csv_f64(ml.delta_v_kms, 2),
+                    fmt_csv_f64(ml.ew_rest_ma, 1),
+                    fmt_csv_f64(ml.ew_rest_err_ma, 1)
                 );
             }
         }
@@ -2821,7 +3218,7 @@ pub fn format_blind_finder_csv(payload: &FinderExportPayload) -> String {
 /// Format fitted Voigt components as an AAS/ApJ `deluxetable*` LaTeX table ready for manuscript inclusion.
 pub fn format_blind_finder_apj_latex(payload: &FinderExportPayload) -> String {
     let mut out = String::with_capacity(2048);
-    let safe_obj = payload.object_name.replace('_', "\\_").replace('&', "\\&");
+    let safe_obj = crate::text_util::escape_latex(&payload.object_name);
     let _ = writeln!(out, "\\begin{{deluxetable*}}{{llcccccc}}");
     let _ = writeln!(out, "\\tabletypesize{{\\footnotesize}}");
     let _ = writeln!(
@@ -2841,48 +3238,50 @@ pub fn format_blind_finder_apj_latex(payload: &FinderExportPayload) -> String {
     let _ = writeln!(out, "\\startdata");
 
     if let Some(ref deb) = payload.deblend {
+        let safe_ion = crate::text_util::escape_latex(&deb.ion);
+        let chi2_s = fmt_latex_f64(deb.chi2_red, 2);
+        let bic_s = fmt_latex_f64(deb.bic, 1);
         for c in &deb.components {
             let _ = writeln!(
                 out,
-                "  {:.5} & {} (c{}) & ${:+.1} \\pm {:.1}$ & ${:.2} \\pm {:.2}$ & ${:.1} \\pm {:.1}$ & ${:.1} \\pm {:.1}$ & {:.2} & {:.1} \\\\",
-                c.z_comp,
-                deb.ion,
+                "  {} & {} (c{}) & {} & {} & {} & {} & {} & {} \\\\",
+                fmt_latex_f64(c.z_comp, 5),
+                safe_ion,
                 c.index,
-                c.v_center_kms,
-                c.v_err_kms,
-                c.log10_n_cm2,
-                c.log_n_err_dex,
-                c.b_kms,
-                c.b_err_kms,
-                c.ew_rest_ma,
-                c.ew_rest_err_ma,
-                deb.chi2_red,
-                deb.bic
+                fmt_latex_pm(c.v_center_kms, c.v_err_kms, 1, true),
+                fmt_latex_pm(c.log10_n_cm2, c.log_n_err_dex, 2, false),
+                fmt_latex_pm(c.b_kms, c.b_err_kms, 1, false),
+                fmt_latex_pm(c.ew_rest_ma, c.ew_rest_err_ma, 1, false),
+                chi2_s,
+                bic_s
             );
         }
         let _ = writeln!(out, "\\hline");
         let _ = writeln!(
             out,
-            "  {:.5} & {} Total ($N_{{\\rm comp}}={}$) & \\nodata & ${:.2} \\pm {:.2}$ & \\nodata & \\nodata & {:.2} & {:.1} \\\\",
-            deb.redshift,
-            deb.ion,
+            "  {} & {} Total ($N_{{\\rm comp}}={}$) & \\nodata & {} & \\nodata & \\nodata & {} & {} \\\\",
+            fmt_latex_f64(deb.redshift, 5),
+            safe_ion,
             deb.optimal_n_comp,
-            deb.log10_n_total,
-            deb.log10_n_total_err,
-            deb.chi2_red,
-            deb.bic
+            fmt_latex_pm(deb.log10_n_total, deb.log10_n_total_err, 2, false),
+            chi2_s,
+            bic_s
         );
     } else {
         for sys in &payload.systems {
             for ml in &sys.matched_lines {
+                let dv_s = if ml.delta_v_kms.is_finite() {
+                    format!("${:+.1}$", ml.delta_v_kms)
+                } else {
+                    "\\nodata".to_string()
+                };
                 let _ = writeln!(
                     out,
-                    "  {:.5} & {} & ${:+.1}$ & \\nodata & \\nodata & ${:.1} \\pm {:.1}$ & \\nodata & \\nodata \\\\",
-                    sys.z_abs,
-                    ml.label,
-                    ml.delta_v_kms,
-                    ml.ew_rest_ma,
-                    ml.ew_rest_err_ma
+                    "  {} & {} & {} & \\nodata & \\nodata & {} & \\nodata & \\nodata \\\\",
+                    fmt_latex_f64(sys.z_abs, 5),
+                    crate::text_util::escape_latex(&ml.label),
+                    dv_s,
+                    fmt_latex_pm(ml.ew_rest_ma, ml.ew_rest_err_ma, 1, false)
                 );
             }
         }
@@ -2934,6 +3333,7 @@ pub fn synthesize_active_sightline_spectrum(
         b_turb_kms: 12.0,
         resolving_power: Some(r),
         lsf: None,
+        redshift: z,
         resolving_power_euv: None,
         resolving_power_xray: None,
         snr: None,
@@ -3008,7 +3408,9 @@ pub fn synthesize_active_sightline_spectrum(
         flux_norm = convolve_lsf(&flux_norm, dv, r);
     }
 
-    let (noisy_norm, err_norm) = apply_photon_noise(&flux_norm, snr, 5409);
+    // `snr` is per resolution element (FWHM = c/R), as in `SynthesisConfig::snr`.
+    let snr_pix = crate::voigt::snr_per_pixel(snr, C_KMS * d_ln, Some(r));
+    let (noisy_norm, err_norm) = apply_photon_noise(&flux_norm, snr_pix, 5409);
     let flux_raw: Vec<f64> = noisy_norm
         .iter()
         .zip(true_continuum.iter())
@@ -3733,5 +4135,621 @@ mod tests {
             top.z_abs
         );
         assert!(top.score.is_finite() && top.score > 50.0);
+    }
+
+    #[test]
+    fn active_sightline_snr_is_per_resolution_element() {
+        // R = 5000: FWHM 60 km/s is wider than the ~23.5 km/s log pixel, so the per-pixel
+        // S/N must be lower than the requested per-resel S/N by sqrt(dv / FWHM).
+        let snap = crate::snapshot::GasSnapshot::generate_synthetic_cgm(2048, 7);
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        let (snr, r) = (20.0, 5000.0);
+        let b = synthesize_active_sightline_spectrum(&snap, &idx, 0.25, snr, r);
+        let dv = C_KMS * (b.wave_a[1] / b.wave_a[0]).ln();
+        let fwhm = C_KMS / r;
+        assert!(dv < fwhm);
+        let snr_pix = snr * (dv / fwhm).sqrt();
+        let rel_err: Vec<f64> = b.flux_err.iter().zip(&b.true_continuum).map(|(e, c)| e / c).collect();
+        // sigma(F) peaks on the continuum (F = 1), where it is exactly 1 / snr_pix.
+        let sigma_cont = rel_err.iter().copied().fold(0.0_f64, f64::max);
+        assert!((sigma_cont * snr_pix - 1.0).abs() < 1e-9, "sigma_cont {sigma_cont}");
+        // Realised scatter on continuum pixels gives the requested per-resel S/N.
+        let resid: Vec<f64> = (0..b.wave_a.len())
+            .filter(|&k| (rel_err[k] - sigma_cont).abs() < 1e-12 * sigma_cont)
+            .map(|k| b.flux_raw[k] / b.true_continuum[k] - 1.0)
+            .collect();
+        assert!(resid.len() > 1000, "only {} continuum pixels", resid.len());
+        let rms = (resid.iter().map(|x| x * x).sum::<f64>() / resid.len() as f64).sqrt();
+        let snr_resel = (fwhm / dv).sqrt() / rms;
+        assert!((snr_resel / snr - 1.0).abs() < 0.08, "realised S/N per resel {snr_resel}");
+    }
+
+    #[test]
+    fn test_auto_deblend_null_test_defaults_true_and_rejects_pure_noise() {
+        // Deserializing without null_test must default null_test to true
+        let req: AutoDeblendRequest = serde_json::from_str(
+            r#"{"redshift":0.25,"line_ids":["CIV_1548","CIV_1551"]}"#,
+        )
+        .expect("deserialize AutoDeblendRequest");
+        assert!(
+            req.null_test,
+            "AutoDeblendRequest::null_test must default to true"
+        );
+
+        // Pure Gaussian noise with auto_deblend_voigt must select k = 0 across multiple seeds
+        for seed in [20260401_u64, 20260403, 20260405, 20260407, 20260409] {
+            let (wave_a, flux_raw, flux_err) =
+                synthesize_flat_noise_spectrum(1900.0, 1980.0, 1200, 25.0, seed);
+            let deb = auto_deblend_voigt(&AutoDeblendRequest {
+                wave_a,
+                flux_norm: flux_raw,
+                flux_norm_err: flux_err,
+                preset: None,
+                redshift: 0.25,
+                line_ids: vec!["CIV_1548".into(), "CIV_1551".into()],
+                resolving_power: Some(25_000.0),
+                v_window_kms: 220.0,
+                max_components: 4,
+                delta_bic_threshold: DEFAULT_DELTA_BIC_THRESHOLD,
+                object_name: Some("Pure Noise".into()),
+                transitions: Vec::new(),
+                lsf: None,
+                null_test: true,
+            })
+            .expect("auto_deblend_voigt on noise should succeed");
+            assert_eq!(deb.optimal_n_comp, 0, "seed {seed} should select null model");
+            assert!(deb.components.is_empty());
+            assert!(deb.bic_null.is_some());
+        }
+
+        // run_blind_finder on pure Gaussian noise at sigma_thresh=3.5 must not fit >=1 component
+        let (w_full, f_full, e_full) =
+            synthesize_flat_noise_spectrum(1250.0, 1650.0, 2000, 25.0, 20260402);
+        let bf = run_blind_finder(&BlindFindRequest {
+            preset: None,
+            wave_a: w_full,
+            flux_raw: f_full,
+            flux_err: e_full,
+            sigma_thresh: 3.5,
+            auto_deblend_top: true,
+            ..BlindFindRequest::default()
+        })
+        .expect("run_blind_finder on noise");
+        if let Some(top_deb) = bf.top_deblend.as_ref() {
+            assert_eq!(
+                top_deb.optimal_n_comp, 0,
+                "Expected null model (0 comp) on pure Gaussian noise, got {} components",
+                top_deb.optimal_n_comp
+            );
+            assert!(top_deb.components.is_empty());
+            assert!(top_deb.bic_null.is_some());
+        }
+    }
+
+    #[test]
+    fn test_saturated_mgii_1to1_doublet_consistent_and_damped_hi_exempt() {
+        let z_mg = 0.5000_f64;
+        let mg2796 = lookup_line("MgII_2796").unwrap();
+        let mg2803 = lookup_line("MgII_2803").unwrap();
+        let lam_b = mg2796.lambda_rest_a * (1.0 + z_mg);
+        let lam_r = mg2803.lambda_rest_a * (1.0 + z_mg);
+        // Noisy saturated 1:1 Mg II doublet with W_2796=1.20 A, W_2803=1.25 A (ratio=0.96, err=0.02 A)
+        let make_det = |idx: usize, lam: f64, ew: f64, err: f64, sig: f64, f_min: f64| {
+            DetectedLine {
+                index: idx,
+                lambda_obs_a: lam,
+                lambda_err_a: 0.02,
+                lambda_min_a: lam - 0.8,
+                lambda_max_a: lam + 0.8,
+                pix_start: idx * 50,
+                pix_end: idx * 50 + 25,
+                significance_sigma: sig,
+                best_scale_kms: 25.0,
+                ew_obs_a: ew,
+                ew_obs_err_a: err,
+                fwhm_a: 0.6,
+                fwhm_kms: 50.0,
+                v_min_kms: -60.0,
+                v_max_kms: 60.0,
+                flux_min: f_min,
+                peak_tau_a: -(f_min.clamp(0.005, 1.0)).ln(),
+            }
+        };
+        let mg_dets = vec![
+            make_det(0, lam_b, 1.20, 0.02, 25.0, 0.01),
+            make_det(1, lam_r, 1.25, 0.02, 25.0, 0.01),
+        ];
+        let mg_sys = identify_doublet_systems(&mg_dets, 60.0);
+        assert!(!mg_sys.is_empty(), "Expected saturated Mg II system");
+        let chk = mg_sys[0]
+            .doublet_checks
+            .iter()
+            .find(|c| c.ion == "Mg II")
+            .expect("Expected Mg II doublet check");
+        assert!(
+            chk.ratio_consistent,
+            "Saturated 1:1 Mg II (ratio={:.3}) must be consistent",
+            chk.ew_ratio
+        );
+        assert_eq!(chk.regime_label, "Saturated (1:1)");
+
+        // Damped H I Lyα/Lyβ at z = 0.30 (log N = 19.5 -> W_r(Lyα) ~ 4.1 A, W_r(Lyβ) ~ 0.30 A, ratio ~ 13.7)
+        let z_hi = 0.3000_f64;
+        let lya = lookup_line("HI_1216").unwrap();
+        let lyb = lookup_line("HI_1026").unwrap();
+        let hi_dets = vec![
+            make_det(0, lyb.lambda_rest_a * (1.0 + z_hi), 0.30 * (1.0 + z_hi), 0.015, 18.0, 0.02),
+            make_det(1, lya.lambda_rest_a * (1.0 + z_hi), 4.10 * (1.0 + z_hi), 0.05, 45.0, 0.005),
+        ];
+        let hi_sys = identify_doublet_systems(&hi_dets, 60.0);
+        assert!(!hi_sys.is_empty(), "Expected damped H I Lyα/Lyβ system");
+        let hi_chk = hi_sys[0]
+            .doublet_checks
+            .iter()
+            .find(|c| c.doublet_name == "H I Lyβ/Lyα")
+            .expect("Expected H I Lyβ/Lyα doublet check");
+        assert!(
+            hi_chk.ratio_consistent,
+            "Damped H I Lyα/Lyβ (ratio={:.2}) must be consistent",
+            hi_chk.ew_ratio
+        );
+        assert_eq!(hi_chk.regime_label, "Damped H I (Lyα wings)");
+    }
+
+    #[test]
+    fn test_component_ew_gapped_invariance_and_saturated_photometric_error() {
+        // (1) Drop 20 masked pixels in the continuum wing and verify component EW stays within 2%
+        let z = 0.50_f64;
+        let n = 1200usize;
+        let w_min = 2300.0_f64;
+        let w_max = 2350.0_f64;
+        let wave_a: Vec<f64> = (0..n)
+            .map(|i| w_min + (w_max - w_min) * (i as f64) / ((n - 1) as f64))
+            .collect();
+        let mut flux_norm = vec![1.0_f64; n];
+        let comps = [(0.0, 13.7, 16.0)];
+        inject_line_components(&wave_a, &mut flux_norm, "CIV_1548", z, &comps, Some(30_000.0));
+        inject_line_components(&wave_a, &mut flux_norm, "CIV_1551", z, &comps, Some(30_000.0));
+        let flux_err = vec![0.02; n];
+
+        let deb_full = auto_deblend_voigt(&AutoDeblendRequest {
+            wave_a: wave_a.clone(),
+            flux_norm: flux_norm.clone(),
+            flux_norm_err: flux_err.clone(),
+            preset: None,
+            redshift: z,
+            line_ids: vec!["CIV_1548".into(), "CIV_1551".into()],
+            resolving_power: Some(30_000.0),
+            v_window_kms: 240.0,
+            max_components: 2,
+            delta_bic_threshold: DEFAULT_DELTA_BIC_THRESHOLD,
+            object_name: Some("Full".into()),
+            transitions: Vec::new(),
+            lsf: None,
+            null_test: true,
+        })
+        .expect("full deblend");
+        assert_eq!(deb_full.optimal_n_comp, 1);
+
+        // Mask 20 contiguous pixels in the red continuum wing (+120..+200 km/s) of CIV_1548
+        let lam_1548 = lookup_line("CIV_1548").unwrap().lambda_rest_a * (1.0 + z);
+        let mut flux_gapped = flux_norm.clone();
+        let mut masked = 0usize;
+        for (i, &w) in wave_a.iter().enumerate() {
+            let v = C_KMS * (w - lam_1548) / lam_1548;
+            if v >= 120.0 && masked < 20 {
+                flux_gapped[i] = f64::NAN;
+                masked += 1;
+            }
+        }
+        assert_eq!(masked, 20);
+        let deb_gapped = auto_deblend_voigt(&AutoDeblendRequest {
+            wave_a,
+            flux_norm: flux_gapped,
+            flux_norm_err: flux_err,
+            preset: None,
+            redshift: z,
+            line_ids: vec!["CIV_1548".into(), "CIV_1551".into()],
+            resolving_power: Some(30_000.0),
+            v_window_kms: 240.0,
+            max_components: 2,
+            delta_bic_threshold: DEFAULT_DELTA_BIC_THRESHOLD,
+            object_name: Some("Gapped".into()),
+            transitions: Vec::new(),
+            lsf: None,
+            null_test: true,
+        })
+        .expect("gapped deblend");
+        assert_eq!(deb_gapped.optimal_n_comp, 1);
+        let ew_full = deb_full.components[0].ew_rest_ma;
+        let ew_gap = deb_gapped.components[0].ew_rest_ma;
+        let rel_diff = (ew_gap - ew_full).abs() / ew_full.max(1e-6);
+        assert!(
+            rel_diff < 0.02,
+            "Expected gapped EW ({ew_gap:.2} mA) within 2% of full EW ({ew_full:.2} mA), diff = {:.2}%",
+            rel_diff * 100.0
+        );
+
+        // (2) Saturated Mg II component (log N = 15.5, b = 8, S/N = 25): EW error < 10% of EW & is_saturated = true
+        let z_mg = 0.50_f64;
+        let w_mg_min = 4175.0_f64;
+        let w_mg_max = 4225.0_f64;
+        let n_mg = 1600usize;
+        let wave_mg: Vec<f64> = (0..n_mg)
+            .map(|i| w_mg_min + (w_mg_max - w_mg_min) * (i as f64) / ((n_mg - 1) as f64))
+            .collect();
+        let mut flux_mg = vec![1.0_f64; n_mg];
+        let sat_comps = [(0.0, 15.5, 8.0)];
+        inject_line_components(&wave_mg, &mut flux_mg, "MgII_2796", z_mg, &sat_comps, Some(45_000.0));
+        inject_line_components(&wave_mg, &mut flux_mg, "MgII_2803", z_mg, &sat_comps, Some(45_000.0));
+        let mut rng = SplitMix64::new(777123);
+        let sig_pix = 1.0 / 25.0;
+        let err_mg = vec![sig_pix; n_mg];
+        for f in &mut flux_mg {
+            *f += rng.next_gaussian() * sig_pix;
+        }
+        let deb_sat = auto_deblend_voigt(&AutoDeblendRequest {
+            wave_a: wave_mg,
+            flux_norm: flux_mg,
+            flux_norm_err: err_mg,
+            preset: None,
+            redshift: z_mg,
+            line_ids: vec!["MgII_2796".into(), "MgII_2803".into()],
+            resolving_power: Some(45_000.0),
+            v_window_kms: 200.0,
+            max_components: 2,
+            delta_bic_threshold: DEFAULT_DELTA_BIC_THRESHOLD,
+            object_name: Some("Saturated Mg II".into()),
+            transitions: Vec::new(),
+            lsf: None,
+            null_test: true,
+        })
+        .expect("saturated Mg II deblend");
+        assert!(deb_sat.optimal_n_comp >= 1);
+        let c0 = &deb_sat.components[0];
+        assert!(
+            c0.ew_rest_err_ma < 0.10 * c0.ew_rest_ma,
+            "Expected saturated EW error < 10% of EW, got {:.2} +/- {:.2} mA",
+            c0.ew_rest_ma,
+            c0.ew_rest_err_ma
+        );
+        assert!(
+            c0.is_saturated,
+            "Expected saturated Mg II component to set is_saturated = true"
+        );
+    }
+
+    #[test]
+    fn test_input_and_continuum_edge_cases_nan_descending_errors_max_iter() {
+        // (1) NaN pixel in detect_absorption_lines must produce finite fields
+        let z = 0.30_f64;
+        let n = 1200usize;
+        let wave_a: Vec<f64> = (0..n).map(|i| 1980.0 + 0.05 * (i as f64)).collect();
+        let mut flux_norm = vec![1.0_f64; n];
+        let comps = [(0.0, 14.0, 18.0)];
+        inject_line_components(&wave_a, &mut flux_norm, "CIV_1548", z, &comps, Some(25_000.0));
+        inject_line_components(&wave_a, &mut flux_norm, "CIV_1551", z, &comps, Some(25_000.0));
+        let flux_err = vec![0.025; n];
+        let mut flux_nan = flux_norm.clone();
+        // Inject one NaN in continuum and one NaN near the absorption core
+        let lam_1548 = lookup_line("CIV_1548").unwrap().lambda_rest_a * (1.0 + z);
+        let core_idx = wave_a.partition_point(|&w| w < lam_1548);
+        flux_nan[100] = f64::NAN;
+        flux_nan[core_idx] = f64::NAN;
+        let mf = detect_absorption_lines(
+            &wave_a,
+            &flux_nan,
+            &flux_err,
+            DEFAULT_SIGMA_THRESH,
+            DEFAULT_FILTER_SCALES_KMS,
+        );
+        assert!(mf.detections.len() >= 2, "Expected >=2 detections with NaN pixel");
+        for d in &mf.detections {
+            assert!(d.lambda_obs_a.is_finite());
+            assert!(d.lambda_err_a.is_finite());
+            assert!(d.ew_obs_a.is_finite() && d.ew_obs_a > 0.0);
+            assert!(d.ew_obs_err_a.is_finite() && d.ew_obs_err_a > 0.0);
+            assert!(d.significance_sigma.is_finite());
+            assert!(d.flux_min.is_finite());
+            assert!(d.fwhm_kms.is_finite());
+            assert!(d.v_min_kms.is_finite() && d.v_max_kms.is_finite());
+        }
+
+        // (2) Descending wave_a in run_blind_finder must match ascending identically
+        let res_asc = run_blind_finder(&BlindFindRequest {
+            preset: None,
+            wave_a: wave_a.clone(),
+            flux_raw: flux_norm.clone(),
+            flux_err: flux_err.clone(),
+            resolving_power: Some(25_000.0),
+            ..BlindFindRequest::default()
+        })
+        .expect("ascending blind find");
+        let mut w_desc = wave_a.clone();
+        let mut f_desc = flux_norm.clone();
+        let mut e_desc = flux_err.clone();
+        w_desc.reverse();
+        f_desc.reverse();
+        e_desc.reverse();
+        let res_desc = run_blind_finder(&BlindFindRequest {
+            preset: None,
+            wave_a: w_desc,
+            flux_raw: f_desc,
+            flux_err: e_desc,
+            resolving_power: Some(25_000.0),
+            ..BlindFindRequest::default()
+        })
+        .expect("descending blind find");
+        assert_eq!(res_asc.systems.len(), res_desc.systems.len());
+        assert!(!res_desc.systems.is_empty());
+        assert!(
+            (res_asc.systems[0].z_abs - res_desc.systems[0].z_abs).abs() < 1e-6,
+            "Descending z_abs {} != ascending {}",
+            res_desc.systems[0].z_abs,
+            res_asc.systems[0].z_abs
+        );
+        assert_eq!(
+            res_asc.top_deblend.as_ref().map(|d| d.optimal_n_comp),
+            res_desc.top_deblend.as_ref().map(|d| d.optimal_n_comp)
+        );
+
+        // (3) parse_blind_spectrum_text with one err=0 row preserves valid per-pixel errors
+        let mut text = String::new();
+        for i in 0..32 {
+            let w = 1300.0 + i as f64;
+            let f = 1.0 + 0.02 * ((i % 3) as f64 - 1.0);
+            let e = if i == 10 { 0.0 } else { 0.01 + 0.001 * (i as f64) };
+            let _ = writeln!(text, "{w:.2} {f:.4} {e:.4}");
+        }
+        let (_pw, _pf, pe) = parse_blind_spectrum_text(&text).expect("parse 3-col spectrum");
+        assert_eq!(pe.len(), 32);
+        assert!(pe[10].is_finite() && pe[10] > 0.0);
+        for (i, &ei) in pe.iter().enumerate() {
+            if i != 10 {
+                let expected = 0.01 + 0.001 * (i as f64);
+                assert!(
+                    (ei - expected).abs() < 1e-9,
+                    "Row {i} error was overwritten: got {ei}, expected {expected}"
+                );
+            }
+        }
+
+        // (4) estimate_continuum with max_iter=1 refits continuum to the swapped kept_mask
+        let cfg1 = ContinuumConfig {
+            poly_order: 2,
+            max_iter: 1,
+            ..ContinuumConfig::default()
+        };
+        let cont1 = estimate_continuum(&wave_a, &flux_norm, &flux_err, &cfg1)
+            .expect("max_iter=1 continuum fit");
+        // Verify continuum_s matches the kept pixels (all kept pixels have flux ~ 1.0, so continuum ~ 1.0)
+        let max_dev_kept = cont1
+            .kept_mask
+            .iter()
+            .enumerate()
+            .filter(|(_, &k)| k)
+            .map(|(i, _)| (cont1.continuum[i] - 1.0).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_dev_kept < 0.01,
+            "Expected refit continuum on kept_mask to sit near 1.0 (not pulled down by clipped lines), max_dev = {max_dev_kept:.4}"
+        );
+    }
+
+    #[test]
+    fn test_blind_finder_completeness_and_multiseed_4sigma_fp_benchmark() {
+        // Part A: Injected-line end-to-end recovery/completeness across weak, moderate, saturated,
+        // damped H I, multi-system, and low-S/N regimes.
+        struct Case {
+            name: &'static str,
+            w_min: f64,
+            w_max: f64,
+            n_pix: usize,
+            snr: f64,
+            r_pow: f64,
+            seed: u64,
+            injections: &'static [(&'static str, f64, f64, f64)], // (line_id, z, logN, b)
+            expected_zs: &'static [f64],
+        }
+        let cases = [
+            Case {
+                name: "weak_civ_snr15",
+                w_min: 2050.0,
+                w_max: 2150.0,
+                n_pix: 2400,
+                snr: 15.0,
+                r_pow: 25_000.0,
+                seed: 1001,
+                injections: &[
+                    ("CIV_1548", 0.35, 13.5, 16.0),
+                    ("CIV_1551", 0.35, 13.5, 16.0),
+                ],
+                expected_zs: &[0.35],
+            },
+            Case {
+                name: "moderate_mgii_snr20",
+                w_min: 4300.0,
+                w_max: 4400.0,
+                n_pix: 2400,
+                snr: 20.0,
+                r_pow: 35_000.0,
+                seed: 1002,
+                injections: &[
+                    ("MgII_2796", 0.55, 13.1, 14.0),
+                    ("MgII_2803", 0.55, 13.1, 14.0),
+                ],
+                expected_zs: &[0.55],
+            },
+            Case {
+                name: "saturated_mgii_1to1_snr20",
+                w_min: 4440.0,
+                w_max: 4540.0,
+                n_pix: 2400,
+                snr: 20.0,
+                r_pow: 35_000.0,
+                seed: 1003,
+                injections: &[
+                    ("MgII_2796", 0.60, 15.0, 10.0),
+                    ("MgII_2803", 0.60, 15.0, 10.0),
+                ],
+                expected_zs: &[0.60],
+            },
+            Case {
+                name: "damped_hi_lya_lyb_snr20",
+                w_min: 1300.0,
+                w_max: 1620.0,
+                n_pix: 3600,
+                snr: 20.0,
+                r_pow: 20_000.0,
+                seed: 1004,
+                injections: &[
+                    ("HI_1026", 0.30, 19.5, 22.0),
+                    ("HI_1216", 0.30, 19.5, 22.0),
+                ],
+                expected_zs: &[0.30],
+            },
+            Case {
+                name: "multi_system_civ_plus_siiv_snr25",
+                w_min: 1900.0,
+                w_max: 2040.0,
+                n_pix: 3000,
+                snr: 25.0,
+                r_pow: 30_000.0,
+                seed: 1005,
+                injections: &[
+                    ("CIV_1548", 0.25, 13.9, 15.0),
+                    ("CIV_1551", 0.25, 13.9, 15.0),
+                    ("SiIV_1394", 0.42, 13.6, 15.0),
+                    ("SiIV_1403", 0.42, 13.6, 15.0),
+                ],
+                expected_zs: &[0.25, 0.42],
+            },
+            Case {
+                name: "low_snr10_civ",
+                w_min: 1980.0,
+                w_max: 2060.0,
+                n_pix: 2000,
+                snr: 10.0,
+                r_pow: 25_000.0,
+                seed: 1006,
+                injections: &[
+                    ("CIV_1548", 0.30, 14.1, 18.0),
+                    ("CIV_1551", 0.30, 14.1, 18.0),
+                ],
+                expected_zs: &[0.30],
+            },
+        ];
+
+        for case in &cases {
+            let wave_a: Vec<f64> = (0..case.n_pix)
+                .map(|i| {
+                    case.w_min
+                        + (case.w_max - case.w_min) * (i as f64) / ((case.n_pix - 1) as f64)
+                })
+                .collect();
+            let mut flux_norm = vec![1.0_f64; case.n_pix];
+            for &(lid, z, log_n, b) in case.injections {
+                inject_line_components(
+                    &wave_a,
+                    &mut flux_norm,
+                    lid,
+                    z,
+                    &[(0.0, log_n, b)],
+                    Some(case.r_pow),
+                );
+            }
+            let mut rng = SplitMix64::new(case.seed);
+            let sig = 1.0 / case.snr;
+            let flux_err = vec![sig; case.n_pix];
+            let flux_raw: Vec<f64> = flux_norm
+                .iter()
+                .map(|&f| f + rng.next_gaussian() * sig)
+                .collect();
+
+            let res = run_blind_finder(&BlindFindRequest {
+                preset: None,
+                wave_a,
+                flux_raw,
+                flux_err,
+                resolving_power: Some(case.r_pow),
+                sigma_thresh: DEFAULT_SIGMA_THRESH,
+                auto_deblend_top: true,
+                ..BlindFindRequest::default()
+            })
+            .unwrap_or_else(|e| panic!("Case {} failed: {e}", case.name));
+
+            for &z_exp in case.expected_zs {
+                let matched = res
+                    .systems
+                    .iter()
+                    .find(|s| (s.z_abs - z_exp).abs() < 1.5e-3);
+                assert!(
+                    matched.is_some(),
+                    "Case {}: failed to recover injected system at z={z_exp:.4}; got systems {:?}",
+                    case.name,
+                    res.systems
+                        .iter()
+                        .map(|s| (s.z_abs, s.primary_ion.as_str(), s.score))
+                        .collect::<Vec<_>>()
+                );
+                let sys = matched.unwrap();
+                assert!(
+                    sys.doublet_checks.iter().any(|c| c.ratio_consistent),
+                    "Case {}: expected at least one consistent doublet check at z={z_exp:.4}, got {:?}",
+                    case.name,
+                    sys.doublet_checks
+                );
+            }
+            let top_deb = res
+                .top_deblend
+                .as_ref()
+                .unwrap_or_else(|| panic!("Case {}: expected top_deblend", case.name));
+            assert!(
+                top_deb.optimal_n_comp >= 1,
+                "Case {}: expected >=1 Voigt component for real injected absorber",
+                case.name
+            );
+        }
+
+        // Part B: Multi-seed pure Gaussian noise false-positive bound at DEFAULT_SIGMA_THRESH (4.0 sigma)
+        let n_seeds = 12usize;
+        let mut total_line_fps = 0usize;
+        let mut total_sys_fps = 0usize;
+        let mut total_deblend_fps = 0usize;
+        for s in 0..n_seeds {
+            let (wave_a, flux_raw, flux_err) =
+                synthesize_flat_noise_spectrum(1250.0, 1650.0, 2000, 20.0, 40_000 + s as u64);
+            let res = run_blind_finder(&BlindFindRequest {
+                preset: None,
+                wave_a,
+                flux_raw,
+                flux_err,
+                sigma_thresh: DEFAULT_SIGMA_THRESH,
+                auto_deblend_top: true,
+                ..BlindFindRequest::default()
+            })
+            .expect("blind finder on pure noise");
+            total_line_fps += res.matched_filter.detections.len();
+            total_sys_fps += res.systems.len();
+            if res
+                .top_deblend
+                .as_ref()
+                .is_some_and(|d| d.optimal_n_comp > 0)
+            {
+                total_deblend_fps += 1;
+            }
+        }
+        assert!(
+            total_line_fps <= n_seeds,
+            "Excessive 4-sigma single-line false positives: {total_line_fps} across {n_seeds} spectra"
+        );
+        assert!(
+            total_sys_fps <= 1,
+            "Excessive 4-sigma doublet-system false positives: {total_sys_fps} across {n_seeds} spectra"
+        );
+        assert_eq!(
+            total_deblend_fps, 0,
+            "Expected 0 non-null Voigt deblend false positives across {n_seeds} pure-noise spectra at 4-sigma"
+        );
     }
 }

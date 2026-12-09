@@ -2391,7 +2391,7 @@ pub fn format_starforge_bibtex() -> String {
 
 @ARTICLE{Guszejnov2022,
   author = {{Guszejnov}, D{\'a}vid and {Grudi{\'c}}, Michael Y. and {Offner}, Stella S.~R. and {Faucher-Gigu{\`e}re}, Claude-Andr{\'e} and {Hopkins}, Philip F. and {Rosen}, Anna L.},
-  title = "{Effects of the environment and initial conditions on the star formation in turbulent, magnetized molecular clouds}",
+  title = "{Effects of the environment and feedback physics on the initial mass function of stars in the STARFORGE simulations}",
   journal = {\mnras},
   year = 2022,
   month = oct,

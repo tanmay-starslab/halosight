@@ -27,6 +27,14 @@ export function firstExplorerField(layer, fields) {
   return spec.fields.find(k => have.has(k)) || null;
 }
 
+// Gas layer toggle: off parks the viewer's current gas mix, on puts it back (the drawer slider or an Explorer layer may
+// have set it), so the toggle never overwrites a chosen mix with a fixed value. Returns the mix to set and the new park.
+export function gasLayerMix(on, current, parked) {
+  const cur = Number(current);
+  if (!on) return {gasMix: 0, parked: cur > 0 ? cur : parked};
+  return {gasMix: cur > 0 ? cur : parked, parked};
+}
+
 // Only halo-centred objects (CGM galaxies, ICM clusters) have a host halo (R200c, disk normal) and a central black
 // hole. IGM boxes are cosmic web; ISM objects are sub-galactic patches whose catalogue "r200c" is half the box.
 const HALO_SCALES = ["CGM", "ICM"];
@@ -39,9 +47,12 @@ export function isVelocityView(f) {
   return f.mode !== "emission" && VELOCITY_VIEWS.includes(f.species);
 }
 
+export const COLORBLIND_CMAP_REASON = "Colorblind-Safe Palette is on (Settings)";
+
 /**
  * @param {object} f live state: scale, hostR200cKpc, blackHole, mode ("integral"|"volume"|"emission"), species,
- *   projection ("persp"|"ortho"), starsOn, dustOn, rangeAuto, rangeSigmaClip, orbitOn, engineMode, splatPack
+ *   projection ("persp"|"ortho"), starsAvailable (manifest has stars; null while loading), starsOn, dustOn,
+ *   colorblindSafe, rangeAuto, rangeSigmaClip, orbitOn, engineMode, splatPack
  *   (true | false | null while unknown), compareUnitsMatch, backdrop, webgpuSupported, webgpuBricks, fields (keys with cubes)
  * @returns {Record<string, string|null>} control key -> reason it does not apply (shown as its tooltip), or null
  */
@@ -52,6 +63,8 @@ export function view3dControlRules(f) {
     halo: hasHostHalo(f) ? null : f.scale === "IGM" ? "No host halo in a cosmic-web box" : "No host halo in this box",
     smbh: HALO_SCALES.includes(f.scale) && f.blackHole ? null : "No black hole data for this object",
     fov: f.projection === "ortho" ? "Perspective only" : null,
+    colorblindSafe: f.colorblindSafe ? COLORBLIND_CMAP_REASON : null,
+    starsToggle: f.starsAvailable === false ? "No star particles in this object" : null,
     starDependents: f.starsOn ? null : "Turn on stars first",
     dustDependents: !f.starsOn ? "Turn on stars first" : !f.dustOn ? "Turn on dust first" : null,
     rangeSmooth: vel ? "Velocity views use a fixed window" : f.rangeAuto || f.rangeSigmaClip ? null : "Needs Auto or 3σ Clip",
@@ -67,7 +80,6 @@ export function view3dControlRules(f) {
     webgpu: !f.webgpuSupported ? "WebGPU unavailable on this GPU"
       : f.mode !== "integral" || vel ? "WebGPU renders integral scalar maps only"
       : f.projection === "ortho" ? "WebGPU needs the perspective camera"
-      : f.webgpuFrameRotated ? "WebGPU cannot draw the disk frame yet"
       : !f.webgpuBricks ? "Turn on adaptive LOD bricks first" : null,
   };
   for (const [layer, spec] of Object.entries(EXPLORER_LAYERS)) {

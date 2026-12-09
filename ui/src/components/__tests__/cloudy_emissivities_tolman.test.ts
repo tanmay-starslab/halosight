@@ -9,6 +9,7 @@ import {
   tolmanDimmingDex,
   type EmissionScaleConditions,
 } from '../SpectraPane';
+import { renderEmissionSbStripDom } from '../spectra/detectabilityRenderer';
 
 describe('CLOUDY emissivities (1+z)^-4 Tolman dimming client wiring (Issue #385)', () => {
   const baseCond: EmissionScaleConditions = {
@@ -107,5 +108,66 @@ describe('CLOUDY emissivities (1+z)^-4 Tolman dimming client wiring (Issue #385)
     assert.equal(ha0.detectable, true);
     assert.equal(ha1.detectable, false);
     assert.equal(ha3.detectable, false);
+  });
+
+  it('forwards cloudyModel in cache keys and URLs and parses uvb_warning / model_label', () => {
+    const key17 = getEmissionConditionsCacheKey({ ...baseCond, redshift: 0.5, model: 'c17-fg11' });
+    const key23 = getEmissionConditionsCacheKey({ ...baseCond, redshift: 0.5, model: 'c23-fg20' });
+    assert.notEqual(key17, key23);
+
+    const url23 = new URL(
+      buildCloudyEmissivitiesUrl({ ...baseCond, redshift: 0.5, model: 'c23-fg20' }),
+      'http://localhost',
+    );
+    assert.equal(url23.searchParams.get('model'), 'c23-fg20');
+    assert.equal(url23.searchParams.get('z'), '0.5');
+
+    const parsed = parseCloudyEmissivitiesPayload(
+      {
+        log_nh: -2.5,
+        log_t: 5.2,
+        log_z_sun: -0.5,
+        path_kpc: 20,
+        redshift: 0.5,
+        model: 'c17-fg11',
+        model_label: 'CLOUDY c17.03 / FG11',
+        uvb_redshift_clamped_to_z0: true,
+        uvb_warning: 'Embedded CLOUDY c17.03 emissivity table uses the z = 0 FG11 UVB',
+        lines: [
+          {
+            id: 'OVI_1032',
+            short: 'O VI',
+            label: 'O VI 1032/38 Å',
+            band: 'FUV',
+            log_emissivity: -28.0,
+            log_sb: -18.2,
+            reference_facility: 'Aspera / HWO',
+            facility_limit_log_sb: -18.5,
+            detectable: true,
+          },
+        ],
+      },
+      { ...baseCond, redshift: 0.5, model: 'c17-fg11' },
+    );
+    assert.ok(parsed);
+    assert.equal(parsed.model, 'c17-fg11');
+    assert.equal(parsed.modelLabel, 'CLOUDY c17.03 / FG11');
+    assert.equal(parsed.uvbRedshiftClampedToZ0, true);
+    assert.match(parsed.uvbWarning ?? '', /z = 0 FG11 UVB/);
+
+    // Verify renderEmissionSbStripDom renders keyboard-focusable chips, dynamic model label, and z>0 warning
+    const fakeEl = { dataset: {} as Record<string, string>, innerHTML: '' } as unknown as HTMLElement;
+    renderEmissionSbStripDom(
+      fakeEl,
+      [{ id: 'OVI_1032', short: 'O VI', facility: 'Aspera', limitLogSb: -19.0 }],
+      { ...baseCond, redshift: 0.5 },
+      parsed,
+      normalizeEmissionRedshift,
+    );
+    assert.equal(fakeEl.dataset.emissionModel, 'c17-fg11');
+    assert.match(fakeEl.innerHTML, /tabindex="0"/);
+    assert.match(fakeEl.innerHTML, /data-uvb-warning="true"/);
+    assert.match(fakeEl.innerHTML, /CLOUDY c17\.03 \/ FG11/);
+    assert.match(fakeEl.innerHTML, /data-emission-chip="OVI_1032"/);
   });
 });

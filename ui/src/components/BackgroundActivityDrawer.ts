@@ -236,6 +236,14 @@ function ensureDrawerStyles(): void {
       background: var(--emerald);
     }
 
+    .bg-act-bar-fill.err {
+      background: var(--accent-crimson);
+    }
+
+    .bg-act-bar-fill.cancelled {
+      background: var(--text-muted);
+    }
+
     .bg-act-list {
       display: flex;
       flex-direction: column;
@@ -303,6 +311,38 @@ function ensureDrawerStyles(): void {
       color: var(--emerald);
     }
 
+    .bg-act-status.err {
+      border-color: color-mix(in srgb, var(--accent-crimson) 48%, transparent);
+      color: var(--accent-crimson);
+      background: color-mix(in srgb, var(--accent-crimson) 12%, transparent);
+    }
+
+    .bg-act-status.cancelled {
+      border-color: var(--border-strong);
+      color: var(--text-muted);
+      background: var(--bg-surface-solid);
+      text-decoration: line-through;
+    }
+
+    .bg-act-row-diag {
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--text-secondary);
+      overflow-wrap: anywhere;
+    }
+
+    .bg-act-row-diag.err {
+      color: var(--accent-crimson);
+    }
+
+    .bg-act-overflow-note {
+      font-size: 11px;
+      color: var(--text-muted);
+      text-align: right;
+      padding-top: 2px;
+      font-family: var(--font-mono);
+    }
+
     .bg-act-empty {
       font-size: 11.5px;
       color: var(--text-muted);
@@ -361,7 +401,9 @@ export class BackgroundActivityDrawer {
   private bodyEl!: HTMLElement;
   private statusPillEl!: HTMLElement;
   private updatedEl!: HTMLElement;
-  private triggerEl: HTMLElement | null = null;
+  private triggerEls = new Set<HTMLElement>();
+  private lastTriggerEl: HTMLElement | null = null;
+  private lastBodyHtml = '';
 
   constructor(storeInstance: ActivityStore = activityStore) {
     ensureDrawerStyles();
@@ -382,7 +424,16 @@ export class BackgroundActivityDrawer {
   }
 
   attachTrigger(el: HTMLElement | null): void {
-    this.triggerEl = el;
+    if (!el) return;
+    this.triggerEls.add(el);
+    if (!this.lastTriggerEl) {
+      this.lastTriggerEl = el;
+    }
+  }
+
+  addTrigger(el: HTMLElement | null): void {
+    if (!el) return;
+    this.triggerEls.add(el);
   }
 
   private renderShell(): void {
@@ -413,7 +464,7 @@ export class BackgroundActivityDrawer {
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.store.close();
-      this.triggerEl?.focus();
+      this.focusVisibleTrigger();
     });
 
     this.bodyEl.addEventListener('click', (event) => {
@@ -425,13 +476,76 @@ export class BackgroundActivityDrawer {
     });
   }
 
+  private isTriggerVisible(el: HTMLElement): boolean {
+    if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
+    if (
+      typeof document !== 'undefined' &&
+      document.documentElement?.getAttribute('data-ui-mode') === 'explorer' &&
+      el.closest('.status-bar')
+    ) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        if (cur.hidden) return false;
+        const style = window.getComputedStyle(cur);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        cur = cur.parentElement;
+      }
+    }
+    return true;
+  }
+
+  private focusVisibleTrigger(): void {
+    const candidates: HTMLElement[] = [];
+    const seen = new Set<HTMLElement>();
+    const addCandidate = (el: HTMLElement | null | undefined) => {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      candidates.push(el);
+    };
+
+    addCandidate(this.lastTriggerEl);
+    for (const el of this.triggerEls) addCandidate(el);
+    if (typeof document !== 'undefined') {
+      for (const el of document.querySelectorAll<HTMLElement>(
+        `[aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"]`,
+      )) {
+        addCandidate(el);
+      }
+    }
+
+    const visible = candidates.find((el) => this.isTriggerVisible(el));
+    const target = visible ?? candidates.find((el) => el.isConnected) ?? null;
+    target?.focus();
+  }
+
+  private isTriggerTarget(target: Node): boolean {
+    for (const el of this.triggerEls) {
+      if (el.contains(target)) {
+        this.lastTriggerEl = el;
+        return true;
+      }
+    }
+    const elem = target instanceof Element ? target : target.parentElement;
+    const matched = elem?.closest<HTMLElement>(
+      `[aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"], [data-action="toggle-bg-activity"], [data-action="toggle-activity"]`,
+    );
+    if (matched) {
+      this.lastTriggerEl = matched;
+      return true;
+    }
+    return false;
+  }
+
   private handleKeydown = (event: KeyboardEvent): void => {
     if (event.key !== 'Escape' || event.defaultPrevented) return;
     if (!this.store.get().isOpen) return;
     if (hasOpenModalOverlay(this.el)) return;
     consumeEscapeEvent(event);
     this.store.close();
-    this.triggerEl?.focus();
+    this.focusVisibleTrigger();
   };
 
   private handleOutsidePointer = (event: PointerEvent): void => {
@@ -439,7 +553,7 @@ export class BackgroundActivityDrawer {
     const target = event.target as Node | null;
     if (!target) return;
     if (this.el.contains(target)) return;
-    if (this.triggerEl && this.triggerEl.contains(target)) return;
+    if (this.isTriggerTarget(target)) return;
     this.store.close();
   };
 
@@ -475,13 +589,24 @@ export class BackgroundActivityDrawer {
     const objRateLabel = t.objectHitRatePct !== null ? `${t.objectHitRatePct.toFixed(1)}%` : '--';
     const diskRateLabel = t.diskHitRatePct !== null ? `${t.diskHitRatePct.toFixed(1)}%` : '--';
 
+    const orderedArchives = [...snap.archiveDownloads].sort(
+      (a, b) =>
+        Number(b.status === 'pending' || b.status === 'downloading') -
+        Number(a.status === 'pending' || a.status === 'downloading'),
+    );
+    const visibleArchives = orderedArchives.slice(0, 5);
+    const archivesOverflowHtml =
+      orderedArchives.length > 5
+        ? `<div class="bg-act-overflow-note">Showing 5 of ${orderedArchives.length}</div>`
+        : '';
+
     const archivesHtml =
-      snap.archiveDownloads.length === 0
+      orderedArchives.length === 0
         ? '<div class="bg-act-empty">No active SALSA archive downloads</div>'
-        : `<div class="bg-act-list">${snap.archiveDownloads
-            .slice(0, 5)
+        : `<div class="bg-act-list">${visibleArchives
             .map((job) => {
               const isActive = job.status === 'pending' || job.status === 'downloading';
+              const isFailed = job.status === 'failed';
               const pct = job.progressPct ?? (isActive ? 15 : 0);
               const bytesText =
                 job.totalBytes !== null
@@ -491,68 +616,104 @@ export class BackgroundActivityDrawer {
                 ? 'bg-act-status active'
                 : job.status === 'completed'
                   ? 'bg-act-status ok'
-                  : 'bg-act-status';
+                  : isFailed
+                    ? 'bg-act-status err'
+                    : 'bg-act-status';
+              const barCls =
+                job.status === 'completed' ? 'ok' : isFailed ? 'err' : '';
               const epochLabel =
                 job.snapshot !== null
                   ? `${job.sim} snap ${job.snapshot}`
                   : job.zTag
                     ? `${job.sim} ${job.zTag}`
                     : job.sim;
+              const errorHtml = job.error
+                ? `<div class="bg-act-row-diag err">${escapeHtml(job.error)}</div>`
+                : '';
               return `
                 <div class="bg-act-row">
                   <div class="bg-act-row-top">
                     <span class="bg-act-row-name" data-tooltip="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</span>
                     <span class="${statusCls}">${escapeHtml(job.status)}</span>
                   </div>
-                  <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
-                    <div class="bg-act-bar-fill ${job.status === 'completed' ? 'ok' : ''}" style="width:${pct}%"></div>
+                  <div class="bg-act-bar-track" role="progressbar" aria-label="Download progress for ${escapeHtml(job.filename)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+                    <div class="bg-act-bar-fill ${barCls}" style="width:${pct}%"></div>
                   </div>
                   <div class="bg-act-row-sub">
                     <span>${escapeHtml(epochLabel)}</span>
                     <span>${escapeHtml(bytesText)}</span>
                     <span>${formatTimestamp(job.updatedAtMs)}</span>
                   </div>
+                  ${errorHtml}
                 </div>
               `;
             })
-            .join('')}</div>`;
+            .join('')}${archivesOverflowHtml}</div>`;
+
+    const orderedTasks = [...snap.agentTasks].sort(
+      (a, b) =>
+        Number(b.status === 'running' || b.status === 'queued' || b.status === 'pending') -
+        Number(a.status === 'running' || a.status === 'queued' || a.status === 'pending'),
+    );
+    const visibleTasks = orderedTasks.slice(0, 5);
+    const tasksOverflowHtml =
+      orderedTasks.length > 5
+        ? `<div class="bg-act-overflow-note">Showing 5 of ${orderedTasks.length}</div>`
+        : '';
 
     const tasksHtml =
-      snap.agentTasks.length === 0
+      orderedTasks.length === 0
         ? '<div class="bg-act-empty">No active tasks or automations</div>'
-        : `<div class="bg-act-list">${snap.agentTasks
-            .slice(0, 5)
+        : `<div class="bg-act-list">${visibleTasks
             .map((task) => {
               const isActive =
                 task.status === 'running' || task.status === 'queued' || task.status === 'pending';
+              const isFailed = task.status === 'failed';
+              const isCancelled = task.status === 'cancelled';
               const statusCls = isActive
                 ? 'bg-act-status active'
                 : task.status === 'completed'
                   ? 'bg-act-status ok'
-                  : 'bg-act-status';
+                  : isFailed
+                    ? 'bg-act-status err'
+                    : isCancelled
+                      ? 'bg-act-status cancelled'
+                      : 'bg-act-status';
+              const barCls =
+                task.status === 'completed'
+                  ? 'ok'
+                  : isFailed
+                    ? 'err'
+                    : isCancelled
+                      ? 'cancelled'
+                      : '';
               const tag = task.automationId
                 ? `Automation`
                 : task.skillId
                   ? `Skill: ${task.skillId}`
                   : 'Task';
+              const summaryHtml = task.summary
+                ? `<div class="bg-act-row-diag${isFailed ? ' err' : ''}">${escapeHtml(task.summary)}</div>`
+                : '';
               return `
                 <div class="bg-act-row">
                   <div class="bg-act-row-top">
                     <span class="bg-act-row-name" data-tooltip="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
                     <span class="${statusCls}">${escapeHtml(task.status)}</span>
                   </div>
-                  <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${task.progress}">
-                    <div class="bg-act-bar-fill ${task.status === 'completed' ? 'ok' : ''}" style="width:${task.progress}%"></div>
+                  <div class="bg-act-bar-track" role="progressbar" aria-label="Task progress for ${escapeHtml(task.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${task.progress}">
+                    <div class="bg-act-bar-fill ${barCls}" style="width:${task.progress}%"></div>
                   </div>
                   <div class="bg-act-row-sub">
                     <span>${escapeHtml(tag)}</span>
                     <span>${task.progress}%</span>
                     <span>${formatTimestamp(task.updatedAtMs)}</span>
                   </div>
+                  ${summaryHtml}
                 </div>
               `;
             })
-            .join('')}</div>`;
+            .join('')}${tasksOverflowHtml}</div>`;
 
     const timingsHtml =
       snap.apiTimings.length === 0
@@ -573,7 +734,10 @@ export class BackgroundActivityDrawer {
             })
             .join('')}</div>`;
 
-    this.bodyEl.innerHTML = `
+    const archivesCountMeta = snap.online ? `${snap.activeArchiveCount} active` : 'offline';
+    const tasksCountMeta = snap.online ? `${snap.activeTaskCount} active` : 'offline';
+
+    const nextBodyHtml = `
       <section class="bg-act-section">
         <div class="bg-act-section-head">
           <h3 class="bg-act-section-title">Server Resources</h3>
@@ -598,7 +762,7 @@ export class BackgroundActivityDrawer {
             <span>Server RAM</span>
             <span class="bg-act-meta">${escapeHtml(ramLabel)}</span>
           </div>
-          <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ramPct}">
+          <div class="bg-act-bar-track" role="progressbar" aria-label="Server RAM usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ramPct}">
             <div class="bg-act-bar-fill" style="width:${ramPct}%"></div>
           </div>
         </div>
@@ -628,7 +792,7 @@ export class BackgroundActivityDrawer {
             <span>LOD Cache Hit Rate</span>
             <span class="bg-act-meta">${escapeHtml(lodRateLabel)} (${t.localVizHits} hit / ${t.localVizMisses} miss)</span>
           </div>
-          <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${lodBarPct}">
+          <div class="bg-act-bar-track" role="progressbar" aria-label="Volume LOD cache hit rate" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${lodBarPct}">
             <div class="bg-act-bar-fill ok" style="width:${lodBarPct}%"></div>
           </div>
         </div>
@@ -651,7 +815,7 @@ export class BackgroundActivityDrawer {
       <section class="bg-act-section">
         <div class="bg-act-section-head">
           <h3 class="bg-act-section-title">SALSA Archive Downloads</h3>
-          <span class="bg-act-meta">${snap.activeArchiveCount} active</span>
+          <span class="bg-act-meta">${archivesCountMeta}</span>
         </div>
         ${archivesHtml}
       </section>
@@ -659,7 +823,7 @@ export class BackgroundActivityDrawer {
       <section class="bg-act-section">
         <div class="bg-act-section-head">
           <h3 class="bg-act-section-title">Tasks &amp; Automations</h3>
-          <span class="bg-act-meta">${snap.activeTaskCount} active</span>
+          <span class="bg-act-meta">${tasksCountMeta}</span>
         </div>
         ${tasksHtml}
       </section>
@@ -672,6 +836,21 @@ export class BackgroundActivityDrawer {
         ${timingsHtml}
       </section>
     `;
+
+    if (nextBodyHtml === this.lastBodyHtml) return;
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const activeAction =
+      activeEl && this.bodyEl.contains(activeEl)
+        ? (activeEl.closest<HTMLElement>('[data-action]')?.dataset.action ?? null)
+        : null;
+    this.lastBodyHtml = nextBodyHtml;
+    this.bodyEl.innerHTML = nextBodyHtml;
+    if (activeAction) {
+      this.bodyEl
+        .querySelector<HTMLElement>(`[data-action="${activeAction}"]`)
+        ?.focus({ preventScroll: true });
+    }
   }
 
   dispose(): void {

@@ -59,6 +59,8 @@ export const ION_ATOMIC_TABLE: ReadonlyArray<IonAtomicLine> = [
   { id: 'SiIII_1206', ion: 'SiIII', label: 'SiIII 1206', lambda0A: 1206.500, fOsc: 1.63, gammaS: 2.48e9 },
   { id: 'CIII_977', ion: 'CIII', label: 'CIII 977', lambda0A: 977.0201, fOsc: 0.757, gammaS: 1.76e9 },
   { id: 'SiIV_1394', ion: 'SiIV', label: 'SiIV 1394', lambda0A: 1393.7602, fOsc: 0.513, gammaS: 8.80e8 },
+  // lambda0 and f: Morton (2003) as in lineListOverlay.ts; gamma: portal DATA gamma_s for Si IV 1403.
+  { id: 'SiIV_1403', ion: 'SiIV', label: 'SiIV 1403', lambda0A: 1402.7729, fOsc: 0.254, gammaS: 8.63e8 },
   { id: 'CIV_1548', ion: 'CIV', label: 'CIV 1548', lambda0A: 1548.2040, fOsc: 0.1899, gammaS: 2.643e8 },
   { id: 'NV_1239', ion: 'NV', label: 'NV 1239', lambda0A: 1238.821, fOsc: 0.156, gammaS: 3.40e8 },
   { id: 'OVI_1032', ion: 'OVI', label: 'OVI 1032', lambda0A: 1031.9261, fOsc: 0.1325, gammaS: 4.149e8 },
@@ -109,6 +111,13 @@ export function getIonAtomicLine(
     overrideLambda0A > 0;
 
   if (found) {
+    // An override far from the found line means another multiplet member (hosted Si IV is 1403, not 1394).
+    if (hasOverride && Math.abs(overrideLambda0A - found.lambda0A) > 0.5) {
+      const sibling = ION_ATOMIC_TABLE.find(
+        (e) => e.ion === found.ion && Math.abs(e.lambda0A - overrideLambda0A) <= 0.5,
+      );
+      if (sibling) return { ...sibling, lambda0A: overrideLambda0A };
+    }
     return {
       ...found,
       lambda0A: hasOverride ? overrideLambda0A : found.lambda0A,
@@ -227,58 +236,80 @@ export function computeKinematics(
     };
   }
 
-  // Ensure ascending velocity order for cumulative optical depth quantiles
-  const isDescending = rawV[m - 1] < rawV[0];
+  // Ensure ascending velocity order for cumulative optical depth quantiles (reverse descending
+  // monotonic grids; sort non-monotonic interior grids).
+  let ascending = true;
+  let descending = true;
+  for (let i = 1; i < m; i++) {
+    if (rawV[i] < rawV[i - 1]) ascending = false;
+    if (rawV[i] > rawV[i - 1]) descending = false;
+  }
+
   const vArr = new Float64Array(m);
   const fArr = new Float64Array(m);
   const tauArr = new Float64Array(m);
   let minFlux = Infinity;
 
+  if (ascending) {
+    for (let i = 0; i < m; i++) {
+      vArr[i] = rawV[i];
+      fArr[i] = rawF[i];
+    }
+  } else if (descending) {
+    for (let i = 0; i < m; i++) {
+      const srcIdx = m - 1 - i;
+      vArr[i] = rawV[srcIdx];
+      fArr[i] = rawF[srcIdx];
+    }
+  } else {
+    const order = Array.from({ length: m }, (_, i) => i).sort((a, b) => rawV[a] - rawV[b]);
+    for (let i = 0; i < m; i++) {
+      vArr[i] = rawV[order[i]];
+      fArr[i] = rawF[order[i]];
+    }
+  }
+
   for (let i = 0; i < m; i++) {
-    const srcIdx = isDescending ? m - 1 - i : i;
-    const vi = rawV[srcIdx];
-    const fi = rawF[srcIdx];
-    vArr[i] = vi;
-    fArr[i] = fi;
+    const fi = fArr[i];
     if (fi < minFlux) minFlux = fi;
-    // Apparent optical depth tau(v) = -ln(max(F, 0.01)), floored at 0 for F > 1 continuum excursions
-    const fTau = Math.max(0.01, Math.min(1.0, fi));
-    tauArr[i] = Math.max(0, -Math.log(fTau));
+    // Apparent optical depth tau(v) = -ln(max(F, 1e-4)), floored at 0 for F >= 1 continuum excursions
+    // (aligned with cgs_core::kinematics::FLUX_TAU_FLOOR = 1e-4).
+    tauArr[i] = fi >= 1.0 ? 0 : -Math.log(Math.max(1e-4, fi));
   }
 
   const saturated = minFlux < 0.05;
 
-  let ewMaRaw = 0;
-  let ewVarSum = 0;
-  let tauVIntegral = 0;
-  const cumTau = new Float64Array(m);
-  cumTau[0] = 0;
-
-  for (let i = 0; i < m - 1; i++) {
-    const dv = Math.abs(vArr[i + 1] - vArr[i]);
-    if (!(dv > 0)) {
-      cumTau[i + 1] = cumTau[i];
-      continue;
-    }
-
-    // Rest-frame equivalent width W_r [mÅ] via trapezoidal rule on (1 - clamp(F, 0, 1.2))
-    const a0 = 1 - Math.max(0, Math.min(1.2, fArr[i]));
-    const a1 = 1 - Math.max(0, Math.min(1.2, fArr[i + 1]));
-    ewMaRaw += 0.5 * (a0 + a1) * mAPerKms * dv;
-
-    // Photon-noise error propagation: sqrt(sum((sigma_F * lambda0 / c * dv * 1000)^2))
-    const dEwErr = sigmaF * mAPerKms * dv;
-    ewVarSum += dEwErr * dEwErr;
-
-    // Cumulative apparent optical depth integral & optical-depth-weighted velocity moment
-    const segTau = 0.5 * (tauArr[i] + tauArr[i + 1]) * dv;
-    cumTau[i + 1] = cumTau[i] + segTau;
-    tauVIntegral += 0.5 * (tauArr[i] * vArr[i] + tauArr[i + 1] * vArr[i + 1]) * dv;
+  // Trapezoidal nodal pixel widths w_i [km/s] matching cgs_core::kinematics::compute_kinematics
+  const weights = new Float64Array(m);
+  weights[0] = 0.5 * Math.abs(vArr[1] - vArr[0]);
+  weights[m - 1] = 0.5 * Math.abs(vArr[m - 1] - vArr[m - 2]);
+  for (let i = 1; i < m - 1; i++) {
+    weights[i] = 0.5 * (Math.abs(vArr[i + 1] - vArr[i]) + Math.abs(vArr[i] - vArr[i - 1]));
   }
 
-  const ewMa = Math.max(0, ewMaRaw);
-  const ewErrMa = Math.sqrt(Math.max(0, ewVarSum));
-  const totalTauDv = cumTau[m - 1];
+  let ewDvIntegral = 0;
+  let sumW2 = 0;
+  let totalTauDv = 0;
+  let tauVIntegral = 0;
+  for (let i = 0; i < m; i++) {
+    const w = weights[i];
+    // Rest-frame equivalent width W_r [mÅ] via unclamped trapezoidal rule on (1 - F)
+    ewDvIntegral += (1.0 - fArr[i]) * w;
+    sumW2 += w * w;
+    const tdv = tauArr[i] * w;
+    totalTauDv += tdv;
+    tauVIntegral += vArr[i] * tdv;
+  }
+
+  const cumTau = new Float64Array(m);
+  cumTau[0] = 0;
+  for (let i = 0; i < m - 1; i++) {
+    const dv = Math.abs(vArr[i + 1] - vArr[i]);
+    cumTau[i + 1] = cumTau[i] + (dv > 0 ? 0.5 * (tauArr[i] + tauArr[i + 1]) * dv : 0);
+  }
+
+  const ewMa = Math.max(0, ewDvIntegral * mAPerKms);
+  const ewErrMa = sigmaF > 0 ? mAPerKms * Math.sqrt(sumW2) * sigmaF : 0;
 
   if (!(totalTauDv > 1e-12)) {
     return {
@@ -310,9 +341,9 @@ export function computeKinematics(
   const dv90Kms = Math.max(0, v95Kms - v05Kms);
   const vCentroidKms = tauVIntegral / totalTauDv;
 
-  // Savage & Sembach (1991) AOD column density
+  // Savage & Sembach (1991) AOD column density (require N_AOD > 1 cm^-2 so log10 N_AOD > 0)
   const nAod = (AOD_CONST / (fOsc * lambda0A)) * totalTauDv;
-  const logNAod = nAod > 0 && Number.isFinite(nAod) ? Math.log10(nAod) : 0;
+  const logNAod = nAod > 1.0 && Number.isFinite(nAod) ? Math.log10(nAod) : 0;
 
   return {
     ewMa,
@@ -458,6 +489,17 @@ function linearSortedQuantile(sorted: number[], q: number): number {
   return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
 }
 
+function censoredSortedQuantile(sorted: number[], q: number): number | null {
+  if (sorted.length === 0) return null;
+  const pos = Math.max(0, Math.min(1, q)) * (sorted.length - 1);
+  const lo = sorted[Math.floor(pos)];
+  return Number.isFinite(lo) ? linearSortedQuantile(sorted, q) : null;
+}
+
+function cmpNumAsc(a: number, b: number): number {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
 /**
  * Compute radial ensemble summary statistics (median log N, IQR [p25, p75],
  * and covering fraction f_c with 68% Wilson CI) matching `cgs_core::compute_radial_ensemble_stats`.
@@ -469,7 +511,12 @@ export function computeRadialEnsembleStats(
   binEdgesKpc: ReadonlyArray<number>,
   logNThreshold: number,
 ): RadialEnsembleStats {
-  const valid = samples.filter((s) => Number.isFinite(s.bKpc) && s.bKpc >= 0);
+  const valid = samples.filter(
+    (s) =>
+      Number.isFinite(s.bKpc) &&
+      s.bKpc >= 0 &&
+      (Number.isFinite(s.logN) || s.logN === -Infinity),
+  );
 
   let edges = binEdgesKpc
     .filter((e) => Number.isFinite(e) && e >= 0)
@@ -500,7 +547,7 @@ export function computeRadialEnsembleStats(
     for (const s of valid) {
       const inBin = isLast ? s.bKpc >= bMin && s.bKpc <= bMax + 1e-9 : s.bKpc >= bMin && s.bKpc < bMax;
       if (!inBin) continue;
-      const ln = Number.isFinite(s.logN) ? s.logN : 0;
+      const ln = s.logN;
       vals.push(ln);
       allLogN.push(ln);
       if (ln >= logNThreshold) nDet += 1;
@@ -511,10 +558,10 @@ export function computeRadialEnsembleStats(
     totalDetected += nDet;
 
     if (nRays > 0) {
-      vals.sort((a, b) => a - b);
-      const p25 = linearSortedQuantile(vals, 0.25);
-      const med = linearSortedQuantile(vals, 0.5);
-      const p75 = linearSortedQuantile(vals, 0.75);
+      vals.sort(cmpNumAsc);
+      const p25 = censoredSortedQuantile(vals, 0.25);
+      const med = censoredSortedQuantile(vals, 0.5);
+      const p75 = censoredSortedQuantile(vals, 0.75);
       const fc = nDet / nRays;
       const [lo, hi] = wilsonCi68(nDet, nRays);
       bins.push({
@@ -525,7 +572,7 @@ export function computeRadialEnsembleStats(
         medianLogN: med,
         p25LogN: p25,
         p75LogN: p75,
-        iqrLogN: p75 - p25,
+        iqrLogN: p25 !== null && p75 !== null ? p75 - p25 : null,
         coveringFraction: fc,
         fcCi68Lo: lo,
         fcCi68Hi: hi,
@@ -555,10 +602,10 @@ export function computeRadialEnsembleStats(
   let overallHi = 0;
 
   if (totalRays > 0) {
-    allLogN.sort((a, b) => a - b);
-    overallP25 = linearSortedQuantile(allLogN, 0.25);
-    overallMed = linearSortedQuantile(allLogN, 0.5);
-    overallP75 = linearSortedQuantile(allLogN, 0.75);
+    allLogN.sort(cmpNumAsc);
+    overallP25 = censoredSortedQuantile(allLogN, 0.25);
+    overallMed = censoredSortedQuantile(allLogN, 0.5);
+    overallP75 = censoredSortedQuantile(allLogN, 0.75);
     overallFc = totalDetected / totalRays;
     [overallLo, overallHi] = wilsonCi68(totalDetected, totalRays);
   }

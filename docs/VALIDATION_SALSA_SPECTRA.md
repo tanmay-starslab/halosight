@@ -8,14 +8,23 @@ sightline at a time, using exactly the same TNG50-1 gas cells. The closed-form c
 
 ## Summary
 
-- **As shipped, the live ray caster misses the tolerances for C IV.** It uses solar abundance ratios
-  scaled by Z and does not use the tracked `GFM_Metals`. Against SALSA, its C IV columns are
-  0.19 to 0.22 dex high, with a flux RMS of 0.07 to 0.11. O VI columns are 0.08 to 0.11 dex low.
-  Mg II agrees within 0.03 dex. The test reports these numbers but does not assert them. The fix
-  is tracked in issue #1448.
-- **With tracked abundances, everything passes.** All nine line comparisons are within tolerance
-  when HaloSight uses the per-cell `GFM_Metals` element fractions (`all_16_ion_densities_with_elements`),
-  as SALSA does for TNG.
+- **The live ray caster now passes all nine comparisons (#1448).** Rays, compound rays, surveys
+  and the server's model re-evaluation now share one per-cell rule, `GasSnapshot::cell_ion_densities`.
+  It uses the snapshot's tracked element fractions (`GFM_Metals` for TNG) and its per-cell X_H. The
+  test runs that rule on a snapshot stored the way the importer stores it (f32 fields, element block,
+  X_H block). The result matches the tracked reference to better than 1e-4 dex. Against SALSA
+  (asserted): N within -0.008 to -0.063 dex, EW within -0.001 to -0.051 dex, centroid within
+  2.66 km/s, RMS at most 0.034.
+- **Before the fix**, the ray caster used solar ratios scaled by Z. C IV came out 0.19 to 0.22 dex
+  high (flux RMS 0.07 to 0.11) and O VI 0.08 to 0.11 dex low. Mg II was within 0.024 dex, closer
+  than with tracked Mg (-0.035 to -0.063 dex). SALSA uses tracked Mg, so solar-scaled Mg is not the
+  matched comparison; why it lands closer was not traced. Snapshots without element fractions
+  still fall back to this rule. Ray and spectrum responses now report which rule was used
+  (`abundance_source`).
+- **Per-cell X_H matters at the limit.** n_X / n_H = (X_el / X_H)(m_H / m_X) needs the same X_H
+  that was used to build n_H. A CGS1 cache written before X_H was stored falls back to 0.76. That
+  shifts N by up to 0.023 dex and moves the O VI centroid on sightline 671057 by 0.8 km/s, to
+  3.48 km/s, which is over the 3 km/s limit. Re-import such a cutout to get the X_H block.
 
 ## What is compared
 
@@ -31,8 +40,9 @@ sightline at a time, using exactly the same TNG50-1 gas cells. The closed-form c
   - the raw snapshot fields of those cells: `Density`, `InternalEnergy`, `ElectronAbundance`,
     `GFM_Metallicity`, `GFM_Metals` and the z velocity.
 - **What is exercised in HaloSight code:**
-  - the embedded CLOUDY c17.03 / FG11 ion densities (`all_16_ion_densities_with_elements`, and
-    `all_16_ion_densities` for the solar-scaled report);
+  - the embedded CLOUDY c17.03 / FG11 ion densities through the live per-cell rule
+    `GasSnapshot::cell_ion_densities` (what `cast_ray` calls), with `all_16_ion_densities_with_elements`
+    as the reference and `all_16_ion_densities` for the solar-scaled report;
   - Voigt synthesis (`synthesize_ion_spectrum`, with no turbulence, LSF or noise, on SALSA's own pixel grid).
 - **What is reimplemented in the test, not exercised:**
   - the raw-to-physical unit conversion (same constants and formulas as `scripts/hdf5_mmap_bridge.py`);
@@ -40,7 +50,7 @@ sightline at a time, using exactly the same TNG50-1 gas cells. The closed-form c
     front at z_snap, with z_eff = (1 + v_los/c)(1 + z_cosmo) - 1, as in SALSA.
 
   HaloSight's importer, its ray tracer and its Hubble-flow code therefore do not run in this
-  comparison.
+  comparison. The ray caster's per-cell ionisation and abundance rule does run.
 
 ## Metrics and tolerances
 
@@ -58,7 +68,8 @@ centroid metric itself was redefined after the first run (see below).
 
 `cargo test -p cgs-core --test salsa_spectrum_compare -- --nocapture` printed the following.
 
-With tracked `GFM_Metals` abundances (asserted):
+On the live ray-caster path (`GasSnapshot::cell_ion_densities`, asserted), identical to the
+tracked `GFM_Metals` reference with per-cell X_H (also asserted) to better than 1e-4 dex:
 
 | Sightline | Line | log N (SALSA) | d log N | EW obs (SALSA) [A] | d log EW | max centroid offset [km/s] | RMS(1 - F) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -76,13 +87,23 @@ With tracked `GFM_Metals` abundances (asserted):
   the cause.
 - The largest centroid offset, 2.7 km/s for O VI on sightline 671057, is close to the limit.
 
-With solar-scaled abundances, as the live ray caster does today (reported, not asserted):
+With solar-scaled abundances, as the ray caster did before #1448 and as it still does for snapshots
+without element fractions (reported, not asserted):
 
 | Sightline | C IV d log N / RMS | O VI d log N / RMS | Mg II d log N / RMS |
 | :--- | :--- | :--- | :--- |
 | 865557 | +0.203 / 0.112 | -0.080 / 0.028 | -0.002 / 0.010 |
 | 400394 | +0.218 / 0.080 | -0.105 / 0.023 | -0.005 / 0.016 |
 | 671057 | +0.191 / 0.069 | -0.080 / 0.042 | +0.024 / 0.015 |
+
+Live path on a cache without per-cell X_H (0.76 used; reported, not asserted against SALSA). It is
+asserted to differ from the reference by no more than each sightline's largest |log10(X_H / 0.76)|:
+
+| Sightline | C IV d log N / dv | O VI d log N / dv | Mg II d log N / dv |
+| :--- | :--- | :--- | :--- |
+| 865557 | -0.064 / 1.18 | -0.029 / 0.55 | -0.065 / 0.08 |
+| 400394 | -0.023 / 0.15 | -0.056 / -0.64 | -0.086 / -0.09 |
+| 671057 | -0.056 / -0.98 | -0.043 / -3.48 | -0.042 / -0.02 |
 
 ### What the first run showed
 
@@ -104,10 +125,15 @@ The first run failed the centroid limit on five lines, and the RMS limit on one.
 - **Oscillator strengths.** SALSA uses f = 0.5909 for Mg II 2796 and f = 0.1908 for C IV 1548.
   HaloSight uses 0.6155 and 0.1899 (Morton 2003). The optical depth therefore differs by +4.2% for
   Mg II and -0.5% for C IV. The column density N does not depend on f.
-- **Tracked abundances are unused.** HaloSight imports and stores tracked element fractions
-  (`GasSnapshot::element_abundances`), but the ray caster (`raycast.rs`, `all_16_ion_densities`)
-  never uses them for ion densities. A workspace grep found no caller of
-  `all_16_ion_densities_with_elements` outside tests. See issue #1448.
+- **Tracked abundances were unused (fixed, #1448).** HaloSight imported and stored tracked element
+  fractions (`GasSnapshot::element_abundances`), but the ray caster (`raycast.rs`,
+  `all_16_ion_densities`) never used them for ion densities. CGS1 also did not keep the per-cell
+  X_H that n_H was built with. Both are fixed: the importer writes an X_H block
+  (`CGS1_FLAG_H_MASS_FRACTION`). Rays, compound rays, surveys, 2D maps, 3D volumes and the 2D FITS
+  ion export rescale the table's solar-scaled metals to the cell's own n_X / n_H. Still solar x Z:
+  selection ion thresholds and parcels (`selection.rs`), `multisim_compare.rs`, the Trident export
+  (`io/trident.rs`), the outflows down-the-barrel profiles (`outflows.rs`) and
+  `volume::evaluate_cell_field` (no snapshot).
 
 ## Not covered
 

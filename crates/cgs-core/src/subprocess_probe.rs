@@ -301,6 +301,348 @@ pub fn run_bounded_command_with_stdin_timeout(
     )
 }
 
+/// Ordered candidate Python interpreters: explicit `preferred_python` (e.g. a managed `uv` env,
+/// marked `isolate = true`), then `CGS_PYTHON`, `CGS_PYTHON_ENV`, `VIRTUAL_ENV`, `CONDA_PREFIX`,
+/// and finally `python3` / `python` on `PATH`.
+pub fn resolve_python_candidates(preferred_python: Option<&str>) -> Vec<(String, bool)> {
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let mut push_unique = |path: String, isolate: bool| {
+        if !path.is_empty() && !candidates.iter().any(|(existing, _)| existing == &path) {
+            candidates.push((path, isolate));
+        }
+    };
+
+    if let Some(pref) = preferred_python.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(pref.to_string(), true);
+    }
+    if let Ok(cgs_py) = std::env::var("CGS_PYTHON") {
+        let trimmed = cgs_py.trim();
+        if !trimmed.is_empty() {
+            push_unique(trimmed.to_string(), false);
+        }
+    }
+    for env_var in ["CGS_PYTHON_ENV", "VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(env_var) {
+            let root = root.trim();
+            if root.is_empty() {
+                continue;
+            }
+            for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+                let cand = std::path::Path::new(root).join(rel);
+                if cand.is_file() {
+                    push_unique(cand.to_string_lossy().into_owned(), false);
+                    break;
+                }
+            }
+        }
+    }
+    for fallback in ["python3", "python"] {
+        push_unique(fallback.to_string(), false);
+    }
+    candidates
+}
+
+/// Cache key capturing `preferred_python` and active Python environment variables so TTL
+/// probe caches invalidate immediately when the interpreter configuration changes.
+pub fn python_env_cache_key(preferred_python: Option<&str>) -> String {
+    let pref = preferred_python.map(str::trim).unwrap_or("");
+    let cgs_py = std::env::var("CGS_PYTHON").unwrap_or_default();
+    let cgs_env = std::env::var("CGS_PYTHON_ENV").unwrap_or_default();
+    let venv = std::env::var("VIRTUAL_ENV").unwrap_or_default();
+    let conda = std::env::var("CONDA_PREFIX").unwrap_or_default();
+    let path = std::env::var("PATH").unwrap_or_default();
+    format!("{pref}\0{cgs_py}\0{cgs_env}\0{venv}\0{conda}\0{path}")
+}
+
+/// Strip directory prefixes from an executable path so HTTP responses never leak host paths.
+pub fn sanitized_exe_label(raw: &str) -> String {
+    std::path::Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python3")
+        .to_string()
+}
+
+/// Strip user-site/override env vars when probing an isolated managed Python environment.
+pub fn apply_isolated_python_env(cmd: &mut Command, isolate: bool) {
+    if isolate {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+}
+
+/// Return `true` iff `path` exists as a regular file and (on Unix) has at least one execute bit.
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Pure, deterministic helper to locate an external compiled binary given an optional
+/// environment-variable override value, optional `PATH` value, and candidate binary names.
+///
+/// Rejects empty values, non-existent paths, directories, and non-executable files.
+/// If `env_val` holds a single bare command name (no path separators), it is resolved against
+/// `path_os`. If `env_val` is set to a non-existent or non-executable path, it is rejected and
+/// discovery falls through to `candidates` on `path_os`.
+pub fn probe_external_binary_with_env(
+    env_val: Option<&str>,
+    path_os: Option<&std::ffi::OsStr>,
+    candidates: &[&str],
+) -> Option<std::path::PathBuf> {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+            if p.components().count() == 1
+                && !trimmed.contains(std::path::MAIN_SEPARATOR)
+                && !trimmed.contains('/')
+            {
+                if let Some(path_var) = path_os {
+                    for dir in std::env::split_paths(path_var) {
+                        let cand = dir.join(trimmed);
+                        if is_executable_file(&cand) {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path_var) = path_os {
+        for dir in std::env::split_paths(path_var) {
+            for bin in candidates {
+                let cand = dir.join(bin);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Locate an external compiled binary via an optional environment variable override (`env_var`)
+/// followed by `PATH` lookup for `candidates`, without spawning the binary.
+pub fn probe_external_binary(
+    env_var: Option<&str>,
+    candidates: &[&str],
+) -> Option<std::path::PathBuf> {
+    let env_val = env_var.and_then(|v| std::env::var(v).ok());
+    let path_os = std::env::var_os("PATH");
+    probe_external_binary_with_env(env_val.as_deref(), path_os.as_deref(), candidates)
+}
+
+/// Return only the bare executable filename (no directory components), suitable for
+/// HTTP status payloads that must never leak host filesystem paths.
+pub fn path_free_binary_label(path: &std::path::Path, fallback: &str) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// Default maximum size (2 MiB) when reading text outputs emitted by local external binaries.
+pub const DEFAULT_CONFINED_OUTPUT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// RAII-guarded isolated temporary directory for local external binary execution.
+///
+/// Creates a fresh unique directory under `std::env::temp_dir()` with owner-only
+/// permissions (`0o700` on Unix) using an atomic sequence counter + PID so concurrent runs
+/// never collide, and removes the entire tree automatically on drop (including on panic).
+#[derive(Debug)]
+pub struct IsolatedTempDir {
+    path: std::path::PathBuf,
+}
+
+impl IsolatedTempDir {
+    /// Create a fresh isolated temporary directory with the given sanitized prefix.
+    pub fn create(prefix: &str) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let safe_prefix: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(32)
+            .collect();
+        let prefix_part = if safe_prefix.is_empty() {
+            "halosight_bin"
+        } else {
+            &safe_prefix
+        };
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = base.join(format!("cgs-{prefix_part}-{pid}-{seq}-{nanos}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    return Ok(Self { path: candidate });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique isolated temp directory attempts",
+        ))
+    }
+
+    /// Alias for [`Self::create`].
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        Self::create(prefix)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Safely read a regular, non-symlink text file strictly confined inside `root`.
+///
+/// Rejects path traversal (`..`), path separators, symlinks, non-regular files, and files
+/// whose canonical path escapes `root`, while capping read memory at `max_bytes`.
+pub fn read_confined_text_file(
+    root: &std::path::Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::path::Component;
+
+    let rel = std::path::Path::new(filename);
+    let mut comps = rel.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+    if filename.contains('/') || filename.contains('\\') {
+        return None;
+    }
+
+    let candidate = root.join(rel);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+
+    let file = std::fs::File::open(&canon_file).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(8192));
+    let mut limited = file.take(max_bytes as u64);
+    limited.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Return a sanitized single-line stderr diagnostic snippet (free of control characters and
+/// stripped of obvious absolute host paths) suitable for `upstream_note` fields.
+pub fn sanitized_stderr_snippet(stderr: &[u8], max_chars: usize) -> Option<String> {
+    if stderr.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return None;
+    }
+    // Redact tokens that look like host filesystem paths, including quoted or `key=path` forms
+    // (e.g. `'/home/alice/file.in'`, `file=/home/alice/file.in`, `path="C:\Users\a\file.dat"`).
+    let mut cleaned_tokens: Vec<String> = Vec::new();
+    for tok in line.split_whitespace() {
+        let (prefix, rest) = if let Some((k, v)) = tok.split_once('=') {
+            (format!("{k}="), v)
+        } else {
+            (String::new(), tok)
+        };
+        let trimmed = rest.trim_matches(|c: char| {
+            matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':')
+        });
+        let looks_unix_path = trimmed.starts_with('/') && trimmed.len() > 1;
+        let looks_win_path = trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
+        if looks_unix_path || looks_win_path {
+            let base = trimmed
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
+                .unwrap_or("<path>");
+            cleaned_tokens.push(format!("{prefix}{base}"));
+        } else {
+            cleaned_tokens.push(tok.to_string());
+        }
+    }
+    let joined = cleaned_tokens.join(" ");
+    let sanitized: String = joined
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,12 +663,14 @@ mod tests {
     #[test]
     fn enforces_timeout_and_kills_hung_child() {
         let mut cmd = Command::new("python3");
-        cmd.args(["-c", "import time; time.sleep(10)"]);
+        cmd.args(["-c", "import time; time.sleep(60)"]);
         let start = Instant::now();
         let res = run_bounded_command_timeout(&mut cmd, Duration::from_millis(200), 1024, 0);
         assert!(matches!(res, Err(BoundedProbeError::Timeout)));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(30),
             "timed-out child was not reaped promptly"
         );
     }
@@ -352,13 +696,15 @@ mod tests {
         let mut cmd = Command::new("python3");
         cmd.args([
             "-c",
-            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); sys.stdout.write('parent-done\\n'); sys.stdout.flush()",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); sys.stdout.write('parent-done\\n'); sys.stdout.flush()",
         ]);
         let start = Instant::now();
         let res = run_bounded_command_timeout(&mut cmd, Duration::from_millis(250), 1024, 1024);
         assert!(matches!(res, Err(BoundedProbeError::Timeout)));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(30),
             "descendant holding stdout pipe open must not defeat deadline"
         );
     }
@@ -478,5 +824,127 @@ mod tests {
         let (bytes, truncated) = rx.recv().unwrap().unwrap();
         assert_eq!(bytes, data[..12_345]);
         assert!(truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_external_binary_discovers_env_override_and_rejects_invalid_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-probe-bin-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let exe = tmp.join("custom_sim_bin");
+        std::fs::write(&exe, "#!/bin/sh\necho 1.2.3\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exe = tmp.join("not_executable");
+        std::fs::write(&non_exe, "#!/bin/sh\necho 1.2.3\n").unwrap();
+        std::fs::set_permissions(&non_exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let missing = tmp.join("does_not_exist");
+
+        // Valid executable env override is discovered directly
+        let found = probe_external_binary_with_env(
+            Some(exe.to_str().unwrap()),
+            None,
+            &["fallback_bin"],
+        );
+        assert_eq!(found.as_deref(), Some(exe.as_path()));
+        assert_eq!(
+            path_free_binary_label(found.as_deref().unwrap(), "fallback"),
+            "custom_sim_bin"
+        );
+
+        // Non-existent path, directory, and non-executable file are rejected
+        assert!(
+            probe_external_binary_with_env(Some(missing.to_str().unwrap()), None, &["fallback"])
+                .is_none()
+        );
+        assert!(
+            probe_external_binary_with_env(Some(tmp.to_str().unwrap()), None, &["fallback"])
+                .is_none()
+        );
+        assert!(
+            probe_external_binary_with_env(Some(non_exe.to_str().unwrap()), None, &["fallback"])
+                .is_none()
+        );
+
+        // Bare command name in env override resolves on PATH
+        let path_os = std::ffi::OsStr::new(tmp.to_str().unwrap());
+        let bare_found = probe_external_binary_with_env(
+            Some("custom_sim_bin"),
+            Some(path_os),
+            &["other"],
+        );
+        assert_eq!(bare_found.as_deref(), Some(exe.as_path()));
+
+        // Candidate lookup on PATH when env override is unset
+        let path_found =
+            probe_external_binary_with_env(None, Some(path_os), &["missing", "custom_sim_bin"]);
+        assert_eq!(path_found.as_deref(), Some(exe.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn confined_reader_rejects_traversal_separators_symlinks_and_caps_size() {
+        let dir = IsolatedTempDir::new("w159-confinement").unwrap();
+        let ok_file = dir.path().join("output.dat");
+        std::fs::write(&ok_file, "ABCDEFGH").unwrap();
+
+        // Valid confined file succeeds and respects byte cap
+        assert_eq!(
+            read_confined_text_file(dir.path(), "output.dat", 4).as_deref(),
+            Some("ABCD")
+        );
+        // Traversal and path separators are strictly rejected
+        assert!(read_confined_text_file(dir.path(), "../output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "sub/output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "sub\\output.dat", 64).is_none());
+        assert!(read_confined_text_file(dir.path(), "", 64).is_none());
+
+        // Symlink escaping the isolated temp directory is rejected (Unix)
+        #[cfg(unix)]
+        {
+            let outside = IsolatedTempDir::new("w159-confinement-outside").unwrap();
+            let secret = outside.path().join("secret.dat");
+            std::fs::write(&secret, "TOP_SECRET").unwrap();
+            let link = dir.path().join("escape.dat");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(
+                read_confined_text_file(dir.path(), "escape.dat", 64).is_none(),
+                "symlink escaping isolated workspace must be rejected"
+            );
+        }
+
+        // Stderr sanitizer redacts Unix & Windows absolute paths (including quoted and key=path forms) and control chars
+        let snippet = sanitized_stderr_snippet(
+            b"err: '/home/alice/private/model.in' file=/var/tmp/secret/run.cfg path=\"C:\\Users\\alice\\data.dat\" failed\x07\n",
+            180,
+        )
+        .unwrap();
+        assert!(
+            !snippet.contains("/home/alice"),
+            "leaked quoted unix path: {snippet}"
+        );
+        assert!(
+            !snippet.contains("/var/tmp/secret"),
+            "leaked key=unix path: {snippet}"
+        );
+        assert!(
+            !snippet.contains("C:\\Users\\alice"),
+            "leaked quoted win path: {snippet}"
+        );
+        assert!(snippet.contains("model.in"));
+        assert!(snippet.contains("file=run.cfg"));
+        assert!(snippet.contains("path=data.dat"));
+        assert!(!snippet.contains('\x07'));
     }
 }

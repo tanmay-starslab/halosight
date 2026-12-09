@@ -19,11 +19,23 @@ import {
   effectiveFpsCap,
   effectiveRendererPreference,
   headerViewTooltips,
+  isResearchOnlyNativeMenuAction,
   isResearchOnlyShortcut,
+  isShortcutLabelResearchOnly,
   scaleHasHostHalo,
   settingsControlRules,
+  shortcutLabelToKeyLike,
   terminalPresetState,
 } from '../controlRules';
+import {
+  CGM_SHORTCUT_SCOPE,
+  IN_3D_VIEW_SCOPE,
+  RESEARCH_ONLY_SHORTCUT_NOTE,
+  SHORTCUT_GROUPS,
+  shortcutExplorerNote,
+  shortcutScope,
+} from '../../components/ShortcutsModal';
+import { renderHelpShortcutsHtml } from '../../components/HelpModal';
 import { primaryShortcutAction, type PrimaryShortcutContext, type ShortcutKeyLike } from '../shortcutKeys';
 import { classifyDeviceTier, clampFpsCapToTier } from '../adaptiveFpsGovernor';
 
@@ -90,12 +102,16 @@ describe('controlRules: Settings rule table', () => {
 
   it('ionization options name the table each one loads (registry strings from ionization.rs)', () => {
     const byValue = Object.fromEntries(IONIZATION_TABLE_OPTIONS.map((o) => [o.value, o.tip]));
-    assert.match(byValue.hm12, /CLOUDY c17\.03 FG11/);
+    const labelByValue = Object.fromEntries(IONIZATION_TABLE_OPTIONS.map((o) => [o.value, o.label]));
+    assert.equal(labelByValue.fg11, 'FG11');
+    assert.equal(labelByValue.fg20, 'FG20');
+    assert.equal(labelByValue.cie, 'CIE');
+    assert.match(byValue.fg11, /CLOUDY c17\.03 FG11/);
     assert.match(byValue.fg20, /CLOUDY c23\.01 FG20/);
     assert.match(byValue.cie, /CLOUDY toolkit only/);
     // the SpectraPane mapping these tips describe
     const spectra = readUi('components/SpectraPane.ts');
-    assert.match(spectra, /'fg20'\s*\?\s*'c23-fg20'[\s\S]{0,80}'hm12'\s*\?\s*'c17-fg11'\s*:\s*null/);
+    assert.match(spectra, /'fg20'\s*\?\s*'c23-fg20'[\s\S]{0,80}'fg11'\s*\?\s*'c17-fg11'\s*:\s*null/);
   });
 
   it('a layout preset is active only while its density and split still hold', () => {
@@ -248,6 +264,42 @@ describe('controlRules: Explorer blocks Research shortcuts', () => {
     assert.match(readUi('main.ts'), /isResearchOnlyShortcut\(e, primaryAction, [\s\S]{0,200}if \(primaryAction \|\| e\.altKey\) e\.preventDefault\(\);/);
   });
 
+  it('HelpModal reads SHORTCUT_GROUPS and marks tab scopes and Explorer-blocked shortcuts from isResearchOnlyShortcut', () => {
+    const helpSrc = readUi('components/HelpModal.ts');
+    assert.match(helpSrc, /from '\.\/ShortcutsModal'/);
+    assert.ok(!helpSrc.includes('<td><kbd>Space</kbd></td>'), 'HelpModal must not duplicate the shortcut table');
+
+    const html = renderHelpShortcutsHtml();
+    assert.ok(html.includes(CGM_SHORTCUT_SCOPE));
+    assert.ok(html.includes(IN_3D_VIEW_SCOPE));
+    assert.ok(html.includes(RESEARCH_ONLY_SHORTCUT_NOTE));
+
+    // Every SHORTCUT_GROUPS row appears in HelpModal with accurate scope and Explorer-blocked status.
+    const rowRe = /<tr><td>[\s\S]*?<\/td><td>([\s\S]*?)<\/td><td>([\s\S]*?)<\/td><\/tr>/g;
+    const rows = [...html.matchAll(rowRe)];
+    const expectedItems = SHORTCUT_GROUPS.flatMap((group) => group.items.map((item) => ({ group, item })));
+    assert.equal(rows.length, expectedItems.length);
+
+    for (let i = 0; i < expectedItems.length; i++) {
+      const { group, item } = expectedItems[i];
+      const cells = rows[i][2];
+      const scope = shortcutScope(group, item);
+      const blocked = shortcutExplorerNote(group, item);
+      if (scope) assert.ok(cells.includes(scope), `${item.description} missing scope ${scope}`);
+      if (blocked) assert.ok(cells.includes(RESEARCH_ONLY_SHORTCUT_NOTE), `${item.description} must be marked Research-only`);
+      else assert.ok(!cells.includes(RESEARCH_ONLY_SHORTCUT_NOTE), `${item.description} must not be marked Research-only`);
+    }
+
+    // Spot-check key Explorer-blocked vs Explorer-safe labels against shortcutLabelToKeyLike.
+    assert.equal(isShortcutLabelResearchOnly('Mod+J'), true);
+    assert.equal(isShortcutLabelResearchOnly('A'), true);
+    assert.equal(isShortcutLabelResearchOnly('Alt+1'), true);
+    assert.equal(isShortcutLabelResearchOnly('Mod+K'), false);
+    assert.equal(isShortcutLabelResearchOnly('Shift+E'), false);
+    assert.equal(isShortcutLabelResearchOnly('Alt+B'), false);
+    assert.equal(shortcutLabelToKeyLike('Click Ion'), null);
+  });
+
   it('the guard runs before every shortcut branch in handleGlobalShortcut', () => {
     const main = readUi('main.ts');
     const guard = main.indexOf('isResearchOnlyShortcut(e, primaryAction,');
@@ -311,5 +363,44 @@ describe('controlRules: command palette context table', () => {
     assert.ok(!src.includes('Guided 3D Discovery'));
     // both run sites go through runItem (switch to Research for non-Explorer items)
     assert.equal((src.match(/item\.run\(\)/g) ?? []).length, 1, 'only runItem may call item.run()');
+  });
+});
+
+describe('controlRules: native OS menu Explorer-mode guard', () => {
+  it('blocks Research-only native menu actions in Explorer mode and allows Explorer-safe ones', () => {
+    for (const id of [
+      'menu:open-hdf5',
+      'menu:export-figure',
+      'menu:session',
+      'menu:layout-split',
+      'menu:layout-3d',
+      'menu:layout-spectra',
+      'menu:tab-analysis',
+    ]) {
+      assert.equal(isResearchOnlyNativeMenuAction(id), true, `${id} must be blocked in Explorer`);
+    }
+    for (const id of [
+      'menu:toggle-theme',
+      'menu:toggle-perf-hud',
+      'menu:scale-ism',
+      'menu:scale-cgm',
+      'menu:scale-icm',
+      'menu:scale-igm',
+      'menu:docs',
+      'menu:help',
+      'menu:updater',
+    ]) {
+      assert.equal(isResearchOnlyNativeMenuAction(id), false, `${id} must stay allowed in Explorer`);
+    }
+  });
+
+  it('handleNativeMenuAction enforces isResearchOnlyNativeMenuAction before dispatching', () => {
+    const main = readUi('main.ts');
+    const handlerStart = main.indexOf('const handleNativeMenuAction = (actionId: string) => {');
+    assert.ok(handlerStart > 0, 'handleNativeMenuAction must exist in ui/src/main.ts');
+    const snippet = main.slice(handlerStart, handlerStart + 450);
+    const guardIdx = snippet.indexOf('isResearchOnlyNativeMenuAction(actionId)');
+    const switchIdx = snippet.indexOf('switch (actionId)');
+    assert.ok(guardIdx > 0 && switchIdx > 0 && guardIdx < switchIdx);
   });
 });

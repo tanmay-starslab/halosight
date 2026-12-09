@@ -460,7 +460,7 @@ export class RadioObservatoryModal {
               <span class="ro-panel-readout mono" data-slot="ro-map-readout">Hover map to inspect I, P, f_pol, α</span>
             </div>
             <div class="ro-map-wrap">
-              <canvas class="ro-map-canvas" data-slot="ro-map-canvas"></canvas>
+              <canvas role="img" class="ro-map-canvas" data-slot="ro-map-canvas" aria-label="Radio Observatory ro 2D spatial map plot"></canvas>
             </div>
             <div class="ro-kpi-strip" data-slot="ro-radio-kpi"></div>
           </section>
@@ -485,7 +485,7 @@ export class RadioObservatoryModal {
                 </label>
               </div>
               <div class="ro-chart-wrap">
-                <canvas class="ro-chart-canvas" data-slot="ro-hi-canvas"></canvas>
+                <canvas role="img" class="ro-chart-canvas" data-slot="ro-hi-canvas" aria-label="Radio Observatory ro hi plot"></canvas>
               </div>
               <div class="ro-hi-kpi mono" data-slot="ro-hi-kpi"></div>
             </div>
@@ -496,7 +496,7 @@ export class RadioObservatoryModal {
                 <span class="ro-btfr-badge mono" data-slot="ro-btfr-badge">Δ_BTFR --</span>
               </div>
               <div class="ro-chart-wrap">
-                <canvas class="ro-chart-canvas" data-slot="ro-btfr-canvas"></canvas>
+                <canvas role="img" class="ro-chart-canvas" data-slot="ro-btfr-canvas" aria-label="Radio Observatory ro btfr plot"></canvas>
               </div>
             </div>
           </section>

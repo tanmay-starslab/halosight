@@ -95,7 +95,7 @@ const FALLBACK_SIMULATIONS: TngSimulationInfo[] = [
     m_dm_msun: 7.5e6,
     is_dark: false,
     scale: 'CGM',
-    description: 'Flagship 110.7 Mpc galaxy population box',
+    description: '110.7 Mpc galaxy population box',
   },
   {
     name: 'TNG300-1',
@@ -414,9 +414,9 @@ function formatNumericValue(val: unknown, kind?: string): string {
 
 const CUTOUT_PROFILE_HINTS: Record<TngCutoutProfile, string> = {
   cgm_minimal:
-    '8 core gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR) | ~4x smaller cutouts, avoids EU 504 timeouts.',
+    '10 gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR, NeutralHydrogenAbundance, GFM_Metals) | ~3x smaller than Full; native H I and tracked metals. Mini snapshots lack the last two, so spectra there use solar-scaled metals and CLOUDY H I.',
   mhd_metals:
-    'CGM Minimal + MagneticField + GFM_Metals (10 gas fields) | MHD topology & multi-element abundances without stellar/DM overhead.',
+    'CGM Minimal + MagneticField (11 gas fields) | MHD topology without stellar/DM overhead.',
   standard:
     'Gas + Stars + Black Holes (PartType0/4/5) | Full multi-component rendering & stellar light.',
   gas_only:
@@ -672,8 +672,8 @@ export class TngApiTab {
   private async refreshSalsaMetadata(): Promise<void> {
     try {
       const [catalog, cache] = await Promise.all([
-        fetchTngSpectraCatalog().catch(() => FALLBACK_SALSA_CATALOG),
-        fetchTngSpectraCache().catch(() => null),
+        fetchTngSpectraCatalog({ maxRetries: 2 }).catch(() => FALLBACK_SALSA_CATALOG),
+        fetchTngSpectraCache({ maxRetries: 2 }).catch(() => null),
       ]);
       this.salsaCatalog = catalog;
       if (catalog.has_server_key) {
@@ -793,7 +793,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn is-active"
-          role="tab"
+          role="tab" tabindex="0"
           aria-selected="true"
           data-tng-mode="cutout_only"
           data-mode-alias="cutout-only"
@@ -801,7 +801,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn"
-          role="tab"
+          role="tab" tabindex="-1"
           aria-selected="false"
           data-tng-mode="spectra_only"
           data-mode-alias="spectra-only"
@@ -809,7 +809,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn"
-          role="tab"
+          role="tab" tabindex="-1"
           aria-selected="false"
           data-tng-mode="cutout_and_spectra"
           data-mode-alias="both"
@@ -996,8 +996,8 @@ export class TngApiTab {
           <label class="tng-field tng-preset-field">
             <span class="tng-label">Cutout Field Profile</span>
             <select class="studio-select tng-select" data-slot="tng-fields-preset" aria-label="Cutout field subset profile">
-              <option value="cgm_minimal" selected>CGM Minimal (Fast, ~4x smaller)</option>
-              <option value="mhd_metals">MHD + Metals (B-field + GFM_Metals)</option>
+              <option value="cgm_minimal" selected>CGM Minimal (~3x smaller than Full)</option>
+              <option value="mhd_metals">MHD + Metals (CGM Minimal + B-field)</option>
               <option value="standard">Standard (Gas + Stars + BH)</option>
               <option value="gas_only">Gas Only (All Gas + MHD)</option>
               <option value="full">Full All Fields (Gas + Stars + BH + DM)</option>
@@ -2319,7 +2319,17 @@ export class TngApiTab {
         () => {
           uisfx.play('select');
           this.subhaloIdInput.value = String(row.id);
-          void this.fetchAndOpenSubhalo(row.sim, row.snap, row.id);
+          // Since #1628 cached Standard and Gas Only cutouts no longer satisfy CGM Minimal; open them
+          // instead of overwriting their stars, BHs or MagneticField with a smaller download
+          const keepCached =
+            (row.cached_preset === 'standard' || row.cached_preset === 'gas_only') &&
+            this.fieldsPresetSelect.value === 'cgm_minimal';
+          void this.fetchAndOpenSubhalo(
+            row.sim,
+            row.snap,
+            row.id,
+            keepCached ? (row.cached_preset as TngCutoutProfile) : undefined,
+          );
         },
       );
 
@@ -2442,6 +2452,10 @@ export class TngApiTab {
         () => {
           if (!item.cutoutPath) return;
           uisfx.play('select');
+          this.setStatus(
+            `Opening ${item.sim} Snap ${item.snap} Subhalo ${item.subhaloId}...`,
+            'loading',
+          );
           void this.onOpenCutout({
             path: item.cutoutPath,
             sim: item.sim,
@@ -2451,6 +2465,8 @@ export class TngApiTab {
             cached: true,
             bytes: item.bytes,
             elapsedMs: 1.0,
+          }).catch((err) => {
+            this.setStatus(err instanceof Error ? err.message : String(err), 'error');
           });
         },
       );
@@ -2570,9 +2586,14 @@ export class TngApiTab {
         this.getSessionApiKey(),
       );
 
+      // cgm_minimal without GFM_Metals only comes from the mini-snapshot retry (#1628)
+      const miniNote =
+        res.fields_preset === 'cgm_minimal' && res.meta?.cutout_query && !res.meta.cutout_query.includes('GFM_Metals')
+          ? ' Mini snapshot: solar-scaled metals, CLOUDY H I.'
+          : '';
       const summary = res.cached
-        ? `Loaded from SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}). Opening in 3D...`
-        : `Downloaded ${formatBytes(res.bytes)} (${res.fields_preset}) and cached on SSD in ${formatLatency(res.elapsed_ms)}. Opening in 3D...`;
+        ? `Loaded from SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}).${miniNote} Opening in 3D...`
+        : `Downloaded ${formatBytes(res.bytes)} (${res.fields_preset}) and cached on SSD in ${formatLatency(res.elapsed_ms)}.${miniNote} Opening in 3D...`;
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
@@ -3059,6 +3080,7 @@ export class TngApiTab {
           local_path: localPath,
         },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       const firstLine = payload.lines[0];
       const summaryBit = firstLine
@@ -3129,6 +3151,7 @@ export class TngApiTab {
             local_path: localPath,
           },
           this.getSessionApiKey(),
+          { maxRetries: 2 },
         );
         sightlines = slRes.sightlines;
         if (matchEpoch === this.sightlineMatchEpoch) {
@@ -3163,6 +3186,7 @@ export class TngApiTab {
           local_path: localPath,
         },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       this.setSalsaStatus(
         `Matched ${sightlines.length} SALSA rays | Pinned Ray #${payload.ray_index ?? '?'} (${instrument} ${ion})`,
@@ -3388,6 +3412,7 @@ export class TngApiTab {
       const res = await fetchTngSpectraFiles(
         { sim, include_integrals: true, source: 'auto' },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       this.renderSalsaHostedFiles(
         res.files,

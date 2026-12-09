@@ -45,8 +45,30 @@ export interface SembachSavageKinematics extends KinematicsResult {
 }
 
 const FLUX_TAU_FLOOR = 1e-4;
+const AOD_ERR_FLUX_FLOOR = 0.005;
+const MAX_LOG_N_AOD_ERR_DEX = 2.0;
 const SATURATION_FLUX_THRESHOLD = 0.05;
 const LN10 = Math.LN10;
+
+/**
+ * Resolve per-pixel 1-sigma flux uncertainty array for Legendre continuum fitting:
+ * uses `specFluxErr` when length matches `n` (replacing non-finite/non-positive entries
+ * with `1 / pixelSnr`), otherwise fills uniformly with `1 / pixelSnr`.
+ */
+export function resolveContinuumFluxErr(
+  n: number,
+  specFluxErr: ArrayLike<number> | undefined | null,
+  pixelSnrVal: number,
+): Float64Array {
+  const fallbackSigma = Number.isFinite(pixelSnrVal) && pixelSnrVal > 0 ? 1.0 / pixelSnrVal : 1.0 / 25;
+  const out = new Float64Array(n);
+  const hasSpecErr = Boolean(specFluxErr && specFluxErr.length === n);
+  for (let i = 0; i < n; i++) {
+    const e = hasSpecErr ? Number(specFluxErr![i]) : NaN;
+    out[i] = Number.isFinite(e) && e > 0 ? e : fallbackSigma;
+  }
+  return out;
+}
 
 function evalOrthonormalLegendre(u: number, degree: number, out: Float64Array): void {
   out[0] = Math.SQRT1_2; // sqrt(0.5) * P_0(u)
@@ -476,24 +498,37 @@ export function computeSembachSavageKinematics(
   const nRaw = Math.min(velKms.length, flux.length);
   if (nRaw < 2 || !Number.isFinite(lambda0A) || lambda0A <= 0) return zero;
 
-  // Build ascending finite sample arrays
-  const isDesc = Number(velKms[nRaw - 1]) < Number(velKms[0]);
-  let vs: number[] = [];
-  let fs: number[] = [];
-  let ces: number[] = [];
-  for (let idx = 0; idx < nRaw; idx++) {
-    const i = isDesc ? nRaw - 1 - idx : idx;
+  // Filter non-finite velocity samples BEFORE detecting descending/non-monotonic order
+  // so NaN/Inf endpoints never bypass direction normalization.
+  const triples: Array<[number, number, number]> = [];
+  for (let i = 0; i < nRaw; i++) {
     const v = Number(velKms[i]);
     if (!Number.isFinite(v)) continue;
     const fRaw = Number(flux[i]);
     const f = Number.isFinite(fRaw) ? fRaw : 1.0;
     const ceRaw = continuumRelErr && i < continuumRelErr.length ? Number(continuumRelErr[i]) : 0;
     const ce = Number.isFinite(ceRaw) && ceRaw > 0 ? ceRaw : 0;
-    vs.push(v);
-    fs.push(f);
-    ces.push(ce);
+    triples.push([v, f, ce]);
   }
-  if (vs.length < 2) return zero;
+  if (triples.length < 2) return zero;
+
+  let ascending = true;
+  let descending = true;
+  for (let i = 1; i < triples.length; i++) {
+    if (triples[i][0] < triples[i - 1][0]) ascending = false;
+    if (triples[i][0] > triples[i - 1][0]) descending = false;
+  }
+  if (!ascending) {
+    if (descending) {
+      triples.reverse();
+    } else {
+      triples.sort((a, b) => a[0] - b[0]);
+    }
+  }
+
+  let vs: number[] = triples.map((t) => t[0]);
+  let fs: number[] = triples.map((t) => t[1]);
+  let ces: number[] = triples.map((t) => t[2]);
 
   // Optional window clipping with exact linear boundary interpolation
   if (window) {
@@ -577,7 +612,7 @@ export function computeSembachSavageKinematics(
       tauContDv += ce * w;
     }
     if (sigmaF > 0) {
-      const fEff = Math.max(SATURATION_FLUX_THRESHOLD, f);
+      const fEff = Math.max(AOD_ERR_FLUX_FLOOR, f);
       const dTau = (sigmaF / fEff) * w;
       tauStatVar += dTau * dTau;
     }
@@ -617,11 +652,11 @@ export function computeSembachSavageKinematics(
   let logNAodErrCont = 0;
   if (Number.isFinite(fOsc) && fOsc > 0) {
     const nAod = (AOD_CONST / (fOsc * lambda0A)) * totalTauDv;
-    if (nAod > 0 && Number.isFinite(nAod)) {
+    if (nAod > 1.0 && Number.isFinite(nAod)) {
       logNAod = Math.log10(nAod);
-      logNAodErrStat = Math.sqrt(tauStatVar) / (totalTauDv * LN10);
-      logNAodErrCont = tauContDv / (totalTauDv * LN10);
-      logNAodErr = Math.hypot(logNAodErrStat, logNAodErrCont);
+      logNAodErrStat = Math.min(MAX_LOG_N_AOD_ERR_DEX, Math.sqrt(tauStatVar) / (totalTauDv * LN10));
+      logNAodErrCont = Math.min(MAX_LOG_N_AOD_ERR_DEX, tauContDv / (totalTauDv * LN10));
+      logNAodErr = Math.min(MAX_LOG_N_AOD_ERR_DEX, Math.hypot(logNAodErrStat, logNAodErrCont));
     }
   }
 

@@ -197,6 +197,7 @@
 .spectra-root input[type='range']::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
+  margin-top: -5px;
   border-radius: 50%;
   background: var(--tactile-slider-thumb);
   border: 2px solid var(--tactile-slider-thumb-border);

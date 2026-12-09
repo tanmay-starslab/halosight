@@ -2,13 +2,14 @@
 //!
 //! Routes wired in `crates/cgs-server/src/lib.rs`:
 //! - `GET  /api/upstream-sed/status`          — probe real installed versions of `msaexp`,
-//!   `grizli`, `galapy`, `dsps`, `prospect`, `bagpipes`, `ppxf`, `lenstronomy`, `emcee`,
-//!   `dynesty`, and `astropy`.
+//!   `grizli`, `galapy`, `dsps`, `prospect`, `bagpipes`, `ppxf`, `emcee`,
+//!   `dynesty`, `nautilus`, and `astropy`.
 //! - `POST /api/upstream-sed/load-photometry` — path-confined loader for local FITS/CSV/TSV
 //!   photometry tables or JWST 1D spectra.
 //! - `POST /api/upstream-sed/run`             — execute SED/JWST fitting & Bayesian posterior
-//!   sampling using the real installed upstream package when available, falling back cleanly
-//!   with `engine_mode: "upstream" | "builtin_preview"` provenance, best-fit SED, posterior
+//!   sampling using the real installed upstream package (`msaexp`, `bagpipes`, `prospector`,
+//!   `dsps`, `galapy`) in its managed `sed`/`jax` uv env when available, falling back cleanly
+//!   with `engine_mode: "upstream" | "analytical_preview"` provenance, best-fit SED, posterior
 //!   quantiles, 2D corner marginals, and a reproducible Python script.
 
 use axum::{
@@ -23,7 +24,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -45,6 +46,12 @@ const ALLOWED_WORKER_ENV_VARS: &[&str] = &[
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
     "PYTHONPATH",
+    "SPS_HOME",
+    "CGS_DSPS_SSP_FILE",
+    "DSPS_SSP_FILE",
+    "GALAPY_DATA_DIR",
+    "JAX_PLATFORMS",
+    "XLA_FLAGS",
 ];
 
 fn sed_run_semaphore() -> &'static Semaphore {
@@ -54,8 +61,26 @@ fn sed_run_semaphore() -> &'static Semaphore {
 
 /// Maximum wall-clock timeout for `GET /api/upstream-sed/status` and `load-photometry`.
 const PROBE_TIMEOUT_SECS: u64 = 15;
-/// Maximum wall-clock timeout for `POST /api/upstream-sed/run`.
+/// Maximum wall-clock timeout for `POST /api/upstream-sed/run` (analytical preview fallback).
 const RUN_TIMEOUT_SECS: u64 = 60;
+/// Real upstream SED fits (msaexp, bagpipes, prospector, dsps, galapy) in managed envs
+/// can take 1-10 minutes. The worker is killed on timeout or client abort (`kill_on_drop`).
+const UPSTREAM_SED_RUN_TIMEOUT_SECS: u64 = 600;
+/// Allowed NIRSpec dispersers for msaexp runs.
+const ALLOWED_MSAEXP_GRATINGS: &[&str] = &["prism", "g140m", "g235m", "g395m"];
+/// Allowed SFH models for upstream SED engines.
+const ALLOWED_SFH_MODELS: &[&str] = &[
+    "exponential",
+    "delayed",
+    "delayed_tau",
+    "parametric_sfh",
+    "continuity_sfh",
+    "in_situ",
+];
+/// Allowed dust attenuation laws for upstream SED engines.
+const ALLOWED_DUST_LAWS: &[&str] = &["calzetti", "cardelli", "cf00", "salim"];
+/// Allowed SSP template extensions for DSPS.
+const ALLOWED_SSP_EXTENSIONS: &[&str] = &["h5", "hdf5"];
 /// Maximum stdout bytes accepted from `scripts/upstream_sed_worker.py`.
 const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum local photometry/spectrum file size (50 MiB).
@@ -63,7 +88,7 @@ const MAX_PHOTOMETRY_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum number of photometry/spectrum points accepted by `POST /api/upstream-sed/run`.
 const MAX_INPUT_POINTS: usize = 4096;
 
-/// Allowed upstream JWST/SED/cosmology engines.
+/// Allowed upstream JWST/SED engines.
 pub const ALLOWED_SED_ENGINES: &[&str] = &[
     "msaexp",
     "grizli",
@@ -73,11 +98,10 @@ pub const ALLOWED_SED_ENGINES: &[&str] = &[
     "prospector",
     "bagpipes",
     "ppxf",
-    "lenstronomy",
 ];
 
 /// Allowed posterior samplers.
-pub const ALLOWED_SAMPLERS: &[&str] = &["auto", "emcee", "dynesty", "builtin_affine_mcmc"];
+pub const ALLOWED_SAMPLERS: &[&str] = &["auto", "emcee", "dynesty", "nautilus", "builtin_affine_mcmc"];
 
 /// Allowed file extensions for local photometry / JWST 1D spectrum loading.
 const ALLOWED_PHOTOMETRY_EXTENSIONS: &[&str] = &["csv", "tsv", "txt", "dat", "fits", "fit"];
@@ -90,6 +114,9 @@ pub struct UpstreamSedPackageStatus {
     pub installed: bool,
     pub version: Option<String>,
     pub install_command: String,
+    /// Managed env this row was probed in (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +175,21 @@ pub struct UpstreamSedRunRequest {
     pub n_steps: usize,
     #[serde(default = "default_seed")]
     pub seed: u64,
+    /// NIRSpec disperser for msaexp (`prism`, `g140m`, `g235m`, `g395m`); inferred when absent.
+    #[serde(default)]
+    pub grating: Option<String>,
+    /// SFH parameterization for upstream SED engines (`exponential`, `delayed`, `parametric_sfh`, etc.).
+    #[serde(default)]
+    pub sfh_model: Option<String>,
+    /// Dust attenuation law (`Calzetti`, `Cardelli`, `CF00`, `Salim`).
+    #[serde(default)]
+    pub dust_law: Option<String>,
+    /// Optional path-confined SSP template HDF5 file for upstream DSPS execution.
+    #[serde(default)]
+    pub ssp_file: Option<String>,
+    /// Explicitly force HaloSight's Analytical Preview fallback even if upstream is installed.
+    #[serde(default)]
+    pub force_analytical_preview: bool,
 }
 
 fn default_engine() -> String {
@@ -228,14 +270,15 @@ pub struct CornerMarginals {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// Non-redshift fields are null when the engine does not fit them (msaexp fits z only).
 pub struct BestFitSummary {
     pub z: f64,
-    pub log_mstar: f64,
-    pub av_mag: f64,
-    pub log_age_gyr: f64,
-    pub log_z_zsun: f64,
-    pub sfr_msun_yr: f64,
-    pub m_uv: f64,
+    pub log_mstar: Option<f64>,
+    pub av_mag: Option<f64>,
+    pub log_age_gyr: Option<f64>,
+    pub log_z_zsun: Option<f64>,
+    pub sfr_msun_yr: Option<f64>,
+    pub m_uv: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +289,9 @@ pub struct UpstreamSedRunResponse {
     pub sampler_used: String,
     pub sampler_version: Option<String>,
     pub provenance_note: String,
+    /// Present when `engine_mode == "analytical_preview"` to explain why upstream did not run.
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
     pub data_kind: String,
     pub n_points: usize,
     pub n_samples: usize,
@@ -253,7 +299,8 @@ pub struct UpstreamSedRunResponse {
     pub reduced_chi2: f64,
     pub dof: usize,
     pub bic: f64,
-    pub log_evidence: f64,
+    /// Null when the engine does not compute an evidence (msaexp chi2 grid).
+    pub log_evidence: Option<f64>,
     pub best_fit: BestFitSummary,
     pub sed_curve: Vec<SedCurvePoint>,
     pub obs_residuals: Vec<ObsResidualPoint>,
@@ -261,6 +308,9 @@ pub struct UpstreamSedRunResponse {
     pub corner_marginals: CornerMarginals,
     pub reproducible_script: String,
     pub bibtex: String,
+    /// Managed env the run used (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 /// Resolve `scripts/upstream_sed_worker.py` across repo root, crate test dir, or env override.
@@ -271,12 +321,7 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
             return Ok(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/upstream_sed_worker.py"),
-        PathBuf::from("../scripts/upstream_sed_worker.py"),
-        PathBuf::from("../../scripts/upstream_sed_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/upstream_sed_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("upstream_sed_worker.py");
     for c in candidates {
         if c.is_file() {
             return Ok(std::fs::canonicalize(&c).unwrap_or(c));
@@ -288,7 +333,28 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
     )
 }
 
+/// Managed env a run of `engine` uses: only run engines route; samplers run inside the
+/// engine's interpreter.
+fn engine_group(engine: &str) -> Option<&'static str> {
+    let e = engine.trim().to_ascii_lowercase();
+    ALLOWED_SED_ENGINES
+        .contains(&e.as_str())
+        .then(|| crate::envs::group_for_toolkit(&e))
+        .flatten()
+}
+
+/// Managed env a status package row belongs to: covers both run engines and posterior samplers.
+fn status_package_group(pkg: &str) -> Option<&'static str> {
+    let e = pkg.trim().to_ascii_lowercase();
+    (ALLOWED_SED_ENGINES.contains(&e.as_str())
+        || matches!(e.as_str(), "emcee" | "dynesty" | "nautilus"))
+    .then(|| crate::envs::group_for_toolkit(&e))
+    .flatten()
+}
+
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn invoke_worker(
+    (python_exe, group): (&str, Option<&str>),
     mode: &str,
     stdin_payload: Option<&[u8]>,
     timeout_secs: u64,
@@ -310,9 +376,7 @@ async fn invoke_worker(
     };
 
     let script = resolve_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let python_exe = resolve_python_executable();
-
-    let mut cmd = Command::new(&python_exe);
+    let mut cmd = Command::new(python_exe);
     cmd.arg(&script)
         .arg("--mode")
         .arg(mode)
@@ -333,6 +397,7 @@ async fn invoke_worker(
         }
     }
     cmd.env("MPLBACKEND", "Agg");
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     #[cfg(unix)]
     {
@@ -348,13 +413,13 @@ async fn invoke_worker(
     let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     let stdin_handle = child.stdin.take();
-    let mut stdout_handle = child.stdout.take().ok_or_else(|| {
+    let stdout_handle = child.stdout.take().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Upstream SED worker stdout pipe unavailable".to_string(),
         )
     })?;
-    let mut stderr_handle = child.stderr.take().ok_or_else(|| {
+    let stderr_handle = child.stderr.take().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Upstream SED worker stderr pipe unavailable".to_string(),
@@ -372,20 +437,21 @@ async fn invoke_worker(
                 Ok(())
             }
         };
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let mut limited_out = (&mut stdout_handle).take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
-        let mut limited_err = (&mut stderr_handle).take(64 * 1024);
         let (w_res, o_res, e_res, status_res) = tokio::join!(
             write_fut,
-            limited_out.read_to_end(&mut out_buf),
-            limited_err.read_to_end(&mut err_buf),
+            crate::upstream_runner::read_bounded_and_drain(stdout_handle, MAX_WORKER_STDOUT_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stderr_handle, 64 * 1024),
             child.wait()
         );
-        (w_res, o_res, e_res, status_res, out_buf, err_buf)
+        let (out_buf, out_truncated) = match o_res {
+            Ok(pair) => (Ok(pair.0), pair.1),
+            Err(e) => (Err(e), false),
+        };
+        let err_buf = e_res.map(|(b, _)| b).unwrap_or_default();
+        (w_res, out_buf, out_truncated, status_res, err_buf)
     };
 
-    let (w_res, o_res, _e_res, status_res, out_buf, err_buf) =
+    let (w_res, o_res, out_truncated, status_res, err_buf) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), io_fut).await {
             Ok(tuple) => {
                 pg_guard.disarm();
@@ -412,15 +478,13 @@ async fn invoke_worker(
             ));
         }
     }
-
-    o_res.map_err(|e| {
+    let out_buf = o_res.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed reading worker stdout: {e}"),
+            format!("Failed reading upstream SED worker stdout: {e}"),
         )
     })?;
-
-    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+    if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "Upstream SED worker output exceeded 8 MiB safety cap".to_string(),
@@ -458,17 +522,80 @@ pub async fn upstream_sed_status_handler(State(state): State<AppState>) -> Respo
             .into_response();
     }
 
-    match invoke_worker("status", None, PROBE_TIMEOUT_SECS).await {
-        Ok(bytes) => match serde_json::from_slice::<UpstreamSedStatusResponse>(&bytes) {
-            Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Invalid worker status JSON: {e}") })),
-            )
-                .into_response(),
-        },
-        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    let default_python = resolve_python_executable();
+    let parsed = invoke_worker((&default_python, None), "status", None, PROBE_TIMEOUT_SECS)
+        .await
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Invalid worker status JSON: {e}"),
+                )
+            })
+        });
+    let mut val = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+    };
+    overlay_managed_status(&state, &mut val).await;
+    match serde_json::from_value::<UpstreamSedStatusResponse>(val) {
+        Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Invalid worker status JSON: {e}") })),
+        )
+            .into_response(),
     }
+}
+
+/// Rows of engines and samplers that run in an installed managed env describe that env; the
+/// engine list, sampler list, and installed count follow.
+async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
+    let groups = state.envs.managed_groups(
+        ALLOWED_SED_ENGINES
+            .iter()
+            .copied()
+            .chain(["emcee", "dynesty", "nautilus"]),
+    );
+    if groups.is_empty() {
+        return;
+    }
+    for (g, py) in groups {
+        let probe = invoke_worker((&py, Some(g)), "status", None, PROBE_TIMEOUT_SECS)
+            .await
+            .map_err(|(_, e)| e)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        crate::envs::overlay_status_rows(
+            val,
+            &probe,
+            g,
+            ("packages", "name", "installed"),
+            status_package_group,
+        );
+    }
+    let rows = val["packages"].as_array().cloned().unwrap_or_default();
+    let installed = |p: &&serde_json::Value| p["installed"] == true;
+    val["installed_count"] = serde_json::json!(rows.iter().filter(installed).count());
+    val["upstream_engines_available"] = rows
+        .iter()
+        .filter(installed)
+        .filter(|p| {
+            // the worker's own rule (`handle_status`)
+            matches!(
+                p["category"].as_str(),
+                Some("jwst_spectroscopy" | "sed_modeling" | "spectroscopy" | "cosmology_lensing")
+            )
+        })
+        .map(|p| p["name"].clone())
+        .collect();
+    val["samplers_available"] = rows
+        .iter()
+        .filter(installed)
+        .filter(|p| p["category"].as_str() == Some("sampler"))
+        .map(|p| p["name"].clone())
+        .collect();
 }
 
 /// `POST /api/upstream-sed/load-photometry`
@@ -550,7 +677,16 @@ pub async fn upstream_sed_load_photometry_handler(
         }
     };
 
-    match invoke_worker("load-photometry", Some(&payload), PROBE_TIMEOUT_SECS).await {
+    // Reading a file needs no toolkit: the default interpreter, as before.
+    let default_python = resolve_python_executable();
+    match invoke_worker(
+        (&default_python, None),
+        "load-photometry",
+        Some(&payload),
+        PROBE_TIMEOUT_SECS,
+    )
+    .await
+    {
         Ok(bytes) => match serde_json::from_slice::<LoadPhotometryResponse>(&bytes) {
             Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
             Err(e) => (
@@ -626,6 +762,32 @@ pub fn validate_run_request(req: &UpstreamSedRunRequest) -> Result<(), String> {
             ));
         }
     }
+    if let Some(g) = &req.grating {
+        if !ALLOWED_MSAEXP_GRATINGS.contains(&g.trim().to_ascii_lowercase().as_str()) {
+            return Err(format!(
+                "Unsupported grating '{g}'. Allowed: {}",
+                ALLOWED_MSAEXP_GRATINGS.join(", ")
+            ));
+        }
+    }
+    if let Some(sfh) = &req.sfh_model {
+        let trimmed = sfh.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && !ALLOWED_SFH_MODELS.contains(&trimmed.as_str()) {
+            return Err(format!(
+                "Unsupported sfh_model '{sfh}'. Allowed: {}",
+                ALLOWED_SFH_MODELS.join(", ")
+            ));
+        }
+    }
+    if let Some(dust) = &req.dust_law {
+        let trimmed = dust.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && !ALLOWED_DUST_LAWS.contains(&trimmed.as_str()) {
+            return Err(format!(
+                "Unsupported dust_law '{dust}'. Allowed: {}",
+                ALLOWED_DUST_LAWS.join(", ")
+            ));
+        }
+    }
     if !(8..=64).contains(&req.n_walkers) {
         return Err("n_walkers must be between 8 and 64".to_string());
     }
@@ -654,7 +816,49 @@ pub async fn upstream_sed_run_handler(
             .into_response();
     }
 
-    let payload = match serde_json::to_vec(&req) {
+    let mut worker_payload = match serde_json::to_value(&req) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Serialization error: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(raw_ssp) = req.ssp_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let allowed_roots = upstream_runner::allowed_upstream_data_roots(Some(state.cache.root()));
+        let canonical = match security::validate_confined_local_path(raw_ssp, &allowed_roots, true) {
+            Ok(p) => p,
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                    .into_response();
+            }
+        };
+        let ext = canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !ALLOWED_SSP_EXTENSIONS.contains(&ext.as_str()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Unsupported SSP template extension. Allowed: h5, hdf5"
+                })),
+            )
+                .into_response();
+        }
+        let allowed_root_strings: Vec<String> = allowed_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        worker_payload["ssp_file"] = serde_json::json!(canonical.to_string_lossy());
+        worker_payload["allowed_roots"] = serde_json::json!(allowed_root_strings);
+    }
+
+    let payload = match serde_json::to_vec(&worker_payload) {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -665,9 +869,28 @@ pub async fn upstream_sed_run_handler(
         }
     };
 
-    match invoke_worker("run", Some(&payload), RUN_TIMEOUT_SECS).await {
+    let engine_lc = req.engine.trim().to_ascii_lowercase();
+    let is_real_upstream_engine = matches!(
+        engine_lc.as_str(),
+        "msaexp" | "bagpipes" | "prospector" | "prospect" | "dsps" | "galapy"
+    );
+    let timeout = if is_real_upstream_engine && !req.force_analytical_preview {
+        UPSTREAM_SED_RUN_TIMEOUT_SECS
+    } else {
+        RUN_TIMEOUT_SECS
+    };
+    let (python, group) = match engine_group(&req.engine) {
+        Some(_) => state
+            .envs
+            .toolkit_python(&engine_lc, resolve_python_executable),
+        None => (resolve_python_executable(), None),
+    };
+    match invoke_worker((&python, group), "run", Some(&payload), timeout).await {
         Ok(bytes) => match serde_json::from_slice::<UpstreamSedRunResponse>(&bytes) {
-            Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
+            Ok(mut parsed) => {
+                parsed.env_group = group.map(str::to_string);
+                (StatusCode::OK, Json(parsed)).into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("Invalid SED run JSON: {e}") })),
@@ -705,8 +928,20 @@ mod tests {
             n_walkers: 16,
             n_steps: 80,
             seed: 7,
+            grating: None,
+            sfh_model: None,
+            dust_law: None,
+            ssp_file: None,
+            force_analytical_preview: false,
         };
         assert!(validate_run_request(&req).is_err());
+
+        let mut bad_grating = req.clone();
+        bad_grating.engine = "msaexp".to_string();
+        bad_grating.grating = Some("g999x; rm".to_string());
+        assert!(validate_run_request(&bad_grating).is_err());
+        bad_grating.grating = Some("G395M".to_string());
+        assert!(validate_run_request(&bad_grating).is_ok());
 
         req.engine = "msaexp".to_string();
         req.priors.insert("z".to_string(), [5.0, 2.0]);
@@ -730,7 +965,7 @@ mod tests {
         }];
         assert!(validate_run_request(&bad_pt).is_err());
 
-        let mut bad_err = req;
+        let mut bad_err = req.clone();
         bad_err.points = vec![PhotometryPoint {
             label: "F115W".to_string(),
             wave_um: 1.15,
@@ -739,10 +974,23 @@ mod tests {
             snr: None,
         }];
         assert!(validate_run_request(&bad_err).is_err());
+
+        let mut bad_sfh = req.clone();
+        bad_sfh.sfh_model = Some("invalid_sfh".to_string());
+        assert!(validate_run_request(&bad_sfh).is_err());
+        bad_sfh.sfh_model = Some("delayed".to_string());
+        assert!(validate_run_request(&bad_sfh).is_ok());
+
+        let mut bad_dust = req;
+        bad_dust.dust_law = Some("unknown_dust".to_string());
+        assert!(validate_run_request(&bad_dust).is_err());
+        bad_dust.dust_law = Some("Salim".to_string());
+        bad_dust.sampler = "nautilus".to_string();
+        assert!(validate_run_request(&bad_dust).is_ok());
     }
 
     #[tokio::test]
-    async fn status_endpoint_probes_all_11_packages() {
+    async fn status_endpoint_probes_all_12_packages() {
         let app = test_app();
         let res = app
             .oneshot(
@@ -767,13 +1015,34 @@ mod tests {
             "prospect",
             "bagpipes",
             "ppxf",
-            "lenstronomy",
             "emcee",
             "dynesty",
+            "nautilus",
             "astropy",
         ] {
             assert!(names.contains(&expected), "missing probed package {expected}");
         }
+        assert!(
+            !names.contains(&"lenstronomy"),
+            "lenstronomy is a strong-lensing toolkit, not a JWST SED engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_sed_rejects_lenstronomy_engine() {
+        let app = test_app();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-sed/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"engine":"lenstronomy","sampler":"auto"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -854,11 +1123,153 @@ mod tests {
         let body = res.into_body().collect().await.unwrap().to_bytes();
         let parsed: UpstreamSedRunResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed.engine, "bagpipes");
-        assert!(parsed.engine_mode == "upstream" || parsed.engine_mode == "builtin_preview");
+        assert!(parsed.engine_mode == "upstream" || parsed.engine_mode == "analytical_preview");
         assert!(parsed.sed_curve.len() >= 100);
         assert_eq!(parsed.posterior_summary.len(), 5);
         assert_eq!(parsed.corner_marginals.pairs_2d.len(), 6);
         assert!(parsed.reproducible_script.contains("bagpipes"));
         assert!(parsed.bibtex.contains("@article"));
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_rejects_unconfined_ssp_file_and_supports_analytical_preview_flag() {
+        let app = test_app();
+        let bad_ssp = serde_json::json!({
+            "engine": "dsps",
+            "ssp_file": "../../../etc/passwd",
+            "n_walkers": 12,
+            "n_steps": 40,
+            "seed": 42
+        })
+        .to_string();
+        let bad_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-sed/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_ssp))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+        let forced_preview = serde_json::json!({
+            "engine": "prospector",
+            "force_analytical_preview": true,
+            "n_walkers": 12,
+            "n_steps": 40,
+            "seed": 42
+        })
+        .to_string();
+        let ok_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-sed/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(forced_preview))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+        let body = ok_res.into_body().collect().await.unwrap().to_bytes();
+        let parsed: UpstreamSedRunResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.engine_mode, "analytical_preview");
+        assert!(parsed.fallback_reason.is_some());
+    }
+
+    #[test]
+    fn status_package_group_maps_engines_and_samplers() {
+        assert_eq!(status_package_group("bagpipes"), Some("sed"));
+        assert_eq!(status_package_group("ppxf"), Some("ppxf"));
+        assert_eq!(status_package_group("nautilus"), Some("sed"));
+        assert_eq!(status_package_group("emcee"), Some("cgm"));
+        assert_eq!(status_package_group("dynesty"), Some("cgm"));
+        assert_eq!(status_package_group("unknown_pkg"), None);
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_accepts_ppxf_and_nautilus_sampler() {
+        let app = test_app();
+        let payload = serde_json::json!({
+            "engine": "ppxf",
+            "sampler": "nautilus",
+            "force_analytical_preview": true,
+            "n_walkers": 12,
+            "n_steps": 40,
+            "seed": 42
+        })
+        .to_string();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-sed/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: UpstreamSedRunResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.engine, "ppxf");
+        assert_eq!(parsed.engine_mode, "analytical_preview");
+        assert!(parsed.fallback_reason.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overlay_managed_status_updates_samplers_available_from_managed_sed_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-sed-overlay-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs_root");
+        let env_name = "0123456789abcdef-fedcba9876543210";
+        let py_path = crate::envs::venv_python(&envs_root.join("envs/sed").join(env_name));
+        std::fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &py_path,
+            r#"#!/bin/sh
+echo '{"python_version":"3.12.0","packages":[{"name":"bagpipes","display_name":"BAGPIPES","category":"sed_modeling","installed":true,"version":"1.2.0","install_command":"pip install bagpipes"},{"name":"nautilus","display_name":"nautilus","category":"sampler","installed":true,"version":"1.0.4","install_command":"pip install nautilus-sampler"},{"name":"emcee","display_name":"emcee","category":"sampler","installed":false,"version":null,"install_command":"pip install emcee"}],"installed_count":2,"total_count":3,"upstream_engines_available":["bagpipes"],"samplers_available":["nautilus"]}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(envs_root.join("envs/sed/current"), env_name).unwrap();
+
+        let state = AppState::new(tmp.clone(), tmp.join("ui"))
+            .with_envs_manager(crate::envs::EnvsManager::new(Some(envs_root), vec![]));
+
+        let mut val = serde_json::json!({
+            "python_version": "3.12.0",
+            "packages": [
+                {"name": "bagpipes", "display_name": "BAGPIPES", "category": "sed_modeling", "installed": false, "version": null, "install_command": "pip install bagpipes"},
+                {"name": "nautilus", "display_name": "nautilus", "category": "sampler", "installed": false, "version": null, "install_command": "pip install nautilus-sampler"},
+                {"name": "emcee", "display_name": "emcee", "category": "sampler", "installed": false, "version": null, "install_command": "pip install emcee"}
+            ],
+            "installed_count": 0,
+            "total_count": 3,
+            "upstream_engines_available": [],
+            "samplers_available": []
+        });
+
+        overlay_managed_status(&state, &mut val).await;
+        assert_eq!(val["installed_count"], 2);
+        assert_eq!(val["upstream_engines_available"], serde_json::json!(["bagpipes"]));
+        assert_eq!(val["samplers_available"], serde_json::json!(["nautilus"]));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

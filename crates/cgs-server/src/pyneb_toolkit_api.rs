@@ -95,6 +95,27 @@ pub(crate) async fn run_bounded_command<P: AsRef<OsStr>, S: AsRef<OsStr>>(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    run_bounded_command_with_python_isolation(
+        program,
+        args,
+        None,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+    .await
+}
+
+/// Variant of `run_bounded_command` that applies `envs::isolate_managed_python` when `group` is
+/// `Some(...)` so managed venv interpreters cannot inherit host `PYTHONPATH` / user-site packages.
+async fn run_bounded_command_with_python_isolation<P: AsRef<OsStr>, S: AsRef<OsStr>>(
+    program: P,
+    args: &[S],
+    group: Option<&str>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
     let capture_stderr = max_stderr_bytes > 0;
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -107,6 +128,7 @@ pub(crate) async fn run_bounded_command<P: AsRef<OsStr>, S: AsRef<OsStr>>(
         })
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(BoundedCommandError::Spawn)?;
     let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
@@ -164,6 +186,14 @@ struct CachedProbe {
     status: PynebExternalEngineStatus,
     /// Internal executable path/name kept server-side only (never exposed in HTTP JSON).
     internal_bin: Option<String>,
+    /// Managed env group (e.g. `Some("cgm")`) if `internal_bin` came from `EnvsManager`.
+    group: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeCacheKey {
+    py_bin: String,
+    group: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,21 +203,19 @@ struct ProbeOutcome {
     cacheable: bool,
 }
 
-static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, CachedProbe)>>> = OnceLock::new();
+static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, ProbeCacheKey, CachedProbe)>>> = OnceLock::new();
 static SUBPROCESS_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
 fn subprocess_semaphore() -> &'static Semaphore {
     SUBPROCESS_SEMAPHORE.get_or_init(|| Semaphore::new(MAX_CONCURRENT_SUBPROCESSES))
 }
 
-fn resolve_python_bin() -> String {
-    if let Ok(py) = std::env::var("CGS_PYTHON") {
-        let trimmed = py.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+fn resolve_python_bin(envs: Option<&crate::envs::EnvsManager>) -> (String, Option<&'static str>) {
+    if let Some(mgr) = envs {
+        mgr.toolkit_python("pyneb", crate::resolve_python_executable)
+    } else {
+        (crate::resolve_python_executable(), None)
     }
-    "python3".to_string()
 }
 
 /// Strip directory components so no raw host filesystem path is leaked in API responses.
@@ -208,9 +236,9 @@ fn sanitize_executable_label(raw: &str) -> String {
     }
 }
 
-/// Execute a single bounded local probe of whether `pyneb` is importable.
-async fn probe_local_pyneb_uncached() -> ProbeOutcome {
-    let py_bin = resolve_python_bin();
+/// Execute a single bounded local probe of whether `pyneb` is importable for a resolved
+/// `(py_bin, group)` pair.
+async fn probe_local_pyneb_uncached_for(py_bin: String, group: Option<&'static str>) -> ProbeOutcome {
     let py_label = sanitize_executable_label(&py_bin);
 
     let _permit = match tokio::time::timeout(SEMAPHORE_WAIT, subprocess_semaphore().acquire()).await
@@ -229,19 +257,29 @@ async fn probe_local_pyneb_uncached() -> ProbeOutcome {
                                 .to_string(),
                     },
                     internal_bin: None,
+                    group,
                 },
                 cacheable: false,
             };
         }
     };
 
-    let args = [
-        "-c",
-        "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
-    ];
-    match run_bounded_command(
+    let args: Vec<&str> = if group.is_some() {
+        vec![
+            "-I",
+            "-c",
+            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
+        ]
+    } else {
+        vec![
+            "-c",
+            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
+        ]
+    };
+    match run_bounded_command_with_python_isolation(
         &py_bin,
         &args,
+        group,
         PROBE_TIMEOUT,
         TOOLKIT_PROBE_MAX_STDOUT_BYTES,
         0,
@@ -267,6 +305,7 @@ async fn probe_local_pyneb_uncached() -> ProbeOutcome {
                         ),
                     },
                     internal_bin: Some(py_bin),
+                    group,
                 },
                 cacheable: true,
             }
@@ -283,6 +322,7 @@ async fn probe_local_pyneb_uncached() -> ProbeOutcome {
                             .to_string(),
                 },
                 internal_bin: None,
+                group,
             },
             cacheable: true,
         },
@@ -297,6 +337,7 @@ async fn probe_local_pyneb_uncached() -> ProbeOutcome {
                         .to_string(),
                 },
                 internal_bin: None,
+                group,
             },
             cacheable: true,
         },
@@ -311,6 +352,7 @@ async fn probe_local_pyneb_uncached() -> ProbeOutcome {
                         .to_string(),
                 },
                 internal_bin: None,
+                group,
             },
             cacheable: false,
         },
@@ -318,8 +360,9 @@ async fn probe_local_pyneb_uncached() -> ProbeOutcome {
 }
 
 async fn resolve_probe_with_cache<F, Fut>(
-    cache: &Mutex<Option<(Instant, CachedProbe)>>,
+    cache: &Mutex<Option<(Instant, ProbeCacheKey, CachedProbe)>>,
     ttl: Duration,
+    key: ProbeCacheKey,
     probe_fn: F,
 ) -> CachedProbe
 where
@@ -327,30 +370,39 @@ where
     Fut: std::future::Future<Output = ProbeOutcome>,
 {
     let mut guard = cache.lock().await;
-    if let Some((captured_at, ref cached)) = *guard {
-        if captured_at.elapsed() < ttl {
+    if let Some((captured_at, ref cached_key, ref cached)) = *guard {
+        if captured_at.elapsed() < ttl && *cached_key == key {
             return cached.clone();
         }
     }
     let outcome = probe_fn().await;
     if outcome.cacheable {
-        *guard = Some((Instant::now(), outcome.probe.clone()));
+        *guard = Some((Instant::now(), key, outcome.probe.clone()));
     }
     outcome.probe
 }
 
-/// Cached (`OnceLock` + TTL), bounded-timeout local Python `pyneb` probe.
+/// Cached (`OnceLock` + TTL), bounded-timeout local Python `pyneb` probe, keyed on the resolved
+/// `(py_bin, group)` so `EnvsManager` installs/removals invalidate the cache immediately.
 /// Transient failures (worker-pool contention or probe timeout) are not cached so they
 /// cannot poison `PROBE_CACHE` for 60 seconds.
-async fn probe_local_pyneb_cached() -> CachedProbe {
+async fn probe_local_pyneb_cached(envs: Option<&crate::envs::EnvsManager>) -> CachedProbe {
+    let (py_bin, group) = resolve_python_bin(envs);
+    let key = ProbeCacheKey {
+        py_bin: py_bin.clone(),
+        group,
+    };
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
-    resolve_probe_with_cache(cache, PROBE_CACHE_TTL, probe_local_pyneb_uncached).await
+    resolve_probe_with_cache(cache, PROBE_CACHE_TTL, key, || {
+        probe_local_pyneb_uncached_for(py_bin, group)
+    })
+    .await
 }
 
 /// Probe whether `pyneb` is importable in the local Python environment (cached with TTL).
 /// Strictly local subprocess with fixed code and short timeout (zero network/SSRF).
 pub async fn probe_local_pyneb() -> PynebExternalEngineStatus {
-    probe_local_pyneb_cached().await.status
+    probe_local_pyneb_cached(None).await.status
 }
 
 /// Clamp temperature and density diagnostic ratios identically to the native Rust solver
@@ -381,6 +433,7 @@ fn clamped_pyneb_cross_tem_den_ratios(req: &PynebToolkitRequest) -> Result<(f64,
 /// strictly validated CLI arguments (zero shell interpolation, zero user code execution).
 async fn run_local_pyneb_cross_tem_den(
     py_bin: &str,
+    group: Option<&str>,
     req: &PynebToolkitRequest,
 ) -> Result<(f64, f64), String> {
     let t_key = req.primary_temp_diag.pyneb_key();
@@ -408,11 +461,16 @@ async fn run_local_pyneb_cross_tem_den(
 
     let t_arg = format!("{t_val:.8}");
     let d_arg = format!("{d_val:.8}");
-    let args = ["-c", PY_BRIDGE_SCRIPT, t_key, d_key, &t_arg, &d_arg];
+    let mut args = Vec::with_capacity(7);
+    if group.is_some() {
+        args.push("-I");
+    }
+    args.extend(["-c", PY_BRIDGE_SCRIPT, t_key, d_key, &t_arg, &d_arg]);
 
-    let output = run_bounded_command(
+    let output = run_bounded_command_with_python_isolation(
         py_bin,
         &args,
+        group,
         RUN_TIMEOUT,
         TOOLKIT_PROBE_MAX_STDOUT_BYTES,
         0,
@@ -450,11 +508,19 @@ async fn run_local_pyneb_cross_tem_den(
 }
 
 /// Handler for `GET /api/toolkits/pyneb/status`.
-pub async fn pyneb_toolkit_status_handler() -> Json<PynebExternalEngineStatus> {
-    Json(probe_local_pyneb().await)
+pub async fn pyneb_toolkit_status_handler(
+    State(state): State<AppState>,
+) -> Json<PynebExternalEngineStatus> {
+    Json(probe_local_pyneb_cached(Some(&state.envs)).await.status)
 }
 
 fn validate_pyneb_request(req: &PynebToolkitRequest) -> Result<(), String> {
+    if !PynebToolkitRequest::is_known_preset(&req.preset) {
+        return Err(format!(
+            "Unknown PyNeb preset '{}'; expected one of: orion, izw18, ngc7027, m101_ngc5471, custom",
+            req.preset
+        ));
+    }
     let ratios = [
         ("ratio_o3_4363_5007", req.ratio_o3_4363_5007),
         ("ratio_n2_5755_6584", req.ratio_n2_5755_6584),
@@ -529,10 +595,10 @@ pub async fn pyneb_toolkit_run_handler(
     }
 
     if use_external {
-        let probe = probe_local_pyneb_cached().await;
+        let probe = probe_local_pyneb_cached(Some(&state.envs)).await;
         if probe.status.available {
             if let Some(py_bin) = probe.internal_bin.as_deref() {
-                match run_local_pyneb_cross_tem_den(py_bin, &req).await {
+                match run_local_pyneb_cross_tem_den(py_bin, probe.group, &req).await {
                     Ok((ext_te, ext_ne)) => {
                         let native_te = response.te_primary_k;
                         let native_ne = response.ne_primary_cm3;
@@ -595,7 +661,11 @@ mod tests {
     #[tokio::test]
     async fn transient_probe_failure_does_not_poison_cache() {
         let cache = Mutex::new(None);
-        let transient = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, || async {
+        let key = ProbeCacheKey {
+            py_bin: "python3".to_string(),
+            group: None,
+        };
+        let transient = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, key.clone(), || async {
             ProbeOutcome {
                 probe: CachedProbe {
                     status: PynebExternalEngineStatus {
@@ -606,6 +676,7 @@ mod tests {
                         message: "Local PyNeb probe skipped while worker pool is busy".to_string(),
                     },
                     internal_bin: None,
+                    group: None,
                 },
                 cacheable: false,
             }
@@ -617,7 +688,7 @@ mod tests {
             "transient busy/timeout probe must not populate PROBE_CACHE"
         );
 
-        let healthy = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, || async {
+        let healthy = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, key.clone(), || async {
             ProbeOutcome {
                 probe: CachedProbe {
                     status: PynebExternalEngineStatus {
@@ -628,6 +699,7 @@ mod tests {
                         message: "ready".to_string(),
                     },
                     internal_bin: Some("python3".to_string()),
+                    group: None,
                 },
                 cacheable: true,
             }
@@ -636,13 +708,129 @@ mod tests {
         assert!(healthy.status.available);
         assert!(cache.lock().await.is_some());
 
-        // Subsequent call within TTL returns cached healthy result without invoking probe_fn.
-        let cached = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, || async {
+        // Subsequent call within TTL and same key returns cached healthy result without invoking probe_fn.
+        let cached = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, key, || async {
             panic!("cacheable probe should have been served from cache");
         })
         .await;
         assert!(cached.status.available);
         assert_eq!(cached.status.pyneb_version.as_deref(), Some("1.1.18"));
+    }
+
+    #[tokio::test]
+    async fn probe_cache_invalidates_when_resolved_python_or_group_changes() {
+        let cache = Mutex::new(None);
+        let host_key = ProbeCacheKey {
+            py_bin: "/usr/bin/python3".to_string(),
+            group: None,
+        };
+        let cgm_key = ProbeCacheKey {
+            py_bin: "/tmp/envs/cgm/bin/python".to_string(),
+            group: Some("cgm"),
+        };
+
+        let first = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, host_key.clone(), || async {
+            ProbeOutcome {
+                probe: CachedProbe {
+                    status: PynebExternalEngineStatus {
+                        available: false,
+                        python_executable: Some("python3".to_string()),
+                        pyneb_version: None,
+                        default_engine: "native_rust".to_string(),
+                        message: "not installed on host".to_string(),
+                    },
+                    internal_bin: None,
+                    group: None,
+                },
+                cacheable: true,
+            }
+        })
+        .await;
+        assert!(!first.status.available);
+
+        // Switching to a managed cgm env must immediately invalidate the host cache entry.
+        let managed = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, cgm_key.clone(), || async {
+            ProbeOutcome {
+                probe: CachedProbe {
+                    status: PynebExternalEngineStatus {
+                        available: true,
+                        python_executable: Some("python".to_string()),
+                        pyneb_version: Some("1.1.24".to_string()),
+                        default_engine: "native_rust".to_string(),
+                        message: "managed cgm pyneb ready".to_string(),
+                    },
+                    internal_bin: Some("/tmp/envs/cgm/bin/python".to_string()),
+                    group: Some("cgm"),
+                },
+                cacheable: true,
+            }
+        })
+        .await;
+        assert!(managed.status.available);
+        assert_eq!(managed.group, Some("cgm"));
+        assert_eq!(managed.status.pyneb_version.as_deref(), Some("1.1.24"));
+
+        // Removing the managed cgm env (falling back to host_key) must invalidate again.
+        let removed = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, host_key, || async {
+            ProbeOutcome {
+                probe: CachedProbe {
+                    status: PynebExternalEngineStatus {
+                        available: false,
+                        python_executable: Some("python3".to_string()),
+                        pyneb_version: None,
+                        default_engine: "native_rust".to_string(),
+                        message: "removed".to_string(),
+                    },
+                    internal_bin: None,
+                    group: None,
+                },
+                cacheable: true,
+            }
+        })
+        .await;
+        assert!(!removed.status.available);
+        assert_eq!(removed.group, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_local_pyneb_cross_tem_den_passes_isolated_flag_and_parses_bridge_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_temp::unique_test_dir("cgs-r26-pyneb-mock-bridge");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mock_py = dir.join("mock_python.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+# Expect: -I -c <PY_BRIDGE_SCRIPT> <t_key> <d_key> <t_val> <d_val>
+assert sys.argv[1] == "-I", f"expected -I for managed env, got {sys.argv}"
+assert sys.argv[2] == "-c", f"expected -c, got {sys.argv}"
+assert os.environ.get("PYTHONNOUSERSITE") == "1", "expected PYTHONNOUSERSITE=1"
+assert "PYTHONPATH" not in os.environ, "expected PYTHONPATH removed"
+t_key, d_key = sys.argv[4], sys.argv[5]
+t_val, d_val = float(sys.argv[6]), float(sys.argv[7])
+assert t_key == "[OIII] 4363/5007", f"unexpected t_key {t_key}"
+assert d_key == "[ArIV] 4740/4711", f"unexpected d_key {d_key}"
+assert abs(t_val - 0.0175) < 1e-6, f"unexpected t_val {t_val}"
+assert abs(d_val - (1.0 / 0.58)) < 1e-5, f"unexpected d_val {d_val}"
+sys.stdout.write(json.dumps({"te_k": 14320.5, "ne_cm3": 42500.0}) + "\n")
+"#;
+        std::fs::write(&mock_py, script).expect("write mock python");
+        let mut perms = std::fs::metadata(&mock_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_py, perms).unwrap();
+
+        let req = PynebToolkitRequest::preset("ngc7027");
+        let (te, ne) = run_local_pyneb_cross_tem_den(
+            mock_py.to_str().unwrap(),
+            Some("cgm"),
+            &req,
+        )
+        .await
+        .expect("mock isolated PyNeb bridge should succeed");
+        assert!((te - 14_320.5).abs() < 1e-6);
+        assert!((ne - 42_500.0).abs() < 1e-6);
     }
 
     #[tokio::test]
@@ -715,6 +903,7 @@ mod tests {
         let app = crate::build_router(state);
 
         for bad_body in [
+            r#"{"preset": "not_a_real_nebula"}"#,
             r#"{"ratio_o3_4363_5007": 0.0}"#,
             r#"{"ratio_n2_5755_6584": -0.02}"#,
             r#"{"ratio_s2_6716_6731": -1.0}"#,
@@ -741,5 +930,117 @@ mod tests {
                 "expected 400 for body {bad_body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pyneb_run_handler_applies_partial_preset_and_backend_execution_modes() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let state = crate::AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r26-pyneb-preset-modes"),
+        );
+        let app = crate::build_router(state.clone());
+
+        // 1. Partial preset payload {"preset": "izw18"} must use I Zw 18 physics (Te > 15,000 K)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset": "izw18"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.preset, "izw18");
+        assert!(
+            parsed.te_primary_k > 15_000.0,
+            "expected I Zw 18 Te > 15,000 K, got {}",
+            parsed.te_primary_k
+        );
+
+        // 2. BackendExecutionMode::Preview overrides engine_mode: external_pyneb
+        let set_preview = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id": "pyneb", "mode": "preview"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_preview.status(), StatusCode::OK);
+        let resp_preview = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset": "orion", "engine_mode": "external_pyneb"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_preview.status(), StatusCode::OK);
+        let bytes_preview = resp_preview.into_body().collect().await.unwrap().to_bytes();
+        let parsed_preview: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+            serde_json::from_slice(&bytes_preview).unwrap();
+        assert_eq!(parsed_preview.engine_used, "native_rust");
+        assert!(
+            parsed_preview
+                .external_engine_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Fast Preview"),
+            "Preview mode should explain Fast Preview override"
+        );
+
+        // 3. BackendExecutionMode::Upstream forces upstream probe/attempt even when engine_mode is native_rust
+        let set_upstream = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id": "pyneb", "mode": "upstream"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_upstream.status(), StatusCode::OK);
+        let resp_upstream = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset": "orion", "engine_mode": "native_rust"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_upstream.status(), StatusCode::OK);
+        let bytes_upstream = resp_upstream.into_body().collect().await.unwrap().to_bytes();
+        let parsed_upstream: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+            serde_json::from_slice(&bytes_upstream).unwrap();
+        assert!(
+            parsed_upstream.external_engine_note.is_some(),
+            "Upstream mode must either execute local PyNeb or report explicit fallback note"
+        );
     }
 }

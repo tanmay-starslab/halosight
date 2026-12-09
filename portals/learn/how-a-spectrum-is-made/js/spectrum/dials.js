@@ -120,7 +120,7 @@ export function createDials(parent, o = {}) {
         r.narrow = narrow; r.toggle = toggle;   // with the switch beside it the unit is already on screen
         r.val.style.minWidth = toggle ? "3.4em" : "4.6em";
         r.val.style.display = toggle && dw < 110 ? "none" : "";
-        r.row.title = r.spec.text(Number.isFinite(shown2[key]) ? shown2[key] : key === "R" ? fs.spec.R : fs.spec.sn);   // beauty M4: R and S/N live in the tooltip
+        r.row.dataset.tooltip = r.spec.text(Number.isFinite(shown2[key]) ? shown2[key] : key === "R" ? fs.spec.R : fs.spec.sn);   // beauty M4: R and S/N live in the tooltip
         r.row.style.transform = `translate(${Math.round(x)}px, ${Math.round(yy)}px)`;
         boxes.push({id: `dial:${key}`, kind: "dial", rect: {x, y: yy, w: dw, h: DIAL_SIZE.h}});
         x -= 8; if (stack) yy += DIAL_SIZE.h + 4;

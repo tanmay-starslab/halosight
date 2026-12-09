@@ -14,12 +14,24 @@ import {
 } from './deepLinks';
 
 export const CGS_PROJECT_SCHEMA_VERSION = '1.0.0';
+export const MAX_PROJECT_BUNDLE_BYTES = 2 * 1024 * 1024;
 
 export interface ProjectDatasetSpec {
   id: string;
   simulation_code: string;
   halo_id: string;
   redshift: number;
+}
+
+export interface ProjectCameraSpec {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  projection: 'persp' | 'ortho';
+  ortho_zoom?: number;
+  ortho_top?: number;
+  auto_orbit?: boolean;
 }
 
 export interface ProjectViewportSpec {
@@ -30,6 +42,7 @@ export interface ProjectViewportSpec {
   elevation_deg: number;
   zoom_kpc: number;
   adaptive_svo_enabled: boolean;
+  camera?: ProjectCameraSpec;
 }
 
 export interface ProjectSightlineSpec {
@@ -166,6 +179,10 @@ export function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
   const lab = normalizeDeepLinkLabId(bundle.active_lab?.lab_id) ?? undefined;
   const preset = lab ? bundle.active_lab?.preset_id?.trim() || undefined : undefined;
 
+  const camSpec = bundle.viewport?.camera;
+  const r2 = (x: number) => (Object.is(Math.round(x * 100) / 100, -0) ? 0 : Math.round(x * 100) / 100);
+  const r1 = (x: number) => (Object.is(Math.round(x * 10) / 10, -0) ? 0 : Math.round(x * 10) / 10);
+
   return formatDeepLinkQuery({
     mode,
     theme,
@@ -174,12 +191,35 @@ export function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
     dataset,
     lab,
     preset,
+    ...(camSpec
+      ? {
+          cam: [...camSpec.position, ...camSpec.up].map(r2).join(','),
+          ...(Math.hypot(camSpec.target[0], camSpec.target[1], camSpec.target[2]) > 0.5
+            ? { pv: camSpec.target.map(r1).join(',') }
+            : {}),
+          ...(camSpec.projection === 'ortho' ? { proj: 'ortho' as const } : {}),
+          ...(Math.round(camSpec.fov) !== 22 ? { fov: Math.round(camSpec.fov) } : {}),
+          ...(camSpec.projection === 'ortho' && typeof camSpec.ortho_zoom === 'number'
+            ? { oz: camSpec.ortho_zoom }
+            : {}),
+          ...(camSpec.projection === 'ortho' && typeof camSpec.ortho_top === 'number'
+            ? { ot: camSpec.ortho_top }
+            : {}),
+        }
+      : {}),
   });
 }
 
 function cleanText(raw: unknown, fallback: string, maxLen: number): string {
   if (typeof raw !== 'string') return fallback;
   const stripped = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  if (!stripped) return fallback;
+  return stripped.slice(0, maxLen);
+}
+
+function cleanMultilineText(raw: unknown, fallback: string, maxLen: number): string {
+  if (typeof raw !== 'string') return fallback;
+  const stripped = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').trim();
   if (!stripped) return fallback;
   return stripped.slice(0, maxLen);
 }
@@ -278,50 +318,146 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
 
   const ionsRaw = Array.isArray(rawSightline.ions) ? rawSightline.ions : [];
   const ionsSet = new Set<string>();
+  let ionsMutated = false;
   for (const item of ionsRaw) {
-    if (typeof item !== 'string') continue;
+    if (typeof item !== 'string') {
+      ionsMutated = true;
+      continue;
+    }
     const token = item.trim();
     if (/^[A-Za-z0-9_+-]{1,16}$/.test(token)) {
+      if (ionsSet.size >= 64) {
+        ionsMutated = true;
+        break;
+      }
+      if (ionsSet.has(token) || token !== item) {
+        ionsMutated = true;
+      }
       ionsSet.add(token);
-      if (ionsSet.size >= 16) break;
+    } else {
+      ionsMutated = true;
     }
   }
 
   const tagsRaw = Array.isArray(obj.tags) ? obj.tags : [];
   const tagsSet = new Set<string>();
+  let tagsMutated = false;
   for (const item of tagsRaw) {
-    if (typeof item !== 'string') continue;
-    const tag = cleanText(item, '', 32);
+    if (typeof item !== 'string') {
+      tagsMutated = true;
+      continue;
+    }
+    const tag = cleanText(item, '', 64);
     if (tag) {
+      if (tagsSet.size >= 64) {
+        tagsMutated = true;
+        break;
+      }
+      if (tagsSet.has(tag) || tag !== item) {
+        tagsMutated = true;
+      }
       tagsSet.add(tag);
-      if (tagsSet.size >= 12) break;
+    } else {
+      tagsMutated = true;
     }
   }
 
   let active_lab: ProjectActiveLabSpec | null = null;
+  let labMutated = false;
   if (rawLab) {
     const rawLabId = typeof rawLab.lab_id === 'string' ? rawLab.lab_id.trim() : '';
     const normLab = normalizeDeepLinkLabId(rawLabId);
     if (normLab) {
       const rawPreset = typeof rawLab.preset_id === 'string' ? rawLab.preset_id.trim() : '';
       const validPreset = rawPreset && /^[A-Za-z0-9._-]+$/.test(rawPreset) ? rawPreset : null;
+      if (normLab !== rawLabId || (rawPreset && !validPreset)) {
+        labMutated = true;
+      }
       active_lab = { lab_id: normLab, preset_id: validPreset };
     } else if (rawLabId) {
+      labMutated = true;
       warnings.push(`Unsupported active_lab.lab_id "${rawLabId}" cleared`);
     }
   }
 
-  const fingerprintRaw = typeof obj.fingerprint === 'string' ? obj.fingerprint.trim() : '';
-  const fingerprint = /^[a-fA-F0-9]{16,128}$/.test(fingerprintRaw)
-    ? fingerprintRaw.toLowerCase()
-    : '';
+  const title = cleanText(obj.title, 'Untitled HaloSight Project', 160);
+  const author = cleanText(obj.author, '', 120);
+  const notes = cleanMultilineText(obj.notes, '', 4000);
+  const textMutated =
+    (typeof obj.title === 'string' && title !== obj.title.trim()) ||
+    (typeof obj.author === 'string' && author !== obj.author.trim()) ||
+    (typeof obj.notes === 'string' && notes !== obj.notes.trim());
+
+  const rawCam =
+    rawViewport.camera && typeof rawViewport.camera === 'object' && !Array.isArray(rawViewport.camera)
+      ? (rawViewport.camera as Record<string, unknown>)
+      : null;
+  let cameraSpec: ProjectCameraSpec | undefined;
+  let cameraMutated = false;
+  if (rawCam) {
+    const parseVec3 = (val: unknown): [number, number, number] | null => {
+      if (!Array.isArray(val) || val.length !== 3) return null;
+      const nums = val.map((x) => (typeof x === 'number' ? x : Number(x)));
+      return nums.every(Number.isFinite) ? [nums[0], nums[1], nums[2]] : null;
+    };
+    const pos = parseVec3(rawCam.position);
+    const tgt = parseVec3(rawCam.target);
+    const up = parseVec3(rawCam.up);
+    if (
+      pos &&
+      tgt &&
+      up &&
+      Math.hypot(pos[0] - tgt[0], pos[1] - tgt[1], pos[2] - tgt[2]) > 1e-9 &&
+      Math.hypot(up[0], up[1], up[2]) > 1e-9
+    ) {
+      const fov = clampFinite(rawCam.fov, 22, 15, 90, 'viewport.camera.fov', warnings);
+      const rawProj = typeof rawCam.projection === 'string' ? rawCam.projection.trim().toLowerCase() : 'persp';
+      const projection: 'persp' | 'ortho' = rawProj === 'ortho' || rawProj === 'orthographic' ? 'ortho' : 'persp';
+      if (rawCam.projection !== undefined && rawCam.projection !== projection) {
+        cameraMutated = true;
+      }
+      cameraSpec = {
+        position: pos,
+        target: tgt,
+        up,
+        fov,
+        projection,
+      };
+      if (rawCam.ortho_zoom !== undefined) {
+        cameraSpec.ortho_zoom = clampFinite(
+          rawCam.ortho_zoom,
+          1,
+          0.05,
+          200,
+          'viewport.camera.ortho_zoom',
+          warnings,
+        );
+      }
+      if (rawCam.ortho_top !== undefined) {
+        cameraSpec.ortho_top = clampFinite(
+          rawCam.ortho_top,
+          100,
+          1e-6,
+          1e7,
+          'viewport.camera.ortho_top',
+          warnings,
+        );
+      }
+      if (typeof rawCam.auto_orbit === 'boolean') {
+        cameraSpec.auto_orbit = rawCam.auto_orbit;
+      }
+    } else {
+      cameraMutated = true;
+      warnings.push('Invalid viewport.camera pose omitted');
+    }
+  }
 
   const bundle: CgsProjectBundle = {
     schema_version: cleanText(obj.schema_version, CGS_PROJECT_SCHEMA_VERSION, 24),
     app_version: cleanText(obj.app_version, '0.6.0', 24),
-    title: cleanText(obj.title, 'Untitled HaloSight Project', 120),
-    author: cleanText(obj.author, '', 80),
-    notes: cleanText(obj.notes, '', 1000),
+    title,
+    author,
+    notes,
     created_utc: cleanText(obj.created_utc, new Date(0).toISOString(), 40),
     ui_mode,
     theme,
@@ -329,7 +465,7 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
       id: cleanText(rawDataset.id, 'native-tng50-472', 80),
       simulation_code: cleanText(rawDataset.simulation_code, 'TNG50-1', 48),
       halo_id: cleanText(rawDataset.halo_id, 'Subhalo 472', 64),
-      redshift: clampFinite(rawDataset.redshift, 0.0, 0.0, 20.0, 'dataset.redshift', warnings),
+      redshift: clampFinite(rawDataset.redshift, 0.0, 0.0, 30.0, 'dataset.redshift', warnings),
     },
     viewport: {
       layer,
@@ -346,20 +482,21 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
       elevation_deg: clampFinite(
         rawViewport.elevation_deg,
         22.0,
-        -89.0,
-        89.0,
+        -90.0,
+        90.0,
         'viewport.elevation_deg',
         warnings,
       ),
       zoom_kpc: clampFinite(
         rawViewport.zoom_kpc,
         240.0,
-        0.01,
-        100000.0,
+        1e-6,
+        1e6,
         'viewport.zoom_kpc',
         warnings,
       ),
       adaptive_svo_enabled: Boolean(rawViewport.adaptive_svo_enabled),
+      ...(cameraSpec ? { camera: cameraSpec } : {}),
     },
     sightline: {
       enabled: Boolean(rawSightline.enabled),
@@ -367,7 +504,7 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
         rawSightline.impact_kpc,
         45.0,
         0.0,
-        5000.0,
+        50_000.0,
         'sightline.impact_kpc',
         warnings,
       ),
@@ -383,8 +520,15 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
     },
     active_lab,
     tags: Array.from(tagsSet),
-    fingerprint,
+    fingerprint: '',
   };
+
+  const mutated = warnings.length > 0 || ionsMutated || tagsMutated || labMutated || textMutated || cameraMutated;
+  const fingerprintRaw = typeof obj.fingerprint === 'string' ? obj.fingerprint.trim() : '';
+  bundle.fingerprint =
+    !mutated && /^[a-fA-F0-9]{16,128}$/.test(fingerprintRaw)
+      ? fingerprintRaw.toLowerCase()
+      : '';
 
   return { bundle, warnings };
 }
@@ -401,6 +545,13 @@ export function parseProjectBundleJson(
 ): { ok: true; bundle: CgsProjectBundle; warnings: string[] } | { ok: false; error: string } {
   if (typeof rawJson !== 'string' || !rawJson.trim()) {
     return { ok: false, error: 'Project bundle JSON is empty' };
+  }
+  const byteLength = new TextEncoder().encode(rawJson).byteLength;
+  if (byteLength > MAX_PROJECT_BUNDLE_BYTES) {
+    return {
+      ok: false,
+      error: `Project bundle exceeds maximum allowed size of ${Math.round(MAX_PROJECT_BUNDLE_BYTES / (1024 * 1024))} MiB (${byteLength} bytes).`,
+    };
   }
   try {
     const parsed: unknown = JSON.parse(rawJson);

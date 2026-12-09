@@ -80,7 +80,7 @@ describe('analysisTooltipFormat', () => {
       fc_hi68: 0.83,
     };
     const txt = formatAzimuthalBinTooltip(populated);
-    assert.match(txt, /Φ ∈ \[0°, 15°\]  \|  10 rays/);
+    assert.match(txt, /Φ ∈ \[0°, 15°\]\n10 rays/);
     assert.match(txt, /Med log N = 14\.50 \[14\.10, 14\.90\]/);
     assert.match(txt, /f_c = 0\.70 \(\+0\.13\/−0\.16\)  \(7\/10\)/);
 
@@ -158,7 +158,7 @@ describe('analysisTooltipFormat', () => {
       showCloudyRatio: true,
       activeCloudyRatio: band,
     });
-    assert.match(hover, /log\(Y\/X\) = \+0\.50  \|  CLOUDY CIE  \|  Click to jump$/);
+    assert.match(hover, /log\(Y\/X\) = \+0\.50\nCLOUDY CIE\nClick to jump$/);
 
     const clicked = formatIonIonHoverTooltip({
       item,
@@ -179,7 +179,7 @@ describe('analysisTooltipFormat', () => {
       unit: 'kpc',
       selectedIon: 'MgII',
     });
-    assert.match(inactive, /log₁₀ N\(MgII\) = 14\.32  \|  Click to jump$/);
+    assert.match(inactive, /log₁₀ N\(MgII\) = 14\.32\nClick to jump$/);
 
     const clicked = formatRadialPointTooltip({
       pt: makeRadialPoint({ isActive: false }),
@@ -206,8 +206,8 @@ describe('analysisTooltipFormat', () => {
       phaseColorMode: 'phase',
       activeCloudySlice: null,
     });
-    assert.match(phaseTxt, /^OVI  \|  log nH = -3\.25  \|  log T = 5\.40\n/);
-    assert.match(phaseTxt, /log P\/k = 2\.2  \|  v_LOS = \+62 km\/s$/);
+    assert.match(phaseTxt, /^OVI\nlog nH = -3\.25\nlog T = 5\.40\n/);
+    assert.match(phaseTxt, /log P\/k = 2\.2\nv_LOS = \+62 km\/s$/);
 
     const metalTxt = formatPhaseParcelTooltip({
       parcel: { ...parcel, ionTag: undefined, logZ: 0.15, vLosKms: -18.2 },

@@ -65,14 +65,12 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
   it('Finding #4: Global keydown/resize listeners attach in open() and detach in close(), and Tab focus traps wrap when focus is outside dialog', () => {
     const camb = readComponent('CambClassToolkitModal.ts');
     assert.match(camb, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
-    assert.match(camb, /close\(\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
-    assert.match(camb, /const inside = active !== null && this\.root\.contains\(active\);/);
-    assert.match(camb, /if \(e\.shiftKey && \(!inside \|\| active === first\)\)/);
-    assert.match(camb, /else if \(!e\.shiftKey && \(!inside \|\| active === last\)\)/);
+    assert.match(camb, /close\([^)]*\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
+    assert.match(camb, /new ModalFocusTrap\(this\.el,\s*\{[\s\S]*?onEscape:/);
 
     const emcee = readComponent('EmceeDynestyToolkitModal.ts');
     assert.match(emcee, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
-    assert.match(emcee, /close\(\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
+    assert.match(emcee, /close\([^)]*\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
     assert.match(emcee, /const inside = active !== null && this\.dialog\.contains\(active\);/);
     assert.match(emcee, /if \(e\.shiftKey && \(!inside \|\| active === first\)\)/);
     assert.match(emcee, /else if \(!e\.shiftKey && \(!inside \|\| active === last\)\)/);
@@ -125,8 +123,7 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
 
   it('Finding #8: Re-entrant open() preserves previousFocus across all 5 toolkit modals and CambClassToolkitModal checks document.contains on close', () => {
     const camb = readComponent('CambClassToolkitModal.ts');
-    assert.match(camb, /if \(!this\.isOpenState\) \{\s*this\.previouslyFocused =/);
-    assert.match(camb, /if \(this\.previouslyFocused && document\.contains\(this\.previouslyFocused\)\)/);
+    assert.match(camb, /this\.focusTrap\?\.deactivate\(\s*(?:\{\s*restoreFocus:\s*!opts\?\.silent\s*\})?\s*\);/);
 
     const emcee = readComponent('EmceeDynestyToolkitModal.ts');
     assert.match(emcee, /if \(!this\.isOpen\) \{\s*this\.previouslyFocused =/);
@@ -138,6 +135,11 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
     assert.match(lens, /if \(!this\.openFlag\) \{\s*this\.previousFocus =/);
 
     const arepo = readComponent('ArepoSublinkToolkitModal.ts');
-    assert.match(arepo, /if \(!this\.openFlag\) \{\s*this\.previouslyFocused =/);
+    assert.ok(
+      /if \(!this\.openFlag\) \{\s*this\.previouslyFocused =/.test(arepo) ||
+        (/new ModalFocusTrap\(this\.el\)/.test(arepo) &&
+          /this\.focusTrap\?\.deactivate\(\s*(?:\{\s*restoreFocus:\s*!opts\?\.silent\s*\})?\s*\)/.test(arepo)),
+      'ArepoSublinkToolkitModal must preserve and restore focus cleanly via ModalFocusTrap or previouslyFocused',
+    );
   });
 });

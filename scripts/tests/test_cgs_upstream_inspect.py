@@ -241,3 +241,93 @@ def test_run_mode_confines_kwargs_input_and_output_paths(
     assert res["ok"] is True
     assert res["result"]["fn"] == str(ok_file.resolve())
     assert res["result"]["out"] == "spectrum.fits"
+
+
+def test_r13_confine_kwarg_rejects_nonexistent_outside_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    monkeypatch.setenv("CGS_ALLOWED_ROOTS", str(allowed_dir))
+    with pytest.raises(cui.ValidationError) as exc:
+        cui._confine_kwarg_value(
+            "custom_arg",
+            "/etc/nonexistent_secret_r13_test",
+            [allowed_dir.resolve()],
+            None,
+        )
+    assert exc.value.code == "path_not_confined"
+
+
+def test_r13_noisy_stdout_import_and_call_do_not_corrupt_json_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake_mod = types.ModuleType("yt")
+    fake_mod.__version__ = "4.4.0"
+
+    def noisy_fn(x: int = 1) -> dict[str, object]:
+        print("NOISY_CALL_BANNER_STDOUT")
+        return {"x": x, "nan_val": float("nan"), "inf_val": float("inf")}
+
+    fake_mod.noisy_fn = noisy_fn  # type: ignore[attr-defined]
+
+    def noisy_import(name: str) -> types.ModuleType:
+        print("NOISY_IMPORT_BANNER_STDOUT")
+        return fake_mod
+
+    monkeypatch.setattr(cui.importlib.util, "find_spec", lambda name: object() if name == "yt" else None)
+    monkeypatch.setattr(cui.importlib, "import_module", noisy_import)
+
+    # --mode inspect must keep stdout strictly valid JSON
+    rc_inspect = cui.main(["--mode", "inspect", "--module", "yt"])
+    captured = capsys.readouterr()
+    assert rc_inspect == 0
+    parsed = json.loads(captured.out)
+    assert parsed["ok"] is True
+    assert "NOISY_IMPORT_BANNER_STDOUT" in captured.err
+
+    # --mode run must redirect both import and callable stdout prints to stderr and sanitize NaN/Inf
+    rc_run = cui.main(
+        [
+            "--mode",
+            "run",
+            "--module",
+            "yt",
+            "--method",
+            "noisy_fn",
+            "--kwargs-json",
+            '{"x": 7}',
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+    captured_run = capsys.readouterr()
+    assert rc_run == 0
+    run_payload = json.loads(captured_run.out)
+    assert run_payload["ok"] is True
+    assert run_payload["result"] == {"x": 7, "nan_val": None, "inf_val": None}
+    assert "NOISY_CALL_BANNER_STDOUT" in captured_run.err
+    assert "[halosight] invoking" in captured_run.err
+    assert "[halosight] invoking" not in captured_run.out
+
+
+def test_r13_worker_nan_sanitization_and_rt_isolated_timeout(tmp_path: Path) -> None:
+    import upstream_cosmo_igm_worker as cosmo_w
+    import upstream_grizli_worker as grizli_w
+    import upstream_mcmc_sim_worker as mcmc_w
+    import upstream_rt_worker as rt_w
+
+    for mod in (cosmo_w, grizli_w, mcmc_w):
+        sanitized = mod._sanitize_json(
+            {"a": float("nan"), "b": [1.0, float("inf"), float("-inf")], "c": "ok"}
+        )
+        encoded = json.dumps(sanitized, allow_nan=False)
+        assert json.loads(encoded) == {"a": None, "b": [1.0, None, None], "c": "ok"}
+
+    # Verify _run_isolated_subprocess returns None on timeout instead of raising TimeoutExpired
+    res = rt_w._run_isolated_subprocess(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        cwd=str(tmp_path),
+        timeout=0.2,
+    )
+    assert res is None

@@ -80,7 +80,7 @@ export function normalizeRadiativeTransfer(value, fallback = "optically-thin") {
  *   focal: [number, number],
  * } | null}
  */
-export function extractCameraFrame(camera, width, height) {
+export function extractCameraFrame(camera, width, height, out = null) {
   if (!camera) return null;
   if (typeof camera.updateMatrixWorld === "function") {
     camera.updateMatrixWorld();
@@ -101,8 +101,25 @@ export function extractCameraFrame(camera, width, height) {
   const w = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(width) || 0));
   const h = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(height) || 0));
 
-  const viewMatrix = viewRaw instanceof Float32Array ? viewRaw : new Float32Array(viewRaw);
-  const projMatrix = projRaw instanceof Float32Array ? projRaw : new Float32Array(projRaw);
+  let viewMatrix;
+  let projMatrix;
+  if (out && out.viewMatrix instanceof Float32Array && out.viewMatrix.length >= 16) {
+    for (let i = 0; i < 16; i += 1) {
+      out.viewMatrix[i] = viewRaw[i];
+    }
+    viewMatrix = out.viewMatrix;
+  } else {
+    viewMatrix = viewRaw instanceof Float32Array ? viewRaw : new Float32Array(viewRaw);
+  }
+
+  if (out && out.projMatrix instanceof Float32Array && out.projMatrix.length >= 16) {
+    for (let i = 0; i < 16; i += 1) {
+      out.projMatrix[i] = projRaw[i];
+    }
+    projMatrix = out.projMatrix;
+  } else {
+    projMatrix = projRaw instanceof Float32Array ? projRaw : new Float32Array(projRaw);
+  }
 
   // Derive pixel focal lengths directly from the projection matrix diagonal so
   // both PerspectiveCamera (zoom/fov/aspect) and OrthographicCamera stay exact.
@@ -110,6 +127,24 @@ export function extractCameraFrame(camera, width, height) {
   const m11 = Math.abs(Number(projMatrix[5]) || 0);
   const fx = Math.max(1.0, m00 * 0.5 * w);
   const fy = Math.max(1.0, m11 * 0.5 * h);
+
+  if (out) {
+    out.viewMatrix = viewMatrix;
+    out.projMatrix = projMatrix;
+    if (Array.isArray(out.viewport) && out.viewport.length >= 2) {
+      out.viewport[0] = w;
+      out.viewport[1] = h;
+    } else {
+      out.viewport = [w, h];
+    }
+    if (Array.isArray(out.focal) && out.focal.length >= 2) {
+      out.focal[0] = fx;
+      out.focal[1] = fy;
+    } else {
+      out.focal = [fx, fy];
+    }
+    return out;
+  }
 
   return {
     viewMatrix,
@@ -310,7 +345,9 @@ export function createAstroSplatStageController(options = {}) {
   let backendKind = "none";
   let fallbackReason = null;
   const explicitDefaultPack = typeof options.pack === "string" && options.pack ? options.pack : null;
+  const badgeEl = options.badgeEl || null;
   let activePack = explicitDefaultPack;
+  let activePackDatasetKey = null;
   let loadedPack = null;
   let splatCount = 0;
   let progressiveFraction = 0;
@@ -321,7 +358,23 @@ export function createAstroSplatStageController(options = {}) {
   let activationGen = 0;
   let fetchAbort = null;
   let pendingRafId = 0;
+  let paceTimerId = 0;
+  let lastRenderTs = 0;
+  let adaptiveQuality = null;
   let renderCount = 0;
+
+  const setTimerFn =
+    typeof options.setTimer === "function"
+      ? options.setTimer
+      : (cb, ms) => setTimeout(cb, ms);
+  const clearTimerFn =
+    typeof options.clearTimer === "function"
+      ? options.clearTimer
+      : (id) => clearTimeout(id);
+  const nowMs = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
 
   function isSplatMode(mode = engineMode) {
     return mode === "astro-3dgs" || mode === "hybrid-volume-3dgs";
@@ -335,9 +388,22 @@ export function createAstroSplatStageController(options = {}) {
   }
 
   function applyCanvasPresentation() {
+    const active = !disposed && isSplatMode();
+    if (badgeEl) {
+      if ("hidden" in badgeEl) {
+        badgeEl.hidden = !active;
+      }
+      if (badgeEl.style) {
+        badgeEl.style.display = active ? "inline-flex" : "none";
+      }
+      if (badgeEl.dataset) {
+        badgeEl.dataset.splatEngineMode = engineMode;
+        badgeEl.dataset.splatRadiativeTransfer = radiativeTransfer;
+        badgeEl.dataset.splatActive = active ? "true" : "false";
+      }
+    }
     const c = getActiveCanvas();
     if (!c) return;
-    const active = !disposed && isSplatMode();
     if ("hidden" in c) {
       c.hidden = !active;
     }
@@ -346,10 +412,17 @@ export function createAstroSplatStageController(options = {}) {
       c.style.pointerEvents = "none";
       if (!active) {
         c.style.background = "";
+        c.style.mixBlendMode = "";
       } else if (engineMode === "astro-3dgs" && splatCount > 0) {
         c.style.background = "var(--stage-bg, #070a10)";
+        c.style.mixBlendMode = "";
       } else {
         c.style.background = "transparent";
+        // Hybrid optically-thin mode composites additively over the WebGL2 volume without occluding it
+        c.style.mixBlendMode =
+          engineMode === "hybrid-volume-3dgs" && radiativeTransfer === "optically-thin"
+            ? "screen"
+            : "";
       }
     }
     if (c.dataset) {
@@ -393,6 +466,10 @@ export function createAstroSplatStageController(options = {}) {
       cancelRafFn(pendingRafId);
     }
     pendingRafId = 0;
+    if (paceTimerId) {
+      clearTimerFn(paceTimerId);
+      paceTimerId = 0;
+    }
   }
 
   function abortInFlightFetch() {
@@ -423,6 +500,7 @@ export function createAstroSplatStageController(options = {}) {
     progressiveFraction = 0;
     loadedPack = null;
     activePack = explicitDefaultPack;
+    activePackDatasetKey = null;
     status = "idle";
     lastError = null;
   }
@@ -436,7 +514,10 @@ export function createAstroSplatStageController(options = {}) {
       refEl && typeof refEl.getBoundingClientRect === "function"
         ? refEl.getBoundingClientRect()
         : null;
-    const dpr = Math.max(1, Math.min(MAX_DPR, Number(getDpr()) || 1));
+    const rawDpr = Number(getDpr()) || 1;
+    const dpr = adaptiveQuality && Number.isFinite(adaptiveQuality.dprScale) && adaptiveQuality.dprScale > 0
+      ? Math.max(0.5, Math.min(MAX_DPR, rawDpr, adaptiveQuality.dprScale))
+      : Math.max(1, Math.min(MAX_DPR, rawDpr));
 
     let cssW = rect && rect.width > 0 ? rect.width : 0;
     let cssH = rect && rect.height > 0 ? rect.height : 0;
@@ -455,6 +536,13 @@ export function createAstroSplatStageController(options = {}) {
     return { width: targetW, height: targetH };
   }
 
+  const cameraFrameScratch = {
+    viewMatrix: new Float32Array(16),
+    projMatrix: new Float32Array(16),
+    viewport: [MIN_VIEWPORT_DIM, MIN_VIEWPORT_DIM],
+    focal: [1.0, 1.0],
+  };
+
   function renderNow() {
     if (disposed || !isSplatMode() || !backend || backend.isDisposed?.()) {
       return null;
@@ -465,7 +553,7 @@ export function createAstroSplatStageController(options = {}) {
     const viewer = getViewer?.();
     const camera = viewer?.camera || null;
     const { width, height } = syncCanvasDimensions();
-    const frame = extractCameraFrame(camera, width, height);
+    const frame = extractCameraFrame(camera, width, height, cameraFrameScratch);
     if (!frame) return null;
 
     const t0 = typeof performance !== "undefined" && typeof performance.now === "function"
@@ -477,6 +565,9 @@ export function createAstroSplatStageController(options = {}) {
         ? { r: 0.02, g: 0.03, b: 0.05, a: 1.0 }
         : { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
 
+    const hybridAdditive =
+      engineMode === "hybrid-volume-3dgs" && radiativeTransfer === "optically-thin";
+
     const result = backend.render({
       viewMatrix: frame.viewMatrix,
       projMatrix: frame.projMatrix,
@@ -484,8 +575,10 @@ export function createAstroSplatStageController(options = {}) {
       focal: frame.focal,
       mode: radiativeTransfer,
       clearValue,
+      hybridAdditive,
     });
     renderCount += 1;
+    lastRenderTs = nowMs();
 
     const t1 = typeof performance !== "undefined" && typeof performance.now === "function"
       ? performance.now()
@@ -503,7 +596,21 @@ export function createAstroSplatStageController(options = {}) {
 
   function scheduleRender() {
     if (disposed || !isSplatMode() || !backend || splatCount <= 0) return;
-    if (pendingRafId) return;
+    if (pendingRafId || paceTimerId) return;
+    const targetFps = adaptiveQuality?.targetFps;
+    if (targetFps && targetFps < 60 && lastRenderTs > 0) {
+      const minDt = 1000 / targetFps - 2;
+      const elapsed = nowMs() - lastRenderTs;
+      if (elapsed >= 0 && elapsed < minDt) {
+        paceTimerId = setTimerFn(() => {
+          paceTimerId = 0;
+          if (!disposed && isSplatMode() && backend && splatCount > 0) {
+            scheduleRender();
+          }
+        }, Math.ceil(minDt - elapsed));
+        return;
+      }
+    }
     if (rafFn) {
       pendingRafId = rafFn(() => {
         pendingRafId = 0;
@@ -514,7 +621,54 @@ export function createAstroSplatStageController(options = {}) {
     }
   }
 
-  async function resolvePackName(signal) {
+  function setAdaptiveQuality(directive) {
+    if (disposed || !directive || typeof directive !== "object") return;
+    adaptiveQuality = {
+      dprScale: Number.isFinite(Number(directive.dprScale)) && Number(directive.dprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.dprScale)))
+        : (adaptiveQuality?.dprScale ?? null),
+      interactiveDprScale: Number.isFinite(Number(directive.interactiveDprScale)) && Number(directive.interactiveDprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.interactiveDprScale)))
+        : (adaptiveQuality?.interactiveDprScale ?? null),
+      raymarchSteps: Number.isFinite(Number(directive.raymarchSteps)) && Number(directive.raymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.raymarchSteps))))
+        : (adaptiveQuality?.raymarchSteps ?? null),
+      interactiveRaymarchSteps: Number.isFinite(Number(directive.interactiveRaymarchSteps)) && Number(directive.interactiveRaymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.interactiveRaymarchSteps))))
+        : (adaptiveQuality?.interactiveRaymarchSteps ?? null),
+      targetFps: (Number(directive.targetFps) === 24 || Number(directive.targetFps) === 30 || Number(directive.targetFps) === 60)
+        ? Number(directive.targetFps)
+        : (adaptiveQuality?.targetFps ?? 60),
+    };
+    if (isSplatMode() && backend && splatCount > 0) {
+      syncCanvasDimensions();
+      scheduleRender();
+    }
+  }
+
+  function getDatasetContextKey(datasetContext) {
+    if (!datasetContext || typeof datasetContext !== "object") return "";
+    return JSON.stringify(datasetContext);
+  }
+
+  function resetPackCache() {
+    activePack = explicitDefaultPack;
+    activePackDatasetKey = null;
+  }
+
+  async function resolvePackName(signal, resolveOpts = {}) {
+    const datasetContext = getDatasetContext ? getDatasetContext() : null;
+    const datasetKey = getDatasetContextKey(datasetContext);
+    const forceRefresh = Boolean(resolveOpts && resolveOpts.refresh);
+    const datasetChanged =
+      !explicitDefaultPack &&
+      activePackDatasetKey !== null &&
+      datasetKey !== activePackDatasetKey;
+
+    if (forceRefresh || datasetChanged) {
+      activePack = explicitDefaultPack;
+      activePackDatasetKey = null;
+    }
     if (activePack) return activePack;
     if (!fetchFn) return null;
     const base = String(getApiBase() || "").replace(/\/+$/, "");
@@ -524,9 +678,12 @@ export function createAstroSplatStageController(options = {}) {
     }
     const data = await resp.json();
     const files = Array.isArray(data?.files) ? data.files : [];
-    const datasetContext = getDatasetContext ? getDatasetContext() : null;
     const chosen = selectDatasetPack(files, datasetContext);
-    if (!chosen) return null;
+    activePackDatasetKey = datasetKey;
+    if (!chosen) {
+      activePack = null;
+      return null;
+    }
     activePack = chosen;
     return activePack;
   }
@@ -661,7 +818,11 @@ export function createAstroSplatStageController(options = {}) {
           fallbackReason = reason;
           backendKind = "webgl2";
           applyCanvasPresentation();
+          syncCanvasDimensions();
           emitState();
+          if (splatCount > 0) {
+            scheduleRender();
+          }
         },
       });
 
@@ -715,6 +876,7 @@ export function createAstroSplatStageController(options = {}) {
       radiativeTransfer = normalizeRadiativeTransfer(msg.radiativeTransfer, radiativeTransfer);
       if (typeof msg.pack === "string" && msg.pack) {
         activePack = msg.pack;
+        activePackDatasetKey = null;
         packRequested = true;
       }
     }
@@ -811,9 +973,9 @@ export function createAstroSplatStageController(options = {}) {
   applyCanvasPresentation();
 
   // Whether a splat pack matches this dataset, without activating a splat engine (the UI disables splat modes if not).
-  async function probePack() {
+  async function probePack(probeOpts = {}) {
     try {
-      return await resolvePackName(undefined);
+      return await resolvePackName(undefined, probeOpts);
     } catch {
       return null;
     }
@@ -822,13 +984,17 @@ export function createAstroSplatStageController(options = {}) {
   return {
     setRenderMode,
     probePack,
+    resetPackCache,
     uploadSplats,
     attachViewer,
     scheduleRender,
     renderNow,
     handleResize,
+    setAdaptiveQuality,
+    getAdaptiveQuality: () => (adaptiveQuality ? { ...adaptiveQuality } : null),
     getState,
     getBackend: () => backend,
+    getCanvas: () => getActiveCanvas(),
     isActive: () => !disposed && isSplatMode(),
     isDisposed: () => disposed,
     dispose,

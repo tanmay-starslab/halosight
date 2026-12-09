@@ -1,0 +1,14 @@
+# Managed environment "ppxf": Penalized Pixel-Fitting (Cappellari 2017, 2023).
+# Kept isolated because ppxf carries a non-commercial research licence, so it is opt-in
+# and removes cleanly. Relock with `scripts/lock_envs.sh ppxf` (never edit uv.lock by hand).
+[project]
+name = "halosight-env-ppxf"
+version = "0"
+description = "pPXF full-spectrum stellar kinematics and gas emission-line fitting"
+requires-python = "==3.12.*"
+dependencies = [
+    "ppxf",
+]
+
+[tool.halosight]
+selftest-imports = ["ppxf", "ppxf.ppxf", "ppxf.ppxf_util"]

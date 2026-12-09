@@ -2069,6 +2069,8 @@ mod tests {
         let make_snap = |with_explicit_dust: bool| GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test_dust_screen".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n_cells,
@@ -2082,6 +2084,9 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x_kpc.clone(),
             y_kpc: y_kpc.clone(),

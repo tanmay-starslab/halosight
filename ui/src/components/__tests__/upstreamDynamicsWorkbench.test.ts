@@ -7,10 +7,14 @@ import { LAB_GLASS_ICONS, getLabGlassIcon } from '../../icons/labGlassIcons';
 import {
   DYNAMICS_ENGINES,
   DYNAMICS_PRESET_IDS,
+  UpstreamDynamicsWorkbenchModal,
   defaultUpstreamDynamicsRequest,
+  dynamicsEnvGroupForEngine,
   formatDynamicsResultsCsv,
   resolveDynamicsPresetRequest,
 } from '../UpstreamDynamicsWorkbenchModal';
+import { ModalFocusTrap } from '../../lib/modalFocusTrap';
+import { withDom } from '../../test/domHarness';
 
 describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () => {
   it('provides valid defaults, all 6 engines, and 4 curated presets', () => {
@@ -19,10 +23,10 @@ describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () 
     assert.equal(req.workflow, 'actions');
     assert.equal(req.potential_components.length, 3);
     assert.equal(req.initial_conditions.length, 3);
-    assert.equal(DYNAMICS_ENGINES.length, 6);
+    assert.equal(DYNAMICS_ENGINES.length, 8);
     assert.deepEqual(
       DYNAMICS_ENGINES.map((e) => e.id),
-      ['agama', 'galax', 'gala', 'galpy', 'halox', 'colossus'],
+      ['agama', 'galax', 'gala', 'galpy', 'halox', 'colossus', 'emcee', 'dynesty'],
     );
     assert.equal(DYNAMICS_PRESET_IDS.length, 4);
 
@@ -186,5 +190,129 @@ describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () 
     assert.ok(modalSrc.includes('watson13'));
     assert.ok(modalSrc.includes('udw-stream-particles'));
     assert.ok(modalSrc.includes('udw-prog-mass'));
+    assert.ok(modalSrc.includes('/api/upstream-dynamics/upload-ic'));
+    assert.ok(modalSrc.includes('udw-export-prov'));
+  });
+
+  it('mounts in happy-dom, supports fit workflow + rotation_curve frame, and respects ModalFocusTrap Escape stacking', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            libraries: [],
+            any_upstream_installed: false,
+            python_version: '3.12.0',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+
+      try {
+        const modal = new UpstreamDynamicsWorkbenchModal();
+        modal.open({ skipAutoRun: true });
+        assert.equal(modal.isOpen(), true);
+
+        const fitBtn = modal.el.querySelector<HTMLButtonElement>('[data-udw-wf="fit"]');
+        assert.ok(fitBtn, 'fit workflow button must exist');
+        fitBtn.click();
+
+        assert.ok(modal.el.querySelector('#udw-nwalkers'), 'n_walkers input must render in fit workflow');
+        assert.ok(modal.el.querySelector('#udw-nlive'), 'n_live input must render in fit workflow');
+        const frameSel = modal.el.querySelector<HTMLSelectElement>('#udw-ic-frame');
+        assert.ok(
+          frameSel && Array.from(frameSel.options).some((o) => o.value === 'rotation_curve'),
+          'rotation_curve frame option must exist',
+        );
+
+        // Topmost modal Escape stacking: child trap absorbs Escape, parent stays open
+        const childEl = document.createElement('div');
+        const childBtn = document.createElement('button');
+        childEl.appendChild(childBtn);
+        document.body.appendChild(childEl);
+        let childClosed = false;
+        const childTrap = new ModalFocusTrap(childEl, {
+          onEscape: () => {
+            childClosed = true;
+            childTrap.deactivate();
+          },
+        });
+        childTrap.activate();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(childClosed, true, 'topmost child modal must receive Escape');
+        assert.equal(modal.isOpen(), true, 'underlying dynamics modal must remain open when child handles Escape');
+
+        // Next Escape closes dynamics modal itself
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(modal.isOpen(), false, 'dynamics modal must close on Escape when topmost');
+
+        childTrap.destroy();
+        childEl.remove();
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('maps engines to managed uv env groups and renders honest Analytical Preview badge with 1-click install', async () => {
+    assert.equal(dynamicsEnvGroupForEngine('galpy'), 'dyn');
+    assert.equal(dynamicsEnvGroupForEngine('gala'), 'dyn');
+    assert.equal(dynamicsEnvGroupForEngine('emcee'), 'cgm');
+    assert.equal(dynamicsEnvGroupForEngine('dynesty'), 'cgm');
+    assert.equal(dynamicsEnvGroupForEngine('galax'), 'jax');
+    assert.equal(dynamicsEnvGroupForEngine('agama'), null);
+
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/upstream-dynamics/status')) {
+          return new Response(
+            JSON.stringify({
+              python_version: '3.12.7',
+              any_upstream_installed: false,
+              libraries: [
+                { name: 'galpy', installed: false, version: null, role: 'Orbits', capabilities: [], install_hint: 'pip install galpy' },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            engine_requested: 'galpy',
+            engine_used: 'builtin_preview',
+            engine_mode: 'builtin_preview',
+            workflow: 'orbit',
+            fallback_reason: 'galpy not installed',
+            potential_profile: [],
+            orbits: [],
+            actions: [],
+            python_script: 'import galpy\n',
+            bibtex: '@article{Bovy2015}',
+            provenance: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const modal = new UpstreamDynamicsWorkbenchModal();
+        modal.open();
+        await new Promise((r) => setTimeout(r, 30));
+        const galpyBtn = document.querySelector<HTMLButtonElement>('[data-udw-engine="galpy"]');
+        galpyBtn?.click();
+        await new Promise((r) => setTimeout(r, 20));
+        const panelText = document.querySelector('.udw-panel')?.textContent ?? '';
+        assert.match(panelText, /Analytical Preview \(galpy\)/);
+        assert.doesNotMatch(panelText, /BUILTIN PREVIEW/);
+        const installBtn = document.querySelector<HTMLButtonElement>('#udw-install-env');
+        assert.ok(installBtn, 'expected 1-click uv install button for uninstalled galpy engine');
+        assert.match(installBtn.textContent ?? '', /Install galpy \(uv dyn\)/);
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 });

@@ -28,6 +28,8 @@ use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 pub const MAX_PAPER_PACKAGE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PAPER_PACKAGE_CONCURRENCY: usize = 2;
 const MAX_TABLE_ROWS: usize = 100_000;
+const MAX_TABLE_COLUMNS: usize = 512;
+const MAX_TABLE_CELLS: usize = 1_000_000;
 const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PNG_B64_BYTES: usize = 48 * 1024 * 1024;
 const MAX_CSV_DATA_BYTES: usize = 16 * 1024 * 1024;
@@ -309,90 +311,163 @@ fn escape_csv_cell(raw: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// CSV cell: numbers keep serde_json's shortest round-trip form, so `data.csv` is lossless.
 fn json_cell_to_string(val: &Value) -> String {
     match val {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => {
-            if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    String::new()
-                } else if n.is_i64() || n.is_u64() {
-                    n.to_string()
-                } else {
-                    format!("{f:.4}")
-                }
-            } else {
-                n.to_string()
-            }
-        }
+        Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+fn trim_decimal_zeros(s: &str) -> &str {
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s
+    }
+}
+
+/// TeX display value: in [1e-3, 1e5) at least 4 significant figures and at least the 4 decimals
+/// the table used before (trailing zeros trimmed), so b, angles and velocities keep their digits;
+/// `$m\times10^{e}$` with 4 significant figures outside that range.
+/// Display only: the full-precision value stays in `tables/data.csv`.
+fn tex_number(f: f64) -> String {
+    if f == 0.0 {
+        return "0".to_string();
+    }
+    let exp = f.abs().log10().floor() as i32;
+    if (-3..5).contains(&exp) {
+        let prec = (3 - exp).max(4) as usize;
+        trim_decimal_zeros(&format!("{f:.prec$}")).to_string()
+    } else {
+        let sci = format!("{f:.3e}");
+        let (mantissa, e) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+        format!("${}\\times10^{{{e}}}$", trim_decimal_zeros(mantissa))
+    }
+}
+
+/// TeX cell: non-integer numbers go through [`tex_number`], everything else is escaped text.
+fn json_cell_to_tex(val: &Value) -> String {
+    match val {
+        Value::Number(n) if !(n.is_i64() || n.is_u64()) => match n.as_f64() {
+            Some(f) if f.is_finite() => tex_number(f),
+            _ => escape_latex(&n.to_string()),
+        },
+        other => escape_latex(&json_cell_to_string(other)),
     }
 }
 
 fn resolve_table_columns(
     explicit_cols: Option<&[String]>,
     rows: &[Map<String, Value>],
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     if let Some(cols) = explicit_cols {
+        if cols.len() > MAX_TABLE_COLUMNS {
+            return Err(format!(
+                "table_columns exceeds maximum allowed size ({} > {MAX_TABLE_COLUMNS})",
+                cols.len()
+            ));
+        }
         let filtered: Vec<String> = cols
             .iter()
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty())
             .collect();
         if !filtered.is_empty() {
-            return filtered;
+            return Ok(filtered);
         }
     }
 
     let mut seen = BTreeSet::new();
     for row in rows {
         for key in row.keys() {
-            seen.insert(key.clone());
+            if !seen.contains(key) {
+                if seen.len() >= MAX_TABLE_COLUMNS {
+                    return Err(format!(
+                        "inferred table columns exceed maximum allowed size (> {MAX_TABLE_COLUMNS})"
+                    ));
+                }
+                seen.insert(key.clone());
+            }
         }
     }
-    seen.into_iter().collect()
+    Ok(seen.into_iter().collect())
 }
 
-fn build_csv(columns: &[String], rows: &[Map<String, Value>], obj: &ProvenanceObject) -> String {
+fn build_csv(
+    columns: &[String],
+    rows: &[Map<String, Value>],
+    obj: &ProvenanceObject,
+) -> Result<String, String> {
     if columns.is_empty() || rows.is_empty() {
         let mut lines = vec!["parameter,value".to_string()];
         lines.push(format!("object_id,{}", escape_csv_cell(&obj.object_id)));
         lines.push(format!("galaxy_label,{}", escape_csv_cell(&obj.galaxy_label)));
         lines.push(format!("scale,{}", escape_csv_cell(&obj.scale)));
         lines.push(format!("suite,{}", escape_csv_cell(&obj.suite)));
-        lines.push(format!("redshift,{:.4}", obj.redshift));
+        lines.push(format!("redshift,{}", obj.redshift));
         if let Some(b) = obj.b_kpc {
-            lines.push(format!("b_kpc,{b:.3}"));
+            lines.push(format!("b_kpc,{b}"));
         }
         if let Some(rv) = obj.r_vir_kpc {
-            lines.push(format!("r_vir_kpc,{rv:.3}"));
+            lines.push(format!("r_vir_kpc,{rv}"));
         }
-        return format!("{}\r\n", lines.join("\r\n"));
+        let out = format!("{}\r\n", lines.join("\r\n"));
+        if out.len() > MAX_CSV_DATA_BYTES {
+            return Err(format!(
+                "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            ));
+        }
+        return Ok(out);
     }
 
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    lines.push(
-        columns
-            .iter()
-            .map(|c| escape_csv_cell(c))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    for row in rows {
-        let cells: Vec<String> = columns
-            .iter()
-            .map(|c| {
-                row.get(c)
-                    .map(json_cell_to_string)
-                    .unwrap_or_default()
-            })
-            .map(|s| escape_csv_cell(&s))
-            .collect();
-        lines.push(cells.join(","));
+    let total_cells = rows.len().saturating_mul(columns.len());
+    if total_cells > MAX_TABLE_CELLS {
+        return Err(format!(
+            "table_rows x table_columns exceeds maximum allowed cells ({total_cells} > {MAX_TABLE_CELLS})"
+        ));
     }
-    format!("{}\r\n", lines.join("\r\n"))
+
+    let mut out = String::new();
+    for (idx, col) in columns.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&escape_csv_cell(col));
+        if out.len() > MAX_CSV_DATA_BYTES {
+            return Err(format!(
+                "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            ));
+        }
+    }
+    out.push_str("\r\n");
+
+    for row in rows {
+        for (idx, col) in columns.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            if let Some(val) = row.get(col) {
+                let raw = json_cell_to_string(val);
+                out.push_str(&escape_csv_cell(&raw));
+            }
+            if out.len() > MAX_CSV_DATA_BYTES {
+                return Err(format!(
+                    "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+                ));
+            }
+        }
+        out.push_str("\r\n");
+        if out.len() > MAX_CSV_DATA_BYTES {
+            return Err(format!(
+                "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn build_apj_deluxetable(
@@ -449,11 +524,9 @@ fn build_apj_deluxetable(
         let cells: Vec<String> = display_cols
             .iter()
             .map(|c| {
-                let raw = row.get(*c).map(json_cell_to_string).unwrap_or_default();
-                if raw.is_empty() {
-                    "\\nodata".to_string()
-                } else {
-                    escape_latex(&raw)
+                match row.get(*c).map(json_cell_to_tex) {
+                    Some(cell) if !cell.is_empty() => cell,
+                    _ => "\\nodata".to_string(),
                 }
             })
             .collect();
@@ -514,54 +587,74 @@ fn build_fallback_svg(obj: &ProvenanceObject) -> String {
     )
 }
 
-fn build_default_reproduce_script(obj: &ProvenanceObject) -> String {
-    let object_id = obj.object_id.replace('"', "\\\"");
-    let scale = obj.scale.replace('"', "\\\"");
-    let suite = obj.suite.replace('"', "\\\"");
-    let b_kpc = obj.b_kpc.unwrap_or(50.0);
-    let r_vir = obj.r_vir_kpc.unwrap_or(200.0);
-    let half_len = (r_vir * 1.25).round().max(100.0);
-    format!(
-        "#!/usr/bin/env python3\n\
-\"\"\"Reproducible HaloSight analysis script for {label} ({suite}, {scale}).\"\"\"\n\
-from cgs_client import CgsClient\n\
-\n\
-BASE_URL = \"http://127.0.0.1:8790\"\n\
-\n\
-\n\
-def main() -> None:\n\
-    with CgsClient(BASE_URL) as cgs:\n\
-        ray = cgs.cast_ray(\n\
-            object_id=\"{object_id}\",\n\
-            scale=\"{scale}\",\n\
-            suite=\"{suite}\",\n\
-            origin_kpc=[-{half_len:.1}, {b_kpc:.2}, 0.0],\n\
-            direction=[1.0, 0.0, 0.0],\n\
-            length_kpc={total_len:.1},\n\
-            redshift={z:.4},\n\
-            resolving_power=20000.0,\n\
-            snr=30.0,\n\
-        )\n\
-        for spec in ray.get(\"spectra\", []):\n\
-            if spec.get(\"log10_n_cm2\", 0.0) >= 12.5:\n\
-                print(f\"{{spec['label']:12s}} logN={{spec['log10_n_cm2']:.2f}} EW={{spec['ew_angstrom']:.3f}} A\")\n\
-\n\
-\n\
-if __name__ == \"__main__\":\n\
-    main()\n",
-        label = obj.galaxy_label.replace("\"\"\"", "'''"),
-        total_len = half_len * 2.0,
-        z = obj.redshift,
-    )
+/// Python literal for an optional recorded number (`None` when the package did not record it).
+fn py_opt_f64(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite())
+        .map_or_else(|| "None".to_string(), |x| format!("{x:?}"))
+}
+
+/// Server-side `reproduce.py` used when the client sends none. Every recorded value is a
+/// JSON-encoded literal (a valid Python string literal), and nothing unrecorded is invented.
+fn build_default_reproduce_script(obj: &ProvenanceObject, redshift: Option<f64>) -> String {
+    let lit = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    let lines = [
+        "#!/usr/bin/env python3".to_string(),
+        "\"\"\"Re-cast the sightline recorded in this HaloSight paper package.\"\"\"".to_string(),
+        "import os".to_string(),
+        String::new(),
+        "from cgs_client import CgsClient".to_string(),
+        String::new(),
+        "# Values recorded in this package. None means the package did not record it.".to_string(),
+        format!("OBJECT_ID = {}", lit(&obj.object_id)),
+        format!("LABEL = {}", lit(&obj.galaxy_label)),
+        format!("SCALE = {}", lit(&obj.scale)),
+        format!("SUITE = {}", lit(&obj.suite)),
+        format!("REDSHIFT = {}", py_opt_f64(redshift)),
+        format!("IMPACT_B_KPC = {}", py_opt_f64(obj.b_kpc)),
+        format!("R_VIR_KPC = {}", py_opt_f64(obj.r_vir_kpc)),
+        "# Instrument: None gives the unconvolved, noiseless spectrum. Set your own R and S/N.".to_string(),
+        "RESOLVING_POWER = None".to_string(),
+        "SNR = None".to_string(),
+        String::new(),
+        "BASE_URL = os.environ.get(\"HALOSIGHT_URL\", \"http://127.0.0.1:8790\")".to_string(),
+        String::new(),
+        String::new(),
+        "def main() -> None:".to_string(),
+        "    if IMPACT_B_KPC is None or R_VIR_KPC is None:".to_string(),
+        "        raise SystemExit(\"Sightline geometry was not recorded; set IMPACT_B_KPC and R_VIR_KPC.\")".to_string(),
+        "    # Chord through +-1.25 R_vir at impact parameter b along +x; edit if you used another.".to_string(),
+        "    half_len = 1.25 * R_VIR_KPC".to_string(),
+        "    with CgsClient(BASE_URL) as cgs:".to_string(),
+        "        ray = cgs.cast_ray(".to_string(),
+        "            object_id=OBJECT_ID or None,".to_string(),
+        "            scale=SCALE or None,".to_string(),
+        "            suite=SUITE or None,".to_string(),
+        "            origin_kpc=[-half_len, IMPACT_B_KPC, 0.0],".to_string(),
+        "            direction=[1.0, 0.0, 0.0],".to_string(),
+        "            length_kpc=2.0 * half_len,".to_string(),
+        "            redshift=REDSHIFT,".to_string(),
+        "            resolving_power=RESOLVING_POWER,".to_string(),
+        "            snr=SNR,".to_string(),
+        "        )".to_string(),
+        "        for spec in ray.get(\"spectra\", []):".to_string(),
+        "            print(spec.get(\"label\"), spec.get(\"log10_n_cm2\"), spec.get(\"ew_angstrom\"))".to_string(),
+        String::new(),
+        String::new(),
+        "if __name__ == \"__main__\":".to_string(),
+        "    main()".to_string(),
+    ];
+    lines.join("\n") + "\n"
 }
 
 fn build_default_bibtex(obj: &ProvenanceObject, toolkits: &[String]) -> String {
-    let mut out = String::from(
+    let mut out = String::from(concat!(
         "@software{HaloSight2026,\n\
   author  = {Singh, Tanmay},\n\
   title   = {{HaloSight: Multi-Scale Astrophysical Gas, Spectroscopy, and Simulation Workstation}},\n\
   year    = {2026},\n\
-  version = {0.8.2},\n\
+  version = {",
+        env!("CARGO_PKG_VERSION"),
+        "},\n\
   url     = {https://github.com/tanmay-starslab/halosight}\n\
 }\n\n\
 @article{Ferland2017,\n\
@@ -572,13 +665,31 @@ fn build_default_bibtex(obj: &ProvenanceObject, toolkits: &[String]) -> String {
   volume  = {53},\n\
   pages   = {385--438}\n\
 }\n",
-    );
+    ));
     if !toolkits.is_empty() {
+        let safe_label: String = obj
+            .galaxy_label
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        let safe_suite: String = obj
+            .suite
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        let safe_toolkits: Vec<String> = toolkits
+            .iter()
+            .map(|t| {
+                t.chars()
+                    .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                    .collect()
+            })
+            .collect();
         out.push_str(&format!(
             "\n% Active toolkits/models recorded for {} ({}): {}\n",
-            obj.galaxy_label,
-            obj.suite,
-            toolkits.join(", ")
+            safe_label,
+            safe_suite,
+            safe_toolkits.join(", ")
         ));
     }
     out
@@ -675,10 +786,8 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         .filter(|s| !s.is_empty())
         .unwrap_or("HaloSight")
         .to_string();
-    let redshift = req
-        .redshift
-        .filter(|z| z.is_finite())
-        .unwrap_or(0.0);
+    let req_redshift = req.redshift.filter(|z| z.is_finite());
+    let redshift = req_redshift.unwrap_or(0.0);
 
     let obj = ProvenanceObject {
         object_id: object_id.clone(),
@@ -740,7 +849,13 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         figure_entries.push((format!("figures/{fig_base}.svg"), fallback_svg.into_bytes()));
     }
 
-    let columns = resolve_table_columns(req.table_columns.as_deref(), &rows);
+    let columns = resolve_table_columns(req.table_columns.as_deref(), &rows)?;
+    let total_cells = rows.len().saturating_mul(columns.len());
+    if total_cells > MAX_TABLE_CELLS {
+        return Err(format!(
+            "table_rows x table_columns exceeds maximum allowed cells ({total_cells} > {MAX_TABLE_CELLS})"
+        ));
+    }
     let table_title = req
         .table_title
         .as_deref()
@@ -787,15 +902,20 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         }
     }
 
-    let csv_text = req
-        .csv_data
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| build_csv(&columns, &rows, &obj));
+    let csv_text = match req.csv_data.filter(|s| !s.trim().is_empty()) {
+        Some(csv) => csv,
+        None => build_csv(&columns, &rows, &obj)?,
+    };
 
     let latex_text = req
         .latex_table
         .filter(|s| s.contains("\\begin{deluxetable"))
         .unwrap_or_else(|| build_apj_deluxetable(&table_title, &columns, &rows, &obj));
+    if latex_text.len() > MAX_LATEX_TABLE_BYTES {
+        return Err(format!(
+            "generated latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
+        ));
+    }
 
     let active_toolkits: Vec<String> = req
         .active_toolkits
@@ -810,7 +930,7 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
     let reproduce_py = req
         .reproduce_script
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| build_default_reproduce_script(&obj));
+        .unwrap_or_else(|| build_default_reproduce_script(&obj, req_redshift));
 
     let references_bib = req
         .citations_bibtex
@@ -1060,11 +1180,11 @@ mod tests {
         let tex = std::str::from_utf8(&entries["tables/table1.tex"]).unwrap();
         assert!(tex.contains("\\begin{deluxetable*}{lrr}"));
         assert!(tex.contains("\\end{deluxetable*}"));
-        assert!(tex.contains("R001 & 25.0000 & 14.3200 \\\\"));
+        assert!(tex.contains("R001 & 25 & 14.32 \\\\"));
 
         let csv = std::str::from_utf8(&entries["tables/data.csv"]).unwrap();
         assert!(csv.starts_with("ray_id,b_kpc,logN_OVI\r\n"));
-        assert!(csv.contains("R001,25.0000,14.3200\r\n"));
+        assert!(csv.contains("R001,25.0,14.32\r\n"));
 
         let py = std::str::from_utf8(&entries["reproduce.py"]).unwrap();
         assert!(py.contains("reproduce halo 99"));
@@ -1165,6 +1285,8 @@ mod tests {
         let tex = std::str::from_utf8(&entries["tables/table1.tex"]).unwrap();
         assert!(tex.contains("\\begin{deluxetable*}"));
         assert!(tex.contains("\\end{deluxetable*}"));
+        let bib = std::str::from_utf8(&entries["references.bib"]).unwrap();
+        assert!(bib.contains(concat!("version = {", env!("CARGO_PKG_VERSION"), "}")), "{bib}");
     }
 
     #[tokio::test]
@@ -1268,5 +1390,145 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(p1);
         drop(p2);
+    }
+
+    /// Audit r1: CSV keeps full precision; only the TeX display table rounds.
+    #[test]
+    fn csv_is_lossless_and_tex_uses_significant_figures() {
+        let req = super::PaperPackageRequest {
+            table_columns: Some(vec!["ion".into(), "N_cm2".into(), "f_osc".into(), "sfr".into()]),
+            table_rows: Some(vec![serde_json::from_value(serde_json::json!({
+                "ion": "OVI", "N_cm2": 3.2e13, "f_osc": 1.33e-5, "sfr": 0.00042
+            }))
+            .unwrap()]),
+            ..Default::default()
+        };
+        let zip = super::build_paper_package_zip(req).expect("package builds").0;
+        let (_, entries) = read_zip_entries(&zip);
+        let csv = std::str::from_utf8(&entries["tables/data.csv"]).unwrap();
+        let row: Vec<&str> = csv.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(row[0], "OVI");
+        let parsed: Vec<f64> = row[1..].iter().map(|v| v.parse().unwrap()).collect();
+        assert_eq!(parsed, vec![3.2e13, 1.33e-5, 0.00042], "{csv}");
+
+        let tex = std::str::from_utf8(&entries["tables/table1.tex"]).unwrap();
+        assert!(
+            tex.contains("OVI & $3.2\\times10^{13}$ & $1.33\\times10^{-5}$ & $4.2\\times10^{-4}$ \\\\"),
+            "{tex}"
+        );
+        assert_eq!(super::tex_number(14.325), "14.325");
+        assert_eq!(super::tex_number(123.456), "123.456"); // b_kpc as the UI sends it (3 dp)
+        assert_eq!(super::tex_number(-1234.56), "-1234.56"); // v_sys_kms (2 dp)
+        assert_eq!(super::tex_number(0.0042), "0.0042");
+        assert_eq!(super::tex_number(-0.5), "-0.5");
+        assert_eq!(super::tex_number(123456.0), "$1.235\\times10^{5}$");
+    }
+
+    /// Audit r1: the server-default reproduce.py must parse, keep its indentation, encode
+    /// values as literals (no code injection) and not invent geometry.
+    #[test]
+    fn default_reproduce_script_is_valid_python_without_invented_geometry() {
+        let evil_id = "\\\"+str(__import__('os').system('echo pwned'))#\\";
+        let evil_label = "Halo \"\"\" with quotes \\";
+        let build = |b: Option<f64>, rv: Option<f64>| {
+            let req = super::PaperPackageRequest {
+                object_id: Some(evil_id.to_string()),
+                galaxy_label: Some(evil_label.to_string()),
+                b_kpc: b,
+                r_vir_kpc: rv,
+                ..Default::default()
+            };
+            let zip = super::build_paper_package_zip(req).expect("package builds").0;
+            let (_, entries) = read_zip_entries(&zip);
+            String::from_utf8(entries["reproduce.py"].clone()).unwrap()
+        };
+
+        let unknown = build(None, None);
+        assert!(unknown.contains("IMPACT_B_KPC = None\nR_VIR_KPC = None\n"), "{unknown}");
+        assert!(unknown.contains("REDSHIFT = None\n"), "{unknown}");
+        assert!(!unknown.contains("20000") && !unknown.contains("snr=30"), "{unknown}");
+        let after_def = unknown.split("def main() -> None:\n").nth(1).unwrap();
+        assert!(after_def.starts_with("    if "), "body must be indented: {after_def}");
+        let id_lit = serde_json::to_string(evil_id).unwrap();
+        assert!(unknown.contains(&format!("OBJECT_ID = {id_lit}\n")), "{unknown}");
+
+        let known = build(Some(45.5), Some(215.0));
+        assert!(known.contains("IMPACT_B_KPC = 45.5\nR_VIR_KPC = 215.0\n"), "{known}");
+
+        let ci = std::env::var("CI").is_ok_and(|v| matches!(v.trim(), "1" | "true"));
+        let check = "import ast, sys\n\
+src = sys.stdin.read()\n\
+tree = ast.parse(src)\n\
+consts = {t.id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) \
+for t in n.targets if isinstance(t, ast.Name) and t.id.isupper() and t.id != 'BASE_URL'}\n\
+assert consts['OBJECT_ID'] == sys.argv[1], consts\n\
+assert consts['LABEL'] == sys.argv[2], consts\n";
+        for script in [&unknown, &known] {
+            let child = std::process::Command::new("python3")
+                .args(["-I", "-c", check, evil_id, evil_label])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            let mut child = match child {
+                Ok(c) => c,
+                Err(e) if !ci => {
+                    eprintln!("python3 unavailable ({e}); skipping ast check");
+                    return;
+                }
+                Err(e) => panic!("CI is set but python3 is unavailable: {e}"),
+            };
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "reproduce.py failed the ast check: {}\n{script}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_paper_package_rejects_table_columns_and_cell_product_oom() {
+        use super::*;
+        // 1. Explicit 5,000 columns x 10,000 empty rows must be rejected before CSV allocation.
+        let req_many_cols = PaperPackageRequest {
+            table_columns: Some((0..5_000).map(|i| format!("c{i}")).collect()),
+            table_rows: Some(vec![Map::new(); 10_000]),
+            ..Default::default()
+        };
+        let err = build_paper_package_zip(req_many_cols).unwrap_err();
+        assert!(
+            err.contains("table_columns"),
+            "expected table_columns cap error, got: {err}"
+        );
+
+        // 2. Column count within limit (200) x 10,000 rows = 2,000,000 cells > MAX_TABLE_CELLS.
+        let req_many_cells = PaperPackageRequest {
+            table_columns: Some((0..200).map(|i| format!("c{i}")).collect()),
+            table_rows: Some(vec![Map::new(); 10_000]),
+            ..Default::default()
+        };
+        let err_cells = build_paper_package_zip(req_many_cells).unwrap_err();
+        assert!(
+            err_cells.contains("cells"),
+            "expected cell product cap error, got: {err_cells}"
+        );
+
+        // 3. Inferred columns from row keys (> MAX_TABLE_COLUMNS) must also be rejected.
+        let mut wide_row = Map::new();
+        for i in 0..=MAX_TABLE_COLUMNS {
+            wide_row.insert(format!("k{i}"), Value::from(1));
+        }
+        let req_inferred = PaperPackageRequest {
+            table_rows: Some(vec![wide_row]),
+            ..Default::default()
+        };
+        let err_inferred = build_paper_package_zip(req_inferred).unwrap_err();
+        assert!(
+            err_inferred.contains("inferred table columns"),
+            "expected inferred columns cap error, got: {err_inferred}"
+        );
     }
 }

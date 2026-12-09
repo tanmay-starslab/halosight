@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { queuedJobLabel, resolveRemoteDisplayTarget, validateRemoteResources } from '../remoteQueue';
+import {
+  parseSlurmGpuTypeFromGres,
+  queuedJobLabel,
+  resolveRemoteDisplayTarget,
+  validateRemoteResources,
+} from '../remoteQueue';
 
 describe('queuedJobLabel', () => {
   it('shows the scheduler state while a batch job queues', () => {
@@ -106,5 +111,17 @@ describe('resolveRemoteDisplayTarget', () => {
       mode: 'local',
       host: null,
     });
+  });
+});
+
+describe('parseSlurmGpuTypeFromGres', () => {
+  it('strips topology suffixes and ignores bare numeric GPU counts', () => {
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:2(S:0-1)'), null);
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:2'), null);
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:a100:4(S:0-1)'), 'a100');
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:H100_SXM:8'), 'h100_sxm');
+    assert.equal(parseSlurmGpuTypeFromGres('tmp:500g,gpu:l40s:2(S:0)'), 'l40s');
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:bad;rm:1'), null);
+    assert.equal(parseSlurmGpuTypeFromGres('(null)'), null);
   });
 });

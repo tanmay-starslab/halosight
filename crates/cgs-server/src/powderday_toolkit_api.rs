@@ -7,49 +7,156 @@
 //!   bolometric energy balance, renders 4-band mock images (UV / Optical / JWST / ALMA), and runs
 //!   Firefly-style full-spectrum `chi^2` stellar population inversion.
 
+use crate::backends_api::{resolve_python_executable, BackendExecutionMode};
+use crate::upstream_rt_api::{invoke_rt_worker, RunRtResponse};
+use crate::AppState;
 use axum::{
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::powderday_toolkit::{
-    detect_local_powderday_bridge, run_powderday_toolkit, PowderdayToolkitRequest,
-    PowderdayToolkitResult,
+    detect_local_powderday_bridge_with_python, probe_fsps_in_python, run_powderday_toolkit,
+    PowderdayBridgeStatus, PowderdayToolkitRequest, PowderdayToolkitResult,
 };
+use serde::Deserialize;
+use std::time::Duration;
+
+const POWDERDAY_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PowderdayStatusQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+async fn probe_bridge_for_state(state: &AppState, refresh: bool) -> Result<PowderdayBridgeStatus, String> {
+    let (python, _group) = state
+        .envs
+        .toolkit_python("powderday", resolve_python_executable);
+    let fsps_managed = state
+        .envs
+        .managed_python_for_toolkit("fsps")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+
+    tokio::task::spawn_blocking(move || {
+        let mut status = detect_local_powderday_bridge_with_python(Some(&python), refresh);
+        if !status.fsps_available {
+            if let Some(ref sed_py) = fsps_managed {
+                if probe_fsps_in_python(sed_py) {
+                    status.fsps_available = true;
+                }
+            }
+        }
+        status
+    })
+    .await
+    .map_err(|e| format!("powderday bridge probe failed: {e}"))
+}
 
 /// `GET /api/toolkits/powderday/status`
-pub async fn powderday_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_powderday_bridge).await;
-    match res {
+pub async fn powderday_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<PowderdayStatusQuery>,
+) -> Response {
+    match probe_bridge_for_state(&state, query.refresh).await {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(e) => (
+        Err(msg) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("powderday bridge probe failed: {e}") })),
+            Json(serde_json::json!({ "error": msg })),
         )
             .into_response(),
     }
 }
 
 /// `POST /api/toolkits/powderday/run`
-pub async fn powderday_run_handler(Json(req): Json<PowderdayToolkitRequest>) -> Response {
+pub async fn powderday_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PowderdayToolkitRequest>,
+) -> Response {
+    let req_for_core = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<PowderdayToolkitResult, String> {
-        run_powderday_toolkit(&req)
+        run_powderday_toolkit(&req_for_core)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("powderday worker failed: {e}") })),
-        )
-            .into_response(),
+    let mut payload = match res {
+        Ok(Ok(p)) => p,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("powderday worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    // Refresh bridge metadata using AppState::envs / CGS_PYTHON rather than hardcoded PATH python3.
+    if let Ok(bridge) = probe_bridge_for_state(&state, false).await {
+        payload.bridge = bridge;
     }
+
+    // Honor /api/backends/mode for "powderday".
+    let mode = state.backends.mode_for("powderday");
+
+    if mode == BackendExecutionMode::Preview {
+        payload.bridge.bridge_mode = "native_rust_preview".to_string();
+        payload.bridge.status_message =
+            "Analytical Preview active (forced by /api/backends/mode = preview).".to_string();
+        return (StatusCode::OK, Json(payload)).into_response();
+    }
+
+    // Attempt bounded real upstream execution via upstream_rt_worker.py when powderday is installed.
+    if payload.bridge.powderday_available {
+        let (allowed, _reason) = state.notebook.execution_policy();
+        if allowed {
+            let dgr = (req.dust_to_metals_ratio * 0.0142 * req.metallicity_z_solar)
+                .clamp(1e-5, 0.2);
+            let worker_req = serde_json::json!({
+                "engine": "powderday",
+                "prefer_upstream": true,
+                "params": {
+                    "engine": "powderday",
+                    "model_name": req.preset_id,
+                    "redshift": req.redshift,
+                    "inclination_deg": req.inclination_deg,
+                    "dust_to_gas_ratio": dgr,
+                }
+            });
+            if let Ok(bytes) = serde_json::to_vec(&worker_req) {
+                let (python, group) = state
+                    .envs
+                    .toolkit_python("powderday", resolve_python_executable);
+                if let Ok(out_bytes) =
+                    invoke_rt_worker((&python, group), "run", Some(&bytes), POWDERDAY_UPSTREAM_TIMEOUT)
+                        .await
+                {
+                    if let Ok(rt_resp) = serde_json::from_slice::<RunRtResponse>(&out_bytes) {
+                        if rt_resp.engine_mode == "upstream" {
+                            payload.bridge.bridge_mode = "upstream_powderday".to_string();
+                            payload.bridge.status_message = rt_resp.provenance_note;
+                            if let Some(ver) = rt_resp.upstream_version {
+                                payload.bridge.powderday_version = Some(ver);
+                            }
+                            if !rt_resp.reproducible_script.is_empty() {
+                                payload.run_powderday_firefly_py = rt_resp.reproducible_script;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 #[cfg(test)]
@@ -157,6 +264,77 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("powderday"));
+        assert!(status_val["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("hyperion"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_powderday_honors_refresh_and_backends_mode_and_upload_inspect() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-powderday-mode-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state.clone());
+
+        // 1. GET /api/toolkits/powderday/status?refresh=true succeeds
+        let status_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/powderday/status?refresh=true")
+            .body(Body::empty())
+            .unwrap();
+        let status_resp = app.clone().oneshot(status_req).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_val["native_available"], true);
+        assert!(status_val.get("hyperion_available").is_some());
+
+        // 2. Setting POST /api/backends/mode for powderday = preview forces native_rust_preview
+        let mode_req = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "powderday", "mode": "preview" }).to_string(),
+            ))
+            .unwrap();
+        let mode_resp = app.clone().oneshot(mode_req).await.unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+        let run_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/powderday/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({}).to_string()))
+            .unwrap();
+        let run_resp = app.clone().oneshot(run_req).await.unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_bytes = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let run_val: serde_json::Value = serde_json::from_slice(&run_bytes).unwrap();
+        assert_eq!(run_val["bridge"]["bridge_mode"], "native_rust_preview");
+
+        // 3. POST /api/toolkit-upload/inspect accepts toolkit=powderday
+        let csv_payload = b"wavelength_um,flux_mjy\n0.5,1.2\n10.0,15.4\n";
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkit-upload/inspect?toolkit=powderday&filename=obs_sed.csv")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(csv_payload.as_slice()))
+            .unwrap();
+        let upload_resp = app.oneshot(upload_req).await.unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+        let upload_bytes = upload_resp.into_body().collect().await.unwrap().to_bytes();
+        let upload_val: serde_json::Value = serde_json::from_slice(&upload_bytes).unwrap();
+        assert_eq!(upload_val["toolkit"], "powderday");
+        assert_eq!(upload_val["filename"], "obs_sed.csv");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

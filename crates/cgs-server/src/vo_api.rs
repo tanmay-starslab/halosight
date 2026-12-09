@@ -459,7 +459,7 @@ fn build_votable_for_request(
 
 /// Full-box VO export sightline along +x at impact `b_kpc`, in redshift space.
 fn vo_full_box_ray(loaded: &LoadedSnapshot, b_kpc: f64, redshift: f64) -> RaySpec {
-    let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
+    let half_box = (loaded.snapshot.meta.view_extent_kpc() * 0.5).max(10.0);
     RaySpec {
         origin_kpc: [-half_box, b_kpc.min(half_box * 0.9), 0.0],
         direction: [1.0, 0.0, 0.0],
@@ -1251,6 +1251,7 @@ pub async fn execute_samp_broadcast(
                         size: 96,
                         half_extent_kpc: 0.0,
                         camera: ProjectionCamera::from_view_name(&loaded.snapshot, "face"),
+                        ionization_model: cgs_core::ionization::IonizationModel::Cloudy17Fg11,
                     };
                     let bundle = project_multi_messenger_maps(&loaded.snapshot, &cfg);
                     let bytes = bundle
@@ -2198,11 +2199,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp4.status(), StatusCode::OK);
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "unclosed <PARAM> parsing took too long: {:?}",
-            t0.elapsed()
-        );
+        cgs_core::perf_accel::budget::check("unclosed <PARAM> parsing", t0.elapsed(), Duration::from_secs(2));
 
         // 5. Non-TABLEDATA VOTable encodings (BINARY / BINARY2 / FITS) are rejected instead of silently dropping rows
         let app5 = build_router(test_state());

@@ -61,4 +61,95 @@ describe('a ray picked in 3D selects its sid for the spectra (#352)', () => {
     store.updateRay({ ...ray, rayId: 'custom-ray' });
     assert.equal(store.getSelectedSightlineId(), null);
   });
+
+  it('SpectraPane.handleWindowMessage validates ev.origin/ev.source and Viewport3D preserves rayId/sid (Finding 7)', () => {
+    const spectraHandler = method(src('src/components/SpectraPane.ts'), 'handleWindowMessage');
+    assert.match(spectraHandler, /isTrustedViewportRayMessage/);
+    const guardSrc = src('src/lib/mainLifecycleGuards.ts');
+    assert.match(guardSrc, /ev\.origin/);
+    assert.match(guardSrc, /ev\.source/);
+
+    const viewportSrc = src('src/components/Viewport3D.ts');
+    const vpHandler = method(viewportSrc, 'handleMessage');
+    assert.match(vpHandler, /isTrustedIframeMessage/);
+    assert.match(vpHandler, /rawSid/);
+
+    const u3d = readFileSync(resolve(process.cwd(), '../portals/unified3d/index.html'), 'utf8');
+    const selectMethod = u3d.match(/\n  select\(id, opts = \{\}\) \{[\s\S]*?\n  \}/)?.[0] ?? '';
+    assert.match(selectMethod, /p0:\s*e\.p0/);
+    assert.match(selectMethod, /p1:\s*e\.p1/);
+    assert.match(selectMethod, /b_kpc:\s*e\.b_kpc/);
+  });
+
+  it('SpectraPane rejects cross-origin or spoofed-source cgs-ray-selected messages at runtime', async () => {
+    const { isTrustedViewportRayMessage } = await import('../../lib/mainLifecycleGuards');
+    const { SpectraPane } = await import('../SpectraPane');
+    const trustedIframeWin = { marker: 'trusted-iframe' } as unknown as Window;
+    const hostWin = {
+      location: { origin: 'http://127.0.0.1:8790' },
+      MessageEvent: class FakeMessageEvent {},
+    } as unknown as Window;
+    const fakeDoc = {
+      querySelector: () => ({
+        getAttribute: () => '/portals/unified3d/index.html',
+        src: 'http://127.0.0.1:8790/portals/unified3d/index.html',
+        contentWindow: trustedIframeWin,
+      }),
+    } as unknown as Document;
+
+    // 1. Guard helper rejects untrusted origin, wrong source, and self-source
+    assert.equal(
+      isTrustedViewportRayMessage(
+        { origin: 'https://evil.example', source: trustedIframeWin, data: {} } as unknown as MessageEvent,
+        { windowRef: hostWin, documentRef: fakeDoc },
+      ),
+      false,
+    );
+    assert.equal(
+      isTrustedViewportRayMessage(
+        { origin: 'http://127.0.0.1:8790', source: hostWin, data: {} } as unknown as MessageEvent,
+        { windowRef: hostWin, documentRef: fakeDoc },
+      ),
+      false,
+    );
+    assert.equal(
+      isTrustedViewportRayMessage(
+        { origin: 'http://127.0.0.1:8790', source: trustedIframeWin, data: {} } as unknown as MessageEvent,
+        { windowRef: hostWin, documentRef: fakeDoc },
+      ),
+      true,
+    );
+
+    // 2. SpectraPane.handleWindowMessage enforces isTrustedViewportMessage callback at runtime
+    const fakePane = {
+      isTrustedViewportMessage: (ev: MessageEvent) =>
+        ev.origin === 'http://127.0.0.1:8790' && ev.source === trustedIframeWin,
+    };
+    const handle = (SpectraPane.prototype as unknown as { handleWindowMessage(ev: MessageEvent): void })
+      .handleWindowMessage;
+
+    store.selectSightline('initial_sid', { impactB: 0.25, azimuthDeg: 10, inclinationDeg: 60 });
+
+    handle.call(fakePane, {
+      origin: 'https://evil.example',
+      source: trustedIframeWin,
+      data: { type: 'cgs-ray-selected', rayId: 'spoofed_sid', impactB: 0.9, azimuthDeg: 99, inclinationDeg: 15 },
+    } as unknown as MessageEvent);
+    assert.equal(store.getSelectedSightlineId(), 'initial_sid');
+
+    handle.call(fakePane, {
+      origin: 'http://127.0.0.1:8790',
+      source: null,
+      data: { type: 'cgs-ray-selected', rayId: 'spoofed_sid', impactB: 0.9, azimuthDeg: 99, inclinationDeg: 15 },
+    } as unknown as MessageEvent);
+    assert.equal(store.getSelectedSightlineId(), 'initial_sid');
+
+    handle.call(fakePane, {
+      origin: 'http://127.0.0.1:8790',
+      source: trustedIframeWin,
+      data: { type: 'cgs-ray-selected', rayId: 'trusted_sid', impactB: 0.42, azimuthDeg: 120, inclinationDeg: 45 },
+    } as unknown as MessageEvent);
+    assert.equal(store.getSelectedSightlineId(), 'trusted_sid');
+    assert.ok(Math.abs(store.get().ray.impactB - 0.42) < 1e-6);
+  });
 });

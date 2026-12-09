@@ -1,13 +1,12 @@
 /* ===== Wave 54B: Gravitational-Wave SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio ===== */
 .gw-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .gw-card {
   width: min(1360px, calc(100vw - 24px));
-  height: min(860px, calc(100vh - 24px));
-  max-height: calc(100vh - 24px);
+  height: min(860px, calc(var(--vh, 100vh) - 24px));
+  max-height: calc(var(--vh, 100vh) - 24px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);

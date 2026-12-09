@@ -7,7 +7,7 @@
 /* Help & Documentation Modal */
 .help-card {
   width: min(840px, calc(100vw - 32px));
-  height: min(600px, calc(100vh - 14vh));
+  height: min(600px, calc(var(--vh, 100vh) - 14vh));
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -151,6 +151,44 @@
 .help-table th {
   font-size: 12px;
   font-weight: 600;
+  color: var(--text-muted);
+}
+
+.help-shortcuts-note {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.help-shortcut-group {
+  margin-top: 14px;
+}
+
+.help-shortcut-group-title {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.help-shortcut-group-title .shortcuts-scope {
+  display: inline;
+  margin: 0 0 0 6px;
+}
+
+.help-shortcut-tag {
+  display: inline-block;
+  margin: 1px 4px 1px 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.help-shortcut-tag.is-global {
   color: var(--text-muted);
 }
 
@@ -345,6 +383,9 @@
 }
 .help-cache-feedback.is-error {
   color: #f87171;
+}
+[data-theme='light'] .help-cache-feedback.is-error {
+  color: #b91c1c;
 }
 .help-cache-clear-btn {
   height: 27px;

@@ -5,6 +5,7 @@ import {
   isEditableKeyTarget,
   isInteractiveSpaceTarget,
 } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { store } from '../state/store';
 import { getCachedRgbLut256 } from '../utils/canvasPerf';
 import { formatMathHtml } from '../utils/mathFormat';
@@ -224,8 +225,8 @@ function ensureStyles(): void {
     }
     .ts-card {
       width: min(1320px, calc(100vw - 20px));
-      height: min(812px, calc(100vh - 20px));
-      max-height: calc(100vh - 20px);
+      height: min(812px, calc(var(--vh, 100vh) - 20px));
+      max-height: calc(var(--vh, 100vh) - 20px);
       background: rgba(13, 17, 25, 0.985);
       border: 1px solid var(--border-strong);
       border-radius: 14px;
@@ -312,6 +313,8 @@ function ensureStyles(): void {
     .ts-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
+      min-width: 24px;
       padding: 4px 9px;
       border-radius: 6px;
       border: 1px solid var(--border-hairline);
@@ -378,6 +381,7 @@ function ensureStyles(): void {
     .ts-select {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
       padding: 4px 8px;
       border-radius: 6px;
       border: 1px solid var(--border-hairline);
@@ -406,6 +410,8 @@ function ensureStyles(): void {
     .ts-seg-btn {
       font-size: 11px;
       font-weight: 500;
+      min-height: 24px;
+      min-width: 24px;
       padding: 3px 8px;
       border-radius: 5px;
       color: var(--text-secondary);
@@ -490,6 +496,26 @@ function ensureStyles(): void {
       width: 100%;
       height: 100%;
       display: block;
+    }
+    .ts-viewport-skeleton {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(7, 9, 16, 0.88);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .ts-viewport-skeleton[hidden] {
+      display: none;
+    }
+    .ts-viewport-skeleton > .cgs-skeleton-stack {
+      max-width: 340px;
+    }
+    [data-theme='light'] .ts-viewport-skeleton {
+      background: rgba(244, 242, 236, 0.92);
     }
     .ts-readout-strip {
       display: flex;
@@ -671,8 +697,11 @@ function ensureStyles(): void {
       display: flex;
       flex-direction: column;
       align-items: center;
+      justify-content: center;
       gap: 1px;
       cursor: pointer;
+      min-height: 24px;
+      min-width: 24px;
       padding: 1px 3px;
       border-radius: 4px;
       border: none;
@@ -807,9 +836,10 @@ export class TimeSeriesStudioModal {
       this.setTFloat(this.tFloat + (this.smoothSubframes ? 0.25 : 1.0));
     }
   };
-  private offscreenCanvas: HTMLCanvasElement;
-  private offscreenCtx: CanvasRenderingContext2D;
+  private offscreenCanvas: HTMLCanvasElement | null;
+  private offscreenCtx: CanvasRenderingContext2D | null;
   private offscreenImageData: ImageData | null = null;
+  private destroyed = false;
   private mainCanvasCssW = 0;
   private mainCanvasCssH = 0;
 
@@ -821,6 +851,7 @@ export class TimeSeriesStudioModal {
   private lockedBadge!: HTMLElement;
   private exportStatusEl!: HTMLElement;
   private mainCanvas!: HTMLCanvasElement;
+  private viewportSkeleton!: HTMLElement;
   private readoutStrip!: HTMLElement;
   private sparkCanvases: HTMLCanvasElement[] = [];
   private sparkValSlots: HTMLElement[] = [];
@@ -917,6 +948,7 @@ export class TimeSeriesStudioModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.focusTrap?.destroy();
     this.stopPlayback();
     this.abortPendingRequests();
@@ -927,31 +959,46 @@ export class TimeSeriesStudioModal {
     this.resizeObserver = null;
     this.openState = false;
     this.previouslyFocused = null;
+    if (this.offscreenCanvas) {
+      this.offscreenCanvas.width = 0;
+      this.offscreenCanvas.height = 0;
+      this.offscreenCanvas = null;
+    }
+    this.offscreenCtx = null;
+    this.offscreenImageData = null;
+    if (this.mainCanvas) {
+      this.mainCanvas.width = 0;
+      this.mainCanvas.height = 0;
+    }
+    for (const sc of this.sparkCanvases) {
+      sc.width = 0;
+      sc.height = 0;
+    }
     this.el.remove();
   }
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="ts-card" role="dialog" aria-modal="true" aria-label="Evolution Time-Series and Movie Studio">
+      <div class="ts-card" role="dialog" aria-modal="true" aria-label="Evolution Time-Series and Movie">
         <div class="ts-header">
           <div class="ts-title-group">
             <span class="ts-icon-badge">${iconSvg('timeseries', 15)}</span>
-            <h2 class="ts-title">Evolution Time-Series &amp; Movie Studio</h2>
-            <span class="ts-pill" data-slot="status-pill" role="status" aria-live="polite">Loading sequence...</span>
+            <h2 class="ts-title">Evolution Time-Series &amp; Movie</h2>
+            <span class="ts-pill" data-slot="status-pill" role="status" aria-live="polite">Initializing</span>
             <span class="ts-pill ts-pill-locked" data-slot="locked-badge">Locked Range</span>
           </div>
           <div class="ts-header-right">
             <span class="ts-export-status" data-slot="export-status" role="status" aria-live="polite"></span>
-            <button type="button" class="ts-btn" data-action="export-webm" data-tooltip="Record WebM movie using MediaRecorder">
+            <button type="button" class="ts-btn" data-cursor="pointer" data-action="export-webm" data-tooltip="Record WebM movie using MediaRecorder">
               ${iconSvg('download', 12)}<span>Export WebM</span>
             </button>
-            <button type="button" class="ts-btn ts-btn-primary" data-action="export-gif" data-tooltip="Encode 256-color Animated GIF89a with burned-in HUD">
+            <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="export-gif" data-tooltip="Encode 256-color Animated GIF89a with burned-in HUD">
               ${iconSvg('download', 12)}<span>Export GIF</span>
             </button>
-            <button type="button" class="ts-btn" data-action="export-pngs" data-tooltip="Export numbered PNG frames ZIP archive">
+            <button type="button" class="ts-btn" data-cursor="pointer" data-action="export-pngs" data-tooltip="Export numbered PNG frames ZIP archive">
               ${iconSvg('download', 12)}<span>Export PNGs</span>
             </button>
-            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close Time-Series Studio" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn-flat" data-cursor="pointer" data-action="close" aria-label="Close Time-Series" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -959,28 +1006,28 @@ export class TimeSeriesStudioModal {
 
         <div class="ts-subbar">
           <div class="ts-controls-row">
-            <select class="ts-select" data-slot="preset-select" aria-label="Evolution Sequence Preset">
+            <select class="ts-select" data-cursor="pointer" data-slot="preset-select" aria-label="Evolution Sequence Preset">
               <option value="evolving_cgm_outflow">Evolving CGM Outflow (z = 2.0 -&gt; 0.0)</option>
               <option value="cluster_merger_shock">Cluster Merger Shock (z = 1.5 -&gt; 0.0)</option>
               <option value="local">Load Local Snapshot Directory / Glob...</option>
             </select>
 
             <div class="ts-seg" role="group" aria-label="Physical Field">
-              <button type="button" class="ts-seg-btn active" data-field="nh">nH</button>
-              <button type="button" class="ts-seg-btn" data-field="temp">T</button>
-              <button type="button" class="ts-seg-btn" data-field="z">Z</button>
-              <button type="button" class="ts-seg-btn" data-field="ovi">O VI</button>
-              <button type="button" class="ts-seg-btn" data-field="bmag">|B|</button>
+              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-field="nh">nH</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="temp">T</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="z">Z</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="ovi">O VI</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="bmag">|B|</button>
             </div>
 
             <div class="ts-seg" role="group" aria-label="Camera Orientation">
-              <button type="button" class="ts-seg-btn" data-view="face">Face-on</button>
-              <button type="button" class="ts-seg-btn active" data-view="edge">Edge-on</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-view="face">Face-on</button>
+              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-view="edge">Edge-on</button>
             </div>
           </div>
 
           <div class="ts-controls-row">
-            <button type="button" class="ts-btn" data-action="toggle-orbit" aria-pressed="true" data-tooltip="Display smooth orbit angle telemetry in viewport HUD">
+            <button type="button" class="ts-btn" data-cursor="pointer" data-action="toggle-orbit" aria-pressed="true" data-tooltip="Display smooth orbit angle telemetry in viewport HUD">
               Orbit HUD: On
             </button>
           </div>
@@ -994,15 +1041,30 @@ export class TimeSeriesStudioModal {
             placeholder="/path/to/subbox/*.hdf5 or /path/to/snapdirs/ (comma-separated paths also supported)"
             aria-label="Local snapshot directory or glob pattern"
           />
-          <button type="button" class="ts-btn ts-btn-primary" data-action="load-local">Load Sequence</button>
+          <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="load-local">Load Sequence</button>
         </div>
 
         <div class="ts-stage">
           <div class="ts-viewport-col">
             <div class="ts-canvas-frame">
-              <canvas class="ts-main-canvas" data-slot="main-canvas"></canvas>
+              <canvas class="ts-main-canvas" data-slot="main-canvas" role="img" aria-label="Time-series evolution viewport" data-cursor="crosshair"></canvas>
+              <div class="ts-viewport-skeleton" data-slot="viewport-skeleton">
+                ${renderSkeletonCardStack({
+                  label: 'Loading time-series evolution sequence',
+                  cards: [
+                    { titleWidth: 48, lineWidths: [86, 68] },
+                    { titleWidth: 36, lineWidths: [74, 52], compact: true },
+                  ],
+                })}
+              </div>
             </div>
-            <div class="ts-readout-strip" data-slot="readout-strip"></div>
+            <div class="ts-readout-strip" data-slot="readout-strip">
+              ${renderSkeletonLines({
+                label: 'Loading epoch telemetry metrics',
+                widths: [78],
+                compact: true,
+              })}
+            </div>
           </div>
 
           <div class="ts-sparks-col">
@@ -1011,8 +1073,8 @@ export class TimeSeriesStudioModal {
                 <span class="ts-spark-title">SFR &amp; log N(O VI)</span>
                 <span class="ts-spark-vals" data-spark-vals="0"></span>
               </div>
-              <div class="ts-spark-canvas-wrap" data-spark-wrap="0">
-                <canvas class="ts-spark-canvas" data-spark-canvas="0"></canvas>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="0" data-cursor="ew-resize">
+                <canvas class="ts-spark-canvas" data-spark-canvas="0" role="img" aria-label="SFR and log N O VI sparkline" data-cursor="crosshair"></canvas>
               </div>
             </div>
 
@@ -1021,8 +1083,8 @@ export class TimeSeriesStudioModal {
                 <span class="ts-spark-title">Central <i>n</i><sub>e</sub> &amp; <i>T</i><sub>sl</sub></span>
                 <span class="ts-spark-vals" data-spark-vals="1"></span>
               </div>
-              <div class="ts-spark-canvas-wrap" data-spark-wrap="1">
-                <canvas class="ts-spark-canvas" data-spark-canvas="1"></canvas>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="1" data-cursor="ew-resize">
+                <canvas class="ts-spark-canvas" data-spark-canvas="1" role="img" aria-label="Central electron density and temperature sparkline" data-cursor="crosshair"></canvas>
               </div>
             </div>
 
@@ -1031,8 +1093,8 @@ export class TimeSeriesStudioModal {
                 <span class="ts-spark-title">FRB DM &amp; Compton-y</span>
                 <span class="ts-spark-vals" data-spark-vals="2"></span>
               </div>
-              <div class="ts-spark-canvas-wrap" data-spark-wrap="2">
-                <canvas class="ts-spark-canvas" data-spark-canvas="2"></canvas>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="2" data-cursor="ew-resize">
+                <canvas class="ts-spark-canvas" data-spark-canvas="2" role="img" aria-label="FRB dispersion measure and Compton-y sparkline" data-cursor="crosshair"></canvas>
               </div>
             </div>
           </div>
@@ -1041,21 +1103,21 @@ export class TimeSeriesStudioModal {
         <div class="ts-transport">
           <div class="ts-transport-row">
             <div class="ts-transport-left">
-              <button type="button" class="ts-btn ts-btn-primary" data-action="play-pause" data-tooltip="Play or Pause (Space)">
+              <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="play-pause" data-tooltip="Play or Pause (Space)">
                 Play
               </button>
-              <button type="button" class="ts-btn" data-action="step-back" data-tooltip="Step Backward">Prev</button>
-              <button type="button" class="ts-btn" data-action="step-fwd" data-tooltip="Step Forward">Next</button>
-              <button type="button" class="ts-btn" data-action="toggle-mode" data-tooltip="Toggle Loop or Boomerang playback">
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="step-back" data-tooltip="Step Backward">Prev</button>
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="step-fwd" data-tooltip="Step Forward">Next</button>
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="toggle-mode" data-tooltip="Toggle Loop or Boomerang playback">
                 Mode: Loop
               </button>
-              <select class="ts-select" data-slot="fps-select" aria-label="Playback FPS">
+              <select class="ts-select" data-cursor="pointer" data-slot="fps-select" aria-label="Playback FPS">
                 <option value="6">6 fps</option>
                 <option value="12" selected>12 fps</option>
                 <option value="24">24 fps</option>
                 <option value="30">30 fps</option>
               </select>
-              <button type="button" class="ts-btn" data-action="toggle-smooth" aria-pressed="true" data-tooltip="4x temporal subframe interpolation">
+              <button type="button" class="ts-btn" data-cursor="pointer" data-action="toggle-smooth" aria-pressed="true" data-tooltip="4x temporal subframe interpolation">
                 4x Subframes: On
               </button>
             </div>
@@ -1068,6 +1130,7 @@ export class TimeSeriesStudioModal {
             <input
               type="range"
               class="ts-scrubber"
+              data-cursor="pointer"
               data-slot="scrubber"
               min="0"
               max="7"
@@ -1075,7 +1138,13 @@ export class TimeSeriesStudioModal {
               value="0"
               aria-label="Cosmic Time and Redshift Scrubber"
             />
-            <div class="ts-epoch-ticks" data-slot="epoch-ticks"></div>
+            <div class="ts-epoch-ticks" data-slot="epoch-ticks">
+              ${renderSkeletonLines({
+                label: 'Loading evolution epoch timeline',
+                widths: [92],
+                compact: true,
+              })}
+            </div>
           </div>
         </div>
       </div>
@@ -1088,6 +1157,7 @@ export class TimeSeriesStudioModal {
     this.lockedBadge = this.el.querySelector('[data-slot="locked-badge"]')!;
     this.exportStatusEl = this.el.querySelector('[data-slot="export-status"]')!;
     this.mainCanvas = this.el.querySelector('[data-slot="main-canvas"]')!;
+    this.viewportSkeleton = this.el.querySelector('[data-slot="viewport-skeleton"]')!;
     this.readoutStrip = this.el.querySelector('[data-slot="readout-strip"]')!;
     this.sparkCanvases = [0, 1, 2].map(
       (i) => this.el.querySelector(`[data-spark-canvas="${i}"]`)!,
@@ -1360,6 +1430,9 @@ export class TimeSeriesStudioModal {
 
   private async openSequence(localOpts?: { paths?: string[]; dir_glob?: string }): Promise<void> {
     this.statusPill.textContent = 'Building sequence...';
+    if (!this.activeFrame && this.viewportSkeleton) {
+      this.viewportSkeleton.hidden = false;
+    }
     const body: Record<string, unknown> = {
       field: this.field,
       view: this.view,
@@ -1410,6 +1483,14 @@ export class TimeSeriesStudioModal {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.activeFrame) {
+        if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
+        this.readoutStrip.innerHTML =
+          '<span class="ts-readout-item">Sequence telemetry unavailable.</span>';
+      }
+      if (!this.manifest) {
+        this.ticksWrap.innerHTML = '';
+      }
       this.statusPill.textContent = `Error: ${msg}`;
       this.options.onNotify?.('Failed to open time-series sequence', msg);
     } finally {
@@ -1443,6 +1524,7 @@ export class TimeSeriesStudioModal {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
       this.activeFrame = json;
+      if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
       this.updateHeaderMeta(
         json.locked_joint_bounds,
         json.field_units,
@@ -1461,6 +1543,11 @@ export class TimeSeriesStudioModal {
         return null;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      if (!this.activeFrame) {
+        if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
+        this.readoutStrip.innerHTML =
+          '<span class="ts-readout-item">Epoch telemetry unavailable.</span>';
+      }
       this.statusPill.textContent = `Frame error: ${msg}`;
       return null;
     } finally {
@@ -1506,7 +1593,7 @@ export class TimeSeriesStudioModal {
     this.ticksWrap.innerHTML = epochs
       .map(
         (ep) => `
-          <button type="button" class="ts-epoch-tick" data-epoch-idx="${ep.epoch_idx}" data-tooltip="Jump to Snap ${ep.snap_num}">
+          <button type="button" class="ts-epoch-tick" data-cursor="pointer" data-epoch-idx="${ep.epoch_idx}" data-tooltip="Jump to Snap ${ep.snap_num}">
             <span>z=${ep.redshift.toFixed(2)}</span>
             <span class="ts-tick-sub">${ep.lookback_gyr.toFixed(1)} Gyr</span>
           </button>
@@ -1585,6 +1672,7 @@ export class TimeSeriesStudioModal {
     const plotX = Math.round((availW - plotSide) * 0.5);
     const plotY = Math.round((cssH - plotSide) * 0.5);
 
+    if (!this.offscreenCanvas || !this.offscreenCtx) return;
     const n = frame.size;
     if (this.offscreenCanvas.width !== n || this.offscreenCanvas.height !== n) {
       this.offscreenCanvas.width = n;
@@ -1943,7 +2031,7 @@ export class TimeSeriesStudioModal {
 
   private buildExportTimestamps(): number[] {
     const maxT = this.maxT();
-    const step = this.smoothSubframes ? 0.5 : 1.0;
+    const step = this.smoothSubframes ? 0.25 : 1.0;
     const out: number[] = [];
     for (let t = 0; t <= maxT + 1e-6; t += step) {
       out.push(Number(Math.min(maxT, t).toFixed(3)));
@@ -1963,10 +2051,15 @@ export class TimeSeriesStudioModal {
       });
   }
 
-  private async fetchAllExportFrames(timestamps: number[]): Promise<TimeSeriesFrameResponse[]> {
-    this.exportAbort?.abort();
-    const controller = new AbortController();
-    this.exportAbort = controller;
+  private async fetchAllExportFrames(
+    timestamps: number[],
+    outerController?: AbortController,
+  ): Promise<TimeSeriesFrameResponse[]> {
+    const controller = outerController ?? new AbortController();
+    if (!outerController) {
+      this.exportAbort?.abort();
+      this.exportAbort = controller;
+    }
     const frames: TimeSeriesFrameResponse[] = [];
     try {
       for (let i = 0; i < timestamps.length; i++) {
@@ -1990,7 +2083,7 @@ export class TimeSeriesStudioModal {
       }
       return frames;
     } finally {
-      if (this.exportAbort === controller) {
+      if (!outerController && this.exportAbort === controller) {
         this.exportAbort = null;
       }
     }
@@ -2000,36 +2093,50 @@ export class TimeSeriesStudioModal {
    * 1-Click Pure-TypeScript Animated GIF89a export with burned-in z, t_lb, kpc scale bar, and colorbar.
    */
   async exportAnimatedGif(): Promise<Uint8Array | null> {
-    if (this.exporting || !this.manifest) return null;
+    if (this.exporting || !this.manifest || this.destroyed || this.openState === false) return null;
     this.stopPlayback();
     this.setExportBusy(true, 'Preparing GIF89a...');
+    this.exportAbort?.abort();
+    const controller = new AbortController();
+    this.exportAbort = controller;
+    let scratch: HTMLCanvasElement | null = null;
     try {
       const timestamps = this.buildExportTimestamps();
-      const frames = await this.fetchAllExportFrames(timestamps);
+      const frames = await this.fetchAllExportFrames(timestamps, controller);
+      throwIfModalExportAborted(this, controller.signal);
+
       const exportW = 480;
       const exportH = 420;
-      const scratch = document.createElement('canvas');
+      scratch = document.createElement('canvas');
       scratch.width = exportW;
       scratch.height = exportH;
       const sctx = scratch.getContext('2d')!;
-      const delayMs = Math.max(50, Math.round(1000 / Math.min(15, this.fps)));
+      const fps = Number.isFinite(this.fps) && this.fps > 0 ? this.fps : 12;
+      const delayMs = Math.max(20, Math.round(1000 / fps));
 
       const gifFrames: GifFrameInput[] = [];
       for (let i = 0; i < frames.length; i++) {
+        throwIfModalExportAborted(this, controller.signal);
         this.exportStatusEl.textContent = `Encoding GIF ${i + 1}/${frames.length}...`;
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
         const rgba = sctx.getImageData(0, 0, exportW, exportH).data;
         gifFrames.push({ rgba, delayMs });
+        frames[i] = undefined as unknown as TimeSeriesFrameResponse;
       }
+      frames.length = 0;
 
+      throwIfModalExportAborted(this, controller.signal);
       const bytes = encodeAnimatedGif89a(exportW, exportH, gifFrames);
+      gifFrames.length = 0;
+      throwIfModalExportAborted(this, controller.signal);
+
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'image/gif' });
       const fname = `halosight_evolution_${this.preset}_${this.field}_${this.view}.gif`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
         'Exported Animated GIF89a',
-        `${fname} (${frames.length} frames, ${(bytes.length / 1024).toFixed(1)} KB)`,
+        `${fname} (${timestamps.length} frames, ${(bytes.length / 1024).toFixed(1)} KB)`,
       );
       return bytes;
     } catch (err) {
@@ -2038,6 +2145,14 @@ export class TimeSeriesStudioModal {
       this.options.onNotify?.('GIF export failed', msg);
       return null;
     } finally {
+      if (scratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+        scratch = null;
+      }
+      if (this.exportAbort === controller) {
+        this.exportAbort = null;
+      }
       this.setExportBusy(false, '');
     }
   }
@@ -2046,7 +2161,7 @@ export class TimeSeriesStudioModal {
    * 1-Click WebM movie export using `canvas.captureStream` + `MediaRecorder`.
    */
   async exportWebM(): Promise<void> {
-    if (this.exporting || !this.manifest) return;
+    if (this.exporting || !this.manifest || this.destroyed || this.openState === false) return;
     if (typeof MediaRecorder === 'undefined' || typeof this.mainCanvas.captureStream !== 'function') {
       this.options.onNotify?.(
         'WebM MediaRecorder unavailable',
@@ -2056,14 +2171,20 @@ export class TimeSeriesStudioModal {
     }
     this.stopPlayback();
     this.setExportBusy(true, 'Recording WebM...');
+    this.exportAbort?.abort();
+    const controller = new AbortController();
+    this.exportAbort = controller;
     let stream: MediaStream | null = null;
     let recorder: MediaRecorder | null = null;
+    let scratch: HTMLCanvasElement | null = null;
     try {
       const timestamps = this.buildExportTimestamps();
-      const frames = await this.fetchAllExportFrames(timestamps);
+      const frames = await this.fetchAllExportFrames(timestamps, controller);
+      throwIfModalExportAborted(this, controller.signal);
+
       const exportW = 640;
       const exportH = 540;
-      const scratch = document.createElement('canvas');
+      scratch = document.createElement('canvas');
       scratch.width = exportW;
       scratch.height = exportH;
 
@@ -2073,7 +2194,8 @@ export class TimeSeriesStudioModal {
         'video/webm',
       ];
       const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
-      stream = scratch.captureStream(this.fps);
+      const fps = Number.isFinite(this.fps) && this.fps > 0 ? this.fps : 12;
+      stream = scratch.captureStream(fps);
       recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       const activeRecorder = recorder;
       const chunks: BlobPart[] = [];
@@ -2091,22 +2213,29 @@ export class TimeSeriesStudioModal {
       done.catch(() => {});
 
       activeRecorder.start();
-      const frameDelay = Math.max(40, Math.round(1000 / this.fps));
+      const frameDelay = Math.max(1, Math.round(1000 / fps));
       for (let i = 0; i < frames.length; i++) {
+        throwIfModalExportAborted(this, controller.signal);
         this.exportStatusEl.textContent = `Recording WebM ${i + 1}/${frames.length}...`;
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
-        await new Promise((r) => window.setTimeout(r, frameDelay));
+        frames[i] = undefined as unknown as TimeSeriesFrameResponse;
+        await sleepWithExportSignal(frameDelay, this, controller.signal);
       }
+      frames.length = 0;
+      throwIfModalExportAborted(this, controller.signal);
+
       if (activeRecorder.state !== 'inactive') {
         activeRecorder.stop();
       }
       const blob = await done;
+      throwIfModalExportAborted(this, controller.signal);
+
       const fname = `halosight_evolution_${this.preset}_${this.field}_${this.view}.webm`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
         'Exported WebM Movie',
-        `${fname} (${frames.length} frames, ${(blob.size / 1024).toFixed(1)} KB)`,
+        `${fname} (${timestamps.length} frames, ${(blob.size / 1024).toFixed(1)} KB)`,
       );
     } catch (err) {
       if (TimeSeriesStudioModal.isAbortError(err)) return;
@@ -2121,6 +2250,14 @@ export class TimeSeriesStudioModal {
         }
       }
       stream?.getTracks().forEach((t) => t.stop());
+      if (scratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+        scratch = null;
+      }
+      if (this.exportAbort === controller) {
+        this.exportAbort = null;
+      }
       this.setExportBusy(false, '');
     }
   }
@@ -2129,51 +2266,107 @@ export class TimeSeriesStudioModal {
    * 1-Click numbered crisp PNG frame bundle export as an uncompressed ZIP archive.
    */
   async exportPngFrames(): Promise<void> {
-    if (this.exporting || !this.manifest) return;
+    if (this.exporting || !this.manifest || this.destroyed || this.openState === false) return;
     this.stopPlayback();
     this.setExportBusy(true, 'Exporting PNG frames...');
+    this.exportAbort?.abort();
+    const controller = new AbortController();
+    this.exportAbort = controller;
+    let scratch: HTMLCanvasElement | null = null;
     try {
       const timestamps = this.buildExportTimestamps();
-      const frames = await this.fetchAllExportFrames(timestamps);
+      const frames = await this.fetchAllExportFrames(timestamps, controller);
+      throwIfModalExportAborted(this, controller.signal);
+
       const scale = 2;
       const exportW = 720;
       const exportH = 620;
-      const scratch = document.createElement('canvas');
+      scratch = document.createElement('canvas');
       scratch.width = exportW * scale;
       scratch.height = exportH * scale;
+      const exportScratch = scratch;
 
       const zipEntries: Array<{ name: string; data: Uint8Array }> = [];
       for (let i = 0; i < frames.length; i++) {
+        throwIfModalExportAborted(this, controller.signal);
         this.exportStatusEl.textContent = `Encoding PNG ${i + 1}/${frames.length}...`;
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH, scale);
+        const redshift = frames[i].redshift;
+        frames[i] = undefined as unknown as TimeSeriesFrameResponse;
         const pngBlob = await new Promise<Blob | null>((resolve) =>
-          scratch.toBlob((b) => resolve(b), 'image/png'),
+          exportScratch.toBlob((b) => resolve(b), 'image/png'),
         );
+        throwIfModalExportAborted(this, controller.signal);
         if (!pngBlob) continue;
         const buf = new Uint8Array(await pngBlob.arrayBuffer());
+        throwIfModalExportAborted(this, controller.signal);
         const idxStr = String(i).padStart(3, '0');
-        const zStr = frames[i].redshift.toFixed(2).replace('.', 'p');
+        const zStr = redshift.toFixed(2).replace('.', 'p');
         zipEntries.push({
           name: `frame_${idxStr}_z${zStr}_${this.field}_${this.view}.png`,
           data: buf,
         });
       }
+      frames.length = 0;
 
+      throwIfModalExportAborted(this, controller.signal);
       const zipBytes = buildZipArchive(zipEntries);
+      zipEntries.length = 0;
+      throwIfModalExportAborted(this, controller.signal);
+
       const blob = new Blob([zipBytes.buffer as ArrayBuffer], { type: 'application/zip' });
       const fname = `halosight_evolution_pngs_${this.preset}_${this.field}_${this.view}.zip`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
         'Exported PNG Frame Bundle',
-        `${fname} (${zipEntries.length} crisp PNG frames)`,
+        `${fname} (${timestamps.length} crisp PNG frames)`,
       );
     } catch (err) {
       if (TimeSeriesStudioModal.isAbortError(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('PNG frame export failed', msg);
     } finally {
+      if (scratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+        scratch = null;
+      }
+      if (this.exportAbort === controller) {
+        this.exportAbort = null;
+      }
       this.setExportBusy(false, '');
     }
   }
+}
+
+interface ExportAbortCheckable {
+  destroyed?: boolean;
+  openState?: boolean;
+}
+
+function throwIfModalExportAborted(modal: unknown, signal?: AbortSignal): void {
+  const m = modal as ExportAbortCheckable;
+  if (signal?.aborted || m.destroyed || m.openState === false) {
+    throw new DOMException('Export aborted', 'AbortError');
+  }
+}
+
+function sleepWithExportSignal(ms: number, modal: unknown, signal?: AbortSignal): Promise<void> {
+  const m = modal as ExportAbortCheckable;
+  if (signal?.aborted || m.destroyed || m.openState === false) {
+    return Promise.reject(new DOMException('Export aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const clear = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : clearTimeout;
+    const onAbort = () => {
+      clear(timer);
+      reject(new DOMException('Export aborted', 'AbortError'));
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

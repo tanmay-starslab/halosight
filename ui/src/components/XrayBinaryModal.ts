@@ -11,7 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type XrayBinaryTabId = 'feka' | 'sed' | 'hid' | 'catalog';
 export type BhxrbPresetId =
   | 'cygnus_x1'
@@ -352,16 +352,16 @@ export class XrayBinaryModal {
         </div>
 
         <div class="xrb-tabs" role="tablist" aria-label="Black Hole X-Ray Binary Lab Views">
-          <button class="xrb-tab-btn active" type="button" role="tab" aria-selected="true" data-tab="feka">
+          <button class="xrb-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="feka">
             1. Relativistic Fe K&#945; Line &amp; BH Spin
           </button>
-          <button class="xrb-tab-btn" type="button" role="tab" aria-selected="false" data-tab="sed">
+          <button class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sed">
             2. Broadband X-Ray SED (0.5-200 keV)
           </button>
-          <button class="xrb-tab-btn" type="button" role="tab" aria-selected="false" data-tab="hid">
+          <button class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="hid">
             3. Hardness-Intensity Q-Diagram &amp; Jets
           </button>
-          <button class="xrb-tab-btn" type="button" role="tab" aria-selected="false" data-tab="catalog">
+          <button class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog">
             4. BHXRB Catalog &amp; Spin Scorecard
           </button>
         </div>
@@ -497,7 +497,7 @@ export class XrayBinaryModal {
                     <span class="xrb-badge mono" data-badge="feka-badge">a* = +0.94</span>
                   </div>
                   <div class="xrb-canvas-wrap xrb-tall-wrap">
-                    <canvas class="xrb-canvas" data-canvas="feka"></canvas>
+                    <canvas role="img" class="xrb-canvas" data-canvas="feka" aria-label="Xray Binary feka plot"></canvas>
                   </div>
                 </div>
                 <div class="xrb-canvas-card">
@@ -506,7 +506,7 @@ export class XrayBinaryModal {
                     <span class="xrb-badge mono" data-badge="kerr-badge">BPT72 Exact</span>
                   </div>
                   <div class="xrb-canvas-wrap xrb-tall-wrap">
-                    <canvas class="xrb-canvas" data-canvas="kerr"></canvas>
+                    <canvas role="img" class="xrb-canvas" data-canvas="kerr" aria-label="Xray Binary kerr plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -521,7 +521,7 @@ export class XrayBinaryModal {
                     <span class="xrb-badge mono" data-badge="sed-badge">E F<sub>E</sub></span>
                   </div>
                   <div class="xrb-canvas-wrap xrb-tall-wrap">
-                    <canvas class="xrb-canvas" data-canvas="sed"></canvas>
+                    <canvas role="img" class="xrb-canvas" data-canvas="sed" aria-label="Xray Binary SED plot"></canvas>
                   </div>
                 </div>
                 <div class="xrb-canvas-card">
@@ -530,7 +530,7 @@ export class XrayBinaryModal {
                     <span class="xrb-badge mono" data-badge="radial-badge">Novikov-Thorne</span>
                   </div>
                   <div class="xrb-canvas-wrap xrb-tall-wrap">
-                    <canvas class="xrb-canvas" data-canvas="radial"></canvas>
+                    <canvas role="img" class="xrb-canvas" data-canvas="radial" aria-label="Xray Binary radial profile plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -545,7 +545,7 @@ export class XrayBinaryModal {
                     <span class="xrb-badge mono" data-badge="hid-badge">Fender+04</span>
                   </div>
                   <div class="xrb-canvas-wrap xrb-tall-wrap">
-                    <canvas class="xrb-canvas" data-canvas="hid"></canvas>
+                    <canvas role="img" class="xrb-canvas" data-canvas="hid" aria-label="Xray Binary hid plot"></canvas>
                   </div>
                 </div>
                 <div class="xrb-canvas-card">
@@ -554,7 +554,7 @@ export class XrayBinaryModal {
                     <span class="xrb-badge mono" data-badge="fp-badge">Merloni+03 / Plotkin+12</span>
                   </div>
                   <div class="xrb-canvas-wrap xrb-tall-wrap">
-                    <canvas class="xrb-canvas" data-canvas="fp"></canvas>
+                    <canvas role="img" class="xrb-canvas" data-canvas="fp" aria-label="Xray Binary fp plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -810,11 +810,7 @@ export class XrayBinaryModal {
 
   private setActiveTab(tab: XrayBinaryTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === tab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === tab);
     });

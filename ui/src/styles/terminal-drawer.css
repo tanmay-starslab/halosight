@@ -27,6 +27,7 @@
 }
 
 .terminal-drawer.is-open {
+  z-index: calc(var(--z-floating-dock) + 5);
   transform: translateY(0);
   opacity: 1;
 }

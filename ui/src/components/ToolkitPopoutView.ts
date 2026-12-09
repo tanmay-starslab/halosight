@@ -1,3 +1,9 @@
+import {
+  fetchBackendsStatus,
+  getCachedBackendsStatus,
+  resolveToolkitBackendProvenance,
+  subscribeBackendsStatus,
+} from '../lib/backendProvenance';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import {
   generateCanonicalDeckPreview,
@@ -6,6 +12,7 @@ import {
   sanitizeDownloadBasename,
   type ExternalToolkitSpec,
 } from '../lib/toolkitRegistry';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
@@ -19,13 +26,11 @@ export interface ToolkitPopoutViewOptions {
   onSelectToolkit?: (toolkitId: string) => void;
   onToggleTheme?: () => void;
   onCopyText?: (text: string, label: string) => void;
+  onOpenBackendSettings?: (toolkitId: string) => void;
 }
 
-let toolkitPopoutStylesInjected = false;
-
 function ensureToolkitPopoutStyles(): void {
-  if (toolkitPopoutStylesInjected || typeof document === 'undefined') return;
-  toolkitPopoutStylesInjected = true;
+  if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('cgs-toolkit-popout-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-toolkit-popout-styles';
@@ -219,6 +224,35 @@ function ensureToolkitPopoutStyles(): void {
       border-color: #93c5fd;
       color: #0c4a6e;
     }
+    .cgs-tk-provenance-pill {
+      cursor: pointer;
+      font-family: inherit;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+    .cgs-tk-provenance-pill:focus-visible {
+      outline: 2px solid var(--focus-ring, #38bdf8);
+      outline-offset: 2px;
+    }
+    .cgs-tk-provenance-pill.is-native {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(16, 185, 129, 0.36);
+      color: #6ee7b7;
+    }
+    [data-theme='light'] .cgs-tk-provenance-pill.is-native {
+      background: #e6f6ef;
+      border-color: #86d3b2;
+      color: #065f46;
+    }
+    .cgs-tk-provenance-pill.is-preview {
+      background: var(--bg-surface-2, var(--bg-hover));
+      border-color: var(--border-hairline);
+      color: var(--text-secondary);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .cgs-tk-provenance-pill {
+        transition: none;
+      }
+    }
     .cgs-tk-kv-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -343,6 +377,16 @@ export class ToolkitPopoutView {
           this.updateDynamicSlots();
         }
       }),
+      subscribeBackendsStatus(() => {
+        if (this.activeSpec) {
+          this.updateDynamicSlots();
+        }
+      }),
+      settingsStore.subscribe((_next, changed) => {
+        if (this.activeSpec && changed.has('backendModeByToolkit')) {
+          this.updateDynamicSlots();
+        }
+      }),
     );
   }
 
@@ -352,6 +396,7 @@ export class ToolkitPopoutView {
     this.el.classList.toggle('active', spec !== null);
     if (spec) {
       this.el.dataset.toolkitId = spec.id;
+      void fetchBackendsStatus();
       if (this.renderedToolkitId !== spec.id) {
         this.buildDom(spec);
       } else {
@@ -406,6 +451,13 @@ export class ToolkitPopoutView {
     this.currentDeck = deck;
     this.renderedToolkitId = spec.id;
 
+    const prov = resolveToolkitBackendProvenance(
+      spec.id,
+      getCachedBackendsStatus(),
+      settingsStore.get().backendModeByToolkit,
+    );
+    const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
+
     const switcherOptions = getToolkitRegistry()
       .map(
         (tk) =>
@@ -449,6 +501,15 @@ export class ToolkitPopoutView {
           <div class="cgs-tk-engine-row">
             <span class="cgs-tk-badge is-rust">${escapeHtml(spec.nativeEngineLabel)}</span>
             <span class="cgs-tk-badge is-bridge">${escapeHtml(spec.externalCodeName)}</span>
+            <button
+              type="button"
+              class="cgs-tk-badge cgs-tk-provenance-pill ${provClass}"
+              data-action="open-backend-settings"
+              data-slot="backend-provenance"
+              data-provenance="${prov.kind}"
+              data-tooltip="${escapeHtml(prov.tooltip)}"
+              aria-label="${escapeHtml(`${spec.name} backend provenance: ${prov.label}. Open Settings Scientific Backends`)}"
+            >${escapeHtml(prov.label)}</button>
           </div>
 
           <h2 class="cgs-tk-panel-title">Synced Target Context</h2>
@@ -501,6 +562,11 @@ export class ToolkitPopoutView {
         uisfx.play('select');
         this.opts.onSelectToolkit?.(nextId);
       }
+    });
+
+    this.el.querySelector('[data-action="open-backend-settings"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.opts.onOpenBackendSettings?.(spec.id);
     });
 
     this.el.querySelector('[data-action="launch-native"]')?.addEventListener('click', () => {
@@ -604,6 +670,25 @@ export class ToolkitPopoutView {
     const deckPre = this.el.querySelector<HTMLElement>('[data-slot="deck-preview"]');
     if (deckPre) {
       deckPre.textContent = deck;
+    }
+
+    const provEl = this.el.querySelector<HTMLElement>('[data-slot="backend-provenance"]');
+    if (provEl) {
+      const prov = resolveToolkitBackendProvenance(
+        spec.id,
+        getCachedBackendsStatus(),
+        settingsStore.get().backendModeByToolkit,
+      );
+      const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
+      provEl.className = `cgs-tk-badge cgs-tk-provenance-pill ${provClass}`;
+      provEl.dataset.provenance = prov.kind;
+      provEl.setAttribute('data-provenance', prov.kind);
+      provEl.setAttribute(
+        'aria-label',
+        `${spec.name} backend provenance: ${prov.label}. Open Settings Scientific Backends`,
+      );
+      provEl.setAttribute('data-tooltip', prov.tooltip);
+      provEl.textContent = prov.label;
     }
   }
 

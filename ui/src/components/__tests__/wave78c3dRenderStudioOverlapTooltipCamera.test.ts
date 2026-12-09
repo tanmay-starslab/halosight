@@ -152,7 +152,8 @@ describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regre
   it('A55B-09, A55B-12, A55B-13: dt-scaled turntableSweep, ortho reset, complete snapshot restore, responsive panel height, and right-placed tooltip clamping', () => {
     const viewerSrc = readRepoFile('../portals/cgm/js/viewer3d.js');
     const rsSrc = readRepoFile('src/components/RenderStudioPanel.ts');
-    const unifiedSrc = readRepoFile('../portals/unified3d/index.html');
+    const tooltipCssSrc = readRepoFile('src/styles/unified-tooltip.css');
+    const tooltipTsSrc = readRepoFile('src/lib/unifiedTooltip.ts');
 
     assert.ok(viewerSrc.includes('Math.cos(turntablePhase * 0.9) * 0.27 * dtSec'), 'turntableSweep must scale by dtSec');
     assert.ok(viewerSrc.includes('orthoCam.zoom = 1; orthoCam.updateProjectionMatrix();'), 'setPreset(reset) must reset orthoCam.zoom');
@@ -166,11 +167,11 @@ describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regre
     assert.ok(rsSrc.includes('.cgs-rs-pane[aria-hidden="true"]'), 'Inactive tab panes must collapse height to prevent blank scroll tail');
 
     assert.ok(
-      unifiedSrc.includes('max-width: min(280px, calc(100vw - 76px));'),
+      tooltipCssSrc.includes('max-width: min(300px, calc(100vw - 76px));'),
       'Tooltip max-width must clamp on narrow viewports to clear left rail',
     );
     assert.ok(
-      unifiedSrc.includes('left = Math.max(r.right + 6, vw - w - 10);'),
+      tooltipTsSrc.includes('clampedLeft = Math.max(rect.right + 6,'),
       'Right-placed tooltips must stay clear of left-rail anchors',
     );
   });

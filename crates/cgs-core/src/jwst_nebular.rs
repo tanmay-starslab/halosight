@@ -378,6 +378,9 @@ pub struct JwstNebularAnalysisResult {
 /// Cardelli, Clayton & Mathis (1989, ApJ 345, 245) optical/NIR `k(λ) = A(λ) / E(B-V)`
 /// for `R_V = 3.1` (wavelength in Angstroms).
 pub fn cardelli89_k_lambda(lambda_angstrom: f64) -> f64 {
+    if !lambda_angstrom.is_finite() {
+        return 0.0;
+    }
     const R_V: f64 = 3.1;
     let x = 1.0e4 / lambda_angstrom.max(1000.0); // inverse microns
     let (a, b) = if x < 1.1 {
@@ -419,7 +422,7 @@ pub fn cardelli89_k_lambda(lambda_angstrom: f64) -> f64 {
         let b = 13.670 + d * (4.257 + d * (-0.420 + 0.374 * d));
         (a, b)
     };
-    a * R_V + b
+    (a * R_V + b).max(0.0)
 }
 
 #[inline]
@@ -437,7 +440,7 @@ const fn cardelli89_k_lambda_optical_const(lambda_angstrom: f64) -> f64 {
             + y * (2.28305
                 + y * (1.07233
                     + y * (-5.38434 + y * (-0.62251 + y * (5.30260 - 2.09002 * y))))));
-    a * R_V + b
+    (a * R_V + b).max(0.0)
 }
 
 /// Calzetti et al. (2000, ApJ 533, 682) starburst attenuation `k(λ)` (`R_V = 4.05`,
@@ -445,7 +448,7 @@ const fn cardelli89_k_lambda_optical_const(lambda_angstrom: f64) -> f64 {
 pub const fn calzetti00_k_lambda(lambda_angstrom: f64) -> f64 {
     const R_V: f64 = 4.05;
     let raw = lambda_angstrom * 1.0e-4;
-    let lam_um = if raw < 0.12 {
+    let lam_um = if raw.is_nan() || raw < 0.12 {
         0.12
     } else if raw > 2.20 {
         2.20
@@ -453,11 +456,12 @@ pub const fn calzetti00_k_lambda(lambda_angstrom: f64) -> f64 {
         raw
     };
     let inv = 1.0 / lam_um;
-    if lam_um < 0.63 {
+    let k = if lam_um < 0.63 {
         2.659 * (-2.156 + inv * (1.509 + inv * (-0.198 + 0.011 * inv))) + R_V
     } else {
         2.659 * (-1.857 + 1.040 * inv) + R_V
-    }
+    };
+    if k > 0.0 { k } else { 0.0 }
 }
 
 #[derive(Clone, Copy)]
@@ -540,11 +544,16 @@ fn balmer_decrement_ebv_with_k(obs_ha_hb: f64, k_hb: f64, k_ha: f64) -> f64 {
 
 /// Deredden an emission-line flux at rest wavelength `lambda_angstrom` (Å) given `E(B-V)`.
 pub fn deredden_flux(flux: f64, lambda_angstrom: f64, ebv: f64, law: DustLaw) -> f64 {
-    if ebv <= 0.0 {
+    if !flux.is_finite() || flux == 0.0 {
+        return 0.0;
+    }
+    if !ebv.is_finite() || ebv <= 0.0 {
         return flux;
     }
     let k_lam = dust_k_lambda(law, lambda_angstrom);
-    flux * (0.4 * LN_10 * k_lam * ebv).exp()
+    let exponent = (0.4 * LN_10 * k_lam * ebv).min(700.0);
+    let out = flux * exponent.exp();
+    if out.is_finite() { out } else { 0.0 }
 }
 
 // ============================================================================
@@ -554,8 +563,9 @@ pub fn deredden_flux(flux: f64, lambda_angstrom: f64, ebv: f64, law: DustLaw) ->
 /// Kewley et al. (2001, ApJ 556, 121) extreme starburst demarcation for `[N II]/Hα` BPT.
 /// Valid for `x = log10([N II]/Hα) < 0.47`.
 pub fn kewley01_bpt_nii(x: f64) -> Option<f64> {
-    if x < 0.47 {
-        Some(0.61 / (x - 0.47) + 1.19)
+    if x.is_finite() && x < 0.47 {
+        let y = 0.61 / (x - 0.47) + 1.19;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -564,8 +574,9 @@ pub fn kewley01_bpt_nii(x: f64) -> Option<f64> {
 /// Kauffmann et al. (2003, MNRAS 346, 1055) pure star-forming demarcation for `[N II]/Hα` BPT.
 /// Valid for `x = log10([N II]/Hα) < 0.05`.
 pub fn kauffmann03_bpt_nii(x: f64) -> Option<f64> {
-    if x < 0.05 {
-        Some(0.61 / (x - 0.05) + 1.30)
+    if x.is_finite() && x < 0.05 {
+        let y = 0.61 / (x - 0.05) + 1.30;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -579,6 +590,9 @@ pub fn schawinski07_sy_liner_nii(x: f64) -> f64 {
 /// High-redshift (`z > 4`) JWST shifted starburst locus (Kewley et al. 2013 cosmic evolution +
 /// JWST high-z low-metallicity/high-ionization offset for `z > 4`, Cameron+23 / Scholtz+23).
 pub fn jwst_highz_bpt_shift(redshift: f64) -> (f64, f64) {
+    if !redshift.is_finite() {
+        return (0.0, 0.0);
+    }
     if redshift <= 4.0 {
         let z_clamped = redshift.clamp(0.0, 4.0);
         // Smooth cosmic evolution up to z=4 (Kewley+13)
@@ -596,10 +610,14 @@ pub fn jwst_highz_bpt_shift(redshift: f64) -> (f64, f64) {
 
 /// Redshift-shifted extreme starburst boundary for `[N II]` BPT at redshift `z`.
 pub fn jwst_highz_bpt_nii_curve(x: f64, redshift: f64) -> Option<f64> {
+    if !x.is_finite() || !redshift.is_finite() {
+        return None;
+    }
     let (dx, dy) = jwst_highz_bpt_shift(redshift);
     let x_shifted = x - dx;
     if x_shifted < 0.47 {
-        Some(0.61 / (x_shifted - 0.47) + 1.19 + dy)
+        let y = 0.61 / (x_shifted - 0.47) + 1.19 + dy;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -627,8 +645,9 @@ pub fn classify_bpt_nii(log_nii_ha: f64, log_oiii_hb: f64) -> BptNiiClass {
 
 /// Kewley et al. (2001) extreme starburst demarcation for VO87 `[S II]/Hα` (`x < 0.32`).
 pub fn kewley01_vo87_sii(x: f64) -> Option<f64> {
-    if x < 0.32 {
-        Some(0.72 / (x - 0.32) + 1.30)
+    if x.is_finite() && x < 0.32 {
+        let y = 0.72 / (x - 0.32) + 1.30;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -655,8 +674,9 @@ pub fn classify_vo87_sii(log_sii_ha: f64, log_oiii_hb: f64) -> Vo87Class {
 
 /// Kewley et al. (2001) extreme starburst demarcation for VO87 `[O I]/Hα` (`x < -0.59`).
 pub fn kewley01_vo87_oi(x: f64) -> Option<f64> {
-    if x < -0.59 {
-        Some(0.73 / (x + 0.59) + 1.33)
+    if x.is_finite() && x < -0.59 {
+        let y = 0.73 / (x + 0.59) + 1.33;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -713,12 +733,17 @@ pub fn doublet_electron_density(
 ) -> ElectronDensityEstimate {
     let r_low = (a * b) / c;
     let r_high = a;
-    let t_scale = (te_k.clamp(3_000.0, 40_000.0) / 1.0e4).sqrt();
+    let te_eff = if te_k.is_finite() {
+        te_k.clamp(3_000.0, 40_000.0)
+    } else {
+        1.0e4
+    };
+    let t_scale = (te_eff / 1.0e4).sqrt();
 
-    if ratio >= r_low - 1.0e-4 {
+    if !ratio.is_finite() || ratio >= r_low - 1.0e-4 {
         ElectronDensityEstimate {
             doublet: doublet.to_string(),
-            ratio,
+            ratio: if ratio.is_finite() { ratio } else { r_low },
             low_density_asymptote: r_low,
             high_density_asymptote: r_high,
             ne_cm3: 10.0 * t_scale,
@@ -748,12 +773,28 @@ pub fn doublet_electron_density(
 
 /// Forward `[S II] λ6716 / λ6731` doublet ratio as a function of `n_e` (`cm^-3`) at `10^4 K`.
 pub fn sii_ratio_from_ne(ne_cm3: f64) -> f64 {
-    SII_NE_A * (ne_cm3 + SII_NE_B) / (ne_cm3 + SII_NE_C)
+    if ne_cm3.is_infinite() && ne_cm3.is_sign_positive() {
+        return SII_NE_A;
+    }
+    let ne = if ne_cm3.is_finite() {
+        ne_cm3.max(0.0)
+    } else {
+        0.0
+    };
+    SII_NE_A * (ne + SII_NE_B) / (ne + SII_NE_C)
 }
 
 /// Forward `[O II] λ3729 / λ3726` doublet ratio as a function of `n_e` (`cm^-3`) at `10^4 K`.
 pub fn oii_ratio_from_ne(ne_cm3: f64) -> f64 {
-    OII_NE_A * (ne_cm3 + OII_NE_B) / (ne_cm3 + OII_NE_C)
+    if ne_cm3.is_infinite() && ne_cm3.is_sign_positive() {
+        return OII_NE_A;
+    }
+    let ne = if ne_cm3.is_finite() {
+        ne_cm3.max(0.0)
+    } else {
+        0.0
+    };
+    OII_NE_A * (ne + OII_NE_B) / (ne + OII_NE_C)
 }
 
 /// Compute `n_e` from `[S II] λ6716 / λ6731` (Sanders et al. 2016).
@@ -815,7 +856,15 @@ pub fn compute_direct_te_metallicity(
     f_oii_sum: Option<f64>,
     ne_cm3: f64,
 ) -> Option<DirectTeResult> {
-    if f_4363 <= 0.0 || f_5007 <= 0.0 || f_hbeta <= 0.0 {
+    if !f_4363.is_finite()
+        || !f_4959.is_finite()
+        || !f_5007.is_finite()
+        || !f_hbeta.is_finite()
+        || f_4363 <= 0.0
+        || f_4959 < 0.0
+        || f_5007 <= 0.0
+        || f_hbeta <= 0.0
+    {
         return None;
     }
     let r_o3 = (f_4959 + f_5007) / f_4363;
@@ -857,15 +906,22 @@ fn compute_direct_te_metallicity_with_te(
         - 0.014 * t3;
 
     // Izotov et al. (2006) Eq. 4: 12 + log(O+ / H+)
-    let log_o1plus_h = f_oii_sum.filter(|&v| v > 0.0).map(|oii| {
-        let x_e = 1.0e-4 * ne_cm3 / t2.sqrt();
-        (oii * inv_hb).log10()
-            + 5.961
-            + 1.676 / t2
-            - 0.40 * t2.log10()
-            - 0.034 * t2
-            + (1.0 + 1.35 * x_e).log10()
-    });
+    let ne_eff = if ne_cm3.is_finite() {
+        ne_cm3.clamp(0.0, 1.0e8)
+    } else {
+        100.0
+    };
+    let log_o1plus_h = f_oii_sum
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|oii| {
+            let x_e = 1.0e-4 * ne_eff / t2.sqrt();
+            (oii * inv_hb).log10()
+                + 5.961
+                + 1.676 / t2
+                - 0.40 * t2.log10()
+                - 0.034 * t2
+                + (1.0 + 1.35 * x_e).log10()
+        });
 
     let o2_lin = ((log_o2plus_h - 12.0) * LN_10).exp();
     let o1_lin = log_o1plus_h
@@ -896,10 +952,16 @@ pub fn compute_strong_line_metallicity(
     f_halpha: f64,
     f_oii_sum: Option<f64>,
 ) -> StrongLineMetallicity {
+    let sanitize_pos = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let f_oiii_5007 = sanitize_pos(f_oiii_5007);
+    let f_oiii_4959 = sanitize_pos(f_oiii_4959);
+    let f_hbeta = sanitize_pos(f_hbeta);
+    let f_nii_6584 = sanitize_pos(f_nii_6584);
+    let f_halpha = sanitize_pos(f_halpha);
     let inv_ha = 1.0 / f_halpha.max(1.0e-30);
     let inv_hb = 1.0 / f_hbeta.max(1.0e-30);
-    let log_n2 = (f_nii_6584 * inv_ha).max(1.0e-12).log10();
-    let log_o3 = (f_oiii_5007 * inv_hb).max(1.0e-12).log10();
+    let log_n2 = (f_nii_6584 * inv_ha).clamp(1.0e-12, 1.0e12).log10();
+    let log_o3 = (f_oiii_5007 * inv_hb).clamp(1.0e-12, 1.0e12).log10();
     let o3n2_index = log_o3 - log_n2;
 
     // Pettini & Pagel (2004): N2 calibrated over [-2.5, -0.3]
@@ -914,10 +976,10 @@ pub fn compute_strong_line_metallicity(
     let oh_o3n2_marino13 = 8.533 - 0.214 * o3n2_m13;
 
     let (log_r23, log_o32, oh_r23_branch, oh_r23_sanders24, log_u_o32) =
-        if let Some(oii) = f_oii_sum.filter(|&v| v > 0.0) {
-            let r23 = ((oii + f_oiii_4959.max(0.0) + f_oiii_5007.max(0.0)) * inv_hb).max(1.0e-12);
+        if let Some(oii) = f_oii_sum.filter(|&v| v.is_finite() && v > 0.0) {
+            let r23 = ((oii + f_oiii_4959 + f_oiii_5007) * inv_hb).clamp(1.0e-12, 1.0e12);
             let lr23 = r23.log10();
-            let lo32 = (f_oiii_5007 / oii).max(1.0e-12).log10();
+            let lo32 = (f_oiii_5007 / oii).clamp(1.0e-12, 1.0e12).log10();
 
             // Select R23 branch using N2 and O32 (turnover near 12+log(O/H) ~ 8.0, log R23 ~ 0.96)
             let lower_branch = log_n2 < -1.1 || lo32 > 0.45;

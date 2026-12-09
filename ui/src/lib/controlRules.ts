@@ -10,6 +10,7 @@ import type { WorkspaceId } from '../state/workspaceRouter';
 import { scaleHasMass } from './objectFilter';
 import {
   isTypedCharChord,
+  primaryShortcutAction,
   shortcutKey,
   type PrimaryShortcutAction,
   type PrimaryShortcutContext,
@@ -111,11 +112,11 @@ export function effectiveFpsCap(fpsCap: number, powerSaveMode: boolean): number 
 
 /**
  * The one setting drives two consumers: SpectraPane picks the embedded table
- * (hm12 -> c17-fg11, fg20 -> c23-fg20, cie -> unchanged) and CloudyToolkitModal picks the
- * SED (hm12 / fg20 / cie). Model names are the registry strings in cgs-core ionization.rs.
+ * (fg11 -> c17-fg11, fg20 -> c23-fg20, cie -> unchanged) and CloudyToolkitModal picks the
+ * SED (fg11 / fg20 / cie). Model names are the registry strings in cgs-core ionization.rs.
  */
 export const IONIZATION_TABLE_OPTIONS = [
-  { value: 'hm12', label: 'HM12', tip: 'Spectra: CLOUDY c17.03 FG11 table. CLOUDY toolkit: HM12 background' },
+  { value: 'fg11', label: 'FG11', tip: 'Spectra: CLOUDY c17.03 FG11 table. CLOUDY toolkit: FG11 background' },
   { value: 'fg20', label: 'FG20', tip: 'Spectra: CLOUDY c23.01 FG20 table. CLOUDY toolkit: FG20 background' },
   { value: 'cie', label: 'CIE', tip: 'CLOUDY toolkit only. Spectra keep the current table' },
 ] as const;
@@ -253,4 +254,83 @@ export function isResearchOnlyShortcut(
   return (
     ['a', 'e', 'b', 'p', 'f', 'v', 'l'].includes(k) || e.key === 'ArrowLeft' || e.key === 'ArrowRight'
   );
+}
+
+const KEY_LABEL_MAP: Record<string, { key: string; code: string }> = {
+  Space: { key: ' ', code: 'Space' },
+  Esc: { key: 'Escape', code: 'Escape' },
+  '←': { key: 'ArrowLeft', code: 'ArrowLeft' },
+  '→': { key: 'ArrowRight', code: 'ArrowRight' },
+  '↑': { key: 'ArrowUp', code: 'ArrowUp' },
+  '↓': { key: 'ArrowDown', code: 'ArrowDown' },
+  Arrows: { key: 'ArrowLeft', code: 'ArrowLeft' },
+  '[': { key: '[', code: 'BracketLeft' },
+  ']': { key: ']', code: 'BracketRight' },
+  '\\': { key: '\\', code: 'Backslash' },
+  ',': { key: ',', code: 'Comma' },
+  '`': { key: '`', code: 'Backquote' },
+  '?': { key: '?', code: 'Slash' },
+  '+': { key: '+', code: 'Equal' },
+  '-': { key: '-', code: 'Minus' },
+};
+
+/**
+ * Convert a platform-neutral SHORTCUT_GROUPS key label (e.g. 'Mod+J', 'Alt+←', '1..4') into a
+ * representative KeyboardEvent-like object, or null for pointer actions ('Click Ion', 'Alt+Drag').
+ */
+export function shortcutLabelToKeyLike(label: string): ShortcutKeyLike | null {
+  if (/\b(Click|Drag|Scroll)\b/.test(label)) return null;
+  const parts = label === '+' ? ['+'] : label.split('+');
+  let rawKey = parts.pop() ?? '';
+  if (rawKey === '1..4') rawKey = '1';
+
+  let ctrlKey = false;
+  let altKey = false;
+  let shiftKey = false;
+  for (const mod of parts) {
+    if (mod === 'Mod' || mod === 'Ctrl') ctrlKey = true;
+    else if (mod === 'Alt') altKey = true;
+    else if (mod === 'Shift') shiftKey = true;
+  }
+
+  const mapped = KEY_LABEL_MAP[rawKey];
+  let key = mapped?.key ?? rawKey;
+  let code = mapped?.code ?? '';
+  if (!mapped) {
+    if (/^[0-9]$/.test(rawKey)) {
+      code = `Digit${rawKey}`;
+    } else if (/^[A-Za-z]$/.test(rawKey)) {
+      const upper = rawKey.toUpperCase();
+      key = shiftKey ? upper : upper.toLowerCase();
+      code = `Key${upper}`;
+    }
+  }
+  return { key, code, metaKey: false, ctrlKey, altKey, shiftKey };
+}
+
+/** True when a SHORTCUT_GROUPS key label represents a shortcut blocked in Explorer mode. */
+export function isShortcutLabelResearchOnly(label: string): boolean {
+  const ev = shortcutLabelToKeyLike(label);
+  if (!ev) return false;
+  const ctx: PrimaryShortcutContext = { mac: false, editable: false, cgm: true };
+  return isResearchOnlyShortcut(ev, primaryShortcutAction(ev, ctx), ctx);
+}
+
+/**
+ * Native OS menu bar actions (src-tauri/src/main.rs) that belong to Research mode only
+ * and must be ignored while Explorer mode is active (matching handleGlobalShortcut).
+ */
+export const RESEARCH_ONLY_NATIVE_MENU_ACTIONS: ReadonlySet<string> = new Set([
+  'menu:open-hdf5',
+  'menu:export-figure',
+  'menu:session',
+  'menu:layout-split',
+  'menu:layout-3d',
+  'menu:layout-spectra',
+  'menu:tab-analysis',
+]);
+
+/** True when a native Tauri menu action must not run while Explorer mode is active. */
+export function isResearchOnlyNativeMenuAction(actionId: string): boolean {
+  return RESEARCH_ONLY_NATIVE_MENU_ACTIONS.has(actionId);
 }

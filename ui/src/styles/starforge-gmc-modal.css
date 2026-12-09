@@ -4,12 +4,11 @@
 
 .sfg-backdrop {
   z-index: var(--z-modal);
-  padding: 16px;
 }
 
 .sfg-card {
   width: min(1340px, calc(100vw - 32px));
-  height: min(820px, calc(100vh - 32px));
+  height: min(820px, calc(var(--vh, 100vh) - 32px));
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -357,7 +356,7 @@
 }
 
 .sfg-mini-select {
-  height: 22px;
+  height: 24px;
   padding: 0 5px;
   font-size: 10.5px;
   border-radius: 5px;

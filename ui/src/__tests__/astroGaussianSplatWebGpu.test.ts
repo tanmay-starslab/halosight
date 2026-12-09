@@ -6,19 +6,26 @@ import {
   ASTRO_SPLAT_MODE_BEER_LAMBERT,
   packCgsSplats,
   decodeProgressiveSplatPrefix,
+  computeSplatCov3D,
+  projectSplatCov2D,
   // @ts-expect-error -- plain JS shared portal module
 } from '../../../portals/shared/js/gaussianSplatRenderer.js';
 import {
   ASTRO_SPLAT_WORKGROUP_SIZE,
+  ASTRO_SPLAT_STORAGE_STRIDE_F32,
   ASTRO_SPLAT_STORAGE_STRIDE_BYTES,
   ASTRO_SPLAT_PROJECTED_STRIDE_BYTES,
   ASTRO_SPLAT_SORT_ENTRY_STRIDE_BYTES,
   ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES,
+  ASTRO_SPLAT_HDR_FORMAT,
   ASTRO_SPLAT_PROJECT_WGSL,
   ASTRO_SPLAT_BITONIC_SORT_WGSL,
   ASTRO_SPLAT_RENDER_WGSL,
+  ASTRO_SPLAT_TONEMAP_WGSL,
   nextPowerOfTwo,
   computeBitonicSortSchedule,
+  computeCalibratedDimmingFactor,
+  validateWebGPUSplatLimits,
   packSplatsToWebGPUStorageBuffer,
   probeWebGPUCapability,
   createAstroSplatWebGPURenderer,
@@ -386,10 +393,11 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     }
   });
 
-  test('packSplatsToWebGPUStorageBuffer converts canonical physical CGSSPLT1 records cleanly and matches decoded SoA byte-for-byte', () => {
-    assert.equal(ASTRO_SPLAT_STORAGE_STRIDE_BYTES, CGS_SPLAT_RECORD_STRIDE_F32);
-    assert.equal(ASTRO_SPLAT_STORAGE_STRIDE_BYTES, 64);
-    assert.equal(ASTRO_SPLAT_PROJECTED_STRIDE_BYTES, 64);
+  test('packSplatsToWebGPUStorageBuffer converts canonical physical CGSSPLT1 records cleanly, preserves phase, and matches decoded SoA byte-for-byte', () => {
+    assert.equal(CGS_SPLAT_RECORD_STRIDE_F32, 64);
+    assert.equal(ASTRO_SPLAT_STORAGE_STRIDE_F32, 20);
+    assert.equal(ASTRO_SPLAT_STORAGE_STRIDE_BYTES, 80);
+    assert.equal(ASTRO_SPLAT_PROJECTED_STRIDE_BYTES, 80);
     assert.equal(ASTRO_SPLAT_SORT_ENTRY_STRIDE_BYTES, 8);
 
     const rawSplats = [
@@ -422,9 +430,9 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     const fromSoA = packSplatsToWebGPUStorageBuffer(decoded);
 
     assert.equal(fromRawCgs.count, 2);
-    assert.equal(fromRawCgs.byteLength, 2 * 64);
+    assert.equal(fromRawCgs.byteLength, 2 * 80);
     assert.equal(fromSoA.count, 2);
-    assert.equal(fromSoA.byteLength, 2 * 64);
+    assert.equal(fromSoA.byteLength, 2 * 80);
 
     // Raw CGSSPLT1 binary path and decoded SoA path produce byte-identical GPU storage buffers
     const rawGpuBytes = new Uint8Array(
@@ -439,12 +447,14 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     );
     assert.deepEqual(rawGpuBytes, soaGpuBytes);
 
-    // Physical weights and display RGBA colors are preserved (never zeroed from opacity_kappa!)
+    // Physical weights, phases, and display RGBA colors are preserved (never zeroed from opacity_kappa!)
     assert.ok(Math.abs(fromRawCgs.buffer[14] - 12.5) < 1e-5);
-    assert.ok(Math.abs(fromRawCgs.buffer[16 + 14] - 4.25) < 1e-5);
+    assert.equal(fromRawCgs.buffer[16], 0); // Gas phase
+    assert.ok(Math.abs(fromRawCgs.buffer[20 + 14] - 4.25) < 1e-5);
+    assert.equal(fromRawCgs.buffer[20 + 16], 1); // Star phase
     for (let i = 0; i < 2; i++) {
       for (let c = 10; c < 14; c++) {
-        const ch = fromRawCgs.buffer[i * 16 + c];
+        const ch = fromRawCgs.buffer[i * 20 + c];
         assert.ok(Number.isFinite(ch) && ch >= 0 && ch <= 1, `RGBA channel ${c} out of [0,1]: ${ch}`);
       }
     }
@@ -861,16 +871,323 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     ]);
     const gpuBuf = packSplatsToWebGPUStorageBuffer(packed);
     assert.equal(gpuBuf.count, 2);
-    // Record 0 (weight 100) has kappa = 0.0; Record 1 (weight 50) has kappa = 1e-7
+    // Record 0 (weight 100) has kappa = 0.0, phase = 2; Record 1 (weight 50) has kappa = 1e-7, phase = 2
     assert.equal(gpuBuf.buffer[14], 100.0);
     assert.equal(gpuBuf.buffer[15], 0.0);
-    assert.equal(gpuBuf.buffer[16 + 14], 50.0);
-    assert.ok(Math.abs(gpuBuf.buffer[16 + 15] - 1.0e-7) < 1e-12);
+    assert.equal(gpuBuf.buffer[16], 2.0);
+    assert.equal(gpuBuf.buffer[20 + 14], 50.0);
+    assert.ok(Math.abs(gpuBuf.buffer[20 + 15] - 1.0e-7) < 1e-12);
+    assert.equal(gpuBuf.buffer[20 + 16], 2.0);
 
-    // WGSL compute shader validates opacityKappa and scales effectiveWeight in Beer-Lambert mode
+    // WGSL compute shader validates opacityKappa and scales tauFluxWeight in Beer-Lambert mode
     assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('opacityKappa: f32'));
     assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('!isFiniteF32(s.opacityKappa)'));
     assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('max(0.0, s.weight) * max(0.0, s.opacityKappa)'));
     assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('u.mode != 0u'));
+  });
+
+  test('R7-1: HDR rgba16float accumulation + asinh tone-map prevents clipping on physical M_sun weights and hybridAdditive avoids volume occlusion', () => {
+    // Structural checks on ASTRO_SPLAT_TONEMAP_WGSL
+    assert.match(ASTRO_SPLAT_TONEMAP_WGSL, /@vertex\s+fn\s+vs_tonemap\b/);
+    assert.match(ASTRO_SPLAT_TONEMAP_WGSL, /@fragment\s+fn\s+fs_tonemap\b/);
+    assert.ok(ASTRO_SPLAT_TONEMAP_WGSL.includes('asinh('));
+    assert.ok(ASTRO_SPLAT_TONEMAP_WGSL.includes('return vec4<f32>(mapped, 0.0)'));
+    assert.ok(ASTRO_SPLAT_RENDER_WGSL.includes('select(intensity, 0.0, u.hybridAdditive != 0u)'));
+
+    // Physical weight calibration prevents fp16 overflow and 8-bit UNORM clipping
+    assert.ok(Math.abs(computeCalibratedDimmingFactor(1e6, 1) - 1e-6) < 1e-12);
+    assert.equal(computeCalibratedDimmingFactor(0.5, 1), 1.0);
+
+    // Mock WebGPU device with createTexture to verify full HDR rgba16float + tonemap path
+    const mock = createMockWebGPUDevice();
+    const createdTextures: Array<{ format: string; width: number; height: number; destroyed: boolean }> = [];
+    (mock.device as Record<string, unknown>).createTexture = (desc: {
+      format: string;
+      size: { width: number; height: number };
+    }) => {
+      const tex = {
+        format: desc.format,
+        width: desc.size.width,
+        height: desc.size.height,
+        destroyed: false,
+        createView: () => ({ label: 'hdr-view' }),
+        destroy() {
+          tex.destroyed = true;
+        },
+      };
+      createdTextures.push(tex);
+      return tex;
+    };
+
+    const renderer = createAstroSplatWebGPURenderer(mock.device);
+    const thinTarget = mock.renderPipelines.get('astro-3dgs-render-thin').fragment.targets[0];
+    assert.equal(thinTarget.format, ASTRO_SPLAT_HDR_FORMAT, 'optically-thin pipeline targets rgba16float HDR buffer');
+
+    const packed = packCgsSplats([
+      { position: [0, 0, -10], scale: [1, 1, 1], weight: 1.0e6, opacityKappa: 0.0, phase: 0 },
+      { position: [2, 0, -12], scale: [1, 1, 1], weight: 3.0e6, opacityKappa: 0.0, phase: 1 },
+    ]);
+    renderer.uploadSplats(packed);
+
+    const viewMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -20, 1]);
+    const projMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -1, 0]);
+    const res = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [640, 480],
+      focal: [320, 320],
+      mode: ASTRO_SPLAT_MODE_OPTICALLY_THIN,
+      hybridAdditive: true,
+      textureView: { label: 'swapchain-view' },
+    });
+
+    assert.equal(res.hdrToneMapped, true);
+    assert.equal(res.hybridAdditive, true);
+    // Mean weight = 2e6 => calibrated dimmingFactor = 5e-7
+    assert.ok(Math.abs(res.dimmingFactor - 5.0e-7) < 1e-12);
+    assert.equal(createdTextures.length, 1);
+    assert.equal(createdTextures[0].format, 'rgba16float');
+    assert.equal(mock.renderDraws.length, 2);
+    assert.equal(mock.renderDraws[0].pipelineLabel, 'astro-3dgs-render-thin');
+    assert.equal(mock.renderDraws[1].pipelineLabel, 'astro-3dgs-tonemap');
+    assert.equal(mock.renderDraws[1].vertexCount, 3);
+
+    renderer.dispose();
+    assert.equal(createdTextures[0].destroyed, true, 'HDR texture must be destroyed on dispose()');
+    assert.equal(renderer.getStats().activeTextureCount, 0);
+  });
+
+  test('R7-2: Beer-Lambert WGSL preserves phase, renders zero-kappa Gas/Star/Filament emitters behind pure-absorber Dust, and never multiplies transmittance by color.a', () => {
+    const packed = packCgsSplats([
+      { position: [0, 0, -20], scale: [1, 1, 1], weight: 10, opacityKappa: 0.0, phase: 0 }, // Gas
+      { position: [0, 0, -15], scale: [1, 1, 1], weight: 20, opacityKappa: 0.0, phase: 1 }, // Star
+      { position: [0, 0, -10], scale: [1, 1, 1], weight: 5, opacityKappa: 0.5, phase: 2 },  // Dust
+      { position: [0, 0, -18], scale: [1, 1, 1], weight: 8, opacityKappa: 0.0, phase: 3 },  // Filament
+    ]);
+    const gpuBuf = packSplatsToWebGPUStorageBuffer(packed);
+    const phases = Array.from({ length: 4 }, (_, i) => gpuBuf.buffer[i * 20 + 16]).sort();
+    assert.deepEqual(phases, [0, 1, 2, 3]);
+
+    // Project shader checks color & phase finiteness and separates emissionFluxWeight from tauFluxWeight
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('phase: f32'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('!isFiniteF32(s.r)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('!isFiniteF32(s.phase)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('let emissionFluxWeight = max(0.0, s.weight) * truncNorm'));
+
+    // Render shader implements pure-absorber Dust (rgb=0), zero-kappa emitters (alpha=0), and no color.a scaling on 1-exp(-tau)
+    assert.ok(ASTRO_SPLAT_RENDER_WGSL.includes('let isDust = abs(in.phase - 2.0) < 0.5'));
+    assert.ok(ASTRO_SPLAT_RENDER_WGSL.includes('return vec4<f32>(0.0, 0.0, 0.0, alpha)'));
+    assert.ok(ASTRO_SPLAT_RENDER_WGSL.includes('return vec4<f32>(in.color.rgb * emission, 0.0)'));
+    assert.ok(!ASTRO_SPLAT_RENDER_WGSL.includes('* clamp(in.color.a'));
+  });
+
+  test('R7-3: ASTRO_SPLAT_PROJECT_WGSL branches on orthographic projection and matches projectSplatCov2D(perspective: false)', () => {
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('abs(u.projMatrix[2][3]) < 1e-6 && u.projMatrix[3][3] > 0.5'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('(!isOrtho && !(camPos.z < -1e-4))'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('if (isOrtho)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('j00 = u.focal.x;'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('j11 = u.focal.y;'));
+
+    // Verify orthographic projection matrix (proj[11] === 0, proj[15] === 1) matches CPU reference
+    const orthoProj = new Float32Array([
+      0.01, 0, 0, 0,
+      0, 0.01, 0, 0,
+      0, 0, -0.0001, 0,
+      0, 0, 0, 1,
+    ]);
+    const isOrtho = Math.abs(orthoProj[11]) < 1e-6 && orthoProj[15] > 0.5;
+    assert.equal(isOrtho, true);
+    const cov3d = computeSplatCov3D([2, 1, 0.5], [0, 0, 0, 1]);
+    const refOrtho = projectSplatCov2D(
+      cov3d,
+      new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      10,
+      10,
+      { perspective: false, lowPassVariance: 0.3 },
+    );
+    assert.ok(Math.abs(refOrtho.cxx - (10 * 10 * 4 + 0.3)) < 1e-6);
+    assert.ok(Math.abs(refOrtho.cyy - (10 * 10 * 1 + 0.3)) < 1e-6);
+  });
+
+  test('R7-4: WebGPU device limits are requested, checked in uploadSplats, and trigger clean fallback or clear error', async () => {
+    const checkFail = validateWebGPUSplatLimits({ maxStorageBufferBindingSize: 1024 }, 32);
+    assert.equal(checkFail.ok, false);
+    assert.match(checkFail.reason || '', /maxStorageBufferBindingSize/);
+
+    const wgFail = validateWebGPUSplatLimits({ maxComputeWorkgroupsPerDimension: 2 }, 1000);
+    assert.equal(wgFail.ok, false);
+    assert.match(wgFail.reason || '', /maxComputeWorkgroupsPerDimension/);
+
+    // Renderer throws a clear error when device.limits.maxStorageBufferBindingSize is exceeded
+    const mockLimited = createMockWebGPUDevice();
+    (mockLimited.device as Record<string, unknown>).limits = {
+      maxStorageBufferBindingSize: 1024,
+      maxBufferSize: 1024 * 1024,
+      maxComputeWorkgroupsPerDimension: 65535,
+    };
+    const renderer = createAstroSplatWebGPURenderer(mockLimited.device);
+    const bigSplats = {
+      count: 32,
+      positions: new Float32Array(32 * 3),
+      scales: new Float32Array(32 * 3).fill(1),
+      quaternions: new Float32Array(32 * 4),
+      colors: new Float32Array(32 * 4).fill(1),
+      weights: new Float32Array(32).fill(1),
+    };
+    assert.throws(() => renderer.uploadSplats(bigSplats), /maxStorageBufferBindingSize/i);
+    renderer.dispose();
+
+    // Backend requests elevated requiredLimits clamped to adapter.limits AND falls back to WebGL2 on limit overflow
+    let requestedDesc: Record<string, any> | undefined;
+    const mockGl = createMockWebGL2Context();
+    const mockGpu2 = createMockWebGPUDevice();
+    (mockGpu2.device as Record<string, unknown>).limits = {
+      maxStorageBufferBindingSize: 1024,
+      maxBufferSize: 1024 * 1024,
+      maxComputeWorkgroupsPerDimension: 65535,
+    };
+    const backend = await createAstroSplatBackend({
+      gpu: {
+        requestAdapter: async () => ({
+          limits: {
+            maxStorageBufferBindingSize: 512 * 1024 * 1024,
+            maxBufferSize: 512 * 1024 * 1024,
+            maxComputeWorkgroupsPerDimension: 65535,
+          },
+          requestDevice: async (desc?: Record<string, any>) => {
+            requestedDesc = desc;
+            return mockGpu2.device;
+          },
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+      gl: mockGl.gl as unknown as WebGL2RenderingContext,
+    });
+    assert.equal(requestedDesc?.requiredLimits?.maxStorageBufferBindingSize, 512 * 1024 * 1024);
+    assert.equal(backend.backend, 'webgpu');
+
+    const uploadRes = backend.uploadSplats(bigSplats);
+    assert.equal(backend.backend, 'webgl2', 'exceeding WebGPU storage limit must fall back to WebGL2 cleanly');
+    assert.equal(uploadRes.count, 32);
+    assert.match(backend.fallbackReason || '', /maxStorageBufferBindingSize/);
+    backend.dispose();
+  });
+
+  test('R7-5: getContext("webgpu") === null falls back to WebGL2 and device.lost without WebGL2 resets backend to "none"', async () => {
+    const mockGpu = createMockWebGPUDevice();
+    const mockGl = createMockWebGL2Context();
+    const nullWebGpuCanvas = {
+      getContext(kind: string) {
+        if (kind === 'webgpu') return null;
+        if (kind === 'webgl2') return mockGl.gl;
+        return null;
+      },
+    };
+    const b1 = await createAstroSplatBackend({
+      canvas: nullWebGpuCanvas as unknown as HTMLCanvasElement,
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => mockGpu.device }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    });
+    assert.equal(b1.backend, 'webgl2', 'null webgpu context must fall back to WebGL2 instead of silent no-op');
+    assert.match(b1.fallbackReason || '', /getContext\("webgpu"\) returned null/);
+    b1.dispose();
+
+    // device.lost when WebGL2 is unavailable must reset backend to "none" and dispose cleanly
+    const mockGpu2 = createMockWebGPUDevice();
+    const b2 = await createAstroSplatBackend({
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => mockGpu2.device }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    });
+    assert.equal(b2.backend, 'webgpu');
+    mockGpu2.triggerDeviceLost('fatal GPU hang');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(b2.backend, 'none');
+    assert.equal(b2.isDisposed(), true);
+    assert.match(b2.fallbackReason || '', /WebGL2 fallback unavailable/);
+  });
+
+  test('R7-6: Static Beer-Lambert frames reuse cached bitonic sort, zero scales are preserved, and empty upload clears swapchain', () => {
+    // Zero scales must not turn into 1.0
+    const zeroScalePacked = packSplatsToWebGPUStorageBuffer({
+      count: 1,
+      positions: new Float32Array([0, 0, -5]),
+      scales: new Float32Array([0, 0, 0]),
+      quaternions: new Float32Array([0, 0, 0, 1]),
+      colors: new Float32Array([1, 1, 1, 1]),
+      weights: new Float32Array([1]),
+    });
+    assert.equal(zeroScalePacked.buffer[3], 0);
+    assert.equal(zeroScalePacked.buffer[4], 0);
+    assert.equal(zeroScalePacked.buffer[5], 0);
+
+    const mock = createMockWebGPUDevice();
+    let clearPasses = 0;
+    const origEncoder = mock.device.createCommandEncoder;
+    mock.device.createCommandEncoder = (desc?: { label?: string }) => {
+      const enc = origEncoder(desc);
+      const origBegin = enc.beginRenderPass;
+      enc.beginRenderPass = (rpDesc?: { label?: string }) => {
+        if (rpDesc?.label === 'astro-3dgs-clear-pass') clearPasses += 1;
+        return origBegin();
+      };
+      return enc;
+    };
+
+    const renderer = createAstroSplatWebGPURenderer(mock.device, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+    const packed = packCgsSplats([
+      { position: [0, 0, -5], scale: [1, 1, 1], weight: 10 },
+      { position: [1, 0, -10], scale: [1, 1, 1], weight: 5 },
+      { position: [-1, 0, -15], scale: [1, 1, 1], weight: 8 },
+      { position: [0, 1, -20], scale: [1, 1, 1], weight: 3 },
+    ]);
+    renderer.uploadSplats(packed);
+
+    const viewMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -25, 1]);
+    const projMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -1, 0]);
+    const frame = {
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [800, 600],
+      focal: [400, 400],
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+      textureView: { label: 'view' },
+    };
+
+    const first = renderer.render(frame);
+    assert.equal(first.sorted, true);
+    assert.equal(first.sortCached, false);
+    assert.equal(first.bitonicPasses, 3); // padded=4 => 2*3/2 = 3
+
+    mock.computeDispatches.length = 0;
+    const second = renderer.render(frame);
+    assert.equal(second.sorted, false);
+    assert.equal(second.sortCached, true);
+    assert.equal(second.bitonicPasses, 0);
+    assert.equal(
+      mock.computeDispatches.filter((d) => d.pipelineLabel === 'astro-3dgs-bitonic-sort-pipeline').length,
+      0,
+      'static Beer-Lambert frame must dispatch 0 bitonic sort passes',
+    );
+
+    // Camera depth change invalidates sort cache
+    const movedView = new Float32Array(viewMat);
+    movedView[14] = -40;
+    const third = renderer.render({ ...frame, viewMatrix: movedView });
+    assert.equal(third.sorted, true);
+    assert.equal(third.bitonicPasses, 3);
+
+    // Empty upload still submits a clear render pass so stale splats never linger
+    renderer.uploadSplats({ count: 0 });
+    const emptyRes = renderer.render(frame);
+    assert.equal(emptyRes.splatCount, 0);
+    assert.equal(clearPasses, 1);
+
+    renderer.dispose();
   });
 });

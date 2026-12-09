@@ -16,10 +16,13 @@
 [data-ui-mode='explorer'] .top-header .header-center,
 [data-ui-mode='explorer'] .top-header .header-breadcrumb,
 [data-ui-mode='explorer'] .top-header .segmented:not(.ui-mode-segmented),
-[data-ui-mode='explorer'] .top-header .header-pill-btn,
-[data-ui-mode='explorer'] .top-header [data-open-export],
-[data-ui-mode='explorer'] .top-header [data-action='open-settings'] {
+[data-ui-mode='explorer'] .top-header .header-pill-btn:not(.header-explorer-settings),
+[data-ui-mode='explorer'] .top-header [data-open-export] {
   display: none !important;
+}
+
+[data-ui-mode='explorer'] .top-header .header-explorer-settings {
+  display: inline-flex !important;
 }
 
 [data-ui-mode='explorer'] .top-header .header-right {

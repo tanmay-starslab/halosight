@@ -9,7 +9,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS } from '../utils/typography';
 import { fmtSci } from '../utils/safeFormat';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type StarforgeTabId = 'map' | 'imf' | 'npdf' | 'sfe';
 export type StarforgeColormapId = 'inferno' | 'viridis' | 'cividis';
 
@@ -435,16 +435,16 @@ export class StarforgeGmcModal {
         <div class="sfg-kpi-strip" data-slot="sfg-kpi-strip"></div>
 
         <div class="sfg-tabs" role="tablist" aria-label="STARFORGE GMC Diagnostic Views">
-          <button type="button" class="sfg-tab active" role="tab" aria-selected="true" data-sfg-tab="map">
+          <button type="button" class="sfg-tab active" role="tab" tabindex="0" aria-selected="true" data-sfg-tab="map">
             ${formatMathHtml('1. GMC Column Map & Protostars (PartType5 + Jets)')}
           </button>
-          <button type="button" class="sfg-tab" role="tab" aria-selected="false" data-sfg-tab="imf">
+          <button type="button" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" data-sfg-tab="imf">
             ${formatMathHtml('2. Stellar IMF vs. Chabrier / Kroupa')}
           </button>
-          <button type="button" class="sfg-tab" role="tab" aria-selected="false" data-sfg-tab="npdf">
+          <button type="button" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" data-sfg-tab="npdf">
             ${formatMathHtml('3. Column-Density $N$-PDF & Virial State ($\\alpha_{\\rm vir}$)')}
           </button>
-          <button type="button" class="sfg-tab" role="tab" aria-selected="false" data-sfg-tab="sfe">
+          <button type="button" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" data-sfg-tab="sfe">
             ${formatMathHtml('4. $\\mathrm{SFE}(t)$, Feedback Budget & Data Access')}
           </button>
         </div>
@@ -476,7 +476,7 @@ export class StarforgeGmcModal {
                   <span class="sfg-readout mono" data-slot="sfg-map-readout">Hover cloud map to inspect column &amp; nearest protostar</span>
                 </div>
                 <div class="sfg-canvas-wrap">
-                  <canvas class="sfg-canvas" data-slot="sfg-map-canvas"></canvas>
+                  <canvas role="img" class="sfg-canvas" data-slot="sfg-map-canvas" aria-label="Starforge Gmc sfg 2D spatial map plot"></canvas>
                 </div>
               </div>
 
@@ -509,7 +509,7 @@ export class StarforgeGmcModal {
                   <span class="sfg-readout mono" data-slot="sfg-imf-readout">Normalized over [0.05, 100] M<sub>&odot;</sub></span>
                 </div>
                 <div class="sfg-canvas-wrap">
-                  <canvas class="sfg-canvas" data-slot="sfg-imf-canvas"></canvas>
+                  <canvas role="img" class="sfg-canvas" data-slot="sfg-imf-canvas" aria-label="Starforge Gmc sfg imf plot"></canvas>
                 </div>
               </div>
               <div class="sfg-side-stack">
@@ -533,7 +533,7 @@ export class StarforgeGmcModal {
                   <span class="sfg-readout mono" data-slot="sfg-npdf-readout">Log-normal turbulence + gravoturbulent collapse</span>
                 </div>
                 <div class="sfg-canvas-wrap">
-                  <canvas class="sfg-canvas" data-slot="sfg-npdf-canvas"></canvas>
+                  <canvas role="img" class="sfg-canvas" data-slot="sfg-npdf-canvas" aria-label="Starforge Gmc sfg npdf plot"></canvas>
                 </div>
               </div>
               <div class="sfg-side-stack">
@@ -557,7 +557,7 @@ export class StarforgeGmcModal {
                   <span class="sfg-readout mono" data-slot="sfg-sfe-readout">Cloud collapse to feedback dispersal</span>
                 </div>
                 <div class="sfg-canvas-wrap sfg-canvas-wrap-half">
-                  <canvas class="sfg-canvas" data-slot="sfg-sfe-canvas"></canvas>
+                  <canvas role="img" class="sfg-canvas" data-slot="sfg-sfe-canvas" aria-label="Starforge Gmc sfg sfe plot"></canvas>
                 </div>
                 <div class="sfg-feedback-section" role="status" aria-live="polite">
                   <div class="sfg-subhead">${formatMathHtml('Feedback Momentum Injection Budget ($\\dot{P}_{\\rm jet}$, H II $Q_0$, Winds, SNe)')}</div>
@@ -666,11 +666,7 @@ export class StarforgeGmcModal {
   setActiveTab(tab: StarforgeTabId): void {
     this.activeTab = tab;
     uisfx.play('click');
-    this.el.querySelectorAll<HTMLButtonElement>('[data-sfg-tab]').forEach((b) => {
-      const active = b.dataset.sfgTab === tab;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sfg-tab]')), (b) => b.dataset.sfgTab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-sfg-pane]').forEach((p) => {
       p.classList.toggle('active', p.dataset.sfgPane === tab);
     });

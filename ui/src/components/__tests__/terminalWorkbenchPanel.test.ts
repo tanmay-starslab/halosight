@@ -2,20 +2,28 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
 import {
   type TerminalEventSourceLike,
   TerminalWorkbenchPanel,
   WORKBENCH_OPT_IN_SNIPPET,
   WORKBENCH_QUICK_SNIPPETS,
   buildCwdBreadcrumbs,
+  createAnsiParserState,
   createAuthenticatedFetchEventSource,
   navigateWorkbenchHistory,
   parseAnsiSegments,
+  parseAnsiSegmentsWithState,
   renderAnsiToHtml,
+  renderAnsiToHtmlWithState,
+  shellQuotePosixPath,
   stripAnsiPlainText,
 } from '../TerminalWorkbenchPanel';
 import { configureEmbeddedServer } from '../../api/client';
-import type { FloatingWindowHandle, FloatingWindowManager } from '../FloatingWindowManager';
+import {
+  FloatingWindowManager,
+  type FloatingWindowHandle,
+} from '../FloatingWindowManager';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -566,5 +574,489 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
     } finally {
       (globalThis as Record<string, unknown>).document = prevDocument;
     }
+  });
+
+  it('POSIX-single-quotes breadcrumb cd commands to prevent shell expansion and injection', async () => {
+    assert.equal(shellQuotePosixPath('/tmp/dir"$(id)'), `'/tmp/dir"$(id)'`);
+    assert.equal(shellQuotePosixPath("/tmp/o'brien"), `'/tmp/o'\\''brien'`);
+
+    class MiniEl {
+      tagName: string;
+      className = '';
+      textContent = '';
+      innerHTML = '';
+      type = '';
+      value = '';
+      disabled = false;
+      hidden = false;
+      autocomplete = '';
+      spellcheck = false;
+      placeholder = '';
+      tabIndex = 0;
+      scrollTop = 0;
+      scrollHeight = 100;
+      attrs = new Map<string, string>();
+      children: MiniEl[] = [];
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      classList = {
+        set: new Set<string>(),
+        add: (...cls: string[]) => {
+          cls.forEach((c) => this.classList.set.add(c));
+          this.className = Array.from(this.classList.set).join(' ');
+        },
+        remove: (...cls: string[]) => {
+          cls.forEach((c) => this.classList.set.delete(c));
+          this.className = Array.from(this.classList.set).join(' ');
+        },
+        toggle: (c: string, force?: boolean) => {
+          const next = force ?? !this.classList.set.has(c);
+          if (next) this.classList.set.add(c);
+          else this.classList.set.delete(c);
+          this.className = Array.from(this.classList.set).join(' ');
+          return next;
+        },
+        contains: (c: string) => this.classList.set.has(c),
+      };
+      constructor(tag: string) {
+        this.tagName = tag.toUpperCase();
+      }
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      }
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      }
+      append(...nodes: MiniEl[]) {
+        this.children.push(...nodes);
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      querySelectorAll() {
+        return [];
+      }
+      focus() {}
+      setSelectionRange() {}
+      remove() {}
+    }
+
+    const findAll = (node: MiniEl, pred: (el: MiniEl) => boolean): MiniEl[] => {
+      const out: MiniEl[] = [];
+      if (pred(node)) out.push(node);
+      for (const ch of node.children) {
+        out.push(...findAll(ch, pred));
+      }
+      return out;
+    };
+
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: (tag: string) => new MiniEl(tag),
+    };
+
+    try {
+      const execBodies: Array<{ command: string }> = [];
+      const streamUrls: string[] = [];
+      const trickyPath = '/tmp/dir"$(id)';
+
+      const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/terminal/sessions') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              requires_auth: false,
+              loopback_bind: true,
+              snippets: WORKBENCH_QUICK_SNIPPETS,
+              sessions: [
+                {
+                  id: 'term-sec',
+                  label: 'Shell sec',
+                  cwd: trickyPath,
+                  activate_env: false,
+                  running: false,
+                  command_count: 0,
+                  last_exit_code: 0,
+                  buffered_bytes: 0,
+                  next_seq: 1,
+                  created_at_ms: 1,
+                  updated_at_ms: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions/term-sec/output')) {
+          return new Response(
+            JSON.stringify({
+              session_id: 'term-sec',
+              label: 'Shell sec',
+              cwd: trickyPath,
+              running: false,
+              chunks: [],
+              next_seq: 1,
+              dropped_chunks: 0,
+              total_bytes: 0,
+              max_bytes: 524288,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions/term-sec/exec') && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { command: string };
+          execBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              session_id: 'term-sec',
+              command_id: 1,
+              command: parsed.command,
+              cwd: trickyPath,
+              exit_code: 0,
+              stdout: '',
+              stderr: '',
+              truncated: false,
+              timed_out: false,
+              cancelled: false,
+              interrupted: false,
+              duration_ms: 1,
+              next_seq: 2,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+
+      const panel = new TerminalWorkbenchPanel({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+        eventSourceFactory: (url) => {
+          streamUrls.push(url);
+          return { addEventListener() {}, close() {} };
+        },
+      });
+
+      await panel.refresh();
+      const rootEl = panel.el as unknown as MiniEl;
+      const crumbs = findAll(rootEl, (el) => el.className.includes('tw-crumb'));
+      const targetCrumb = crumbs.find((el) => el.textContent === 'dir"$(id)');
+      assert.ok(targetCrumb, 'expected breadcrumb button for dir"$(id)');
+
+      for (const fn of targetCrumb.listeners.get('click') ?? []) {
+        fn({});
+      }
+      // Allow the async runCommand fetch microtask to settle.
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.equal(execBodies.length, 1);
+      assert.equal(execBodies[0].command, `cd '/tmp/dir"$(id)'`);
+
+      // Also verify attachToWorkdir reuse connects SSE stream when previously disconnected.
+      panel.pausePolling();
+      const beforeStreams = streamUrls.length;
+      await panel.attachToWorkdir({ cwd: trickyPath, label: 'Shell sec' });
+      assert.ok(
+        streamUrls.length > beforeStreams,
+        'attachToWorkdir reuse must reconnect SSE stream',
+      );
+
+      panel.destroy();
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  });
+
+  it('handles colon-SGR, private CSI ?, invalid 256/RGB params, non-alpha CSI, 2-byte ESC, and cross-chunk ANSI state', () => {
+    // 1. Colon-separated ITU-T T.416 SGR + empty colorspace ID in semicolon RGB
+    const colonHtml = renderAnsiToHtml(
+      '\x1b[38:2::255:0:0mRED\x1b[0m ' +
+        '\x1b[38:5:196mC196\x1b[0m ' +
+        '\x1b[4:3mCURLY\x1b[0m ' +
+        '\x1b[38;2;;0;255;0mGREEN_EMPTY_CS\x1b[0m',
+    );
+    assert.ok(colonHtml.includes('<span class="tw-ansi-err">RED</span>'));
+    assert.ok(colonHtml.includes('<span class="tw-ansi-err">C196</span>'));
+    assert.ok(colonHtml.includes('<span class="tw-ansi-underline">CURLY</span>'));
+    assert.ok(colonHtml.includes('<span class="tw-ansi-ok">GREEN_EMPTY_CS</span>'));
+    assert.ok(!colonHtml.includes('\x1b'));
+
+    // 2. Private-mode CSI ?25m and ? in 38;5;?m must NOT reset active style or leak NaN
+    const privSegs = parseAnsiSegments('\x1b[1;32mKEEP\x1b[?25m_STILL_GREEN\x1b[38;5;?m_STILL\x1b[0m');
+    assert.equal(privSegs.length, 1);
+    assert.equal(privSegs[0].text, 'KEEP_STILL_GREEN_STILL');
+    assert.deepEqual(privSegs[0].classes, ['tw-ansi-bold', 'tw-ansi-ok']);
+
+    // 3. Non-alpha CSI (\x1b[2~), intermediate CSI (\x1b[1 q), standalone ESC (\x1b7, \x1bM, \x1bc), unterminated OSC
+    const stripped = stripAnsiPlainText(
+      '\x1b[2~\x1b[1 q\x1b7\x1bM\x1bcHELLO\x1b]0;unterminated',
+    );
+    assert.equal(stripped, 'HELLO');
+
+    // 4. Streaming cross-chunk state carries active SGR and split escape sequences
+    const state = createAnsiParserState();
+    const h1 = renderAnsiToHtmlWithState('\x1b[31mpart1\x1b[38;2;0;', state, { flush: false });
+    const h2 = renderAnsiToHtmlWithState('255;0mpart2\x1b[0m', state, { flush: true });
+    assert.equal(h1, '<span class="tw-ansi-err">part1</span>');
+    assert.equal(h2, '<span class="tw-ansi-ok">part2</span>');
+
+    const segs1 = parseAnsiSegmentsWithState('\x1b[32mok\x1b', createAnsiParserState(), { flush: false });
+    assert.equal(segs1[0].text, 'ok');
+
+    // 5. OSC and DCS terminated by ST (\x1b\\) split across chunk boundary
+    const oscState = createAnsiParserState();
+    const osc1 = renderAnsiToHtmlWithState('before\x1b]0;secret-title\x1b', oscState, { flush: false });
+    const osc2 = renderAnsiToHtmlWithState('\\after', oscState, { flush: true });
+    assert.equal(osc1, 'before');
+    assert.equal(osc2, 'after');
+
+    const dcsState = createAnsiParserState();
+    const dcs1 = renderAnsiToHtmlWithState('pre\x1bP1$rpayload\x1b', dcsState, { flush: false });
+    const dcs2 = renderAnsiToHtmlWithState('\\post', dcsState, { flush: true });
+    assert.equal(dcs1, 'pre');
+    assert.equal(dcs2, 'post');
+  });
+
+  it('guards selectTab race, preserves roving tabindex and incremental DOM nodes, disconnects on refresh error, and cleans up on float close', async () => {
+    await withDom(async ({ document }) => {
+      const mgr = new FloatingWindowManager({
+        broadcastChannelFactory: () => null,
+        getViewport: () => ({ width: 1280, height: 800, topInset: 48, bottomInset: 56, sideInset: 12 }),
+        syncStore: false,
+      });
+
+      const streamListeners = new Map<string, Map<string, Array<(ev: MessageEvent | Event) => void>>>();
+      let closedCount = 0;
+      const openedStreams: string[] = [];
+
+      let resolveTab1!: (res: Response) => void;
+      let holdTab1 = false;
+      let failSessions = false;
+      let interruptCalls = 0;
+
+      const fakeFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/terminal/sessions') && method === 'GET') {
+          if (failSessions) {
+            return Promise.reject(new Error('offline'));
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                enabled: true,
+                requires_auth: false,
+                loopback_bind: true,
+                interrupt_supported: true,
+                snippets: WORKBENCH_QUICK_SNIPPETS,
+                sessions: [
+                  {
+                    id: 'tab-1',
+                    label: 'Tab 1',
+                    cwd: '/tmp/t1',
+                    activate_env: false,
+                    running: true,
+                    command_count: 1,
+                    last_exit_code: null,
+                    buffered_bytes: 0,
+                    next_seq: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                  },
+                  {
+                    id: 'tab-2',
+                    label: 'Tab 2',
+                    cwd: '/tmp/t2',
+                    activate_env: false,
+                    running: false,
+                    command_count: 1,
+                    last_exit_code: 0,
+                    buffered_bytes: 0,
+                    next_seq: 1,
+                    created_at_ms: 2,
+                    updated_at_ms: 2,
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url.endsWith('/tab-1/output')) {
+          if (holdTab1) {
+            return new Promise<Response>((res) => {
+              resolveTab1 = res;
+            });
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session_id: 'tab-1',
+                label: 'Tab 1',
+                cwd: '/tmp/t1',
+                running: true,
+                chunks: [
+                  { seq: 1, command_id: 1, stream: 'stdout', text: '\x1b[31mred-', timestamp_ms: 1 },
+                ],
+                next_seq: 2,
+                dropped_chunks: 0,
+                total_bytes: 10,
+                max_bytes: 524288,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url.endsWith('/tab-2/output')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session_id: 'tab-2',
+                label: 'Tab 2',
+                cwd: '/tmp/t2',
+                running: false,
+                chunks: [{ seq: 1, command_id: 1, stream: 'stdout', text: 'tab2-out', timestamp_ms: 1 }],
+                next_seq: 2,
+                dropped_chunks: 0,
+                total_bytes: 8,
+                max_bytes: 524288,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url.endsWith('/interrupt') && method === 'POST') {
+          interruptCalls += 1;
+          return Promise.resolve(
+            new Response(JSON.stringify({ interrupted: true }), { status: 200 }),
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }) as typeof fetch;
+
+      let ptyDisposed = 0;
+      const panel = new TerminalWorkbenchPanel({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+        floatingWindowManager: mgr,
+        eventSourceFactory: (url) => {
+          openedStreams.push(url);
+          const map = new Map<string, Array<(ev: MessageEvent | Event) => void>>();
+          streamListeners.set(url, map);
+          return {
+            readyState: 1,
+            addEventListener(type, fn) {
+              const list = map.get(type) ?? [];
+              list.push(fn);
+              map.set(type, list);
+            },
+            close() {
+              closedCount += 1;
+            },
+          };
+        },
+        ptyOpener: async () => ({ focus() {}, dispose: () => (ptyDisposed += 1) }),
+      });
+      document.body.appendChild(panel.el);
+
+      try {
+        await panel.refresh();
+
+        // 1. Roving tabindex on rendered tabs: active tab=0, inactive tab=-1
+        const tabBtns = Array.from(panel.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        assert.equal(tabBtns.length, 2);
+        assert.equal(tabBtns[0].getAttribute('tabindex'), '0');
+        assert.equal(tabBtns[1].getAttribute('tabindex'), '-1');
+
+        // 2. Incremental DOM append + cross-chunk ANSI continuity on SSE chunk
+        const firstChunkEl = panel.el.querySelector('.tw-chunk');
+        assert.ok(firstChunkEl);
+        const tab1StreamUrl = openedStreams.find((u) => u.includes('/tab-1/stream'))!;
+        for (const fn of streamListeners.get(tab1StreamUrl)?.get('chunk') ?? []) {
+          fn({
+            data: JSON.stringify({
+              seq: 2,
+              command_id: 1,
+              stream: 'stdout',
+              text: 'cont\x1b[0m',
+              timestamp_ms: 2,
+            }),
+          } as MessageEvent);
+        }
+        const chunksAfter = panel.el.querySelectorAll('.tw-chunk');
+        assert.equal(chunksAfter.length, 2);
+        assert.equal(chunksAfter[0], firstChunkEl, 'chunk 1 DOM element must not be rebuilt on SSE append');
+        assert.ok(chunksAfter[1].innerHTML.includes('tw-ansi-err'), 'cross-chunk ANSI color must carry into chunk 2');
+
+        // 3. Ctrl+C inside .tw-input with selection must NOT send interrupt; without selection it DOES.
+        const input = panel.el.querySelector<HTMLInputElement>('.tw-input')!;
+        input.value = 'hello';
+        input.setSelectionRange(0, 3);
+        input.dispatchEvent(
+          new globalThis.KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }),
+        );
+        assert.equal(interruptCalls, 0, 'Ctrl+C with selected input text must copy instead of interrupting');
+        input.setSelectionRange(5, 5);
+        input.dispatchEvent(
+          new globalThis.KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }),
+        );
+        assert.equal(interruptCalls, 1, 'Ctrl+C without selection on running tab must interrupt');
+
+        // 4. selectTab race guard: tab-2 -> tab-1 (slow) -> tab-2 (fast) -> tab-1 resolves late
+        await panel.selectTab('tab-2');
+        assert.equal(panel.getActiveSession()?.id, 'tab-2');
+        holdTab1 = true;
+        const slowTab1 = panel.selectTab('tab-1');
+        const streamsBeforeRace = openedStreams.length;
+        await panel.selectTab('tab-2');
+        holdTab1 = false;
+        resolveTab1(
+          new Response(
+            JSON.stringify({
+              session_id: 'tab-1',
+              label: 'Tab 1',
+              cwd: '/tmp/t1',
+              running: true,
+              chunks: [{ seq: 99, command_id: 1, stream: 'stdout', text: 'stale', timestamp_ms: 9 }],
+              next_seq: 100,
+              dropped_chunks: 0,
+              total_bytes: 5,
+              max_bytes: 524288,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+        await slowTab1;
+        assert.equal(panel.getActiveSession()?.id, 'tab-2', 'late tab-1 response must not overwrite tab-2');
+        assert.ok(
+          !openedStreams.slice(streamsBeforeRace).some((u) => u.includes('/tab-1/stream')),
+          'stale selectTab(tab-1) must not reconnect tab-1 stream',
+        );
+
+        // 5. Floating window onClose must pause polling/streams and close active PTY shell
+        assert.equal(await panel.toggleShell(), true);
+        assert.equal(panel.isShellOpen(), true);
+        assert.equal(panel.toggleFloatWindow(), true);
+        const closedBeforeWinClose = closedCount;
+        assert.equal(mgr.closeWindow('terminal-workbench'), true);
+        assert.equal(panel.isFloated(), false);
+        assert.equal(panel.isShellOpen(), false, 'closing floating window must close PTY shell');
+        assert.equal(ptyDisposed, 1, 'PTY shell must be disposed when floating window closes');
+        assert.ok(closedCount > closedBeforeWinClose, 'closing floating window must disconnect SSE streams');
+
+        // 6. refresh() error disconnects existing streams
+        await panel.refresh();
+        const closedBeforeErr = closedCount;
+        failSessions = true;
+        await panel.refresh();
+        assert.ok(closedCount > closedBeforeErr, 'refresh() failure must disconnect active SSE streams');
+      } finally {
+        panel.destroy();
+        mgr.dispose();
+      }
+    });
   });
 });

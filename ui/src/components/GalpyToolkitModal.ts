@@ -9,8 +9,14 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
+import {
+  Wave3dRealToolsBar,
+  type UploadedDatasetInspection,
+  type UpstreamRunResponse,
+} from '../lib/wave3dRealTools';
 export { fmtSci };
 export type GalpyIntegratorKind = 'leapfrog' | 'rk4';
 
@@ -204,6 +210,122 @@ export function defaultGalpyRequest(): GalpyToolkitRequest {
   };
 }
 
+export function localGalpyPresetRequest(id: string): GalpyToolkitRequest | null {
+  const base = defaultGalpyRequest();
+  if (id === 'gd1_stream') return base;
+  if (id === 'solar_circle') {
+    return {
+      ...base,
+      preset_id: 'solar_circle',
+      initial: { x_kpc: 8.2, y_kpc: 0.0, z_kpc: 0.025, vx_kms: -11.1, vy_kms: 232.24, vz_kms: 7.25 },
+      integrator: 'leapfrog',
+      t_total_gyr: 1.5,
+      n_steps: 1200,
+      stream: { enabled: false, progenitor_mass_msun: 1.0e4, n_particles: 100, seed: 42 },
+    };
+  }
+  if (id === 'pal5_bar') {
+    return {
+      ...base,
+      preset_id: 'pal5_bar',
+      potential: {
+        ...base.potential,
+        include_bar: true,
+        bar_mass_1e10: 1.0,
+        bar_a_kpc: 3.5,
+        bar_b_kpc: 1.0,
+        bar_c_kpc: 0.4,
+        bar_pattern_speed_kms_kpc: 40.0,
+        bar_angle_deg: 25.0,
+      },
+      initial: { x_kpc: 8.1, y_kpc: 0.2, z_kpc: 16.5, vx_kms: -48.0, vy_kms: -115.0, vz_kms: -12.0 },
+      integrator: 'rk4',
+      t_total_gyr: 3.0,
+      n_steps: 1800,
+      stream: { enabled: true, progenitor_mass_msun: 5.0e4, n_particles: 140, seed: 77 },
+    };
+  }
+  if (id === 'thick_disk') {
+    return {
+      ...base,
+      preset_id: 'thick_disk',
+      initial: { x_kpc: 8.0, y_kpc: 0.0, z_kpc: 1.2, vx_kms: 75.0, vy_kms: 155.0, vz_kms: 55.0 },
+      integrator: 'leapfrog',
+      t_total_gyr: 2.0,
+      n_steps: 1500,
+      stream: { enabled: false, progenitor_mass_msun: 1.0e4, n_particles: 100, seed: 7 },
+    };
+  }
+  if (id === 'sgr_triaxial') {
+    return {
+      ...base,
+      preset_id: 'sgr_triaxial',
+      potential: {
+        ...base.potential,
+        halo_qy: 0.95,
+        halo_qz: 0.85,
+      },
+      initial: { x_kpc: 17.5, y_kpc: 2.5, z_kpc: -6.5, vx_kms: 230.0, vy_kms: 35.0, vz_kms: 195.0 },
+      integrator: 'rk4',
+      t_total_gyr: 3.5,
+      n_steps: 1800,
+      stream: { enabled: true, progenitor_mass_msun: 5.0e7, n_particles: 160, seed: 2025 },
+    };
+  }
+  return null;
+}
+
+function parseUploadedGalpyInitial(
+  upload: UploadedDatasetInspection,
+  fallback: GalpyInitialPhaseSpace,
+): GalpyInitialPhaseSpace | null {
+  const row0 = upload.preview_rows?.[0];
+  if (!row0 || typeof row0 !== 'object') return null;
+  const norm = new Map<string, number>();
+  for (const [k, v] of Object.entries(row0)) {
+    const n = Number(v);
+    if (Number.isFinite(n)) norm.set(k.trim().toLowerCase(), n);
+  }
+  const pick = (names: string[]): number | undefined => {
+    for (const name of names) {
+      const val = norm.get(name);
+      if (val !== undefined) return val;
+    }
+    return undefined;
+  };
+  const x = pick(['x_kpc', 'x']);
+  const y = pick(['y_kpc', 'y']);
+  const r = pick(['r_kpc', 'r', 'r_gal']);
+  const z = pick(['z_kpc', 'z']) ?? fallback.z_kpc;
+  const vz = pick(['vz_kms', 'vz', 'v_z']) ?? fallback.vz_kms;
+  if (x !== undefined && y !== undefined) {
+    return {
+      x_kpc: x,
+      y_kpc: y,
+      z_kpc: z,
+      vx_kms: pick(['vx_kms', 'vx']) ?? fallback.vx_kms,
+      vy_kms: pick(['vy_kms', 'vy']) ?? fallback.vy_kms,
+      vz_kms: vz,
+    };
+  }
+  if (r !== undefined) {
+    const vr = pick(['vr_kms', 'vr', 'v_r']) ?? 0;
+    const vt = pick(['vt_kms', 'vt', 'v_t', 'vphi', 'v_phi']) ?? 220;
+    const phiRad = ((pick(['phi_deg', 'phi']) ?? 0) * Math.PI) / 180;
+    const c = Math.cos(phiRad);
+    const s = Math.sin(phiRad);
+    return {
+      x_kpc: r * c,
+      y_kpc: r * s,
+      z_kpc: z,
+      vx_kms: vr * c - vt * s,
+      vy_kms: vr * s + vt * c,
+      vz_kms: vz,
+    };
+  }
+  return null;
+}
+
 export function fmtFinite(n: number | null | undefined, digits = 2, fallback = '--'): string {
   if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
   return n < 0 ? `\u2212${Math.abs(n).toFixed(digits)}` : n.toFixed(digits);
@@ -251,8 +373,8 @@ function ensureStyles(): void {
 }
 .galpy-tk-backdrop.popout .galpy-tk-dialog {
   width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
+  height: var(--vh, 100vh);
+  max-height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }
@@ -300,6 +422,7 @@ function ensureStyles(): void {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 28px;
   padding: 6px 11px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
@@ -379,6 +502,7 @@ function ensureStyles(): void {
 .galpy-tk-input, .galpy-tk-select {
   width: 100%;
   box-sizing: border-box;
+  min-height: 28px;
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
@@ -391,6 +515,7 @@ function ensureStyles(): void {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 28px;
   font-size: 12px;
   color: var(--text-primary, #eef2f8);
   cursor: pointer;
@@ -408,6 +533,9 @@ function ensureStyles(): void {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 8px;
+}
+.galpy-kpi-skeleton {
+  grid-column: 1 / -1;
 }
 .galpy-tk-kpi {
   padding: 8px 10px;
@@ -432,6 +560,7 @@ function ensureStyles(): void {
   flex-wrap: wrap;
 }
 .galpy-tk-tab {
+  min-height: 28px;
   padding: 6px 12px;
   border-radius: 6px;
   border: 1px solid transparent;
@@ -546,7 +675,11 @@ export class GalpyToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.tab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -562,6 +695,7 @@ export class GalpyToolkitModal {
   private isPopout = false;
   private req: GalpyToolkitRequest = defaultGalpyRequest();
   private result: GalpyToolkitResponse | null = null;
+  private upstreamResult: UpstreamRunResponse | null = null;
   private bridgeStatus: GalpyBridgeStatus | null = null;
   private activeTab: GalpyTabId = 'orbit';
   private errorMessage: string | null = null;
@@ -583,6 +717,7 @@ export class GalpyToolkitModal {
 
   private previouslyFocused: HTMLElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
 
   constructor(opts: GalpyToolkitModalOptions = {}) {
     this.opts = opts;
@@ -593,7 +728,7 @@ export class GalpyToolkitModal {
     this.resizeObserver = observeElementResize(
       this.q('#galpy-stage') ?? this.backdrop,
       () => {
-        if (this.isOpen && this.result) this.redrawActiveCanvases();
+        if (this.isOpen && (this.result || this.upstreamResult?.result)) this.redrawActiveCanvases();
       },
     );
   }
@@ -604,13 +739,14 @@ export class GalpyToolkitModal {
 
   public open(opts?: { popout?: boolean }): void {
     ensureStyles();
+    const active = document.activeElement;
     this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      active instanceof HTMLElement && active !== document.body ? active : null;
     this.isPopout = Boolean(opts?.popout);
     this.backdrop.classList.toggle('popout', this.isPopout);
     this.backdrop.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.isOpen = true;
     document.addEventListener('keydown', this.onKeyDown);
     const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .galpy-tk-card') ?? this.backdrop;
@@ -620,21 +756,32 @@ export class GalpyToolkitModal {
     );
     (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
+    this._bindRovingTablists();
     void this.fetchBridgeStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runSimulation();
-      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
-    if (!this.isOpen) return;
+    if (!this.isOpen) {
+      this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+      return;
+    }
     this.abortPendingRequests();
+    this.setColdLoading(false);
     this.isOpen = false;
     this.backdrop.classList.remove('open');
     this.backdrop.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.onKeyDown);
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+    if (this.focusTrap) {
+      this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
+    } else if (
+      !opts?.silent &&
+      this.previouslyFocused &&
+      this.previouslyFocused !== document.body &&
+      document.contains(this.previouslyFocused)
+    ) {
       this.previouslyFocused.focus();
     }
     this.previouslyFocused = null;
@@ -649,6 +796,8 @@ export class GalpyToolkitModal {
     document.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.backdrop.remove();
   }
 
@@ -680,17 +829,18 @@ export class GalpyToolkitModal {
       <div class="galpy-tk-dialog" role="dialog" aria-modal="true" aria-labelledby="galpy-tk-title">
         <header class="galpy-tk-header">
           <div class="galpy-tk-title-wrap">
-            <h2 id="galpy-tk-title" class="galpy-tk-title">galpy / gala Galactic Dynamics Studio</h2>
+            <h2 id="galpy-tk-title" class="galpy-tk-title">galpy / gala Galactic Dynamics</h2>
             <p class="galpy-tk-sub">MWPotential2014 + Rotating Bar, Staeckel Actions (J_R, L_z, J_z), Fardal+15 Tidal Streams</p>
           </div>
           <div class="galpy-tk-actions">
-            <span id="galpy-tk-bridge-badge" class="galpy-tk-badge" aria-live="polite">Native Rust Engine</span>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-py" aria-label="Download run_galpy_gala.py">Export Python</button>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-bib" aria-label="Copy BibTeX citations">BibTeX</button>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-popout" aria-label="Pop out galpy / gala toolkit">Pop Out</button>
-            <button type="button" class="galpy-tk-btn" id="galpy-tk-close" aria-label="Close galpy / gala toolkit">Close</button>
+            <span id="galpy-tk-bridge-badge" class="galpy-tk-badge" aria-live="polite">Analytical Preview</span>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-py" data-cursor="pointer" aria-label="Download run_galpy_gala.py">Export Python</button>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-export-bib" data-cursor="pointer" aria-label="Copy BibTeX citations">BibTeX</button>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-popout" data-cursor="pointer" aria-label="Pop out galpy / gala toolkit">Pop Out</button>
+            <button type="button" class="galpy-tk-btn" id="galpy-tk-close" data-cursor="pointer" aria-label="Close galpy / gala toolkit">Close</button>
           </div>
         </header>
+        <div data-galpy-realtools-slot></div>
 
         <div class="galpy-tk-body">
           <aside class="galpy-tk-sidebar" aria-label="Galactic dynamics parameters">
@@ -698,7 +848,7 @@ export class GalpyToolkitModal {
               <h3 class="galpy-tk-group-title">Preset &amp; Integrator</h3>
               <div class="galpy-tk-field">
                 <label class="galpy-tk-label" for="galpy-preset">Orbit / Stream Preset</label>
-                <select id="galpy-preset" class="galpy-tk-select">
+                <select id="galpy-preset" class="galpy-tk-select" data-cursor="pointer">
                   <option value="gd1_stream">GD-1 Retrograde Halo Stream</option>
                   <option value="solar_circle">Solar Neighborhood Disk</option>
                   <option value="pal5_bar">Palomar 5 Barred Potential</option>
@@ -709,7 +859,7 @@ export class GalpyToolkitModal {
               <div class="galpy-tk-grid2">
                 <div class="galpy-tk-field">
                   <label class="galpy-tk-label" for="galpy-integrator">Integrator</label>
-                  <select id="galpy-integrator" class="galpy-tk-select">
+                  <select id="galpy-integrator" class="galpy-tk-select" data-cursor="pointer">
                     <option value="leapfrog">Leapfrog (Symplectic)</option>
                     <option value="rk4">RK4 (4th Order)</option>
                   </select>
@@ -745,8 +895,8 @@ export class GalpyToolkitModal {
                   <input id="galpy-halo-qz" class="galpy-tk-input" type="number" step="0.05" min="0.5" max="1.5" />
                 </div>
               </div>
-              <label class="galpy-tk-check" for="galpy-include-bar">
-                <input id="galpy-include-bar" type="checkbox" />
+              <label class="galpy-tk-check" for="galpy-include-bar" data-cursor="pointer">
+                <input id="galpy-include-bar" type="checkbox" data-cursor="pointer" />
                 <span>Include Rotating Galactic Bar (Long &amp; Murali 1992)</span>
               </label>
               <div class="galpy-tk-grid2">
@@ -793,8 +943,8 @@ export class GalpyToolkitModal {
 
             <div class="galpy-tk-group">
               <h3 class="galpy-tk-group-title">Mock Tidal Stream (Fardal+15)</h3>
-              <label class="galpy-tk-check" for="galpy-stream-enabled">
-                <input id="galpy-stream-enabled" type="checkbox" />
+              <label class="galpy-tk-check" for="galpy-stream-enabled" data-cursor="pointer">
+                <input id="galpy-stream-enabled" type="checkbox" data-cursor="pointer" />
                 <span>Generate Leading &amp; Trailing Spray</span>
               </label>
               <div class="galpy-tk-grid2">
@@ -809,7 +959,7 @@ export class GalpyToolkitModal {
               </div>
             </div>
 
-            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary">Integrate Orbit &amp; Actions</button>
+            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary" data-cursor="pointer">Integrate Orbit &amp; Actions</button>
           </aside>
 
           <section class="galpy-tk-main" aria-label="Orbit integration diagnostics and visualizations">
@@ -817,13 +967,13 @@ export class GalpyToolkitModal {
             <div id="galpy-kpis" class="galpy-tk-kpis" aria-label="Orbital and action-angle metrics"></div>
 
             <div class="galpy-tk-tabs" role="tablist" aria-label="Visualization views">
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="orbit" aria-selected="true">Orbit &amp; Stream</button>
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="rotcurve" aria-selected="false">Rotation Curve</button>
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="conservation" aria-selected="false">Jacobi &amp; Actions</button>
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
+              <button type="button" id="galpy-tab-orbit" class="galpy-tk-tab" role="tab" data-tab="orbit" data-cursor="pointer" aria-selected="true" aria-controls="galpy-stage" tabindex="0">Orbit &amp; Stream</button>
+              <button type="button" id="galpy-tab-rotcurve" class="galpy-tk-tab" role="tab" data-tab="rotcurve" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Rotation Curve</button>
+              <button type="button" id="galpy-tab-conservation" class="galpy-tk-tab" role="tab" data-tab="conservation" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Jacobi &amp; Actions</button>
+              <button type="button" id="galpy-tab-export" class="galpy-tk-tab" role="tab" data-tab="export" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Python &amp; BibTeX</button>
             </div>
 
-            <div id="galpy-stage" class="galpy-tk-stage" role="tabpanel"></div>
+            <div id="galpy-stage" class="galpy-tk-stage" role="tabpanel" aria-labelledby="galpy-tab-orbit" tabindex="0"></div>
 
             <div class="galpy-tk-status-line">
               <span id="galpy-status-text">Ready</span>
@@ -837,6 +987,128 @@ export class GalpyToolkitModal {
     document.body.appendChild(backdrop);
     this.backdrop = backdrop;
     this.syncInputsFromRequest();
+    this.syncTabState();
+    const rtSlot = this.q<HTMLElement>('[data-galpy-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'galpy',
+        envGroup: 'dyn',
+        upstreamLabel: 'galpy + gala',
+        acceptExtensions: ['.csv', '.tsv', '.txt', '.dat', '.ecsv', '.fits', '.fit', '.json'],
+        uploadHint: '6D Phase-Space CSV / FITS',
+        getParams: () => {
+          this.readInputsIntoRequest();
+          return {
+            preset_id: this.req.preset_id,
+            integrator: this.req.integrator,
+            t_max_gyr: this.req.t_total_gyr,
+            n_steps: this.req.n_steps,
+            include_bar: this.req.potential.include_bar,
+            bar_omega_kms_kpc: this.req.potential.bar_pattern_speed_kms_kpc,
+            potential: { ...this.req.potential },
+            stream: { ...this.req.stream },
+            ic: {
+              x_kpc: this.req.initial.x_kpc,
+              y_kpc: this.req.initial.y_kpc,
+              z_kpc: this.req.initial.z_kpc,
+              vx_kms: this.req.initial.vx_kms,
+              vy_kms: this.req.initial.vy_kms,
+              vz_kms: this.req.initial.vz_kms,
+            },
+          };
+        },
+        getScriptExport: () =>
+          this.result
+            ? { filename: 'run_galpy_gala.py', content: this.result.run_galpy_gala_py }
+            : null,
+        getJsonExport: (_prov, _upload, upstreamResult) => {
+          const activeUp =
+            upstreamResult?.engine_mode === 'upstream' && upstreamResult.result
+              ? upstreamResult.result
+              : null;
+          if (!this.result && !activeUp) return null;
+          return {
+            filename: `galpy_${this.req.preset_id}.json`,
+            data: activeUp ?? this.result,
+          };
+        },
+        getCsvExport: (_upload, upstreamResult) => {
+          const upSamples = upstreamResult?.engine_mode === 'upstream'
+            ? (upstreamResult.result?.orbit_samples as Array<Record<string, unknown>> | undefined)
+            : undefined;
+          if (Array.isArray(upSamples) && upSamples.length > 0) {
+            return {
+              filename: `galpy_upstream_orbit_${this.req.preset_id}.csv`,
+              headers: ['t_gyr', 'x_kpc', 'y_kpc', 'r_kpc', 'z_kpc'],
+              rows: upSamples.map((pt) => [
+                Number(pt.t_gyr ?? 0),
+                Number(pt.x_kpc ?? 0),
+                Number(pt.y_kpc ?? 0),
+                Number(pt.r_kpc ?? 0),
+                Number(pt.z_kpc ?? 0),
+              ]),
+            };
+          }
+          if (!this.result) return null;
+          return {
+            filename: `galpy_orbit_${this.req.preset_id}.csv`,
+            headers: [
+              't_gyr',
+              'x_kpc',
+              'y_kpc',
+              'z_kpc',
+              'r_cyl_kpc',
+              'vx_kms',
+              'vy_kms',
+              'vz_kms',
+              'energy_kms2',
+              'lz_kpc_kms',
+            ],
+            rows: this.result.orbit.map((pt) => [
+              pt.t_gyr,
+              pt.x_kpc,
+              pt.y_kpc,
+              pt.z_kpc,
+              pt.r_cyl_kpc,
+              pt.vx_kms,
+              pt.vy_kms,
+              pt.vz_kms,
+              pt.energy_kms2,
+              pt.lz_kpc_kms,
+            ]),
+          };
+        },
+        onUploadChanged: (upload) => {
+          this.upstreamResult = null;
+          if (!upload) {
+            void this.runSimulation();
+            return;
+          }
+          const parsed = parseUploadedGalpyInitial(upload, this.req.initial);
+          if (parsed) {
+            this.req.initial = parsed;
+            this.syncInputsFromRequest();
+            void this.runSimulation();
+          }
+        },
+        onUpstreamResult: (res) => {
+          this.applyUpstreamResult(res);
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = this.q('#galpy-tk-bridge-badge');
+          if (!badge) return;
+          if (mode === 'upstream') {
+            badge.className = 'galpy-tk-badge bridge-ready';
+            badge.textContent = label;
+          } else {
+            this.renderBridgeBadge();
+          }
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
+
     this.bindEvents();
   }
 
@@ -856,15 +1128,18 @@ export class GalpyToolkitModal {
     this.q('#galpy-tk-export-py')?.addEventListener('click', () => this.downloadPythonScript());
     this.q('#galpy-tk-export-bib')?.addEventListener('click', () => void this.copyBibtex());
     this.q('#galpy-run-btn')?.addEventListener('click', () => {
+      this.upstreamResult = null;
       this.readInputsIntoRequest();
       void this.runSimulation();
     });
 
     this.q<HTMLSelectElement>('#galpy-preset')?.addEventListener('change', (e) => {
       const id = (e.target as HTMLSelectElement).value;
-      const preset = this.result?.presets.find((p) => p.id === id);
-      if (preset) {
-        this.req = structuredClone(preset.request);
+      this.upstreamResult = null;
+      const presetReq =
+        this.result?.presets.find((p) => p.id === id)?.request ?? localGalpyPresetRequest(id);
+      if (presetReq) {
+        this.req = structuredClone(presetReq);
         this.syncInputsFromRequest();
         void this.runSimulation();
       } else {
@@ -878,12 +1153,38 @@ export class GalpyToolkitModal {
         const tab = btn.dataset.tab as GalpyTabId | undefined;
         if (!tab) return;
         this.activeTab = tab;
-        this.backdrop?.querySelectorAll<HTMLButtonElement>('.galpy-tk-tab').forEach((b) => {
-          b.setAttribute('aria-selected', String(b.dataset.tab === tab));
-        });
+        this.syncTabState();
         this.renderStage();
       });
     });
+  }
+
+  private syncTabState(): void {
+    const tabs = Array.from(
+      this.backdrop?.querySelectorAll<HTMLButtonElement>('.galpy-tk-tab') ?? [],
+    );
+    syncRovingTablistState(tabs, (b) => b.dataset.tab === this.activeTab);
+    const stage = this.q<HTMLDivElement>('#galpy-stage');
+    if (stage) {
+      stage.setAttribute('aria-labelledby', `galpy-tab-${this.activeTab}`);
+    }
+  }
+
+  private applyUpstreamResult(res: UpstreamRunResponse): void {
+    if (res.engine_mode !== 'upstream' || !res.result) {
+      this.upstreamResult = null;
+      return;
+    }
+    this.upstreamResult = res;
+    const up = res.result as Record<string, unknown>;
+    const potName = typeof up.potential === 'string' ? up.potential : 'galpy';
+    const engineName = typeof up.engine === 'string' ? up.engine : 'galpy';
+    this.errorMessage = null;
+    this.setColdLoading(false);
+    this.renderError();
+    this.renderKpis();
+    this.renderStage();
+    this.updateStatusLine(`Upstream ${engineName} (${potName})`);
   }
 
   private syncInputsFromRequest(): void {
@@ -974,17 +1275,50 @@ export class GalpyToolkitModal {
 
   private renderBridgeBadge(): void {
     const badge = this.q<HTMLSpanElement>('#galpy-tk-bridge-badge');
-    if (!badge || !this.bridgeStatus) return;
+    if (!badge) return;
+    if (this.realToolsBar?.getEngineMode() === 'upstream') {
+      return;
+    }
     const s = this.bridgeStatus;
-    if (s.external_bridge_ready) {
+    if (s?.external_bridge_ready) {
       const parts: string[] = [];
       if (s.galpy_available) parts.push(`galpy ${s.galpy_version ?? ''}`.trim());
       if (s.gala_available) parts.push(`gala ${s.gala_version ?? ''}`.trim());
       badge.className = 'galpy-tk-badge bridge-ready';
       setDetectedOnlyBadge(badge, parts.join(', '));
+      badge.textContent = `Analytical Preview (${parts.join(', ')} detected)`;
     } else {
       badge.className = 'galpy-tk-badge';
-      badge.textContent = 'Native Rust Engine (Script Bridge)';
+      badge.textContent = 'Analytical Preview';
+    }
+  }
+
+  private setColdLoading(active: boolean): void {
+    const kpis = this.q<HTMLDivElement>('#galpy-kpis');
+    if (kpis) {
+      if (active) {
+        kpis.innerHTML = renderSkeletonCardStack({
+          label: 'Computing galpy orbital and action-angle metrics',
+          className: 'galpy-kpi-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [84, 68], compact: true }],
+        });
+      } else if (kpis.innerHTML.includes('cgs-skeleton-stack')) {
+        kpis.innerHTML = '';
+      }
+    }
+    const stage = this.q<HTMLDivElement>('#galpy-stage');
+    if (stage) {
+      if (active) {
+        stage.innerHTML = renderSkeletonCardStack({
+          label: 'Integrating 3D galactic orbit and tidal stream',
+          cards: [
+            { titleWidth: 42, lineWidths: [92, 84, 76] },
+            { titleWidth: 36, lineWidths: [72, 60], compact: true },
+          ],
+        });
+      } else if (stage.innerHTML.includes('cgs-skeleton-stack')) {
+        stage.innerHTML = '';
+      }
     }
   }
 
@@ -998,6 +1332,9 @@ export class GalpyToolkitModal {
     const runBtn = this.q<HTMLButtonElement>('#galpy-run-btn');
     if (runBtn) runBtn.disabled = true;
     this.updateStatusLine('Integrating 3D orbit and Staeckel actions...');
+    if (!this.result && !this.upstreamResult?.result) {
+      this.setColdLoading(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/galpy-gala/run`, {
@@ -1009,12 +1346,14 @@ export class GalpyToolkitModal {
       const data = await resp.json();
       if (gen !== this.runRequestGen || !this.isOpen) return;
       if (!resp.ok) {
+        this.setColdLoading(false);
         this.errorMessage = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
         this.renderError();
         this.updateStatusLine('Integration failed');
         return;
       }
       this.result = data as GalpyToolkitResponse;
+      this.setColdLoading(false);
       this.renderError();
       this.renderKpis();
       this.renderStage();
@@ -1025,6 +1364,7 @@ export class GalpyToolkitModal {
     } catch (err) {
       if (gen !== this.runRequestGen || !this.isOpen) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      this.setColdLoading(false);
       this.errorMessage = err instanceof Error ? err.message : 'Network error';
       this.renderError();
       this.updateStatusLine('Request failed');
@@ -1057,7 +1397,35 @@ export class GalpyToolkitModal {
 
   private renderKpis(): void {
     const container = this.q<HTMLDivElement>('#galpy-kpis');
-    if (!container || !this.result) return;
+    if (!container) return;
+    const up =
+      this.upstreamResult?.engine_mode === 'upstream' && this.upstreamResult.result
+        ? (this.upstreamResult.result as Record<string, unknown>)
+        : null;
+    if (up) {
+      const num = (k: string): number | null => {
+        const v = Number(up[k]);
+        return Number.isFinite(v) ? v : null;
+      };
+      const items: Array<[string, string]> = [
+        ['Engine', typeof up.engine === 'string' ? up.engine : 'galpy'],
+        ['L_z (kpc km s⁻¹)', fmtFinite(num('lz_kpc_kms'), 1)],
+        ['Energy E (km² s⁻²)', fmtFinite(num('energy_kms2'), 1)],
+        ['r_peri / r_apo (kpc)', `${fmtFinite(num('r_peri_kpc'), 2)} / ${fmtFinite(num('r_apo_kpc'), 2)}`],
+        ['Eccentricity e', fmtFinite(num('eccentricity'), 3)],
+        ['z_max (kpc)', fmtFinite(num('z_max_kpc'), 2)],
+        ['v_c(R₀)', `${fmtFinite(num('vcirc_at_r0_kms'), 1)} km s⁻¹`],
+        ['Input Source', typeof up.input_source === 'string' ? up.input_source : 'parameters'],
+      ];
+      container.innerHTML = items
+        .map(
+          ([label, val]) =>
+            `<div class="galpy-tk-kpi"><span class="galpy-tk-kpi-label">${escapeHtml(label)}</span><span class="galpy-tk-kpi-val">${escapeHtml(val)}</span></div>`,
+        )
+        .join('');
+      return;
+    }
+    if (!this.result) return;
     const a = this.result.actions;
     const items: Array<[string, string]> = [
       ['J_R (kpc km s⁻¹)', fmtFinite(a.j_r_kpc_kms, 1)],
@@ -1077,39 +1445,60 @@ export class GalpyToolkitModal {
       .join('');
   }
 
+  private getActiveOrbitPoints(): Array<{ x_kpc: number; y_kpc: number; r_cyl_kpc: number; z_kpc: number }> {
+    const upSamples =
+      this.upstreamResult?.engine_mode === 'upstream'
+        ? (this.upstreamResult.result?.orbit_samples as Array<Record<string, unknown>> | undefined)
+        : undefined;
+    if (Array.isArray(upSamples) && upSamples.length > 0) {
+      return upSamples.map((pt) => ({
+        x_kpc: Number(pt.x_kpc ?? 0),
+        y_kpc: Number(pt.y_kpc ?? 0),
+        r_cyl_kpc: Number(pt.r_kpc ?? Math.hypot(Number(pt.x_kpc ?? 0), Number(pt.y_kpc ?? 0))),
+        z_kpc: Number(pt.z_kpc ?? 0),
+      }));
+    }
+    return this.result?.orbit ?? [];
+  }
+
   private renderStage(): void {
     const stage = this.q<HTMLDivElement>('#galpy-stage');
-    if (!stage || !this.result) return;
+    if (!stage) return;
+    const hasUpstream =
+      this.upstreamResult?.engine_mode === 'upstream' && Boolean(this.upstreamResult.result);
+    if (!this.result && !hasUpstream) return;
 
     if (this.activeTab === 'orbit') {
       stage.innerHTML = `
         <div class="galpy-tk-canvas-row">
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Galactic Plane (X, Y)</span><span>kpc</span></div>
-            <canvas id="galpy-canvas-xy" class="galpy-tk-canvas" width="480" height="300"></canvas>
+            <canvas role="img" id="galpy-canvas-xy" class="galpy-tk-canvas" data-cursor="crosshair" width="480" height="300" aria-label="Galpy galpy diagnostic xy plot"></canvas>
           </div>
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Meridional Plane (R, z)</span><span>kpc</span></div>
-            <canvas id="galpy-canvas-rz" class="galpy-tk-canvas" width="480" height="300"></canvas>
+            <canvas role="img" id="galpy-canvas-rz" class="galpy-tk-canvas" data-cursor="crosshair" width="480" height="300" aria-label="Galpy galpy diagnostic rz plot"></canvas>
           </div>
         </div>
       `;
       this.drawOrbitXY();
       this.drawOrbitRZ();
     } else if (this.activeTab === 'rotcurve') {
+      if (!this.result) return;
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Circular Velocity Decomposition v_c(R)</span><span>km s⁻¹ vs kpc</span></div>
-          <canvas id="galpy-canvas-vc" class="galpy-tk-canvas" width="900" height="310"></canvas>
+          <canvas role="img" id="galpy-canvas-vc" class="galpy-tk-canvas" data-cursor="crosshair" width="900" height="310" aria-label="Galpy galpy diagnostic vc plot"></canvas>
         </div>
       `;
       this.drawRotationCurve();
     } else if (this.activeTab === 'conservation') {
+      if (!this.result) return;
       const a = this.result.actions;
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Jacobi Integral Conservation ΔE_J / |E_J,0|</span><span>${escapeHtml(this.result.integrator.toUpperCase())}</span></div>
-          <canvas id="galpy-canvas-ej" class="galpy-tk-canvas" width="900" height="240"></canvas>
+          <canvas role="img" id="galpy-canvas-ej" class="galpy-tk-canvas" data-cursor="crosshair" width="900" height="240" aria-label="Jacobi Integral Conservation ΔE_J / |E_J,0| plot"></canvas>
         </div>
         <div class="galpy-tk-kpis">
           <div class="galpy-tk-kpi"><span class="galpy-tk-kpi-label">Ω_R (Gyr⁻¹)</span><span class="galpy-tk-kpi-val">${escapeHtml(fmtFinite(a.omega_r_gyr_inv, 2))}</span></div>
@@ -1122,21 +1511,22 @@ export class GalpyToolkitModal {
       `;
       this.drawConservation();
     } else {
+      if (!this.result) return;
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>run_galpy_gala.py (Reproducible External Script)</span><span>gala + galpy</span></div>
-          <pre class="galpy-tk-code">${escapeHtml(this.result.run_galpy_gala_py)}</pre>
+          <pre class="galpy-tk-code" tabindex="0">${escapeHtml(this.result.run_galpy_gala_py)}</pre>
         </div>
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>BibTeX Citations</span><span>Bovy 2015, Price-Whelan 2017</span></div>
-          <pre class="galpy-tk-code">${escapeHtml(this.result.bibtex)}</pre>
+          <pre class="galpy-tk-code" tabindex="0">${escapeHtml(this.result.bibtex)}</pre>
         </div>
       `;
     }
   }
 
   private redrawActiveCanvases(): void {
-    if (!this.result) return;
+    if (!this.result && !this.upstreamResult?.result) return;
     if (this.activeTab === 'orbit') {
       this.drawOrbitXY();
       this.drawOrbitRZ();
@@ -1149,28 +1539,28 @@ export class GalpyToolkitModal {
 
   private drawOrbitXY(): void {
     const canvas = this.q<HTMLCanvasElement>('#galpy-canvas-xy');
-    if (!canvas || !this.result) return;
+    const orbit = this.getActiveOrbitPoints();
+    if (!canvas || orbit.length === 0) return;
     const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
     if (!setup) return;
     const { ctx, w, h } = setup;
     ctx.fillStyle = '#090d14';
     ctx.fillRect(0, 0, w, h);
 
-    const orbit = this.result.orbit;
-    const stream = this.result.stream_particles;
+    const stream = this.upstreamResult?.engine_mode === 'upstream' ? [] : (this.result?.stream_particles ?? []);
     let lim = 10.0;
     for (const p of orbit) lim = Math.max(lim, Math.abs(p.x_kpc), Math.abs(p.y_kpc));
     for (const s of stream) lim = Math.max(lim, Math.abs(s.x_kpc), Math.abs(s.y_kpc));
     lim *= 1.15;
 
-    const pad = 34;
+    const pad = 40;
     const scale = Math.min(w - 2 * pad, h - 2 * pad) / (2 * lim);
     const cx = w / 2;
     const cy = h / 2;
     const sx = (x: number) => cx + x * scale;
     const sy = (y: number) => cy - y * scale;
 
-    // Crosshairs & Galactic center
+    // Crosshairs, border frame & numeric axis ticks
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -1179,6 +1569,28 @@ export class GalpyToolkitModal {
     ctx.moveTo(cx, pad);
     ctx.lineTo(cx, h - pad);
     ctx.stroke();
+
+    const tickLim = Math.round(lim * 0.5);
+    const xTicks = [-tickLim, 0, tickLim];
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `10px ${UI_MONO}`;
+    for (const tv of xTicks) {
+      const tx = sx(tv);
+      ctx.beginPath();
+      ctx.moveTo(tx, h - pad);
+      ctx.lineTo(tx, h - pad + 4);
+      ctx.stroke();
+      ctx.fillText(`${tv}`, tx - 10, h - pad + 15);
+      const ty = sy(tv);
+      ctx.beginPath();
+      ctx.moveTo(pad - 4, ty);
+      ctx.lineTo(pad, ty);
+      ctx.stroke();
+      ctx.fillText(`${tv}`, 4, ty + 3);
+    }
+    ctx.fillText('X (kpc)', w - 58, h - 6);
+    ctx.fillText('Y (kpc)', 6, pad - 6);
 
     // Optional bar footprint
     if (this.req.potential.include_bar) {
@@ -1248,15 +1660,15 @@ export class GalpyToolkitModal {
 
   private drawOrbitRZ(): void {
     const canvas = this.q<HTMLCanvasElement>('#galpy-canvas-rz');
-    if (!canvas || !this.result) return;
+    const orbit = this.getActiveOrbitPoints();
+    if (!canvas || orbit.length === 0) return;
     const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
     if (!setup) return;
     const { ctx, w, h } = setup;
     ctx.fillStyle = '#090d14';
     ctx.fillRect(0, 0, w, h);
 
-    const orbit = this.result.orbit;
-    const stream = this.result.stream_particles;
+    const stream = this.upstreamResult?.engine_mode === 'upstream' ? [] : (this.result?.stream_particles ?? []);
     let rMax = 10.0;
     let zMax = 3.0;
     for (const p of orbit) {
@@ -1270,10 +1682,10 @@ export class GalpyToolkitModal {
     rMax *= 1.12;
     zMax *= 1.2;
 
-    const padL = 44;
+    const padL = 48;
     const padR = 16;
-    const padT = 24;
-    const padB = 28;
+    const padT = 26;
+    const padB = 34;
     const plotW = w - padL - padR;
     const plotH = h - padT - padB;
     const sx = (r: number) => padL + (r / rMax) * plotW;
@@ -1286,7 +1698,31 @@ export class GalpyToolkitModal {
     ctx.lineTo(w - padR, padT + plotH * 0.5);
     ctx.moveTo(padL, padT);
     ctx.lineTo(padL, h - padB);
+    ctx.lineTo(w - padR, h - padB);
     ctx.stroke();
+
+    // Numeric axis ticks & axis labels
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `10px ${UI_MONO}`;
+    for (const rTick of [0, rMax * 0.5, rMax]) {
+      const tx = sx(rTick);
+      ctx.beginPath();
+      ctx.moveTo(tx, h - padB);
+      ctx.lineTo(tx, h - padB + 4);
+      ctx.stroke();
+      ctx.fillText(rTick.toFixed(1), Math.max(padL - 4, Math.min(w - padR - 24, tx - 10)), h - padB + 15);
+    }
+    for (const zTick of [-zMax, 0, zMax]) {
+      const ty = sy(zTick);
+      ctx.beginPath();
+      ctx.moveTo(padL - 4, ty);
+      ctx.lineTo(padL, ty);
+      ctx.stroke();
+      ctx.fillText(zTick.toFixed(1), 4, ty + 3);
+    }
+    ctx.fillText('R (kpc)', w - 58, h - 4);
+    ctx.fillText('z (kpc)', 4, padT - 6);
 
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
     ctx.lineWidth = 1.4;

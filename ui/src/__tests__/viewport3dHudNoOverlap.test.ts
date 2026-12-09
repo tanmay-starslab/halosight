@@ -181,17 +181,29 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
     );
   });
 
-  test('Fix 2: Studio 3D viewport overlays have mutually exclusive zones and ZERO overlap at 1280x720 and 900x600', () => {
+  const pageCssSrc = readFileSync(resolve(REPO_ROOT, 'portals/cgm/css/page.css'), 'utf8');
+
+  test('Fix 2: Studio 3D viewport overlays have mutually exclusive zones and ZERO overlap at 1440x900, 1280x720, and 900x600', () => {
     const scaleRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-scale');
     const msgRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-msg');
     const legRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-leg');
     const leftRailRule = extractCssRule(unified3dSrc, '.v3d-left-rail');
     const superresRule = extractCssRule(unified3dSrc, '#v3d-superres-badge');
+    const pvRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-pv');
+    const pvShiftedRule = extractCssRule(unified3dSrc, '#v3d-stage:has(#v3d-compare-badge:not([hidden])) .v3d-pv');
+    const compareBadgeRule = extractCssRule(unified3dSrc, '#v3d-compare-badge');
+    const fsbRule = extractCssRule(viewer3dSrc, '.v3d-fsb');
+    const svbRightRule = extractCssRule(viewer3dSrc, '.v3d-svb');
+    const orbBaseRule = extractCssRule(pageCssSrc, '.v3d-orb');
+    const svbRule: ParsedRule = { ...fsbRule, ...svbRightRule };
+    const orbRule: ParsedRule = { ...orbBaseRule, right: '78px' };
 
     const laneRule = extractCssRule(viewportSrc, '.cgs-hud-status-lane');
     const lodHudRule = extractCssRule(viewportSrc, '.cgs-lod-hud');
     const loadingChipRule = extractCssRule(viewportSrc, '.v3d-loading-chip');
     const camPresetRule = extractCssRule(viewportSrc, '.cgs-cam-preset-pill');
+    const rsRootRule = extractCssRule(viewportSrc, '.cgs-rs-root');
+    const rsToggleRule = extractCssRule(viewportSrc, '.cgs-rs-toggle');
     const hfCardRule = extractCssRule(handsFreeCardCssSrc, '.cgs-hf-card');
 
     // Bottom-left is strictly Scale Bar ONLY
@@ -209,6 +221,7 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
     assert.equal(loadingChipRule.bottom, undefined, '.v3d-loading-chip must never pin to bottom-left');
 
     for (const [vw, vh] of [
+      [1440, 900],
       [1280, 720],
       [900, 600],
     ] as const) {
@@ -232,6 +245,19 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
         right: (vw + chipW) / 2,
         bottom: lodRect.bottom + laneGap! + chipH,
       };
+      const rsTop = parsePx(rsRootRule.top) ?? 48;
+      const rsRight = parsePx(rsRootRule.right) ?? 12;
+      const rsToggleH = parsePx(rsToggleRule.height) ?? 32;
+      const rsRootRect: Rect = {
+        name: '.cgs-rs-root',
+        left: vw - rsRight - 138,
+        top: rsTop,
+        right: vw - rsRight,
+        bottom: rsTop + rsToggleH,
+      };
+      const hfRect = computeRect('.cgs-hf-card', hfCardRule, vw, vh, 268, 160);
+      const pvShiftedRect = computeRect('#v3d-stage .v3d-pv (shifted)', { ...pvRule, ...pvShiftedRule }, vw, vh, 92, 28);
+      const compareBadgeRect = computeRect('#v3d-compare-badge', compareBadgeRule, vw, vh, 180, 26);
 
       const rects: Rect[] = [
         computeRect('#v3d-stage .v3d-scale', scaleRule, vw, vh, 96, 30),
@@ -240,12 +266,25 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
         computeRect('.cgs-cam-preset-pill', camPresetRule, vw, vh, 44, 131),
         lodRect,
         loadingRect,
-        computeRect('.cgs-hf-card', hfCardRule, vw, vh, 268, 160),
+        rsRootRect,
+        computeRect('.v3d-orb', orbRule, vw, vh, 80, 28),
+        computeRect('.v3d-svb', svbRule, vw, vh, 28, 28),
+        computeRect('.v3d-fsb', fsbRule, vw, vh, 28, 28),
+        compareBadgeRect,
+        pvShiftedRect,
+        hfRect,
         computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 108),
         computeRect('#v3d-superres-badge', superresRule, vw, vh, 190, 26),
       ];
 
       assertZeroPairwiseOverlap(rects, `Studio ${vw}x${vh}`);
+      // Also verify unshifted .v3d-pv (when compare badge is hidden) does not overlap .cgs-hf-card
+      const pvUnshiftedRect = computeRect('#v3d-stage .v3d-pv', pvRule, vw, vh, 92, 28);
+      assert.equal(
+        rectsOverlap(hfRect, pvUnshiftedRect),
+        false,
+        `[Studio ${vw}x${vh}] .cgs-hf-card must not overlap unshifted .v3d-pv`,
+      );
     }
   });
 

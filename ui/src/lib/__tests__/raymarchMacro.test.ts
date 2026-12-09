@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 // @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG, macroMax, packMacro } from '../../../../portals/cgm/js/raymarch.js';
+import { FRAG, macroMax, packMacro } from '../../../../portals/shared/js/raymarch.js';
 
 const B = 8;
 

@@ -7,7 +7,6 @@ HDF5 grid (HDF5 without PartType0). Set YT_SAMPLE_DIR to a directory holding the
 Run: python3 -m pytest -q scripts/tests/test_yt_formats_bridge.py
 """
 
-import io
 import os
 import struct
 import subprocess
@@ -17,7 +16,9 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hdf5_mmap_bridge as bridge  # noqa: E402
+import yt_formats_fixture as fx  # noqa: E402
 
 BRIDGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hdf5_mmap_bridge.py")
 
@@ -240,6 +241,112 @@ class YtFormatsTest(unittest.TestCase):
                                 "particle_position_z": np.ones(4), "particle_mass": np.ones(4)})
         with fake_load(dm), self.assertRaisesRegex(ValueError, "no SPH gas particles"):
             bridge.load_amr_via_yt("x")
+
+    def test_astrophysical_flash_hdf5(self):
+        path = fx.write_flash_astro(os.path.join(self.tmp.name, "flash"))
+        self.assertEqual(bridge._find_yt_output(path), path)
+        rc, out, err = _run_bridge(path)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("(flash_hdf5)", err)
+        code_type, arr = _cgs1_arrays(out)
+        self.assertEqual(code_type, bridge.YT_GENERIC_CODE_TYPE)
+        self.assertEqual(len(arr["x_kpc"]), 8**3)
+        np.testing.assert_allclose(arr["temp_k"], 2.5e5, rtol=1e-5)
+        np.testing.assert_allclose(arr["vx_kms"], 40.0, rtol=1e-5)
+        ds = yt.load(path)
+        m_yt = ds.all_data()["gas", "mass"].to("Msun").d.sum()
+        np.testing.assert_allclose(arr["mass_msun"].astype(np.float64).sum(), m_yt, rtol=1e-4)
+
+    def test_amrex_plotfile_directory(self):
+        plt = fx.write_amrex_plotfile(os.path.join(self.tmp.name, "amrex"))
+        self.assertEqual(bridge._find_yt_output(plt), plt)
+        rc, out, err = _run_bridge(plt)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("(boxlib_native)", err)
+        code_type, arr = _cgs1_arrays(out)
+        self.assertEqual(code_type, bridge.YT_GENERIC_CODE_TYPE)
+        self.assertEqual(len(arr["x_kpc"]), 8**3)
+        np.testing.assert_allclose(arr["temp_k"], 2.0e5, rtol=1e-5)
+        np.testing.assert_allclose(arr["vx_kms"], 30.0, rtol=1e-5)
+        ds = yt.load(plt)
+        m_yt = ds.all_data()["gas", "mass"].to("Msun").d.sum()
+        np.testing.assert_allclose(arr["mass_msun"].astype(np.float64).sum(), m_yt, rtol=1e-4)
+
+    def test_cholla_hdf5(self):
+        path = fx.write_cholla_hdf5(os.path.join(self.tmp.name, "cholla"))
+        self.assertEqual(bridge._find_yt_output(path), path)
+        rc, out, err = _run_bridge(path)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("(cholla)", err)
+        code_type, arr = _cgs1_arrays(out)
+        self.assertEqual(code_type, bridge.YT_GENERIC_CODE_TYPE)
+        self.assertEqual(len(arr["x_kpc"]), 8**3)
+        ds = yt.load(path)
+        vx_yt = ds.all_data()["gas", "velocity_x"].to("km/s").d
+        np.testing.assert_allclose(arr["vx_kms"], vx_yt, rtol=1e-4)
+        m_yt = ds.all_data()["gas", "mass"].to("Msun").d.sum()
+        np.testing.assert_allclose(arr["mass_msun"].astype(np.float64).sum(), m_yt, rtol=1e-4)
+
+    def test_multifile_gadget_binary_shard_and_dir(self):
+        gdir = os.path.join(self.tmp.name, "gadget_multi")
+        shard0 = fx.write_gadget_multi(gdir)
+        for target in (shard0, gdir):
+            with self.subTest(target=os.path.basename(target)):
+                self.assertEqual(bridge._find_yt_output(target), target)
+                rc, out, err = _run_bridge(target)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("(gadget_binary)", err)
+                code_type, arr = _cgs1_arrays(out)
+                self.assertEqual(code_type, bridge.YT_GENERIC_CODE_TYPE)
+                self.assertEqual(len(arr["x_kpc"]), 1000)
+                np.testing.assert_allclose(arr["vx_kms"], 35.0, rtol=1e-4)
+                ds = yt.load(shard0)
+                m_yt = ds.all_data()["Gas", "particle_mass"].to("Msun").d.sum()
+                np.testing.assert_allclose(arr["mass_msun"].astype(np.float64).sum(), m_yt, rtol=1e-4)
+
+    def test_native_h_p0_number_density_populates_x_hi(self):
+        path = fx.write_ytdata_with_hi(os.path.join(self.tmp.name, "hi"), x_hi=0.25)
+        rc, out, err = _run_bridge(path)
+        self.assertEqual(rc, 0, err)
+        _, arr = _cgs1_arrays(out)
+        np.testing.assert_allclose(arr["x_hi"], 0.25, rtol=1e-5)
+
+    def test_offline_tipsy_binary_loads_via_yt(self):
+        path = fx.write_tipsy_binary(os.path.join(self.tmp.name, "tipsy"), box_kpc=80.0)
+        rc, out, err = _run_bridge(path)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("(tipsy)", err)
+        code_type, arr = _cgs1_arrays(out)
+        self.assertEqual(code_type, bridge.YT_GENERIC_CODE_TYPE)
+        self.assertEqual(len(arr["x_kpc"]), 1000)
+        np.testing.assert_allclose(arr["vx_kms"], 25.0, rtol=1e-4)
+
+    def test_inspect_path_yt_backed_formats_accurate_and_no_fabricated_boxsize(self):
+        flash_path = fx.write_flash_astro(os.path.join(self.tmp.name, "ins_flash"), box_kpc=80.0)
+        amrex_path = fx.write_amrex_plotfile(os.path.join(self.tmp.name, "ins_amrex"), box_kpc=80.0)
+        cholla_path = fx.write_cholla_hdf5(os.path.join(self.tmp.name, "ins_cholla"), box_kpc=80.0)
+        ytdata_path = fx.write_ytdata_with_hi(os.path.join(self.tmp.name, "ins_ytdata"), box_kpc=80.0)
+        gadget_path = fx.write_gadget_multi(os.path.join(self.tmp.name, "ins_gadget"), box_kpc=80.0)
+        tipsy_path = fx.write_tipsy_binary(os.path.join(self.tmp.name, "ins_tipsy"), box_kpc=80.0)
+
+        cases = [
+            (flash_path, "FLASH", 8**3, "dens"),
+            (amrex_path, "AMReX/BoxLib", 8**3, "density"),
+            (cholla_path, "Cholla", 8**3, "density"),
+            (ytdata_path, "ytdata", 8**3, "density"),
+            (gadget_path, "Gadget-binary", 1000, None),
+            (tipsy_path, "tipsy", None, None),
+        ]
+        for p, expected_code, expected_gas, expected_field in cases:
+            with self.subTest(code=expected_code):
+                info = bridge.inspect_path(p)
+                self.assertEqual(info["sim_code"], expected_code)
+                self.assertAlmostEqual(info["box_size_kpc"], 80.0, places=3)
+                self.assertNotAlmostEqual(info["box_size_kpc"], 1000.0, places=1)
+                if expected_gas is not None:
+                    self.assertEqual(info["gas_count"], expected_gas)
+                if expected_field is not None:
+                    self.assertIn(expected_field, info["gas_fields"])
 
 
 SAMPLES = {

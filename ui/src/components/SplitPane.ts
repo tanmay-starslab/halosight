@@ -1,7 +1,13 @@
 import { store } from '../state/store';
 import { resolveEffectiveSplitLayout, workspaceRouter } from '../state/workspaceRouter';
 import type { StudioState } from '../types';
+import { createRafScheduler } from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
+import {
+  lockGlobalCursor,
+  resolveSplitterCursor,
+  setElementCursor,
+} from '../lib/cursorState';
 
 export const SPLIT_RATIO_STORAGE_KEY = 'cgs_split_ratio_v1';
 export const MIN_SPLIT_RATIO = 0.22;
@@ -90,6 +96,7 @@ export class SplitPane {
     this.divider.className = 'split-divider';
     this.divider.setAttribute('role', 'separator');
     this.divider.setAttribute('aria-orientation', 'vertical');
+    setElementCursor(this.divider, resolveSplitterCursor('vertical'));
     this.divider.setAttribute('aria-label', 'Resize 3D viewport and spectra panes');
     this.divider.setAttribute('aria-valuemin', String(Math.round(MIN_SPLIT_RATIO * 100)));
     this.divider.setAttribute('aria-valuemax', String(Math.round(MAX_SPLIT_RATIO * 100)));
@@ -132,6 +139,10 @@ export class SplitPane {
 
   private syncDividerOrientation(): void {
     this.divider.setAttribute('aria-orientation', this.isVerticalStack() ? 'horizontal' : 'vertical');
+    setElementCursor(
+      this.divider,
+      resolveSplitterCursor(this.isVerticalStack() ? 'horizontal' : 'vertical'),
+    );
   }
 
   private clearResizeTimer(): void {
@@ -186,37 +197,54 @@ export class SplitPane {
 
   private bindDrag(): void {
     let dragging = false;
+    let dragRect: DOMRect | null = null;
+    let dragVertical = false;
+
+    const dragFrameScheduler = createRafScheduler(() => {
+      if (!dragging) return;
+      const cur = store.get();
+      const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
+      this.applySizes(effectiveMode, cur.swapPanes);
+      this.onResizeCb?.();
+    });
 
     const onMove = (e: PointerEvent) => {
       if (!dragging) return;
-      const rect = this.el.getBoundingClientRect();
       const cur = store.get();
-      if (this.isVerticalStack()) {
+      const rect = dragRect ?? this.el.getBoundingClientRect();
+      if (dragVertical) {
         if (rect.height <= 0) return;
         this.ratio = computeSplitDragRatio(e.clientY, rect.top, rect.height, cur.swapPanes);
       } else {
         if (rect.width <= 0) return;
         this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
       }
-      const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
-      this.applySizes(effectiveMode, cur.swapPanes);
-      this.onResizeCb?.();
+      dragFrameScheduler.schedule();
     };
 
     const detachDrag = () => {
+      dragFrameScheduler.cancel();
       dragging = false;
+      dragRect = null;
       this.el.classList.remove('is-dragging');
       this.divider.classList.remove('dragging');
+      lockGlobalCursor(null);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
     };
 
     const onUp = () => {
       if (!dragging) return;
+      const hadPendingFrame = dragFrameScheduler.isPending();
+      dragFrameScheduler.flush();
+      if (!dragging) return;
       detachDrag();
       persistSplitRatio(this.ratio);
-      this.onResizeCb?.();
+      if (!hadPendingFrame) {
+        this.onResizeCb?.();
+      }
     };
 
     this.abortActiveDrag = () => {
@@ -226,12 +254,18 @@ export class SplitPane {
     this.divider.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       if (dragging) detachDrag();
+      dragRect = this.el.getBoundingClientRect();
+      dragVertical = this.isVerticalStack();
       dragging = true;
       this.el.classList.add('is-dragging');
       this.divider.classList.add('dragging');
+      const dragCursor = resolveSplitterCursor(dragVertical ? 'horizontal' : 'vertical');
+      setElementCursor(this.divider, dragCursor);
+      lockGlobalCursor(dragCursor);
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
+      window.addEventListener('blur', onUp);
     });
 
     this.divider.addEventListener('dblclick', () => {
