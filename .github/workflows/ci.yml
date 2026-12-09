@@ -12,8 +12,10 @@ on:
 permissions:
   contents: read
 
+# A newer PR push supersedes the older PR run. Every main push, nightly and release run gets its own
+# group: a shared group keeps one pending run, so each merge cancelled the previous main run.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -226,7 +228,8 @@ jobs:
   python:
     name: Python Bridge & Client Tests
     needs: [changes]
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.rust == 'true'
+    # scripts/tests also audits ui/, portals/, docs-site/ and src-tauri/, so those changes must run it.
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.ui == 'true' || needs.changes.outputs.tauri == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -698,28 +701,13 @@ jobs:
       - security-audit
     runs-on: ubuntu-latest
     steps:
-      - name: Verify all non-skipped CI jobs succeeded
+      - name: Checkout gate script
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: scripts/ci_gate.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify every job selected by the path filter succeeded
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          needs = json.loads(os.environ["NEEDS_JSON"])
-          for job, info in sorted(needs.items()):
-              print(f"  {job}: {info.get('result')}")
-          bad = {
-              job: info.get("result")
-              for job, info in needs.items()
-              if info.get("result") not in ("success", "skipped")
-          }
-          if bad:
-              print(f"FAIL: CI gate failed due to: {bad}", file=sys.stderr)
-              sys.exit(1)
-          if needs.get("changes", {}).get("result") != "success":
-              print("FAIL: changes job did not succeed", file=sys.stderr)
-              sys.exit(1)
-          print("OK: all required CI jobs succeeded (or were intentionally skipped by path filter)")
-          PY
+        run: python3 scripts/ci_gate.py
