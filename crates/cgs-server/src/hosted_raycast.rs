@@ -122,6 +122,8 @@ pub struct HostedRayCastResponse {
     pub cache_status: String,
     pub oracle_proxied: bool,
     pub synthetic: bool,
+    /// Always `simulation_cells`: bundles marked Synthetic are refused before casting.
+    pub data_provenance: &'static str,
     pub model: &'static str,
     pub model_label: &'static str,
     pub hi_source: &'static str,
@@ -448,7 +450,11 @@ async fn try_oracle_upstream_proxy(
         .get("synthetic")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    if !has_spectra || is_synthetic {
+    let procedural_upstream = val
+        .get("data_provenance")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| v != crate::routes_spectra::DATA_PROVENANCE_SIMULATION_CELLS);
+    if !has_spectra || is_synthetic || procedural_upstream {
         return Err("Oracle upstream did not return real non-synthetic spectra".to_string());
     }
     if let Some(obj) = val.as_object_mut() {
@@ -456,6 +462,12 @@ async fn try_oracle_upstream_proxy(
             .or_insert(serde_json::Value::Bool(true));
         obj.entry("source".to_string())
             .or_insert(serde_json::Value::String("hosted_option_b".to_string()));
+        obj.insert(
+            "data_provenance".to_string(),
+            serde_json::Value::String(
+                crate::routes_spectra::DATA_PROVENANCE_SIMULATION_CELLS.to_string(),
+            ),
+        );
         obj.insert(
             "oracle_proxied".to_string(),
             serde_json::Value::Bool(true),
@@ -805,6 +817,7 @@ pub(crate) async fn hosted_raycast_handler(
             cache_status,
             oracle_proxied: false,
             synthetic: false,
+            data_provenance: crate::routes_spectra::DATA_PROVENANCE_SIMULATION_CELLS,
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
@@ -921,6 +934,7 @@ mod tests {
         assert_eq!(body1["available"], true);
         assert_eq!(body1["source"], "hosted_option_b");
         assert_eq!(body1["synthetic"], false);
+        assert_eq!(body1["data_provenance"], "simulation_cells");
         assert_eq!(body1["oracle_proxied"], false);
         assert_eq!(body1["cache_status"], "HIT");
         assert_eq!(
@@ -1158,6 +1172,7 @@ mod tests {
         assert_eq!(body["oracle_proxied"], true);
         assert_eq!(body["source"], "hosted_option_b");
         assert_eq!(body["cache_status"], "ORACLE");
+        assert_eq!(body["data_provenance"], "simulation_cells");
 
         srv.abort();
     }

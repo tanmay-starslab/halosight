@@ -216,6 +216,9 @@ import {
   customRayOutcome,
   customRayProvenanceLabel,
   customRaySupport,
+  hostedCustomRayMeta,
+  type CustomRayCells,
+  type CustomRayResult,
   localSurveyOwnsImpact,
   rememberCustomRay,
   type CustomRayRequest,
@@ -7327,7 +7330,12 @@ export class SpectraPane {
     }
   }
 
-  private buildLocalSurveyHostedMeta(entry: HostedSightlineEntry, idx: number): HostedSightlineMeta {
+  /** `cells`: what the last cast was actually on (from the response); unset before the cast returns. */
+  private buildLocalSurveyHostedMeta(
+    entry: HostedSightlineEntry,
+    idx: number,
+    cells?: CustomRayCells | null,
+  ): HostedSightlineMeta {
     const entries = this.localSurveyEntries;
     const st = store.get();
     const isLocal =
@@ -7339,13 +7347,12 @@ export class SpectraPane {
         ? `${(this.localSurveyElapsedMs / 1000).toFixed(2)}s`
         : 'live';
     const customCount = entries.filter((e) => e.source === CUSTOM_RAY_SOURCE).length;
-    const provenanceLabel =
-      entry.source === CUSTOM_RAY_SOURCE
-        ? isLocal
-          ? customRayProvenanceLabel(customCount)
-          : customCount > 1
-            ? `${HOSTED_OPTION_B_PROVENANCE} custom ray (${customCount} rays this session)`
-            : `${HOSTED_OPTION_B_PROVENANCE} custom ray`
+    const hostedCustom =
+      !isLocal && entry.source === CUSTOM_RAY_SOURCE ? hostedCustomRayMeta(cells, customCount) : null;
+    const provenanceLabel = hostedCustom
+      ? hostedCustom.provenanceLabel
+      : entry.source === CUSTOM_RAY_SOURCE
+        ? customRayProvenanceLabel(customCount)
         : `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`;
     return {
       sid: entry.id,
@@ -7360,7 +7367,7 @@ export class SpectraPane {
       entryIds: entries.map((e) => e.id),
       entries,
       provenanceLabel,
-      cacheStatus: !isLocal && entry.source === CUSTOM_RAY_SOURCE ? 'HOSTED-OPTION-B' : 'LOCAL-SURVEY',
+      cacheStatus: hostedCustom ? hostedCustom.cacheStatus : 'LOCAL-SURVEY',
       componentsByIonId: {},
     };
   }
@@ -7373,7 +7380,7 @@ export class SpectraPane {
   castCustomRay(
     ray: CustomRayRequest,
     onEntries?: (entries: HostedSightlineEntry[], activeId: string) => void,
-  ): Promise<{ ok: boolean; message: string }> {
+  ): Promise<CustomRayResult> {
     const obj = store.get().activeObject;
     const support = customRaySupport(obj);
     if (!support.ok) return Promise.resolve({ ok: false, message: support.text });
@@ -7389,9 +7396,9 @@ export class SpectraPane {
     this.finderCatalogEntries = entries;
     this.activeHosted = this.buildLocalSurveyHostedMeta(entry, entries.length - 1);
     this.pendingCustomRay?.resolve({ ok: false, message: 'superseded by a newer ray' });
-    const done = new Promise<{ ok: boolean; message: string }>((resolve) => {
+    const done = new Promise<CustomRayResult>((resolve) => {
       const timer = setTimeout(() => finish({ ok: false, message: 'the cast timed out after 300 s' }), 300_000);
-      const finish = (r: { ok: boolean; message: string }) => {
+      const finish = (r: CustomRayResult) => {
         clearTimeout(timer);
         if (this.pendingCustomRay?.id === ray.id) this.pendingCustomRay = null;
         resolve(r);
@@ -7413,7 +7420,7 @@ export class SpectraPane {
   private pendingCustomRay: {
     id: string;
     objectId: string;
-    resolve: (r: { ok: boolean; message: string }) => void;
+    resolve: (r: CustomRayResult) => void;
   } | null = null;
 
   /** Settle a waiting custom ray once a cast for its sid (and object) has finished. */
@@ -8409,7 +8416,7 @@ export class SpectraPane {
         const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
         const activeEntry = this.localSurveyEntries[activeIdx];
         this.activeHosted = activeEntry
-          ? this.buildLocalSurveyHostedMeta(activeEntry, activeIdx)
+          ? this.buildLocalSurveyHostedMeta(activeEntry, activeIdx, customRayOutcome(res).cells)
           : null;
       } else {
         this.activeHosted = null;

@@ -7614,7 +7614,7 @@ function attachTwoPointPicker(host) {
       // The picker words a queued job for the website's job server; say what happens here instead.
       setTimeout(() => {
         const m = box.querySelector("#pk-msg");
-        if (m && m.dataset.kind === "job" && twoPointState.waiting?.id === id) m.textContent = `Casting ${id} on this object's cells…`;
+        if (m && m.dataset.kind === "job" && twoPointState.waiting?.id === id) m.textContent = `Casting ${id}…`;
       }, 0);
       return { status: "queued", id };
     },

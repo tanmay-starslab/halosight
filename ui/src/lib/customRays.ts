@@ -1,10 +1,11 @@
 /**
  * Two-point custom sightlines picked in the 3D view (portals/shared/js/picker.js inside unified3d).
  *
- * The iframe posts `cgs:custom-ray` {id, p0_kpc, p1_kpc}; the app checks it here, casts it on the active
- * object's own cells (`POST /api/ray/cast` on the opened snapshot) and only reports success when the
- * server's provenance capsule says the cells are real. Hosted catalog objects have no cell data in the
- * app, so they get an honest refusal instead of the synthetic stand-in snapshot `/api/spectrum` builds.
+ * The iframe posts `cgs:custom-ray` {id, p0_kpc, p1_kpc}; the app checks it here and casts it: local objects on
+ * the opened snapshot (`POST /api/ray/cast`), hosted catalog objects on Hosted Option B (HF) gas cells when a
+ * CGS1 bundle is published (`POST /api/hosted/raycast`), otherwise on the procedural object model
+ * (`POST /api/spectrum`). Every label here is worded from the response (`data_provenance`, `synthetic`, capsule),
+ * never from the object type, so a procedural stand-in is never called real cells.
  */
 import type { HostedSightlineEntry } from '../api/coreClient';
 import type { CosmicObject, SightlineProvenanceCapsule } from '../types';
@@ -32,20 +33,46 @@ export interface CustomRaySupport {
   text: string;
 }
 
+/** What the last custom-ray cast was actually on, read from the server response. */
+export type CustomRayCells = 'simulation' | 'procedural';
+
+export interface CustomRayResult {
+  ok: boolean;
+  message: string;
+  /** Unset when nothing was cast or the response could not say. */
+  cells?: CustomRayCells;
+}
+
 const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
 
-/** Whether the active object can cast a custom two-point ray, with the status line the 3D card shows. */
-export function customRaySupport(obj: CosmicObject): CustomRaySupport {
+/**
+ * Whether the active object can cast a custom two-point ray, with the status line the 3D card shows.
+ * `lastCells` is what the last cast on this object was actually on (from the response); before any cast the
+ * line promises nothing. `ok` stays true after a procedural cast so the picker stays usable.
+ */
+export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells | null): CustomRaySupport {
   if (/synthetic|demo/i.test(obj.suite)) {
     return { ok: false, text: 'This snapshot is a synthetic demo; custom rays need real cell data.' };
   }
   if (obj.scale !== 'CGM' || obj.unit !== 'kpc') {
     return { ok: false, text: 'Two-point rays use the CGM kpc frame (L 20 to 800 kpc); not available at this scale.' };
   }
-  if (!isLocalObject(obj)) {
+  const hosted = !isLocalObject(obj);
+  if (lastCells === 'procedural') {
     return {
       ok: true,
-      text: `Rays cast via Hosted Option B (HF) gas cells for ${obj.name}, falling back to procedural preview if no Option B bundle is published yet.`,
+      text: hosted
+        ? `Last ray on ${obj.name}: procedural stand-in, not simulation cells (no Hosted Option B (HF) gas cells were available).`
+        : `Last ray on ${obj.name}: procedural stand-in, not simulation cells.`,
+    };
+  }
+  if (hosted) {
+    return {
+      ok: true,
+      text:
+        lastCells === 'simulation'
+          ? `Last ray on ${obj.name}: cast on Hosted Option B (HF) gas cells.`
+          : `Rays on ${obj.name} use Hosted Option B (HF) gas cells only if a bundle is published, otherwise a procedural stand-in; each result says which.`,
     };
   }
   return { ok: true, text: `Rays are cast on the cells of ${obj.name} (local ${obj.suite} snapshot).` };
@@ -109,33 +136,65 @@ export const localSurveyOwnsImpact = (entries: HostedSightlineEntry[]): boolean 
 export const customRayProvenanceLabel = (n: number): string =>
   n > 1 ? `Custom two-point ray on local cells (${n} rays this session)` : 'Custom two-point ray on local cells';
 
-/** Success only when the server cast on real cells (local HDF5 or Hosted Option B); a client fallback or a Synthetic snapshot is a failure. */
+/** Label and cache status for a hosted object's custom ray, from what its cast was on (unset: not cast yet). */
+export function hostedCustomRayMeta(
+  cells: CustomRayCells | null | undefined,
+  n: number,
+): { provenanceLabel: string; cacheStatus: string } {
+  const count = n > 1 ? ` (${n} rays this session)` : '';
+  if (cells === 'simulation') {
+    return { provenanceLabel: `Hosted Option B (HF) custom ray${count}`, cacheStatus: 'HOSTED-OPTION-B' };
+  }
+  if (cells === 'procedural') {
+    return {
+      provenanceLabel: `Procedural stand-in custom ray, not simulation data${count}`,
+      cacheStatus: 'PROCEDURAL-STAND-IN',
+    };
+  }
+  return { provenanceLabel: `Custom two-point ray, casting${count}`, cacheStatus: 'PENDING' };
+}
+
+/**
+ * Success only when the server cast on real cells (local HDF5 or Hosted Option B). The server's explicit
+ * `data_provenance` is read first; a procedural value, a Synthetic capsule or `synthetic: true` each mean the
+ * procedural stand-in, and a client-side preview is procedural too.
+ */
 export function customRayOutcome(res: {
   source: string | null;
   provenanceCapsule?: SightlineProvenanceCapsule | null;
   serverSource?: string | null;
   serverSynthetic?: boolean;
+  dataProvenance?: string | null;
   fallbackReason?: string | null;
   error?: string | null;
-}): { ok: boolean; message: string } {
+}): CustomRayResult {
+  const procedural = (message: string): CustomRayResult => ({
+    ok: false,
+    message: res.fallbackReason
+      ? `No Hosted Option B (HF) gas cells (${res.fallbackReason}); ${message}`
+      : message,
+    cells: 'procedural',
+  });
+  if (res.source === 'synthetic') {
+    return procedural(
+      `the server did not cast the ray${res.error ? ` (${res.error})` : ''}; spectra are an offline procedural preview, not simulation data`,
+    );
+  }
   if (res.source !== 'rust-local') {
     return { ok: false, message: `the server did not cast the ray${res.error ? ` (${res.error})` : ''}` };
   }
   const fmt = res.provenanceCapsule?.snapshot_format ?? '';
+  if (res.dataProvenance === 'procedural_stand_in' || /synthetic/i.test(fmt) || res.serverSynthetic === true) {
+    return procedural('spectra are the procedural stand-in, not simulation data');
+  }
+  if (res.dataProvenance && res.dataProvenance !== 'simulation_cells') {
+    return { ok: false, message: `the server reported ${res.dataProvenance}, not a cast on simulation cells` };
+  }
   if (!fmt) return { ok: false, message: 'the server returned no snapshot provenance, so the cells cannot be confirmed' };
-  if (/synthetic/i.test(fmt) || res.serverSynthetic === true) {
-    if (res.fallbackReason) {
-      return {
-        ok: false,
-        message: `No Hosted Option B bundle yet (${res.fallbackReason}); showing procedural preview`,
-      };
-    }
-    return { ok: false, message: 'the server cast on a synthetic snapshot, not real cells' };
-  }
   if (res.serverSource === 'hosted_option_b') {
-    return { ok: true, message: `cast on Hosted Option B (HF) ${fmt} cells` };
+    return { ok: true, message: `cast on Hosted Option B (HF) ${fmt} gas cells`, cells: 'simulation' };
   }
-  return { ok: true, message: `cast on ${fmt} cells` };
+  return { ok: true, message: `cast on ${fmt} cells`, cells: 'simulation' };
 }
 
 /** Project exact endpoints (kpc, map centre at the origin) onto a 2D map plane, same axes as projectRayTo2DMap. */

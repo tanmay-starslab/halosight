@@ -1952,6 +1952,8 @@ export interface CastSightlineResult {
   serverSource?: string;
   /** True when the server synthesized spectra from a procedural/demo snapshot instead of real simulation cells. */
   serverSynthetic?: boolean;
+  /** Server `data_provenance`: `simulation_cells` or `procedural_stand_in` (what the spectra were cast on). */
+  dataProvenance?: string;
   /** Resolved Hugging Face Option B CGS1 gas bundle URL when `serverSource === 'hosted_option_b'`. */
   bundleUrl?: string;
   /** Structured explanation when `/api/hosted/raycast` had no Option B bundle yet and fell back to procedural preview. */
@@ -3573,8 +3575,8 @@ async function castSightlineRayInternal(params: {
 
   // 2. Live Rust SALSA + CLOUDY raycast:
   //    - Local HDF5 via POST /api/ray/cast
-  //    - Hosted catalog custom ray via POST /api/hosted/raycast (real HF Option B CGS1 gas cells),
-  //      cleanly falling back to POST /api/spectrum procedural preview only when no Option B bundle exists.
+  //    - Hosted catalog custom ray: POST /api/hosted/raycast first (HF Option B CGS1 gas cells, if a bundle is
+  //      published); otherwise POST /api/spectrum on the procedural object model. Callers read `dataProvenance`.
   const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
 
   const phi = (ray.azimuthDeg * Math.PI) / 180;
@@ -3677,7 +3679,8 @@ async function castSightlineRayInternal(params: {
           Array.isArray(json.spectra) &&
           json.spectra.length > 0 &&
           json.synthetic !== true &&
-          json.source === 'hosted_option_b'
+          json.source === 'hosted_option_b' &&
+          (json.data_provenance ?? 'simulation_cells') === 'simulation_cells'
         ) {
           return parseRustRayCastResponse(json, t0, undefined);
         }
@@ -3814,13 +3817,16 @@ function parseRustRayCastResponse(
         }
       : null;
   const serverSource = typeof json.source === 'string' ? json.source : undefined;
+  const dataProvenance = typeof json.data_provenance === 'string' ? json.data_provenance : undefined;
+  // The explicit field wins when it says procedural; if it disagrees with `synthetic`, procedural wins.
   const serverSynthetic =
-    typeof json.synthetic === 'boolean'
+    dataProvenance === 'procedural_stand_in' ||
+    (typeof json.synthetic === 'boolean'
       ? json.synthetic
       : isProceduralServerSnapshot({
           serverSource,
           provenanceCapsule: parsedCapsule,
-        });
+        }));
   const isHostedOptionB = !serverSynthetic && serverSource === 'hosted_option_b';
   const bundleUrl = typeof json.bundle_url === 'string' ? json.bundle_url : undefined;
   return {
@@ -3840,6 +3846,7 @@ function parseRustRayCastResponse(
     absorbers: parseSpiceAbsorbers(json.absorbers),
     ...(serverSource ? { serverSource } : {}),
     serverSynthetic,
+    ...(dataProvenance ? { dataProvenance } : {}),
     ...(bundleUrl ? { bundleUrl } : {}),
     ...(fallbackReason ? { fallbackReason } : {}),
   };
