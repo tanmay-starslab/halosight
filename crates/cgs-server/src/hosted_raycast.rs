@@ -616,9 +616,7 @@ async fn load_or_fetch_hosted_bundle(
         })
         .await;
         let est = match probe {
-            Ok(Ok((len, h))) => {
-                resident_estimate(h.num_cells, h.num_stars as u64, len)
-            }
+            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len),
             Ok(Err(e)) => {
                 last_err = format!("{url}: {e}");
                 continue;
