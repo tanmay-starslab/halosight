@@ -767,6 +767,7 @@ export interface TngSubhaloMeta {
   has_bhs?: boolean | null;
   has_dm?: boolean | null;
   sha256_short?: string | null;
+  cutout_query?: string | null;
 }
 
 export interface CachedTngCutout {
