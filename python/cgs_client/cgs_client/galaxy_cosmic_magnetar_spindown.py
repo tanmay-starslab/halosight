@@ -45,6 +45,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S,
+    KM_CM,
+    MSUN_G as M_SUN_G,
+)
 
 __all__ = [
     "ARNETT_BETA",
@@ -73,11 +78,8 @@ __all__ = [
 ]
 
 # Physical constants (CGS / IAU 2015 / CODATA 2018)
-C_CM_S: float = 2.99792458e10
 DAY_S: float = 86400.0
-KM_CM: float = 1.0e5
 MS_S: float = 1.0e-3
-M_SUN_G: float = 1.988409870698051e33
 
 # Canonical magnetar & SLSN defaults (Kasen & Bildsten 2010; Arnett 1982)
 DEFAULT_MOMENT_OF_INERTIA_CGS: float = 1.0e45

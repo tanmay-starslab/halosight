@@ -44,6 +44,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from .units import (
+    C_CM_S,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S as YR_S,
+    MPC_CM,
+    MP_G,
+    MSUN_G,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "C_CM_S",
@@ -73,29 +83,6 @@ __all__ = [
     "summarize_soltan82",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter (GM)_sun [cm^3 s^-2] (IAU 2015 Resolution B3 exact).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Solar mass M_sun = (GM)_sun / G [g].
-MSUN_G: float = GM_SUN_CGS / G_CGS
-
-#: Proton mass m_p [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Thomson electron-scattering cross section sigma_T [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
-
-#: Megaparsec in centimetres [cm] (IAU 2012/2015 exact au definition).
-MPC_CM: float = 3.085_677_581_491_367_3e24
-
-#: Julian year in seconds [s] (365.25 * 86400 s).
-YR_S: float = 3.155_76e7
 
 #: Megayear in seconds [s].
 MYR_S: float = 1.0e6 * YR_S

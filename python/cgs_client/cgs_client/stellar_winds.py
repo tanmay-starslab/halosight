@@ -44,6 +44,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    AU_CM,
+    G_CGS,
+    JULIAN_YEAR_S,
+    KM_CM,
+    MP_G,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -70,29 +79,10 @@ __all__ = [
     "wind_momentum_rate_dyn",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G.
-MSUN_G: float = 1.327_124_4e26 / G_CGS
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
 
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 #: Default mean mass per hydrogen nucleus in units of m_p (solar-like ISM, ~10% He by number).
 DEFAULT_MU_H: float = 1.4

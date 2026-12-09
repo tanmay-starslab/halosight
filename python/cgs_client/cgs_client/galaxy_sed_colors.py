@@ -35,6 +35,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Sequence
+from .units import (
+    C_CM_S,
+)
 
 __all__ = [
     "AB_ZERO_POINT_F_NU_CGS",
@@ -61,8 +64,6 @@ __all__ = [
     "uv_slope_beta_from_two_bands",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact speed of light in Angstroms per second [A s^-1] (1 cm = 1e8 A).
 C_ANGSTROM_S: float = 2.997_924_58e18

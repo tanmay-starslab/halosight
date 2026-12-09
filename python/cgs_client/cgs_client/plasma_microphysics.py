@@ -36,6 +36,10 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    KB_ERG_K,
+    MP_G,
+)
 
 __all__ = [
     "COULOMB_LOG_HIGH_T_OFFSET",
@@ -61,8 +65,6 @@ __all__ = [
     "spitzer_dynamic_viscosity_cgs",
 ]
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
 
 #: Elementary charge [statC / esu] (SI 2019 exact e * c * 1e-1).
 E_ESU: float = 4.803_204_712_570_263e-10
@@ -70,8 +72,6 @@ E_ESU: float = 4.803_204_712_570_263e-10
 #: Electron mass [g] (CODATA 2018).
 ME_G: float = 9.109_383_7015e-28
 
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
 
 #: Quantum-diffraction transition temperature [K] for the electron-ion Coulomb logarithm (Spitzer 1962).
 COULOMB_LOG_QUANTUM_TRANSITION_K: float = 4.2e5

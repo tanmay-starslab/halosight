@@ -31,6 +31,9 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    KB_ERG_K as K_B_ERG_K,
+)
 
 __all__ = [
     "HAYES11_C_LYA_DEFAULT",
@@ -53,8 +56,6 @@ __all__ = [
     "neufeld90_peak_velocity_shift_kms",
 ]
 
-#: Boltzmann constant [erg K^-1] (SI 2019 exact).
-K_B_ERG_K: float = 1.380_649e-16
 
 #: Atomic hydrogen mass [g] (CODATA 2018).
 M_H_G: float = 1.673_557_5e-24

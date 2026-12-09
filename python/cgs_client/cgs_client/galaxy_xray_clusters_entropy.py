@@ -59,6 +59,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    EV_ERG,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S,
+    KEV_ERG,
+    MP_G,
+    MSUN_G as M_SUN_G,
+)
 
 __all__ = [
     "CAVAGNOLO09_DEFAULT_ALPHA",
@@ -101,30 +110,10 @@ __all__ = [
 # Fundamental & astronomical constants (CODATA 2018 / SI 2019 / IAU 2015)
 # ---------------------------------------------------------------------------
 
-#: Exact electron-volt [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Exact kiloelectron-volt [erg] (10^3 eV).
-KEV_ERG: float = 1.0e3 * EV_ERG
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Newtonian constant of gravitation [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter :math:`(GM)_\\odot^{\\rm N}` [cm^3 s^-2]
-#: (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Solar mass :math:`M_\\odot = (GM)_\\odot^{\\rm N} / G` [g].
-M_SUN_G: float = GM_SUN_CGS / G_CGS
 
 #: Exact Julian day [s].
 DAY_S: float = 86_400.0
 
-#: Exact Julian year (365.25 d) [s].
-JULIAN_YEAR_S: float = 365.25 * DAY_S
 
 # ---------------------------------------------------------------------------
 # Default cosmological & ICM parameters (Planck 2018 baseline)

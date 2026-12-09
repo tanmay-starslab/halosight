@@ -29,6 +29,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S,
+    KB_ERG_K,
+)
 
 __all__ = [
     "A_RAD_ERG_CM3_K4",
@@ -57,8 +61,6 @@ __all__ = [
     "tsz_spectral_function_g",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact speed of light in vacuum [km s^-1] (SI 2019 / CODATA 2018).
 C_KMS: float = 299_792.458
@@ -66,8 +68,6 @@ C_KMS: float = 299_792.458
 #: Exact Planck constant in CGS [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant in CGS [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
 
 #: Radiation density constant :math:`a_{\\mathrm{rad}} = 8 \\pi^5 k_B^4 / (15 h^3 c^3)`
 #: [:math:`\\mathrm{erg\\,cm^{-3}\\,K^{-4}}`].

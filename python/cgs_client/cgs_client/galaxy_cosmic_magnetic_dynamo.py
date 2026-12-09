@@ -47,6 +47,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S as C_LIGHT_CM_S,
+    GYR_S as GYR_IN_S,
+    KB_ERG_K as K_BOLTZMANN_ERG_K,
+    KM_CM as KM_IN_CM,
+    KPC_CM as KPC_IN_CM,
+    PC_CM as PC_IN_CM,
+)
 
 __all__ = [
     "C_LIGHT_CM_S",
@@ -69,27 +77,11 @@ __all__ = [
     "turbulent_magnetic_diffusivity_cm2_s",
 ]
 
-#: Speed of light in vacuum [cm s^-1] (SI exact).
-C_LIGHT_CM_S: float = 2.997_924_58e10
-
-#: Boltzmann constant [erg K^-1] (CODATA 2018 exact).
-K_BOLTZMANN_ERG_K: float = 1.380_649e-16
 
 #: Elementary charge in Gaussian CGS electrostatic units [statC / esu].
 #: Derived from exact SI values: e_esu = 10 * e_SI * c_SI.
 E_CHARGE_ESU: float = 4.803_204_712_570_263e-10
 
-#: One parsec in centimeters (IAU 2012 exact AU; 1 pc = 648000 / pi AU).
-PC_IN_CM: float = 3.085_677_581_491_367_3e18
-
-#: One kiloparsec in centimeters.
-KPC_IN_CM: float = 3.085_677_581_491_367_3e21
-
-#: One kilometer in centimeters.
-KM_IN_CM: float = 1.0e5
-
-#: One Julian gigayear in seconds (10^9 * 365.25 * 86400 s).
-GYR_IN_S: float = 3.155_76e16
 
 #: Canonical critical thin-disk alpha-Omega dynamo number |D_crit| ~ 7-10
 #: (Brandenburg & Subramanian 2005; Beck 2015).

@@ -37,6 +37,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    KB_ERG_K as K_B_ERG_K,
+)
 
 __all__ = [
     "DEFAULT_ALPHA_850_ERG_S_HZ_MSUN",
@@ -69,8 +72,6 @@ __all__ = [
 #: Exact Planck constant in CGS [erg s] (SI 2019 / CODATA 2018).
 H_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant in CGS [erg K^-1] (SI 2019 / CODATA 2018).
-K_B_ERG_K: float = 1.380_649e-16
 
 #: Gigahertz to Hertz conversion factor [Hz GHz^-1].
 GHZ_HZ: float = 1.0e9
