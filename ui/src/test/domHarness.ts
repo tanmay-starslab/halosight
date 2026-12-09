@@ -112,11 +112,14 @@ export function setupDom(opts?: {
   width?: number;
   height?: number;
   theme?: 'dark' | 'light';
+  /** Emulate `prefers-reduced-motion: reduce` in happy-dom's CSS media evaluation. */
+  reducedMotion?: boolean;
 }): DomTestContext {
   const win = new Window({
     url: opts?.url ?? 'http://127.0.0.1:8790/',
     width: opts?.width ?? 1440,
     height: opts?.height ?? 900,
+    ...(opts?.reducedMotion ? { settings: { device: { prefersReducedMotion: 'reduce' } } } : {}),
   });
 
   if (opts?.theme) {
