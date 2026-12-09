@@ -1363,4 +1363,40 @@ mod tests {
 
         srv.abort();
     }
+
+    /// Every CGM catalog object, in every suite, must resolve to its own published `gas.cgs1` URL, so a
+    /// suite missing from the baseUrl map (or a renamed repo) fails here instead of as a silent stand-in.
+    #[test]
+    fn every_catalog_cgm_object_resolves_to_its_own_hf_bundle() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ui/src/data/catalog_901.json"
+        );
+        let catalog: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-catalog-resolve");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let prefix = "https://huggingface.co/datasets/tanmay-starslab/";
+        let (mut n, mut suites) = (0, HashSet::new());
+        for o in catalog.iter().filter(|o| o["scale"] == "CGM") {
+            let (id, raw) = (o["id"].as_str().unwrap(), o["rawId"].as_str().unwrap());
+            let base = o["baseUrl"].as_str().unwrap_or("");
+            let urls =
+                resolve_option_b_candidate_urls(&state, id, raw, Some("CGM"), Some(base), None)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+            if raw == "488530" {
+                // The catalog still points this one at local data/gal/; the viz repo is the published copy.
+                let viz = format!("{prefix}tng50-sub488530-viz/resolve/main/gas.cgs1");
+                assert!(urls.contains(&viz), "{urls:?}");
+            } else {
+                assert!(base.starts_with(prefix), "{id}: baseUrl {base}");
+                assert!(base.ends_with(&format!("/{raw}/")), "{id}: baseUrl {base}");
+                assert_eq!(urls.first(), Some(&format!("{base}gas.cgs1")), "{id}");
+            }
+            suites.insert(o["suite"].as_str().unwrap().to_string());
+            n += 1;
+        }
+        assert_eq!(n, 507, "CGM catalog size changed; update this audit");
+        assert!(suites.len() >= 14, "suites in catalog: {suites:?}");
+    }
 }
