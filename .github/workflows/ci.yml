@@ -669,6 +669,16 @@ jobs:
         working-directory: ui
         run: npm audit --audit-level=high
 
+      - name: Check npm production licences
+        working-directory: ui
+        run: |
+          node -e '
+          const ok = new Set(["MIT","ISC","BSD-2-Clause","BSD-3-Clause","Apache-2.0","0BSD"]);
+          const l = require("./package-lock.json").packages;
+          const bad = Object.entries(l).filter(([k, v]) => k && !v.dev && !ok.has(v.license));
+          if (bad.length) { console.error("Unapproved licences:", bad.map(([k, v]) => k + " " + v.license)); process.exit(1); }
+          console.log("npm production licences OK");'
+
       - name: Setup Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:

@@ -56,6 +56,8 @@ Production runtime packages bundled into `ui/dist/` (shipped in Tauri desktop in
 | `@xterm/xterm` | `6.0.0` | MIT | Embedded interactive terminal drawer |
 | `@xterm/addon-fit` | `0.11.0` | MIT | Terminal viewport auto-resize addon |
 
+CI checks the production tree against an allow list of permissive licences (`security-audit` job); the Rust tree is checked by `cargo deny` (`deny.toml`).
+
 Build-time `devDependencies` (not shipped in runtime bundles): `vite` (`6.4.6`, MIT), `esbuild` (`0.25.12`, MIT), `typescript` (`5.9.3`, Apache-2.0), and their transitive `ui/package-lock.json` tree (`MIT`, `ISC`, `BSD-3-Clause`, `Apache-2.0`).
 
 ---
@@ -92,6 +94,8 @@ The Docker and Apptainer container images install Python 3 (`PSF-2.0`), Debian B
 Optional browser-loaded features (not vendored in HaloSight): WebLLM / Qwen2.5-1.5B-Instruct weights (Apache-2.0) and MediaPipe Face Landmarker / Gesture Recognizer (Apache-2.0), downloaded directly by the user's browser only when explicitly enabled.
 
 ---
+
+The UI loads no web fonts from Google or any other CDN: fonts are self-hosted (Section 2) and the Content Security Policy in `ui/index.html` and `src-tauri/tauri.conf.json` names no Google Fonts host.
 
 ## 7. Standard License Texts
 
