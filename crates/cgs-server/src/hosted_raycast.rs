@@ -511,7 +511,9 @@ async fn load_or_fetch_hosted_bundle(
             state,
             url,
             &cache_path,
-            Some(Duration::from_secs(30)),
+            // No total deadline: gas bundles are ~170 MB; the hosted client's connect/read
+            // timeouts still stop a stalled transfer, and `None` keeps the download resumable.
+            None,
             prefer_local,
             true,
         )
