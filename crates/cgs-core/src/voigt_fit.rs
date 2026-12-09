@@ -371,7 +371,7 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         band: "UV",
         lambda_rest_a: 1193.2897,
         f_osc: 0.582,
-        gamma_s: 4.08e9, // Morton (2003, ApJS 149, 205) Table 2 (total Gamma = A_1193 + A_1197)
+        gamma_s: 4.07e9, // Morton (2003, ApJS 149, 205) Table 2, tabulated total Gamma of the 3s3p2 2P1/2 upper level (decays via 1193 and 1197)
         mass_amu: 28.085,
         doublet_partner: Some("SiII_1260"),
         is_emission: false,
@@ -383,7 +383,7 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         band: "UV",
         lambda_rest_a: 1190.4158,
         f_osc: 0.292,
-        gamma_s: 4.10e9, // Morton (2003, ApJS 149, 205) Table 2 (total Gamma = A_1190 + A_1194)
+        gamma_s: 4.08e9, // Morton (2003, ApJS 149, 205) Table 2, tabulated total Gamma of the 3s3p2 2P3/2 upper level (decays via 1190 and 1194)
         mass_amu: 28.085,
         doublet_partner: Some("SiII_1260"),
         is_emission: false,
