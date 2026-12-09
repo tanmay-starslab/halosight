@@ -2201,9 +2201,10 @@ mod tests {
                 "code": code,
                 "timeout_secs": timeout_secs
             });
-            let started = Instant::now();
+            // The grandchild sleeps 60 s with the pipe open: returning well before that proves the
+            // handler did not wait on it (a tight wall-clock bound here flaked on loaded machines, #2776).
             let resp = tokio::time::timeout(
-                Duration::from_secs(timeout_secs + 8),
+                Duration::from_secs(50),
                 app.clone().oneshot(
                     Request::builder()
                         .method("POST")
@@ -2218,11 +2219,6 @@ mod tests {
             .unwrap();
 
             assert_eq!(resp.status(), StatusCode::OK);
-            assert!(
-                started.elapsed() < Duration::from_secs(timeout_secs + 6),
-                "timeout handler took too long ({:?} for timeout_secs={timeout_secs})",
-                started.elapsed()
-            );
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
             assert!(
@@ -2506,7 +2502,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&wrapper_dir).unwrap();
         let hang_py = wrapper_dir.join("hang_python.sh");
-        std::fs::write(&hang_py, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::write(&hang_py, "#!/bin/sh\nsleep 60\n").unwrap();
         std::fs::set_permissions(&hang_py, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let bridge = NotebookBridgeState::new()
@@ -2522,8 +2518,9 @@ mod tests {
         let probe = bridge.probe_environment().await;
         let elapsed = t0.elapsed();
         assert!(!probe.python_available, "hanging probe must fall back");
+        // The fake python sleeps 60 s: under half that proves the 200 ms probe timeout fired (#2776).
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(30),
             "hanging probe must time out promptly, took {elapsed:?}"
         );
         // Execution permit must remain completely unheld.

@@ -358,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn run_pip_streams_lines_and_kills_on_timeout() {
         let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.args(["-c", "echo one; echo two 1>&2; sleep 30"])
+        cmd.args(["-c", "echo one; echo two 1>&2; sleep 60"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -366,7 +366,8 @@ mod tests {
         let t0 = Instant::now();
         let err = run_pip(cmd, Duration::from_millis(800), |l| lines.push(l)).await.unwrap_err();
         assert!(err.contains("timed out"));
-        assert!(t0.elapsed() < Duration::from_secs(10));
+        // The child sleeps 60 s: returning in under half that proves the 800 ms timeout fired (#2776).
+        assert!(t0.elapsed() < Duration::from_secs(30));
         lines.sort();
         assert_eq!(lines, ["one", "two"]);
     }

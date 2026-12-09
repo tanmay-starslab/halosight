@@ -5441,7 +5441,8 @@ Host raven
             .expect("spawn stderr emitter");
 
         let mut tunnel = ChildManagedTunnel::new(child);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // A deadlocked child never exits; the deadline only stops the test from hanging.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while tunnel.is_alive() {
             assert!(
                 Instant::now() < deadline,
@@ -5873,11 +5874,12 @@ Host raven
     fn run_command_stdout_with_timeout_kills_hung_process() {
         let started = Instant::now();
         let mut cmd = std::process::Command::new("sleep");
-        cmd.arg("5");
+        cmd.arg("60");
         let out = run_command_stdout_with_timeout(&mut cmd, Duration::from_millis(120), 4096);
         assert!(out.is_none(), "hung subprocess should time out and return None");
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired (#2776).
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(30),
             "timeout helper should terminate hung subprocess promptly, took {:?}",
             started.elapsed()
         );

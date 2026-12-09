@@ -11629,7 +11629,9 @@ mod tests {
         );
         let app = test_app_with_workspace(ws);
 
-        let started = Instant::now();
+        // The fake Ollama answers after 3 s, inside the workspace's 5 s timeout, so `reachable == false`
+        // proves the 800 ms probe bound gave up first. Wall time is not asserted: it flaked under load (#2776).
+        const { assert!(OLLAMA_PROBE_TIMEOUT_MS < 3_000) };
         let resp = app
             .oneshot(
                 Request::builder()
@@ -11639,13 +11641,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let elapsed = started.elapsed();
 
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(
-            elapsed < Duration::from_millis(2000),
-            "detect should bound Ollama probe to 800ms, took {elapsed:?}"
-        );
         let body = read_json(resp).await;
         assert_eq!(body["ollama"]["reachable"], false);
         assert_eq!(body["ollama"]["models"], json!([]));

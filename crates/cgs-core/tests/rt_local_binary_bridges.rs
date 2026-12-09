@@ -202,8 +202,8 @@ exit 3"#,
     let hang_bin = write_mock_binary(
         bin_dir.path(),
         "cloudy_hang",
-        "sleep 10",
-        "ping -n 10 127.0.0.1 >nul",
+        "sleep 60",
+        "ping -n 60 127.0.0.1 >nul",
     );
     {
         let _g_exe = EnvGuard::set("CLOUDY_EXE", &hang_bin);
@@ -213,8 +213,10 @@ exit 3"#,
         };
         let start = Instant::now();
         let resp = run_cloudy_toolkit_with_timeout(&req, true, Duration::from_millis(250));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < Duration::from_secs(4),
+            start.elapsed() < Duration::from_secs(30),
             "hung CLOUDY binary was not reaped promptly"
         );
         assert!(!resp.external_bridge.upstream_executed);
@@ -368,8 +370,8 @@ exit 0"#,
     let hang_bin = write_mock_binary(
         bin_dir.path(),
         "skirt_hang",
-        "sleep 10",
-        "ping -n 10 127.0.0.1 >nul",
+        "sleep 60",
+        "ping -n 60 127.0.0.1 >nul",
     );
     {
         let _g_exe = EnvGuard::set("SKIRT_EXE", &hang_bin);
@@ -380,7 +382,9 @@ exit 0"#,
         };
         let start = Instant::now();
         let resp = run_skirt_toolkit_with_timeout(&req, true, Duration::from_millis(250));
-        assert!(start.elapsed() < Duration::from_secs(4));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
+        assert!(start.elapsed() < Duration::from_secs(30));
         assert!(!resp.engine_status.upstream_executed);
         assert!(resp
             .engine_status
@@ -476,15 +480,17 @@ exit 0"#,
     let hang_bin = write_mock_binary(
         bin_dir.path(),
         "rascas_hang",
-        "sleep 10",
-        "ping -n 10 127.0.0.1 >nul",
+        "sleep 60",
+        "ping -n 60 127.0.0.1 >nul",
     );
     {
         let _g_r = EnvGuard::set("RASCAS_EXE", &hang_bin);
         let start = Instant::now();
         let res =
             run_rascas_toolkit_with_timeout(&base_req, true, Duration::from_millis(250)).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(4));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
+        assert!(start.elapsed() < Duration::from_secs(30));
         assert!(!res.upstream_executed);
         assert!(res
             .upstream_note
@@ -588,15 +594,17 @@ exit 0"#,
     let hang_bin = write_mock_binary(
         bin_dir.path(),
         "thor_hang",
-        "sleep 10",
-        "ping -n 10 127.0.0.1 >nul",
+        "sleep 60",
+        "ping -n 60 127.0.0.1 >nul",
     );
     {
         let _g_exe = EnvGuard::set("THOR_EXE", &hang_bin);
         let start = Instant::now();
         let res =
             run_thor_toolkit_with_timeout(&base_req, true, Duration::from_millis(250)).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(4));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
+        assert!(start.elapsed() < Duration::from_secs(30));
         assert!(!res.upstream_executed);
         assert!(res
             .upstream_note

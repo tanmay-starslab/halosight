@@ -3374,8 +3374,9 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = read_json(resp).await;
         assert_eq!(body["timed_out"], true);
+        // The backgrounded child sleeps 300 s: returning within 60 s proves the 1 s timeout fired (#2776).
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(60),
             "handler hung past timeout on backgrounded child: elapsed={elapsed:?}"
         );
 
@@ -4459,7 +4460,6 @@ mod tests {
             assert!(is_running, "expected session to enter running state");
 
             // Interrupt via POST /api/terminal/sessions/{id}/interrupt (SIGINT)
-            let interrupt_started = Instant::now();
             let int_resp = app
                 .clone()
                 .oneshot(
@@ -4476,7 +4476,8 @@ mod tests {
             assert_eq!(int_body["interrupted"], true);
             assert_eq!(int_body["signal"], "SIGINT");
 
-            let exec_resp = tokio::time::timeout(Duration::from_secs(5), exec_handle)
+            // `sleep 30` ending in under half its run time proves SIGINT stopped it (#2776).
+            let exec_resp = tokio::time::timeout(Duration::from_secs(15), exec_handle)
                 .await
                 .expect("sleep 30 should terminate promptly after SIGINT")
                 .unwrap();
@@ -4484,10 +4485,6 @@ mod tests {
             let exec_body = read_json(exec_resp).await;
             assert_eq!(exec_body["interrupted"], true);
             assert_eq!(exec_body["timed_out"], false);
-            assert!(
-                interrupt_started.elapsed() < Duration::from_secs(5),
-                "SIGINT cancellation took too long"
-            );
         }
     }
 

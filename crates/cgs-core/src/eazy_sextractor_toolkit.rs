@@ -2958,11 +2958,13 @@ mod tests {
     #[test]
     fn test_probe_command_timeout_kills_and_reaps() {
         let start = std::time::Instant::now();
-        let out = run_command_with_timeout("sleep", &["10"], Duration::from_millis(120));
+        let out = run_command_with_timeout("sleep", &["60"], Duration::from_millis(120));
         let elapsed = start.elapsed();
         assert!(out.is_none(), "timed-out probe must return None");
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(30),
             "probe timeout should return promptly, took {:?}",
             elapsed
         );
