@@ -71,6 +71,11 @@ def test_centre_mismatch_is_refused(bhc):
         bhc.to_viz_frame(meta, arrays, r.tolist(), (center + 1.0).tolist(), 246.35, 400.0)
 
 
+def test_refuses_mass_rescaled_fire2_subsample(bhc, tmp_path):
+    sub = tmp_path / "fire2_server_gal" / "m12i" / "cutout_slim_R400.hdf5"
+    with pytest.raises(ValueError, match="mass-rescaled FIRE-2 subsample"):
+        bhc.build(str(sub), str(tmp_path / "m.json"), str(tmp_path / "gas.cgs1"))
+
 def test_velocities_relative_to_subhalo_vel(bhc):
     center = np.array([41686.4, 29121.3, 6969.3])
     meta, arrays, r, want_x, _ = _case(center)
@@ -82,3 +87,9 @@ def test_velocities_relative_to_subhalo_vel(bhc):
     bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35, 400.0, subhalo_vel_kms=v_sub)
     got = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1)
     np.testing.assert_allclose(got, (v_box - v_sub) @ r.T, atol=1e-3)
+
+
+def test_gas_only_refuses_fire2_subsample(bhc, tmp_path):
+    sub = tmp_path / "fire2_server_gal" / "m12i" / "cutout_slim_R400.hdf5"
+    with pytest.raises(ValueError, match="mass-rescaled FIRE-2 subsample"):
+        bhc.build_gas_only(str(sub), str(tmp_path / "galaxy.json"), str(tmp_path / "gas.cgs1"))

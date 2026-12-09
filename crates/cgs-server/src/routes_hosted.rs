@@ -531,7 +531,7 @@ enum BodyError {
 impl std::fmt::Display for BodyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge => write!(f, "upstream body exceeds {MAX_HF_BODY_BYTES} bytes"),
+            Self::TooLarge => f.write_str("upstream body exceeds the size cap"),
             Self::Empty => write!(f, "upstream returned empty 0-byte response"),
             Self::Read(e) => f.write_str(e),
         }
@@ -1285,6 +1285,29 @@ pub(crate) async fn fetch_and_cache_to_disk_with_opts(
     prefer_local: bool,
     reject_html_upstream: bool,
 ) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    fetch_and_cache_to_disk_capped(
+        state,
+        upstream_url,
+        cache_path,
+        req_timeout,
+        prefer_local,
+        reject_html_upstream,
+        MAX_HF_BODY_BYTES,
+    )
+    .await
+}
+
+/// [`fetch_and_cache_to_disk_with_opts`] with a caller-chosen body cap (the hosted raycast path
+/// streams multi-GB bundles to disk, never into RAM). A body over `body_cap` is `413`.
+pub(crate) async fn fetch_and_cache_to_disk_capped(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+    prefer_local: bool,
+    reject_html_upstream: bool,
+    body_cap: usize,
+) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
     // Reject symlinks or escapes in cache_path or any existing parent directory up front.
     let root_check = state.cache.root().to_path_buf();
     let path_check = cache_path.to_path_buf();
@@ -1317,6 +1340,7 @@ pub(crate) async fn fetch_and_cache_to_disk_with_opts(
         req_timeout,
         prefer_local,
         reject_html_upstream,
+        body_cap,
     )
     .await?;
 
@@ -1350,6 +1374,7 @@ async fn fetch_and_cache_to_disk_inner(
     req_timeout: Option<Duration>,
     prefer_local: bool,
     reject_html_upstream: bool,
+    body_cap: usize,
 ) -> Result<&'static str, (StatusCode, String)> {
     let mut has_stale = false;
     if let Some(status) = check_cache_file_status(&state.cache, cache_path).await {
@@ -1470,7 +1495,7 @@ async fn fetch_and_cache_to_disk_inner(
                         let (part_path, part_meta_path) = part_paths_for_dest(&dest_for_part);
                         let file = open_confined_cache_file_nofollow(&root, &part_path).ok()?;
                         let len = file.metadata().ok()?.len();
-                        if len == 0 || len >= MAX_HF_BODY_BYTES as u64 {
+                        if len == 0 || len >= body_cap as u64 {
                             return None;
                         }
                         let part_meta = read_hf_meta_confined(&root, &part_meta_path);
@@ -1641,23 +1666,30 @@ async fn fetch_and_cache_to_disk_inner(
                     &state.cache,
                     cache_path,
                     resp,
-                    MAX_HF_BODY_BYTES,
+                    body_cap,
                     resumable_part,
                     requested_offset,
                 )
                 .await
                 {
                     e.record(permit);
-                    let msg = format!("Failed reading HF body: {e}");
+                    let (status, msg) = if matches!(e, BodyError::TooLarge) {
+                        (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!("upstream body exceeds the {body_cap}-byte cap"),
+                        )
+                    } else {
+                        (StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}"))
+                    };
                     leader_guard.finish(SingleflightResult::Failed {
-                        status: StatusCode::BAD_GATEWAY,
+                        status,
                         message: msg.clone(),
                     });
                     if has_stale {
                         state.inc_stale_serve();
                         return Ok("STALE");
                     }
-                    return Err((StatusCode::BAD_GATEWAY, msg));
+                    return Err((status, msg));
                 }
 
                 permit.record_success();

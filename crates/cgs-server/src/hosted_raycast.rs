@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     routes_hosted::{
-        confined_upstream_url, fetch_and_cache_to_disk_with_opts, safe_join_relative,
+        confined_upstream_url, fetch_and_cache_to_disk_capped, safe_join_relative, MAX_HF_BODY_BYTES,
     },
     routes_spectra::{
         absorbers_for, apply_ionization_model_to_raycast, attach_kinematics,
@@ -478,6 +478,71 @@ async fn try_oracle_upstream_proxy(
     Ok(Some(val))
 }
 
+/// Size limits of the hosted bundle path. A bundle is streamed to disk (never buffered) and read
+/// with a buffered reader, so the real limits are disk and the resident size of the parsed cells
+/// plus the KD-tree; both are checked before anything big is allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostedLimits {
+    /// Largest bundle file accepted (`CGS_HOSTED_MAX_BUNDLE_MB`, default 16 GiB, never above the
+    /// disk-cache quota `CGS_CACHE_MAX_MB`, which would evict it again at once).
+    pub max_bundle_bytes: usize,
+    /// Largest estimated resident size of one loaded bundle (`CGS_HOSTED_MAX_RESIDENT_MB`,
+    /// default a quarter of RAM): one loaded plus one cached stay under half of RAM.
+    pub max_resident_bytes: usize,
+}
+
+const MIB: usize = 1024 * 1024;
+
+impl HostedLimits {
+    pub(crate) fn resolve(
+        bundle_mb: Option<usize>,
+        resident_mb: Option<usize>,
+        ram_total_bytes: u64,
+        disk_quota_bytes: u64,
+    ) -> Self {
+        let bundle = bundle_mb.unwrap_or(16 * 1024).saturating_mul(MIB);
+        let quota = usize::try_from(disk_quota_bytes).unwrap_or(usize::MAX);
+        let resident = resident_mb.map(|mb| mb.saturating_mul(MIB)).unwrap_or_else(|| {
+            usize::try_from(ram_total_bytes / 4)
+                .unwrap_or(usize::MAX)
+                .max(MAX_HF_BODY_BYTES)
+        });
+        Self {
+            max_bundle_bytes: bundle.min(quota).max(MAX_HF_BODY_BYTES),
+            max_resident_bytes: resident,
+        }
+    }
+}
+
+pub(crate) fn hosted_limits(disk_quota_bytes: u64) -> HostedLimits {
+    static RAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ram = *RAM.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        sys.total_memory()
+    });
+    let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+    HostedLimits::resolve(
+        env_mb("CGS_HOSTED_MAX_BUNDLE_MB"),
+        env_mb("CGS_HOSTED_MAX_RESIDENT_MB"),
+        ram,
+        disk_quota_bytes,
+    )
+}
+
+/// Resident estimate of a parsed bundle: the larger of the object-cache figure (112 B per gas
+/// cell) and file bytes plus a ~64 B/cell KD-tree, plus 28 B per star.
+pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64) -> u64 {
+    cells
+        .saturating_mul(112)
+        .max(file_bytes.saturating_add(cells.saturating_mul(64)))
+        .saturating_add(stars.saturating_mul(28))
+}
+
+/// Loads of bundles above this estimate run one at a time so two cannot add up to an OOM.
+const BIG_LOAD_BYTES: u64 = 1024 * MIB as u64;
+static BIG_LOAD_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 async fn load_or_fetch_hosted_bundle(
     state: &AppState,
     candidates: &[String],
@@ -487,7 +552,9 @@ async fn load_or_fetch_hosted_bundle(
     let hf_cache_root = state.cache.root().join("hf");
     let mut checked = Vec::with_capacity(candidates.len());
     let mut saw_network_or_5xx = false;
+    let mut too_large: Option<String> = None;
     let mut last_err = String::new();
+    let limits = hosted_limits(state.cache.max_bytes());
 
     for url in candidates {
         checked.push(url.clone());
@@ -519,20 +586,25 @@ async fn load_or_fetch_hosted_bundle(
         }
 
         // Download or hit confined DiskCache
-        let cache_header = match fetch_and_cache_to_disk_with_opts(
+        let cache_header = match fetch_and_cache_to_disk_capped(
             state,
             url,
             &cache_path,
-            // No total deadline: gas bundles are ~170 MB; the hosted client's connect/read
-            // timeouts still stop a stalled transfer, and `None` keeps the download resumable.
+            // No total deadline: bundles run from ~170 MB to several GB; the hosted client's
+            // connect/read timeouts still stop a stalled transfer, and `None` keeps the
+            // download resumable.
             None,
             prefer_local,
             true,
+            limits.max_bundle_bytes,
         )
         .await
         {
             Ok((_file, hdr)) => hdr.to_string(),
             Err((status, msg)) => {
+                if status == StatusCode::PAYLOAD_TOO_LARGE && too_large.is_none() {
+                    too_large = Some(format!("{url}: {msg}"));
+                }
                 if status == StatusCode::SERVICE_UNAVAILABLE
                     || status == StatusCode::BAD_GATEWAY
                     || status == StatusCode::GATEWAY_TIMEOUT
@@ -543,6 +615,44 @@ async fn load_or_fetch_hosted_bundle(
                 last_err = format!("{url}: HTTP {} ({msg})", status.as_u16());
                 continue;
             }
+        };
+
+        // Refuse before allocating: the header gives the cell count, so a bundle whose parsed
+        // size would blow the memory budget is a clear 413, not an OOM kill.
+        let probe_path = cache_path.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            let len = std::fs::metadata(&probe_path).map(|m| m.len()).unwrap_or(0);
+            GasSnapshot::inspect_cgs1_header(&probe_path)
+                .map(|h| (len, h))
+                .map_err(|e| format!("Invalid Option B CGS1 bundle: {e}"))
+        })
+        .await;
+        let est = match probe {
+            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len),
+            Ok(Err(e)) => {
+                last_err = format!("{url}: {e}");
+                continue;
+            }
+            Err(e) => {
+                saw_network_or_5xx = true;
+                last_err = format!("{url}: CGS1 header worker panicked: {e}");
+                continue;
+            }
+        };
+        if est > limits.max_resident_bytes as u64 {
+            last_err = format!(
+                "{url}: bundle needs about {} MiB resident, over the {} MiB budget \
+                 (raise CGS_HOSTED_MAX_RESIDENT_MB on a host with more RAM)",
+                est / MIB as u64,
+                limits.max_resident_bytes / MIB
+            );
+            too_large.get_or_insert_with(|| last_err.clone());
+            continue;
+        }
+        let _big_load = if est > BIG_LOAD_BYTES {
+            BIG_LOAD_SEM.acquire().await.ok()
+        } else {
+            None
         };
 
         // Load real CGS1 gas cells and build KD-tree on blocking pool
@@ -591,7 +701,11 @@ async fn load_or_fetch_hosted_bundle(
         }
     }
 
-    let status = if saw_network_or_5xx {
+    // The size refusal is the actionable message; later candidates just were not cached.
+    let status = if let Some(msg) = too_large {
+        last_err = msg;
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else if saw_network_or_5xx {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::NOT_FOUND
@@ -705,7 +819,11 @@ pub(crate) async fn hosted_raycast_handler(
         match load_or_fetch_hosted_bundle(&state, &candidates, prefer_local).await {
             Ok(v) => v,
             Err((status, checked_urls, detail)) => {
-                let fallback_reason = if status == StatusCode::SERVICE_UNAVAILABLE {
+                let fallback_reason = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    format!(
+                        "The Option B bundle for {object_id} is larger than this server's size or memory budget ({detail})."
+                    )
+                } else if status == StatusCode::SERVICE_UNAVAILABLE {
                     format!(
                         "Hugging Face Option B bundle for {object_id} is not in local cache and upstream is currently unreachable ({detail})."
                     )
@@ -899,6 +1017,73 @@ mod tests {
             panic!("expected JSON response (status={status}): {e}; body={}", String::from_utf8_lossy(&bytes))
         });
         (status, json)
+    }
+
+    #[test]
+    fn hosted_limits_defaults_and_overrides() {
+        const GIB: u64 = 1 << 30;
+        // 64 GiB RAM, 100 GiB disk quota: 16 GiB bundles, a quarter of RAM resident.
+        let l = HostedLimits::resolve(None, None, 64 * GIB, 100 * GIB);
+        assert_eq!(l.max_bundle_bytes as u64, 16 * GIB);
+        assert_eq!(l.max_resident_bytes as u64, 16 * GIB);
+        // The default 4 GiB disk quota caps the bundle (it would be evicted at once otherwise).
+        let l = HostedLimits::resolve(None, None, 64 * GIB, 4 * GIB);
+        assert_eq!(l.max_bundle_bytes as u64, 4 * GIB);
+        // A tiny quota never goes below the old 512 MiB cap; tiny RAM keeps the old 512 MiB floor.
+        let l = HostedLimits::resolve(None, None, GIB, 1);
+        assert_eq!(l.max_bundle_bytes, MAX_HF_BODY_BYTES);
+        assert_eq!(l.max_resident_bytes, MAX_HF_BODY_BYTES);
+        // Explicit settings win.
+        let l = HostedLimits::resolve(Some(9000), Some(2000), GIB, 100 * GIB);
+        assert_eq!(l.max_bundle_bytes, 9000 * MIB);
+        assert_eq!(l.max_resident_bytes, 2000 * MIB);
+    }
+
+    #[test]
+    fn resident_estimate_covers_the_largest_fire2_object() {
+        // m10v: 101.8 M cells, 84 B/cell on disk: about 8.6 GB file, 15 GB resident with the KD-tree.
+        let est = resident_estimate(101_785_186, 0, 101_785_186 * 84);
+        assert!(est > 14_000_000_000 && est < 16_000_000_000, "{est}");
+        // A TNG50 bundle (330 MB, 3.9 M cells) stays far below the old 512 MiB figure x2.
+        assert!(resident_estimate(3_937_260, 0, 330_730_112) < 700_000_000);
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_refuses_a_bundle_over_the_memory_budget_with_413() {
+        // Sparse forgery: claims 150 M cells, so the estimate is far over the 600 MiB budget
+        // and the loader must refuse from the header alone, without allocating or parsing.
+        std::env::set_var("CGS_HOSTED_MAX_RESIDENT_MB", "600");
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-budget");
+        let cache_dir = tmp.join("cache");
+        let f = cache_dir
+            .join("hf/tng50-sub488530-viz/resolve/main/gas.cgs1");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"CGS1");
+        hdr.extend_from_slice(&4u32.to_le_bytes());
+        hdr.extend_from_slice(&150_000_000u64.to_le_bytes());
+        for v in [0.0f64, 400.0, 0.0, 0.0, 0.0, 200.0] {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // code id
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // flags
+        let mut fh = std::fs::File::create(&f).unwrap();
+        std::io::Write::write_all(&mut fh, &hdr).unwrap();
+        // Sparse tail so the header probe finds a structurally complete file.
+        fh.set_len(hdr.len() as u64 + 150_000_000 * 48 + 9 * 8 + 8).unwrap(); // columns, basis, star count
+        drop(fh);
+
+        let app = crate::build_router(AppState::new(tmp.join("ui"), cache_dir));
+        let (status, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({"object_id": "cgm-488530", "p0": [20.0, -150.0, 0.0], "p1": [20.0, 150.0, 0.0],
+                               "scale": "CGM", "suite": "TNG50-1", "prefer_local": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "body={body}");
+        assert_eq!(body["available"], false);
+        assert!(body["error"].as_str().unwrap().contains("CGS_HOSTED_MAX_RESIDENT_MB"), "{body}");
     }
 
     #[tokio::test]

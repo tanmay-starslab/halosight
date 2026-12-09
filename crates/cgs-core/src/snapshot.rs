@@ -19,7 +19,7 @@ use thiserror::Error;
 pub const CGS1_MAGIC: &[u8; 4] = b"CGS1";
 pub const CGS1_VERSION_LATEST: u32 = 4;
 /// Upper bounds on CGS1 particle/cell counts to prevent OOM from corrupt or hostile headers.
-pub const MAX_CGS1_CELLS: usize = 100_000_000;
+pub const MAX_CGS1_CELLS: usize = 200_000_000;
 pub const MAX_CGS1_STARS: usize = 50_000_000;
 pub const MAX_CGS1_BHS: usize = 1_000_000;
 /// Upper bound on a single decompressed `.npy` entry inside an `.npz` archive (512 MiB)

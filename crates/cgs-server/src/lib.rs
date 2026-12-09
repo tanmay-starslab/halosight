@@ -767,7 +767,9 @@ impl AppState {
             local_viz_inflight: local_viz::new_local_viz_inflight(),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
                 OBJECT_CACHE_LIMIT,
-                OBJECT_CACHE_MAX_BYTES,
+                // A multi-GB real-cell bundle must stay cached, or every ray re-parses it.
+                OBJECT_CACHE_MAX_BYTES
+                    .max(hosted_raycast::hosted_limits(u64::MAX).max_resident_bytes),
                 OBJECT_CACHE_TTL,
             ))),
             object_inflight: Arc::new(Mutex::new(HashMap::new())),
