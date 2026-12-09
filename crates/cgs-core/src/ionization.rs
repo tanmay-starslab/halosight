@@ -6099,7 +6099,9 @@ with h5py.File(out_path, "w") as hf:
     /// `log10 f(O II), log10 f(O III), log10 f(N II)` and `log10 4 pi j` of [O II] 3726+3729 and
     /// [O III] 5007 [erg s^-1 cm^-3], read from `grid_c23_fg20.hdf5` (the grid whose 16-ion
     /// quantization is byte-identical to the shipped `cloudy_ions_16_c23_fg20.bin`).
-    const C23_OXYGEN_NODES: [(f64, f64, f64, f64, [f64; 3], [f64; 2]); 5] = [
+    /// `(z, log nH, [Z/Zsun], log T, log10 f [O II, O III, N II], log10 4 pi j [O II, O III])`.
+    type C23Node = (f64, f64, f64, f64, [f64; 3], [f64; 2]);
+    const C23_OXYGEN_NODES: [C23Node; 5] = [
         (0.0, -4.0, 0.2, 4.0, [-1.313, -0.213, -1.354], [-32.829, -31.728]),
         (0.0, -3.0, 0.2, 4.5, [-0.276, -0.350, -0.323], [-28.858, -29.189]),
         (0.0, -2.0, 0.2, 4.8, [-0.534, -0.158, -0.608], [-26.966, -26.935]),
