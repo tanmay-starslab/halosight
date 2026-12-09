@@ -103,8 +103,12 @@ def test_centre_offset_is_applied_to_positions_only(bhc, off_kpc):
     x_box = c_bridge + np.stack([arrays[k] for k in ("x_kpc", "y_kpc", "z_kpc")], axis=1) @ np.asarray(meta["file_to_local_basis"])
     xyz, vxyz, bxyz = bhc.VECTOR_KEYS
     arrays |= {b: arrays[v].copy() for b, v in zip(bxyz, vxyz)}
-    bhc.to_viz_frame(meta, arrays, r.tolist(), c_viz.tolist(), 246.35, 400.0)
+    stars = {k: arrays[k].copy() for k in (*xyz, *vxyz)}
+    arrays["_black_holes"] = {k: arrays[k][:3].copy() for k in (*xyz, *vxyz)}
+    bhc.to_viz_frame(meta, arrays, r.tolist(), c_viz.tolist(), 246.35, 400.0, stars=stars)
     np.testing.assert_allclose(np.stack([arrays[k] for k in xyz], axis=1), (x_box - c_viz) @ r.T, atol=1e-3)
+    for blk, n in ((stars, 50), (arrays["_black_holes"], 3)):  # same shift for stars and BHs
+        np.testing.assert_allclose(np.stack([blk[k] for k in xyz], axis=1), ((x_box - c_viz) @ r.T)[:n], atol=1e-3)
     np.testing.assert_allclose(np.stack([arrays[k] for k in vxyz], axis=1), want_v, atol=1e-3)
     np.testing.assert_allclose(np.stack([arrays[k] for k in bxyz], axis=1), want_v, atol=1e-3)
     np.testing.assert_allclose(meta["center_offset_kpc"], c_bridge - c_viz, atol=1e-9)
