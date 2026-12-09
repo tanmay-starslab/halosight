@@ -46,6 +46,22 @@
     "FeXVII"
   ],
   "raw_sha256": "124f316db23168ddab91e7e31aa3c298901230cfe7d49708f901dd5c02a13f13",
+  "extra": {
+    "file": "cloudy_ions_extra_c23_fg20.bin",
+    "shape": [
+      3,
+      5,
+      56,
+      6,
+      61
+    ],
+    "ions": [
+      "OII",
+      "OIII",
+      "NII"
+    ],
+    "raw_sha256": "5f890e3583b8ca3a89b55f79969a4dbf74335e4932daf5a1e05e75ac58112f9e"
+  },
   "provenance": {
     "cloudy_version": "c23.01",
     "cloudy_exe_sha256": "6604ee9b2789d935014c8618ee4407390060cb2ca8461d62e1326e1e0fd8a394",
@@ -54,6 +70,7 @@
     "deck_reference": "temet cosmo/cloudyGrid.py @ 47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8",
     "model_wall_hours": 292.51,
     "cloudy_trim": "CLOUDY default (trimhi 1e-6, trimlo 1e-10): trimmed stages are stored as q = 0, so q = 0 in an upper ion stage can mean anything below about 1e-6",
+    "self_shielding": "temet-fg09",
     "generator": "scripts/cloudy_c23_fg20_grid.py"
   }
 }
