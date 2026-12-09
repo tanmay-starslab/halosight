@@ -117,7 +117,9 @@ def sha256(path: str) -> str:
 
 
 def load_cells(cells_dir: str, vel_path: str):
-    ld = lambda k: np.load(os.path.join(cells_dir, f"cells_{k}.npy"), mmap_mode="r")
+    def ld(k):
+        return np.load(os.path.join(cells_dir, f"cells_{k}.npy"), mmap_mode="r")
+
     pos = np.asarray(ld("pos_disk"), dtype=np.float64)
     vals = {k: np.asarray(ld(k), dtype=np.float64) for k in LOG_FIELDS}
     vel = np.asarray(np.load(vel_path, mmap_mode="r"), dtype=np.float64)

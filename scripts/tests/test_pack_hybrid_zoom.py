@@ -23,7 +23,8 @@ def test_synthetic_pack_round_trip(tmp_path):
     # same multiset of cells (positions) as the input
     assert np.allclose(np.sort(rec["pos"][:, 0]), np.sort(pos[:, 0].astype(np.float32)))
     # every log field decodes within half a u16 step of the input (matched by position)
-    order = np.lexsort(pos.T[::-1]); order_r = np.lexsort(rec["pos"].astype(np.float64).T[::-1])
+    order = np.lexsort(pos.T[::-1])
+    order_r = np.lexsort(rec["pos"].astype(np.float64).T[::-1])
     for f in meta["fields"][:15]:
         q = rec["q"][order_r, f["slot"]]
         v = vals[f["name"]][order]
