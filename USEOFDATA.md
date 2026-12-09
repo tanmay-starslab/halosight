@@ -60,6 +60,9 @@ To keep desktop downloads compact and real-time GPU raymarching smooth without s
    - For local snapshots, `cgs-core::volume` splats unstructured cells into concentric nested `u8` cubes (`128^3` default, `256^3` optional) using fixed per-field display bounds matching `tng50-viz/2`. **Important:** All absorption spectra, column densities, equivalent widths, and 1D `los_profile` measurements are computed directly on the un-voxelized 3D Voronoi/SPH gas cells (`cgs-core::raycast`), never from display-quantized `u8` cubes.
 5. **1D `los_profile` Extrema-Preserving Decimation:**
    - Ray traversals exceeding `256` cells are downsampled to `<= 256` `LosSample` points for UI plotting while explicitly preserving per-bucket density and temperature extrema. Full cell-by-cell arrays are used internally for Voigt optical depth integration.
+6. **Hosted gas-cell bundles (`gas.cgs1`) for custom sightlines:**
+   - `POST /api/hosted/raycast` casts on the object's real gas cells from `<hf_base_url>/gas.cgs1`. The bundle is built by `scripts/build_hosted_cells.py` from the object's public cutout: every cell, no subsampling, with per-cell `GFM_Metals` element fractions and `X_H` (tracked abundances) and the snapshot `NeutralHydrogenAbundance`. Cells are rotated into the viz pack frame (`manifest_v2.json` `frame.rows`), the frame the 3D picker uses.
+   - TNG50-1 subhalo 488530: built from `tanmay-starslab/tng50-sub488530-cgm/cutout_slim_R400_sub488530.hdf5` (2,028,706 cells, r − h < 400 kpc). That slim cutout has no `StarFormationRate`, so star-forming cells are found by the n_H ≥ 0.10 cm⁻³ threshold (Section 3, item 3), not by SFR > 0.
 
 ---
 

@@ -1,0 +1,56 @@
+"""scripts/build_hosted_cells.py: bridge-frame cells are re-expressed in the viz-pack frame."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+SCRIPT = Path(__file__).resolve().parent.parent / "build_hosted_cells.py"
+
+
+@pytest.fixture(scope="module")
+def bhc():
+    spec = importlib.util.spec_from_file_location("build_hosted_cells", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _rot(seed):
+    q, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(3, 3)))
+    return q * np.sign(np.linalg.det(q))
+
+
+def _case(center):
+    rng = np.random.default_rng(1)
+    x_box = center + rng.normal(scale=100.0, size=(50, 3))
+    v_box = rng.normal(scale=200.0, size=(50, 3))
+    b, r = _rot(2), _rot(3)
+    loc, vloc = (x_box - center) @ b.T, v_box @ b.T
+    arrays = {k: loc[:, i].astype("<f4") for i, k in enumerate(("x_kpc", "y_kpc", "z_kpc"))}
+    arrays |= {k: vloc[:, i].astype("<f4") for i, k in enumerate(("vx_kms", "vy_kms", "vz_kms"))}
+    meta = {"center_kpc": tuple(center), "file_to_local_basis": b.tolist(), "rvir_kpc": 999.0}
+    return meta, arrays, r, (x_box - center) @ r.T, v_box @ r.T
+
+
+def test_cells_land_in_viz_frame(bhc):
+    center = np.array([41686.4, 29121.3, 6969.3])
+    meta, arrays, r, want_x, want_v = _case(center)
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35)
+    got_x = np.stack([arrays[k] for k in ("x_kpc", "y_kpc", "z_kpc")], axis=1)
+    got_v = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1)
+    np.testing.assert_allclose(got_x, want_x, atol=1e-3)
+    np.testing.assert_allclose(got_v, want_v, atol=1e-3)
+    np.testing.assert_allclose(np.asarray(meta["file_to_local_basis"]), r)
+    assert meta["rvir_kpc"] == 246.35
+
+
+def test_centre_mismatch_is_refused(bhc):
+    center = np.array([100.0, 200.0, 300.0])
+    meta, arrays, r, _, _ = _case(center)
+    with pytest.raises(ValueError, match="centre"):
+        bhc.to_viz_frame(meta, arrays, r.tolist(), (center + 1.0).tolist(), 246.35)
