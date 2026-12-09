@@ -112,3 +112,21 @@ GASS10 / Asplund et al. 2009 solar abundances; Morton 2003 & Verner et al.
 Publications using derived visualizations, column densities, equivalent widths,
 or synthetic spectra produced with HaloSight must cite the relevant
 upstream simulation papers and CLOUDY release listed in this document.
+
+---
+
+## 7. Data-Use Terms by Source
+
+Checked against the publishers' own pages on 2026-12-09.
+
+- **IllustrisTNG, TNG50, TNG100, TNG300** (<https://www.tng-project.org/data/docs/background/>, Citation Request). The project states no formal licence and no redistribution terms. It asks that work using the data cite the data release paper, Nelson et al. (2019), arXiv:[1812.05609](https://arxiv.org/abs/1812.05609). TNG100 and TNG300 users also cite Pillepich et al. (2018b), Springel et al. (2018), Nelson et al. (2018a), Naiman et al. (2018) and Marinacci et al. (2018). TNG50 users also cite Nelson et al. (2019, outflows) and Pillepich et al. (2019). Papers on model or numerical details can cite Weinberger et al. (2017) and Pillepich et al. (2018a). Supplementary catalogues carry their own requested citations (<https://www.tng-project.org/data/docs/specifications/>). The project asks for the names "IllustrisTNG" or "TNG", and "TNG50", "TNG100", "TNG300" for single runs. Because no redistribution licence is stated, derived TNG cutouts and cubes hosted on Hugging Face rest on the project's public data release and are not relicensed by HaloSight's MIT licence. Users must cite as above.
+- **FIRE-2** (<https://flathub.flatironinstitute.org/fire>). The public release is under CC BY 4.0. Cite Wetzel et al. (2023) and Wetzel et al. (2025), Hopkins (2015) for GIZMO, Hopkins et al. (2018) for the FIRE-2 model, and the paper that introduced each simulation used (Tables 1 to 3 of Wetzel et al. 2023 and the Data Release 2 table of Wetzel et al. 2025). CC BY 4.0 requires attribution and an indication of changes. The cutouts, cubes and spectra HaloSight derives from FIRE-2 are such changes.
+- **STARFORGE**: see Section 4.
+- **CLOUDY tables, atomic data, other simulation suites**: citations as listed in Sections 1 and 2.
+
+Not verified here (no primary source read, so treat as open):
+
+- The terms of the Illustris-1, SIMBA, Auriga, CAMELS, AGORA, EAGLE, FOGGIE, TIGRESS and SILCC data releases, and of the DREAMS products.
+- The licence text of CLOUDY and of the STScI COS LSF tables as redistributed in `crates/cgs-core/data/`.
+- The licences of the optional upstream Python engines that the Dual-Engine toolkits call (they are not vendored).
+- The Hugging Face dataset cards of `tanmay-starslab/{multiphase-ism,cgm-atlas,icm-atlas,igm-atlas}`. They were not readable without a token from the audit host. Each card should name the source simulation, its data release and citation, and the FIRE-2 CC BY 4.0 notice for FIRE-derived files.
