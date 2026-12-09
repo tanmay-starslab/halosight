@@ -340,7 +340,7 @@ export function itToolkitModalProUx(c: ToolkitModalProUxCase): void {
 /** Shared skeleton primitives: role/aria contract plus light-theme and reduced-motion CSS behaviour. */
 export function itSharedSkeletonCss(label: string): void {
   it('renders skeleton primitives with status semantics, light-theme cards and motion-free shimmer under reduced motion', async () => {
-    const observed: Record<string, { bg: string }> = {};
+    const observed: Record<string, { bg: string; line: string; title: string }> = {};
     for (const [key, opts] of [
       ['dark', { theme: 'dark' as const }],
       ['light', { theme: 'light' as const }],
@@ -356,10 +356,18 @@ export function itSharedSkeletonCss(label: string): void {
         assert.equal(stack.getAttribute('aria-label'), label);
         const card = host.querySelector<HTMLElement>('.cgs-skeleton-card')!;
         assert.equal(card.getAttribute('aria-hidden'), 'true');
-        observed[key] = { bg: getComputedStyle(card).backgroundColor };
+        const line = host.querySelector<HTMLElement>('.cgs-skeleton-line:not(.cgs-skeleton-line--title)')!;
+        const title = host.querySelector<HTMLElement>('.cgs-skeleton-line--title')!;
+        observed[key] = {
+          bg: getComputedStyle(card).backgroundColor,
+          line: getComputedStyle(line).backgroundColor,
+          title: getComputedStyle(title).backgroundColor,
+        };
       }, opts);
     }
     assert.notEqual(observed.light.bg, observed.dark.bg, 'light theme must restyle .cgs-skeleton-card');
+    assert.notEqual(observed.light.line, observed.dark.line, 'light theme must restyle .cgs-skeleton-line');
+    assert.notEqual(observed.light.title, observed.dark.title, 'light theme must restyle .cgs-skeleton-line--title');
 
     await withDom(({ document }) => {
       injectSharedCss(document);

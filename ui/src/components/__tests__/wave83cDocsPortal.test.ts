@@ -1,223 +1,233 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import type { CommandPaletteActions } from '../CommandPalette';
-import type { ScaleRailActions } from '../ScaleRail';
+import { Window } from 'happy-dom';
+import { store } from '../../state/store';
+import { withDom } from '../../test/domHarness';
+import { readRepoFile, withDocsSite, type MountedDocs } from '../../test/docsSite';
+import { CommandPalette } from '../CommandPalette';
+import { ScaleRail } from '../ScaleRail';
 
-const REPO_ROOT = resolve(process.cwd(), '..');
+const CDN_HOSTS = ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com', 'fonts.googleapis.com'];
 
-function readRepoFile(rel: string): string {
-  return readFileSync(resolve(REPO_ROOT, rel), 'utf8');
+/** Rendered text of a doc section, or of an h3 subsection up to the next heading. */
+function sectionText(d: MountedDocs, id: string): string {
+  const el = d.doc.getElementById(id);
+  assert.ok(el, `#${id} must exist`);
+  if (el.tagName !== 'H3') return el.textContent ?? '';
+  const parts = [el.textContent ?? ''];
+  for (let n = el.nextElementSibling; n && n.tagName !== 'H2' && n.tagName !== 'H3'; n = n.nextElementSibling) {
+    parts.push(n.textContent ?? '');
+  }
+  return parts.join(' ');
 }
 
-describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration', () => {
-  it('exposes onOpenDocs in ScaleRailActions and CommandPaletteActions and wires both in main.ts', () => {
-    const railKey: keyof ScaleRailActions = 'onOpenDocs';
-    const paletteKey: keyof CommandPaletteActions = 'onOpenDocs';
-    assert.equal(railKey, 'onOpenDocs');
-    assert.equal(paletteKey, 'onOpenDocs');
+function assertTocTarget(d: MountedDocs, id: string): void {
+  assert.ok(d.doc.querySelector(`#docs-sidebar a[href="#${id}"]`), `Sidebar TOC must link to #${id}`);
+  assert.ok(d.doc.getElementById(id), `#${id} must exist`);
+}
 
-    const railSrc = readRepoFile('ui/src/components/ScaleRail.ts');
-    assert.ok(railSrc.includes('data-rail-util="open-docs"'), 'ScaleRail must render open-docs button');
-    assert.ok(
-      railSrc.includes('data-tooltip="Open Searchable Documentation (/docs)"'),
-      'ScaleRail Docs button must use single unified data-tooltip',
-    );
-    const docsBtnMatch = railSrc.match(/<button[^>]*data-rail-util="open-docs"[^>]*>/);
-    assert.ok(docsBtnMatch, 'open-docs button markup must exist');
-    assert.ok(!docsBtnMatch[0].includes('title='), 'open-docs button must not have native title');
-    assert.ok(!docsBtnMatch[0].includes('data-tip='), 'open-docs button must not have legacy data-tip');
+function searchIds(d: MountedDocs, q: string): string[] {
+  return d.search.search(q).map((r) => r.entry.id);
+}
 
-    const paletteSrc = readRepoFile('ui/src/components/CommandPalette.ts');
-    assert.ok(
-      paletteSrc.includes("'Open Documentation Portal (/docs)'"),
-      'CommandPalette must register Open Documentation Portal (/docs)',
-    );
-    assert.ok(
-      paletteSrc.includes('this.extraActions.onOpenDocs'),
-      'CommandPalette must invoke extraActions.onOpenDocs',
-    );
+/** Static asset hygiene for the shipped docs files and the rendered page. */
+function assertHygiene(d: MountedDocs): void {
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u;
+  const text = d.doc.body.textContent ?? '';
+  assert.ok(!text.includes('\u00b7') && !text.includes('\u2022'), 'rendered docs must not show middle dots or bullets');
+  assert.ok(!emojiRe.test(text), 'rendered docs must not show emoji');
+  assert.equal(d.doc.querySelectorAll('[title]').length, 0, 'use data-tooltip, not title=');
+  for (const el of Array.from(d.doc.querySelectorAll('link[href], script[src], img[src]'))) {
+    const ref = el.getAttribute('href') ?? el.getAttribute('src') ?? '';
+    assert.ok(!CDN_HOSTS.some((h) => ref.includes(h)), `docs page must not load ${ref}`);
+  }
+  for (const file of ['docs-site/styles.css', 'docs-site/docs.js']) {
+    const content = readRepoFile(file);
+    assert.ok(!content.includes('\u00b7') && !content.includes('\u2022') && !emojiRe.test(content), `${file} hygiene`);
+    for (const h of CDN_HOSTS) assert.ok(!content.includes(h), `${file} must not reference ${h}`);
+  }
+}
 
+describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration (mounted)', () => {
+  it('opens the docs portal from the ScaleRail button and the Command Palette action', async () => {
+    await withDom(async ({ window, document }) => {
+      let railCalls = 0;
+      const rail = new ScaleRail({ onOpenDocs: () => railCalls++ });
+      document.body.appendChild(rail.el);
+      const btn = rail.el.querySelector<HTMLButtonElement>('[data-rail-util="open-docs"]')!;
+      assert.ok(btn, 'ScaleRail renders an open-docs button');
+      assert.equal(btn.getAttribute('data-tooltip'), 'Open Searchable Documentation (/docs)');
+      assert.equal(btn.hasAttribute('title'), false, 'no native title tooltip');
+      assert.equal(btn.hasAttribute('data-tip'), false, 'no legacy data-tip tooltip');
+      btn.click();
+      assert.equal(railCalls, 1, 'clicking the rail button opens the docs portal');
+
+      let paletteCalls = 0;
+      const palette = new CommandPalette(() => {}, { onOpenDocs: () => paletteCalls++ });
+      document.body.appendChild(palette.el);
+      try {
+        store.patch({ paletteOpen: true });
+        await new Promise((r) => setTimeout(r, 25));
+        const input = palette.el.querySelector<HTMLInputElement>('.palette-input')!;
+        input.value = 'documentation portal';
+        input.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const row = Array.from(palette.el.querySelectorAll<HTMLButtonElement>('.palette-row')).find((r) =>
+          (r.textContent ?? '').includes('Open Documentation Portal (/docs)'),
+        );
+        assert.ok(row, 'palette lists "Open Documentation Portal (/docs)"');
+        row.click();
+        assert.equal(paletteCalls, 1, 'running the palette action opens the docs portal');
+      } finally {
+        store.patch({ paletteOpen: false });
+      }
+    });
+
+    // Residual source check: main.ts cannot be mounted in a unit test.
     const mainSrc = readRepoFile('ui/src/main.ts');
-    assert.ok(mainSrc.includes('const openDocsPortal ='), 'main.ts must define openDocsPortal');
-    assert.ok(mainSrc.includes("id: 'docs-portal'"), 'openDocsPortal must open docs-portal floating window');
-    assert.ok(
-      (mainSrc.match(/onOpenDocs:\s*\(\)\s*=>\s*openDocsPortal\(\)/g) ?? []).length >= 2,
-      'main.ts must wire onOpenDocs in both ScaleRail and CommandPalette',
-    );
+    assert.ok(mainSrc.includes("id: 'docs-portal'"), 'openDocsPortal opens the docs-portal floating window');
+    assert.ok((mainSrc.match(/onOpenDocs:\s*\(\)\s*=>\s*openDocsPortal\(\)/g) ?? []).length >= 2);
   });
 
-  it('ships zero-CDN docs-site/ assets with full-text search and copy-code controls', () => {
-    const html = readRepoFile('docs-site/index.html');
-    const css = readRepoFile('docs-site/styles.css');
-    const js = readRepoFile('docs-site/docs.js');
+  it('serves a zero-CDN docs page with sidebar TOC, full-text search, copy-code buttons and calm graphite tokens', async () => {
+    await withDocsSite((d) => {
+      assert.ok(d.doc.getElementById('docs-search'));
+      assert.ok(d.doc.getElementById('docs-sidebar'));
+      const blocks = d.doc.querySelectorAll('.code-block').length;
+      assert.ok(blocks > 0);
+      assert.equal(d.doc.querySelectorAll('.code-block .copy-btn').length, blocks, 'every code block gets a copy button');
+      assert.ok(searchIds(d, 'install').length > 0, 'full-text search returns results');
 
-    assert.ok(html.includes('id="docs-search"'), 'docs-site/index.html must include search input');
-    assert.ok(html.includes('id="docs-sidebar"'), 'docs-site/index.html must include sidebar TOC');
-    assert.ok(css.includes('--bg-sidebar: #171717'), 'docs-site/styles.css must use calm graphite dark surface');
-    assert.ok(css.includes('--bg-main: #ffffff'), 'docs-site/styles.css must include warm-neutral light surface');
-    assert.ok(js.includes('buildSearchIndex'), 'docs-site/docs.js must include full-text search index');
-    assert.ok(js.includes('copy-btn'), 'docs-site/docs.js must attach copy-code buttons');
+      const root = d.doc.documentElement;
+      const varOf = (name: string) => d.win.getComputedStyle(root as never).getPropertyValue(name).trim();
+      root.setAttribute('data-theme', 'dark');
+      assert.equal(varOf('--bg-sidebar'), '#171717', 'calm graphite dark sidebar');
+      root.setAttribute('data-theme', 'light');
+      assert.equal(varOf('--bg-main'), '#ffffff', 'warm-neutral light main surface');
+      assertHygiene(d);
+    });
   });
 
-  it('Wave 86A: includes searchable macOS Desktop (.dmg + xattr -cr) and Offline-First Packs (CGSPACK1 + 3-tier LOD) guides with zero CDN/title/dots', () => {
-    const html = readRepoFile('docs-site/index.html');
-    const css = readRepoFile('docs-site/styles.css');
-    const js = readRepoFile('docs-site/docs.js');
+  it('Wave 86A: documents macOS desktop (.dmg + xattr -cr) and offline packs (CGSPACK1 + 3-tier LOD), all searchable', async () => {
+    await withDocsSite((d) => {
+      assertTocTarget(d, 'macos-desktop-install');
+      const mac = sectionText(d, 'macos-desktop-install');
+      for (const s of ['./scripts/build-macos-dmg.sh', 'xattr -cr', 'GitHub Releases']) assert.ok(mac.includes(s), `macOS guide: ${s}`);
+      assert.ok(searchIds(d, 'xattr gatekeeper').includes('macos-desktop-install'), 'h3 data-keywords are searchable');
 
-    // Zero external CDN, zero middle dots/bullets, zero raw title= attributes
-    for (const [name, content] of [
-      ['index.html', html],
-      ['styles.css', css],
-      ['docs.js', js],
-    ] as const) {
-      assert.ok(!content.includes('\u00b7'), `${name} must not contain middle dot U+00B7`);
-      assert.ok(!content.includes('\u2022'), `${name} must not contain bullet U+2022`);
-      for (const cdn of ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com', 'fonts.googleapis.com']) {
-        assert.ok(!content.includes(cdn), `${name} must not reference external CDN ${cdn}`);
+      assertTocTarget(d, 'offline-packs-lod');
+      for (const id of ['lod-tier-architecture', 'cgspack1-format']) assert.ok(d.doc.getElementById(id), `#${id}`);
+      const offline = sectionText(d, 'offline-packs-lod');
+      for (const s of [
+        'CGSPACK1',
+        '.cgs-pack',
+        'scripts/build_offline_preview_pack.py',
+        'cgs serve --snapshot demo-cgm',
+        '<1 ms',
+        '~15 MB',
+        '256\u00b3',
+        'Hugging Face',
+      ]) {
+        assert.ok(offline.includes(s), `offline guide: ${s}`);
       }
-    }
-    assert.ok(!/\btitle=/.test(html), 'docs-site/index.html must not contain raw HTML title= attributes');
+      assert.ok(!offline.includes('CGS_SNAPSHOT=demo-cgm cgs serve'), 'no unsupported CGS_SNAPSHOT env var');
+      assert.ok(searchIds(d, 'CGSPACK1').some((id) => ['offline-packs-lod', 'cgspack1-format'].includes(id)));
 
-    // macOS & Desktop Installation Guide markers + TOC link
-    assert.ok(html.includes('href="#macos-desktop-install"'), 'Sidebar TOC must link to #macos-desktop-install');
-    assert.ok(html.includes('id="macos-desktop-install"'), 'index.html must contain #macos-desktop-install');
-    assert.ok(html.includes('./scripts/build-macos-dmg.sh'), 'macOS guide must document ./scripts/build-macos-dmg.sh');
-    assert.ok(html.includes('xattr -cr'), 'macOS guide must document Gatekeeper xattr -cr note');
-    assert.ok(html.includes('GitHub Releases'), 'macOS guide must mention GitHub Releases .dmg');
-
-    // Offline-First Packs (CGSPACK1) & Google-Earth Progressive LOD Guide markers + TOC links
-    assert.ok(html.includes('href="#offline-packs-lod"'), 'Sidebar TOC must link to #offline-packs-lod');
-    assert.ok(html.includes('id="offline-packs-lod"'), 'index.html must contain #offline-packs-lod');
-    assert.ok(html.includes('id="lod-tier-architecture"'), 'index.html must contain #lod-tier-architecture');
-    assert.ok(html.includes('id="cgspack1-format"'), 'index.html must contain #cgspack1-format');
-    assert.ok(html.includes('CGSPACK1'), 'Offline guide must document CGSPACK1 format');
-    assert.ok(html.includes('.cgs-pack'), 'Offline guide must document local .cgs-pack cache');
-    assert.ok(
-      html.includes('scripts/build_offline_preview_pack.py'),
-      'Offline guide must document scripts/build_offline_preview_pack.py'
-    );
-    assert.ok(
-      html.includes('cgs serve --snapshot demo-cgm'),
-      'Offline guide must document valid cgs serve --snapshot invocation'
-    );
-    assert.ok(
-      !html.includes('CGS_SNAPSHOT=demo-cgm cgs serve'),
-      'Offline guide must not document unsupported CGS_SNAPSHOT env var with cgs serve'
-    );
-    assert.ok(html.includes('&lt;1 ms'), 'Offline guide must document Tier 1 <1 ms instant prior');
-    assert.ok(html.includes('~15 MB'), 'Offline guide must document ~15 MB 64^3 preview pack');
-    assert.ok(html.includes('256&sup3;'), 'Offline guide must document Tier 2 256^3 local cache');
-    assert.ok(html.includes('Hugging Face'), 'Offline guide must document Tier 3 on-demand Hugging Face streaming');
-
-    // docs.js search engine indexes subsection data-keywords and supports searchEntries + ?q= deep links
-    assert.ok(js.includes("h3.getAttribute('data-keywords')"), 'docs.js must index subsection data-keywords');
-    assert.ok(js.includes('function searchEntries('), 'docs.js must define searchEntries helper');
-    assert.ok(js.includes('window.HaloSightDocsSearch'), 'docs.js must expose HaloSightDocsSearch');
-    assert.ok(js.includes("replace(/'/g, '&#39;')"), 'docs.js escapeHtml must escape single quotes');
-    assert.ok(
-      js.includes('`${prefix}${highlightTerms(raw, terms)}${suffix}`'),
-      'docs.js makeSnippet must highlight raw text before wrapping synthetic ellipsis',
-    );
+      // Search UI: typed queries render highlighted, escaped snippets.
+      const input = d.doc.getElementById('docs-search') as HTMLInputElement;
+      input.value = "xattr '<b>";
+      input.dispatchEvent(new d.win.Event('input', { bubbles: true }) as unknown as Event);
+      const results = d.doc.getElementById('search-results')!;
+      assert.equal(results.querySelector('b'), null, 'query text must be escaped, not parsed as markup');
+      input.value = 'xattr';
+      input.dispatchEvent(new d.win.Event('input', { bubbles: true }) as unknown as Event);
+      assert.ok(results.querySelector('mark'), 'matched terms are highlighted');
+      assertHygiene(d);
+    });
   });
 
-  it('Wave 86A: aligns secondary view stylesheets (2D Maps, Spectra, Analysis, Data Explorer) to Calm Graphite tokens without #000000 surfaces', () => {
-    const obs2d = readRepoFile('ui/src/styles/observatory-2d-inspector.css');
-    const spectra = readRepoFile('ui/src/styles/spectra-observatory.css');
-    const scaling = readRepoFile('ui/src/styles/scaling-explorer-modal.css');
-    const hdf5 = readRepoFile('ui/src/styles/hdf5-modal.css');
-
-    for (const [name, content] of [
-      ['observatory-2d-inspector.css', obs2d],
-      ['spectra-observatory.css', spectra],
-      ['scaling-explorer-modal.css', scaling],
-      ['hdf5-modal.css', hdf5],
-    ] as const) {
-      assert.ok(
-        !/background(?:-color)?\s*:\s*(?:#000(?:000)?\b|rgb\(\s*0\s*,\s*0\s*,\s*0\s*\))/i.test(content),
-        `${name} must not use pure #000000 backgrounds`,
-      );
-      assert.ok(content.includes('var(--border-subtle)'), `${name} should use var(--border-subtle)`);
-    }
-
-    assert.ok(!obs2d.includes('rgba(6, 9, 15, 0.62)'), 'observatory-2d-inspector.css must replace dark navy scrim');
-    assert.ok(!spectra.includes('rgba(14, 17, 25, 0.92)'), 'spectra-observatory.css must replace dark navy subset badge');
-    assert.ok(!spectra.includes('rgba(20, 18, 13, 0.94)'), 'spectra-observatory.css must replace dark hardcoded caliper badge');
-    assert.ok(!hdf5.includes('background: rgba(0, 0, 0, 0.22)'), 'hdf5-modal.css must use var(--bg-canvas) on filter input');
-  });
-
-  it('Wave 93C: documents Astro-3DGS/CGSSPLT1, yt 2D Maps/DS9 .reg/Blink, and Literature/CLOUDY c23.01/IFU with searchable zero-CDN hygiene', () => {
-    const html = readRepoFile('docs-site/index.html');
-    const css = readRepoFile('docs-site/styles.css');
-    const js = readRepoFile('docs-site/docs.js');
-
-    // Strict hygiene: zero CDN, zero raw title=, zero middle dots/bullets, zero emojis
-    const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u;
-    for (const [name, content] of [
-      ['index.html', html],
-      ['styles.css', css],
-      ['docs.js', js],
-    ] as const) {
-      assert.ok(!emojiRe.test(content), `${name} must not contain emojis`);
-      assert.ok(!content.includes('\u00b7'), `${name} must not contain middle dot U+00B7`);
-      assert.ok(!content.includes('\u2022'), `${name} must not contain bullet U+2022`);
-      for (const cdn of ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com', 'fonts.googleapis.com']) {
-        assert.ok(!content.includes(cdn), `${name} must not reference external CDN ${cdn}`);
+  it('Wave 86A: secondary view stylesheets use Calm Graphite tokens without pure-black surfaces', async () => {
+    const win = new Window();
+    try {
+      for (const file of [
+        'observatory-2d-inspector.css',
+        'spectra-observatory.css',
+        'scaling-explorer-modal.css',
+        'hdf5-modal.css',
+      ]) {
+        const style = win.document.createElement('style');
+        style.textContent = readRepoFile(`ui/src/styles/${file}`);
+        win.document.head.appendChild(style);
+        const decls = Array.from(style.sheet!.cssRules)
+          .flatMap((r) => {
+            const rule = r as unknown as CSSStyleRule & { cssRules?: CSSRuleList };
+            return rule.style ? [rule] : Array.from(rule.cssRules ?? []).map((x) => x as unknown as CSSStyleRule);
+          })
+          .filter((r) => r.style);
+        for (const r of decls) {
+          const bg = `${r.style.backgroundColor} ${r.style.background}`.toLowerCase();
+          assert.ok(!/#000(000)?\b|rgb\(\s*0,\s*0,\s*0\s*\)(?!\s*,)/.test(bg), `${file} ${r.selectorText}: pure black background`);
+        }
+        const cssText = decls.map((r) => r.style.cssText).join(';');
+        assert.ok(cssText.includes('var(--border-subtle)'), `${file} should use var(--border-subtle)`);
+        const banned: Record<string, string[]> = {
+          'observatory-2d-inspector.css': ['rgba(6, 9, 15, 0.62)'],
+          'spectra-observatory.css': ['rgba(14, 17, 25, 0.92)', 'rgba(20, 18, 13, 0.94)'],
+          'hdf5-modal.css': ['rgba(0, 0, 0, 0.22)'],
+        };
+        for (const c of banned[file] ?? []) assert.ok(!cssText.includes(c), `${file} must not use ${c}`);
       }
+    } finally {
+      await win.happyDOM.close();
     }
-    assert.ok(!/\btitle=/.test(html), 'docs-site/index.html must not contain raw HTML title= attributes');
+  });
 
-    // Section 1: Astro-3DGS & Progressive CGSSPLT1 Packs
-    for (const id of ['astro-3dgs', 'astro-3dgs-physics', 'cgssplt1-packs']) {
-      assert.ok(html.includes(`href="#${id}"`), `Sidebar TOC must link to #${id}`);
-      assert.ok(html.includes(`id="${id}"`), `index.html must contain #${id}`);
-    }
-    assert.ok(html.includes('CGSSPLT1'), 'Astro-3DGS section must document CGSSPLT1');
-    assert.ok(html.includes('Beer-Lambert'), 'Astro-3DGS section must document Beer-Lambert dust mode');
-    assert.ok(html.includes('Optically-Thin'), 'Astro-3DGS section must document optically-thin additive mode');
-    assert.ok(html.includes('strictly training-free'), 'Astro-3DGS section must clarify training-free scope');
-    assert.ok(
-      html.includes('real-time 3D and 2D rendering only'),
-      'Astro-3DGS section must restrict scope to real-time 3D and 2D rendering only',
-    );
-    assert.ok(
-      html.includes('native simulation particles and Voronoi cells'),
-      'Astro-3DGS section must clarify 1D spectroscopy uses native simulation particles/Voronoi cells',
-    );
-    assert.ok(html.includes('modeling degeneracy'), 'Astro-3DGS section must explain avoiding modeling degeneracy');
-    assert.ok(!html.includes('Analytical 1D Sightlines'), 'Astro-3DGS must not claim 1D spectroscopy on splats');
-    assert.ok(!html.includes('custom camera axes'), 'ProjectionPlot must not advertise unsupported custom axes');
-    assert.ok(!html.includes('single-step forward/backward'), 'Frame Blink must not advertise nonexistent step controls');
-    assert.ok(!html.includes('"snr":20.0'), 'IFU example must not pass ignored snr parameter');
-    assert.ok(html.includes('"exposure_time_s":3600.0'), 'IFU example must use supported SyntheticIfuRequest fields');
+  it('Wave 93C: documents Astro-3DGS/CGSSPLT1, yt 2D Maps/DS9 .reg/Blink, and Literature/CLOUDY c23.01/IFU, all searchable', async () => {
+    await withDocsSite((d) => {
+      for (const id of ['astro-3dgs', 'astro-3dgs-physics', 'cgssplt1-packs']) assertTocTarget(d, id);
+      const gs = sectionText(d, 'astro-3dgs');
+      for (const s of [
+        'CGSSPLT1',
+        'Beer-Lambert',
+        'Optically-Thin',
+        'strictly training-free',
+        'real-time 3D and 2D rendering only',
+        'native simulation particles and Voronoi cells',
+        'modeling degeneracy',
+      ]) {
+        assert.ok(gs.includes(s), `Astro-3DGS section: ${s}`);
+      }
+      const all = d.doc.body.textContent ?? '';
+      for (const s of ['Analytical 1D Sightlines', 'custom camera axes', 'single-step forward/backward', '"snr":20.0']) {
+        assert.ok(!all.includes(s), `docs must not claim: ${s}`);
+      }
+      assert.ok(all.includes('"exposure_time_s":3600.0'), 'IFU example uses SyntheticIfuRequest fields');
 
-    // Section 2: yt-Grade 2D Maps, SAOImage DS9 .reg Regions & Frame Blink
-    for (const id of ['maps-ds9-blink', 'yt-2d-maps', 'ds9-regions-blink']) {
-      assert.ok(html.includes(`href="#${id}"`), `Sidebar TOC must link to #${id}`);
-      assert.ok(html.includes(`id="${id}"`), `index.html must contain #${id}`);
-    }
-    assert.ok(html.includes('ProjectionPlot'), '2D Maps section must document ProjectionPlot');
-    assert.ok(html.includes('SlicePlot'), '2D Maps section must document SlicePlot');
-    assert.ok(html.includes('DS9 v4.1'), 'DS9 section must document DS9 v4.1 .reg support');
-    assert.ok(html.includes('Frame Blink'), 'DS9 section must document Frame Blink');
+      for (const id of ['maps-ds9-blink', 'yt-2d-maps', 'ds9-regions-blink']) assertTocTarget(d, id);
+      const maps = sectionText(d, 'maps-ds9-blink');
+      for (const s of ['ProjectionPlot', 'SlicePlot', 'DS9 v4.1', 'Frame Blink']) assert.ok(maps.includes(s), `2D maps section: ${s}`);
 
-    // Section 3: Structured Literature Table Ingestion & CLOUDY c23.01 / Multi-Instrument IFU
-    for (const id of ['literature-cloudy-ifu', 'literature-table-ingestion', 'cloudy-c23-grid', 'multi-instrument-ifu']) {
-      assert.ok(html.includes(`href="#${id}"`), `Sidebar TOC must link to #${id}`);
-      assert.ok(html.includes(`id="${id}"`), `index.html must contain #${id}`);
-    }
-    assert.ok(html.includes('Markdown pipe-table'), 'Literature section must document Markdown table ingestion');
-    assert.ok(html.includes('CSV/TSV'), 'Literature section must document CSV/TSV ingestion');
-    assert.ok(html.includes('c23.01'), 'CLOUDY section must document c23.01 external HDF5 grid loader');
-    assert.ok(html.includes('grid_ions.hdf5'), 'CLOUDY section must document grid_ions.hdf5');
-    assert.ok(html.includes('/api/science/synthetic-ifu'), 'IFU section must document /api/science/synthetic-ifu');
-    for (const inst of ['MUSE', 'KCWI', 'JWST/NIRSpec', 'XRISM/Resolve']) {
-      assert.ok(html.includes(inst), `IFU section must document ${inst}`);
-    }
+      for (const id of ['literature-cloudy-ifu', 'literature-table-ingestion', 'cloudy-c23-grid', 'multi-instrument-ifu']) {
+        assertTocTarget(d, id);
+      }
+      const lit = sectionText(d, 'literature-cloudy-ifu');
+      for (const s of [
+        'Markdown pipe-table',
+        'CSV/TSV',
+        'c23.01',
+        'grid_ions.hdf5',
+        '/api/science/synthetic-ifu',
+        'MUSE',
+        'KCWI',
+        'JWST/NIRSpec',
+        'XRISM/Resolve',
+      ]) {
+        assert.ok(lit.includes(s), `literature/CLOUDY/IFU section: ${s}`);
+      }
 
-    // Search engine normalization + direct search helper in docs.js
-    assert.ok(js.includes('function normalizeSearchText('), 'docs.js must define normalizeSearchText');
-    assert.ok(js.includes('search: (query) => searchEntries(query, searchIndex)'), 'HaloSightDocsSearch must expose search()');
+      // normalizeSearchText: case and punctuation do not change what search finds.
+      assert.ok(searchIds(d, 'CLOUDY C23.01').includes('cloudy-c23-grid'));
+      assert.deepEqual(searchIds(d, 'ds9 regions'), searchIds(d, 'DS9  Regions'));
+      assertHygiene(d);
+    });
   });
 });
