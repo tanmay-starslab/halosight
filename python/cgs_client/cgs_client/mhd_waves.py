@@ -42,6 +42,11 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    KM_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -57,14 +62,6 @@ __all__ = [
     "sweet_parker_reconnection_speed_kms",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 #: Classical Spitzer parallel magnetic diffusivity prefactor [cm^2 s^-1 K^(3/2)]
 #: (5.2e7 m^2 s^-1 in SI, Priest 2014 / Spitzer 1962).

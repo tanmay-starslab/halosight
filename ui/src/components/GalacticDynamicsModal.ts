@@ -389,7 +389,7 @@ export class GalacticDynamicsModal {
             <button type="button" class="gal-dyn-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Orbit CSV" data-tip="Download RFC-4180 CSV with 6D Galactocentric orbit trajectory and energy diagnostics.">CSV</button>
             <button type="button" class="gal-dyn-btn" data-action="export-latex" data-cursor="pointer" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing orbital elements and 12 Gaia DR3 halo benchmarks.">ApJ TeX</button>
             <button type="button" class="gal-dyn-btn" data-action="export-bibtex" data-cursor="pointer" data-tip-title="Export ADS BibTeX" data-tip="Download verified ADS BibTeX entries for Bovy 2015, McMillan 2017, Miyamoto-Nagai 1975, Hernquist 1990, NFW 1996, Yoshida 1990, Fardal+15, Helmi+18, Price-Whelan &amp; Bonaca 2018, Eilers+19, and Gaia DR3.">BibTeX</button>
-            <button type="button" class="gal-dyn-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Galactic Dynamics Studio">
+            <button type="button" class="gal-dyn-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Galactic Dynamics">
               ${iconSvg('close', 14)}
             </button>
           </div>

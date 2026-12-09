@@ -1182,7 +1182,7 @@ export class MacroRecorderModal {
               type="button"
               class="mrm-btn mrm-btn-primary"
               data-action="replay"
-              data-tip-title="Replay Pipeline Inside Studio"
+              data-tip-title="Replay Pipeline"
               data-tip="Step through every enabled action live inside HaloSight with visual step highlighting."
             >Replay Pipeline</button>
           </div>

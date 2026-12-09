@@ -200,7 +200,11 @@ class StandaloneTooltipSettingsStore {
   }
 }
 
-export const standaloneTooltipSettings = new StandaloneTooltipSettingsStore();
+// One store per page even when the standalone tooltip bundle is loaded as two module instances,
+// so the live controller follows applyStandaloneTooltipSettings from either instance.
+const STORE_KEY = Symbol.for('cgs.unifiedTooltip.standaloneSettings');
+export const standaloneTooltipSettings = ((globalThis as Record<symbol, unknown>)[STORE_KEY] ??=
+  new StandaloneTooltipSettingsStore()) as StandaloneTooltipSettingsStore;
 export const settingsStore = standaloneTooltipSettings;
 
 export function applyStandaloneTooltipSettings(patch: unknown): void {

@@ -806,7 +806,7 @@ export class PowderdayToolkitModal {
     this.backdrop.setAttribute('aria-hidden', 'true');
     this.backdrop.setAttribute('role', 'dialog');
     this.backdrop.setAttribute('aria-modal', 'true');
-    this.backdrop.setAttribute('aria-label', 'Powderday and Firefly Dust Radiative Transfer Studio');
+    this.backdrop.setAttribute('aria-label', 'Powderday and Firefly Dust Radiative Transfer');
 
     const iconMarkup = getToolkitGlassIcon('powderday', 30);
 
@@ -816,7 +816,7 @@ export class PowderdayToolkitModal {
           <div class="pd-title-wrap">
             <span class="pd-icon">${iconMarkup}</span>
             <div>
-              <h2>Powderday / Firefly Dust-RT &amp; Spectral Inversion Studio</h2>
+              <h2>Powderday / Firefly Dust-RT &amp; Spectral Inversion</h2>
               <p class="pd-subtitle">Hydro-Snapshot FSPS SEDs | 3D Dust Radiative Equilibrium | Multi-Band Mock Images | Firefly Full-Spectrum Inversion</p>
             </div>
           </div>
@@ -825,7 +825,7 @@ export class PowderdayToolkitModal {
             <button type="button" class="pd-btn" data-cursor="pointer" data-pd-install style="display:none;" data-tooltip="Install powderday radiative-transfer backend package">Install powderday</button>
             <button type="button" class="pd-btn" data-cursor="pointer" data-pd-run-upstream style="display:none;" data-tooltip="Execute with real upstream powderday radiative transfer">Run Upstream</button>
             <button type="button" class="pd-btn" data-cursor="pointer" data-pd-popout data-tooltip="Open Powderday/Firefly in a standalone workspace window">Pop Out</button>
-            <button type="button" class="pd-btn" data-cursor="pointer" data-pd-close data-tooltip="Close Powderday/Firefly Studio">Close</button>
+            <button type="button" class="pd-btn" data-cursor="pointer" data-pd-close data-tooltip="Close Powderday/Firefly">Close</button>
           </div>
         </div>
         <div class="pd-body">

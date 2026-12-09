@@ -308,7 +308,6 @@ export class StudioWorkspace {
   private gridEl!: HTMLElement;
   private catsEl!: HTMLElement;
   private starredBtnEl!: HTMLButtonElement;
-  private starredCountEl!: HTMLElement;
   private searchEl!: HTMLInputElement;
   private unsubFavorites: (() => void) | null = null;
 
@@ -393,7 +392,6 @@ export class StudioWorkspace {
           >
             ${renderShellGlassIcon('star-filled', 14)}
             <span>Starred Labs</span>
-            <span class="cgs-starred-count" data-slot="studio-starred-count">0</span>
           </button>
           <div class="cgs-studio-cats cgs-swipe-pills" role="group" aria-label="Lab categories" data-slot="studio-cats">
             ${catsHtml}
@@ -413,7 +411,6 @@ export class StudioWorkspace {
     this.gridEl = this.el.querySelector('[data-slot="studio-grid"]')!;
     this.catsEl = this.el.querySelector('[data-slot="studio-cats"]')!;
     this.starredBtnEl = this.el.querySelector('[data-action="toggle-starred-filter"]')!;
-    this.starredCountEl = this.el.querySelector('[data-slot="studio-starred-count"]')!;
     this.searchEl = this.el.querySelector('[data-slot="studio-search"]')!;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-studio-action]').forEach((btn) => {
@@ -499,7 +496,7 @@ export class StudioWorkspace {
   private syncStarredPill(): void {
     const favorites = getLabFavorites();
     const starredCount = LABS_HUB_CATALOG.filter((e) => favorites.has(favoriteKeyForLab(e.id))).length;
-    this.starredCountEl.textContent = String(starredCount);
+    this.starredBtnEl.dataset.tooltip = `Show only your starred labs (${starredCount} starred; standalone toolkits are starred in Labs Hub)`;
     this.starredBtnEl.setAttribute('aria-pressed', String(this.starredOnly));
   }
 

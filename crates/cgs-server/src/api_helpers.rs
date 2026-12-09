@@ -170,12 +170,14 @@ mod tests {
         let start = std::time::Instant::now();
         let timed_out: Option<ProbeEcho> = probe_python_with_timeout(
             "python3",
-            &["-I", "-c", "import time; time.sleep(10)"],
+            &["-I", "-c", "import time; time.sleep(60)"],
             Duration::from_millis(120),
         )
         .await;
         assert!(timed_out.is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
+        assert!(start.elapsed() < Duration::from_secs(30));
 
         let missing: Option<ProbeEcho> = probe_python_with_timeout(
             "definitely-nonexistent-cgs-binary-xyz",

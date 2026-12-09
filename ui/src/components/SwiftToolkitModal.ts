@@ -861,7 +861,7 @@ export class SwiftToolkitModal {
       <div class="swt-dialog" role="dialog" aria-modal="true" aria-labelledby="swt-modal-title">
         <header class="swt-header">
           <div class="swt-title-group">
-            <h2 id="swt-modal-title" class="swt-title">SWIFT / swiftsimio Cosmological SPH Studio</h2>
+            <h2 id="swt-modal-title" class="swt-title">SWIFT / swiftsimio Cosmological SPH</h2>
             <span class="swt-subtitle">EAGLE-XL, COLIBRE, and FLAMINGO baryon fraction, GSMF, SFRD(z), and SPHENIX phase diagnostics</span>
           </div>
           <div class="swt-header-actions">

@@ -570,8 +570,8 @@ export class StatusBar {
           data-cursor="pointer"
           aria-pressed="false"
           aria-label="Performance and Memory Profiler"
-          data-tip-title="Performance &amp; Memory Profiler Studio"
-          data-tip="Click to open Performance &amp; Memory Profiler Studio (Shift+Click toggles compact GPU/FPS HUD)."
+          data-tip-title="Performance &amp; Memory Profiler"
+          data-tip="Click to open Performance &amp; Memory Profiler (Shift+Click toggles compact GPU/FPS HUD)."
         >Perf</button>
       </div>
     `;
@@ -1136,7 +1136,7 @@ export class StatusBar {
           data-cursor="pointer"
           aria-pressed="${String(isRec)}"
           aria-label="Open Macro Recorder"
-          data-tip-title="Macro Recorder Studio"
+          data-tip-title="Macro Recorder"
         >
           ${renderSbMacroIcon()}
           <span class="sb-btn-label">${isRec ? 'Recording' : 'Macro Recorder'}</span>

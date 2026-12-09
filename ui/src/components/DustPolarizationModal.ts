@@ -447,11 +447,11 @@ export class DustPolarizationModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="dustpol-card" role="dialog" aria-modal="true" aria-label="Multi-Band Dust Polarization, Zeeman and Polarimetric Studio" tabindex="-1">
+      <div class="dustpol-card" role="dialog" aria-modal="true" aria-label="Multi-Band Dust Polarization, Zeeman and Polarimetric" tabindex="-1">
         <header class="dustpol-header">
           <div class="dustpol-header-left">
             <span class="dustpol-header-icon" aria-hidden="true">${iconSvg('mhd-field', 14)}</span>
-            <h2 class="dustpol-title">${formatMathHtml('Dust Polarization, Zeeman $B_{\\rm LOS}$ & ALMA / Planck / SOFIA Studio')}</h2>
+            <h2 class="dustpol-title">${formatMathHtml('Dust Polarization, Zeeman $B_{\\rm LOS}$ & ALMA / Planck / SOFIA')}</h2>
             <span class="dustpol-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="dustpol-header-controls">
@@ -474,7 +474,7 @@ export class DustPolarizationModal {
             <button type="button" class="dustpol-btn" data-action="export-bibtex" data-cursor="pointer" data-tooltip="Export ADS BibTeX references">
               ${iconSvg('file', 12)}<span>BibTeX</span>
             </button>
-            <button type="button" class="dustpol-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Dust Polarization Studio">
+            <button type="button" class="dustpol-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Dust Polarization">
               ${iconSvg('close', 14)}
             </button>
           </div>

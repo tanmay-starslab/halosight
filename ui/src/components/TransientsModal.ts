@@ -441,11 +441,11 @@ export class TransientsModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="trn-card" role="dialog" aria-modal="true" aria-label="Supernova Feedback, Kilonovae and TDE Time-Domain Multi-Messenger Studio" tabindex="-1">
+      <div class="trn-card" role="dialog" aria-modal="true" aria-label="Supernova Feedback, Kilonovae and TDE Time-Domain Multi-Messenger" tabindex="-1">
         <header class="trn-header">
           <div class="trn-header-left">
             <span class="trn-header-icon" aria-hidden="true">${iconSvg('star', 14)}</span>
-            <h2 class="trn-title">${formatMathHtml('Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain Studio')}</h2>
+            <h2 class="trn-title">${formatMathHtml('Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain')}</h2>
             <span class="trn-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="trn-header-controls">
@@ -462,7 +462,7 @@ export class TransientsModal {
             <button type="button" class="trn-btn" data-cursor="pointer" data-action="export-csv" data-tip-title="Export Light Curve CSV" data-tip="Download multiband ugrizy + Ks AB magnitudes and bolometric evolution as CSV.">CSV</button>
             <button type="button" class="trn-btn" data-cursor="pointer" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of SN, kilonova, TDE, and SNR momentum parameters.">ApJ TeX</button>
             <button type="button" class="trn-btn" data-cursor="pointer" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download ADS BibTeX citations (Arnett 1982, Popov 1993, Metzger 2019, Hills 1975, Kim & Ostriker 2015).">BibTeX</button>
-            <button type="button" class="trn-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Transients Studio">
+            <button type="button" class="trn-close-btn" data-cursor="pointer" data-action="close" aria-label="Close Transients">
               ${iconSvg('close', 14)}
             </button>
           </div>

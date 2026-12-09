@@ -54,14 +54,15 @@ describe('Physical constants & atomic data alignment (Rust <-> TypeScript)', () 
   it('aligns lineListOverlay Si II 1190/1193 f_osc and C IV 1551 lambda0 to Morton (2003)', () => {
     const cgm = getLineListPreset('cgm-uv');
     const byId = Object.fromEntries(cgm.lines.map((l) => [l.id, l]));
-    assert.equal(byId.CIV_1551?.lambda0A, 1550.7785);
-    assert.equal(byId.SiII_1190?.fOsc, 0.277);
-    assert.equal(byId.SiII_1193?.fOsc, 0.575);
+    // Morton (2003, ApJS 149, 205) Table 2: C IV 1550.781, Si II 1190.4158 f = 2.92E-01, 1193.2897 f = 5.82E-01.
+    assert.equal(byId.CIV_1551?.lambda0A, 1550.781);
+    assert.equal(byId.SiII_1190?.fOsc, 0.292);
+    assert.equal(byId.SiII_1193?.fOsc, 0.582);
 
     const mw = getLineListPreset('mw-foreground');
     const mwById = Object.fromEntries(mw.lines.map((l) => [l.id, l]));
-    assert.equal(mwById.MW_SiII_1190?.fOsc, 0.277);
-    assert.equal(mwById.MW_SiII_1193?.fOsc, 0.575);
+    assert.equal(mwById.MW_SiII_1190?.fOsc, 0.292);
+    assert.equal(mwById.MW_SiII_1193?.fOsc, 0.582);
   });
 
   it('aligns FALLBACK_SALSA_IONS O VIII to stronger Lya1 (OVIII_18b) and preserves TEMET C IV / Si IV wavelengths', () => {

@@ -457,11 +457,11 @@ export class BagpipesToolkitModal {
       document.head.appendChild(style);
     }
     this.el.innerHTML = `
-      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Bagpipes Spectro-Photometric Galaxy Studio" tabindex="-1">
+      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Bagpipes Spectro-Photometric Galaxy" tabindex="-1">
         <header class="sps-header">
           <div class="sps-header-left">
             <span class="sps-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
-            <h2 class="sps-title">${formatMathHtml('Bagpipes Spectro-Photometric Galaxy Studio')}</h2>
+            <h2 class="sps-title">${formatMathHtml('Bagpipes Spectro-Photometric Galaxy')}</h2>
             <span class="sps-status mono" data-slot="status" aria-live="polite">Ready</span>
             <span class="sps-card-meta mono" data-slot="engine-badge" data-tooltip="${PREVIEW_MODEL_TOOLTIP}">Analytical Preview</span>
           </div>
@@ -482,7 +482,7 @@ export class BagpipesToolkitModal {
             <button type="button" class="sps-btn" data-action="export-csv" data-cursor="pointer">CSV</button>
             <button type="button" class="sps-btn" data-action="export-json" data-cursor="pointer">JSON</button>
             <button type="button" class="sps-btn" data-action="export-bibtex" data-cursor="pointer">BibTeX</button>
-            <button type="button" class="sps-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Bagpipes Studio">
+            <button type="button" class="sps-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Bagpipes">
               ${iconSvg('close', 14)}
             </button>
           </div>

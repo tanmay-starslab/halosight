@@ -611,7 +611,7 @@ export class VpfitToolkitModal {
       <div class="vpfit-dialog" role="dialog" aria-modal="true" aria-labelledby="vpfit-modal-title">
         <header class="vpfit-header">
           <div class="vpfit-title-group">
-            <h2 id="vpfit-modal-title" class="vpfit-title">VPFIT / VoigtFit Absorber Studio</h2>
+            <h2 id="vpfit-modal-title" class="vpfit-title">VPFIT / VoigtFit Absorber</h2>
             <span class="vpfit-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical Voigt profile preview; switches to Real Upstream when VoigtFit executes">Analytical Preview</span>
             <span class="vpfit-cite-tag">Carswell &amp; Webb (2014) | Krogager (2018)</span>
           </div>

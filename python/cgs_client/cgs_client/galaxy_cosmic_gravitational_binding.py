@@ -47,6 +47,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    GM_SUN_CGS,
+    G_CGS,
+    KM_CM,
+    KPC_CM,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -70,26 +79,6 @@ __all__ = [
     "uniform_sphere_binding_energy_erg",
 ]
 
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Nominal solar mass [g] derived from (GM)_sun^N / G.
-MSUN_G: float = GM_SUN_CGS / G_CGS
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 #: Canonical Dekel & Silk (1986, ApJ, 303, 39) critical virial velocity [km s^-1]
 #: below which supernova-driven winds can unbind the ISM of dwarf galaxies.

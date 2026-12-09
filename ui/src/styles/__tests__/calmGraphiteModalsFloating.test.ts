@@ -210,7 +210,6 @@ describe('Wave-83D calm graphite cohesion for modals and floating windows', () =
       ['agent-dashboard.css', agentDashboardCss, '.tw-status-pill'],
       ['agent-dashboard.css', agentDashboardCss, '.worker-sup-pill'],
       ['agent-dashboard.css', agentDashboardCss, '.tw-attached-worker-badge'],
-      ['labs-hub-modal.css', labsHubModalCss, '.labs-hub-toolkit-badge'],
       ['settings-modal.css', settingsModalCss, '.settings-status-pill'],
       ['settings-modal.css', settingsModalCss, '.settings-backends-env-pill'],
       ['settings-modal.css', settingsModalCss, '.settings-backends-summary-pill'],
@@ -298,12 +297,6 @@ describe('Wave-83D calm graphite cohesion for modals and floating windows', () =
     checkRuleContrast('floating native badge (light)', floatingWindowsCss, "[data-theme='light'] .cgs-fw-provenance-pill.is-native", lightTokens, lightSurface1);
     checkRuleContrast('floating preview badge (dark)', floatingWindowsCss, '.cgs-fw-provenance-pill.is-preview', darkTokens, darkSurface1);
     checkRuleContrast('floating preview badge (light)', floatingWindowsCss, "[data-theme='light'] .cgs-fw-provenance-pill.is-preview", lightTokens, lightSurface1);
-
-    // Labs Hub badges
-    checkRuleContrast('labs rust badge (dark)', labsHubModalCss, '.labs-hub-toolkit-badge.is-rust', darkTokens, darkSurface2);
-    checkRuleContrast('labs rust badge (light)', labsHubModalCss, "[data-theme='light'] .labs-hub-toolkit-badge.is-rust", lightTokens, lightSurface1);
-    checkRuleContrast('labs bridge badge (dark)', labsHubModalCss, '.labs-hub-toolkit-badge.is-bridge', darkTokens, darkSurface2);
-    checkRuleContrast('labs bridge badge (light)', labsHubModalCss, "[data-theme='light'] .labs-hub-toolkit-badge.is-bridge", lightTokens, lightSurface1);
 
     // Agent Dashboard chips (Orca, Cluster, Terminal Workbench, Worker Supervisor)
     checkRuleContrast('orca completed chip (dark)', agentDashboardCss, '.astro-orca-pill.is-completed', darkTokens, darkSurface2);

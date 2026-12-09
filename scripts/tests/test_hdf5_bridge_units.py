@@ -123,6 +123,8 @@ def test_per_cell_hydrogen_fraction_from_gfm_metals():
                "UnitLength_in_cm": KPC_CM, "UnitMass_in_g": 1.989e43, "UnitVelocity_in_cm_per_s": 1e5}
         metals = np.zeros((4, 10))
         metals[:, 0] = xh
+        metals[:, 2] = 0.0021  # C; TNG column order [H, He, C, N, O, Ne, Mg, Si, Fe, Total]
+        metals[:, 8] = 0.0013  # Fe
         xe = 1.1
         mu = 4.0 / (1.0 + 3.0 * xh + 4.0 * xh * xe)
         _write(p, hdr, pt0={**_gas(u=_u_code(T_TRUE, mu, 1e5)), "GFM_Metals": metals,
@@ -131,6 +133,10 @@ def test_per_cell_hydrogen_fraction_from_gfm_metals():
         rho_cgs = 1.0e-6 * 1.989e43 / KPC_CM**3
         np.testing.assert_allclose(arr["nh_cm3"], rho_cgs * xh / br.PROTON_MASS_G, rtol=1e-4)
         np.testing.assert_allclose(arr["temp_k"], T_TRUE, rtol=1e-3)
+        # No MagneticField, as in the default cgm_minimal cutout (#1628): element fractions still load
+        np.testing.assert_allclose(arr["elem_c_frac"], 0.0021, rtol=1e-6)
+        np.testing.assert_allclose(arr["elem_fe_frac"], 0.0013, rtol=1e-6)
+        np.testing.assert_allclose(arr["elem_h_frac"], xh, rtol=1e-6)
 
 
 def test_gadget2_comoving_fallback_zero_omega_is_physical_and_nonzero_warns():

@@ -123,9 +123,9 @@ const LAB_LABELS: Record<string, string> = {
   'bayesian-lab': 'Bayesian Photoionization MCMC',
   'voigt-lab': 'Voigt & AOD Fitting Lab',
   'agn-smbh': 'AGN & SMBH Reverberation Lab',
-  'gw-smbh': 'GW SMBH Binary Merger Studio',
+  'gw-smbh': 'GW SMBH Binary Merger',
   'proto-disk': 'Protoplanetary Disks & ALMA Lab',
-  transients: 'Transients & Kilonovae Studio',
+  transients: 'Transients & Kilonovae',
   'xrism-sz': 'XRISM Fe-K & SZ Lab',
   'dust-polarization': 'Dust Polarization & Zeeman Lab',
   'mhd-topology': '3D MHD Topology & RM Lab',
@@ -387,12 +387,12 @@ export class ProjectBundleModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="pb-card" role="dialog" aria-modal="true" aria-label="Project Bundler and Reproducibility Studio" tabindex="-1">
+      <div class="pb-card" role="dialog" aria-modal="true" aria-label="Project Bundler and Reproducibility" tabindex="-1">
         <header class="pb-header">
           <div class="pb-header-left">
             <span class="pb-header-icon" aria-hidden="true">${renderShellGlassIcon('rail-layers', 24)}</span>
             <div class="pb-title-wrap">
-              <h2 class="pb-title">Project Bundler &amp; Reproducibility Studio</h2>
+              <h2 class="pb-title">Project Bundler &amp; Reproducibility</h2>
               <span class="pb-subtitle">Versioned .cgsproj.json snapshots, shareable deep-link URLs, starter projects &amp; JOSS / ApJ citations</span>
             </div>
           </div>

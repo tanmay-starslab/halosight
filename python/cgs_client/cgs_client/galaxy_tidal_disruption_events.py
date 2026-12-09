@@ -42,6 +42,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S,
+)
 
 __all__ = [
     "CANONICAL_FALLBACK_POWER_INDEX",
@@ -69,15 +75,6 @@ __all__ = [
     "tidal_radius_in_rg",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian constant of gravitation [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter :math:`(GM)_\\odot^{\\rm N}` [cm^3 s^-2]
-#: (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
 
 #: Nominal solar radius :math:`R_\\odot^{\\rm N}` [cm]
 #: (IAU 2015 Resolution B3).
@@ -96,8 +93,6 @@ DAY_S: float = 86_400.0
 #: Days per Julian year [d yr^-1].
 DAYS_PER_JULIAN_YEAR: float = 365.25
 
-#: Exact Julian year [s].
-JULIAN_YEAR_S: float = DAYS_PER_JULIAN_YEAR * DAY_S
 
 #: Schwarzschild (non-spinning) event-horizon radius in gravitational radii
 #: (:math:`r_s / r_g = 2`).

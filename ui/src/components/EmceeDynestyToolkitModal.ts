@@ -470,7 +470,7 @@ export class EmceeDynestyToolkitModal {
     dialog.className = 'modal-dialog emcee-dynesty-dialog';
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
-    dialog.setAttribute('aria-label', 'emcee / dynesty Bayesian MCMC and Nested Sampling Studio');
+    dialog.setAttribute('aria-label', 'emcee / dynesty Bayesian MCMC and Nested Sampling');
     dialog.tabIndex = -1;
 
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-emcee-dynesty-responsive-styles')) {
@@ -510,13 +510,13 @@ export class EmceeDynestyToolkitModal {
         <div class="modal-title-group">
           <span class="modal-icon">${iconSvg('scatter', 18)}</span>
           <div>
-            <h2>emcee / dynesty Bayesian Studio</h2>
+            <h2>emcee / dynesty Bayesian Sampling</h2>
             <p class="modal-subtitle">Affine-invariant ensemble MCMC and dynamic nested sampling evidence</p>
           </div>
         </div>
         <div class="emcee-dynesty-header-actions">
           <span class="toolkit-status-pill" data-role="bridge-pill">Analytical Preview</span>
-          <button type="button" class="btn-icon" data-action="close" data-cursor="pointer" aria-label="Close Bayesian Studio">&times;</button>
+          <button type="button" class="btn-icon" data-action="close" data-cursor="pointer" aria-label="Close Bayesian">&times;</button>
         </div>
       </div>
       <div data-role="realtools-slot"></div>

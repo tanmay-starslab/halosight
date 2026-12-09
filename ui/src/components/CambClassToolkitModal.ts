@@ -706,7 +706,7 @@ export class CambClassToolkitModal {
       <div class="camb-modal-panel">
         <div class="camb-modal-header">
           <div class="camb-modal-title-group">
-            <h2 id="camb-class-modal-title" class="camb-modal-title">CAMB / CLASS Boltzmann Cosmology Studio</h2>
+            <h2 id="camb-class-modal-title" class="camb-modal-title">CAMB / CLASS Boltzmann Cosmology</h2>
             <div class="camb-modal-sub">CMB TT/TE/EE/BB, lensing potential, and matter P(k, z) with massive neutrinos and w<sub>0</sub>&ndash;w<sub>a</sub> dark energy</div>
           </div>
           <div class="camb-modal-actions">
@@ -714,7 +714,7 @@ export class CambClassToolkitModal {
             <button type="button" id="camb-install-env-btn" class="camb-chip-btn" data-cursor="pointer" style="display:none;">Install Managed Env (dyn)</button>
             <button type="button" id="camb-run-upstream-btn" class="camb-chip-btn" data-cursor="pointer" style="display:none;">Run Upstream</button>
             <button type="button" id="camb-popout-btn" class="camb-chip-btn" data-cursor="pointer" aria-label="Open CAMB / CLASS Studio in pop-out window">Pop Out</button>
-            <button type="button" class="camb-close-btn" data-cursor="pointer" aria-label="Close CAMB / CLASS Studio">
+            <button type="button" class="camb-close-btn" data-cursor="pointer" aria-label="Close CAMB / CLASS">
               ${iconSvg('close', 16)}
             </button>
           </div>

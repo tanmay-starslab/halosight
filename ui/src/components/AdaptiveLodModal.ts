@@ -750,11 +750,11 @@ export class AdaptiveLodModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="svo-modal-card" role="dialog" aria-modal="true" aria-label="Adaptive Spatial LOD Studio">
+      <div class="svo-modal-card" role="dialog" aria-modal="true" aria-label="Adaptive Spatial LOD">
         <div class="svo-header">
           <div class="svo-title-block">
             <div class="svo-title-row">
-              <h2 class="svo-title">Adaptive Spatial LOD Studio (SVO &amp; Brick Atlas)</h2>
+              <h2 class="svo-title">Adaptive Spatial LOD (SVO &amp; Brick Atlas)</h2>
               <span class="svo-badge">${formatMathHtml('18^3 Ghost-Apron Bricks')}</span>
             </div>
             <p class="svo-subtitle">
@@ -772,7 +772,7 @@ export class AdaptiveLodModal {
               ${iconSvg('sliders', 13)}
               <span>Progressive SVO</span>
             </button>
-            <button type="button" class="icon-btn" data-action="close" aria-label="Close Adaptive Spatial LOD Studio">
+            <button type="button" class="icon-btn" data-action="close" aria-label="Close Adaptive Spatial LOD">
               ${iconSvg('close', 14)}
             </button>
           </div>

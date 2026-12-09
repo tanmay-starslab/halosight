@@ -1046,7 +1046,7 @@ export class SettingsModal {
                     aria-checked="true"
                     class="settings-switch"
                     data-setting="tooltipsEnabled"
-                    aria-label="Enable Tooltips Across Studio"
+                    aria-label="Enable Tooltips"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
 
@@ -1722,7 +1722,7 @@ export class SettingsModal {
                 <div class="settings-row settings-row-stack" data-search-row data-search-keywords="detect local providers env ollama vllm claude codex gemini cli openrouter oauth google pkce sign in">
                   <div class="settings-row-top">
                     <div class="settings-row-text">
-                      <div class="settings-row-title">Zero-Friction Authentication</div>
+                      <div class="settings-row-title">AI Provider Sign-In</div>
                       <div class="settings-row-sub">Detect server environment keys (never sent to browser), local Ollama models, and installed CLIs (claude, codex, gemini, ollama, vllm), or sign in via OpenRouter OAuth PKCE.</div>
                     </div>
                   </div>

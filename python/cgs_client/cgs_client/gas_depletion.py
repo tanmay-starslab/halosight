@@ -32,6 +32,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    G_CGS,
+    KB_ERG_K as KB_CGS,
+    KM_CM,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "BIGIEL08_T_DEP_MOL_GYR",
@@ -110,23 +117,6 @@ YR_PER_GYR: float = 1.0e9
 #: Square parsecs per square kiloparsec.
 PC2_PER_KPC2: float = 1.0e6
 
-#: Newtonian gravitational constant :math:`G` (CODATA 2018)
-#: [:math:`\\mathrm{cm^3\\,g^{-1}\\,s^{-2}}`].
-G_CGS: float = 6.674_30e-8
-
-#: Boltzmann constant :math:`k_B` (SI 2019 exact) [:math:`\\mathrm{erg\\,K^{-1}}`].
-KB_CGS: float = 1.380_649e-16
-
-#: Nominal solar mass :math:`M_\\odot` [g] from IAU 2015 B3
-#: :math:`(GM)_\\odot^{\\mathrm{N}} = 1.3271244 \\times 10^{26}\\,\\mathrm{cm^3\\,s^{-2}}`
-#: divided by CODATA 2018 :math:`G`.
-MSUN_G: float = 1.327_124_4e26 / G_CGS
-
-#: Parsec in centimeters (IAU 2012 exact AU definition).
-PC_CM: float = 3.085_677_581_491_367_3e18
-
-#: Centimeters per kilometer.
-KM_CM: float = 1.0e5
 
 #: Conversion factor from :math:`M_\\odot\\,\\mathrm{pc}^{-2}` to :math:`\\mathrm{g\\,cm^{-2}}`.
 _MSUN_PC2_TO_G_CM2: float = MSUN_G / (PC_CM * PC_CM)

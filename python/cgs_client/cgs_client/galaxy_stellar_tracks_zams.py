@@ -37,6 +37,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    GYR_S as SECONDS_PER_GYR,
+)
 
 __all__ = [
     "DEFAULT_SOLAR_MS_GYR",
@@ -101,8 +104,6 @@ SIGMA_SB_SI: float = 5.670_374_419e-8
 #: Seconds per Julian megayear (365.25 d/yr * 86,400 s/d * 10^6 yr/Myr).
 SECONDS_PER_MYR: float = 365.25 * 86_400.0 * 1.0e6
 
-#: Seconds per Julian gigayear (10^3 Myr).
-SECONDS_PER_GYR: float = SECONDS_PER_MYR * 1.0e3
 
 #: Canonical solar main-sequence nuclear burning lifetime [Gyr].
 DEFAULT_SOLAR_MS_GYR: float = 10.0

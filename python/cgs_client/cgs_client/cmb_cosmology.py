@@ -31,6 +31,14 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    C_CM_S,
+    G_CGS,
+    KB_ERG_K,
+    MPC_CM,
+    MP_G as M_PROTON_G,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "A_RAD_ERG_CM3_K4",
@@ -59,14 +67,10 @@ __all__ = [
     "reionization_optical_depth_thomson",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
 
 #: Exact Stefan-Boltzmann constant [erg cm^-2 s^-1 K^-4]: 2 pi^5 k_B^4 / (15 h^3 c^2).
 SIGMA_SB_ERG_CM2_S_K4: float = (
@@ -82,17 +86,6 @@ A_RAD_ERG_CM3_K4: float = 4.0 * SIGMA_SB_ERG_CM2_S_K4 / C_CM_S
 #: Apéry's constant zeta(3) = sum_{n=1}^inf n^-3 (17-digit precision).
 ZETA_3: float = 1.202_056_903_159_594_2
 
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Proton rest mass [g] (CODATA 2018).
-M_PROTON_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross-section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
-
-#: Megaparsec in centimeters [cm] (IAU 2012 exact au + pc).
-MPC_CM: float = 3.085_677_581_491_367_3e24
 
 #: Fiducial Hubble rate H_100 = 100 km s^-1 Mpc^-1 in s^-1.
 H100_S_INV: float = 100.0e5 / MPC_CM

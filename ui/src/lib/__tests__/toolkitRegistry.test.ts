@@ -218,7 +218,7 @@ describe('ExternalToolkitSpec registry', () => {
         summary: `Extensible dual-engine toolkit slot ${i}.`,
         citation: `Author et al. (2025), ApJ, ${100 + i}, 1`,
         bibtex: `@article{Author2025Tk${i}, title={Toolkit ${i}}}`,
-        nativeEngineLabel: `Instant Rust Engine ${i}`,
+        nativeEngineLabel: `Rust Engine ${i}`,
         externalCodeName: `ExternalCode ${i}`,
         upstreamPackage: `astro-toolkit-${i}`,
         upstreamImportProbe: `astro_toolkit_${i}`,

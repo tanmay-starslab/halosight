@@ -673,7 +673,7 @@ export class MsaexpToolkitModal {
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-hidden', 'true');
-    backdrop.setAttribute('aria-label', 'msaexp JWST NIRSpec MSA Spectroscopy Studio');
+    backdrop.setAttribute('aria-label', 'msaexp JWST NIRSpec MSA Spectroscopy');
     this.el = backdrop;
   }
 
@@ -773,13 +773,13 @@ export class MsaexpToolkitModal {
       <div class="msaexp-dialog">
         <header class="msaexp-header">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('msaexp', 30)}</span><div class="msaexp-title-group">
-            <h2 class="msaexp-title">msaexp JWST NIRSpec MSA Spectroscopy Studio</h2>
+            <h2 class="msaexp-title">msaexp JWST NIRSpec MSA Spectroscopy</h2>
             <div class="msaexp-subtitle">Optimal 1D Extraction, Wavelength-Dependent LSF R(lambda), Joint Spline + Line Fitting (z = 0 to 15)</div>
           </div></div>
           <div class="msaexp-header-actions">
             <span class="msaexp-pill" data-slot="bridge-pill" data-tooltip="Dual-Engine runtime status">Rust Native Engine</span>
             <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open msaexp in a dedicated browser window">Pop Out</button>
-            <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="close" data-tooltip="Close msaexp Studio">Close</button>
+            <button type="button" class="msaexp-btn" data-cursor="pointer" data-action="close" data-tooltip="Close msaexp">Close</button>
           </div>
         </header>
         <div class="msaexp-body">

@@ -30,6 +30,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from .units import (
+    AU_CM,
+    C_CM_S as C_CGS,
+    JULIAN_YEAR_S,
+    KM_CM as KM_TO_CM,
+    MP_G as PROTON_MASS_G,
+    MSUN_G as M_SUN_G,
+    PC_CM,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "AU_CM",
@@ -59,35 +69,14 @@ __all__ = [
     "spindown_luminosity_at_age_erg_s",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019).
-C_CGS: float = 2.997_924_58e10
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Julian year [s] (exact 365.25 * 86400 s).
-JULIAN_YEAR_S: float = 31_557_600.0
-
-#: Kilometers to centimeters conversion factor [cm km^-1].
-KM_TO_CM: float = 1.0e5
-
-#: Nominal solar mass [g] (IAU 2015 Resolution B3 / CODATA 2018).
-M_SUN_G: float = 1.988_41e33
 
 #: Electron mass [g] (CODATA 2018).
 M_E_G: float = 9.109_383_7015e-28
 
-#: Proton mass [g] (CODATA 2018).
-PROTON_MASS_G: float = 1.672_621_923_69e-24
 
 #: Elementary charge in electrostatic units [statC = erg^(1/2) cm^(1/2)] (SI 2019).
 E_CHARGE_ESU: float = 4.803_204_712_570_263e-10
 
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_7321e-25
 
 #: Canonical neutron star moment of inertia [g cm^2].
 NEUTRON_STAR_MOMENT_OF_INERTIA_CGS: float = 1.0e45

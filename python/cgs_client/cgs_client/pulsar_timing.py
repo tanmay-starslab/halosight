@@ -35,6 +35,9 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    JULIAN_YEAR_S,
+)
 
 __all__ = [
     "C_KM_S",
@@ -55,8 +58,6 @@ __all__ = [
 #: Exact speed of light in vacuum [km s^-1] (SI 2019 / CODATA 2018).
 C_KM_S: float = 299_792.458
 
-#: Exact Julian year [s] (365.25 * 86400 s, IAU), matching ``cgs_client.units.JULIAN_YEAR_S``.
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Default pulsar braking index for vacuum magnetic dipole radiation (:math:`n = 3`).
 DEFAULT_BRAKING_INDEX: float = 3.0

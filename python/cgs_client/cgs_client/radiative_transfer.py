@@ -31,6 +31,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    C_CM_S,
+    KB_ERG_K,
+    MP_G,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "BREMSSTRAHLUNG_BOLOMETRIC_COEFF_CGS",
@@ -62,20 +68,10 @@ __all__ = [
     "thomson_opacity_cm2_g",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
 
 #: Thomson opacity prefactor sigma_T / (2 m_p) [cm^2 g^-1] (~0.20 cm^2 g^-1).
 THOMSON_OPACITY_COEFF_CM2_G: float = SIGMA_T_CM2 / (2.0 * MP_G)

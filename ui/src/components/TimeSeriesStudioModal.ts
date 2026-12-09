@@ -979,11 +979,11 @@ export class TimeSeriesStudioModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="ts-card" role="dialog" aria-modal="true" aria-label="Evolution Time-Series and Movie Studio">
+      <div class="ts-card" role="dialog" aria-modal="true" aria-label="Evolution Time-Series and Movie">
         <div class="ts-header">
           <div class="ts-title-group">
             <span class="ts-icon-badge">${iconSvg('timeseries', 15)}</span>
-            <h2 class="ts-title">Evolution Time-Series &amp; Movie Studio</h2>
+            <h2 class="ts-title">Evolution Time-Series &amp; Movie</h2>
             <span class="ts-pill" data-slot="status-pill" role="status" aria-live="polite">Initializing</span>
             <span class="ts-pill ts-pill-locked" data-slot="locked-badge">Locked Range</span>
           </div>
@@ -998,7 +998,7 @@ export class TimeSeriesStudioModal {
             <button type="button" class="ts-btn" data-cursor="pointer" data-action="export-pngs" data-tooltip="Export numbered PNG frames ZIP archive">
               ${iconSvg('download', 12)}<span>Export PNGs</span>
             </button>
-            <button type="button" class="icon-btn-flat" data-cursor="pointer" data-action="close" aria-label="Close Time-Series Studio" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn-flat" data-cursor="pointer" data-action="close" aria-label="Close Time-Series" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

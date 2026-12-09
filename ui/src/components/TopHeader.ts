@@ -461,7 +461,7 @@ export class TopHeader {
                 <span>Virtual Observatory, SAMP &amp; Auto-BibTeX…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
-                <span>Python Macro &amp; Jupyter (.ipynb) Studio…</span>
+                <span>Python Macro &amp; Jupyter (.ipynb)…</span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-notebook-console">
                 <span>Python Console</span>

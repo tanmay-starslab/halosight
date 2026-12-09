@@ -413,12 +413,12 @@ export class MlPhaseSpaceModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="mlps-card" role="dialog" aria-modal="true" aria-label="ML Phase-Space and Bayesian Anomaly Studio">
+      <div class="mlps-card" role="dialog" aria-modal="true" aria-label="ML Phase-Space and Bayesian Anomaly">
         <div class="mlps-header">
           <div class="mlps-title-wrap">
             <span class="mlps-title-icon">${iconSvg('scatter', 16)}</span>
             <div>
-              <h2 class="mlps-title">ML Phase-Space &amp; Bayesian Anomaly Studio</h2>
+              <h2 class="mlps-title">ML Phase-Space &amp; Bayesian Anomaly</h2>
               <p class="mlps-subtitle">${formatMathHtml('Unsupervised phase clustering ($k$-Means++, GMM EM, DBSCAN) | Exact Jacobi PCA & Diffusion Manifold | Hogg+10 Bayesian Outliers')}</p>
             </div>
           </div>
@@ -444,7 +444,7 @@ export class MlPhaseSpaceModal {
               ${iconSvg('file', 13)}
               <span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="mlps-close-btn" data-action="close" aria-label="Close ML Phase-Space Studio">
+            <button type="button" class="mlps-close-btn" data-action="close" aria-label="Close ML Phase-Space">
               ${iconSvg('close', 14)}
             </button>
           </div>

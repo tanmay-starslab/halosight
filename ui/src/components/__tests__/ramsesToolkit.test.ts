@@ -242,7 +242,7 @@ describe('RamsesToolkitModal presets, formatting, WCAG invariants, and registrat
           return new Response(
             JSON.stringify({
               toolkit: 'ramses',
-              native_engine: 'Instant Rust AMR Octree Solver',
+              native_engine: 'Rust AMR Octree Solver',
               native_available: true,
               external_engine: 'RAMSES / Osyris / yt / Pymses',
               external_available: true,

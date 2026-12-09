@@ -421,10 +421,10 @@ export class PerfProfilerModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="pp-card" role="dialog" aria-modal="true" tabindex="-1" aria-label="Performance and Memory Profiler Studio">
+      <div class="pp-card" role="dialog" aria-modal="true" tabindex="-1" aria-label="Performance and Memory Profiler">
         <div class="pp-head">
           <div class="pp-head-left">
-            <span class="pp-title">Performance &amp; Memory Profiler Studio</span>
+            <span class="pp-title">Performance &amp; Memory Profiler</span>
             <span class="pp-badge is-gold mono" data-slot="engine-badge">Pure-Rust Rayon Engine</span>
             <span class="pp-badge mono" data-slot="live-status" role="status" aria-live="polite">Connecting</span>
           </div>
@@ -458,9 +458,9 @@ export class PerfProfilerModal {
               class="icon-btn"
               data-action="close"
               data-cursor="pointer"
-              aria-label="Close Performance Profiler Studio"
+              aria-label="Close Performance Profiler"
               data-tip-title="Close Profiler"
-              data-tip="Dismiss the Performance & Memory Profiler Studio (Esc)."
+              data-tip="Dismiss the Performance & Memory Profiler (Esc)."
             >${iconSvg('close', 14)}</button>
           </div>
         </div>

@@ -13,6 +13,7 @@ import {
   customRayOutcome,
   customRayProvenanceLabel,
   customRaySupport,
+  hostedCustomRayMeta,
   localSurveyOwnsImpact,
   projectEndpointsTo2DMap,
   rememberCustomRay,
@@ -133,7 +134,20 @@ describe('two-point custom rays', () => {
       fallbackReason: 'No Option B CGS1 gas bundle published yet',
     });
     assert.equal(hostedFallback.ok, false);
-    assert.match(hostedFallback.message, /No Hosted Option B bundle yet/);
+    assert.equal(hostedFallback.cells, 'procedural');
+    assert.match(hostedFallback.message, /procedural stand-in, not simulation data/);
+    // the explicit server field wins over a real-looking capsule
+    const flagged = customRayOutcome({
+      source: 'rust-local',
+      provenanceCapsule: capsule('ArepoTng'),
+      dataProvenance: 'procedural_stand_in',
+    });
+    assert.equal(flagged.ok, false);
+    assert.equal(flagged.cells, 'procedural');
+    assert.equal(
+      customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('ArepoTng'), dataProvenance: 'hosted_precomputed_spectra' }).ok,
+      false,
+    );
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('Synthetic') }).ok, false);
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: null }).ok, false);
     assert.equal(customRayOutcome({ source: 'synthetic', provenanceCapsule: capsule('ArepoTng') }).ok, false);
@@ -146,6 +160,9 @@ describe('two-point custom rays', () => {
     const hostedSup = customRaySupport(hosted);
     assert.equal(hostedSup.ok, true);
     assert.match(hostedSup.text, /Hosted Option B \(HF\)/);
+    // before any cast the status line must not claim the rays use gas cells
+    assert.doesNotMatch(hostedSup.text, /Rays cast via/);
+    assert.match(hostedSup.text, /only if a bundle is published/);
     assert.equal(customRaySupport({ ...local, suite: 'Synthetic' }).ok, false);
     assert.equal(customRaySupport({ ...local, scale: 'ISM', unit: 'pc' }).ok, false);
     assert.equal(customRaySupport({ ...hosted, scale: 'ISM', unit: 'pc' }).ok, false);
@@ -173,5 +190,130 @@ describe('two-point custom rays', () => {
     assert.match(html, /row\.source === "custom-two-point" && p0 && p1\) \{ p0 = cellsToWorld\(p0\); p1 = cellsToWorld\(p1\); \}/);
     assert.match(html, /msg\.type === "cgs:custom-ray-result"/);
     assert.match(html, /id="pill-two-point"/);
+  });
+
+  describe('hosted custom rays report what the server actually cast on', () => {
+    const hostedObj = (id: string) =>
+      ({ ...local, id, name: `Hosted ${id}`, hdf5Path: undefined, suite: 'TNG50-1' }) as CosmicObject;
+    const spectra = [{ name: 'H I 1216', velocity_kms: [0, 1], flux_true: [1, 0.9], flux_observed: [1, 0.9] }];
+    const p0: Vec3 = [20, -100, 0];
+    const p1: Vec3 = [20, 100, 0];
+    const run = async (obj: CosmicObject, routes: Record<string, () => Response>) => {
+      const prev = globalThis.fetch;
+      const calls: string[] = [];
+      globalThis.fetch = (async (u: string) => {
+        const path = new URL(String(u), 'http://x').pathname;
+        calls.push(path);
+        const route = routes[path];
+        return route ? route() : new Response(JSON.stringify({ error: 'no route' }), { status: 404 });
+      }) as typeof fetch;
+      try {
+        const res = await castSightlineRay({
+          engineMode: 'hf-cloud',
+          object: obj,
+          ray: store.get().ray,
+          controls: store.get().spectraControls,
+          sightlineId: ID,
+          customRay: true,
+          rayEndpoints: { p0, p1 },
+        });
+        return { res, calls };
+      } finally {
+        globalThis.fetch = prev;
+      }
+    };
+    const json = (body: unknown, status = 200) => () =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    test('no Option B bundle: procedural stand-in, and every label says so', async () => {
+      const obj = hostedObj('cgm-test-procedural-1');
+      const { res, calls } = await run(obj, {
+        '/api/hosted/raycast': json(
+          { available: false, source: 'hosted_option_b_unavailable', fallback_reason: 'No Option B CGS1 gas bundle published', error: '404' },
+          404,
+        ),
+        '/api/spectrum': json({
+          source: 'rust-object-local',
+          snapshot_source: `rust-object:${obj.id}`,
+          synthetic: true,
+          data_provenance: 'procedural_stand_in',
+          provenance: { snapshot_format: 'Synthetic' },
+          spectra,
+        }),
+      });
+      assert.deepEqual(calls, ['/api/hosted/raycast', '/api/spectrum']);
+      assert.equal(res.dataProvenance, 'procedural_stand_in');
+      assert.equal(res.serverSynthetic, true);
+      const out = customRayOutcome(res);
+      assert.equal(out.ok, false);
+      assert.equal(out.cells, 'procedural');
+      assert.match(out.message, /No Hosted Option B \(HF\) gas cells \(No Option B CGS1 gas bundle published\)/);
+      const status = customRaySupport(obj, out.cells);
+      assert.equal(status.ok, true, 'picker stays usable after a procedural cast');
+      assert.match(status.text, /procedural stand-in, not simulation cells/);
+      assert.doesNotMatch(status.text, /cast on Hosted Option B/);
+      const meta = hostedCustomRayMeta(out.cells, 1);
+      assert.match(meta.provenanceLabel, /Procedural stand-in/);
+      assert.equal(meta.cacheStatus, 'PROCEDURAL-STAND-IN');
+    });
+
+    test('explicit data_provenance wins even if synthetic is missing or false', async () => {
+      const obj = hostedObj('cgm-test-procedural-2');
+      const { res } = await run(obj, {
+        '/api/spectrum': json({
+          source: 'rust-object-local',
+          synthetic: false,
+          data_provenance: 'procedural_stand_in',
+          provenance: { snapshot_format: 'ArepoTng' },
+          spectra,
+        }),
+      });
+      assert.equal(res.serverSynthetic, true);
+      assert.equal(customRayOutcome(res).cells, 'procedural');
+    });
+
+    test('Option B bundle published: real gas cells, and every label says so', async () => {
+      const obj = hostedObj('cgm-test-real-1');
+      const { res, calls } = await run(obj, {
+        '/api/hosted/raycast': json({
+          available: true,
+          source: 'hosted_option_b',
+          snapshot_source: 'https://huggingface.co/datasets/tanmay-starslab/x/resolve/main/gas.cgs1',
+          bundle_url: 'https://huggingface.co/datasets/tanmay-starslab/x/resolve/main/gas.cgs1',
+          synthetic: false,
+          data_provenance: 'simulation_cells',
+          provenance: { snapshot_format: 'ArepoTng' },
+          spectra,
+        }),
+      });
+      assert.deepEqual(calls, ['/api/hosted/raycast'], 'a real hosted cast must not fall through to /api/spectrum');
+      assert.equal(res.dataProvenance, 'simulation_cells');
+      const out = customRayOutcome(res);
+      assert.equal(out.ok, true);
+      assert.equal(out.cells, 'simulation');
+      assert.match(out.message, /Hosted Option B \(HF\) ArepoTng gas cells/);
+      assert.match(customRaySupport(obj, out.cells).text, /cast on Hosted Option B \(HF\) gas cells/);
+      const meta = hostedCustomRayMeta(out.cells, 2);
+      assert.equal(meta.provenanceLabel, 'Hosted Option B (HF) custom ray (2 rays this session)');
+      assert.equal(meta.cacheStatus, 'HOSTED-OPTION-B');
+      // before the response arrives nothing is claimed
+      assert.equal(hostedCustomRayMeta(undefined, 1).cacheStatus, 'PENDING');
+      assert.equal(hostedCustomRayMeta(null, 1).cacheStatus, 'UNCONFIRMED');
+    });
+
+    test('a hosted response flagged procedural is not accepted as real cells', async () => {
+      const obj = hostedObj('cgm-test-mixed-1');
+      const { calls } = await run(obj, {
+        '/api/hosted/raycast': json({
+          source: 'hosted_option_b',
+          synthetic: false,
+          data_provenance: 'procedural_stand_in',
+          provenance: { snapshot_format: 'ArepoTng' },
+          spectra,
+        }),
+        '/api/spectrum': json({ source: 'rust-object-local', synthetic: true, data_provenance: 'procedural_stand_in', provenance: { snapshot_format: 'Synthetic' }, spectra }),
+      });
+      assert.deepEqual(calls, ['/api/hosted/raycast', '/api/spectrum']);
+    });
   });
 });

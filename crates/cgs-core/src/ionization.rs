@@ -30,6 +30,11 @@ static CLOUDY_ION_LUT: &[u8] = include_bytes!("../data/cloudy_ions_16.bin");
 /// [`CLOUDY_ION_LUT`] (`scripts/cloudy_c23_fg20_grid.py`, see `cloudy_ions_c23_fg20_meta.json`).
 static CLOUDY_C23_ION_LUT: &[u8] = include_bytes!("../data/cloudy_ions_16_c23_fg20.bin");
 
+/// Embedded CLOUDY c23.01 / FG20 `O II, O III, N II` fractions `(3, 5, 56, 6, 61)`, same
+/// per-ion layout and encoding as [`CLOUDY_C23_ION_LUT`], packed from the same HDF5 grid
+/// (`cloudy_ions_c23_fg20_meta.json` key `extra`).
+static CLOUDY_C23_EXTRA_LUT: &[u8] = include_bytes!("../data/cloudy_ions_extra_c23_fg20.bin");
+
 pub const CLOUDY_ION_PROVENANCE: &str =
     "CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)";
 
@@ -981,6 +986,22 @@ pub fn ion_fraction_cloudy_with_model(
             coords.eval_fraction_in(model.lut(), ion.index())
         }
     }
+}
+
+/// Exact CLOUDY c23.01 / FG20 `[f(O II), f(O III), f(N II)]` at `(n_H, T, Z, z)` from the
+/// embedded `cloudy_ions_extra_c23_fg20.bin`, with the same quadrilinear interpolation as
+/// [`ion_fraction_cloudy_with_model`]. These stages are not among the 16 [`IonId`] rows.
+/// Returns zeros for non-finite or non-positive `n_H` or `T`.
+pub fn oii_oiii_nii_fractions_c23(
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+) -> [f64; 3] {
+    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
+        return [0.0; 3];
+    };
+    [0, 1, 2].map(|row| coords.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, row))
 }
 
 /// Exact CLOUDY c17.03 4D quadrilinear `log10(f_ion)` given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
@@ -3417,12 +3438,27 @@ pub struct LineEmissivityEvaluation {
     pub table_source: String,
     pub cloudy_version: String,
     pub uvb_model: String,
+    /// Where `ion_fraction` came from: [`ION_FRACTION_SOURCE_CLOUDY`] or, for [O II]/[O III]
+    /// on tables without those stages, [`ION_FRACTION_SOURCE_OII_OIII_APPROX`].
+    #[serde(default)]
+    pub ion_fraction_source: String,
 }
 
-/// Analytical proxy estimating `f(O II)` and `f(O III)` from the 16-ion CLOUDY table's
-/// `O I, C II, C III, C IV, O VI, O VII, O VIII` fractions without any artificial temperature floor.
+/// `ion_fraction` read directly from the CLOUDY table named in `table_source`.
+pub const ION_FRACTION_SOURCE_CLOUDY: &str = "cloudy";
+/// `ion_fraction` from [`estimate_oii_oiii_fractions`], an uncited analytic approximation used
+/// only when the table carries no O II/O III stages (embedded c17.03, external tables).
+pub const ION_FRACTION_SOURCE_OII_OIII_APPROX: &str =
+    "approximation: O II/O III scaled from C II, C III, C IV (no literature source; not CLOUDY)";
+
+/// Approximation of `f(O II)` and `f(O III)` from the 16-ion table's
+/// `O I, C II, C III, C IV, O VI, O VII, O VIII` fractions. **Not CLOUDY and not from any
+/// published source**: the coefficients (0.45, 5.4, 7) were chosen by hand in #1860. It is used
+/// only for tables without O II/O III stages (embedded c17.03 and external grids), and every
+/// such result carries [`ION_FRACTION_SOURCE_OII_OIII_APPROX`]. The embedded c23.01 / FG20 path
+/// uses the exact CLOUDY stages from [`oii_oiii_nii_fractions_c23`] instead.
 ///
-/// Physics:
+/// Rationale:
 /// - `O II` (IP 13.62–35.12 eV) is charge-exchange locked to `H II` (`1 - f(O I)`) and tracks
 ///   `C II` (IP 11.26–24.38 eV), vanishing cleanly in hot ICM where `f(C II) -> 0`.
 /// - `O III` (IP 35.12–54.94 eV) sits midway between `C III` (24.38–47.89 eV) and `C IV`
@@ -3483,6 +3519,7 @@ fn evaluate_line_emissivity_core<F>(
     redshift: f64,
     path_length_kpc: f64,
     n_e_override: Option<f64>,
+    exact_oii_oiii: Option<(f64, f64)>,
     provenance: CloudyGridProvenance,
     mut eval_ion_frac: F,
 ) -> LineEmissivityEvaluation
@@ -3517,6 +3554,7 @@ where
             table_source: provenance.table_source,
             cloudy_version: provenance.cloudy_version,
             uvb_model: provenance.uvb_model,
+            ion_fraction_source: ION_FRACTION_SOURCE_CLOUDY.to_string(),
         };
     }
 
@@ -3538,6 +3576,7 @@ where
     let upsilon = line.collision_strength(temp_k);
     let q_lu = line.collisional_rate_coeff_cgs(temp_k);
 
+    let mut ion_fraction_source = ION_FRACTION_SOURCE_CLOUDY;
     let (ion_fraction, n_ion_cm3, eps_rec, eps_coll) = match line {
         AtomicEmissionLine::Lya1216 => {
             let n_hi = n_h_cm3 * f_hi;
@@ -3558,16 +3597,22 @@ where
             (f_hii, n_hii, rec, coll)
         }
         AtomicEmissionLine::Oii3727 | AtomicEmissionLine::Oiii5007 => {
-            let (f_oii, f_oiii) = estimate_oii_oiii_fractions(
-                eval_ion_frac(IonId::OI),
-                eval_ion_frac(IonId::CII),
-                eval_ion_frac(IonId::CIII),
-                eval_ion_frac(IonId::CIV),
-                eval_ion_frac(IonId::OVI),
-                eval_ion_frac(IonId::OVII),
-                eval_ion_frac(IonId::OVIII),
-                temp_k,
-            );
+            let (f_oii, f_oiii) = match exact_oii_oiii {
+                Some(exact) => exact,
+                None => {
+                    ion_fraction_source = ION_FRACTION_SOURCE_OII_OIII_APPROX;
+                    estimate_oii_oiii_fractions(
+                        eval_ion_frac(IonId::OI),
+                        eval_ion_frac(IonId::CII),
+                        eval_ion_frac(IonId::CIII),
+                        eval_ion_frac(IonId::CIV),
+                        eval_ion_frac(IonId::OVI),
+                        eval_ion_frac(IonId::OVII),
+                        eval_ion_frac(IonId::OVIII),
+                        temp_k,
+                    )
+                }
+            };
             let f_ion = if line == AtomicEmissionLine::Oii3727 {
                 f_oii
             } else {
@@ -3650,7 +3695,22 @@ where
         table_source: provenance.table_source,
         cloudy_version: provenance.cloudy_version,
         uvb_model: provenance.uvb_model,
+        ion_fraction_source: ion_fraction_source.to_string(),
     }
+}
+
+/// Exact CLOUDY `(f(O II), f(O III))` when the table carries them (embedded c23.01 / FG20 only).
+fn exact_oii_oiii_for(
+    table_source: &str,
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+) -> Option<(f64, f64)> {
+    (table_source == TABLE_SOURCE_EMBEDDED_C23_FG20).then(|| {
+        let [f_oii, f_oiii, _] = oii_oiii_nii_fractions_c23(n_h_cm3, temp_k, metallicity_zsun, redshift);
+        (f_oii, f_oiii)
+    })
 }
 
 /// Evaluate physics-accurate line-specific volume emissivity [`erg s^-1 cm^-3`] and observed
@@ -3691,6 +3751,7 @@ pub fn evaluate_line_emissivity(
         redshift,
         path_length_kpc,
         n_e_override,
+        exact_oii_oiii_for(&provenance.table_source, n_h_cm3, temp_k, metallicity_zsun, redshift),
         provenance,
         |ion| ion_fraction_cloudy_with_model(ion, n_h_cm3, temp_k, metallicity_zsun, redshift, model),
     )
@@ -3718,6 +3779,7 @@ pub fn evaluate_line_emissivity_with_table(
         redshift,
         path_length_kpc,
         n_e_override,
+        exact_oii_oiii_for(&table.provenance().table_source, n_h_cm3, temp_k, metallicity_zsun, redshift),
         table.provenance().clone(),
         |ion| table.eval_fraction(ion, n_h_cm3, temp_k, metallicity_zsun, redshift),
     )
@@ -6030,6 +6092,60 @@ with h5py.File(out_path, "w") as hf:
                     }
                 }
             }
+        }
+    }
+
+    /// Grid nodes `(z, log nH, [Z/Zsun], log T)` with full-precision CLOUDY c23.01 / FG20
+    /// `log10 f(O II), log10 f(O III), log10 f(N II)` and `log10 4 pi j` of [O II] 3726+3729 and
+    /// [O III] 5007 [erg s^-1 cm^-3], read from `grid_c23_fg20.hdf5` (the grid whose 16-ion
+    /// quantization is byte-identical to the shipped `cloudy_ions_16_c23_fg20.bin`).
+    /// `(z, log nH, [Z/Zsun], log T, log10 f [O II, O III, N II], log10 4 pi j [O II, O III])`.
+    type C23Node = (f64, f64, f64, f64, [f64; 3], [f64; 2]);
+    const C23_OXYGEN_NODES: [C23Node; 5] = [
+        (0.0, -4.0, 0.2, 4.0, [-1.313, -0.213, -1.354], [-32.829, -31.728]),
+        (0.0, -3.0, 0.2, 4.5, [-0.276, -0.350, -0.323], [-28.858, -29.189]),
+        (0.0, -2.0, 0.2, 4.8, [-0.534, -0.158, -0.608], [-26.966, -26.935]),
+        (1.0, -3.0, -0.6, 4.2, [-2.198, -0.395, -2.175], [-31.972, -30.303]),
+        (2.0, -1.0, 1.0, 5.0, [-1.497, -0.184, -1.540], [-25.076, -24.142]),
+    ];
+
+    #[test]
+    fn c23_oii_oiii_nii_fractions_match_cloudy_grid() {
+        // Half a u8 quantization step: 12 dex / 255 / 2.
+        let tol = 12.0 / 255.0 / 2.0 + 1e-9;
+        for (z, lnh, lzs, lt, logf, _) in C23_OXYGEN_NODES {
+            let got = oii_oiii_nii_fractions_c23(10f64.powf(lnh), 10f64.powf(lt), 10f64.powf(lzs), z);
+            for (k, name) in ["O II", "O III", "N II"].iter().enumerate() {
+                let d = got[k].log10() - logf[k];
+                assert!(d.abs() <= tol, "{name} at {:?}: {:.4} vs CLOUDY {:.4}", (z, lnh, lzs, lt), got[k].log10(), logf[k]);
+            }
+        }
+        assert_eq!(oii_oiii_nii_fractions_c23(f64::NAN, 1e4, 1.0, 0.0), [0.0; 3]);
+    }
+
+    #[test]
+    fn oii_oiii_emissivity_uses_cloudy_stages_on_c23_and_labels_the_approximation_elsewhere() {
+        let c23_table = ExternalCloudyGridTable::from_embedded_fallback(IonizationModel::Cloudy23Fg20);
+        for (z, lnh, lzs, lt, logf, log_eps) in C23_OXYGEN_NODES {
+            let (nh, t, zs) = (10f64.powf(lnh), 10f64.powf(lt), 10f64.powf(lzs));
+            let exact = oii_oiii_nii_fractions_c23(nh, t, zs, z);
+            for (k, line) in [AtomicEmissionLine::Oii3727, AtomicEmissionLine::Oiii5007].into_iter().enumerate() {
+                let ev = evaluate_line_emissivity(line, nh, t, zs, z, 1.0, None, IonizationModel::Cloudy23Fg20);
+                assert_eq!(ev.ion_fraction_source, ION_FRACTION_SOURCE_CLOUDY);
+                assert_eq!(ev.ion_fraction, exact[k]);
+                assert!((ev.ion_fraction.log10() - logf[k]).abs() < 0.024);
+                // Ionized nodes: CLOUDY stage x collisional excitation reproduces CLOUDY's own 4 pi j.
+                let d = ev.emissivity_erg_s_cm3.log10() - log_eps[k];
+                assert!(d.abs() < 0.15, "{line:?} at {:?}: log eps off CLOUDY by {d:.3} dex", (z, lnh, lzs, lt));
+                let ev_tab = evaluate_line_emissivity_with_table(line, nh, t, zs, z, 1.0, None, &c23_table);
+                assert_eq!(ev_tab.ion_fraction_source, ION_FRACTION_SOURCE_CLOUDY);
+                assert_eq!(ev_tab.ion_fraction, exact[k]);
+
+                let ev17 = evaluate_line_emissivity(line, nh, t, zs, z, 1.0, None, IonizationModel::Cloudy17Fg11);
+                assert_eq!(ev17.ion_fraction_source, ION_FRACTION_SOURCE_OII_OIII_APPROX);
+            }
+            let ovi = evaluate_line_emissivity(AtomicEmissionLine::Ovi1032_1038, nh, t, zs, z, 1.0, None, IonizationModel::Cloudy17Fg11);
+            assert_eq!(ovi.ion_fraction_source, ION_FRACTION_SOURCE_CLOUDY);
         }
     }
 }

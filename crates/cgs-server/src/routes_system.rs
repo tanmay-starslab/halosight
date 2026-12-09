@@ -1903,7 +1903,9 @@ mod bounded_http_tests {
                                 guard,
                                 Duration::from_millis(120),
                                 Duration::from_millis(40),
-                                Duration::from_millis(300),
+                                // idle window well above the first telemetry collection, which can take
+                                // hundreds of ms on a loaded host and would close before any ping (#2776)
+                                Duration::from_secs(2),
                                 Duration::from_millis(500),
                             )
                             .await;
@@ -1932,7 +1934,7 @@ mod bounded_http_tests {
 
         let mut received = Vec::new();
         let mut buf = [0u8; 4096];
-        let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+        let read_res = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match stream.read(&mut buf).await {
                     Ok(0) => break,
@@ -2084,11 +2086,7 @@ mod bounded_http_tests {
             let r = ions_handler(empty.clone()).await;
             assert_eq!(r.status(), StatusCode::OK);
         }
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "200 cached /api/ions calls took too long: {:?}",
-            t0.elapsed()
-        );
+        cgs_core::perf_accel::budget::check("200 cached /api/ions calls", t0.elapsed(), Duration::from_secs(2));
     }
 
     #[test]

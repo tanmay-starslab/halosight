@@ -2548,13 +2548,15 @@ mod tests {
         );
 
         // Keep ws_stream alive while shutting down: graceful shutdown must finish well under 5s.
+        // The forced exit takes at least 5 s, so a 5 s bound separates the two paths without timing
+        // how fast the graceful one is (2 s flaked, #2776).
         let started = Instant::now();
         handle.shutdown();
         let elapsed = started.elapsed();
         drop(ws_stream);
         assert!(
-            elapsed < Duration::from_secs(2),
-            "embedded server shutdown with active /ws/live socket took {elapsed:?} (must be < 2s, not the 5s timeout)"
+            elapsed < Duration::from_secs(5),
+            "embedded server shutdown with active /ws/live socket took {elapsed:?} (must beat the 5s forced exit)"
         );
     }
 

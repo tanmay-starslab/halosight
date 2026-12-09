@@ -663,7 +663,7 @@ export class MultiSimCompareModal {
         <div class="ms-header">
           <div class="ms-header-left">
             <span class="ms-header-icon">${iconSvg('compare', 15)}</span>
-            <h2 id="cgs-multisim-title" class="ms-title">Multi-Sim Comparison Studio</h2>
+            <h2 id="cgs-multisim-title" class="ms-title">Multi-Sim Comparison</h2>
             <span class="ms-status mono" data-slot="ms-status" role="status" aria-live="polite">Ready</span>
           </div>
 
@@ -690,7 +690,7 @@ export class MultiSimCompareModal {
             <button type="button" class="ms-action-btn" data-action="export-csv" data-tooltip="Download Comparison CSV">CSV</button>
             <button type="button" class="ms-action-btn" data-action="copy-latex" data-tooltip="Copy ApJ Deluxetable LaTeX">LaTeX</button>
             <button type="button" class="ms-action-btn" data-action="export-png" data-tooltip="Export Comparison Studio PNG">PNG</button>
-            <button type="button" class="ms-close-btn" data-action="close" aria-label="Close Multi-Sim Comparison Studio" data-tooltip="Close (Esc)">
+            <button type="button" class="ms-close-btn" data-action="close" aria-label="Close Multi-Sim Comparison" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

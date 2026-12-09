@@ -29,6 +29,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Final, Sequence
+from .units import (
+    C_CM_S,
+    KM_CM as KM_TO_CM,
+)
 
 __all__ = [
     "ANGSTROM_TO_CM",
@@ -51,8 +55,6 @@ __all__ = [
     "voigt_optical_depth",
 ]
 
-#: Exact speed of light in vacuum :math:`c` [cm s^-1] (SI 2019).
-C_CM_S: Final[float] = 2.997_924_58e10
 
 #: Exact speed of light in vacuum :math:`c` [km s^-1] (SI 2019).
 C_KMS: Final[float] = 299_792.458
@@ -66,8 +68,6 @@ M_E_G: Final[float] = 9.109_383_7015e-28
 #: Conversion factor from Angstrom to cm [cm A^-1].
 ANGSTROM_TO_CM: Final[float] = 1.0e-8
 
-#: Conversion factor from km to cm [cm km^-1].
-KM_TO_CM: Final[float] = 1.0e5
 
 #: Combined factor :math:`(\\mathrm{\\AA} \\to \\mathrm{cm}) / (\\mathrm{km} \\to \\mathrm{cm})`.
 _ANGSTROM_OVER_KM: Final[float] = ANGSTROM_TO_CM / KM_TO_CM

@@ -1322,7 +1322,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from GalaPy Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from GalaPy (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },
@@ -1380,7 +1380,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from DSPS Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from DSPS (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },
@@ -1623,7 +1623,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from Bagpipes Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from Bagpipes (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },
@@ -1650,7 +1650,7 @@ function bootstrap(): () => void {
               points,
               dataKind: 'photometry',
               priors: { z: [zLo, zHi] },
-              labelNote: `Handed off ${points.length} bands from Prospector Studio (z ~ ${redshift.toFixed(2)})`,
+              labelNote: `Handed off ${points.length} bands from Prospector (z ~ ${redshift.toFixed(2)})`,
             }),
           );
         },
@@ -4756,8 +4756,9 @@ function bootstrap(): () => void {
     void spectra
       .castCustomRay(ray, (entries, activeId) => viewport.setLocalSurvey(entries, activeId))
       .then((r) => {
-        viewport.postCustomRayResult(ray.id, r.ok, r.message);
+        viewport.postCustomRayResult(ray.id, r.ok, r.message, r.cells);
         if (r.ok) showToast(`Cast custom ray ${ray.id}`, `${r.message}; spectra are in the Spectra view`);
+        else if (r.cells === 'procedural') showToast(`Custom ray ${ray.id}: procedural stand-in`, r.message);
         else showToast(`Custom ray ${ray.id} not cast`, r.message);
       })
       .catch((err: unknown) => {

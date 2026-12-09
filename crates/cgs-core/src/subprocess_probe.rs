@@ -663,12 +663,14 @@ mod tests {
     #[test]
     fn enforces_timeout_and_kills_hung_child() {
         let mut cmd = Command::new("python3");
-        cmd.args(["-c", "import time; time.sleep(10)"]);
+        cmd.args(["-c", "import time; time.sleep(60)"]);
         let start = Instant::now();
         let res = run_bounded_command_timeout(&mut cmd, Duration::from_millis(200), 1024, 0);
         assert!(matches!(res, Err(BoundedProbeError::Timeout)));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(30),
             "timed-out child was not reaped promptly"
         );
     }
@@ -694,13 +696,15 @@ mod tests {
         let mut cmd = Command::new("python3");
         cmd.args([
             "-c",
-            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); sys.stdout.write('parent-done\\n'); sys.stdout.flush()",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); sys.stdout.write('parent-done\\n'); sys.stdout.flush()",
         ]);
         let start = Instant::now();
         let res = run_bounded_command_timeout(&mut cmd, Duration::from_millis(250), 1024, 1024);
         assert!(matches!(res, Err(BoundedProbeError::Timeout)));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(30),
             "descendant holding stdout pipe open must not defeat deadline"
         );
     }

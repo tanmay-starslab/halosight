@@ -670,11 +670,11 @@ export class LyaMcrtModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="lya-card" role="dialog" aria-modal="true" aria-label="Lyman-alpha Resonant MCRT and CGM Halo Studio">
+      <div class="lya-card" role="dialog" aria-modal="true" aria-label="Lyman-alpha Resonant MCRT and CGM Halo">
         <div class="lya-header">
           <div class="lya-title-wrap">
             <div class="lya-title-row">
-              <h2 class="lya-title">${formatMathHtml('Lyα Resonant-Line MCRT & Fluorescent CGM Halo Studio')}</h2>
+              <h2 class="lya-title">${formatMathHtml('Lyα Resonant-Line MCRT & Fluorescent CGM Halo')}</h2>
               <span class="lya-badge">RASCAS / COLT / TLAC</span>
               <span class="lya-badge" data-slot="runtime-badge">Ready</span>
             </div>
@@ -687,7 +687,7 @@ export class LyaMcrtModal {
               <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="halo" aria-selected="false">${formatMathHtml('3. Extended Lyα SB Halo')}</button>
               <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="diagnostics" aria-selected="false">4. Scattering Diagnostics</button>
             </div>
-            <button type="button" class="icon-btn" data-action="close" aria-label="Close Ly-alpha MCRT Studio" data-tip-title="Close" data-tip="Close Ly-alpha MCRT Studio (Esc).">
+            <button type="button" class="icon-btn" data-action="close" aria-label="Close Ly-alpha MCRT" data-tip-title="Close" data-tip="Close Ly-alpha MCRT (Esc).">
               ${iconSvg('close', 14)}
             </button>
           </div>

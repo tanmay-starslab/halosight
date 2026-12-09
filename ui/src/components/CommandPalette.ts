@@ -773,7 +773,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Toggle Tooltips Across Studio (On / Off)',
+      'Toggle Tooltips (On / Off)',
       'Master switch for floating scientific tooltips & 3D stage tooltips',
       'tooltips toggle on off disable enable hover guidance help',
       28,
@@ -841,7 +841,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Multi-Messenger Maps & X-Ray Microcalorimeter',
-      '2x2 X-Ray SB, Compton-y, FRB DM, Faraday RM & XRISM/X-IFU/LEM Studio',
+      '2x2 X-Ray SB, Compton-y, FRB DM, Faraday RM & XRISM/X-IFU/LEM',
       'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
       30,
       () => this.extraActions.onOpenMultiMessenger?.(),
@@ -858,7 +858,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Spatially Resolved SPS, Lick Indices & Mock JWST / HST / Rubin / Roman Studio',
+      'Spatially Resolved SPS, Lick Indices & Mock JWST / HST / Rubin / Roman',
       'Charlot-Fall dust screen, Dn(4000)-Hdelta_A Kauffmann+03 plane, MaNGA/CALIFA gradients & PSF-convolved Lupton RGB',
       'sps stellar population synthesis lick indices dn4000 hdelta mgb mgfe mock image jwst nircam hst wfc3 rubin lsst roman wfi psf lupton asinh charlot fall manga califa sami sfh radial age metallicity',
       31,
@@ -867,7 +867,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio',
+      'GW SMBH Binary Merger & Multi-Messenger Host-Galaxy',
       'PhenomA h_c(f) vs LISA / NANOGrav 15-yr PTA / LVK O4, Peters (1964) inspiral, Final-Parsec hardening & NR recoil kick',
       'gw gravitational wave smbh binary merger lisa nanograv pta epta ppta sgwb ligo virgo kagra lvk o4 gw150914 oj287 chirp mass strain phenoma peters final parsec recoil superkick cgm counterpart',
       31,
@@ -876,7 +876,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain Studio',
+      'Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain',
       'Arnett/Popov ugrizy light curves vs Rubin LSST 5-sigma, AT2017gfo r-process kilonova, Hills mass TDE & SNR momentum',
       'supernova sn ia iip ibc arnett popov kilonova gw170817 at2017gfo metzger r-process lanthanide tde tidal disruption hills mass sedov taylor snowplow snr momentum feedback kim ostriker rubin lsst ztf ugrizy transient time domain multi messenger',
       31,
@@ -894,7 +894,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Multi-Epoch Time-Series & Movie Studio',
+      'Multi-Epoch Time-Series & Movie',
       'IllustrisTNG subbox evolution, locked-colorbar scrubbing, sparklines & WebM / GIF / PNG movie export',
       'time series timeseries multi epoch subbox movie studio animation gif webm png evolution outflow agn bubble merger scrubber playback lookback redshift',
       30,
@@ -912,7 +912,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      '3D MHD Topology, LIC & Faraday RM Synthesis Studio',
+      '3D MHD Topology, LIC & Faraday RM Synthesis',
       'Cabral & Leedom LIC magnetic drapery, 3D RK4 streamlines, E_K(k)/E_B(k) Helmholtz turbulence & RM-CLEAN',
       'mhd magnetic field topology lic line integral convolution drapery rk4 streamlines helicity turbulence power spectrum kolmogorov burgers helmholtz solenoidal compressive faraday rm synthesis rm-clean rmtf rmsf brentjens de bruyn burn slab vla meerkat lofar ska plasma beta alfven mach',
       31,
@@ -921,7 +921,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Dust Polarization, Zeeman B_LOS & ALMA / Planck / SOFIA Studio',
+      'Dust Polarization, Zeeman B_LOS & ALMA / Planck / SOFIA',
       'Thermal dust Stokes I/Q/U drapery, HRO ξ(Nₕ), RAT depolarization, DCF vs ST21 & Crutcher (2012) Zeeman plane',
       'dust polarization polarimetry stokes i q u alma band 6 band 7 planck 353 ghz sofia hawc jcmt pol2 pol-2 bistro zeeman b_los crutcher 2012 hro histogram relative orientations soler rat radiative torque depolarization dcf davis chandrasekhar fermi skalidis tassis st21 magnetic field orion starforge fire2',
       31,
@@ -930,7 +930,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Multi-Sim Comparison Studio (Side-by-Side & Residual Δ)',
+      'Multi-Sim Comparison (Side-by-Side & Residual Δ)',
       'Synchronized TNG50-1 vs FIRE-2 / SIMBA / EAGLE / Cluster CC vs NCC, Swipe, Blink, Phase EMD & KS',
       'multi sim multisim compare comparison studio side by side tng50 fire2 fire-2 simba eagle cluster cool core residual delta swipe curtain blink wasserstein emd ks ssim covering fraction',
       31,
@@ -1128,7 +1128,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'ML Phase-Space Clustering & Bayesian Anomaly Studio',
+      'ML Phase-Space Clustering & Bayesian Anomaly',
       'Pure-Rust k-Means++, GMM (BIC), DBSCAN, Jacobi PCA biplot, Diffusion Manifold & Hogg+10 Bayesian outlier detector',
       'ml machine learning phase space clustering kmeans k-means gmm gaussian mixture bic aic dbscan pca biplot manifold spectral diffusion anomaly outlier bayesian isolation forest hogg bovy lang 3d highlight',
       32,
@@ -1137,7 +1137,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'AGN Accretion Disk, Reverberation & SMBH Scaling Studio',
+      'AGN Accretion Disk, Reverberation & SMBH Scaling',
       'Shakura-Sunyaev + clumpy torus SED, DRW/ICCF BLR reverberation mapping, M(BH)–σ★/M★ (JWST LRDs) & Bondi jet quenching',
       'agn smbh black hole accretion disk shakura sunyaev kerr spin isco radiative efficiency torus miri nircam alpha ox reverberation mapping blr drw iccf lag bentz virial m-sigma kormendy ho reines volonteri jwst little red dots lrd eht m87 sgr a gravity 3c 273 ngc 5548 bondi jet weinberger quenching',
       32,
@@ -1155,7 +1155,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Protoplanetary Disks, Snowlines & ALMA DSHARP / MAPS Studio',
+      'Protoplanetary Disks, Snowlines & ALMA DSHARP / MAPS',
       '0.1-300 AU flared disk, H2O/CO2/CO/N2 snowlines, Oberg+11 C/O, Kanagawa+15 planet gaps & Pinte+18 CO velocity kink',
       'protoplanetary disk proto disk alma dsharp maps hl tau as 209 hd 163296 tw hya elias 24 snowline h2o co2 co n2 oberg c/o ratio toomre q kanagawa gap depth stokes pebble trap radial drift pinte velocity kink channel map band 6 band 7',
       32,
@@ -1200,7 +1200,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Cosmic Ray Transport & Non-Thermal Feedback Studio',
+      'Cosmic Ray Transport & Non-Thermal Feedback',
       'Radial P(CR)/P(th) support, Diffusion vs Alfvén Streaming, Fermi-LAT gamma-ray calorimetry, t(cool)/t(ff) & O VI / Mg II boost',
       'cosmic ray rays cr feedback non-thermal diffusion alfven streaming fermi lat cta gamma ray calorimetry hadronic coulomb fire2 ji20 hopkins butsky tcool tff ovi mgii',
       32,
@@ -1236,7 +1236,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Adaptive Spatial LOD Studio (SVO & Brick Atlas)',
+      'Adaptive Spatial LOD (SVO & Brick Atlas)',
       'Simulation-driven Sparse Voxel Octree, 18^3 ghost-apron bricks, empty-space skipping & 3D brick wireframe',
       'adaptive spatial lod svo sparse voxel octree brick atlas ghost apron frustum streaming empty space skipping beer lambert vram hotspots wireframe',
       32,
@@ -1263,7 +1263,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Lyα Resonant-Line MCRT & Extended CGM Halo Studio',
+      'Lyα Resonant-Line MCRT & Extended CGM Halo',
       'Monte Carlo Lyα scattering (RASCAS/COLT), double peaks (B/R, Δv_peak), LyC leakage (Izotov+18) & MUSE/KCWI halos',
       'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
       31,
@@ -1272,7 +1272,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Performance & Memory Profiler Studio',
+      'Performance & Memory Profiler',
       'Live RSS & Rayon telemetry, p50/p95 latency waterfall, Morton BVH benchmarks & streaming HDF5 planner',
       'performance memory profiler studio benchmark morton bvh rayon rss telemetry latency waterfall cache hit rate hdf5 streaming chunk stride speedup voigt fft',
       31,
@@ -1319,7 +1319,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Panchromatic SED Fitter Studio',
+      'Panchromatic SED Fitter',
       'Multi-band UV-to-FIR SED synthesis, dust attenuation, SFH templates & chi-squared diagnostics',
       'sed fitter panchromatic photometry uv ir fir dust sfh stellar mass sfr',
       31,
@@ -1454,7 +1454,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'GalaPy Panchromatic UV-to-Radio SED Studio',
+      'GalaPy Panchromatic UV-to-Radio SED',
       'Dual-Engine Toolkit — In-situ/delayed/log-normal SFH, Charlot & Fall dust attenuation, energy-balanced MBB + PAH & radio continuum',
       'galapy panchromatic sed uv radio charlot fall dust mbb pah synchrotron free-free dsfg photometry',
       31,
@@ -1508,7 +1508,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'linetools CGM Absorption Line Studio',
+      'linetools CGM Absorption Line',
       'Dual-Engine Toolkit — Morton 2003 / Cashman+17 catalog, velocity stacks, AODM N_a(v), W_r & multi-ion AbsSystem',
       'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
       31,
@@ -1535,7 +1535,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'THOR Voronoi MCRT Studio',
+      'THOR Voronoi MCRT',
       'Dual-Engine Toolkit — Byrohl & Nelson Voronoi resonant-line MCRT (Ly-α, Mg II, C IV), core-skipping, f_esc & SB(r)',
       'thor byrohl nelson voronoi mcrt lya lyman mgii civ resonant radiative transfer f_esc surface brightness halo',
       31,
@@ -1817,7 +1817,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Python Macro Recorder & Jupyter (.ipynb) Studio',
+      'Python Macro Recorder & Jupyter (.ipynb)',
       'ParaView-style pipeline trace -> PEP 8 Python (.py), nbformat 4.5 Jupyter Notebook & Batch Sweep',
       'macro recorder python trace paraview jupyter notebook ipynb nbformat 4.5 script batch sweep reproducible pipeline export',
       32,

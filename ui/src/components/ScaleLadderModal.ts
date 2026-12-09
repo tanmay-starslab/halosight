@@ -305,7 +305,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
       },
       {
         action: 'gwSmbh',
-        label: 'GW SMBH Merger Studio',
+        label: 'GW SMBH Merger',
       },
     ],
   },
@@ -407,7 +407,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
       },
       {
         action: 'lensingPhaseSpace',
-        label: 'Gravitational Lensing Studio',
+        label: 'Gravitational Lensing',
       },
     ],
   },
@@ -1643,7 +1643,7 @@ export class ScaleLadderModal {
           <div class="sl-chips">${suiteChips}</div>
         </div>
         <div class="sl-chip-group">
-          <div class="sl-kicker">Flagship Telescopes &amp; Surveys</div>
+          <div class="sl-kicker">Telescopes &amp; Surveys</div>
           <div class="sl-chips">${telescopeChips}</div>
         </div>
       </div>

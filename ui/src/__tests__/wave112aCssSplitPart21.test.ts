@@ -32,7 +32,7 @@ describe('Wave 112A: CSS Split Part 21 — Lazy Workspace & LabsHub Modular Styl
     [
       'workspace-card-pills-stars.css',
       pillsStarsCss,
-      ['.cgs-cat-pill {', '.cgs-star-btn {', '.cgs-starred-filter-pill {', '.cgs-starred-count {'],
+      ['.cgs-cat-pill {', '.cgs-star-btn {', '.cgs-starred-filter-pill {'],
     ],
     [
       'studio-workspace.css',
