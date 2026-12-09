@@ -301,3 +301,47 @@ def test_portal_html_inline_style_target_contrast_and_svg_title(tmp_path: Path) 
 
     _, tooltip_v = audit.check_single_tooltip_system(tree)
     assert len(tooltip_v) == 1 and "portals/unified3d/index.html:17" in tooltip_v[0], tooltip_v
+
+
+PIPE_BAD = (
+    "el.textContent = 'Hosted cube | c17.03 FG11';\n"
+    "meta.textContent = `${name} | ${field}`;\n"
+    "toast('Mode', 'Explorer | Shift+E to switch');\n"
+)
+PIPE_GOOD = (
+    "type Axis = 'XY' | 'XZ' | 'YZ';\n"
+    "const ok = a || b;\n"
+    "const mask = `${flags | 4}`;\n"
+    "const row = '| sightline | b_kpc | logN |';\n"
+    "const table = `\n| a | b |\n| 1 | 2 |`;\n"
+    "const re = /a | b/;\n"
+    "// legacy: 'x | y'\n"
+    "/* 'x | y' */\n"
+    "const html = `<button data-tip-physics=\"T ~ 10^5 K | n_H ~ 1e-3\">UV</button>`;\n"
+    "const s = \"it's fine\"; const t = 'a' + 'b';\n"
+)
+
+
+def test_pipe_separator_flags_string_and_template_parts() -> None:
+    hits = audit.count_pipe_separators(PIPE_BAD)
+    assert [line for line, _ in hits] == [1, 2, 3], hits
+
+
+def test_pipe_separator_ignores_unions_bitwise_tables_regex_comments_tooltips() -> None:
+    assert audit.count_pipe_separators(PIPE_GOOD) == []
+
+
+def test_pipe_separator_baseline_is_shrink_only(tmp_path: Path) -> None:
+    root = _tree(tmp_path, {"ui/src/components/A.ts": PIPE_BAD})
+    rel = "ui/src/components/A.ts"
+    assert audit.check_no_pipe_separators(root, baseline={rel: 3})[1] == []
+    assert audit.check_no_pipe_separators(root, baseline={rel: 2})[1]
+    assert audit.check_no_pipe_separators(root, baseline={})[1]
+    clean = _tree(tmp_path / "clean", {"ui/src/components/A.ts": PIPE_GOOD})
+    assert audit.check_no_pipe_separators(clean, baseline={})[1] == []
+
+
+def test_repository_pipe_separators_within_baseline() -> None:
+    root = Path(__file__).resolve().parents[2]
+    _, violations = audit.check_no_pipe_separators(root)
+    assert violations == [], violations[:5]

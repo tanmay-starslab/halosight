@@ -221,6 +221,7 @@ import {
   type CustomRayRequest,
 } from '../lib/customRays';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { setInlineParts } from '../lib/inlineParts';
 import {
   SpectraHistory,
   createDefaultSpectraSnapshot,
@@ -2855,9 +2856,9 @@ export class SpectraPane {
         : 'Ray';
     const bPart =
       payload.cutout_geometry && Number.isFinite(payload.cutout_geometry.b_kpc)
-        ? ` | b=${payload.cutout_geometry.b_kpc.toFixed(1)} kpc`
+        ? `b=${payload.cutout_geometry.b_kpc.toFixed(1)} kpc`
         : '';
-    this.salsaBannerTextEl.textContent = `${payload.sim} z=${payload.z_tag} | ${payload.instrument} | ${rayPart}${bPart}`;
+    setInlineParts(this.salsaBannerTextEl, [`${payload.sim} z=${payload.z_tag}`, payload.instrument, rayPart, bPart]);
 
     const firstLine = payload.lines[0];
     if (!firstLine) {
@@ -2875,11 +2876,18 @@ export class SpectraPane {
       if (cgsMatch && Number.isFinite(cgsMatch.logNTotal) && Number.isFinite(firstLine.log10_n_cm2)) {
         const delta = cgsMatch.logNTotal - firstLine.log10_n_cm2;
         const sign = delta >= 0 ? '+' : '';
-        this.salsaBannerMetricsEl.textContent = `${summary.ionLabel}: SALSA log N=${summary.logNText} vs CGS=${cgsMatch.logNTotal.toFixed(2)} (d=${sign}${delta.toFixed(2)}) | EW=${summary.ewText}`;
+        setInlineParts(this.salsaBannerMetricsEl, [
+          `${summary.ionLabel}: SALSA log N=${summary.logNText} vs CGS=${cgsMatch.logNTotal.toFixed(2)} (d=${sign}${delta.toFixed(2)})`,
+          `EW=${summary.ewText}`,
+        ]);
         return;
       }
     }
-    this.salsaBannerMetricsEl.textContent = `${summary.ionLabel}: log N=${summary.logNText} (${summary.nSource}) | EW=${summary.ewText} | dv90=${summary.dv90Text}`;
+    setInlineParts(this.salsaBannerMetricsEl, [
+      `${summary.ionLabel}: log N=${summary.logNText} (${summary.nSource})`,
+      `EW=${summary.ewText}`,
+      `dv90=${summary.dv90Text}`,
+    ]);
   }
 
   private buildSelectionEvalContext(): EvaluateContext {
@@ -8182,7 +8190,11 @@ export class SpectraPane {
         ? `${((cap.lut_out_of_range?.frac_path_any ?? cap.lut_clamped_fraction) * 100).toFixed(1)}% path (${axes.join(', ')})`
         : `${(cap.lut_clamped_fraction * 100).toFixed(1)}%`;
       tipLines.push(
-        `Provenance: ${cap.snapshot_format} | ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'applied' : 'off'} | LUT clamped: ${lutDetail}`,
+        `Provenance: ${cap.snapshot_format}`,
+        cap.cloudy_table,
+        `Stars: ${cap.stars_source}`,
+        `eEOS: ${cap.eeos_applied ? 'applied' : 'off'}`,
+        `LUT clamped: ${lutDetail}`,
       );
     }
     for (const a of anomalies) {

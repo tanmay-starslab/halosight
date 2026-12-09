@@ -1239,7 +1239,13 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       const rendered = [!titleSlot.hidden ? titleSlot.textContent : '', !bodySlot.hidden ? bodySlot.textContent : '']
         .filter(Boolean)
         .join(' ');
-      assert.equal(rendered, raw, `Expected full tooltip text under tooltipShowDetails: false for "${raw}", got "${rendered}"`);
+      // `a | b` lists render one item per line (<br>), never a visible pipe.
+      const expected = raw.split(' | ').join('');
+      assert.equal(rendered, expected, `Expected full tooltip text under tooltipShowDetails: false for "${raw}", got "${rendered}"`);
+      if (raw.includes(' | ')) {
+        const slot = !titleSlot.hidden ? titleSlot : bodySlot;
+        assert.equal((slot.innerHTML.match(/<br>/g) ?? []).length, raw.split(' | ').length - 1);
+      }
       mockDoc.dispatch('keydown', { key: 'Escape' });
     }
 

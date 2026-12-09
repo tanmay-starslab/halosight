@@ -1578,7 +1578,7 @@ export class TopHeader {
       if (opts.jobId) details.push(`Job ${opts.jobId}`);
       this.computePillBtn.dataset.tipTitle = `Remote SSH Cluster: ${opts.host}`;
       this.computePillBtn.dataset.tip =
-        details.length > 0 ? details.join(' | ') : 'Connected remote compute target.';
+        details.length > 0 ? details.join('\n') : 'Connected remote compute target.';
     } else {
       this.computePillLabelEl.textContent = 'Local';
       this.computePillBtn.dataset.tipTitle = 'Compute Target: Local Workstation';

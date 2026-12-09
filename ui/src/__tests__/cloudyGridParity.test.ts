@@ -192,7 +192,7 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
     const vp = uiSrc('components/Viewport3D.ts');
     assert.match(vp, /changed\.has\('cloudyModel'\)/);
     assert.match(vp, /model:\s*state\.cloudyModel/);
-    assert.match(vp, /Hosted cube \| c17\.03 FG11/);
+    assert.match(vp, /\['Hosted cube', 'c17\.03 FG11'\]/);
 
     const u3d = repoFile('portals/unified3d/index.html');
     assert.match(u3d, /for \(const k of \["n", "object_id", "scale", "suite", "box_size", "model"\]\)/);

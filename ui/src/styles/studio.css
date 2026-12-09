@@ -4139,3 +4139,23 @@ input[type='range']::-webkit-slider-thumb:hover {
   white-space: nowrap !important;
   border: 0 !important;
 }
+
+/* Items of one status line (lib/inlineParts.ts): spacing, never a separator glyph. */
+.cgs-parts {
+  column-gap: 0.9em;
+}
+.cgs-parts:not([hidden]) {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+}
+.cgs-parts > span {
+  min-width: 0;
+  white-space: nowrap;
+}
+.cgs-parts > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
