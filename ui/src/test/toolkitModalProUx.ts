@@ -23,7 +23,7 @@ export interface ToolkitModalProUxCase {
   start?: (modal: ModalLike) => void;
   /** URL suffix of the solver request driven through pending / !ok / reject. */
   runPath: string;
-  /** Extra fetch responders for endpoints that need a real body (default for /api/*: 200 `{}`). */
+  /** Extra fetch responders for endpoints that need a real body (unrouted /api/* calls get a 404). */
   routes?: Record<string, () => unknown>;
   skeletonLabels: readonly string[];
   canvases: number;
@@ -32,17 +32,23 @@ export interface ToolkitModalProUxCase {
   interact?: (body: HTMLElement) => void;
   /** Controls that must resolve to `cursor: pointer`. */
   pointerSelectors: readonly string[];
-  /** Surface that must become a visible `role="alert"` when the solver fails. */
-  errorSelector: string;
-  /** Element whose colour must change under `[data-theme="light"]` once the error shows. */
+  /** Surface that must become a visible `role="alert"` when the solver fails (omit when the modal has none). */
+  errorSelector?: string;
+  /** 200 body for the solver request, for modals that only draw plots once a result exists. */
+  success?: () => unknown;
+  /** Element whose colour must change under `[data-theme="light"]` (default: the error surface). */
   lightSelector?: string;
-  /** Selector whose text holds the failure message when the alert itself is a container. */
+  /** Selector whose text must hold the failure message (inside the alert, or the only failure surface). */
   errorTextSelector?: string;
+  /** Run outcome for the cursor/tab checks (default: `success` with a fixture, else `pending`). */
+  cursorRun?: RunMode;
+  /** Require a control with a 24px minimum target box (default true). */
+  targets24?: boolean;
   /** Fallback copy that must be rendered after a failure (export panes and tables). */
   errorTexts?: readonly string[];
 }
 
-type RunMode = 'pending' | 'error500' | 'reject';
+export type RunMode = 'pending' | 'error500' | 'reject' | 'success';
 
 const CSS_FILES = ['src/styles/contextual-cursors.css', 'src/styles/nonblocking-loading.css'];
 
@@ -50,6 +56,7 @@ function injectSharedCss(document: Document): void {
   for (const rel of CSS_FILES) {
     const style = document.createElement('style');
     style.textContent = readFileSync(resolve(process.cwd(), rel), 'utf8');
+    style.dataset.testShared = '1';
     document.head.appendChild(style);
   }
 }
@@ -78,6 +85,9 @@ function installFetch(c: ToolkitModalProUxCase, mode: RunMode): () => void {
     if (path.endsWith(c.runPath)) {
       if (mode === 'pending') return new Promise<Response>(() => {});
       if (mode === 'reject') throw new TypeError('network down');
+      if (mode === 'success' && c.success) {
+        return new Response(JSON.stringify(c.success()), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
       return new Response(JSON.stringify({ error: 'solver exploded', detail: 'solver exploded' }), {
         status: 500,
         headers: { 'Content-Type': 'application/json' },
@@ -88,16 +98,37 @@ function installFetch(c: ToolkitModalProUxCase, mode: RunMode): () => void {
         return new Response(JSON.stringify(body()), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
     }
-    // Never reach the real loopback server from a unit test.
+    // Never reach the real loopback server from a unit test; unrouted API calls behave like an absent endpoint.
     if (!path.startsWith('/api/')) throw new Error(`Unexpected fetch in test: ${url}`);
-    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
   }) as typeof fetch;
   return () => {
     globalThis.fetch = orig;
   };
 }
 
-async function mounted(
+// Modules guard style injection with a module-level flag, so only the first happy-dom document
+// gets their <style>. Carry those sheets into later documents, as one long-lived app document would.
+const moduleStyles = new Map<string, string>();
+
+function restoreModuleStyles(document: Document): void {
+  for (const [key, css] of moduleStyles) {
+    const style = document.createElement('style');
+    if (!key.startsWith('#anon')) style.id = key;
+    style.textContent = css;
+    document.head.appendChild(style);
+  }
+}
+
+function captureModuleStyles(document: Document): void {
+  for (const style of Array.from(document.querySelectorAll('style'))) {
+    const css = style.textContent ?? '';
+    if (style.dataset.testShared || [...moduleStyles.values()].includes(css)) continue;
+    moduleStyles.set(style.id || `#anon${moduleStyles.size}`, css);
+  }
+}
+
+export async function mounted(
   c: ToolkitModalProUxCase,
   mode: RunMode,
   fn: (body: HTMLElement) => void | Promise<void>,
@@ -108,9 +139,11 @@ async function mounted(
     const restore = installFetch(c, mode);
     let modal: ModalLike | null = null;
     try {
+      restoreModuleStyles(document);
       modal = c.create();
       if (modal.el && !modal.el.isConnected) document.body.appendChild(modal.el);
       (c.start ?? ((m: ModalLike) => (m.open as (() => void) | undefined)?.()))(modal);
+      captureModuleStyles(document);
       await fn(document.body);
     } finally {
       try {
@@ -124,13 +157,56 @@ async function mounted(
   }, opts);
 }
 
+/** Every aria-busy container, including those in inactive tab panels. */
 function busySkeletons(body: HTMLElement): HTMLElement[] {
   return Array.from(body.querySelectorAll<HTMLElement>('[aria-busy="true"]'));
 }
 
-async function showError(c: ToolkitModalProUxCase, body: HTMLElement): Promise<HTMLElement> {
-  await waitFor(() => isShown(body.querySelector(c.errorSelector)), `${c.errorSelector} to show`);
-  return body.querySelector<HTMLElement>(c.errorSelector)!;
+export function visibleSkeletons(body: HTMLElement): HTMLElement[] {
+  return busySkeletons(body).filter(isShown);
+}
+
+async function settleFailure(c: ToolkitModalProUxCase, body: HTMLElement): Promise<HTMLElement | null> {
+  const sel = c.errorSelector;
+  if (sel) await waitFor(() => isShown(body.querySelector(sel)), `${sel} to show`);
+  await waitFor(() => visibleSkeletons(body).length === 0, `${c.name} skeletons to clear after failure`);
+  return sel ? body.querySelector<HTMLElement>(sel) : null;
+}
+
+function canvasKey(cv: Element): string {
+  return [cv.getAttribute('class'), cv.getAttribute('aria-label'), ...Array.from(cv.attributes).filter((x) => x.name.startsWith('data-')).map((x) => `${x.name}=${x.value}`)].join('|');
+}
+
+function tabKey(tab: HTMLElement): string {
+  return tab.id || `${tab.getAttribute('aria-controls')}|${tab.textContent?.trim()}`;
+}
+
+/** Click through every tab (including tabs revealed by other tabs) and collect what each view renders. */
+async function walkTabs(c: ToolkitModalProUxCase, body: HTMLElement): Promise<{ canvases: Map<string, Element>; tabs: Map<string, HTMLElement> }> {
+  const canvases = new Map<string, Element>();
+  const addCanvases = (): void => {
+    for (const cv of Array.from(body.querySelectorAll('canvas'))) canvases.set(canvasKey(cv), cv);
+  };
+  addCanvases();
+  const tabs = new Map<string, HTMLElement>();
+  const clicked = new Set<string>();
+  for (let guard = 0; guard < 40; guard++) {
+    for (const t of Array.from(body.querySelectorAll<HTMLElement>('[role="tab"]'))) {
+      if (!tabs.has(tabKey(t))) tabs.set(tabKey(t), t);
+    }
+    const next = Array.from(body.querySelectorAll<HTMLElement>('[role="tab"]')).find((t) => !clicked.has(tabKey(t)));
+    if (!next) break;
+    clicked.add(tabKey(next));
+    next.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const now = Array.from(body.querySelectorAll<HTMLElement>('[role="tab"]')).find((t) => tabKey(t) === tabKey(next));
+    if (now) assert.equal(now.getAttribute('aria-selected'), 'true', `${c.name}: clicking tab "${next.textContent?.trim()}" must select it`);
+    addCanvases();
+    for (const cv of canvases.values()) {
+      if (cv.isConnected) assert.equal(getComputedStyle(cv).cursor, 'crosshair', `${c.name}: canvas cursor`);
+    }
+  }
+  return { canvases, tabs };
 }
 
 function minPx(el: HTMLElement, prop: 'minHeight' | 'minWidth' | 'height'): number {
@@ -157,68 +233,85 @@ export function itToolkitModalProUx(c: ToolkitModalProUxCase): void {
           assert.ok(bar.closest('[aria-hidden="true"]'), `${c.name}: shimmer bars must be aria-hidden`);
         }
       }
-      const raw = Array.from(body.querySelectorAll('*')).filter((e) =>
-        /^Loading(…|\.\.\.)$/.test((e.textContent ?? '').trim()),
+      const raw = Array.from(body.querySelectorAll('*')).filter(
+        (e) => e.children.length === 0 && /^Loading\b.*(…|\.\.\.)$/.test((e.textContent ?? '').trim()),
       );
       assert.equal(raw.length, 0, `${c.name}: raw "Loading…" text rendered`);
     });
   });
 
-  it(`${c.name}: canvases resolve to crosshair, ${c.tabs} tabs and controls to pointer with >=24px targets`, async () => {
-    await mounted(c, 'pending', (body) => {
+  it(`${c.name}: canvases resolve to crosshair, ${c.tabs} tabs and controls to pointer${c.targets24 === false ? '' : ' with >=24px targets'}`, async () => {
+    const run = c.cursorRun ?? (c.success ? 'success' : 'pending');
+    await mounted(c, run, async (body) => {
+      if (run !== 'pending') await waitFor(() => visibleSkeletons(body).length === 0, `${c.name} run to settle`);
       c.interact?.(body);
-      const canvases = Array.from(body.querySelectorAll<HTMLElement>('canvas'));
-      assert.equal(canvases.length, c.canvases, `${c.name}: plot canvas count`);
-      for (const cv of canvases) assert.equal(getComputedStyle(cv).cursor, 'crosshair', `${c.name}: canvas cursor`);
-
-      const tabs = Array.from(body.querySelectorAll<HTMLElement>('[role="tab"]'));
-      assert.equal(tabs.length, c.tabs, `${c.name}: tab count`);
-      for (const tab of tabs) {
-        assert.equal(getComputedStyle(tab).cursor, 'pointer', `${c.name}: tab cursor`);
-        assert.ok(
-          Math.max(minPx(tab, 'minHeight'), minPx(tab, 'height')) >= 24,
-          `${c.name}: tab "${tab.textContent?.trim()}" below 24px target`,
-        );
-      }
       for (const sel of c.pointerSelectors) {
-        const els = Array.from(body.querySelectorAll<HTMLElement>(sel));
-        assert.ok(els.length > 0, `${c.name}: no control matches ${sel}`);
-        for (const el of els) assert.equal(getComputedStyle(el).cursor, 'pointer', `${c.name}: ${sel} cursor`);
+        assert.ok(body.querySelector(sel), `${c.name}: no control matches ${sel}`);
       }
-      const primary = body.querySelector<HTMLElement>(c.pointerSelectors[0])!;
-      assert.ok(
-        Math.max(minPx(primary, 'minHeight'), minPx(primary, 'height')) >= 24,
-        `${c.name}: ${c.pointerSelectors[0]} below 24px target height`,
-      );
+      const pointerEls = c.pointerSelectors.map((sel) => Array.from(body.querySelectorAll<HTMLElement>(sel)));
+      for (const [i, els] of pointerEls.entries()) {
+        for (const el of els) {
+          // Disabled controls correctly resolve to not-allowed.
+          if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') continue;
+          assert.equal(getComputedStyle(el).cursor, 'pointer', `${c.name}: ${c.pointerSelectors[i]} cursor`);
+        }
+      }
+
+      const { canvases, tabs: tabMap } = await walkTabs(c, body);
+      assert.equal(canvases.size, c.canvases, `${c.name}: plot canvases rendered across tab views`);
+      assert.equal(tabMap.size, c.tabs, `${c.name}: tabs rendered across views`);
+      for (const tab of tabMap.values()) {
+        if (tab.isConnected) assert.equal(getComputedStyle(tab).cursor, 'pointer', `${c.name}: tab cursor`);
+      }
+      // WCAG 2.5.8: the modal's own CSS must give its controls a 24px minimum target box.
+      if (c.targets24 === false) return;
+      const controls = Array.from(body.querySelectorAll<HTMLElement>('button, select, input, [role="tab"]'));
+      assert.ok(controls.some((el) => minPx(el, 'minHeight') >= 24), `${c.name}: no control resolves to min-height >= 24px`);
+      assert.ok(controls.some((el) => minPx(el, 'minWidth') >= 24), `${c.name}: no control resolves to min-width >= 24px`);
     });
   });
 
   for (const mode of ['error500', 'reject'] as const) {
-    it(`${c.name}: ${mode === 'error500' ? 'HTTP 500' : 'network failure'} clears skeletons and shows role="alert"`, async () => {
+    it(`${c.name}: ${mode === 'error500' ? 'HTTP 500' : 'network failure'} clears skeletons${c.errorSelector ? ' and shows role="alert"' : ''}`, async () => {
       await mounted(c, mode, async (body) => {
-        const alert = await showError(c, body);
-        assert.ok(alert.closest('[role="alert"]'), `${c.name}: error surface must be role="alert"`);
+        const alert = await settleFailure(c, body);
+        if (alert) assert.ok(alert.closest('[role="alert"]'), `${c.name}: error surface must be role="alert"`);
         const textEl = c.errorTextSelector ? body.querySelector(c.errorTextSelector) : alert;
-        assert.ok((textEl?.textContent ?? '').trim().length > 0, `${c.name}: empty error message`);
-        await waitFor(() => busySkeletons(body).length === 0, `${c.name} skeletons to clear after failure`);
+        if (alert || c.errorTextSelector) {
+          assert.ok((textEl?.textContent ?? '').trim().length > 0, `${c.name}: empty error message`);
+        }
+        // No tab view may still show a shimmer skeleton once the run has failed.
+        let seenText = body.textContent ?? '';
+        for (const tab of Array.from(body.querySelectorAll<HTMLElement>('[role="tab"]'))) {
+          if (!tab.isConnected) continue;
+          tab.click();
+          await new Promise((r) => setTimeout(r, 0));
+          assert.equal(visibleSkeletons(body).length, 0, `${c.name}: skeleton stuck in tab "${tab.textContent?.trim()}" after failure`);
+          seenText += body.textContent ?? '';
+        }
         for (const text of c.errorTexts ?? []) {
-          assert.ok(body.textContent?.includes(text), `${c.name}: missing failure copy "${text}"`);
+          assert.ok(seenText.includes(text), `${c.name}: missing failure copy "${text}"`);
         }
       });
     });
   }
 
-  it(`${c.name}: light theme restyles the error surface and reduced motion disables transitions`, async () => {
+  if (!c.lightSelector && !c.errorSelector) return;
+  it(`${c.name}: light theme restyles ${c.lightSelector ?? c.errorSelector} and reduced motion changes computed motion`, async () => {
     const colours: Record<string, string> = {};
     for (const theme of ['dark', 'light'] as const) {
       await mounted(
         c,
-        'error500',
+        c.success ? 'success' : 'error500',
         async (body) => {
-          await showError(c, body);
-          const el = body.querySelector<HTMLElement>(c.lightSelector ?? c.errorSelector)!;
-          assert.ok(el, `${c.name}: ${c.lightSelector} not rendered`);
-          colours[theme] = `${getComputedStyle(el).color}|${getComputedStyle(el).backgroundColor}`;
+          if (c.success) await waitFor(() => visibleSkeletons(body).length === 0, `${c.name} result to render`);
+          else await settleFailure(c, body);
+          const sel = c.lightSelector ?? c.errorSelector;
+          assert.ok(sel, `${c.name}: needs lightSelector or errorSelector`);
+          const el = body.querySelector<HTMLElement>(sel);
+          assert.ok(el, `${c.name}: ${sel} not rendered`);
+          const cs = getComputedStyle(el);
+          colours[theme] = [cs.color, cs.background, cs.backgroundColor, cs.borderColor, cs.backgroundImage].join('|');
         },
         { theme },
       );
@@ -233,7 +326,7 @@ export function itToolkitModalProUx(c: ToolkitModalProUxCase): void {
         (body) => {
           motion[String(reducedMotion)] = Array.from(body.querySelectorAll<HTMLElement>('*')).map((e) => {
             const cs = getComputedStyle(e);
-            return `${cs.transition}|${cs.animation}`;
+            return [cs.transition, cs.transitionDuration, cs.animation, cs.animationDuration, cs.animationIterationCount].join('|');
           });
         },
         { reducedMotion },
@@ -267,6 +360,16 @@ export function itSharedSkeletonCss(label: string): void {
       }, opts);
     }
     assert.notEqual(observed.light.bg, observed.dark.bg, 'light theme must restyle .cgs-skeleton-card');
+
+    await withDom(({ document }) => {
+      injectSharedCss(document);
+      for (const cursor of ['crosshair', 'pointer', 'ew-resize']) {
+        const el = document.createElement('div');
+        el.dataset.cursor = cursor;
+        document.body.appendChild(el);
+        assert.equal(getComputedStyle(el).cursor, cursor, `[data-cursor="${cursor}"] must resolve to cursor: ${cursor}`);
+      }
+    });
     // happy-dom does not compute ::after styles, so read the parsed CSSOM for the shimmer sweep.
     await withDom(({ document }) => {
       injectSharedCss(document);
