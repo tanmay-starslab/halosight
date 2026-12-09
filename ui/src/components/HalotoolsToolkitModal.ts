@@ -744,7 +744,7 @@ export class HalotoolsToolkitModal {
       <div class="ht-dialog" role="dialog" aria-modal="true" aria-labelledby="ht-modal-title">
         <div class="ht-header">
           <div class="ht-title-group">
-            <h2 class="ht-title" id="ht-modal-title">halotools / halomod HOD Studio</h2>
+            <h2 class="ht-title" id="ht-modal-title">halotools / halomod HOD</h2>
             <span class="ht-subtitle">Zheng+07 5-Parameter HOD, 1h+2h P<sub>gg</sub>(k), and w<sub>p</sub>(r<sub>p</sub>)</span>
             <span class="ht-badge" id="ht-engine-badge" aria-live="polite">Analytical Preview</span>
             <button type="button" class="ht-btn" data-cursor="pointer" id="ht-install-env-btn" style="display:none;">Install Managed Env (dyn)</button>

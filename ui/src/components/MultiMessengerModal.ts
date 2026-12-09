@@ -432,7 +432,7 @@ export class MultiMessengerModal {
         <div class="mm-header">
           <div class="mm-header-left">
             <span class="mm-header-icon">${iconSvg('explainer', 15)}</span>
-            <h2 id="cgs-mm-studio-title" class="mm-title">Multi-Messenger &amp; X-Ray Studio</h2>
+            <h2 id="cgs-mm-studio-title" class="mm-title">Multi-Messenger &amp; X-Ray</h2>
             <span class="mm-status mono" data-slot="mm-status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="mm-header-controls">
@@ -473,7 +473,7 @@ export class MultiMessengerModal {
               type="button"
               class="icon-btn"
               data-mm-close
-              aria-label="Close Multi-Messenger and X-Ray Studio"
+              aria-label="Close Multi-Messenger and X-Ray"
               data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>

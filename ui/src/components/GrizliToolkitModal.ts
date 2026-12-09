@@ -726,7 +726,7 @@ export class GrizliToolkitModal {
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-hidden', 'true');
-    backdrop.setAttribute('aria-label', 'grizli JWST and HST Slitless Grism Studio');
+    backdrop.setAttribute('aria-label', 'grizli JWST and HST Slitless Grism');
     this.el = backdrop;
     this.backdrop = backdrop;
     this.focusTrap = new ModalFocusTrap(backdrop, { onEscape: () => this.close() });
@@ -894,7 +894,7 @@ export class GrizliToolkitModal {
           <div class="hs-grizli-title-group">
             <div>${iconSvg}</div>
             <div>
-              <h2 class="hs-grizli-title">grizli Slitless Grism Studio</h2>
+              <h2 class="hs-grizli-title">grizli Slitless Grism</h2>
               <p class="hs-grizli-subtitle">Synthetic multi-PA grism beams, p(z) and measured line fluxes for JWST NIRISS, NIRCam WFSS and HST WFC3</p>
             </div>
           </div>
@@ -907,7 +907,7 @@ export class GrizliToolkitModal {
                 ? '<button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="popout" data-tooltip="Open grizli in a detached studio window">Pop Out</button>'
                 : ''
             }
-            <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="close" data-tooltip="Close grizli Studio">Close</button>
+            <button type="button" class="hs-grizli-btn" data-cursor="pointer" data-action="close" data-tooltip="Close grizli">Close</button>
           </div>
         </div>
         <div class="hs-grizli-body">

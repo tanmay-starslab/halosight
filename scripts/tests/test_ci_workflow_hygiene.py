@@ -187,9 +187,15 @@ def test_ci_no_duplicate_tag_trigger_and_full_tooltip_sweep_sharded() -> None:
     ui_e2e_runs = "\n".join(str(s.get("run", "")) for s in ci["jobs"]["ui-e2e"]["steps"])
     assert "scripts/tooltip_sweep.py" in ui_e2e_runs
     assert "--max-anchors" not in ui_e2e_runs
+    # the required check must open the 3D frame, where duplicate tooltips came from (#2776)
+    for state in ("tab:(cgm", "split-view", "page:/portals/unified3d"):
+        assert state in ui_e2e_runs, f"ui-e2e tooltip sweep must cover {state}"
 
     sweep_wf = _load_yaml(WORKFLOWS / "tooltip-sweep.yml")
     assert "schedule" in sweep_wf[True]
+    pr_paths = sweep_wf[True]["pull_request"]["paths"]
+    for path in ("ui/**", "portals/**", "scripts/tooltip_sweep.py", ".github/workflows/tooltip-sweep.yml"):
+        assert path in pr_paths, f"full tooltip sweep must run on PRs touching {path}"
     sweep = sweep_wf["jobs"]["sweep"]
     assert sweep["strategy"]["matrix"]["shard"] == [0, 1, 2, 3, 4, 5, 6, 7]
     sweep_runs = "\n".join(str(s.get("run", "")) for s in sweep["steps"])

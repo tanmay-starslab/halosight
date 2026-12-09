@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { getDefaultSettings, settingsStore } from '../../state/settings';
 import {
@@ -956,6 +957,53 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       assert.equal(secondController.isVisible(), false, 'hovering an iframe must hide parent tooltip immediately');
     } finally {
       secondController.dispose();
+    }
+  });
+
+  it('keeps one tooltip when the standalone bundle is loaded under two URLs (unified3d + viewer3d)', async (t) => {
+    // unified3d imports /portals/shared/js/unifiedTooltip.js, viewer3d.js imports ./unifiedTooltip.js, which the
+    // server serves from the same file: two URLs are two module instances in one document (#2776).
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bundleUrl = pathToFileURL(resolve(process.cwd(), '..', 'portals', 'shared', 'js', 'unifiedTooltip.js')).href;
+    type Bundle = {
+      installUnifiedTooltip: () => void;
+      applyStandaloneTooltipSettings: (patch: unknown) => void;
+      unifiedTooltip: UnifiedTooltipController;
+    };
+    const a = (await import(`${bundleUrl}?instance=shared`)) as Bundle;
+    const b = (await import(`${bundleUrl}?instance=cgm`)) as Bundle;
+    assert.notEqual(a.unifiedTooltip, b.unifiedTooltip, 'the two URLs must be two module instances');
+
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', 'Open Full 3D Controls');
+    mockDoc.body.appendChild(btn);
+    // a cgs-settings-sync message reaches every instance's own window listener
+    for (const m of [a, b]) m.applyStandaloneTooltipSettings({ tooltipsEnabled: true, tooltipDelayMs: 50 });
+    try {
+      a.installUnifiedTooltip();
+      b.installUnifiedTooltip();
+      mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+      t.mock.timers.tick(50);
+      const shown = mockDoc
+        .querySelectorAll('#cgs-unified-tooltip')
+        .filter((el) => el.isConnected && el.classList.contains('visible'));
+      assert.equal(shown.length, 1, 'exactly one visible tooltip card per document');
+      assert.equal(
+        Number(a.unifiedTooltip.isVisible()) + Number(b.unifiedTooltip.isVisible()),
+        1,
+        'only one controller may be live in a document',
+      );
+
+      // unified3d forwards Settings through its own instance: the live controller must follow it
+      a.applyStandaloneTooltipSettings({ tooltipsEnabled: false });
+      mockDoc.dispatch('pointerover', { target: mockDoc.body, pointerType: 'mouse' });
+      mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+      t.mock.timers.tick(50);
+      assert.equal(a.unifiedTooltip.isVisible() || b.unifiedTooltip.isVisible(), false, 'tooltips off hides every card');
+    } finally {
+      for (const m of [a, b]) m.applyStandaloneTooltipSettings({ tooltipsEnabled: true, tooltipDelayMs: 350 });
+      a.unifiedTooltip.dispose();
+      b.unifiedTooltip.dispose();
     }
   });
 

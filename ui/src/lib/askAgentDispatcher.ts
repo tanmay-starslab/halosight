@@ -253,7 +253,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
           return { ok: true, lab, opened: 'Radio / HI 21cm & Synchrotron Observatory' };
         case 'timeseries':
           host.openTimeSeries();
-          return { ok: true, lab, opened: 'Time-Series Cosmic Evolution Studio' };
+          return { ok: true, lab, opened: 'Time-Series Cosmic Evolution' };
         case 'composer':
           host.openFigureComposer();
           return { ok: true, lab, opened: 'Publication Figure Composer' };
@@ -268,7 +268,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
           return { ok: true, lab, opened: 'JWST & ALMA Nebular / SED Observatory' };
         case 'cosmic_rays':
           host.openCosmicRays();
-          return { ok: true, lab, opened: 'Cosmic Ray Transport & Non-Thermal Feedback Studio' };
+          return { ok: true, lab, opened: 'Cosmic Ray Transport & Non-Thermal Feedback' };
         case 'multisim_compare':
           host.openMultiSimCompare();
           return { ok: true, lab, opened: 'Multi-Simulation Side-by-Side Comparator' };
@@ -314,7 +314,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
           return { ok: true, lab, opened: 'STARFORGE Sub-pc GMC & Star Formation Lab' };
         case 'ml_phase_space':
           host.openMlPhaseSpace();
-          return { ok: true, lab, opened: 'ML Phase-Space & Bayesian Anomaly Studio' };
+          return { ok: true, lab, opened: 'ML Phase-Space & Bayesian Anomaly' };
         default:
           return { ok: false, error: `Unknown studio lab '${lab}'` };
       }

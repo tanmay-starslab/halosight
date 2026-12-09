@@ -196,16 +196,6 @@
   outline-offset: 1px;
 }
 
-.labs-hub-tab-count {
-  font-size: 11px;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.labs-hub-tab.active .labs-hub-tab-count {
-  color: var(--accent-text);
-}
-
 .labs-hub-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -586,36 +576,6 @@
   flex-wrap: wrap;
   gap: 5px;
   margin-top: auto;
-}
-
-.labs-hub-toolkit-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 6px;
-  font-size: 10.5px;
-  font-weight: 600;
-  border: none;
-}
-
-.labs-hub-toolkit-badge.is-rust {
-  background: rgba(16, 185, 129, 0.14);
-  color: #6ee7b7;
-}
-
-[data-theme='light'] .labs-hub-toolkit-badge.is-rust {
-  background: #e6f6ef;
-  color: #065f46;
-}
-
-.labs-hub-toolkit-badge.is-bridge {
-  background: rgba(56, 189, 248, 0.14);
-  color: #7dd3fc;
-}
-
-[data-theme='light'] .labs-hub-toolkit-badge.is-bridge {
-  background: #e7f2fc;
-  color: #0c4a6e;
 }
 
 @media (prefers-reduced-motion: reduce) {

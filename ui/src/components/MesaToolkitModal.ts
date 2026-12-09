@@ -498,7 +498,7 @@ export class MesaToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'MESA 1D Stellar Evolution and Kippenhahn Studio');
+    this.el.setAttribute('aria-label', 'MESA 1D Stellar Evolution and Kippenhahn');
     document.body.appendChild(this.el);
   }
 
@@ -1087,7 +1087,7 @@ export class MesaToolkitModal {
         <header class="modal-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border-subtle,rgba(148,163,184,0.22));">
           <div style="display:flex;flex-direction:column;gap:3px;min-width:0;">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <h2 style="margin:0;font-size:1.08rem;font-weight:650;">MESA 1D Stellar Evolution &amp; Kippenhahn Studio</h2>
+              <h2 style="margin:0;font-size:1.08rem;font-weight:650;">MESA 1D Stellar Evolution &amp; Kippenhahn</h2>
               <span class="mesa-bridge-badge" style="font-size:0.74rem;padding:2px 8px;border-radius:999px;border:1px solid var(--border-subtle,rgba(148,163,184,0.3));opacity:0.9;">Analytical Preview</span>
               <button type="button" id="mesa-install-env-btn" class="btn-secondary" data-cursor="pointer" hidden style="font-size:0.74rem;padding:2px 8px;">Install py_mesa_reader (dyn)</button>
             </div>
@@ -1095,7 +1095,7 @@ export class MesaToolkitModal {
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
             <button type="button" class="btn-secondary mesa-popout-btn" data-cursor="pointer" aria-label="Open MESA Studio in standalone window">Pop Out</button>
-            <button type="button" class="btn-secondary mesa-close-btn" data-cursor="pointer" aria-label="Close MESA Studio">Close</button>
+            <button type="button" class="btn-secondary mesa-close-btn" data-cursor="pointer" aria-label="Close MESA">Close</button>
           </div>
         </header>
 

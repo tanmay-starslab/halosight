@@ -747,14 +747,14 @@ export class EazySextractorToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'EAZY Photo-z and SExtractor SEP Studio');
+    this.el.setAttribute('aria-label', 'EAZY Photo-z and SExtractor SEP');
 
     const dialog = document.createElement('div');
     dialog.className = 'ezs-dialog';
     dialog.innerHTML = `
       <div class="ezs-header">
         <div class="ezs-title-wrap">
-          <h2 class="ezs-title">EAZY Photo-z &amp; SExtractor / SEP Studio</h2>
+          <h2 class="ezs-title">EAZY Photo-z &amp; SExtractor / SEP</h2>
           <p class="ezs-subtitle">Brammer+08 NNLS p(z) posterior | Bertin &amp; Arnouts 1996 + Barbary 2016 2D extraction</p>
         </div>
         <div class="ezs-header-right">

@@ -1001,7 +1001,7 @@ function describeToolAction(name: string, input: Record<string, unknown>): strin
         ifu: '3D FITS IFU Viewer',
         shocks_cavities: 'Shocks & AGN Cavities Lab',
         radio: 'Radio / HI 21cm Observatory',
-        timeseries: 'Time-Series Evolution Studio',
+        timeseries: 'Time-Series Evolution',
         composer: 'Publication Figure Composer',
         lensing: 'Gravitational Lensing & Infall Lab',
         voigt_lab: 'Interactive Voigt Lab',

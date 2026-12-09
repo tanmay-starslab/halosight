@@ -439,7 +439,7 @@ export class RadexToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'RADEX and DESPOTIC Non-LTE Molecular Line RT Studio');
+    this.el.setAttribute('aria-label', 'RADEX and DESPOTIC Non-LTE Molecular Line RT');
     document.body.appendChild(this.el);
   }
 
@@ -622,7 +622,7 @@ export class RadexToolkitModal {
       <div class="modal-card radex-modal-card">
         <div class="radex-header">
           <div class="radex-header-title-group">
-            <h2 class="radex-title">RADEX / DESPOTIC Non-LTE Molecular Line RT Studio</h2>
+            <h2 class="radex-title">RADEX / DESPOTIC Non-LTE Molecular Line RT</h2>
             <p class="radex-subtitle">Escape-probability statistical equilibrium with upstream pythonradex in managed uv env or Analytical Preview fallback</p>
           </div>
           <div class="radex-header-actions">

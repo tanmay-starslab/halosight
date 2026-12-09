@@ -174,7 +174,8 @@ var StandaloneTooltipSettingsStore = class {
     };
   }
 };
-var standaloneTooltipSettings = new StandaloneTooltipSettingsStore();
+var STORE_KEY = Symbol.for("cgs.unifiedTooltip.standaloneSettings");
+var standaloneTooltipSettings = globalThis[STORE_KEY] ??= new StandaloneTooltipSettingsStore();
 var settingsStore = standaloneTooltipSettings;
 function applyStandaloneTooltipSettings(patch) {
   standaloneTooltipSettings.update(patch);
@@ -883,7 +884,8 @@ function resolveSafePostTargetOrigin(targetUrl) {
   }
   return "/";
 }
-var activeControllerByDoc = /* @__PURE__ */ new WeakMap();
+var REGISTRY_KEY = Symbol.for("cgs.unifiedTooltip.activeControllerByDoc");
+var activeControllerByDoc = globalThis[REGISTRY_KEY] ??= /* @__PURE__ */ new WeakMap();
 function tooltipSlots(payload, settings) {
   const showTitle = payload.title.length > 0;
   return {

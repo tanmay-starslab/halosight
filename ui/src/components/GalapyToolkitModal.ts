@@ -950,7 +950,7 @@ export class GalapyToolkitModal {
         <header class="gp-tk-header">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galapy', 30)}</span><div class="gp-tk-title-wrap">
             <div class="gp-tk-title-row">
-              <h2 class="gp-tk-title" id="gp-tk-heading">GalaPy Panchromatic SED Studio</h2>
+              <h2 class="gp-tk-title" id="gp-tk-heading">GalaPy Panchromatic SED</h2>
               <span class="gp-tk-badge" data-slot="engine-badge" data-tooltip="Built-in analytical Rust SED preview; Run does not execute Python galapy">Analytical Preview</span>
             </div>
             <p class="gp-tk-subtitle">UV-to-radio galaxy SED synthesis with two-component Charlot &amp; Fall dust attenuation, energy-balanced MBB + PAH re-emission, and radio continuum</p>
@@ -969,7 +969,7 @@ export class GalapyToolkitModal {
                 : ''
             }
             <button type="button" class="gp-tk-btn gp-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute panchromatic SED with current parameters">Run SED</button>
-            <button type="button" class="gp-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close GalaPy Studio" data-tooltip="Close modal (Esc)">Close</button>
+            <button type="button" class="gp-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close GalaPy" data-tooltip="Close modal (Esc)">Close</button>
           </div>
         </header>
 

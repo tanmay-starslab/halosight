@@ -9,6 +9,7 @@ import {
   isBackendsStatusReachable,
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
+  type BackendProvenanceSummary,
 } from '../lib/backendProvenance';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
@@ -105,13 +106,27 @@ export function resolveLabsHubRestoreFocusTarget<T extends FocusRestoreCandidate
   return null;
 }
 
-const LABS_HUB_SHORT_CATEGORY_LABELS: Record<LabHubScienceCategory, string> = {
-  'cgm-spectroscopy': 'CGM & Spec',
-  'galaxy-ism': 'Galaxy & ISM',
-  'high-energy': 'High-Energy',
-  'cosmology-exoplanets': 'Cosmo & Exo',
-  'data-compute': 'Data & HPC',
-};
+/** Hub engine labels: one neutral label per toolkit (owner rule: no coloured pills). */
+export function labsHubEngineLabel(kind: BackendProvenanceSummary['kind']): 'Real upstream' | 'Preview' {
+  return kind === 'native' ? 'Real upstream' : 'Preview';
+}
+
+function renderEngineLabel(
+  spec: { id: string; name: string; nativeEngineLabel: string; externalCodeName: string },
+  prov: BackendProvenanceSummary,
+): string {
+  const label = labsHubEngineLabel(prov.kind);
+  const tip = `${prov.tooltip} Engines: ${spec.externalCodeName} (upstream), ${spec.nativeEngineLabel} (preview).`;
+  return `<button
+    type="button"
+    class="labs-hub-provenance-pill is-${prov.kind}"
+    data-action="open-backend-settings"
+    data-toolkit-id="${escapeHtml(spec.id)}"
+    data-provenance="${prov.kind}"
+    aria-label="${escapeHtml(spec.name)} engine: ${label}. Open Settings Scientific Backends"
+    data-tooltip="${escapeHtml(tip)}"
+  >${label}</button>`;
+}
 
 const FLOAT_WINDOW_ICON_SVG =
   '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 6.2h11" stroke="currentColor" stroke-width="1.25"/><rect x="8.2" y="8" width="4" height="3.2" rx="0.7" fill="currentColor"/></svg>';
@@ -137,7 +152,6 @@ export class LabsHubModal {
   private toolkitsGridEl!: HTMLElement;
   private toolkitsFilterBtn!: HTMLButtonElement;
   private starredFilterBtn!: HTMLButtonElement;
-  private starredCountEl!: HTMLElement;
   private intuitionStripEl!: HTMLElement;
   private intuitionBodyEl!: HTMLElement;
   private intuitionToggleBtn!: HTMLButtonElement;
@@ -209,14 +223,7 @@ export class LabsHubModal {
   }
 
   private renderShell(): void {
-    const categoryCounts = new Map<LabsHubCategoryId, number>();
-    categoryCounts.set('all', LABS_HUB_CATALOG.length);
-    for (const entry of LABS_HUB_CATALOG) {
-      categoryCounts.set(entry.category, (categoryCounts.get(entry.category) ?? 0) + 1);
-    }
-
     const tabsHtml = LABS_HUB_CATEGORIES.map((cat) => {
-      const count = categoryCounts.get(cat.id) ?? 0;
       const isSelected = cat.id === this.activeCategory;
       return `
         <button
@@ -230,7 +237,6 @@ export class LabsHubModal {
           data-category="${cat.id}"
         >
           <span>${escapeHtml(cat.label)}</span>
-          <span class="labs-hub-tab-count">${count}</span>
         </button>
       `;
     }).join('');
@@ -319,15 +325,14 @@ export class LabsHubModal {
             >
               ${renderShellGlassIcon('star-filled', 14)}
               <span>Starred</span>
-              <span class="cgs-starred-count" data-slot="starred-count">0</span>
             </button>
             <button
               type="button"
               class="labs-hub-explainer-toggle labs-hub-toolkits-toggle"
               data-action="toggle-toolkits-filter"
               aria-pressed="false"
-              data-tooltip="Filter to Dual-Engine Pop-Out Astronomy Toolkits"
-            >Toolkits (${getToolkitRegistry().length})</button>
+              data-tooltip="Show only toolkits"
+            >Toolkits</button>
             <button
               type="button"
               class="labs-hub-explainer-toggle"
@@ -389,11 +394,10 @@ export class LabsHubModal {
           <section
             class="labs-hub-missions"
             data-slot="starter-missions"
-            aria-label="First 60 Seconds starter missions"
+            aria-label="Get started"
           >
             <div class="labs-hub-missions-head">
-              <h3 class="labs-hub-missions-title">First 60 Seconds</h3>
-              <span class="labs-hub-missions-sub">Guided interactive starter missions</span>
+              <h3 class="labs-hub-missions-title">Get started</h3>
             </div>
             <div class="labs-hub-missions-grid">
               ${missionsHtml}
@@ -402,19 +406,18 @@ export class LabsHubModal {
           <section
             class="labs-hub-toolkits"
             data-slot="dual-engine-toolkits"
-            aria-label="Dual-Engine Astronomy Toolkits"
+            aria-label="Toolkits"
           >
             <div class="labs-hub-missions-head labs-hub-toolkits-head">
               <div class="labs-hub-toolkits-head-copy">
-                <h3 class="labs-hub-missions-title">Dual-Engine Toolkits</h3>
-                <span class="labs-hub-missions-sub">Instant Rust engine paired with external code bridge</span>
+                <h3 class="labs-hub-missions-title">Toolkits</h3>
               </div>
               <button
                 type="button"
                 class="labs-hub-backends-shortcut"
                 data-action="open-backend-settings"
                 aria-label="Open Settings Scientific Backends"
-                data-tooltip="Configure Native Upstream Python packages and execution modes in Settings"
+                data-tooltip="Configure upstream Python packages and execution modes in Settings"
               >Scientific Backends</button>
             </div>
             <div
@@ -454,7 +457,6 @@ export class LabsHubModal {
     this.toolkitsGridEl = this.el.querySelector<HTMLElement>('[data-slot="toolkits-grid"]')!;
     this.toolkitsFilterBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-toolkits-filter"]')!;
     this.starredFilterBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-starred-filter"]')!;
-    this.starredCountEl = this.el.querySelector<HTMLElement>('[data-slot="starred-count"]')!;
     this.intuitionStripEl = this.el.querySelector<HTMLElement>('[data-slot="physical-intuition-strip"]')!;
     this.intuitionBodyEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-body"]')!;
     this.intuitionToggleBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-intuition-collapse"]')!;
@@ -783,7 +785,7 @@ export class LabsHubModal {
       const k = favoriteKeyForToolkit(t.id);
       if (favorites.has(k)) starredKeys.add(k);
     }
-    this.starredCountEl.textContent = String(starredKeys.size);
+    this.starredFilterBtn.dataset.tooltip = `Show only your starred labs and toolkits (${starredKeys.size} starred)`;
     this.starredFilterBtn.setAttribute('aria-pressed', String(this.starredOnly));
   }
 
@@ -791,7 +793,7 @@ export class LabsHubModal {
     const total = getToolkitRegistry().length;
     this.toolkitsFilterBtn.setAttribute('aria-pressed', String(this.toolkitsOnly));
     this.toolkitsFilterBtn.classList.toggle('active', this.toolkitsOnly);
-    this.toolkitsFilterBtn.textContent = `Toolkits (${total})`;
+    this.toolkitsFilterBtn.dataset.tooltip = `Show only toolkits (${total})`;
   }
 
   private getToolkitCategoryMap(): Map<string, LabHubScienceCategory> {
@@ -835,7 +837,6 @@ export class LabsHubModal {
         const favKey = favoriteKeyForToolkit(spec.id);
         const starred = favorites.has(favKey);
         const prov = resolveToolkitBackendProvenance(spec.id, backendsPayload, localModes);
-        const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
         return `
           <div class="labs-hub-toolkit-card${starred ? ' is-starred' : ''}" data-toolkit-id="${escapeHtml(spec.id)}">
             <div class="labs-hub-toolkit-top">
@@ -891,17 +892,7 @@ export class LabsHubModal {
             </div>
             <p class="labs-hub-toolkit-summary">${escapeHtml(spec.summary)}</p>
             <div class="labs-hub-toolkit-badges">
-              <button
-                type="button"
-                class="labs-hub-provenance-pill ${provClass}"
-                data-action="open-backend-settings"
-                data-toolkit-id="${escapeHtml(spec.id)}"
-                data-provenance="${prov.kind}"
-                aria-label="${escapeHtml(spec.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
-                data-tooltip="${escapeHtml(prov.tooltip)}"
-              ><span class="labs-hub-provenance-indicator" aria-hidden="true"></span><span>${escapeHtml(prov.label)}</span></button>
-              <span class="labs-hub-toolkit-badge is-rust">${escapeHtml(spec.nativeEngineLabel)}</span>
-              <span class="labs-hub-toolkit-badge is-bridge">${escapeHtml(spec.externalCodeName)}</span>
+              ${renderEngineLabel(spec, prov)}
             </div>
           </div>
         `;
@@ -992,7 +983,6 @@ export class LabsHubModal {
           : `labs-hub-card-icon${labGlassIcon ? ' is-glass' : ''}`;
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
-        const catLabel = LABS_HUB_SHORT_CATEGORY_LABELS[entry.category] ?? entry.category;
         const linkedToolkit = getToolkitById(entry.id);
         const toolkitBarHtml = linkedToolkit
           ? (() => {
@@ -1001,18 +991,9 @@ export class LabsHubModal {
                 backendsPayload,
                 localModes,
               );
-              const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
               return `
                 <div class="labs-hub-card-toolkit-bar">
-                  <button
-                    type="button"
-                    class="labs-hub-provenance-pill ${provClass}"
-                    data-action="open-backend-settings"
-                    data-toolkit-id="${escapeHtml(linkedToolkit.id)}"
-                    data-provenance="${prov.kind}"
-                    aria-label="${escapeHtml(linkedToolkit.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
-                    data-tooltip="${escapeHtml(prov.tooltip)}"
-                  ><span class="labs-hub-provenance-indicator" aria-hidden="true"></span><span>${escapeHtml(prov.label)}</span></button>
+                  ${renderEngineLabel(linkedToolkit, prov)}
                   <button
                     type="button"
                     class="labs-hub-toolkit-float is-compact"
@@ -1037,9 +1018,6 @@ export class LabsHubModal {
               <span class="labs-hub-card-text">
                 <span class="labs-hub-card-title">${escapeHtml(entry.title)}</span>
                 <span class="labs-hub-card-desc">${escapeHtml(entry.description)}</span>
-                <span class="labs-hub-card-meta-row">
-                  <span class="cgs-cat-pill" data-cat-tone="${escapeHtml(entry.category)}">${escapeHtml(catLabel)}</span>
-                </span>
               </span>
             </button>
             <button

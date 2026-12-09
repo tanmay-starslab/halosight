@@ -1465,11 +1465,27 @@ pub(crate) fn attach_kinematics(
         .collect()
 }
 
+/// `data_provenance` value for spectra cast on real simulation cells (loaded snapshot or Hosted Option B bundle).
+pub(crate) const DATA_PROVENANCE_SIMULATION_CELLS: &str = "simulation_cells";
+/// `data_provenance` value for spectra cast on the procedural object model / demo snapshot (not simulation data).
+pub(crate) const DATA_PROVENANCE_PROCEDURAL: &str = "procedural_stand_in";
+
+/// What the spectra were actually cast on, from the snapshot that was used (not from the request shape).
+pub(crate) fn data_provenance(synthetic: bool) -> &'static str {
+    if synthetic {
+        DATA_PROVENANCE_PROCEDURAL
+    } else {
+        DATA_PROVENANCE_SIMULATION_CELLS
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RayCastApiResponse {
     pub source: String,
     pub snapshot_source: String,
     pub synthetic: bool,
+    /// `simulation_cells` or `procedural_stand_in`: what the spectra were cast on.
+    pub data_provenance: &'static str,
     pub model: &'static str,
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
@@ -1770,6 +1786,7 @@ pub(crate) async fn ray_cast_handler(
             source,
             snapshot_source,
             synthetic,
+            data_provenance: data_provenance(synthetic),
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
@@ -2542,6 +2559,8 @@ pub struct SpectrumApiResponse {
     pub source: String,
     pub snapshot_source: String,
     pub synthetic: bool,
+    /// `simulation_cells` or `procedural_stand_in`: what the spectra were cast on.
+    pub data_provenance: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_hf_fallback: Option<bool>,
     pub model: &'static str,
@@ -2737,7 +2756,14 @@ async fn execute_spectrum_request(
         )
         .await
         {
-            if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                // Precomputed hosted spectra file: no cells were cast here, so say so explicitly.
+                if let Some(obj) = json_val.as_object_mut() {
+                    obj.insert(
+                        "data_provenance".to_string(),
+                        serde_json::Value::String("hosted_precomputed_spectra".to_string()),
+                    );
+                }
                 return crate::binary_payload::respond(&headers, json_val);
             }
         }
@@ -2852,6 +2878,7 @@ async fn execute_spectrum_request(
             source,
             snapshot_source,
             synthetic,
+            data_provenance: data_provenance(synthetic),
             remote_hf_fallback: remote_hf_fallback.then_some(true),
             model: model.id(),
             model_label: model.label(),

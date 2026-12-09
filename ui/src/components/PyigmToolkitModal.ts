@@ -755,10 +755,10 @@ export class PyigmToolkitModal {
 
   private buildMarkup(): string {
     return `
-      <div class="pyigm-tk-dialog" role="dialog" aria-modal="true" aria-label="pyigm IGM and CGM Statistics Studio">
+      <div class="pyigm-tk-dialog" role="dialog" aria-modal="true" aria-label="pyigm IGM and CGM Statistics">
         <div class="pyigm-tk-header">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('pyigm', 30)}</span><div class="pyigm-tk-title-group">
-            <h2 class="pyigm-tk-title">pyigm IGM &amp; CGM Absorber Statistics Studio</h2>
+            <h2 class="pyigm-tk-title">pyigm IGM &amp; CGM Absorber Statistics</h2>
             <div class="pyigm-tk-subtitle">H I CDDF f(N_HI, X), cosmic incidence l(z), Worseck+14 mean free path, and radial CGM covering fraction</div>
           </div></div>
           <div class="pyigm-tk-actions">

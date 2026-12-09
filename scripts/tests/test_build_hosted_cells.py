@@ -1,0 +1,84 @@
+"""scripts/build_hosted_cells.py: bridge-frame cells are re-expressed in the viz-pack frame."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+SCRIPT = Path(__file__).resolve().parent.parent / "build_hosted_cells.py"
+
+
+@pytest.fixture(scope="module")
+def bhc():
+    spec = importlib.util.spec_from_file_location("build_hosted_cells", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _rot(seed):
+    q, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(3, 3)))
+    return q * np.sign(np.linalg.det(q))
+
+
+def _case(center):
+    rng = np.random.default_rng(1)
+    x_box = center + rng.normal(scale=100.0, size=(50, 3))
+    v_box = rng.normal(scale=200.0, size=(50, 3))
+    b, r = _rot(2), _rot(3)
+    loc, vloc = (x_box - center) @ b.T, v_box @ b.T
+    arrays = {k: loc[:, i].astype("<f4") for i, k in enumerate(("x_kpc", "y_kpc", "z_kpc"))}
+    arrays |= {k: vloc[:, i].astype("<f4") for i, k in enumerate(("vx_kms", "vy_kms", "vz_kms"))}
+    meta = {"center_kpc": tuple(center), "file_to_local_basis": b.tolist(), "rvir_kpc": 999.0, "box_size_kpc": 1199.7}
+    return meta, arrays, r, (x_box - center) @ r.T, v_box @ r.T
+
+
+def test_cells_land_in_viz_frame(bhc):
+    center = np.array([41686.4, 29121.3, 6969.3])
+    meta, arrays, r, want_x, want_v = _case(center)
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35, 400.0)
+    got_x = np.stack([arrays[k] for k in ("x_kpc", "y_kpc", "z_kpc")], axis=1)
+    got_v = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1)
+    np.testing.assert_allclose(got_x, want_x, atol=1e-3)
+    np.testing.assert_allclose(got_v, want_v, atol=1e-3)
+    np.testing.assert_allclose(np.asarray(meta["file_to_local_basis"]), r)
+    assert meta["rvir_kpc"] == 246.35
+    assert meta["box_size_kpc"] == 800.0
+
+
+def test_stars_black_holes_and_bfield_rotate_with_gas(bhc):
+    center = np.array([41686.4, 29121.3, 6969.3])
+    meta, arrays, r, want_x, want_v = _case(center)
+    xyz, vxyz, bxyz = bhc.VECTOR_KEYS
+    stars = {k: arrays[k].copy() for k in (*xyz, *vxyz)}
+    arrays["_black_holes"] = {k: arrays[k][:3].copy() for k in (*xyz, *vxyz)}
+    arrays |= {b: arrays[v].copy() for b, v in zip(bxyz, vxyz)}
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35, 400.0, stars=stars)
+    for block, n in ((stars, 50), (arrays["_black_holes"], 3)):
+        np.testing.assert_allclose(np.stack([block[k] for k in xyz], axis=1), want_x[:n], atol=1e-3)
+        np.testing.assert_allclose(np.stack([block[k] for k in vxyz], axis=1), want_v[:n], atol=1e-3)
+    np.testing.assert_allclose(np.stack([arrays[k] for k in bxyz], axis=1), want_v, atol=1e-3)
+
+
+def test_centre_mismatch_is_refused(bhc):
+    center = np.array([100.0, 200.0, 300.0])
+    meta, arrays, r, _, _ = _case(center)
+    with pytest.raises(ValueError, match="centre"):
+        bhc.to_viz_frame(meta, arrays, r.tolist(), (center + 1.0).tolist(), 246.35, 400.0)
+
+
+def test_velocities_relative_to_subhalo_vel(bhc):
+    center = np.array([41686.4, 29121.3, 6969.3])
+    meta, arrays, r, want_x, _ = _case(center)
+    b = np.asarray(meta["file_to_local_basis"])
+    v_sys, v_sub = np.array([10.0, -20.0, 30.0]), np.array([85.6, -84.1, 45.0])
+    # _case stores v_local = B v_box, i.e. v_box = v_local rotated back, with v_sys already removed.
+    v_box = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1) @ b + v_sys
+    meta["v_sys_box_kms"] = tuple(v_sys)
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35, 400.0, subhalo_vel_kms=v_sub)
+    got = np.stack([arrays[k] for k in ("vx_kms", "vy_kms", "vz_kms")], axis=1)
+    np.testing.assert_allclose(got, (v_box - v_sub) @ r.T, atol=1e-3)

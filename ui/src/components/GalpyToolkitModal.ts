@@ -829,7 +829,7 @@ export class GalpyToolkitModal {
       <div class="galpy-tk-dialog" role="dialog" aria-modal="true" aria-labelledby="galpy-tk-title">
         <header class="galpy-tk-header">
           <div class="galpy-tk-title-wrap">
-            <h2 id="galpy-tk-title" class="galpy-tk-title">galpy / gala Galactic Dynamics Studio</h2>
+            <h2 id="galpy-tk-title" class="galpy-tk-title">galpy / gala Galactic Dynamics</h2>
             <p class="galpy-tk-sub">MWPotential2014 + Rotating Bar, Staeckel Actions (J_R, L_z, J_z), Fardal+15 Tidal Streams</p>
           </div>
           <div class="galpy-tk-actions">

@@ -401,12 +401,12 @@ export class ArepoSublinkToolkitModal {
       document.head.appendChild(style);
     }
     this.el.innerHTML = `
-      <div class="arepo-card" role="dialog" aria-modal="true" aria-label="AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio" tabindex="-1">
+      <div class="arepo-card" role="dialog" aria-modal="true" aria-label="AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree" tabindex="-1">
         <header class="arepo-header">
           <div class="arepo-title-group">
             <span class="arepo-icon">${iconSvg('history-tree')}</span>
             <div>
-              <h2>AREPO / SubLink Voronoi &amp; Merger-Tree Studio</h2>
+              <h2>AREPO / SubLink Voronoi &amp; Merger-Tree</h2>
               <span class="arepo-subtitle">Springel (2010), Rodriguez-Gomez+15, Weinberger+17, Nelson+19</span>
             </div>
           </div>
@@ -415,7 +415,7 @@ export class ArepoSublinkToolkitModal {
             <button type="button" class="arepo-btn arepo-btn-primary" data-action="download-param" data-cursor="pointer">Export param_arepo.txt</button>
             <button type="button" class="arepo-btn" data-action="download-sublink" data-cursor="pointer">Export run_sublink.py</button>
             <button type="button" class="arepo-btn" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
-            <button type="button" class="arepo-close" data-action="close" data-cursor="pointer" aria-label="Close AREPO / SubLink Studio">&times;</button>
+            <button type="button" class="arepo-close" data-action="close" data-cursor="pointer" aria-label="Close AREPO / SubLink">&times;</button>
           </div>
         </header>
 
@@ -648,7 +648,7 @@ export class ArepoSublinkToolkitModal {
       this.realBridge?.destroy();
       this.realBridge = createRealDataBridgeBar({
         toolkit: 'arepo-sublink',
-        toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree Studio',
+        toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree',
         upstreamLabel: 'AREPO / illustris_python',
         envGroup: 'cgm',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
@@ -715,7 +715,7 @@ export class ArepoSublinkToolkitModal {
           if (!this.lastResponse) return null;
           return {
             toolkit: 'arepo-sublink',
-            toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree Studio',
+            toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree',
             provenance: this.realBridge!.getProvenance(),
             envGroup: 'cgm',
             params: { ...this.params },

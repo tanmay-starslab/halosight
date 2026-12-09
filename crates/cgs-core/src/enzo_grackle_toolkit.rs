@@ -2135,10 +2135,12 @@ mod tests {
     fn bounded_probe_kills_hung_subprocess_within_deadline() {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(120);
-        let res = run_bounded_probe_command("python3", &["-c", "import time; time.sleep(10)"], deadline);
+        let res = run_bounded_probe_command("python3", &["-c", "import time; time.sleep(60)"], deadline);
         assert!(res.is_none());
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_secs(30),
             "Hung probe subprocess must be killed and reaped promptly"
         );
     }

@@ -100,8 +100,13 @@ function resolveSafePostTargetOrigin(targetUrl?: string | null): string {
   return '/';
 }
 
-// Strict per-document singleton registry so two tooltip controllers can NEVER coexist on document
-const activeControllerByDoc = new WeakMap<object, UnifiedTooltipController>();
+// Strict per-document singleton registry so two tooltip controllers can NEVER coexist on document.
+// Kept on globalThis: the standalone bundle loaded under two URLs (unified3d imports
+// /portals/shared/js/unifiedTooltip.js, viewer3d.js imports ./unifiedTooltip.js) is two module instances.
+const REGISTRY_KEY = Symbol.for('cgs.unifiedTooltip.activeControllerByDoc');
+const activeControllerByDoc: WeakMap<object, UnifiedTooltipController> = ((
+  globalThis as Record<symbol, unknown>
+)[REGISTRY_KEY] ??= new WeakMap()) as WeakMap<object, UnifiedTooltipController>;
 
 export interface ParsedTooltipPayload {
   title: string;

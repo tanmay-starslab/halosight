@@ -569,12 +569,12 @@ export class EnzoGrackleToolkitModal {
       document.head.appendChild(style);
     }
     this.el.innerHTML = `
-      <div class="enzo-card" role="dialog" aria-modal="true" aria-label="Enzo and Grackle Cosmological AMR and Primordial Cooling Studio" tabindex="-1">
+      <div class="enzo-card" role="dialog" aria-modal="true" aria-label="Enzo and Grackle Cosmological AMR and Primordial Cooling" tabindex="-1">
         <header class="enzo-header">
           <div class="enzo-title-group">
             <span class="enzo-icon">${iconSvg('morph-web')}</span>
             <div>
-              <h2>Enzo / Grackle AMR &amp; Primordial Cooling Studio</h2>
+              <h2>Enzo / Grackle AMR &amp; Primordial Cooling</h2>
               <span class="enzo-subtitle">Bryan et al. (2014), Smith et al. (2017) | 9-Species Chemistry, Pop III Collapse, Block-AMR</span>
             </div>
           </div>
@@ -583,7 +583,7 @@ export class EnzoGrackleToolkitModal {
             <button type="button" class="enzo-btn enzo-btn-primary" data-cursor="pointer" data-action="download-enzo">Export enzo.param</button>
             <button type="button" class="enzo-btn" data-cursor="pointer" data-action="download-grackle">Export run_grackle.py</button>
             <button type="button" class="enzo-btn" data-cursor="pointer" data-action="copy-bibtex">Copy BibTeX</button>
-            <button type="button" class="enzo-close" data-cursor="pointer" data-action="close" aria-label="Close Enzo and Grackle Studio">&times;</button>
+            <button type="button" class="enzo-close" data-cursor="pointer" data-action="close" aria-label="Close Enzo and Grackle">&times;</button>
           </div>
         </header>
         <div data-enzo-realtools-slot></div>

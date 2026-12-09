@@ -540,7 +540,7 @@ export class SkirtToolkitModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="skirt-card" role="dialog" aria-modal="true" aria-label="SKIRT and RADMC-3D 3D Dust Radiative Transfer Studio" tabindex="-1">
+      <div class="skirt-card" role="dialog" aria-modal="true" aria-label="SKIRT and RADMC-3D 3D Dust Radiative Transfer" tabindex="-1">
         <header class="skirt-header">
           <div class="skirt-title-row">
             <h2 class="skirt-title">SKIRT / RADMC-3D 3D Dust Radiative Transfer</h2>

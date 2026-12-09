@@ -175,14 +175,15 @@ describe('Wave 165B: Hosted Option B custom sightline provenance & UX', () => {
     assert.match(src, /this\.el\.contains\(activeEl\)/);
     assert.match(src, /isEditableShortcutTarget\(e\.target\)/);
     // Non-blocking Option B loading label on #2180 computing pill
-    assert.match(src, /Raycasting Option B \(HF\)…/);
+    // the pill must not promise Option B cells before the response says what was cast
+    assert.match(src, /'Casting custom ray…'/);
+    assert.doesNotMatch(src, /Raycasting Option B \(HF\)…/);
     assert.match(src, /data-slot="spectra-loading-hairline"/);
     assert.match(src, /data-slot="spectra-computing-pill"/);
     // Hosted Option B custom ray meta does not force local-only cacheStatus
-    assert.match(
-      src,
-      /cacheStatus:\s*!isLocal && entry\.source === CUSTOM_RAY_SOURCE \? 'HOSTED-OPTION-B' : 'LOCAL-SURVEY'/,
-    );
+    assert.match(src, /cacheStatus:\s*hostedCustom \? hostedCustom\.cacheStatus : 'LOCAL-SURVEY'/);
+    // hosted custom-ray label and cache status come from the cast response, not the object type
+    assert.match(src, /this\.buildLocalSurveyHostedMeta\(activeEntry, activeIdx, customRayOutcome\(res\)\.cells \?\? null\)/);
     // Shift+Drag velocity brush maps through zoomed [vMin, vMax] viewport
     assert.match(src, /vMin:\s*number;\s*\n\s*vMax:\s*number;/);
     assert.match(src, /drag\.vMin \+ localFrac \* \(drag\.vMax - drag\.vMin\)/);

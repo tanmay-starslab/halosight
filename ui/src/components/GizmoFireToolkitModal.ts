@@ -763,7 +763,7 @@ export class GizmoFireToolkitModal {
       <div class="gizmo-fire-dialog" tabindex="-1">
         <header class="gizmo-fire-header">
           <div class="gizmo-fire-title-group">
-            <h2 id="gf-modal-title">GIZMO / FIRE-2 Feedback &amp; Outflow Analysis Studio</h2>
+            <h2 id="gf-modal-title">GIZMO / FIRE-2 Feedback &amp; Outflow Analysis</h2>
             <p class="gizmo-fire-subtitle">Hopkins (2015) and Wetzel et al. (2023) dual-engine bursty SFH, CGM outflow, and KS depletion studio</p>
           </div>
           <div class="gizmo-fire-header-actions">
@@ -1033,7 +1033,7 @@ export class GizmoFireToolkitModal {
       this.realBridge?.destroy();
       this.realBridge = createRealDataBridgeBar({
         toolkit: 'gizmo-fire',
-        toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
+        toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis',
         upstreamLabel: 'gizmo_analysis / firestudio',
         envGroup: 'cgm',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
@@ -1061,7 +1061,7 @@ export class GizmoFireToolkitModal {
           if (!this.result) return null;
           return {
             toolkit: 'gizmo-fire',
-            toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
+            toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis',
             provenance: this.realBridge!.getProvenance(),
             envGroup: 'cgm',
             params: { ...this.config },

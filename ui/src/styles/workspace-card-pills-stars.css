@@ -135,12 +135,6 @@
   outline-offset: 2px;
 }
 
-.cgs-starred-count {
-  font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  opacity: 0.92;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .cgs-star-btn,
   .cgs-starred-filter-pill {

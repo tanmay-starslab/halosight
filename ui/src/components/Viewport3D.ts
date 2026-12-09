@@ -25,7 +25,7 @@ import {
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
-import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
+import { customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -3614,9 +3614,13 @@ export class Viewport3D {
     };
   }
 
-  /** Tell the 3D picker card how its ray went (it shows the message and stops waiting). */
-  postCustomRayResult(id: string, ok: boolean, message: string): void {
-    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message });
+  /**
+   * Tell the 3D picker card how its ray went (it shows the message and stops waiting). With `cells` (what the
+   * cast was actually on, from the response) the card's status line is re-worded to match.
+   */
+  postCustomRayResult(id: string, ok: boolean, message: string, cells?: CustomRayCells): void {
+    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message, ...(cells ? { cells } : {}) });
+    if (cells) this.postRaw({ type: 'cgs:custom-ray-source', ...customRaySupport(store.get().activeObject, cells) });
   }
 
   onRoiSelected(cb: (roi: RoiSelectionResult) => void): () => void {

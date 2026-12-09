@@ -353,7 +353,7 @@ export class ProspectorToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'Prospector Dual-Engine SED Studio');
+    this.el.setAttribute('aria-label', 'Prospector Dual-Engine SED');
     document.body.appendChild(this.el);
   }
 
@@ -654,7 +654,7 @@ export class ProspectorToolkitModal {
       <div class="modal-card prospector-modal-card">
         <div class="modal-header prospector-modal-header">
           <div class="prospector-title-group">
-            <h2 class="modal-title">Prospector SED Studio</h2>
+            <h2 class="modal-title">Prospector SED</h2>
             <span class="prospector-subtitle prospector-bridge-badge">Analytical Preview</span>
           </div>
           <div class="prospector-header-actions">
@@ -666,7 +666,7 @@ export class ProspectorToolkitModal {
             <button type="button" class="btn-secondary prospector-btn-copy-py" data-cursor="pointer" data-tooltip="Copy canonical run_prospector.py">Copy run_prospector.py</button>
             <button type="button" class="btn-secondary prospector-btn-dl-py" data-cursor="pointer" data-tooltip="Download canonical run_prospector.py">Download .py</button>
             <button type="button" class="btn-secondary prospector-btn-popout" data-cursor="pointer" data-tooltip="Open in full-window tab">Pop Out</button>
-            <button type="button" class="modal-close prospector-btn-close" data-cursor="pointer" aria-label="Close Prospector Studio">&times;</button>
+            <button type="button" class="modal-close prospector-btn-close" data-cursor="pointer" aria-label="Close Prospector">&times;</button>
           </div>
         </div>
 

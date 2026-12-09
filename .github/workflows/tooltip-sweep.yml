@@ -4,6 +4,17 @@ on:
   schedule:
     - cron: "30 7 * * *"
   workflow_dispatch:
+  # the full matrix on every PR that can change a tooltip surface, so nothing reaches main for the nightly to find
+  pull_request:
+    paths:
+      - "ui/**"
+      - "portals/**"
+      - "docs-site/**"
+      - "crates/cgs-server/src/routes_hosted.rs"
+      - "scripts/tooltip_sweep.py"
+      - "scripts/ci_e2e_with_server.sh"
+      - ".github/requirements/ui-e2e.txt"
+      - ".github/workflows/tooltip-sweep.yml"
 
 permissions:
   contents: read

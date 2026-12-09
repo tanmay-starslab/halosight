@@ -741,13 +741,13 @@ export class XspecToolkitModal {
       <div class="xspec-card" role="dialog" aria-modal="true" aria-labelledby="xspec-modal-title">
         <div class="xspec-header">
           <div class="xspec-title-wrap">
-            <h2 id="xspec-modal-title" class="xspec-title">XSPEC / Sherpa X-Ray Spectral Fitting Studio</h2>
+            <h2 id="xspec-modal-title" class="xspec-title">XSPEC / Sherpa X-Ray Spectral Fitting</h2>
             <span class="xspec-formula">phabs(N<sub>H</sub>) &times; (apec + powerlaw + diskbb) [0.3&ndash;10 keV]</span>
             <span class="xspec-engine-badge" data-xspec-engine>Analytical Preview</span>
             <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-install style="display:none;" data-tooltip="Copy HEASoft XSPEC binary install command">Install XSPEC</button>
             <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-upstream style="display:none;" disabled data-tooltip="No server-side XSPEC/Sherpa worker is available yet; export xspec_fit.xcm or run_sherpa.py to run locally">Run Upstream</button>
           </div>
-          <button type="button" class="xspec-close-btn" data-cursor="pointer" data-xspec-close aria-label="Close XSPEC Spectral Fitting Studio">
+          <button type="button" class="xspec-close-btn" data-cursor="pointer" data-xspec-close aria-label="Close XSPEC Spectral Fitting">
             ${iconSvg('close', 14)}
           </button>
         </div>

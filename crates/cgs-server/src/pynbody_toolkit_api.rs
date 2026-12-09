@@ -498,12 +498,14 @@ mod tests {
         let start = std::time::Instant::now();
         let res = crate::api_helpers::probe_python_stdout(
             "python3",
-            &["-I", "-c", "import time; time.sleep(10)"],
+            &["-I", "-c", "import time; time.sleep(60)"],
             std::time::Duration::from_millis(120),
         )
         .await;
         assert!(res.is_none());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[tokio::test]

@@ -702,7 +702,7 @@ export class ThorToolkitModal {
     overlay.setAttribute('aria-hidden', 'true');
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
-    overlay.setAttribute('aria-label', 'THOR Voronoi Monte Carlo Radiative Transfer Studio');
+    overlay.setAttribute('aria-label', 'THOR Voronoi Monte Carlo Radiative Transfer');
 
     overlay.innerHTML = `
       <div class="thor-shell">
@@ -719,7 +719,7 @@ export class ThorToolkitModal {
             <button type="button" class="thor-btn" data-cursor="pointer" data-thor-export="json" data-tooltip="Download full THOR MCRT payload as JSON">JSON</button>
             <button type="button" class="thor-btn" data-cursor="pointer" data-thor-export="python" data-tooltip="Download canonical Python THOR configuration script">Python</button>
             <button type="button" class="thor-btn" data-cursor="pointer" data-thor-popout data-tooltip="Open THOR Studio in a standalone browser window">Pop Out</button>
-            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-close data-tooltip="Close THOR Studio (Escape)">Close</button>
+            <button type="button" class="thor-btn" data-cursor="pointer" data-thor-close data-tooltip="Close THOR (Escape)">Close</button>
           </div>
         </header>
 
