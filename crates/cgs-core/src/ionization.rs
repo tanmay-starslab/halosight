@@ -1004,6 +1004,14 @@ pub fn oii_oiii_nii_fractions_c23(
     [0, 1, 2].map(|row| coords.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, row))
 }
 
+/// Exact CLOUDY c23.01 / FG20 `f(H II)` (extra LUT row 3). Needed because `1 - f(H I)` is
+/// ill-conditioned in the u8 table: the 0.047 dex step rounds f(H I) >= 0.977 to 1, which
+/// zeroes H II and n_e in cool, mostly neutral gas (#2783).
+pub fn hii_fraction_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> f64 {
+    InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
+        .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 3))
+}
+
 /// Exact CLOUDY c17.03 4D quadrilinear `log10(f_ion)` given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
 /// Returns `f64::NEG_INFINITY` when the ionization fraction is below the `-12.0` table floor.
 #[inline]
@@ -3520,6 +3528,7 @@ fn evaluate_line_emissivity_core<F>(
     path_length_kpc: f64,
     n_e_override: Option<f64>,
     exact_oii_oiii: Option<(f64, f64)>,
+    exact_hii: Option<f64>,
     provenance: CloudyGridProvenance,
     mut eval_ion_frac: F,
 ) -> LineEmissivityEvaluation
@@ -3564,7 +3573,7 @@ where
         0.0
     };
     let f_hi = eval_ion_frac(IonId::HI).clamp(0.0, 1.0);
-    let f_hii = (1.0 - f_hi).clamp(0.0, 1.0);
+    let f_hii = exact_hii.map_or_else(|| (1.0 - f_hi).clamp(0.0, 1.0), |x| x.clamp(0.0, 1.0));
 
     // Self-consistent electron density (fully ionized H + He gives n_e/n_H ~= 1.16; residual floor in neutral gas).
     let n_e_cm3 = match n_e_override {
@@ -3713,6 +3722,11 @@ fn exact_oii_oiii_for(
     })
 }
 
+/// Exact CLOUDY `f(H II)` for the embedded c23.01 / FG20 table only.
+fn exact_hii_for(table_source: &str, n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> Option<f64> {
+    (table_source == TABLE_SOURCE_EMBEDDED_C23_FG20).then(|| hii_fraction_c23(n_h_cm3, temp_k, metallicity_zsun, redshift))
+}
+
 /// Evaluate physics-accurate line-specific volume emissivity [`erg s^-1 cm^-3`] and observed
 /// surface brightness [`erg s^-1 cm^-2 arcsec^-2`] (including `(1 + z)^-4` Tolman dimming)
 /// using one of the built-in embedded [`IonizationModel`] tables.
@@ -3752,6 +3766,7 @@ pub fn evaluate_line_emissivity(
         path_length_kpc,
         n_e_override,
         exact_oii_oiii_for(&provenance.table_source, n_h_cm3, temp_k, metallicity_zsun, redshift),
+        exact_hii_for(&provenance.table_source, n_h_cm3, temp_k, metallicity_zsun, redshift),
         provenance,
         |ion| ion_fraction_cloudy_with_model(ion, n_h_cm3, temp_k, metallicity_zsun, redshift, model),
     )
@@ -3780,6 +3795,7 @@ pub fn evaluate_line_emissivity_with_table(
         path_length_kpc,
         n_e_override,
         exact_oii_oiii_for(&table.provenance().table_source, n_h_cm3, temp_k, metallicity_zsun, redshift),
+        exact_hii_for(&table.provenance().table_source, n_h_cm3, temp_k, metallicity_zsun, redshift),
         table.provenance().clone(),
         |ion| table.eval_fraction(ion, n_h_cm3, temp_k, metallicity_zsun, redshift),
     )

@@ -35,7 +35,7 @@ is at q = 0 (O VIII 708, Ne VIII 462, O VI 6) are trim edges, not physics.
   because ``log10 Gamma_HI^FG20(z)`` is concave between nodes;
 * ``save last ionization means`` and ``save last lines, emissivity`` (4 pi j, erg s^-1 cm^-3).
   The HDF5 keeps both; ``pack`` embeds the 16-ion fractions (``cloudy_ions_16_c23_fg20.bin``) and
-  O II, O III, N II (``cloudy_ions_extra_c23_fg20.bin``), not the emissivities.
+  O II, O III, N II and H II (``cloudy_ions_extra_c23_fg20.bin``), not the emissivities.
 
 Grid (identical to the embedded c17.03 LUT so both share one decoder):
 log nH = -7.0..4.0 step 0.2 (56), [Z/Zsun] = -3.0..1.0 step 0.8 (6),
@@ -102,8 +102,10 @@ IONS_16 = [
 
 # Extra stages outside the 16 IonId rows, packed to their own LUT with the same layout
 # (cloudy_ions_extra_c23_fg20.bin): exact CLOUDY fractions for the [O II] 3727, [O III] 5007
-# and [N II] 6583 emitters, which the 16-ion table does not carry.
-IONS_EXTRA = [("OII", "Oxygen", 1), ("OIII", "Oxygen", 2), ("NII", "Nitrogen", 1)]
+# and [N II] 6583 emitters, which the 16-ion table does not carry, plus H II. H II is stored
+# directly because 1 - f(H I) is ill-conditioned: u8 steps are 0.047 dex, so f(H I) >= 0.977
+# quantizes to 1 and n_e collapses to its neutral floor (#2783).
+IONS_EXTRA = [("OII", "Oxygen", 1), ("OIII", "Oxygen", 2), ("NII", "Nitrogen", 1), ("HII", "Hydrogen", 1)]
 
 # CLOUDY c23.01 line labels saved per model (exact c23 labels, so CLOUDY never substitutes a
 # "best match"; O  8 18.9689A is the c23 Lyman-alpha doublet blend).
@@ -429,7 +431,7 @@ def cmd_pack(a: argparse.Namespace) -> None:
 
     with h5py.File(a.h5, "r") as f:
         ion_lut = quantize(f, IONS_16)  # (16, 5, 56, 6, 61), same order as IonId::index()
-        extra_lut = quantize(f, IONS_EXTRA)  # (3, 5, 56, 6, 61), same per-ion layout
+        extra_lut = quantize(f, IONS_EXTRA)  # (4, 5, 56, 6, 61), same per-ion layout
         cpu_h = float(f.attrs.get("cpu_hours", 0.0))
         exe_sha = str(f.attrs.get("cloudy_exe_sha256", ""))
         trim = str(f.attrs.get("cloudy_trim", TRIM_DEFAULT_NOTE))
