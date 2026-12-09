@@ -43,6 +43,15 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    EV_ERG,
+    GM_SUN_CGS,
+    KEV_ERG,
+    KPC_CM,
+    MP_G,
+    PC_CM,
+)
 
 __all__ = [
     "ARNAUD10_ALPHA",
@@ -83,30 +92,11 @@ DEFAULT_OMEGA_LAMBDA: float = 0.6889
 #: Default mean molecular weight for fully ionized primordial ICM gas (X=0.76, Y=0.24).
 DEFAULT_MU_ICM: float = 0.59
 
-#: Exact electron-volt [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Exact kiloelectron-volt [erg] (10^3 eV).
-KEV_ERG: float = 1.0e3 * EV_ERG
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
 
 #: Gravitational constant G in kpc (km/s)^2 Msun^-1 (IAU 2015 / CODATA),
 #: matching ``cgs_client.cosmology_utils.G_KPC_KMS2_MSUN``.
 G_KPC_KMS2_MSUN: float = 4.300_917_270_036_28e-6
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
 
 #: Evrard et al. (2008, ApJ, 672, 122, Table 3) normalization sigma_DM,15 [km s^-1].
 EVRARD08_SIGMA_DM15_KMS: float = 1082.9

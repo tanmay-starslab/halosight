@@ -53,6 +53,7 @@ PY_COSMOLOGY_REL = Path("python/cgs_client/cgs_client/cosmology_utils.py")
 PY_ATOMIC_DATA_REL = Path("python/cgs_client/cgs_client/atomic_data.py")
 PY_SPECTRA_UTILS_REL = Path("python/cgs_client/cgs_client/spectra_utils.py")
 PY_DIAGNOSTICS_REL = Path("python/cgs_client/cgs_client/diagnostics.py")
+PY_UNITS_REL = Path("python/cgs_client/cgs_client/units.py")  # shared constants the modules import
 
 # Documented Planck 2018 Table 2 (Planck Collaboration VI 2020) flat LCDM columns:
 #   - Rust `cosmology.rs`: TT,TE,EE+lowE+lensing (H0=67.36, Om=0.3153, OL=0.6847)
@@ -351,6 +352,14 @@ def extract_python_constants(path: Path) -> Tuple[Dict[str, float], Dict[str, Tu
     tuples: Dict[str, Tuple[float, ...]] = {}
 
     for stmt in tree.body:
+        # SDK modules take shared constants from `cgs_client.units` (`from .units import X as Y`).
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "units" and stmt.level == 1:
+            unit_scalars, _ = extract_python_constants(path.parent / "units.py")
+            for alias in stmt.names:
+                if alias.name in unit_scalars:
+                    scalars[alias.asname or alias.name] = unit_scalars[alias.name]
+            continue
+
         target_name: Optional[str] = None
         value_node: Optional[ast.AST] = None
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:

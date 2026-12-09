@@ -43,6 +43,16 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S as C_CGS,
+    GM_SUN_CGS,
+    GYR_S,
+    G_CGS,
+    JULIAN_YEAR_S,
+    MPC_CM,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "C_CGS",
@@ -74,29 +84,6 @@ __all__ = [
     "symmetric_mass_ratio",
 ]
 
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Speed of light in vacuum [cm s^-1] (exact SI definition).
-C_CGS: float = 2.997_924_58e10
-
-#: Nominal solar mass parameter GM_sun [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Nominal solar mass [g] derived from GM_SUN_CGS / G_CGS.
-MSUN_G: float = GM_SUN_CGS / G_CGS
-
-#: Parsec in centimeters [cm] (IAU 2012/2015 exact definition).
-PC_CM: float = 3.085_677_581_491_367_3e18
-
-#: Megaparsec in centimeters [cm].
-MPC_CM: float = 3.085_677_581_491_367_3e24
-
-#: Julian year in seconds [s] (365.25 * 86400).
-JULIAN_YEAR_S: float = 365.25 * 86_400.0
-
-#: Gigayear in seconds [s].
-GYR_S: float = 1.0e9 * JULIAN_YEAR_S
 
 #: Reference frequency 1 / yr [Hz] used in PTA characteristic strain spectra.
 F_YR_HZ: float = 1.0 / JULIAN_YEAR_S

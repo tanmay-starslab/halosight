@@ -51,6 +51,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    JULIAN_YEAR_S,
+)
 
 __all__ = [
     "DEFAULT_GWB_A_YR",
@@ -72,8 +75,6 @@ __all__ = [
     "summarize_pta_gwb",
 ]
 
-#: Exact Julian year in seconds (365.25 days * 86400 s/day).
-JULIAN_YEAR_S: float = 365.25 * 86400.0
 
 #: Reference frequency :math:`f_{\\mathrm{yr}} = 1\\,\\mathrm{yr}^{-1}` in Hz.
 F_YR_HZ: float = 1.0 / JULIAN_YEAR_S

@@ -30,6 +30,15 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    C_CM_S,
+    GM_SUN_CGS,
+    GYR_S,
+    G_CGS,
+    MPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -48,32 +57,6 @@ __all__ = [
     "peters_gw_luminosity_erg_s",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018),
-#: matching ``cgs_client.units.C_CM_S``.
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018),
-#: matching ``cgs_client.units.G_CGS``.
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3),
-#: matching ``cgs_client.units.G_CGS * cgs_client.units.MSUN_G``.
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2),
-#: matching ``cgs_client.units.AU_CM``.
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2),
-#: matching ``cgs_client.units.PC_CM``.
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec [cm] (10^6 pc), matching ``cgs_client.units.MPC_CM``.
-MPC_CM: float = 1.0e6 * PC_CM
-
-#: Exact gigayear [s] (10^9 Julian years of 365.25 * 86400 s, IAU),
-#: matching ``cgs_client.units.GYR_S``.
-GYR_S: float = 3.155_76e16
 
 #: Solar gravitational radius G M_sun / c^2 [cm] (~1.476625e5 cm).
 SOLAR_GRAVITATIONAL_RADIUS_CM: float = GM_SUN_CGS / (C_CM_S * C_CM_S)

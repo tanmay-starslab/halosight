@@ -31,6 +31,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    AU_CM,
+    KB_ERG_K,
+    KPC_CM,
+    MP_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -62,20 +69,12 @@ __all__ = [
     "werk14_cool_cgm_nh_cm3",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
 
 #: Gravitational constant G in kpc (km/s)^2 Msun^-1 (IAU 2015 / CODATA 2018).
 G_KPC_KMS2_MSUN: float = 4.300_917_270_036_28e-6
 
 #: Conversion factor m_p / (2 k_B) in K / (km/s)^2 (CODATA 2018 / SI 2019).
-MP_OVER_2KB_K_PER_KMS2: float = (1.672_621_923_69e-24 * 1.0e10) / (2.0 * 1.380_649e-16)
+MP_OVER_2KB_K_PER_KMS2: float = (MP_G * 1.0e10) / (2.0 * KB_ERG_K)
 
 #: Default Planck 2018 Hubble constant [km/s/Mpc] (TT,TE,EE+lowE+lensing+BAO).
 DEFAULT_H0_KMS_MPC: float = 67.66

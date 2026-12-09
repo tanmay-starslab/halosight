@@ -43,6 +43,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S as C_CGS,
+    GM_SUN_CGS,
+    G_CGS,
+    MSUN_G,
+)
 
 __all__ = [
     "BERTI09_F1",
@@ -69,17 +75,6 @@ __all__ = [
     "qnm_damping_time_s",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019).
-C_CGS: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Nominal solar mass [g] derived from (GM)_sun^N / G.
-MSUN_G: float = GM_SUN_CGS / G_CGS
 
 #: Solar gravitational time scale G M_sun / c^3 [s] (~4.92549e-6 s).
 SOLAR_GRAV_TIME_S: float = GM_SUN_CGS / (C_CGS**3)

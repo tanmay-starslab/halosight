@@ -53,6 +53,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S as C_CGS,
+    EV_ERG,
+    GYR_S,
+    JULIAN_YEAR_S,
+    KB_ERG_K as K_BOLTZMANN_CGS,
+    KEV_ERG,
+    SIGMA_T_CM2 as SIGMA_THOMSON_CGS,
+)
 
 __all__ = [
     "A_RAD_CGS",
@@ -83,26 +92,14 @@ __all__ = [
     "photoionization_heating_rate_cgs",
 ]
 
-#: Speed of light in vacuum [cm s^-1] (SI 2019 exact).
-C_CGS: float = 2.997_924_58e10
 
 #: Planck constant [erg s] (SI 2019 exact).
 H_PLANCK_CGS: float = 6.626_070_15e-27
 
-#: Boltzmann constant [erg K^-1] (SI 2019 exact).
-K_BOLTZMANN_CGS: float = 1.380_649e-16
-
-#: Electronvolt [erg] (SI 2019 exact).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Kiloelectronvolt [erg] (10^3 eV).
-KEV_ERG: float = 1.0e3 * EV_ERG
 
 #: Electron rest mass [g] (CODATA 2018).
 M_ELECTRON_CGS: float = 9.109_383_7015e-28
 
-#: Thomson scattering cross-section [cm^2] (CODATA 2018).
-SIGMA_THOMSON_CGS: float = 6.652_458_7321e-25
 
 #: Stefan-Boltzmann constant [erg cm^-2 s^-1 K^-4] (derived from exact SI 2019).
 SIGMA_SB_CGS: float = (2.0 * (math.pi**5) * (K_BOLTZMANN_CGS**4)) / (15.0 * (H_PLANCK_CGS**3) * (C_CGS**2))
@@ -115,12 +112,6 @@ RYDBERG_H_EV: float = 13.5984
 
 #: Present-day CMB monopole temperature [K] (Fixsen 2009, ApJ, 707, 916).
 T_CMB0_K: float = 2.72548
-
-#: Exact IAU Julian year [s] (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 365.25 * 86_400.0
-
-#: Gigayear [s] (10^9 Julian years).
-GYR_S: float = 1.0e9 * JULIAN_YEAR_S
 
 
 @dataclass(frozen=True)

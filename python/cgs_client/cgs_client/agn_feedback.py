@@ -28,6 +28,20 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    eddington_luminosity_erg_s as _units_eddington_luminosity_erg_s,
+    AU_CM,
+    C_CM_S,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S,
+    KM_CM,
+    KPC_CM,
+    MP_G,
+    MSUN_G,
+    PC_CM,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "AU_CM",
@@ -59,38 +73,6 @@ __all__ = [
     "xray_cavity_power_erg_s",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Nominal solar mass [g] derived from (GM)_sun^N / G.
-MSUN_G: float = GM_SUN_CGS / G_CGS
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
@@ -179,7 +161,8 @@ def eddington_luminosity_erg_s(m_bh_msun: float) -> float:
         Eddington luminosity in :math:`\\mathrm{erg\\,s^{-1}}`.
     """
     m_bh = _validate_positive(m_bh_msun, "m_bh_msun")
-    return (4.0 * math.pi * GM_SUN_CGS * m_bh * MP_G * C_CM_S) / SIGMA_T_CM2
+    # Pure ionized hydrogen: mu_e = 1 (cgs_client.units holds the one implementation).
+    return _units_eddington_luminosity_erg_s(m_bh, mu_e=1.0)
 
 
 def eddington_accretion_rate_msun_yr(

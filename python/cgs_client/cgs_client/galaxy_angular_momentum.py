@@ -53,6 +53,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Literal
+from .units import (
+    AU_CM,
+    GM_SUN_CGS,
+    KM_CM,
+    KPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -87,21 +94,6 @@ __all__ = [
 #: Supported morphological classes for the Fall / Romanowsky & Fall relation.
 Morphology = Literal["disk", "elliptical"]
 
-#: Nominal solar mass parameter :math:`(GM)_\\odot^{\\rm N}` [:math:`\\mathrm{cm^3\\,s^{-2}}`]
-#: (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as :math:`(648000 / \\pi)\\,\\mathrm{au}` (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (:math:`10^3\\,\\mathrm{pc}`).
-KPC_CM: float = 1.0e3 * PC_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
 
 #: Gravitational constant in astrophysical units
 #: [:math:`\\mathrm{kpc\\,(km\\,s^{-1})^2\\,M_\\odot^{-1}}`], derived directly

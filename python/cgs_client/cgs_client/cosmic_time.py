@@ -29,6 +29,11 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    C_CM_S,
+    GYR_S,
+    JULIAN_YEAR_S,
+)
 
 __all__ = [
     "AU_KM",
@@ -47,8 +52,6 @@ __all__ = [
     "time_between_redshifts_gyr",
 ]
 
-#: Exact speed of light in vacuum [cm/s] (SI definition).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact IAU 2012 astronomical unit [km].
 AU_KM: float = 149_597_870.7
@@ -56,11 +59,6 @@ AU_KM: float = 149_597_870.7
 #: Exact IAU 2015 megaparsec [km] (1e6 * 648000 / pi * AU).
 MPC_KM: float = 1.0e6 * (648_000.0 / math.pi) * AU_KM
 
-#: Exact IAU Julian year [s] (365.25 * 86400).
-JULIAN_YEAR_S: float = 31_557_600.0
-
-#: Gigayear in seconds [s] (1e9 Julian years).
-GYR_S: float = 1.0e9 * JULIAN_YEAR_S
 
 #: Decade in seconds [s] (10 Julian years).
 DECADE_S: float = 10.0 * JULIAN_YEAR_S

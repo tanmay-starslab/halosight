@@ -47,6 +47,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    KPC_CM,
+)
 
 __all__ = [
     "CASSANO13_LOG10_P0_W_HZ",
@@ -73,8 +76,6 @@ __all__ = [
     "relic_mach_from_integrated_index",
 ]
 
-#: Kiloparsec in centimeters [cm kpc^-1] (IAU 2012 exact parsec definition).
-KPC_CM: float = 3.085_677_581_491_367e21
 
 #: Megaparsec in meters [m Mpc^-1] (IAU 2012 exact parsec definition).
 MPC_M: float = 3.085_677_581_491_367e22

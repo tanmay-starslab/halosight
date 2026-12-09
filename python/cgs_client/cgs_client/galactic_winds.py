@@ -23,6 +23,16 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    JULIAN_YEAR_S,
+    KB_ERG_K,
+    KM_CM,
+    KPC_CM,
+    MP_G,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -50,29 +60,6 @@ __all__ = [
     "thompson16_wind_cooling_radius_kpc",
 ]
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
-
-#: Nominal solar mass [g] from (GM)_sun^N = 1.3271244e26 cm^3 s^-2 (IAU 2015 B3) / G (CODATA 2018).
-MSUN_G: float = 1.327_124_4e26 / 6.674_30e-8
 
 #: Default mean molecular weight for fully ionized primordial gas (X=0.76, Y=0.24).
 DEFAULT_MU_IONIZED: float = 0.59

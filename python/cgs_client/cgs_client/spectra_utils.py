@@ -17,10 +17,12 @@ import math
 import numbers
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, overload
+from .units import (
+    C_CM_S as SPEED_OF_LIGHT_CMS,
+)
 
 # Physical constants (CODATA 2018, Gaussian CGS / km s^-1)
 SPEED_OF_LIGHT_KMS: float = 299_792.458  # km s^-1 (exact)
-SPEED_OF_LIGHT_CMS: float = 2.99792458e10  # cm s^-1 (exact)
 ELECTRON_MASS_G: float = 9.1093837015e-28  # g
 ELECTRON_CHARGE_ESU: float = 4.803204712570263e-10  # statC (esu)
 
