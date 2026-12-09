@@ -746,8 +746,8 @@ export class RascasToolkitModal {
     window.addEventListener('keydown', this.onKeyDown);
     this._syncTablistState();
     this._bindRovingTablists();
-    const closeBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="close"]');
-    closeBtn?.focus();
+    // Focus the first control, not Close: focus shows Close's tooltip over the bridge summary.
+    this.backdrop?.querySelector<HTMLElement>('#rascas-preset')?.focus();
     void this.fetchStatus();
     void this.runSimulation();
   }
@@ -853,19 +853,19 @@ export class RascasToolkitModal {
               <input id="rascas-z" type="number" step="0.05" min="0.05" max="10" data-field="redshift" value="3.15" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-nhi">log₁₀(N_HI / cm⁻²) <span data-val="log_nhi_cm2">19.60</span></label>
+              <label for="rascas-nhi">log₁₀(N<sub>HI</sub> / cm⁻²) <span data-val="log_nhi_cm2">19.60</span></label>
               <input id="rascas-nhi" type="number" step="0.1" min="16" max="22" data-field="log_nhi_cm2" value="19.6" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-vexp">Radial v_exp (km/s, &gt;0 outflow) <span data-val="v_exp_kms">160</span></label>
+              <label for="rascas-vexp">Radial v<sub>exp</sub> (km/s, &gt;0 outflow) <span data-val="v_exp_kms">160</span></label>
               <input id="rascas-vexp" type="number" step="10" min="-500" max="500" data-field="v_exp_kms" value="160" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-vturb">Turbulent b_turb (km/s) <span data-val="v_turb_kms">45</span></label>
+              <label for="rascas-vturb">Turbulent b<sub>turb</sub> (km/s) <span data-val="v_turb_kms">45</span></label>
               <input id="rascas-vturb" type="number" step="5" min="5" max="250" data-field="v_turb_kms" value="45" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-tdust">Dust Optical Depth τ_dust <span data-val="tau_dust">0.35</span></label>
+              <label for="rascas-tdust">Dust Optical Depth τ<sub>dust</sub> <span data-val="tau_dust">0.35</span></label>
               <input id="rascas-tdust" type="number" step="0.05" min="0" max="5" data-field="tau_dust" value="0.35" />
             </div>
             <div class="rascas-tk-field">
@@ -873,7 +873,7 @@ export class RascasToolkitModal {
               <input id="rascas-scale" type="number" step="1" min="2" max="80" data-field="halo_scale_kpc" value="18" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-vrot">CGM Rotation v_rot (km/s) <span data-val="v_rot_kms">95</span></label>
+              <label for="rascas-vrot">CGM Rotation v<sub>rot</sub> (km/s) <span data-val="v_rot_kms">95</span></label>
               <input id="rascas-vrot" type="number" step="10" min="0" max="350" data-field="v_rot_kms" value="95" />
             </div>
             <div class="rascas-tk-field">
@@ -1212,11 +1212,14 @@ export class RascasToolkitModal {
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
         const errPayload = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (gen !== this.runRequestGen) return; // a newer run owns the placeholders
         this.clearColdSkeletons();
         this.setError(errPayload.error ?? `Request failed with HTTP ${resp.status}`);
         return;
       }
-      this.result = (await resp.json()) as RascasToolkitResult;
+      const parsed = (await resp.json()) as RascasToolkitResult;
+      if (gen !== this.runRequestGen) return;
+      this.result = parsed;
       this.updateProvenanceBadge();
       this.renderKpis();
       this.renderCodeExports();

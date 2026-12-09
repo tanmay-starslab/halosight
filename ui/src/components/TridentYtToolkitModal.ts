@@ -984,10 +984,19 @@ export class TridentYtToolkitModal {
         body: JSON.stringify(this.req),
         signal: controller.signal,
       });
-      const data = await resp.json();
+      const text = await resp.text();
       if (reqGen !== this.runRequestGen || !this.isOpen()) return;
+      let data: unknown = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        // Non-JSON body (proxy or server error page): reported below without the parser message.
+      }
       if (!resp.ok) {
-        this.errorMsg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+        const e = (data as { error?: unknown } | null)?.error;
+        this.errorMsg = typeof e === 'string' ? e : `HTTP ${resp.status}`;
+      } else if (data === null) {
+        this.errorMsg = 'Server returned an unreadable response';
       } else {
         this.result = data as TridentYtResultPayload;
       }

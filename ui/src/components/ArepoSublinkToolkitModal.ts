@@ -637,7 +637,7 @@ export class ArepoSublinkToolkitModal {
 
         <footer class="arepo-footer">
           <span data-role="engine-status" role="status" aria-live="polite">Analytical Preview | Checking local AREPO and illustris_python bridge...</span>
-          <span data-role="conservation-status">Exact mass and volume conservation verified</span>
+          <span data-role="conservation-status"></span>
         </footer>
       </div>
     `;
@@ -1136,6 +1136,7 @@ export class ArepoSublinkToolkitModal {
       if ((err as Error).name === 'AbortError') return;
       if (this.openFlag && seq === this.reqSeq) {
         this.clearColdSkeletons();
+        this.showRunError((err as Error).message);
         this.opts.onNotify?.('AREPO / SubLink solver error', (err as Error).message);
       }
     } finally {
@@ -1172,6 +1173,21 @@ export class ArepoSublinkToolkitModal {
         includeTitle: true,
       });
     }
+  }
+
+  private showRunError(msg: string): void {
+    if (this.lastResponse) return;
+    const cons = this.el.querySelector<HTMLElement>('[data-role="conservation-status"]');
+    if (cons) cons.textContent = '';
+    const kpiEl = this.el.querySelector<HTMLElement>('[data-role="kpi"]');
+    if (!kpiEl) return;
+    kpiEl.replaceChildren();
+    const d = document.createElement('div');
+    d.setAttribute('role', 'alert');
+    d.dataset.role = 'run-error';
+    d.style.gridColumn = '1 / -1';
+    d.textContent = msg;
+    kpiEl.appendChild(d);
   }
 
   private clearColdSkeletons(): void {
@@ -1224,7 +1240,10 @@ export class ArepoSublinkToolkitModal {
 
     const consEl = this.el.querySelector<HTMLElement>('[data-role="conservation-status"]');
     if (consEl) {
-      consEl.innerHTML = `R<sub>200c</sub> = ${fmtFixed(s.r200_kpc, 1, ' kpc')} | E<sub>kin</sub> = ${fmtSciHtml(s.e_kin_total_erg)} erg | f<sub>gas</sub> = ${fmtPct(s.f_gas_final, 1)}`;
+      // Claim conservation only when this run's own fraction sums check out.
+      const conserved =
+        Math.abs(s.mass_fraction_sum - 1) < 1e-9 && Math.abs(s.volume_fraction_sum - 1) < 1e-9;
+      consEl.innerHTML = `${conserved ? 'Mass and volume fractions sum to 1 (1e-9)<br>' : ''}R<sub>200c</sub> = ${fmtFixed(s.r200_kpc, 1, ' kpc')} | E<sub>kin</sub> = ${fmtSciHtml(s.e_kin_total_erg)} erg | f<sub>gas</sub> = ${fmtPct(s.f_gas_final, 1)}`;
     }
   }
 
