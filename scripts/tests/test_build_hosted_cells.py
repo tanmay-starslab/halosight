@@ -50,6 +50,20 @@ def test_cells_land_in_viz_frame(bhc):
     assert meta["box_size_kpc"] == 800.0
 
 
+def test_stars_black_holes_and_bfield_rotate_with_gas(bhc):
+    center = np.array([41686.4, 29121.3, 6969.3])
+    meta, arrays, r, want_x, want_v = _case(center)
+    xyz, vxyz, bxyz = bhc.VECTOR_KEYS
+    stars = {k: arrays[k].copy() for k in (*xyz, *vxyz)}
+    arrays["_black_holes"] = {k: arrays[k][:3].copy() for k in (*xyz, *vxyz)}
+    arrays |= {b: arrays[v].copy() for b, v in zip(bxyz, vxyz)}
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 246.35, 400.0, stars=stars)
+    for block, n in ((stars, 50), (arrays["_black_holes"], 3)):
+        np.testing.assert_allclose(np.stack([block[k] for k in xyz], axis=1), want_x[:n], atol=1e-3)
+        np.testing.assert_allclose(np.stack([block[k] for k in vxyz], axis=1), want_v[:n], atol=1e-3)
+    np.testing.assert_allclose(np.stack([arrays[k] for k in bxyz], axis=1), want_v, atol=1e-3)
+
+
 def test_centre_mismatch_is_refused(bhc):
     center = np.array([100.0, 200.0, 300.0])
     meta, arrays, r, _, _ = _case(center)

@@ -25,6 +25,7 @@ import numpy as np
 
 BRIDGE = Path(__file__).resolve().parent / "hdf5_mmap_bridge.py"
 CENTER_TOL_KPC = 0.01
+VECTOR_KEYS = (("x_kpc", "y_kpc", "z_kpc"), ("vx_kms", "vy_kms", "vz_kms"), ("bx_ug", "by_ug", "bz_ug"))
 
 
 def load_bridge():
@@ -34,8 +35,10 @@ def load_bridge():
     return mod
 
 
-def to_viz_frame(meta: dict, arrays: dict, rows, center, r200c_kpc: float, half_kpc: float) -> None:
-    """Rotate bridge-frame cells into the viz frame `rows` (in place) and record it.
+def to_viz_frame(
+    meta: dict, arrays: dict, rows, center, r200c_kpc: float, half_kpc: float, stars: dict | None = None
+) -> None:
+    """Rotate bridge-frame cells (and stars, black holes, B field) into the viz frame `rows` in place.
 
     `rvir_kpc` becomes the catalog R200c (default ray length) and `box_size_kpc` the viz pack's L0
     width 2 * half_kpc (`impact_b` is a fraction of half of it), replacing the bridge's estimates."""
@@ -47,10 +50,16 @@ def to_viz_frame(meta: dict, arrays: dict, rows, center, r200c_kpc: float, half_
         raise ValueError(f"bridge centre differs from the viz centre by {off} kpc")
     # Bridge cells are local = B (x_box - c); viz wants R (x_box - c) = R B^T local.
     m = rows @ np.asarray(meta["file_to_local_basis"], dtype=np.float64).T
-    for keys in (("x_kpc", "y_kpc", "z_kpc"), ("vx_kms", "vy_kms", "vz_kms")):
-        v = np.stack([arrays[k].astype(np.float64) for k in keys], axis=1) @ m.T
-        for i, k in enumerate(keys):
-            arrays[k] = np.ascontiguousarray(v[:, i], dtype="<f4")
+    # The bridge rotated gas, B field, stars and black holes alike; all must move together.
+    for block in (arrays, stars, arrays.get("_black_holes")):
+        if block is None:
+            continue
+        for keys in VECTOR_KEYS:
+            if keys[0] not in block:
+                continue
+            v = np.stack([np.asarray(block[k], dtype=np.float64) for k in keys], axis=1) @ m.T
+            for i, k in enumerate(keys):
+                block[k] = np.ascontiguousarray(v[:, i], dtype="<f4")
     meta["file_to_local_basis"] = tuple(tuple(float(x) for x in r) for r in rows)
     meta["rvir_kpc"] = float(r200c_kpc)
     meta["box_size_kpc"] = 2.0 * float(half_kpc)
@@ -65,7 +74,13 @@ def build(cutout: str, manifest: str, out: str) -> dict:
     man = json.loads(Path(manifest).read_text())
     gal = man["galaxy"]
     to_viz_frame(
-        meta, arrays, man["frame"]["rows"], gal["center_kpc"], gal["R200c_kpc"], man["levels"]["L0"]["half_kpc"]
+        meta,
+        arrays,
+        man["frame"]["rows"],
+        gal["center_kpc"],
+        gal["R200c_kpc"],
+        man["levels"]["L0"]["half_kpc"],
+        stars=stars,
     )
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     with open(out, "wb") as f:
