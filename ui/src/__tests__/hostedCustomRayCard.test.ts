@@ -141,7 +141,7 @@ describe('hosted custom ray card states', () => {
     const m = await mount(async () => json({ error: 'x' }, 502));
     await m.submit();
     await m.settle();
-    assert.doesNotMatch(m.q('#pk-msg').textContent ?? '', /[|·•]|\p{Extended_Pictographic}/u);
+    assert.doesNotMatch(m.q('#pk-msg').textContent ?? '', /[|\u00b7\u2022]|\p{Extended_Pictographic}/u);
     m.card.destroy();
   });
 });
