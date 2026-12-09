@@ -553,7 +553,7 @@ pub use ionization::{
     ion_fraction_slice_with_model, ion_fraction_with_model, ion_number_density,
     ion_number_density_with_model, ionization_model_catalog, load_cloudy_grid_table_or_fallback,
     load_external_cloudy_grid_table, log10_ion_fraction, log10_ion_fraction_with_model,
-    oii_oiii_nii_fractions_c23, surface_brightness_from_emissivity, tolman_sb_dimming_factor, AtomicEmissionLine,
+    hii_fraction_c23, oii_oiii_nii_fractions_c23, surface_brightness_from_emissivity, tolman_sb_dimming_factor, AtomicEmissionLine,
     AtomicEmissionLineSpec, CloudyGridProvenance, CloudyIonFractionsResponse, CloudyIonRatio,
     CloudyIonSlice, ExternalCloudyGridTable, IonFractionPoint, IonId, IonSpec, IonizationModel,
     IonizationModelInfo, LineEmissivityEvaluation, ALL_ATOMIC_EMISSION_LINES,
