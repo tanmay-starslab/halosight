@@ -20,7 +20,7 @@ pub const AMU_G: f64 = 1.66053906660e-24;
 /// shared by synthesis, fitting, kinematics and the line finder.
 /// Derived from CODATA 2018 (Tiesinga et al. 2021, Rev. Mod. Phys. 93, 025010): e = 1.602176634e-19 C,
 /// eps0 = 8.8541878128e-12 F/m, m_e = 9.1093837015e-31 kg, c = 299792458 m/s; value 0.01497364151 cm^2 s^-1
-/// (CODATA 2022 differs by 2e-10). The earlier 0.01497358506 was 3.8e-6 too low.
+/// (CODATA 2022 gives 0.01497364148, 2e-9 lower). The earlier 0.01497358506 was 3.8e-6 too low.
 pub const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_641_512;
 
 const WEIDEMAN_N: usize = 40;
