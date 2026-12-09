@@ -138,6 +138,13 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
       input.dispatchEvent(new d.win.Event('input', { bubbles: true }) as unknown as Event);
       const results = d.doc.getElementById('search-results')!;
       assert.equal(results.querySelector('b'), null, 'query text must be escaped, not parsed as markup');
+      // The query is never rendered, so also check doc text like "/api/toolkits/<slug>/run" renders as text, not markup.
+      input.value = 'slug';
+      input.dispatchEvent(new d.win.Event('input', { bubbles: true }) as unknown as Event);
+      assert.equal(results.querySelector('slug'), null, 'snippet text must be escaped, not parsed as markup');
+      assert.ok((results.textContent ?? '').includes('<slug>'), 'escaped snippet shows the literal <slug>');
+      // Residual source check: a raw ' only breaks single-quoted attributes, which the templates do not use, so the DOM cannot show it.
+      assert.ok(readRepoFile('docs-site/docs.js').includes("replace(/'/g, '&#39;')"), 'docs.js escapeHtml must escape single quotes');
       input.value = 'xattr';
       input.dispatchEvent(new d.win.Event('input', { bubbles: true }) as unknown as Event);
       assert.ok(results.querySelector('mark'), 'matched terms are highlighted');
