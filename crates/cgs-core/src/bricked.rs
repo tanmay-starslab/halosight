@@ -43,6 +43,8 @@ const CORE: [&str; 12] = [
 ];
 /// Hard cap on certificate passes (each pass only grows `rho`).
 const MAX_PASSES: u32 = 24;
+/// Cap on the bricks held for one ray (cached and fresh together), bounding assembled memory.
+const MAX_CORRIDOR_BYTES: u64 = 2 << 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrickedMeta {
@@ -368,12 +370,20 @@ impl BrickedPack {
         // f32 ULP at the coordinate scale (IGM boxes reach 1e5 kpc).
         let coord = o.iter().chain(&spec.direction).fold(0.0f64, |m, v| m.max(v.abs())) + len;
         let slack = 1e-3 + 8.0 * (f32::EPSILON as f64) * coord;
+        let held = |got: &BTreeMap<usize, Arc<Vec<u8>>>| -> Result<(), String> {
+            let b: u64 = got.keys().map(|&i| self.span(i).1 - self.span(i).0).sum();
+            if b > MAX_CORRIDOR_BYTES {
+                return Err(format!("sightline corridor holds {b} bytes of bricks, above the {MAX_CORRIDOR_BYTES} cap"));
+            }
+            Ok(())
+        };
         for pass in 1..=MAX_PASSES {
             let need: Vec<usize> = self.corridor(o, dir, len, rho).into_iter().filter(|i| !got.contains_key(i)).collect();
             if !need.is_empty() {
                 for (i, b) in fetch(&need)? {
                     got.insert(i, b);
                 }
+                held(&got)?;
             }
             if got.is_empty() {
                 // The ray is inside the support but no brick is near it yet: widen, never certify
@@ -422,6 +432,7 @@ impl BrickedPack {
             for (i, b) in fetch(&need)? {
                 got.insert(i, b);
             }
+            held(&got)?;
         }
         Err(format!("corridor radius did not converge in {MAX_PASSES} passes (rho {rho:.3} kpc)"))
     }
