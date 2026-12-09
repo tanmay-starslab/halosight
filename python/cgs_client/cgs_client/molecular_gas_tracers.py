@@ -34,6 +34,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Literal
+from .units import (
+    C_CM_S as C_CGS,
+    KB_ERG_K as KB_CGS,
+    KM_CM,
+    MSUN_G,
+    PC_CM,
+)
 
 __all__ = [
     "ALPHA_CO_MW_DEFAULT",
@@ -140,23 +147,10 @@ ALPHA_CO_Z_SLOPE_DEFAULT: float = -1.6
 #: Default helium mass correction factor relative to pure :math:`\\mathrm{H}_2`.
 HELIUM_MASS_FACTOR_DEFAULT: float = 1.36
 
-#: Speed of light :math:`c` (SI 2019 exact) [:math:`\\mathrm{cm\\,s}^{-1}`].
-C_CGS: float = 2.997_924_58e10
 
 #: Planck constant :math:`h` (SI 2019 exact) [:math:`\\mathrm{erg\\,s}`].
 H_PLANCK_CGS: float = 6.626_070_15e-27
 
-#: Boltzmann constant :math:`k_B` (SI 2019 exact) [:math:`\\mathrm{erg\\,K}^{-1}`].
-KB_CGS: float = 1.380_649e-16
-
-#: Centimeters per kilometer.
-KM_CM: float = 1.0e5
-
-#: Centimeters per parsec (IAU 2012 exact AU definition).
-PC_CM: float = 3.085_677_581_491_367_3e18
-
-#: Nominal solar mass :math:`M_\\odot` [g] (IAU 2015 Resolution B3).
-MSUN_G: float = 1.988_409_870_698_051e33
 
 #: Atomic hydrogen mass :math:`m_{\\mathrm{H}}` [g] (CODATA 2018).
 M_HYDROGEN_G: float = 1.673_557_5e-24

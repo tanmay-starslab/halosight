@@ -11,7 +11,7 @@ A lightweight, stdlib-first Python SDK for driving a local or HPC **HaloSight (`
 - **Wave 151–157 Science & Volume Parity:** Explicit H I neutral-fraction model selection (`hi_model="snapshot"` or `"cloudy"`), opt-in literal `biboyd/SALSA` SPICE absorber extraction (`salsa_compat=True`), and `tng50-viz/2` dynamic local-HDF5 volume inspection (`local_viz_manifest`, `local_viz_luts`, `local_viz_emissivity_meta`).
 - **Hosted Option B Custom Raycasting & Probe Refresh:** Trace arbitrary 3D sightlines on Hugging Face Option B (`CGS1`) gas bundles via `hosted_raycast(object_id, p0=..., p1=..., ions=..., prefer_local=...)` with structured `HostedRayCastUnavailableError` handling (or `raise_on_unavailable=False`), and bypass cached status probes via `toolkit_status(slug, refresh=True)` and `backends_status(refresh=True)`.
 - **First-class JupyterLab / IPython Ergonomics:** Embed the interactive HaloSight Workbench directly in notebook cells with `embed_workbench(...)` / `HaloSightWidget` / `client.embed(...)`, and inspect structured API responses as clean, strictly HTML-escaped `_repr_html_()` summary cards (`CgsResponse`) with zero extra dependencies.
-- **105-Module Pure-Python Astrophysics Library:** Zero-dependency, stdlib-only analytical physics, spectroscopy, cosmology, galaxy evolution, ISM/plasma, compact-object, and observational/statistical modules importable directly from `cgs_client.<module>` without needing a running server.
+- **222-Module Pure-Python Astrophysics Library (frozen):** Zero-dependency, stdlib-only analytical physics, spectroscopy, cosmology, galaxy evolution, ISM/plasma, compact-object, and observational/statistical modules importable directly from `cgs_client.<module>` without needing a running server.
 
 ## Quickstart
 
@@ -119,7 +119,9 @@ client.embed(workspace="3d", object_id="cgm-488530", height=720)
 
 ## Pure-Python Astrophysics Library
 
-Alongside the core SDK modules (`cgs_client.client`, `cgs_client.jupyter`, `cgs_client.mcp`, and `cgs_client.tools`), `cgs_client` ships **105 standalone, zero-dependency pure-Python astrophysics modules** that work completely offline (no `cgs-server` instance or third-party packages required).
+Alongside the core SDK modules (`cgs_client.client`, `cgs_client.jupyter`, `cgs_client.mcp`, and `cgs_client.tools`), `cgs_client` ships **222 standalone, zero-dependency pure-Python astrophysics modules** that work completely offline (no `cgs-server` instance or third-party packages required). The tables below list 105 of them.
+
+The module set is frozen: no new standalone astrophysics modules are being added. Fixes to the existing modules are welcome. Physical constants come from one place, `cgs_client.units` (CODATA 2018 / IAU 2015); modules import them rather than defining their own copies, and `tests/test_units.py` fails if a module redefines one. The Eddington luminosity has one implementation, `cgs_client.units.eddington_luminosity_erg_s(mass_msun, mu_e)`; the module-level versions delegate to it (pure hydrogen, `mu_e = 1`, in `agn_feedback` and `agn_broad_line_region`; default `mu_e = 1.17` in `stellar_remnants` and `galaxy_cosmic_xray_binaries_ulx`).
 
 ### CGM, IGM & Absorption Spectroscopy (20 modules)
 

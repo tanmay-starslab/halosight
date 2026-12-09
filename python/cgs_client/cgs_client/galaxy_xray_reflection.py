@@ -104,6 +104,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    SIGMA_T_CM2 as THOMSON_CROSS_SECTION_CM2,
+)
 
 __all__ = [
     "AGN_OBSCURATION_CLASSES",
@@ -129,8 +132,6 @@ __all__ = [
     "thomson_optical_depth",
 ]
 
-#: Thomson electron-scattering cross-section [cm^2] (CODATA 2018).
-THOMSON_CROSS_SECTION_CM2: float = 6.6524587321e-25
 
 #: Electron rest-mass energy m_e c^2 [keV] (CODATA 2018).
 ELECTRON_REST_ENERGY_KEV: float = 510.99895000

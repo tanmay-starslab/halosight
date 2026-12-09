@@ -26,6 +26,12 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    C_CM_S,
+    MPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AB_ZERO_POINT_CGS",
@@ -54,8 +60,6 @@ __all__ = [
     "powerlaw_k_correction_mag",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact Angstrom in centimeters [cm A^-1].
 ANGSTROM_CM: float = 1.0e-8
@@ -72,14 +76,6 @@ AB_ZERO_POINT_JY: float = 3631.0
 #: Standard AB magnitude reference flux density [erg s^-1 cm^-2 Hz^-1].
 AB_ZERO_POINT_CGS: float = AB_ZERO_POINT_JY * JY_TO_CGS
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec [cm] (10^6 pc).
-MPC_CM: float = 1.0e6 * PC_CM
 
 #: Reference distance of 10 pc in centimeters [cm] for absolute magnitudes.
 TEN_PC_CM: float = 10.0 * PC_CM

@@ -33,6 +33,12 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    JULIAN_YEAR_S,
+    KM_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -57,17 +63,6 @@ __all__ = [
     "sonic_mach_number",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S

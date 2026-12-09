@@ -52,6 +52,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+from .units import (
+    eddington_luminosity_erg_s as _units_eddington_luminosity_erg_s,
+    C_CM_S,
+    GM_SUN_CGS,
+    G_CGS,
+    JULIAN_YEAR_S,
+    KM_CM,
+    MP_G,
+    MSUN_G,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "C_CM_S",
@@ -89,29 +100,6 @@ __all__ = [
     "white_dwarf_radius_km",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
-
-#: Nominal solar mass [g] derived from (GM)_sun^N / G.
-MSUN_G: float = GM_SUN_CGS / G_CGS
-
-#: Exact kilometer [cm].
-KM_CM: float = 1.0e5
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
@@ -663,7 +651,7 @@ def eddington_luminosity_erg_s(
     """
     mass = _validate_positive(mass_msun, "mass_msun")
     mu = _validate_positive(mu_e, "mu_e")
-    return (4.0 * math.pi * GM_SUN_CGS * mass * mu * MP_G * C_CM_S) / SIGMA_T_CM2
+    return _units_eddington_luminosity_erg_s(mass, mu_e=mu)
 
 
 def salpeter_time_myr(

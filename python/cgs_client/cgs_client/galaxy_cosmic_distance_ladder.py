@@ -53,6 +53,9 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    JULIAN_YEAR_S,
+)
 
 __all__ = [
     "CCHP_TRGB_MI_ABS_MAG",
@@ -91,8 +94,6 @@ PC_IN_M: float = 3.085_677_581_491_367_3e16
 #: One megaparsec in meters.
 MPC_IN_M: float = 3.085_677_581_491_367_3e22
 
-#: Exact IAU Julian year in seconds (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: One milliarcsecond in radians: pi / (180 * 3600 * 1000).
 MAS_IN_RAD: float = math.pi / 648_000_000.0

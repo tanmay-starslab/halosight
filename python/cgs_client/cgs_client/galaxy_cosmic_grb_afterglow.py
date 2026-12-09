@@ -47,6 +47,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Literal
+from .units import (
+    C_CM_S,
+    MPC_CM,
+    MP_G as M_PROTON_G,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "A_STAR_REF_G_CM",
@@ -81,17 +87,10 @@ __all__ = [
     "synchrotron_peak_flux_mjy",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Proton mass [g] (CODATA 2018).
-M_PROTON_G: float = 1.672_621_923_69e-24
 
 #: Electron mass [g] (CODATA 2018).
 M_ELECTRON_G: float = 9.109_383_701_5e-28
 
-#: Thomson scattering cross-section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
 
 #: Elementary electric charge [statC = esu] (CGS Gaussian, CODATA 2018).
 E_CHARGE_ESU: float = 4.803_204_712_57e-10
@@ -99,8 +98,6 @@ E_CHARGE_ESU: float = 4.803_204_712_57e-10
 #: Seconds per Julian day [s].
 DAY_S: float = 86_400.0
 
-#: Centimeters per megaparsec [cm Mpc^-1] (IAU 2012).
-MPC_CM: float = 3.085_677_581_491_367e24
 
 #: Canonical Wolf-Rayet stellar wind density normalization A_* = 1 [g cm^-1]
 #: corresponding to Mdot = 1e-5 Msun yr^-1 and v_w = 1000 km s^-1 (Chevalier & Li 2000).

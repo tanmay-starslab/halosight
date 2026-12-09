@@ -32,6 +32,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Literal
+from .units import (
+    AU_CM,
+    C_CM_S,
+    EV_ERG,
+    G_CGS,
+    KB_ERG_K,
+    KM_CM as KM_TO_CM,
+    MP_G,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -66,23 +76,10 @@ __all__ = [
 #: Supported particle species for cyclotron/gyrofrequency calculations.
 ParticleSpecies = Literal["electron", "proton"]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
-
-#: Newtonian gravitational constant [cm^3 g^-1 s^-2] (CODATA 2018).
-G_CGS: float = 6.674_30e-8
-
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
 
 #: Electron mass [g] (CODATA 2018).
 ME_G: float = 9.109_383_701_5e-28
 
-#: Exact electronvolt in CGS energy units [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
 
 #: Exact gigaelectronvolt in CGS energy units [erg] (10^9 eV).
 GEV_ERG: float = 1.0e9 * EV_ERG
@@ -94,14 +91,6 @@ E_CHARGE_ESU: float = 1.602_176_634e-19 * C_CM_S * 0.1
 #: Conversion factor from microgauss to gauss [G uG^-1].
 UG_TO_G: float = 1.0e-6
 
-#: Conversion factor from kilometers to centimeters [cm km^-1].
-KM_TO_CM: float = 1.0e5
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
 
 #: Default mean molecular weight per hydrogen nucleus (including He; Crutcher 2012).
 DEFAULT_MU_H: float = 1.4

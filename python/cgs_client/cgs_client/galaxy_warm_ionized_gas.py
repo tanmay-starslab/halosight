@@ -46,6 +46,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any, Literal
+from .units import (
+    AU_CM,
+    C_CM_S,
+    EV_ERG,
+    KPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "ALPHA_B_1E4K_CM3_S",
@@ -90,23 +97,10 @@ __all__ = [
     "volume_filling_factor_dm_em",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_ERG_S: float = 6.626_070_15e-27
 
-#: Exact electronvolt in CGS energy units [erg] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
 
 #: Arcsecond in radians [rad arcsec^-1].
 ARCSEC_RAD: float = math.pi / (180.0 * 3600.0)

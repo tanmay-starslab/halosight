@@ -41,6 +41,13 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    GM_SUN_CGS,
+    JULIAN_YEAR_S,
+    KB_ERG_K,
+    MP_G,
+)
 
 __all__ = [
     "AU_CM",
@@ -62,11 +69,6 @@ __all__ = [
     "water_snow_line_au",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Nominal solar mass parameter (GM)_sun^N [cm^3 s^-2] (IAU 2015 Resolution B3).
-GM_SUN_CGS: float = 1.327_124_4e26
 
 #: Nominal terrestrial mass parameter (GM)_earth^N [cm^3 s^-2] (IAU 2015 Resolution B3).
 GM_EARTH_CGS: float = 3.986_004e20
@@ -74,14 +76,6 @@ GM_EARTH_CGS: float = 3.986_004e20
 #: Earth-to-Sun mass ratio M_earth / M_sun from IAU 2015 nominal GM parameters (~3.00349e-6).
 MEARTH_OVER_MSUN: float = GM_EARTH_CGS / GM_SUN_CGS
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
-
-#: Proton mass [g] (CODATA 2018).
-MP_G: float = 1.672_621_923_69e-24
-
-#: Exact Julian year [s] (365.25 * 86400 s, IAU).
-JULIAN_YEAR_S: float = 31_557_600.0
 
 #: Exact megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S

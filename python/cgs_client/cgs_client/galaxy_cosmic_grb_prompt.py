@@ -45,6 +45,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any, Literal
+from .units import (
+    AU_CM,
+    MPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AMATI02_E_PIVOT_ERG",
@@ -69,14 +74,6 @@ __all__ = [
     "grb_rest_t90_and_class",
 ]
 
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec [cm] (= 10^6 pc).
-MPC_CM: float = 1.0e6 * PC_CM
 
 #: Default Amati (2002, 2006) rest-frame peak energy normalization [keV] at 10^52 erg.
 AMATI02_NORM_KEV: float = 95.0

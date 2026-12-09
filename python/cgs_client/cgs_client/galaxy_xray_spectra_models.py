@@ -46,6 +46,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Sequence
+from .units import (
+    AU_CM,
+    MPC_CM,
+    PC_CM,
+)
 
 __all__ = [
     "AU_CM",
@@ -68,14 +73,6 @@ __all__ = [
     "xray_rest_luminosity_erg_s",
 ]
 
-#: Exact astronomical unit in cm (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec in cm defined as ``(648000 / pi) * AU_CM`` (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Megaparsec in cm (``10^6 pc``).
-MPC_CM: float = 1.0e6 * PC_CM
 
 #: Canonical intrinsic unabsorbed AGN X-ray photon index :math:`\\Gamma = 1.8`
 #: (Brandt & Alexander 2015; Luo et al. 2017).

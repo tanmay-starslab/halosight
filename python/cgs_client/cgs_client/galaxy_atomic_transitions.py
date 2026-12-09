@@ -47,6 +47,9 @@ import math
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Mapping
+from .units import (
+    C_CM_S as SPEED_OF_LIGHT_CM_S,
+)
 
 __all__ = [
     "ANGSTROM_TO_KM",
@@ -73,8 +76,6 @@ ELECTRON_CHARGE_ESU: Final[float] = 4.803_204_712_570_263e-10
 #: Electron rest mass :math:`m_e` in CGS units [g] (CODATA 2018).
 ELECTRON_MASS_G: Final[float] = 9.109_383_701_5e-28
 
-#: Speed of light in vacuum :math:`c` in CGS units [cm s^-1] (exact).
-SPEED_OF_LIGHT_CM_S: Final[float] = 2.997_924_58e10
 
 #: Exact CGS Einstein A prefactor :math:`(8 \\pi^2 e^2 / (m_e c)) \\times 10^{16}`
 #: in [:math:`\\text{\\AA}^2\\,\\mathrm{s}^{-1}`], so that

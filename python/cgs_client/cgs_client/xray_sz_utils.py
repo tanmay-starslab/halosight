@@ -27,6 +27,14 @@ from __future__ import annotations
 import math
 import numbers
 from typing import Any
+from .units import (
+    AU_CM,
+    C_CM_S,
+    KB_ERG_K,
+    KPC_CM,
+    PC_CM,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "AU_CM",
@@ -50,14 +58,10 @@ __all__ = [
     "tolman_sb_dimming",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact speed of light in vacuum [km s^-1] (SI 2019 / CODATA 2018).
 C_KMS: float = 299_792.458
 
-#: Exact Boltzmann constant [erg K^-1] (SI 2019 / CODATA 2018).
-KB_ERG_K: float = 1.380_649e-16
 
 #: Exact Planck constant [erg s] (SI 2019 / CODATA 2018).
 H_PLANCK_ERG_S: float = 6.626_070_15e-27
@@ -68,17 +72,6 @@ M_E_G: float = 9.109_383_701_5e-28
 #: Electron rest-mass energy m_e c^2 [erg] (CODATA 2018).
 M_E_C2_ERG: float = M_E_G * C_CM_S * C_CM_S
 
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_732_1e-25
-
-#: Exact astronomical unit [cm] (IAU 2012 Resolution B2).
-AU_CM: float = 1.495_978_707e13
-
-#: Parsec [cm] defined as (648000 / pi) au (IAU 2015 Resolution B2).
-PC_CM: float = (648_000.0 / math.pi) * AU_CM
-
-#: Kiloparsec [cm] (10^3 pc).
-KPC_CM: float = 1.0e3 * PC_CM
 
 #: Default CMB monopole temperature [K] (Fixsen 2009, ApJ, 707, 916).
 T_CMB_K_DEFAULT: float = 2.7255

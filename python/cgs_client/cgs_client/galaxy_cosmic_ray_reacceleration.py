@@ -56,6 +56,18 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from .units import (
+    C_CM_S,
+    EV_ERG,
+    JULIAN_YEAR_S,
+    KB_ERG_K as K_B_ERG_K,
+    KEV_ERG,
+    KM_CM as KM_S_TO_CM_S,
+    KPC_CM,
+    MP_G as M_P_G,
+    PC_CM,
+    SIGMA_T_CM2,
+)
 
 __all__ = [
     "A_RAD_CGS",
@@ -92,20 +104,10 @@ __all__ = [
     "turbulent_mach_number",
 ]
 
-#: Exact speed of light in vacuum [cm s^-1] (SI 2019 / CODATA 2018).
-C_CM_S: float = 2.997_924_58e10
 
 #: Exact Planck constant in CGS [erg s] (SI 2019 / CODATA 2018).
 H_ERG_S: float = 6.626_070_15e-27
 
-#: Exact Boltzmann constant in CGS [erg K^-1] (SI 2019 / CODATA 2018).
-K_B_ERG_K: float = 1.380_649e-16
-
-#: Exact electronvolt in CGS [erg eV^-1] (SI 2019 / CODATA 2018).
-EV_ERG: float = 1.602_176_634e-12
-
-#: Exact kiloelectronvolt in CGS [erg keV^-1].
-KEV_ERG: float = 1.0e3 * EV_ERG
 
 #: Elementary charge in Gaussian CGS electrostatic units [statC = esu] (SI 2019).
 E_CHARGE_ESU: float = 1.602_176_634e-19 * C_CM_S * 0.1
@@ -113,25 +115,12 @@ E_CHARGE_ESU: float = 1.602_176_634e-19 * C_CM_S * 0.1
 #: Electron rest mass [g] (CODATA 2018).
 M_E_G: float = 9.109_383_7015e-28
 
-#: Proton rest mass [g] (CODATA 2018).
-M_P_G: float = 1.672_621_92369e-24
-
-#: Thomson scattering cross section [cm^2] (CODATA 2018).
-SIGMA_T_CM2: float = 6.652_458_7321e-25
 
 #: Radiation density constant a_rad = 8 pi^5 k_B^4 / (15 c^3 h^3) [erg cm^-3 K^-4].
 A_RAD_CGS: float = (
     8.0 * math.pow(math.pi, 5) * math.pow(K_B_ERG_K, 4)
 ) / (15.0 * math.pow(C_CM_S, 3) * math.pow(H_ERG_S, 3))
 
-#: Parsec in centimeters [cm pc^-1] (IAU 2012 exact AU definition).
-PC_CM: float = 3.085_677_581_491_367_3e18
-
-#: Kiloparsec in centimeters [cm kpc^-1].
-KPC_CM: float = 1.0e3 * PC_CM
-
-#: Velocity conversion from km s^-1 to cm s^-1.
-KM_S_TO_CM_S: float = 1.0e5
 
 #: Conversion factor from microgauss to gauss [G uG^-1].
 UG_TO_G: float = 1.0e-6
@@ -139,8 +128,6 @@ UG_TO_G: float = 1.0e-6
 #: Conversion factor from gigahertz to hertz [Hz GHz^-1].
 GHZ_HZ: float = 1.0e9
 
-#: Exact Julian year [s] (365.25 * 86400 s).
-JULIAN_YEAR_S: float = 365.25 * 86_400.0
 
 #: Megayear [s] (10^6 Julian years).
 MYR_S: float = 1.0e6 * JULIAN_YEAR_S
