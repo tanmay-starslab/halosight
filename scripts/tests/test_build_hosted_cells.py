@@ -69,3 +69,9 @@ def test_centre_mismatch_is_refused(bhc):
     meta, arrays, r, _, _ = _case(center)
     with pytest.raises(ValueError, match="centre"):
         bhc.to_viz_frame(meta, arrays, r.tolist(), (center + 1.0).tolist(), 246.35, 400.0)
+
+
+def test_refuses_mass_rescaled_fire2_subsample(bhc, tmp_path):
+    sub = tmp_path / "fire2_server_gal" / "m12i" / "cutout_slim_R400.hdf5"
+    with pytest.raises(ValueError, match="mass-rescaled FIRE-2 subsample"):
+        bhc.build(str(sub), str(tmp_path / "m.json"), str(tmp_path / "gas.cgs1"))

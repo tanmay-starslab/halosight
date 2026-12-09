@@ -65,9 +65,19 @@ def to_viz_frame(
     meta["box_size_kpc"] = 2.0 * float(half_kpc)
 
 
+# FIRE-2 copies in `fire2_server_gal` and on the HF `tng50-mwm31-cutouts/<fire id>` folders are
+# 6,000,000-cell subsamples with the total mass kept (median cell mass 1.43 x native): not native
+# cells. The hosted bundle must come from the native `fire2/<id>/cutout_slim_R400.hdf5`.
+SUBSAMPLE_CELLS = 6_000_000
+
+
 def build(cutout: str, manifest: str, out: str) -> dict:
+    if "fire2_server_gal" in Path(cutout).resolve().parts:
+        raise ValueError(f"{cutout} is a mass-rescaled FIRE-2 subsample; build from the native fire2/<id>/ cutout")
     br = load_bridge()
     meta, arrays, stars, stats = br.load_parttype0_multifile(cutout)
+    if int(meta["num_cells"]) == SUBSAMPLE_CELLS and "fire" in cutout.lower():
+        raise ValueError(f"{cutout} has exactly {SUBSAMPLE_CELLS} cells: a mass-rescaled FIRE-2 subsample, not native")
     missing = [k for k in (*br.CGS1_ELEMENT_KEYS, "elem_h_frac") if k not in arrays]
     if missing:
         raise ValueError(f"{cutout} lacks GFM_Metals-derived blocks {missing}; refusing a solar-scaled bundle")
