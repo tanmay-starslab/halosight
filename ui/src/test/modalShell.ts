@@ -54,7 +54,7 @@ export async function assertModalShell(c: ModalShellCase): Promise<void> {
       if (c.tooltips) assert.ok(body.querySelector('[data-tooltip]'), `${c.name}: no data-tooltip hints`);
 
       // Owner UI rules, observed on what the user sees: no dot or bullet separators, one tooltip system.
-      assert.doesNotMatch(body.textContent ?? '', /[·•]/, `${c.name}: dot or bullet separator in rendered text`);
+      assert.doesNotMatch(body.textContent ?? '', /[\u00b7\u2022]/, `${c.name}: dot or bullet separator in rendered text`);
       assert.equal(body.querySelectorAll('[title]').length, 0, `${c.name}: native title tooltip`);
 
       // Theme and motion rules the modal ships (happy-dom does not evaluate media queries).
@@ -62,7 +62,7 @@ export async function assertModalShell(c: ModalShellCase): Promise<void> {
       const css = Array.from(document.querySelectorAll('style')).map((s) => s.textContent ?? '').join('\n');
       assert.match(css, /\[data-theme="light"\]/, `${c.name}: no light theme rules`);
       assert.match(css, /prefers-reduced-motion/, `${c.name}: no reduced-motion rule`);
-      assert.doesNotMatch(css, /[·•]/, `${c.name}: dot or bullet in shipped CSS`);
+      assert.doesNotMatch(css, /[\u00b7\u2022]/, `${c.name}: dot or bullet in shipped CSS`);
     },
   );
 }
