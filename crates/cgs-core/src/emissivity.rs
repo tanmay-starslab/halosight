@@ -1542,6 +1542,23 @@ mod tests {
     }
 
     #[test]
+    fn c23_nii_6583_matches_cloudy_emissivity_at_ionized_nodes() {
+        // (z, log n_H, [Z], log T, CLOUDY c23.01 log10(4 pi j) of "N  2 6583.45A"), grid_c23_fg20.hdf5.
+        let nodes = [
+            (0.0, -4.0, 0.2, 4.0, -33.479),
+            (0.0, -3.0, 0.2, 4.5, -30.020),
+            (0.0, -2.0, 0.2, 4.8, -28.283),
+            (1.0, -3.0, -0.6, 4.2, -32.829),
+            (2.0, -1.0, 1.0, 5.0, -26.409),
+        ];
+        for (z, lnh, lzs, lt, cloudy) in nodes {
+            let r = evaluate_all_emissivities_at_z_with_model(lnh, lt, lzs, 1.0, z, crate::ionization::IonizationModel::Cloudy23Fg20);
+            let got = r.lines.iter().find(|l| l.id == "NII_6583").unwrap().log_emissivity;
+            assert!((got - cloudy).abs() < 0.15, "[N II] 6583 at {:?}: {got:.3} vs CLOUDY {cloudy:.3}", (z, lnh, lzs, lt));
+        }
+    }
+
+    #[test]
     fn test_r19_c23_fg20_oii_oiii_ovii_accuracy_and_12_line_schema() {
         use crate::ionization::IonizationModel;
 
