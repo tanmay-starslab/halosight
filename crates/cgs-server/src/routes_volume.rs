@@ -2153,7 +2153,14 @@ pub(crate) async fn local_viz_clipmap_handler(
     let counters = state.counters.clone();
     let source = loaded.source.clone();
 
+    // Same cap as /api/volume: a 256^3 brick build must not be unbounded.
+    let permit = match try_acquire_volume_permit(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let brick = AdaptiveClipmapBrick::build(
             &loaded.snapshot,
             Some(&loaded.index),
@@ -2596,6 +2603,10 @@ mod tests {
             (
                 "/api/volume/multilevel",
                 serde_json::json!({"object_id":"cgm-488530","field":"stars_gri","resolution":16,"encoding":"u8"}),
+            ),
+            (
+                "/api/local-viz/clipmap",
+                serde_json::json!({"demo_voronoi":true,"field":"nH","dim":16,"half_size_kpc":50.0}),
             ),
         ] {
             let resp = app
