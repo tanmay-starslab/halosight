@@ -382,7 +382,7 @@ describe('NotebookConsoleDrawer behavioral tests', () => {
             sdk_path: 'scripts/cgs_live_client.py',
             server_url: 'http://127.0.0.1:8790',
             connect_snippet: 'cgs = CgsClient("http://127.0.0.1:8790")',
-            security_badge: 'Loopback Local Python | Env Secrets Redacted',
+            security_badge: 'Loopback Local Python, Env Secrets Redacted',
           }),
         );
       }

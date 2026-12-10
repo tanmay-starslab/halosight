@@ -339,7 +339,7 @@ export class ProjectBundleModal {
         : '',
     ]
       .filter(Boolean)
-      .join(' | ');
+      .join(', ');
     const nextTags = [...this.draftBundle.tags];
     if (sc && !nextTags.includes(sc)) {
       nextTags.push(sc);
@@ -397,7 +397,7 @@ export class ProjectBundleModal {
             </div>
           </div>
           <div class="pb-header-right">
-            <span class="pb-schema-pill mono">Schema v1.0 | CGS v${escapeHtml(APP_VERSION)}</span>
+            <span class="pb-schema-pill mono">Schema v1.0, CGS v${escapeHtml(APP_VERSION)}</span>
             <button type="button" class="pb-close-btn" data-action="close" aria-label="Close Project Bundler">
               ${iconSvg('close', 14)}
             </button>
@@ -797,7 +797,7 @@ export class ProjectBundleModal {
       { label: 'Active Dataset', val: `${b.dataset.halo_id} (${b.dataset.simulation_code})` },
       { label: '3D Layer', val: formatHumanLabel(b.viewport.layer, LAYER_LABELS) },
       { label: 'Color Palette', val: formatHumanLabel(b.viewport.palette, PALETTE_LABELS) },
-      { label: 'Mode & Theme', val: `${modeLabel} | ${themeLabel}` },
+      { label: 'Mode & Theme', val: `${modeLabel}, ${themeLabel}` },
       { label: 'Sightline & Ions', val: ionsText },
       { label: 'Active Science Lab', val: labText },
     ];
@@ -821,7 +821,7 @@ export class ProjectBundleModal {
 
     if (rep) {
       this.fpHashEl.textContent = rep.computed_fingerprint;
-      this.fpFnvEl.textContent = `FNV-1a 64-bit: ${rep.short_fnv1a} | Status: ${formatHumanLabel(rep.fingerprint_status)}`;
+      this.fpFnvEl.textContent = `FNV-1a 64-bit: ${rep.short_fnv1a}, Status: ${formatHumanLabel(rep.fingerprint_status)}`;
       this.methodsBoxEl.textContent = rep.reproducibility.methods_text;
       this.bibtexBoxEl.textContent = rep.reproducibility.bibtex;
     } else {
@@ -862,7 +862,7 @@ export class ProjectBundleModal {
             `Verified schema v${report.normalized.schema_version} bundle (SHA-256 ${report.computed_fingerprint.slice(0, 12)}, FNV-1a ${report.short_fnv1a}).`,
           );
         } else {
-          this.setStatus('error', `Validation issues: ${report.errors.join(' | ')}`);
+          this.setStatus('error', `Validation issues: ${report.errors.join(', ')}`);
         }
       }
       return { status: 'ok', report };
@@ -1238,7 +1238,7 @@ export class ProjectBundleModal {
           <div class="pb-recent-row" data-recent-idx="${idx}">
             <div class="pb-recent-meta">
               <span class="pb-recent-title">${escapeHtml(rec.bundle.title)}</span>
-              <span class="pb-recent-sub mono">${escapeHtml(rec.bundle.dataset.halo_id)} | ${escapeHtml(formatHumanLabel(rec.bundle.viewport.layer, LAYER_LABELS))} | #${escapeHtml(shortFp)} | ${escapeHtml(savedDate)}</span>
+              <span class="pb-recent-sub mono">${escapeHtml(rec.bundle.dataset.halo_id)}, ${escapeHtml(formatHumanLabel(rec.bundle.viewport.layer, LAYER_LABELS))}, #${escapeHtml(shortFp)}, ${escapeHtml(savedDate)}</span>
             </div>
             <div class="pb-btn-row">
               <button type="button" class="pb-btn pb-btn-sm pb-btn-primary" data-recent-restore="${idx}">Restore</button>

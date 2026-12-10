@@ -1464,9 +1464,9 @@ export class LenstronomyToolkitModal {
           'Analytical Preview (Built-in Rust SIE + Shear + NFW); install the managed dyn env for upstream lenstronomy.';
       }
       const obsSuffix = data.observed_comparison?.astrometric_rms_arcsec != null
-        ? ` | Obs RMS ${data.observed_comparison.astrometric_rms_arcsec.toFixed(3)}"`
+        ? `, Obs RMS ${data.observed_comparison.astrometric_rms_arcsec.toFixed(3)}"`
         : data.observed_comparison?.cutout_rms_residual != null
-          ? ` | Cutout RMS ${data.observed_comparison.cutout_rms_residual.toFixed(3)}`
+          ? `, Cutout RMS ${data.observed_comparison.cutout_rms_residual.toFixed(3)}`
           : '';
       this.statusEl.textContent = `${data.summary.image_configuration} (${data.summary.num_images} images)${obsSuffix}`;
       this.renderKpis(data);
