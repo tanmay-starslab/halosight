@@ -562,13 +562,14 @@ export class MesaToolkitModal {
     if (configChanged) {
       this.syncInputsFromConfig();
     }
-    this.setActiveTab(this.activeTab);
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.hidden = false;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
+    // After the overlay is visible: hidden tabs are skipped, which left no tab selected.
+    this.setActiveTab(this.activeTab);
     this.openState = true;
     document.addEventListener('keydown', this.handleKeyDown);
     const dialog = this.el.querySelector<HTMLElement>('.mesa-modal-card, .modal-card') ?? this.el;
