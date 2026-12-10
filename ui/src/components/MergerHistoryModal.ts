@@ -770,7 +770,7 @@ export class MergerHistoryModal {
 
     const toggleLoaderBtn = this.el.querySelector<HTMLButtonElement>('[data-mh-toggle-loader]');
     toggleLoaderBtn?.addEventListener('click', () => {
-      const nextOpen = this.loaderDrawerEl.hidden;
+      const nextOpen = Boolean(this.loaderDrawerEl.hidden);
       this.loaderDrawerEl.hidden = !nextOpen;
       toggleLoaderBtn.classList.toggle('active', nextOpen);
       toggleLoaderBtn.setAttribute('aria-expanded', String(nextOpen));
