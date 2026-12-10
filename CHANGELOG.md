@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.0] - 2026-12-09
 
-One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-notes.md`.
+One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-notes.md](docs/releases/0.9.0-detailed-notes.md).
 
 ### Added
 - Bricked real cells over HTTP range reads (`cgs-bricked/1`)
@@ -19,7 +19,7 @@ One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-note
 - Real gas cells for hosted custom rays on TNG50-1 subhalo 488530
 - `cgs-cli` 2D/3D hosted CGM sightline grid sweeps and JSON summary export (#2395, #2498)
 - Pure-Python SDK astrophysics library integrity auditor and 6-domain catalog (#2532, #2559)
-- Remote/SSH anti-lag, TTL caching, and transport verification (#2201, #2209, #2217, #2221, #2231, #2236)
+- Remote/SSH anti-lag, TTL status caching, and transport verification (#2201, #2209, #2217, #2221, #2231, #2236)
 - 4-way Hosted Option B parity across MCP and Python SDK workflow examples (#2213, #2220)
 - Core physics hardening and cross-language/catalog/lockfile/route parity auditors (#2219, #2250, #2267, #2287, #2308)
 - Python SDK pure-Python astrophysics modules (`mypy --strict`) (#2237, #2248, #2254, #2262, #2269, #2279, ...)
@@ -32,9 +32,9 @@ One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-note
 - External local-binary execution bridges for RT, Spec/Morph, and Sim codes (#2161, #2163, #2165)
 - 2D Maps full-width canvas, aperture Undo/Redo/Clear, and 14-colormap colorbar studio (#2174, #2176, #2182)
 - Contextual action cursors and non-blocking loading UX (#2178, #2180)
-- CLI cookbook, 35/46 MCP real-upstream parity, and Python SDK parity (#2146, #2153, #2166)
+- CLI cookbook, MCP real-upstream parity for the same 35 of 46 toolkits, and Python SDK parity (#2146, #2153, #2166)
 - Physics & atomic accuracy regression suites (#2142, #2149, #2158, #2159)
-- Direct real `uv`-managed upstream execution across 35/46 toolkits (#2109, #2115, #2118, #2120, #2122, #2127, ...)
+- Direct real `uv`-managed upstream execution for 35 of 46 toolkits; the other 11 stay on the analytical preview (#2109, #2115, #2118, #2120, #2122, #2127, ...)
 - 2D Maps L1–L4 untruncated hosted zoom and expanded `tng50-viz/2` cubes + hosted PV (#2074, #2098)
 - SPICE `salsa_compat` mode, explicit `--hi-model` provenance, and opt-in FG20 self-shielding (#2101, #2104, #2105)
 - Real-tools Wave 3g for Agama, Athena++/PLUTO, halox, RAMSES, and ROCKSTAR (#1792)
@@ -50,7 +50,7 @@ One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-note
 - Shell in the Terminal workbench
 - Install from Settings > Backends
 - Lossless binary responses for `/api/ray/cast`, `/api/spectrum`, `/api/ray/bundle`, `/api/maps/render` and `/api/projections/map` via `Accept
-- **Any 3D Cartesian format yt reads now opens in the 3D view, maps and spectra**, not only RAMSES and Enzo
+- **3D Cartesian formats read through yt (FLASH, Gadget binary, AMReX, Tipsy, ytdata and others) now open in the 3D view, maps and spectra**, not only RAMSES and Enzo; ray parity against yt is tested on offline fixtures for FLASH, AMReX/BoxLib, Cholla, multi-file Gadget binary and ytdata only
 - `GET /api/splats/range?pack=&start=&count=` returns the pack header plus one record slice (at most 1,048,575 records, under the 64 MiB response cap)
 - `ScaleLinePreset::sightline_length_kpc` scale default sightline lengths and the THOR/SALSA validation note `docs/VALIDATION_THOR_SALSA.md` (also in the `/docs` portal)
 - Spectrum-by-spectrum comparison against published SALSA TNG50-1 spectra
@@ -74,17 +74,17 @@ One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-note
 - Release-readiness `title=` scanner and `FitsWorkspace` duplicate declaration fixes (#2187, #2189)
 - Morton (2003) atomic damping audit (#2158)
 - Python SDK WebSocket thread safety and retry/timeout hardening (#2145)
-- FITS, HDF5, CSV, LaTeX, and BibTeX upload/export hardening (#2156, #2170)
-- UI `ErrorBoundary` and Cycle 4 security hardening (#2154, #2155)
+- FITS, HDF5, CSV, JSON, LaTeX, and BibTeX upload validation and export escaping (#2156, #2170)
+- UI `ErrorBoundary` and actionable empty/offline recovery states (#2155)
 - 46/46 honest header provenance pills and 8 external binary env-var probes (#2125, #2131)
-- 201/201 feature-tree audit completion and full CLI/MCP/SDK parity (#2073, #2081, #2083, #2085, #2086, #2089, ...)
+- Feature-tree audit follow-ups and CLI/MCP/Python SDK parity fixes (#2073, #2081, #2083, #2085, #2086, #2089, ...)
 - Cross-platform macOS/Windows CI hardening and `DiskCache` APFS race fix (#2107, #2113)
-- Zero-defect WCAG 2.2 accessibility and responsive phone layout fixes (#2111, #2116)
+- Two 390 px phone fixes: `Pin Ref` button `aria-label` and StatusBar centre-button overlap in 2D Maps (#2111, #2116)
 - SIMBA pressurized-ISM separation, non-finite SPICE cell bridging, periodic full-box detection, and LUT clamp reporting (#2049, #2050, #2102, #2103)
-- CI `yt` ray-parity gating, cross-platform Rust/Tauri checks, dependency pinning, MCP/sdist verification, and supply-chain auditing (#1918)
+- CI `yt` ray-parity gating, cross-platform Rust/Tauri checks, MCP/sdist verification, and pinned CI dependencies (#1918)
 - Arepo/TNG HDF5 importer, zoom `R200c`, `GFM_Metals`, periodic wrapping, and TNG API retry resilience (#1862)
 - Reference docs, `GET /?token=` cookie login, Docker/HPC CORS defaults, and parity tests (#1993)
-- Toolkits & Labs Hub upload-inspect UTF-8 safety, starred sync, and modal lifecycle (#2025)
+- Toolkits & Labs Hub upload-inspect UTF-8 panics, starred sync, and modal lifecycle (#2025)
 - PV slit rendering, IFU spatial units, PA parity, async canvas races, and DS9 round-trip (#1984)
 - Python upstream worker stdout isolation, strict JSON (`allow_nan=False`), and PyPI package probe integrity (#2011)
 - Multi-file HDF5 shard discovery, `.cgs-idx` culling, cross-shard header checks, and bbox streaming (#2022)
@@ -99,21 +99,20 @@ One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-note
 - PyNeb Wave 3d `[O II]`/`[Ar IV]` upstream diagnostics, `PROBE_CACHE` invalidation, preset deserialization, and modal UX/a11y (#1926)
 - 3D scene camera deep-zoom, orthographic export/restore, spherical transitions, keyboard a11y, and session round-trip (#1868)
 - PHOEBE toolkit managed env, upstream execution, LC/RV upload/export, outer Roche lobe, and UI sync (#1762)
-- Zero-friction AI auth, OpenRouter OAuth PKCE, desktop loopback, and `server_env_allowed` parity (#1889)
+- Zero-friction AI auth, OpenRouter OAuth PKCE with desktop loopback callback, and `server_env_allowed` parity (#1889)
 - CGSPACK1 3D/2D packfile wiring, `SB_*`/`NaN` scaling, truncated LOD discovery, and validator/TOC parity (#1904)
 - Cosmology propagation, CGS1 trailer parity, and high-z/degenerate kernel guards (#1893)
 - ScaleRail focus preservation, filter state sync, ScaleLadderModal ARIA tablist, and catalog/unit polish (#1816)
 - `emcee`/`dynesty` real-upstream UI wiring, worker column/model/evidence fixes, and managed `cgm` status probing (#1865)
-- Desktop updater status honesty, async/install concurrency guards, ACL scoping, and release verification (#1861)
+- Desktop updater status honesty, async/install concurrency guards, and release verification (#1861)
 - Emission-line `c23-fg20` physics, `coreClient` ion density routing, LUT extrapolation/f32 underflow, and `SpectraPane`/portal parity (#1860)
 - UI theme & CSS cascade fixes (#1870)
 - MCP server protocol negotiation, HTTP resilience, JSON-RPC validation, schema parity, and packaging (#1798)
 - CGSPACK1 offline LOD packfiles, validation parity, and UI decoding (#1797)
 - Data pipeline schema parity, simulation inspect/open fixes, and cache concurrency (#1769)
-- UI shell lazy-import resilience, cross-frame `postMessage` trust + CSP, and 3D pause/lifecycle cleanup (#1773)
+- UI shell lazy-import resilience and 3D pause/lifecycle cleanup (#1773)
 - Science core COS LSF observed-frame gating, `z=0` UVB warnings, `phase_space` virial scaling/dwarf quenching, and constant/kinematics parity (#1771)
 - Floating window z-order, Escape precedence, dblclick restore, pop-out lifecycle, and BroadcastChannel sync (#1801)
-- `cgs-server` router auth, embed sessions, proxy/CORS trust boundaries, and bounded buffering (#1770)
 - Portal JS consolidation, hosted viewer parity, and `local3d` bridges (#1748)
 - Spectra mobile context bar wrapping & WCAG 2.2 range slider targets (#1742)
 - `/docs` portal mobile layout, off-screen sidebar accessibility, WCAG AA contrast, and target sizes (#1741)
@@ -135,7 +134,6 @@ One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-note
 - Radius crops with no centre
 - SIMBA / full-box HDF5 loads
 - `cgs` CLI output and exit codes
-- Desktop shell security and links (#1568)
 - Athena++ `.athdf` loads in physical units
 - One H I rule and one ionization model across sightlines, maps and volumes (#1517)
 - UVB photon flux for log U (Bayesian absorber lab)
@@ -146,11 +144,18 @@ One line per change. Full unabridged entries: `docs/releases/0.9.0-detailed-note
 - Command palette search and keys (#472)
 - Fe XVII 15.01 atomic data
 - CLOUDY c17.03 / FG11 provenance, model-aware sightline diagnostics, FG11/HM12 separation, and multi-redshift validation (#1802)
-- Slurm execution-policy enforcement, path confinement, fresh `jobs_dir`, `sacct`/`sinfo` parsing, and bounded `.meta.json` I/O (#1979)
+- Slurm fresh `jobs_dir`, `sacct`/`sinfo` parsing, and bounded `.meta.json` I/O (#1979)
 
 ### Security
-- Prevent reachable HTTP/upload panic paths in `cgs-server` FITS/text inspection and snapshot PV-slice (#2013)
-- Managed environment directory permissions (#1587)
+- `cgs-server` router: auth now also covers unmatched `/api/*`, `/ws*` and `/live*` paths (401, no SPA fallback); `/auth/embed` issues expiring, scoped session cookies that are refused on host, filesystem, cluster, exec and admin routes (and, since #2154, on upstream, upload, `mcmc-sim` and `wave3d` routes); `/portals/*` remote fallback needs auth when `CGS_AUTH_TOKEN` is set; `X-Forwarded-Proto` is honoured only from `CGS_TRUSTED_PROXIES`; non-loopback binds no longer allow localhost CORS origins by default; `serve()` refuses a non-loopback bind without `CGS_AUTH_TOKEN` unless `CGS_ALLOW_UNAUTHENTICATED_REMOTE=1`; request timeout, per-peer rate limit and bounded response buffering (#1770, #2154)
+- `GET /?token=` login sets an `HttpOnly; SameSite=Lax` cookie and redirects without the token in the URL; invalid tokens get 401 (#1993)
+- Path confinement: sensitive `$HOME` directories (`~/.ssh`, `~/.aws`, ...) are rejected by confined-path checks; Slurm submit confines flag values, working directory and symlinks and refuses DAG-node approval when the execution policy is off; local-binary bridges (CLOUDY, SKIRT, RASCAS, THOR, Enzo/Grackle, SWIFT, GALFIT) confine uploads and output reads, bound subprocesses and strip host paths from errors; CIGALE INI input can no longer redirect file paths (#1979, #2154, #2163, #2165)
+- Desktop shell: the CSP no longer trusts scripts from any loopback port, the launch token comes from the OS CSPRNG, external links and pop-outs are limited to an allowlist, capabilities are least-privilege and updater commands are restricted to the main window; cross-frame `postMessage` handlers check origin and source and `ui/index.html` gains a baseline CSP and referrer policy (#1568, #1773, #1861)
+- OpenRouter OAuth binds a random `state` value to the sign-in (#1889)
+- Managed environments: `CGS_ENVS_DIR` stays `0700` by default and world-writable roots are refused; group sharing is opt-in via `CGS_ENVS_SHARED=1`, which also refuses group-writable roots; the `uv` bootstrap is pinned and sha256-checked (#1587, #1633)
+- Packaging and CI: startup warning for off-loopback binds without a token, `0600` HPC session URL files, pinned toolchains and lockfiles, CI actions pinned to commit SHAs, Dependabot, and `cargo-deny`, `npm audit` and `pip-audit` jobs (#1552, #1918)
+- `POST /api/hosted/raycast` only downloads bundles under the project's Hugging Face dataset prefix (#2172)
+- Prevent reachable HTTP/upload panic paths (UTF-8 slice and `f64::clamp` panics) in `cgs-server` FITS/text inspection, Labs Hub upload-inspect and snapshot PV-slice (#2013, #2025)
 
 ## [0.8.2] - 2026-12-03
 
