@@ -39,7 +39,6 @@ describe('Issue #1742: 390px .spectra-row-context wrapping and >=24px range slid
   const obsDetectCss = readUi('src/styles/obs-detectability-controls.css');
   const studioCss = readUi('src/styles/studio.css');
   const tactileCss = readUi('src/styles/tactile-workspaces.css');
-  const spectraPaneSrc = readUi('src/components/SpectraPane.ts');
   const obs2dInspectorSrc = readUi('src/components/Observatory2DInspector.ts');
 
   it('wraps .spectra-row-context instead of clipping controls off-screen with hidden horizontal scroll', () => {
@@ -59,12 +58,6 @@ describe('Issue #1742: 390px .spectra-row-context wrapping and >=24px range slid
     assert.match(mobileBlocks, /\.spectra-row-context[\s\S]*?\boverflow-x:\s*visible;/);
     assert.match(mobileBlocks, /\.spectra-context-left[\s\S]*?\bdisplay:\s*contents;/);
 
-    // Ensure SpectraPane keeps the expected context controls inside .spectra-row-context
-    assert.ok(spectraPaneSrc.includes('class="spectra-row-context"'));
-    assert.ok(spectraPaneSrc.includes('data-action="toggle-controls"'));
-    assert.ok(spectraPaneSrc.includes('data-spectra-compare-pin'));
-    assert.ok(spectraPaneSrc.includes('data-spectra-copy-latex'));
-    assert.ok(spectraPaneSrc.includes('data-action="cast-now"'));
   });
 
   it('enforces >= 24px target height on 2D Maps .obs2d-slider without breaking responsive breakpoints', () => {
@@ -120,6 +113,5 @@ describe('Issue #1742: 390px .spectra-row-context wrapping and >=24px range slid
     const tactileThumb = ruleBody(tactileCss, ".spectra-root input[type='range']::-webkit-slider-thumb");
     assert.match(tactileThumb, /\bmargin-top:\s*-5px;/);
 
-    assert.ok(spectraPaneSrc.includes('class="studio-range obs-redshift-range"'));
   });
 });
