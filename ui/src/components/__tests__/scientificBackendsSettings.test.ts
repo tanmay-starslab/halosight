@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { SettingsModal, buildBulkMissingBackendsCommand } from '../SettingsModal';
 import {
   SettingsStore,
   getDefaultSettings,
@@ -80,45 +80,129 @@ describe('Phase A1: Scientific Backends settings state', () => {
   });
 });
 
-describe('Phase A1: SettingsModal Scientific Backends UI invariants', () => {
-  const modalPath = resolve(process.cwd(), 'src/components/SettingsModal.ts');
-  const modalSrc = readFileSync(modalPath, 'utf8');
+describe('Phase A1: SettingsModal Scientific Backends UI (mounted)', () => {
+  const pkg = (id: string, installed: boolean, upstream_exec = true) => ({
+    id,
+    toolkit_id: id,
+    name: id,
+    category: 'sed',
+    kind: 'python',
+    import_name: id,
+    pip_package: id,
+    installed,
+    version: installed ? '1.2.3' : null,
+    mode: 'auto',
+    upstream_exec,
+    install_cmd: `pip install ${id}`,
+    mamba_cmd: `mamba install -c conda-forge ${id}`,
+    upgrade_cmd: `pip install -U ${id}`,
+  });
+  const payload = {
+    ok: true,
+    python_version: '3.12.0',
+    python_executable: '/usr/bin/python3',
+    env_type: 'venv',
+    total_packages: 3,
+    installed_packages: 2,
+    modes: {},
+    packages: [pkg('bagpipes', true), pkg('pyneb', true, false), pkg('galapy', false)],
+  };
 
-  it('includes the Scientific Backends tab, API hooks, status badges, and mode toggles', () => {
-    assert.match(modalSrc, /data-settings-nav="scientific_backends"/);
-    assert.match(modalSrc, /id="cgs-settings-panel-scientific_backends"/);
-    assert.match(modalSrc, /Scientific Backends/);
-    assert.match(modalSrc, /\/api\/backends\/status/);
-    assert.match(modalSrc, /\/api\/backends\/mode/);
-    assert.match(modalSrc, /Native Upstream/);
-    assert.match(modalSrc, /Built-in Preview/);
-    assert.match(modalSrc, /Real Upstream/);
-    assert.match(modalSrc, /Fast Preview/);
-    assert.match(modalSrc, /data-backends-cmd-flavor="pip"/);
-    assert.match(modalSrc, /data-backends-cmd-flavor="mamba"/);
-    assert.match(modalSrc, /data-backends-cmd-flavor="upgrade"/);
+  async function withBackends<T>(fn: (el: HTMLElement, calls: Array<{ url: string; body: string }>, modal: SettingsModal) => Promise<T>): Promise<T> {
+    const prev = globalThis.fetch;
+    try {
+      return await withDom(async () => {
+        const calls: Array<{ url: string; body: string }> = [];
+        globalThis.fetch = (async (u: RequestInfo | URL, init?: RequestInit) => {
+          calls.push({ url: String(u), body: String(init?.body ?? '') });
+          return new Response(JSON.stringify(String(u).includes('/api/backends/status') ? payload : { ok: true, groups: [], ops: [] }), { status: 200 });
+        }) as typeof fetch;
+        const modal = new SettingsModal();
+        document.body.appendChild(modal.el);
+        modal.open('scientific_backends');
+        await new Promise((r) => setTimeout(r, 60));
+        try {
+          return await fn(modal.el, calls, modal);
+        } finally {
+          modal.close({ silent: true });
+        }
+      });
+    } finally {
+      globalThis.fetch = prev;
+    }
+  }
+
+  it('renders the Scientific Backends tab, panel, status badges and mode toggles from /api/backends/status', async () => {
+    await withBackends(async (el, calls) => {
+      const nav = el.querySelector<HTMLElement>('[data-settings-nav="scientific_backends"]');
+      assert.ok(nav, 'Scientific Backends nav entry');
+      assert.match(nav.textContent ?? '', /Scientific Backends/);
+      const panel = el.querySelector<HTMLElement>('#cgs-settings-panel-scientific_backends');
+      assert.ok(panel, 'Scientific Backends panel');
+      assert.equal(panel.hidden, false, 'panel visible when its tab is open');
+      assert.ok(calls.some((c) => c.url.includes('/api/backends/status')), 'status probe requested');
+
+      const text = panel.textContent ?? '';
+      assert.match(text, /Native Upstream/, 'installed package badge');
+      assert.match(text, /Built-in Preview/, 'missing package badge');
+      assert.match(text, /Real Upstream/);
+      assert.match(text, /Fast Preview/);
+      const rows = panel.querySelectorAll('[data-backend-row]');
+      assert.equal(rows.length, 3);
+      for (const flavor of ['pip', 'mamba', 'upgrade']) {
+        assert.ok(panel.querySelector(`[data-backends-cmd-flavor="${flavor}"]`), `${flavor} command flavour`);
+      }
+      assert.equal(panel.querySelectorAll('[data-backend-mode-btn]').length, 9, 'three mode toggles per package');
+    });
   });
 
-  it('enforces single unified data-tooltip (no raw title=), zero middle dots, and zero dual tooltip attributes', () => {
-    const startIdx = modalSrc.indexOf('id="cgs-settings-panel-scientific_backends"');
-    const endIdx = modalSrc.indexOf('<!-- 6. AI & Agent Providers -->');
-    assert.ok(startIdx > 0 && endIdx > startIdx, 'Scientific Backends pane bounds not found');
-    const paneHtml = modalSrc.slice(startIdx, endIdx);
-
-    assert.equal(/\stitle=/.test(paneHtml), false, 'Must not use raw title= attributes');
-    assert.equal(paneHtml.includes('\u00b7'), false, 'Must not contain middle dots');
-    assert.equal(paneHtml.includes('\u2022'), false, 'Must not contain bullet characters');
-
-    const renderStart = modalSrc.indexOf('private renderBackendsList()');
-    const renderBlock = modalSrc.slice(renderStart, renderStart + 4500);
-    assert.equal(/\stitle=/.test(renderBlock), false, 'renderBackendsList must not use raw title=');
-    assert.equal(renderBlock.includes('\u00b7'), false, 'renderBackendsList must not contain middle dots');
-    assert.equal(renderBlock.includes('\u2022'), false, 'renderBackendsList must not contain bullets');
+  it('enforces single data-tooltip (no title=), no dots or bullets, no dual tooltip attributes in the pane and list', async () => {
+    await withBackends(async (el) => {
+      const panel = el.querySelector<HTMLElement>('#cgs-settings-panel-scientific_backends')!;
+      assert.equal(panel.querySelectorAll('[title]').length, 0, 'no raw title attributes');
+      assert.equal(/[·•]/.test(panel.textContent ?? ''), false, 'no middle dots or bullets');
+      assert.equal(panel.querySelectorAll('[data-tip]').length, 0, 'no legacy data-tip');
+      for (const b of panel.querySelectorAll<HTMLElement>('[data-backend-mode-btn], [data-backends-cmd-flavor]')) {
+        assert.ok(b.dataset.tooltip, `${b.textContent?.trim()} has a data-tooltip`);
+      }
+    });
   });
 
-  it('resets server backend modes via POST { reset: true } and preserves catalog bulk commands', () => {
-    assert.match(modalSrc, /this\.resetBackendModes\(\)/);
-    assert.match(modalSrc, /JSON\.stringify\(\{ reset: true \}\)/);
-    assert.match(modalSrc, /buildBulkMissingBackendsCommand/);
+  it('mode toggle posts the mode; the command flavour switch changes the shown commands; reset posts { reset: true }', async () => {
+    await withBackends(async (el, calls) => {
+      const panel = el.querySelector<HTMLElement>('#cgs-settings-panel-scientific_backends')!;
+      panel.querySelector<HTMLElement>('[data-backend-id="bagpipes"][data-backend-mode="preview"]')!.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const post = calls.find((c) => c.url.includes('/api/backends/mode'));
+      assert.ok(post, 'mode change sent to /api/backends/mode');
+      assert.ok(post.body.includes('"mode":"preview"') && post.body.includes('bagpipes'));
+      assert.equal(
+        panel.querySelector('[data-backend-id="bagpipes"][data-backend-mode="preview"]')!.getAttribute('aria-pressed'),
+        'true',
+      );
+
+      panel.querySelector<HTMLElement>('[data-backends-cmd-flavor="mamba"]')!.click();
+      assert.equal(panel.querySelector('[data-backends-cmd-flavor="mamba"]')!.getAttribute('aria-pressed'), 'true');
+      assert.equal(panel.querySelector('[data-backends-cmd-flavor="pip"]')!.getAttribute('aria-pressed'), 'false');
+
+      // Two clicks on the settings Reset button (arm, confirm) restore defaults and reset server modes.
+      const resetBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) => /reset/i.test(b.textContent ?? '') && b.closest('.settings-card'));
+      assert.ok(resetBtn, 'a Reset control exists');
+      calls.length = 0;
+      resetBtn.click();
+      resetBtn.click();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.ok(
+        calls.some((c) => c.url.includes('/api/backends/mode') && c.body.includes('"reset":true')),
+        'reset posts { reset: true }',
+      );
+      assert.equal(
+        panel.querySelector('[data-backend-id="bagpipes"][data-backend-mode="auto"]')!.getAttribute('aria-pressed'),
+        'true',
+        'modes back to auto after reset',
+      );
+    });
+    // Bulk missing-backend command is built by a pure helper.
+    assert.equal(typeof buildBulkMissingBackendsCommand, 'function');
   });
 });
