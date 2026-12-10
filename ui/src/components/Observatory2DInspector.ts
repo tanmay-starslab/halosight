@@ -2239,12 +2239,12 @@ export class Observatory2DInspector {
     bar.innerHTML = `
       <div class="obs2d-group" data-obs2d-main>
         <div class="obs2d-seg" role="group" aria-label="2D region drawing tool">
-          <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" data-cursor="pointer" aria-pressed="true">Cursor</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="circle" data-cursor="pointer" aria-pressed="false">Circle</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="annulus" data-cursor="pointer" aria-pressed="false">Annulus</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="box" data-cursor="pointer" aria-pressed="false">Box</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="polygon" data-cursor="pointer" aria-pressed="false">Polygon</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="slit" data-cursor="pointer" aria-pressed="false">${slitLabel}</button>
+          <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" data-cursor="pointer" data-tip-title="Cursor" data-tip="Inspect pixels and pick regions without drawing." aria-pressed="true">Cursor</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="circle" data-cursor="pointer" data-tip-title="Circle Region" data-tip="Drag to draw a circular aperture." aria-pressed="false">Circle</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="annulus" data-cursor="pointer" data-tip-title="Annulus Region" data-tip="Drag to draw an annular aperture." aria-pressed="false">Annulus</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="box" data-cursor="pointer" data-tip-title="Box Region" data-tip="Drag to draw a rectangular aperture." aria-pressed="false">Box</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="polygon" data-cursor="pointer" data-tip-title="Polygon Region" data-tip="Click to add vertices, double-click to close the aperture." aria-pressed="false">Polygon</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="slit" data-cursor="pointer" data-tip-title="${slitLabel}" data-tip="Drag a slit for a position-velocity cut." aria-pressed="false">${slitLabel}</button>
         </div>
 
         <button type="button" class="obs2d-chip-btn" data-obs2d-undo data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Undo Aperture" data-tip="Undo the last aperture or region edit." data-tip-shortcut="Mod+Z">Undo</button>
