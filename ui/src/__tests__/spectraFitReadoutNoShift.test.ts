@@ -39,8 +39,12 @@ describe('Spectra fit readout reserves its row height', () => {
       try {
         store.updateSpectraControls({ showFitComponents: true });
         pane.loadImportedSpectrumTable({ filename: 'x.csv', rowCount: 41 } as never, mockSpectrum());
-        await new Promise((r) => setTimeout(r, 600)); // inspector styles load asynchronously
-        const row = pane.el.querySelector<HTMLElement>('[data-slot="fit-readout"]');
+        // The inspector renders asynchronously: poll for the row rather than sleeping a fixed time.
+        let row: HTMLElement | null = null;
+        for (let i = 0; i < 100 && !row; i++) {
+          row = pane.el.querySelector<HTMLElement>('[data-slot="fit-readout"]');
+          if (!row) await new Promise((r) => setTimeout(r, 50));
+        }
         assert.ok(row, 'fit-readout row not found');
         assert.equal(row.style.minHeight, '28px');
       } finally {
