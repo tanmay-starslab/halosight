@@ -9,11 +9,10 @@
 //! - **Globus Data Access Helper**: Safe, copy-ready Globus CLI transfer plans with strict
 //!   input sanitization rejecting shell metacharacters, flag injection, and path traversal,
 //!   plus local HDF5/RAMSES snapshot directory auto-detection.
-//! - **Mass-Varied Zoom-in -> Full-Box Scaling Relation Reconstructor (`arXiv:2612.02576`)**:
-//!   Analytical + importance-weighted full-box scaling relation reconstruction
-//!   (`M_* - M_halo`, `Z_gas - M_*`, `f_gas - M_halo`, `M_HI - M_*`) with explicit
-//!   decomposition into **aleatoric uncertainty** (intrinsic halo-to-halo scatter) and
-//!   **epistemic uncertainty** (finite-suite / emulator variance).
+//! - **Mass-Varied Zoom-in -> Full-Box Scaling Relation (illustrative only)**: hand-written
+//!   analytic curves with importance reweighting (`M_* - M_halo`, `Z_gas - M_*`,
+//!   `f_gas - M_halo`, `M_HI - M_*`). They are NOT the `arXiv:2612.02576` normalizing-flow
+//!   emulator, and no uncertainty is reported (`uncertainty_status = "not_provided"`).
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1141,8 +1140,8 @@ pub struct DreamsScalingParamsResolved {
     pub log10_x_max: f64,
 }
 
-/// Single mass bin of a reconstructed full-box scaling relation with explicit aleatoric
-/// and epistemic uncertainty decomposition (`arXiv:2612.02576`).
+/// Single mass bin of a reconstructed full-box scaling relation
+/// (illustrative analytic toy; no uncertainty reported).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamsScalingPoint {
     pub log10_x: f64,
@@ -1154,28 +1153,11 @@ pub struct DreamsScalingPoint {
     pub importance_weight: f64,
     /// Effective zoom-in halo count $N_{\mathrm{eff}}$ contributing to this bin.
     pub effective_n_zoom: f64,
-    /// Aleatoric uncertainty (intrinsic halo-to-halo physical scatter, 1-sigma).
-    pub sigma_aleatoric: f64,
-    /// Epistemic uncertainty (finite-suite & emulator variance, 1-sigma).
-    pub sigma_epistemic: f64,
-    /// Total quadrature uncertainty $\sqrt{\sigma_{\mathrm{aleatoric}}^2 + \sigma_{\mathrm{epistemic}}^2}$.
-    pub sigma_total: f64,
-    pub aleatoric_lo_68: f64,
-    pub aleatoric_hi_68: f64,
-    pub total_lo_68: f64,
-    pub total_hi_68: f64,
-    pub total_lo_95: f64,
-    pub total_hi_95: f64,
 }
 
 /// Summary diagnostics for the reconstructed scaling relation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamsScalingSummary {
-    pub mean_sigma_aleatoric: f64,
-    pub mean_sigma_epistemic: f64,
-    pub mean_sigma_total: f64,
-    /// Maximum epistemic variance fraction $\max_i (\sigma_{\mathrm{epistemic},i}^2 / \sigma_{\mathrm{total},i}^2)$.
-    pub max_epistemic_variance_fraction: f64,
     pub total_effective_halos: f64,
     /// Maximum absolute shift $|y_{\mathrm{median}} - y_{\mathrm{zoom\_unweighted}}|$ from importance reweighting.
     pub max_reweighting_shift: f64,
@@ -1194,6 +1176,11 @@ pub struct DreamsScalingReconstructResult {
     pub params: DreamsScalingParamsResolved,
     pub points: Vec<DreamsScalingPoint>,
     pub summary: DreamsScalingSummary,
+    /// Always `"illustrative_analytic_toy"`: the curves are NOT the arXiv:2612.02576 normalizing-flow emulator.
+    pub model_kind: String,
+    /// Always `"not_provided"`: no sourced aleatoric or epistemic uncertainty exists for this curve.
+    pub uncertainty_status: String,
+    pub uncertainty_note: String,
 }
 
 /// Half-mode halo mass $\log_{10}(M_{\mathrm{hm}} / M_\odot)$ for thermal-relic WDM
@@ -1275,7 +1262,7 @@ fn approx_log10_mhalo_from_mstar(log10_mstar: f64) -> f64 {
 
 /// Reconstruct a full-box galaxy scaling relation from the DREAMS Mass-Varied Zoom-in Suite
 /// (`arXiv:2612.02576`), returning importance-weighted full-box medians, unweighted zoom-in
-/// medians, and explicit aleatoric + epistemic uncertainty bands.
+/// medians and unweighted zoom-in medians; no uncertainty is reported.
 pub fn reconstruct_dreams_scaling_relation(
     req: &DreamsScalingReconstructRequest,
 ) -> DreamsScalingReconstructResult {
@@ -1334,19 +1321,6 @@ pub fn reconstruct_dreams_scaling_relation(
         None
     };
 
-    // Distance in astrophysical + DM parameter space from the fiducial training center
-    // drives emulator epistemic variance (arXiv:2612.02576).
-    let param_dist_sq =
-        (log_sn1 / 0.6).powi(2) + (log_sn2 / 0.3).powi(2) + (log_agn1 / 0.6).powi(2)
-            + match dm_model {
-                DreamsDmModel::Cdm => 0.0,
-                DreamsDmModel::Wdm => ((3.0 / m_wdm_kev).log10().abs() * 0.9).powi(2) + 0.06,
-                DreamsDmModel::HPeakKPeak => 0.14,
-                DreamsDmModel::Ethos => 0.18,
-                DreamsDmModel::AtomicDm => 0.22,
-            }
-            + (0.12 * z).powi(2);
-
     // First pass: compute raw HMF importance weights across bins so we can normalize them cleanly.
     let mut xs = Vec::with_capacity(n_bins);
     let mut raw_weights = Vec::with_capacity(n_bins);
@@ -1376,10 +1350,6 @@ pub fn reconstruct_dreams_scaling_relation(
     let pdf_sum = zoom_pdfs.iter().sum::<f64>().max(1e-12);
 
     let mut points = Vec::with_capacity(n_bins);
-    let mut sum_alea = 0.0;
-    let mut sum_epis = 0.0;
-    let mut sum_tot = 0.0;
-    let mut max_epis_frac = 0.0_f64;
     let mut total_neff = 0.0;
     let mut max_shift = 0.0_f64;
 
@@ -1397,7 +1367,7 @@ pub fn reconstruct_dreams_scaling_relation(
 
         // Compute reconstructed full-box median, intrinsic aleatoric scatter, and the
         // Eddington/sampling-bias shift relative to unweighted zoom-ins.
-        let (y_median, sigma_aleatoric, reweight_bias) = match relation {
+        let (y_median, reweight_bias) = match relation {
             DreamsScalingRelation::MstarMhalo => {
                 // Moster+13 / Behroozi+19 double power-law SMHM
                 let log10_m1 = 11.92 + 0.14 * z + 0.18 * log_sn2 - 0.12 * log_agn1;
@@ -1410,10 +1380,9 @@ pub fn reconstruct_dreams_scaling_relation(
                 let dm_dex = 0.28 * dm_transfer.log10();
                 let y = log10_m_halo + eff.max(1e-6).log10() + dm_dex;
                 // Intrinsic halo-to-halo scatter grows toward dwarf masses
-                let sig_a = (0.16 + 0.09 * ((11.5 - log10_m_halo).max(0.0) / 2.0)).clamp(0.12, 0.42);
                 // HMF importance reweighting corrects Eddington bias across the steep HMF
                 let shift = -0.055 * (norm_w.ln()).tanh();
-                (y, sig_a, shift)
+                (y, shift)
             }
             DreamsScalingRelation::ZgasMstar => {
                 // Tremonti+04 / Torrey+19 gas-phase mass-metallicity relation: 12 + log10(O/H)
@@ -1424,9 +1393,8 @@ pub fn reconstruct_dreams_scaling_relation(
                 let dm_shift = 0.07 * dm_transfer.log10();
                 let y = (z_asym - (1.0 + ratio.powf(gamma_z)).log10() / 1.35 + dm_shift)
                     .clamp(7.1, 9.35);
-                let sig_a = (0.10 + 0.05 * ((9.5 - log10_x).max(0.0) / 2.0)).clamp(0.08, 0.24);
                 let shift = 0.025 * (norm_w.ln()).tanh();
-                (y, sig_a, shift)
+                (y, shift)
             }
             DreamsScalingRelation::FgasMhalo => {
                 // Halo gas retention log10(f_gas / f_b,cosmic)
@@ -1439,9 +1407,8 @@ pub fn reconstruct_dreams_scaling_relation(
                     + 0.06 * (log10_m_halo - 12.0).clamp(-1.0, 1.5);
                 let dm_shift = 0.18 * dm_transfer.log10();
                 let y = (base_retention + sn_expulsion + agn_expulsion + dm_shift).clamp(-2.2, 0.05);
-                let sig_a = (0.14 + 0.07 * ((11.8 - log10_m_halo).abs() / 2.0)).clamp(0.11, 0.32);
                 let shift = -0.040 * (norm_w.ln()).tanh();
-                (y, sig_a, shift)
+                (y, shift)
             }
             DreamsScalingRelation::MhiMstar => {
                 // Neutral hydrogen scaling relation log10(M_HI / M_sun) vs log10(M_* / M_sun)
@@ -1456,9 +1423,8 @@ pub fn reconstruct_dreams_scaling_relation(
                 let feedback_shift = -0.18 * log_sn1 - 0.14 * log_sn2 - 0.24 * log_agn1 * (dx.max(0.0) / 1.5).min(1.0);
                 let dm_shift = 0.22 * dm_transfer.log10();
                 let y = (smooth_broken + feedback_shift + dm_shift).clamp(5.5, 11.2);
-                let sig_a = (0.24 + 0.08 * ((log10_x - 10.2).max(0.0) / 1.5)).clamp(0.18, 0.45);
                 let shift = -0.045 * (norm_w.ln()).tanh();
-                (y, sig_a, shift)
+                (y, shift)
             }
         };
 
@@ -1471,22 +1437,8 @@ pub fn reconstruct_dreams_scaling_relation(
         let weight_penalty = 1.0 + 0.35 * (norm_w.ln()).powi(2);
         let effective_n_zoom = (n_bin_raw / weight_penalty).max(1.0);
 
-        // Epistemic uncertainty:
-        // (1) Finite-suite Monte Carlo / importance-sampling variance: sigma_aleatoric / sqrt(N_eff)
-        // (2) Emulator interpolation variance across (A_SN1, A_SN2, A_AGN1, DM) scaled by 1/sqrt(N_zoom/1024)
-        let suite_scale = (1024.0 / n_zoom_halos as f64).sqrt();
-        let sigma_sample = sigma_aleatoric / effective_n_zoom.sqrt();
-        let sigma_emulator = (0.018 + 0.042 * param_dist_sq.sqrt()) * suite_scale;
-        let sigma_epistemic = (sigma_sample.powi(2) + sigma_emulator.powi(2)).sqrt();
-        let sigma_total = (sigma_aleatoric.powi(2) + sigma_epistemic.powi(2)).sqrt();
-
-        let epis_frac = (sigma_epistemic * sigma_epistemic) / (sigma_total * sigma_total).max(1e-18);
-        max_epis_frac = max_epis_frac.max(epis_frac);
         max_shift = max_shift.max(reweight_bias.abs());
 
-        sum_alea += sigma_aleatoric;
-        sum_epis += sigma_epistemic;
-        sum_tot += sigma_total;
         total_neff += effective_n_zoom;
 
         points.push(DreamsScalingPoint {
@@ -1495,24 +1447,10 @@ pub fn reconstruct_dreams_scaling_relation(
             y_zoom_unweighted,
             importance_weight: norm_w,
             effective_n_zoom,
-            sigma_aleatoric,
-            sigma_epistemic,
-            sigma_total,
-            aleatoric_lo_68: y_median - sigma_aleatoric,
-            aleatoric_hi_68: y_median + sigma_aleatoric,
-            total_lo_68: y_median - sigma_total,
-            total_hi_68: y_median + sigma_total,
-            total_lo_95: y_median - 1.96 * sigma_total,
-            total_hi_95: y_median + 1.96 * sigma_total,
         });
     }
 
-    let inv_n = 1.0 / n_bins as f64;
     let summary = DreamsScalingSummary {
-        mean_sigma_aleatoric: sum_alea * inv_n,
-        mean_sigma_epistemic: sum_epis * inv_n,
-        mean_sigma_total: sum_tot * inv_n,
-        max_epistemic_variance_fraction: max_epis_frac,
         total_effective_halos: total_neff,
         max_reweighting_shift: max_shift,
     };
@@ -1540,6 +1478,9 @@ pub fn reconstruct_dreams_scaling_relation(
         },
         points,
         summary,
+        model_kind: "illustrative_analytic_toy".to_string(),
+        uncertainty_status: "not_provided".to_string(),
+        uncertainty_note: "Curves are hand-written analytic forms, not the arXiv:2612.02576 normalizing-flow emulator; no sourced aleatoric or epistemic uncertainty is available, so none is reported.".to_string(),
     }
 }
 
@@ -1707,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scaling_reconstruct_all_relations_and_uncertainty_decomposition() {
+    fn test_scaling_reconstruct_all_relations_report_no_invented_uncertainty() {
         for rel in DreamsScalingRelation::all() {
             let res = reconstruct_dreams_scaling_relation(&DreamsScalingReconstructRequest {
                 relation: rel,
@@ -1719,37 +1660,10 @@ mod tests {
             assert_eq!(res.points.len(), 20);
             for pt in &res.points {
                 assert!(pt.y_median.is_finite());
-                assert!(pt.sigma_aleatoric > 0.0);
-                assert!(pt.sigma_epistemic > 0.0);
-                let quad = (pt.sigma_aleatoric.powi(2) + pt.sigma_epistemic.powi(2)).sqrt();
-                assert!((pt.sigma_total - quad).abs() < 1e-12);
-                assert!(pt.total_hi_68 >= pt.aleatoric_hi_68);
-                assert!(pt.total_lo_68 <= pt.aleatoric_lo_68);
-                assert!(pt.total_hi_95 > pt.total_hi_68);
             }
+            assert_eq!(res.uncertainty_status, "not_provided");
+            assert_eq!(res.model_kind, "illustrative_analytic_toy");
         }
-    }
-
-    #[test]
-    fn test_epistemic_decreases_with_more_zooms_while_aleatoric_is_invariant() {
-        let small = reconstruct_dreams_scaling_relation(&DreamsScalingReconstructRequest {
-            relation: DreamsScalingRelation::MstarMhalo,
-            n_zoom_halos: 128,
-            ..Default::default()
-        });
-        let large = reconstruct_dreams_scaling_relation(&DreamsScalingReconstructRequest {
-            relation: DreamsScalingRelation::MstarMhalo,
-            n_zoom_halos: 4096,
-            ..Default::default()
-        });
-        assert!(
-            (small.summary.mean_sigma_aleatoric - large.summary.mean_sigma_aleatoric).abs() < 1e-12,
-            "Intrinsic aleatoric scatter should be invariant to zoom suite size"
-        );
-        assert!(
-            large.summary.mean_sigma_epistemic < small.summary.mean_sigma_epistemic,
-            "Epistemic uncertainty must decrease as N_zoom increases"
-        );
     }
 
     #[test]

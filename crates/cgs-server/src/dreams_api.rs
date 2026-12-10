@@ -6,7 +6,7 @@
 //!   shell metacharacters, flag injection, and path traversal) and returns a safe Globus CLI
 //!   transfer plan.
 //! - `POST /api/dreams/scaling-reconstruct`: Runs the Mass-Varied zoom-in -> full-box scaling
-//!   relation reconstruction with explicit aleatoric & epistemic uncertainty bands.
+//!   relation reconstruction (illustrative analytic curves; uncertainty is reported as not provided).
 
 use axum::{
     http::StatusCode,
@@ -425,8 +425,8 @@ mod tests {
             assert_json_all_finite(&json, rel);
             assert_eq!(json["relation_id"], rel);
             assert_eq!(json["points"].as_array().unwrap().len(), 16);
-            assert!(json["summary"]["mean_sigma_aleatoric"].as_f64().unwrap() > 0.0);
-            assert!(json["summary"]["mean_sigma_epistemic"].as_f64().unwrap() > 0.0);
+            assert_eq!(json["uncertainty_status"], "not_provided");
+            assert!(json["points"][0].get("sigma_total").is_none());
         }
 
         // Invalid relation -> 400
@@ -438,5 +438,29 @@ mod tests {
             .unwrap();
         let bad_resp = app.oneshot(bad_req).await.unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_dreams_routes_sit_behind_host_origin_guard() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-w107a-dreams-guard"),
+        );
+        let app = build_router(state);
+        for (method, uri) in [
+            ("GET", "/api/dreams/catalog"),
+            ("POST", "/api/dreams/globus-plan"),
+            ("POST", "/api/dreams/scaling-reconstruct"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("origin", "https://evil.example")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri} must reject foreign Origin");
+        }
     }
 }
