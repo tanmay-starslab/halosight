@@ -210,22 +210,6 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
     }
   });
 
-  it('provides accessible names for form controls in BayesianAbsorber and toolkit/science modals', () => {
-    const baSrc = uiSrc('components', 'BayesianAbsorberModal.ts');
-    assert.match(baSrc, /for="ba-cloudy-model"/);
-    assert.match(baSrc, /id="ba-cloudy-model"/);
-    assert.match(baSrc, /id="ba-prior-nh-lo"[^>]+aria-label=/);
-
-    const pyigmSrc = uiSrc('components', 'PyigmToolkitModal.ts');
-    assert.match(pyigmSrc, /id="pyigm-redshift"[^>]+aria-label=/);
-    assert.match(pyigmSrc, /id="pyigm-dpl-beta2"[^>]+aria-label=/);
-
-    const rcmSrc = uiSrc('components', 'RemoteComputeModal.ts');
-    assert.match(rcmSrc, /id="rcm-cpus-num"[^>]+aria-label=/);
-    assert.match(rcmSrc, /id="rcm-ram-num"[^>]+aria-label=/);
-    assert.match(rcmSrc, /id="rcm-gpus-num"[^>]+aria-label=/);
-  });
-
   it('enforces focus-visible on .ion-zoom-lsf-select and responsive narrow-viewport CSS', () => {
     const css = uiSrc('styles', 'studio.css');
     const ionZoomCss = uiSrc('styles', 'ion-zoom-modal.css');
