@@ -927,7 +927,7 @@ export class ChemEvoModal {
       const json = (await resp.json()) as ChemEvoResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.evo = json;
-      this.statusEl.textContent = `${json.steps.length} steps | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${json.steps.length} steps\u2003${json.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderBudgetStackedBar();
       this.redrawActiveCanvas();
@@ -992,7 +992,7 @@ export class ChemEvoModal {
       {
         lbl: formatMathHtml('SN Ia Knee ($[\\mathrm{Fe}/\\mathrm{H}]$)'),
         val: `${fmtSigned(e.knee.knee_fe_h, 2)} dex`,
-        sub: `t = ${e.knee.knee_time_gyr.toFixed(2)} Gyr | drop ${e.knee.alpha_drop_dex.toFixed(2)} dex`,
+        sub: `t = ${e.knee.knee_time_gyr.toFixed(2)} Gyr\u2003drop ${e.knee.alpha_drop_dex.toFixed(2)} dex`,
         tip: 'Iron abundance at which delayed Maoz & Mannucci (2012) SN Ia enrichment pulls [alpha/Fe] off the prompt CCSN plateau.',
       },
       {
@@ -1004,7 +1004,7 @@ export class ChemEvoModal {
       {
         lbl: formatMathHtml('Final $12+\\log(\\mathrm{O}/\\mathrm{H})$'),
         val: e.final_oh_12.toFixed(2),
-        sub: `log(N/O) ${fmtSigned(e.final_log_n_o, 2)} | log(C/O) ${fmtSigned(e.final_log_c_o, 2)}`,
+        sub: `log(N/O) ${fmtSigned(e.final_log_n_o, 2)}\u2003log(C/O) ${fmtSigned(e.final_log_c_o, 2)}`,
         tip: 'Oxygen abundance on the Asplund+09 scale (solar = 8.69) with N/O and C/O ratios.',
       },
       {
@@ -1070,7 +1070,7 @@ export class ChemEvoModal {
     const pal = this.palette();
 
     this.budgetMetaEl.innerHTML = formatMathHtml(
-      `${b.source_label} | M_Z,prod = ${fmtSci(b.total_metals_produced_msun)} Msun | Err ${b.conservation_rel_error.toExponential(1)}`,
+      `${b.source_label}\u2003M_Z,prod = ${fmtSci(b.total_metals_produced_msun)} Msun\u2003Err ${b.conservation_rel_error.toExponential(1)}`,
     );
 
     const segs = (src: {
@@ -1393,9 +1393,9 @@ export class ChemEvoModal {
         ctx.beginPath();
         ctx.arc(hx, hy, 7, 0, Math.PI * 2);
         ctx.stroke();
-        this.alphaReadoutEl.textContent = `t=${hs.time_gyr.toFixed(2)} Gyr | [Fe/H]=${fmtSigned(hs.fe_h, 2)} | [α/Fe]=${fmtSigned(hs.alpha_fe, 2)} (O ${fmtSigned(hs.o_fe, 2)}, Mg ${fmtSigned(hs.mg_fe, 2)})`;
+        this.alphaReadoutEl.textContent = `t=${hs.time_gyr.toFixed(2)} Gyr\u2003[Fe/H]=${fmtSigned(hs.fe_h, 2)}\u2003[α/Fe]=${fmtSigned(hs.alpha_fe, 2)} (O ${fmtSigned(hs.o_fe, 2)}, Mg ${fmtSigned(hs.mg_fe, 2)})`;
       } else {
-        this.alphaReadoutEl.textContent = `Knee at [Fe/H]=${fmtSigned(kn.knee_fe_h, 2)} | Final [α/Fe]=${fmtSigned(kn.final_alpha_fe, 2)} at t=${this.evo.params.t_max_gyr.toFixed(1)} Gyr`;
+        this.alphaReadoutEl.textContent = `Knee at [Fe/H]=${fmtSigned(kn.knee_fe_h, 2)}\u2003Final [α/Fe]=${fmtSigned(kn.final_alpha_fe, 2)} at t=${this.evo.params.t_max_gyr.toFixed(1)} Gyr`;
       }
     }
     ctx.restore();
@@ -1425,7 +1425,7 @@ export class ChemEvoModal {
     this.drawElementRatioSubpanel(this.noCanvasEl, 'no');
     this.drawElementRatioSubpanel(this.coCanvasEl, 'co');
     if (this.evo) {
-      this.noReadoutEl.textContent = `Peak log(N/O) = ${fmtSigned(this.evo.peak_log_n_o, 2)} | Final 12+log(O/H) = ${this.evo.final_oh_12.toFixed(2)} | log(C/O) = ${fmtSigned(this.evo.final_log_c_o, 2)}`;
+      this.noReadoutEl.textContent = `Peak log(N/O) = ${fmtSigned(this.evo.peak_log_n_o, 2)}\u2003Final 12+log(O/H) = ${this.evo.final_oh_12.toFixed(2)}\u2003log(C/O) = ${fmtSigned(this.evo.final_log_c_o, 2)}`;
     }
   }
 
@@ -1713,7 +1713,7 @@ export class ChemEvoModal {
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.fillStyle = pal.text;
     ctx.textAlign = 'right';
-    ctx.fillText('Solid = Model   |   Outlined + Error Bar = Peeples+14 L*', padL + pw - 6, padT - 9);
+    ctx.fillText('Solid = Model  \u2003  Outlined + Error Bar = Peeples+14 L*', padL + pw - 6, padT - 9);
 
     ctx.strokeStyle = pal.axis;
     ctx.lineWidth = 1.2;
@@ -1886,11 +1886,11 @@ export class ChemEvoModal {
       ctx.stroke();
       if (isCum) {
         this.yieldReadoutEl.innerHTML = formatMathHtml(
-          `t = ${hs.time_gyr.toFixed(2)} Gyr | O_CC = ${fmtSci(hs.cum_o_ccsn)} | Fe_Ia = ${fmtSci(hs.cum_fe_snia)} | N_AGB = ${fmtSci(hs.cum_n_agb + hs.cum_n_vms)} Msun`,
+          `t = ${hs.time_gyr.toFixed(2)} Gyr\u2003O_CC = ${fmtSci(hs.cum_o_ccsn)}\u2003Fe_Ia = ${fmtSci(hs.cum_fe_snia)}\u2003N_AGB = ${fmtSci(hs.cum_n_agb + hs.cum_n_vms)} Msun`,
         );
       } else {
         this.yieldReadoutEl.innerHTML = formatMathHtml(
-          `t = ${hs.time_gyr.toFixed(2)} Gyr | O_CC = ${fmtSci(hs.rate_o_ccsn)} | Fe_Ia = ${fmtSci(hs.rate_fe_snia)} | N_AGB = ${fmtSci(hs.rate_n_agb + hs.rate_n_vms)} Msun/Gyr`,
+          `t = ${hs.time_gyr.toFixed(2)} Gyr\u2003O_CC = ${fmtSci(hs.rate_o_ccsn)}\u2003Fe_Ia = ${fmtSci(hs.rate_fe_snia)}\u2003N_AGB = ${fmtSci(hs.rate_n_agb + hs.rate_n_vms)} Msun/Gyr`,
         );
       }
     } else {
@@ -1898,7 +1898,7 @@ export class ChemEvoModal {
       const sniaShare =
         last.cum_fe_snia / Math.max(1, last.cum_fe_ccsn + last.cum_fe_snia);
       this.yieldReadoutEl.innerHTML = formatMathHtml(
-        `SN Ia Fe Share: ${(sniaShare * 100).toFixed(1)}% | Total Produced Z = ${fmtSci(last.m_z_produced_msun)} Msun`,
+        `SN Ia Fe Share: ${(sniaShare * 100).toFixed(1)}%\u2003Total Produced Z = ${fmtSci(last.m_z_produced_msun)} Msun`,
       );
     }
 
