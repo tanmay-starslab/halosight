@@ -108,7 +108,7 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
           JSON.stringify({
             slurm_available: true,
             binaries: { squeue: true, sinfo: true, sacct: true, sbatch: true, scancel: true },
-            hostname: 'compute01',
+            hostname: 'compute01<img src=x data-xss=host>',
             cpu_cores: 32,
             ram_total_mb: 320000,
             ram_available_mb: 250000,
@@ -142,6 +142,8 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
         }
         assert.equal(host.querySelectorAll('[data-cluster-cancel-job]').length, 2, 'Cancel button for each active job');
         assert.ok(host.querySelector('[data-cluster-recent-jobs]'), 'sacct recent jobs table renders');
+        assert.equal(host.querySelectorAll('img[data-xss]').length, 0, 'dynamic text is escaped, not parsed as HTML');
+        assert.ok(text.includes('<img src=x data-xss=host>'), 'hostile hostname shown as literal text');
         for (const p of partitions) assert.ok(text.includes(p.name), `partition ${p.name} listed (no 20-row slice)`);
         assert.deepEqual(storageCalls, [], 'must not touch localStorage');
       } finally {
