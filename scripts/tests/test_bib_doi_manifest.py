@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import ssl
 import sys
 import tempfile
 import unittest
@@ -319,6 +320,67 @@ class TestFetchAndCli(unittest.TestCase):
             ):
                 rc_fail = cbd.main()
             self.assertEqual(rc_fail, 1)
+
+
+class UnreachableTolerance(unittest.TestCase):
+    """Network/TLS errors warn; mismatches and real outages still fail."""
+
+    def _run(self, n, side_effect, record=None):
+        bib = "".join(
+            f"@article{{k{i},\n  author = {{Doe, J.}},\n  title = {{A Verified Paper}},\n  doi = {{10.1234/x{i}}}\n}}\n"
+            for i in range(n)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bib_path = Path(tmp) / "t.bib"
+            bib_path.write_text(bib, encoding="utf-8")
+            with (
+                mock.patch.object(cbd, "BIB_PATHS", [bib_path]),
+                mock.patch("sys.argv", ["check_bib_dois.py"]),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+            ):
+                if side_effect is None:  # use the real fetch_record (urlopen mocked by caller)
+                    rc = cbd.main()
+                else:
+                    with mock.patch.object(cbd, "fetch_record", side_effect=side_effect):
+                        rc = cbd.main()
+        return rc, out.getvalue()
+
+    OK = {"title": "A Verified Paper", "first_author": "Doe"}
+    TLS = urllib.error.URLError(ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED"))
+
+    def test_few_unreachable_warn_only(self):
+        rc, out = self._run(5, [self.TLS, self.OK, self.OK, self.OK, self.OK])
+        self.assertEqual(rc, 0)
+        self.assertIn("[WARN]", out)
+
+    def test_urlopen_tls_error_end_to_end(self):
+        with (
+            mock.patch.object(cbd.urllib.request, "urlopen", side_effect=self.TLS),
+            mock.patch.object(cbd.time, "sleep"),
+        ):
+            rc, out = self._run(5, None)
+        self.assertEqual(out.count("[WARN]"), 5)  # all unreachable -> outage rule trips
+        self.assertEqual(rc, 1)
+
+    def test_timeout_is_unreachable(self):
+        rc, _ = self._run(5, [TimeoutError(), self.OK, self.OK, self.OK, self.OK])
+        self.assertEqual(rc, 0)
+
+    def test_too_many_unreachable_fails(self):
+        rc, out = self._run(4, [self.TLS, self.TLS, self.OK, self.OK])
+        self.assertEqual(rc, 1)
+        self.assertIn("outage", out)
+
+    def test_mismatch_still_fails(self):
+        bad = {"title": "Completely Different Title", "first_author": "Other"}
+        rc, out = self._run(5, [bad, self.OK, self.OK, self.OK, self.OK])
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL]", out)
+
+    def test_http_404_still_fails(self):
+        err = urllib.error.HTTPError("u", 404, "nf", {}, None)
+        rc, _ = self._run(5, [err, self.OK, self.OK, self.OK, self.OK])
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":
