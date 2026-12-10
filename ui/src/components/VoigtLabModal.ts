@@ -1965,7 +1965,7 @@ export class VoigtLabModal {
       if (fMod !== undefined) parts.push(`Model = ${fMod.toFixed(3)}`);
       if (resSig !== undefined) parts.push(`Res = ${resSig >= 0 ? '+' : ''}${resSig.toFixed(2)}σ`);
       if (naVal !== undefined && naVal > 0) parts.push(`N_a = ${naVal.toExponential(2)}`);
-      this.hoverReadoutEl.textContent = parts.join('   ');
+      this.hoverReadoutEl.textContent = parts.join('; ');
       this.drawCanvas(true);
     }
   }

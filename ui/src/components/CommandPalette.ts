@@ -1810,7 +1810,7 @@ export class CommandPalette {
         items,
         'Workflows',
         `Workflow: ${wf.title}`,
-        `${wf.targetScale}   ${stepChain}`,
+        `${wf.targetScale}; ${stepChain}`,
         `workflow guided pipeline ${wf.id} ${wf.categoryLabel} ${wf.targetScale} ${wf.keywords}`,
         31,
         () => this.extraActions.onLaunchWorkflow?.(wf.id),

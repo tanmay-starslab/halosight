@@ -361,7 +361,7 @@ export function buildAiAuthDiscoverySummary(
     if (probeError) {
       parts.push(probeError);
     }
-    subline = parts.join('   ');
+    subline = parts.join('; ');
   } else if (effectiveDetected === null) {
     headline = 'Provider discovery not run yet';
     subline = 'Click Detect Local Providers or sign in with OpenRouter OAuth PKCE to connect without raw API keys.';
