@@ -1154,7 +1154,7 @@ impl GasSnapshot {
     pub fn eeos_atomic_hi_fraction(&self, i: usize) -> Option<f64> {
         let f_cold = self.eeos_total_neutral_fraction(i)?;
         let f_h2 = *self.eeos_hi.as_ref()?.f_h2.get(i)? as f64;
-        f_h2.is_finite().then(|| f_cold * (1.0 - f_h2))
+        f_h2.is_finite().then_some(f_cold * (1.0 - f_h2))
     }
 
     /// Apply the H I rule of `hi_model` to the CLOUDY densities of cell `i`.
