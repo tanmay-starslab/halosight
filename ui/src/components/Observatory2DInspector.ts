@@ -2631,7 +2631,7 @@ export class Observatory2DInspector {
 
     this.moreTriggerEl.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.setMoreMenuOpen(this.moreMenuEl.hidden);
+      this.setMoreMenuOpen(Boolean(this.moreMenuEl.hidden));
     });
     // Escape closes from the trigger or from inside the menu.
     this.moreTriggerEl.parentElement?.addEventListener('keydown', (e) => {
