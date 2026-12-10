@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { mountDocsSite } from '../../test/docsSite';
+import { DreamsProjectTab } from '../DreamsProjectTab';
+import { Hdf5Modal } from '../Hdf5Modal';
 import {
   DREAMS_DATA_ACCESS_URL,
   DREAMS_DM_MODELS,
@@ -13,12 +15,6 @@ import {
   requestDreamsGlobusPlan,
   sanitizeLocalDestinationPath,
 } from '../../lib/dreamsProject';
-
-const REPO_ROOT = resolve(process.cwd(), '..');
-
-function readRepoFile(rel: string): string {
-  return readFileSync(resolve(REPO_ROOT, rel), 'utf8');
-}
 
 describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integration', () => {
   it('exposes complete DREAMS DM models, simulation codes, suites, and Mass-Varied Suite (arXiv:2612.02576) metadata', () => {
@@ -93,9 +89,10 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     );
     const injected = buildOfflineGlobusPlan({ ...base, source_endpoint: 'a; rm -rf /', source_path: '/x', local_endpoint: 'cccccccc-1111' });
     assert.equal(injected.globus_command, '');
-    const src = readRepoFile('ui/src/lib/dreamsProject.ts');
+    // Nothing in the printed command or the offline plan may be an invented endpoint or path.
+    const shown = JSON.stringify([empty, full, injected]);
     for (const bad of ['/DREAMS/', 'DREAMS_GLOBUS_ENDPOINT_ID', 'YOUR_LOCAL_GLOBUS_ENDPOINT_ID']) {
-      assert.ok(!src.includes(bad), `no invented ${bad}`);
+      assert.ok(!shown.includes(bad), `no invented ${bad}`);
     }
   });
 
@@ -154,61 +151,96 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     assert.ok(wrongShape.notice);
   });
 
-  it('wires DREAMS Project (Globus) tab in Hdf5Modal with official links, importer notes, and zero raw title= attributes', () => {
-    const hdf5Src = readRepoFile('ui/src/components/Hdf5Modal.ts');
-    const tabSrc = readRepoFile('ui/src/components/DreamsProjectTab.ts');
-    const libSrc = readRepoFile('ui/src/lib/dreamsProject.ts');
+  it('mounted DREAMS tab: official links, importer notes, tooltips, copy failure reported, no title= or separators', async () => {
+    await withDom(async () => {
+      const tab = new DreamsProjectTab();
+      document.body.appendChild(tab.el);
+      const docs = tab.el.querySelector<HTMLAnchorElement>('[data-slot="dreams-docs-link"]')!;
+      const arxiv = tab.el.querySelector<HTMLAnchorElement>('[data-slot="dreams-arxiv-link"]')!;
+      assert.equal(docs.getAttribute('href'), DREAMS_DATA_ACCESS_URL);
+      assert.equal(arxiv.getAttribute('href'), DREAMS_MASS_VARIED_ARXIV_URL);
+      for (const a of [docs, arxiv]) {
+        assert.equal(a.getAttribute('rel'), 'noopener noreferrer');
+        assert.ok(a.dataset.tip, 'external link carries a tooltip hint');
+      }
+      const note = tab.el.querySelector('[data-slot="dreams-info-popover"]')!.textContent ?? '';
+      for (const s of ['snap_*.hdf5', 'fof_subhalo_tab_*.hdf5', 'RAMSES', 'hosts no DREAMS data']) {
+        assert.ok(note.includes(s), `importer note mentions ${s}`);
+      }
+      assert.ok(!/copy-ready/i.test(tab.el.textContent ?? ''), 'no copy-ready claim');
+      assert.equal(tab.el.querySelectorAll('[title]').length, 0, 'no native title tooltips');
+      assert.ok(!/[·•]/.test(tab.el.textContent ?? ''), 'no dot separators');
+      for (const b of tab.el.querySelectorAll<HTMLElement>('button')) {
+        if (b.dataset.action !== 'dreams-info') assert.ok(b.dataset.tip, `button ${b.dataset.action} has a tooltip`);
+      }
 
-    assert.ok(hdf5Src.includes("import { DreamsProjectTab } from './DreamsProjectTab';"));
-    assert.ok(hdf5Src.includes('data-sim-tab="dreams"'));
-    assert.ok(hdf5Src.includes('<span>DREAMS</span>'));
-    assert.ok(hdf5Src.includes('data-slot="dreams-tab-host"'));
-
-    // Verify official links and compatibility note in DreamsProjectTab
-    assert.ok(tabSrc.includes('DREAMS_DATA_ACCESS_URL'));
-    assert.ok(tabSrc.includes('DREAMS_MASS_VARIED_ARXIV_URL'));
-    assert.ok(tabSrc.includes('snap_*.hdf5'));
-    assert.ok(tabSrc.includes('fof_subhalo_tab_*.hdf5'));
-    assert.ok(tabSrc.includes('RAMSES'));
-    assert.ok(!tabSrc.includes('Copied sanitized'), 'no stale copy text');
-    assert.ok(tabSrc.includes('Copy failed'), 'clipboard failure is reported');
-    assert.ok(!/copy-ready/i.test(tabSrc + libSrc), 'no copy-ready claim');
-
-    // Zero raw HTML title= attributes and zero middle dots/bullets in DREAMS files
-    assert.ok(!/\btitle=/.test(tabSrc), 'DreamsProjectTab.ts must not contain raw HTML title= attributes');
-    assert.ok(!tabSrc.includes('\u00b7'), 'DreamsProjectTab.ts must not contain U+00B7 middle dot');
-    assert.ok(!tabSrc.includes('\u2022'), 'DreamsProjectTab.ts must not contain U+2022 bullet');
-    assert.ok(!libSrc.includes('\u00b7'), 'dreamsProject.ts must not contain U+00B7 middle dot');
-    assert.ok(!libSrc.includes('\u2022'), 'dreamsProject.ts must not contain U+2022 bullet');
+      // Fill all ids so a command exists, then make the clipboard fail: the failure is shown.
+      const set = (slot: string, v: string) => {
+        const el = tab.el.querySelector<HTMLInputElement>(`[data-slot="${slot}"]`)!;
+        el.value = v;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      set('dreams-src-ep', 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb');
+      set('dreams-src-path', '/from/the/docs/');
+      set('dreams-dst-ep', 'cccccccc-1111-2222-3333-dddddddddddd');
+      set('dreams-dest-input', '/scratch/me/dreams');
+      const copy = tab.el.querySelector<HTMLButtonElement>('[data-action="dreams-copy-cmd"]')!;
+      assert.equal(copy.disabled, false, 'copy enabled once a command exists');
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+      copy.click();
+      await new Promise((r) => setTimeout(r, 10));
+      const fb = tab.el.querySelector('[data-slot="dreams-feedback"]')!;
+      assert.match(fb.textContent ?? '', /Copy failed/);
+      assert.ok(fb.classList.contains('is-error'));
+    });
   });
 
-  it('documents The DREAMS Project & Globus Data Access in docs-site/ with 100% zero-CDN offline invariant', () => {
-    const html = readRepoFile('docs-site/index.html');
+  it('mounted Hdf5Modal exposes the DREAMS tab and panel', async () => {
+    await withDom(async () => {
+      globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+      const modal = new Hdf5Modal();
+      document.body.appendChild(modal.el);
+      const tabBtn = modal.el.querySelector<HTMLElement>('[data-sim-tab="dreams"]')!;
+      assert.ok(tabBtn, 'DREAMS tab button');
+      assert.equal(tabBtn.textContent?.trim(), 'DREAMS');
+      assert.equal(tabBtn.getAttribute('role'), 'tab');
+      assert.equal(modal.el.querySelector('[data-slot="dreams-tab-host"]'), null, 'host replaced by the tab');
+      const panel = modal.el.querySelector<HTMLElement>('[data-sim-pane="dreams"]')!;
+      assert.equal(panel.getAttribute('role'), 'tabpanel');
+      assert.equal(panel.getAttribute('aria-labelledby'), tabBtn.id);
+      assert.equal(panel.hidden, true, 'hidden until selected');
+      modal.open();
+      tabBtn.click();
+      assert.equal(panel.hidden, false, 'selecting DREAMS shows the panel');
+      assert.equal(tabBtn.getAttribute('aria-selected'), 'true');
+      modal.close({ silent: true });
+      await new Promise((r) => setTimeout(r, 100));
+    });
+  });
 
-    assert.ok(html.includes('href="#dreams-project"'), 'Sidebar TOC must link to #dreams-project');
-    assert.ok(html.includes('id="dreams-project"'), 'docs-site/index.html must contain #dreams-project section');
-    assert.ok(
-      html.includes('https://dreams-project.readthedocs.io/en/latest/data_access.html'),
-      'docs-site must link to official DREAMS ReadTheDocs data access page',
-    );
-    assert.ok(
-      html.includes('https://arxiv.org/abs/2612.02576'),
-      'docs-site must link to Garcia, Torrey et al. 2026 arXiv:2612.02576',
-    );
-    assert.ok(html.includes('Garcia, Torrey et al. 2026'), 'docs-site must cite Garcia, Torrey et al. 2026');
-    assert.ok(html.includes('h-peak/k-peak') && html.includes('Atomic DM'));
-    assert.ok(html.includes('globus transfer'), 'docs-site must include Globus transfer CLI snippet');
-    assert.ok(html.includes('datasets are private') && html.includes('hosts no DREAMS data'));
-    assert.ok(!html.includes('/DREAMS/') && !html.includes('DREAMS_GLOBUS_ENDPOINT_ID'));
-    assert.ok(html.includes('snap_*.hdf5') && html.includes('fof_subhalo_tab_*.hdf5'));
-    assert.ok(html.includes('RAMSES'));
-
-    // Zero-CDN, zero raw title=, zero middle dot/bullet
-    assert.ok(!/\btitle=/.test(html), 'docs-site/index.html must not contain raw HTML title= attributes');
-    assert.ok(!html.includes('\u00b7'), 'docs-site/index.html must not contain U+00B7');
-    assert.ok(!html.includes('\u2022'), 'docs-site/index.html must not contain U+2022');
-    for (const cdn of ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com', 'fonts.googleapis.com']) {
-      assert.ok(!html.includes(cdn), `docs-site/index.html must not reference CDN ${cdn}`);
+  it('docs-site documents DREAMS and Globus access, offline (mounted docs page)', () => {
+    const d = mountDocsSite();
+    try {
+      const doc = d.doc;
+      assert.ok(doc.querySelector('a[href="#dreams-project"]'), 'sidebar links to #dreams-project');
+      const section = doc.getElementById('dreams-project');
+      assert.ok(section, '#dreams-project section');
+      const hrefs = Array.from(doc.querySelectorAll('a')).map((a) => a.getAttribute('href'));
+      assert.ok(hrefs.includes(DREAMS_DATA_ACCESS_URL), 'links the ReadTheDocs data access page');
+      assert.ok(hrefs.includes(DREAMS_MASS_VARIED_ARXIV_URL), 'links arXiv:2612.02576');
+      const text = section.textContent ?? '';
+      for (const s of ['Garcia, Torrey et al. 2026', 'h-peak/k-peak', 'Atomic DM', 'globus transfer', 'datasets are private', 'hosts no DREAMS data', 'snap_*.hdf5', 'fof_subhalo_tab_*.hdf5', 'RAMSES']) {
+        assert.ok(text.includes(s), `docs section mentions ${s}`);
+      }
+      assert.ok(!text.includes('/DREAMS/') && !text.includes('DREAMS_GLOBUS_ENDPOINT_ID'), 'no invented endpoints');
+      assert.equal(doc.querySelectorAll('[title]').length, 0, 'no native title tooltips');
+      assert.ok(!/[·•]/.test(doc.body.textContent ?? ''), 'no dot separators');
+      const external = Array.from(doc.querySelectorAll('script[src], link[href], img[src]'))
+        .map((e) => e.getAttribute('src') ?? e.getAttribute('href') ?? '')
+        .filter((u) => /^(https?:)?\/\//.test(u));
+      assert.deepEqual(external, [], 'no CDN or remote assets');
+    } finally {
+      void d.close();
     }
   });
 });

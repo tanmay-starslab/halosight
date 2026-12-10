@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { BagpipesToolkitModal } from '../BagpipesToolkitModal';
+import { ProspectorToolkitModal } from '../ProspectorToolkitModal';
+import { DspsToolkitModal } from '../DspsToolkitModal';
+import { GalapyToolkitModal } from '../GalapyToolkitModal';
+import { GrizliToolkitModal } from '../GrizliToolkitModal';
+import { PianistpyToolkitModal } from '../PianistpyToolkitModal';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   detectUploadedFormat,
@@ -138,34 +145,69 @@ describe('Real-Tools Wave 3E (Bagpipes, Prospector, Dsps, Galapy, Grizli, Pianis
     assert.ok(calls.some((c) => c.endsWith('/api/upstream/jobs/upjob-1')));
   });
 
-  it('wires file upload, honest provenance, 1-click install, upstream execution, and CSV/JSON exports across all 6 Wave 3E modals', () => {
+  it('mounts all 6 Wave 3E modals with file upload, 1-click install, upstream run and CSV/JSON export, no dots or native titles', async () => {
     assert.ok(TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT.includes('.hdf5'));
     assert.ok(TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT.includes('.fits'));
     assert.ok(TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT.includes('.csv'));
 
+    // installPath is the request the 1-click install must send: managed env group or backend id.
     const specs = [
-      { file: 'BagpipesToolkitModal.ts', envGroup: "'sed'", backendId: "'bagpipes'", upstream: 'runUpstreamSedEngine' },
-      { file: 'ProspectorToolkitModal.ts', envGroup: "'sed'", backendId: "'prospector'", upstream: 'runUpstreamSedEngine' },
-      { file: 'DspsToolkitModal.ts', envGroup: "'jax'", backendId: "'dsps'", upstream: 'runUpstreamSedEngine' },
-      { file: 'GalapyToolkitModal.ts', envGroup: 'null', backendId: "'galapy'", upstream: 'runUpstreamSedEngine' },
-      { file: 'GrizliToolkitModal.ts', envGroup: 'null', backendId: "'grizli'", upstream: 'beams_fits_path' },
-      { file: 'PianistpyToolkitModal.ts', envGroup: "'jax'", backendId: "'pianistpy'", upstream: 'runUpstreamPianistpyProfile' },
+      { file: 'BagpipesToolkitModal.ts', make: () => new BagpipesToolkitModal(), installPath: '/api/envs/sed/install', upstream: 'runUpstreamSedEngine' },
+      { file: 'ProspectorToolkitModal.ts', make: () => new ProspectorToolkitModal(), installPath: '/api/envs/sed/install', upstream: 'runUpstreamSedEngine' },
+      { file: 'DspsToolkitModal.ts', make: () => new DspsToolkitModal(), installPath: '/api/envs/jax/install', upstream: 'runUpstreamSedEngine' },
+      { file: 'GalapyToolkitModal.ts', make: () => new GalapyToolkitModal(), installPath: '/api/backends/install', installBody: '"id":"galapy"', upstream: 'runUpstreamSedEngine' },
+      { file: 'GrizliToolkitModal.ts', make: () => new GrizliToolkitModal(), installPath: '/api/backends/install', installBody: '"id":"grizli"', upstream: 'beams_fits_path' },
+      { file: 'PianistpyToolkitModal.ts', make: () => new PianistpyToolkitModal(), installPath: '/api/envs/jax/install', upstream: 'runUpstreamPianistpyProfile', runPath: '/api/upstream/run', runBody: '"module":"pianistpy"' },
     ];
+    const prevFetch = globalThis.fetch;
+    try {
+      for (const spec of specs) {
+        await withDom(async () => {
+          const seen: Array<{ url: string; body: string }> = [];
+          globalThis.fetch = (async (u: RequestInfo | URL, init?: RequestInit) => {
+            seen.push({ url: String(u).replace(/^https?:\/\/[^/]+/, ''), body: String(init?.body ?? '') });
+            return new Response('{"error":"stub"}', { status: 500 });
+          }) as typeof fetch;
+          const m = spec.make() as unknown as { el: HTMLElement; open(): void; close(o?: { silent?: boolean }): void };
+          m.open();
+          await new Promise((r) => setTimeout(r, 30));
+          const el = m.el;
+          const btn = (re: RegExp) => Array.from(el.querySelectorAll('button')).find((b) => re.test(b.textContent ?? ''));
 
-    for (const spec of specs) {
-      const code = readComponent(spec.file);
-      assert.ok(code.includes('type="file"'), `${spec.file} must render a file upload input`);
-      assert.ok(code.includes('TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT'), `${spec.file} must accept CSV/TSV/JSON/FITS/HDF5`);
-      assert.ok(code.includes('parseUploadedToolkitFile'), `${spec.file} must parse uploaded user files`);
-      assert.ok(code.includes('formatEngineProvenance'), `${spec.file} must use honest formatEngineProvenance`);
-      assert.ok(code.includes('triggerToolkitEnvInstall'), `${spec.file} must wire 1-click install`);
-      assert.ok(code.includes(`envGroup: ${spec.envGroup}`), `${spec.file} must configure envGroup ${spec.envGroup}`);
-      assert.ok(code.includes(`backendId: ${spec.backendId}`), `${spec.file} must configure backendId ${spec.backendId}`);
-      assert.ok(code.includes(spec.upstream), `${spec.file} must wire real upstream execution (${spec.upstream})`);
-      assert.ok(code.includes('exportToolkitJson'), `${spec.file} must export JSON with provenance`);
-      assert.ok(code.includes('CSV'), `${spec.file} must export CSV`);
-      assert.equal(code.includes('\u00b7') || code.includes('\u2022'), false, `${spec.file} must not contain dot separators`);
-      assert.equal(/\stitle="/.test(code), false, `${spec.file} must not use native title attributes`);
+          const file = el.querySelector<HTMLInputElement>('input[type="file"]');
+          assert.ok(file, `${spec.file}: file upload input`);
+          for (const ext of ['.csv', '.json', '.fits', '.hdf5']) assert.ok(file.accept.includes(ext), `${spec.file}: accepts ${ext}`);
+          assert.ok(btn(/Upload CSV \/ FITS \/ HDF5/), `${spec.file}: upload button`);
+          assert.ok(btn(/^CSV$|Export CSV/), `${spec.file}: CSV export`);
+          assert.ok(btn(/^JSON$|Export JSON/), `${spec.file}: JSON export`);
+          assert.equal(el.querySelectorAll('[title]').length, 0, `${spec.file}: no native title attributes`);
+          assert.equal(/[\u00b7\u2022]/.test(el.textContent ?? ''), false, `${spec.file}: no dot separators`);
+
+          seen.length = 0;
+          btn(/^Install/)!.click();
+          await new Promise((r) => setTimeout(r, 50));
+          const inst = seen.find((c) => c.url === spec.installPath);
+          assert.ok(inst, `${spec.file}: 1-click install posts to ${spec.installPath}`);
+          if (spec.installBody) assert.ok(inst.body.includes(spec.installBody), `${spec.file}: install body ${spec.installBody}`);
+
+          if (spec.runPath) {
+            seen.length = 0;
+            btn(/^Run Upstream/)!.click();
+            await new Promise((r) => setTimeout(r, 50));
+            assert.ok(seen.some((c) => c.url === spec.runPath && c.body.includes(spec.runBody!)), `${spec.file}: upstream run request`);
+          } else {
+            assert.ok(btn(/^Run Upstream/), `${spec.file}: Run Upstream control`);
+          }
+          m.close({ silent: true });
+        });
+        // Upload parsing, provenance text and the SED/grizli upstream call need an uploaded dataset, so those stay source-level.
+        const code = readComponent(spec.file);
+        assert.ok(code.includes('parseUploadedToolkitFile'), `${spec.file} must parse uploaded user files`);
+        assert.ok(code.includes('formatEngineProvenance'), `${spec.file} must use honest formatEngineProvenance`);
+        assert.ok(code.includes(spec.upstream), `${spec.file} must wire real upstream execution (${spec.upstream})`);
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
     }
   });
 });
