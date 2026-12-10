@@ -102,7 +102,11 @@ def verify(gas: str, galaxy_json: str, half_kpc: float = 400.0) -> dict:
     # a frame wrong by 46 degrees spreads them to 1.4 half.
     box = want.T @ cols[:3].astype(np.float64)
     hi, lo = box.max(axis=1), box.min(axis=1)
-    assert (hi <= 1.25 * half_kpc).all() and (lo >= -1.25 * half_kpc).all(), f"cells outside the cutout: {lo} {hi}"
+    # Slim sphere cutouts keep every cell with r - hsml < 400 kpc, so one coarse cell (Illustris-1
+    # 347255: centre 539 kpc, hsml 140 kpc) can sit far outside 1.25 half yet still be legitimate.
+    in_box = (hi <= 1.25 * half_kpc).all() and (lo >= -1.25 * half_kpc).all()
+    in_sphere = (r - cols[9]).max() <= 1.01 * half_kpc
+    assert in_box or in_sphere, f"cells outside the cutout: {lo} {hi}"
     assert (np.abs(hi + lo) / 2 < 0.25 * half_kpc).all(), f"extent not centred on center_kpc: {lo} {hi}"
     assert cols[10].sum() > 0 and (cols[7] > 0).all(), "zero mass or non-positive T"
     return {
