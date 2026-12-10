@@ -1328,7 +1328,7 @@ export class HaloxToolkitModal {
       this.renderPlots();
       if (statusEl) {
         const s = this.result.summary;
-        statusEl.textContent = `Solved ${this.result.mass_points.length} mass bins (${this.result.request.hmf_model}, ${this.result.request.mdef}, z = ${this.result.request.redshift.toFixed(2)}) | r_s = ${s.sound_horizon_mpc_h.toFixed(1)} h\u207b\u00b9 Mpc | n(>10\u00b9\u2074) = ${formatSciUnicode(s.n_gt_1e14_h3_mpc3)} h\u00b3 Mpc\u207b\u00b3`;
+        statusEl.textContent = `Solved ${this.result.mass_points.length} mass bins (${this.result.request.hmf_model}, ${this.result.request.mdef}, z = ${this.result.request.redshift.toFixed(2)})\u2003r_s = ${s.sound_horizon_mpc_h.toFixed(1)} h\u207b\u00b9 Mpc\u2003n(>10\u00b9\u2074) = ${formatSciUnicode(s.n_gt_1e14_h3_mpc3)} h\u00b3 Mpc\u207b\u00b3`;
       }
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || token !== this.activeRequestToken) return;
