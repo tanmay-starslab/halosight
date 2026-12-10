@@ -34,7 +34,7 @@ export const MAP_2D_FIELDS: readonly Map2DFieldMeta[] = [
   { id: 'T', label: 'Temperature', unit: 'log₁₀(K)', extensive: false },
   { id: 'Z', label: 'Metallicity', unit: 'log₁₀(Z/Z☉)', extensive: false },
   { id: 'Pth', label: 'Thermal Pressure', unit: 'log₁₀(K cm⁻³)', extensive: false },
-  { id: 'K', label: 'Gas Entropy', unit: 'log₁₀(K cm²)', extensive: false },
+  { id: 'K', label: 'Gas Entropy', unit: 'log₁₀(keV cm²)', extensive: false },
   { id: 'vel_los', label: 'Velocity LOS', unit: 'km/s', extensive: false, signed: true },
   { id: 'velsigma_los', label: 'LOS Dispersion', unit: 'km/s', extensive: false },
 ] as const;

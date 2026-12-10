@@ -260,3 +260,8 @@ test('SpectraPane & Observatory2DInspector parity checks for audit37 fixes', () 
   assert.ok(obsSrc.includes("source_mode: 'snapshot'"), 'Observatory2DInspector must route 2D projection PV slits to snapshot mode');
   assert.ok(obsSrc.includes('st.transfer.colormap'), 'Observatory2DInspector PV diagram must honor active store colormap');
 });
+
+test('hosted entropy K map is labelled in keV cm^2 (#1496: K = k_B T n_e^(-2/3) in keV cm^2, as the catalog)', async () => {
+  const { MAP_2D_FIELD_BY_ID } = await import('../fitsFieldMeta');
+  assert.equal(MAP_2D_FIELD_BY_ID.K.unit, 'log₁₀(keV cm²)');
+});
