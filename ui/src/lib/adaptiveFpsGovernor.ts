@@ -455,9 +455,11 @@ export async function probeWebGpuAdapter(
         rendererString: base.rendererString ?? '',
       };
     }
+    // Legacy Chrome exposed requestAdapterInfo(); it is gone from the TS 7 DOM types.
+    const legacy = adapter as { requestAdapterInfo?: () => Promise<GPUAdapterInfo> };
     const info =
-      typeof adapter.requestAdapterInfo === 'function'
-        ? await adapter.requestAdapterInfo().catch(() => null)
+      typeof legacy.requestAdapterInfo === 'function'
+        ? await legacy.requestAdapterInfo().catch(() => null)
         : adapter.info ?? null;
     const rendererString =
       base.rendererString ||
