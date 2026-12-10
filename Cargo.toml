@@ -29,7 +29,7 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "fs", "sync", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
-tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["cors", "fs", "compression-gzip"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
