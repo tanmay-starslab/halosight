@@ -340,7 +340,7 @@ def test_reproduce_paper_benchmarks_validators_and_verify_only_cli(tmp_path: Pat
 
     bad_cff = tmp_path / "CITATION.cff"
     bad_cff.write_text(
-        reproduce_paper_benchmarks.CITATION_PATH.read_text(encoding="utf-8").replace('version: "0.8.2"', 'version: "0.0.1"'),
+        reproduce_paper_benchmarks.CITATION_PATH.read_text(encoding="utf-8").replace('version: "0.9.0"', 'version: "0.0.1"'),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="does not match Cargo.toml"):

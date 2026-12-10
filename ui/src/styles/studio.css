@@ -3914,6 +3914,13 @@ input[type='range']::-webkit-slider-thumb:hover {
   }
 }
 
+/* Keep a transient loading pill from being clipped behind the center actions at laptop widths. */
+@media (max-width: 1320px) {
+  .status-bar .status-group-right .sb-btn-label {
+    display: none;
+  }
+}
+
 @media (max-width: 1120px) {
   .status-bar {
     grid-template-columns: minmax(0, 1fr) auto auto;

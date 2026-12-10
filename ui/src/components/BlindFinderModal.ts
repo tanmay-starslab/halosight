@@ -857,7 +857,7 @@ export class BlindFinderModal {
               <span class="bf-badge">VPFIT / linetools</span>
               <span class="bf-badge">Pure Rust + Rayon</span>
             </div>
-            <div class="bf-subtitle">${formatMathHtml('Iterative $\\sigma$-clipped continuum | Multi-scale matched filter | Metal doublet ranker | BIC auto-Voigt deblender')}</div>
+            <div class="bf-subtitle">${formatMathHtml('Iterative $\\sigma$-clipped continuum, multi-scale matched filter, metal doublet ranker, BIC auto-Voigt deblender')}</div>
           </div>
 
           <div class="bf-header-right">
@@ -1113,8 +1113,8 @@ export class BlindFinderModal {
       const topZ = this.result.systems[0]?.z_abs;
       this.setStatus(
         `<strong>${escapeHtml(this.result.object_name)}</strong><br/>` +
-          `${nDet} detections | ${nSys} ranked system${nSys === 1 ? '' : 's'}` +
-          (topZ != null ? ` | top z = ${topZ.toFixed(4)}` : '') +
+          `${nDet} detections, ${nSys} ranked system${nSys === 1 ? '' : 's'}` +
+          (topZ != null ? `, top z = ${topZ.toFixed(4)}` : '') +
           `<br/>Computed in ${this.result.elapsed_ms.toFixed(1)} ms`,
       );
       void this.refreshExportBundle();
@@ -1181,8 +1181,8 @@ export class BlindFinderModal {
         this.deblend.optimal_n_comp === 0 ? ' (null model — no significant absorption)' : '';
       this.setStatus(
         `<strong>BIC Deblend Complete</strong><br/>` +
-          `${escapeHtml(this.deblend.ion)} at z = ${this.deblend.redshift.toFixed(5)} | ` +
-          `N_comp = ${this.deblend.optimal_n_comp}${nullSuffix} | ` +
+          `${escapeHtml(this.deblend.ion)} at z = ${this.deblend.redshift.toFixed(5)}, ` +
+          `N_comp = ${this.deblend.optimal_n_comp}${nullSuffix}, ` +
           `&chi;&sup2;/&nu; = ${this.deblend.chi2_red.toFixed(2)} (${this.deblend.elapsed_ms.toFixed(1)} ms)`,
       );
       void this.refreshExportBundle();
@@ -1263,7 +1263,7 @@ export class BlindFinderModal {
         >
           <div class="bf-kpi-label">${formatMathHtml('Detections ($\\ge$' + this.sigmaThresh.toFixed(1) + '$\\sigma$)')}</div>
           <div class="bf-kpi-val">${dets.length} lines</div>
-          <div class="bf-kpi-sub">Peak S/N = ${maxSig.toFixed(1)}&sigma; | Cont &chi;&sup2;/&nu; = ${res.continuum.continuum_chi2_red.toFixed(2)}</div>
+          <div class="bf-kpi-sub">Peak S/N = ${maxSig.toFixed(1)}&sigma;, Cont &chi;&sup2;/&nu; = ${res.continuum.continuum_chi2_red.toFixed(2)}</div>
         </div>
         <div class="bf-kpi-card"
           data-tip-title="Top Candidate Redshift"
@@ -1271,7 +1271,7 @@ export class BlindFinderModal {
         >
           <div class="bf-kpi-label">${formatMathHtml('Top Absorber $z_{\\rm abs}$')}</div>
           <div class="bf-kpi-val">${topSys ? topSys.z_abs.toFixed(5) : 'None'}</div>
-          <div class="bf-kpi-sub">${topSys ? `${escapeHtml(topSys.confidence)} | ${topSys.matched_line_count} lines (${topSys.distinct_ion_count} ions)` : 'Lower threshold or inspect spectrum'}</div>
+          <div class="bf-kpi-sub">${topSys ? `${escapeHtml(topSys.confidence)}, ${topSys.matched_line_count} lines (${topSys.distinct_ion_count} ions)` : 'Lower threshold or inspect spectrum'}</div>
         </div>
         <div class="bf-kpi-card"
           data-tip-title="Primary Metal Doublet"
@@ -1287,7 +1287,7 @@ export class BlindFinderModal {
         >
           <div class="bf-kpi-label">${formatMathHtml('BIC Optimal $N_{\\rm comp}$')}</div>
           <div class="bf-kpi-val">${deb ? (deb.optimal_n_comp === 0 ? '0 comp (null)' : `${deb.optimal_n_comp} comp`) : 'Pending'}</div>
-          <div class="bf-kpi-sub">${deb ? `BIC = ${deb.bic.toFixed(1)} | &chi;&sup2;/&nu; = ${deb.chi2_red.toFixed(2)}` : 'Click Deblend System'}</div>
+          <div class="bf-kpi-sub">${deb ? `BIC = ${deb.bic.toFixed(1)}, &chi;&sup2;/&nu; = ${deb.chi2_red.toFixed(2)}` : 'Click Deblend System'}</div>
         </div>
         <div class="bf-kpi-card"
           data-tip-title="Total Column Density"
@@ -1355,7 +1355,7 @@ export class BlindFinderModal {
       <div class="bf-panel" style="flex:1 1 auto;">
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">${formatMathHtml('Raw Flux, Iterative $\\sigma$-Clipped Continuum $C(\\lambda)$ & Matched-Filter $S/N(\\lambda)$')}</h3>
-          <span class="bf-panel-note">${escapeHtml(res.instrument)} | ${res.wave_a.length} px | Kept ${(res.continuum.kept_fraction * 100).toFixed(1)}% continuum px | ${res.continuum.iterations} clip iters</span>
+          <span class="bf-panel-note">${escapeHtml(res.instrument)}, ${res.wave_a.length} px, Kept ${(res.continuum.kept_fraction * 100).toFixed(1)}% continuum px, ${res.continuum.iterations} clip iters</span>
         </div>
         <div class="bf-canvas-wrap">
           <canvas role="img" class="bf-canvas" data-canvas="continuum" data-cursor="crosshair" aria-label="Blind Finder continuum plot"></canvas>
@@ -1458,7 +1458,7 @@ export class BlindFinderModal {
       <div class="bf-panel">
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">Candidate Absorber Redshift Ranker (${systems.length} systems)</h3>
-          <span class="bf-panel-note">${formatMathHtml('Canonical doublets: Mg II, C IV, Si IV, O VI, N V, Fe II & H I | Valid 2:1 EW ratio $1.0 \\le W_b/W_r \\le 2.3$')}</span>
+          <span class="bf-panel-note">${formatMathHtml('Canonical doublets: Mg II, C IV, Si IV, O VI, N V, Fe II & H I; valid 2:1 EW ratio $1.0 \\le W_b/W_r \\le 2.3$')}</span>
         </div>
         <div class="bf-table-wrap">
           <table class="bf-table">
@@ -1488,7 +1488,7 @@ export class BlindFinderModal {
         <div class="bf-panel">
           <div class="bf-panel-head">
             <h3 class="bf-panel-title">${formatMathHtml(`Matched Multi-Ion Transitions at $z_{\\rm abs} = ${activeSys.z_abs.toFixed(5)}$`)}</h3>
-            <span class="bf-panel-note">Score ${activeSys.score.toFixed(1)} | Click any ranked system above to inspect its lines</span>
+            <span class="bf-panel-note">Score ${activeSys.score.toFixed(1)}. Click any ranked system above to inspect its lines</span>
           </div>
           <div class="bf-table-wrap">
             <table class="bf-table">
