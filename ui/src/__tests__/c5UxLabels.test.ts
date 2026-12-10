@@ -2,21 +2,36 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { ExplorerHud } from '../components/ExplorerHud';
+import { SpectraPane } from '../components/SpectraPane';
+import { store } from '../state/store';
+import { withDom } from '../test/domHarness';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 const repo = (rel: string) => readFileSync(resolve(process.cwd(), '..', rel), 'utf8');
 
-const spectra = src('components/SpectraPane.ts');
-const explorer = src('components/ExplorerHud.ts');
 
 describe('c5 UX labels', () => {
-  it('spectra footer: no ray ID or engine name in the text, ray ID behind a copy button, loading state', () => {
-    assert.doesNotMatch(spectra, /\$\{this\.totalComponents\} comps|totalComponents\} comps`/);
-    assert.doesNotMatch(spectra, /<span>\$\{escapeHtml\(this\.activeHosted\.sid\)\}<\/span>/, 'ray ID is not footer text');
-    assert.match(spectra, /data-action="copy-ray-id"/);
-    assert.match(spectra, /data-slot="provenance-badge"><\/span>/, 'no engine name before data arrives');
-    assert.match(spectra, /data-slot="spectra-loading" role="status">Loading spectra</);
-    assert.match(spectra, /awaitingData\s*\n?\s*\?\s*''/);
+  it('spectra footer: ray ID behind a copy button, no engine name or footer text before data arrives, loading state', async () => {
+    await withDom(async ({ document }) => {
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.appendChild(pane.el);
+      try {
+        const badge = pane.el.querySelector('[data-slot="provenance-badge"]')!;
+        assert.equal(badge.textContent, '', 'no engine name before data arrives');
+        const rayBtn = pane.el.querySelector<HTMLButtonElement>('button[data-action="copy-ray-id"]')!;
+        assert.ok(rayBtn, 'ray ID sits behind a copy button');
+        assert.equal(rayBtn.hidden, true, 'copy button hidden until a ray exists');
+        assert.ok(rayBtn.getAttribute('data-tip-title'), 'copy button has a tooltip');
+        assert.equal(rayBtn.hasAttribute('title'), false);
+        const loading = pane.el.querySelector('[data-slot="spectra-loading"]')!;
+        assert.equal(loading.getAttribute('role'), 'status');
+        assert.equal(loading.textContent?.trim(), 'Loading spectra');
+        assert.doesNotMatch(pane.el.textContent ?? '', /\d+ comps/, 'no component count in the footer text');
+      } finally {
+        pane.destroy?.();
+      }
+    });
   });
 
   it('3D colourbar star line is short in every portal, full stretch in its tip', () => {
@@ -28,13 +43,34 @@ describe('c5 UX labels', () => {
     }
   });
 
-  it('Explorer camera labels come from the scale; preset ids stay', () => {
-    for (const label of ['Whole Patch', 'Wide Halo', 'Whole Cluster', 'Whole Box', 'Cluster Core']) {
-      assert.ok(explorer.includes(`'${label}'`), `missing ${label}`);
-    }
-    assert.match(explorer, /data-exp-cam="zoom-core"/);
-    assert.match(explorer, /data-exp-cam="wide-halo"/);
-    assert.match(explorer, /CAMERA_LABELS\[obj\.scale\]/);
+  it('Explorer camera labels come from the scale; preset ids stay', async () => {
+    await withDom(async ({ document }) => {
+      const hud = new ExplorerHud({
+        onCameraPreset: () => {},
+        onExplorerLayer: () => {},
+        onShootBeam: () => {},
+        onInspectInResearch: () => {},
+        onSwitchToResearch: () => {},
+      });
+      document.body.appendChild(hud.el);
+      const prev = store.get().activeObject;
+      try {
+        const expected: Record<string, [string, string]> = {
+          ISM: ['Zoom In', 'Whole Patch'],
+          CGM: ['Zoom to Core', 'Wide Halo'],
+          ICM: ['Cluster Core', 'Whole Cluster'],
+          IGM: ['Zoom In', 'Whole Box'],
+        };
+        for (const [scale, [core, wide]] of Object.entries(expected)) {
+          store.patch({ activeObject: { ...prev, id: `c5-${scale}`, scale: scale as typeof prev.scale } });
+          assert.equal(hud.el.querySelector('[data-exp-cam="zoom-core"]')!.textContent, core, `${scale} core label`);
+          assert.equal(hud.el.querySelector('[data-exp-cam="wide-halo"]')!.textContent, wide, `${scale} wide label`);
+        }
+      } finally {
+        store.patch({ activeObject: prev });
+        hud.destroy();
+      }
+    });
   });
 
   it('Ion Zoom curve of growth: a non-catalog member (hosted Si IV 1403) never takes the server per-species curve', () => {
