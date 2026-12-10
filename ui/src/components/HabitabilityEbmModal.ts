@@ -1127,7 +1127,7 @@ export class HabitabilityEbmModal {
       const json = (await resp.json()) as HabitabilityResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
-      this.statusEl.textContent = `${json.elapsed_ms.toFixed(1)} ms | ${json.climate_state}`;
+      this.statusEl.textContent = `${json.elapsed_ms.toFixed(1)} ms\u2003${json.climate_state}`;
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarksTab();
@@ -1193,19 +1193,19 @@ export class HabitabilityEbmModal {
       if (el) el.textContent = txt;
     };
     setBadge('badge-hz', d.hz_in_conservative ? 'Conservative HZ' : d.hz_in_optimistic ? 'Optimistic HZ' : 'Outside HZ');
-    setBadge('badge-lat', `Tmean ${d.t_global_active_k.toFixed(1)} K | Ice ${d.ice_lat_active_deg.toFixed(0)} deg`);
+    setBadge('badge-lat', `Tmean ${d.t_global_active_k.toFixed(1)} K\u2003Ice ${d.ice_lat_active_deg.toFixed(0)} deg`);
     setBadge(
       'badge-hyst',
       d.is_bistable
         ? `Bistable: Sfreeze ${d.s_freeze_earth.toFixed(2)} / Smelt ${d.s_melt_earth.toFixed(2)}`
-        : `Monostable | Sfreeze ${d.s_freeze_earth.toFixed(2)}`,
+        : `Monostable\u2003Sfreeze ${d.s_freeze_earth.toFixed(2)}`,
     );
-    setBadge('badge-flux', `Bond alpha ${d.bond_albedo_active.toFixed(2)} | CO2 +${d.co2_forcing_w_m2.toFixed(1)} W/m2`);
+    setBadge('badge-flux', `Bond alpha ${d.bond_albedo_active.toFixed(2)}\u2003CO2 +${d.co2_forcing_w_m2.toFixed(1)} W/m2`);
     setBadge(
       'badge-season',
-      `Obl ${d.obliquity_deg.toFixed(0)} deg | Swing ${d.seasonal_heatmap.seasonal_swing_k.toFixed(1)} K`,
+      `Obl ${d.obliquity_deg.toFixed(0)} deg\u2003Swing ${d.seasonal_heatmap.seasonal_swing_k.toFixed(1)} K`,
     );
-    setBadge('badge-tidal', `${fmtTauLock(d.tau_lock_gyr)} | ${d.is_tidally_locked ? 'Locked' : 'Unlocked'}`);
+    setBadge('badge-tidal', `${fmtTauLock(d.tau_lock_gyr)}\u2003${d.is_tidally_locked ? 'Locked' : 'Unlocked'}`);
   }
 
   private renderKpis(): void {
@@ -2373,7 +2373,7 @@ export class HabitabilityEbmModal {
         </div>
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Surface Gravity &amp; Density</span>
-          <span class="hab-diag-v mono">${d.esi.surface_gravity_g.toFixed(2)} g | ${d.esi.bulk_density_earth.toFixed(2)} &#961;<sub>&#8853;</sub></span>
+          <span class="hab-diag-v mono">${d.esi.surface_gravity_g.toFixed(2)} g\u2003${d.esi.bulk_density_earth.toFixed(2)} &#961;<sub>&#8853;</sub></span>
         </div>
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Conservative HZ (Runaway to Max GH)</span>

@@ -1737,8 +1737,8 @@ export class GrizliToolkitModal {
     drawMathText(
       ctx,
       this.result.redshift_fit.n_lines_detected > 0
-        ? `Joint Multi-PA 2D Redshift Posterior p(z) | z_{MAP} = ${zMap.toFixed(4)} | z_{risk} = ${this.result.redshift_fit.z_risk.toFixed(4)}`
-        : 'Joint Multi-PA 2D Redshift Posterior p(z) | no line detected',
+        ? `Joint Multi-PA 2D Redshift Posterior p(z)\u2003z_{MAP} = ${zMap.toFixed(4)}\u2003z_{risk} = ${this.result.redshift_fit.z_risk.toFixed(4)}`
+        : 'Joint Multi-PA 2D Redshift Posterior p(z), no line detected',
       padL,
       botY - 7,
     );
