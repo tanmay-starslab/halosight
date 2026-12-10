@@ -44,111 +44,114 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     assert.equal(DREAMS_MASS_VARIED_ARXIV_URL, 'https://arxiv.org/abs/2612.02576');
   });
 
-  it('sanitizes local destination paths against shell injection, quotes, control chars, and traversal', () => {
+  it('sanitizes the local folder against shell injection, quotes, control chars, and traversal', () => {
     const hostilePayloads = [
       '/data/dreams; rm -rf /',
       '/data/$(whoami)/dreams',
       '/data/`id`/dreams',
       '/data/dreams | cat /etc/passwd',
-      '/data/dreams && curl http://evil.example',
-      "~/dreams/'$(touch /tmp/pwn)'",
-      '../../../etc/passwd',
+      "/dreams/'$(touch /tmp/pwn)'",
+      '/data/../../etc/passwd',
       '/scratch/dreams\nrm -rf /',
-      '/scratch/dreams\0--delete',
     ];
-
     for (const payload of hostilePayloads) {
-      const res = sanitizeLocalDestinationPath(payload, 'mass_varied', 'wdm');
-      assert.ok(res.sanitized.length > 0, `Sanitized path must be non-empty for ${payload}`);
-      assert.ok(
-        !/[;&|$`(){}[\]<>!\\"'*?\r\n\t\0]/.test(res.sanitized),
-        `Sanitized path must not contain shell metacharacters for ${payload}: got ${res.sanitized}`,
-      );
-      assert.ok(
-        !res.sanitized.includes('..'),
-        `Sanitized path must not contain '..' traversal for ${payload}: got ${res.sanitized}`,
-      );
-      assert.ok(res.warnings.length > 0, `Hostile payload must emit sanitization warning: ${payload}`);
-
-      const plan = buildOfflineGlobusPlan({
-        dm_model: 'wdm',
-        suite: 'mass_varied',
-        code: 'illustristng_arepo',
-        local_destination: payload,
-      });
-      assert.ok(plan.globus_command.startsWith('globus transfer --recursive --sync-level checksum'));
-      assert.ok(
-        !/[;&|$`<>!\r\n\0]/.test(plan.globus_command),
-        `Generated globus command must be shell-safe: ${plan.globus_command}`,
-      );
+      const res = sanitizeLocalDestinationPath(payload);
+      assert.ok(res.sanitized.startsWith('/'), `absolute for ${payload}`);
+      assert.ok(!/[^A-Za-z0-9._/-]/.test(res.sanitized), `safe alphabet for ${payload}: ${res.sanitized}`);
+      assert.ok(!res.sanitized.includes('..'));
+      assert.ok(res.warnings.length > 0, `warning for ${payload}`);
     }
-
-    const clean = sanitizeLocalDestinationPath('/scratch/astro/dreams_cdm', 'mw_zoom', 'cdm');
-    assert.equal(clean.sanitized, '/scratch/astro/dreams_cdm/');
-    assert.equal(clean.warnings.length, 0);
+    assert.equal(sanitizeLocalDestinationPath('/scratch/astro/dreams_cdm').sanitized, '/scratch/astro/dreams_cdm/');
+    assert.equal(sanitizeLocalDestinationPath('').sanitized, '');
+    assert.equal(sanitizeLocalDestinationPath('relative/dir').sanitized, '', 'relative paths are refused');
+    assert.equal(sanitizeLocalDestinationPath('~/x').sanitized, '', 'tilde is refused (server rejects it)');
   });
 
-  it('calls POST /api/dreams/globus-plan when online and produces identical output offline on failure', async () => {
-    const req = {
+  it('prints a command only from user-supplied ids and paths, never invented ones', () => {
+    const base = {
       dm_model: 'ethos' as const,
       suite: 'dwarf_zoom' as const,
       code: 'ramses' as const,
-      local_destination: '~/dreams-data/dwarf_zoom/ethos/',
+      local_destination: '/scratch/me/dreams',
+      source_endpoint: '',
+      source_path: '',
+      local_endpoint: '',
     };
+    const empty = buildOfflineGlobusPlan(base);
+    assert.equal(empty.globus_command, '');
+    assert.deepEqual(empty.missing, ['Collection endpoint ID', 'Collection path', 'Your endpoint ID']);
 
-    const offline = buildOfflineGlobusPlan(req);
-    assert.equal(offline.source, 'offline');
-    assert.equal(offline.remote_path, '/DREAMS/Dwarf_zooms/RAMSES/ETHOS/');
-    assert.ok(offline.globus_command.includes("'/DREAMS/Dwarf_zooms/RAMSES/ETHOS/'") || offline.globus_command.includes(':/DREAMS/Dwarf_zooms/RAMSES/ETHOS/'));
+    const full = buildOfflineGlobusPlan({
+      ...base,
+      source_endpoint: 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb',
+      source_path: '/from/the/docs/',
+      local_endpoint: 'cccccccc-1111-2222-3333-dddddddddddd',
+    });
+    assert.equal(
+      full.globus_command,
+      'globus transfer aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb:/from/the/docs/ cccccccc-1111-2222-3333-dddddddddddd:/scratch/me/dreams/ --recursive --label "HaloSight DREAMS"',
+    );
+    const injected = buildOfflineGlobusPlan({ ...base, source_endpoint: 'a; rm -rf /', source_path: '/x', local_endpoint: 'cccccccc-1111' });
+    assert.equal(injected.globus_command, '');
+    const src = readRepoFile('ui/src/lib/dreamsProject.ts');
+    for (const bad of ['/DREAMS/', 'DREAMS_GLOBUS_ENDPOINT_ID', 'YOUR_LOCAL_GLOBUS_ENDPOINT_ID']) {
+      assert.ok(!src.includes(bad), `no invented ${bad}`);
+    }
+  });
 
-    // 1. Online API success path
-    let capturedUrl = '';
-    let capturedMethod = '';
-    const mockOnlineFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      capturedUrl = String(input);
-      capturedMethod = init?.method ?? 'GET';
+  it('calls POST /api/dreams/globus-plan with the backend contract and reports failures instead of hiding them', async () => {
+    const req = {
+      dm_model: 'hpeak_kpeak' as const,
+      suite: 'mass_varied' as const,
+      code: 'illustristng_arepo' as const,
+      local_destination: '/scratch/me/dreams',
+      source_endpoint: 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb',
+      source_path: '/from/the/docs/',
+      local_endpoint: 'cccccccc-1111-2222-3333-dddddddddddd',
+    };
+    let url = '';
+    let method = '';
+    let body: Record<string, string> = {};
+    const ok = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      url = String(input);
+      method = init?.method ?? 'GET';
+      body = JSON.parse(String(init?.body));
       return new Response(
         JSON.stringify({
-          dm_model: offline.dm_model,
-          suite: offline.suite,
-          code: offline.code,
-          remote_path: offline.remote_path,
-          local_destination: offline.local_destination,
-          globus_command: offline.globus_command,
-          warnings: [],
+          local_path: '/scratch/me/dreams/',
+          expected_files: ['snap_090.hdf5'],
+          commands: { login: 'globus login', list: 'x', transfer: 'globus transfer <DREAMS_COLLECTION_ID>:/MassVaried_zooms/h-peak_k-peak/box_0/ ...' },
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
+        { status: 200 },
       );
     }) as typeof fetch;
+    const plan = await requestDreamsGlobusPlan(req, ok);
+    assert.ok(url.endsWith('/api/dreams/globus-plan'));
+    assert.equal(method, 'POST');
+    assert.deepEqual(body, {
+      sim_type: 'MassVaried_ZoomIn',
+      dm_model: 'h-peak/k-peak',
+      code: 'IllustrisTNG (Arepo)',
+      local_path: '/scratch/me/dreams/',
+      local_endpoint_id: 'cccccccc-1111-2222-3333-dddddddddddd',
+    });
+    assert.equal(plan.source, 'api');
+    assert.deepEqual(plan.expected_files, ['snap_090.hdf5']);
+    assert.ok(!plan.globus_command.includes('<DREAMS_COLLECTION_ID>'), 'server path template is not shown');
+    assert.ok(plan.globus_command.includes(':/from/the/docs/'));
 
-    const onlinePlan = await requestDreamsGlobusPlan(req, mockOnlineFetch);
-    assert.ok(capturedUrl.endsWith('/api/dreams/globus-plan'));
-    assert.equal(capturedMethod, 'POST');
-    assert.equal(onlinePlan.source, 'api');
-    assert.equal(onlinePlan.globus_command, offline.globus_command);
+    const down = await requestDreamsGlobusPlan(req, (async () => { throw new Error('ECONNREFUSED'); }) as typeof fetch);
+    assert.equal(down.source, 'offline');
+    assert.match(down.notice ?? '', /not reachable/);
 
-    // 2. Offline / network error fallback returns identical command
-    const mockOfflineFetch = (async () => {
-      throw new Error('ECONNREFUSED');
-    }) as typeof fetch;
+    const rejected = await requestDreamsGlobusPlan(req, (async () =>
+      new Response(JSON.stringify({ error: 'local_path contains disallowed characters' }), { status: 400 })) as typeof fetch);
+    assert.equal(rejected.source, 'offline');
+    assert.match(rejected.notice ?? '', /disallowed characters/);
 
-    const fallbackPlan = await requestDreamsGlobusPlan(req, mockOfflineFetch);
-    assert.equal(fallbackPlan.source, 'offline');
-    assert.equal(fallbackPlan.globus_command, offline.globus_command);
-
-    // 3. Rejects unsafe backend command and falls back to sanitized offline command
-    const mockHostileBackendFetch = (async () => {
-      return new Response(
-        JSON.stringify({
-          globus_command: 'globus transfer a b; rm -rf /',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
-    }) as typeof fetch;
-
-    const guardedPlan = await requestDreamsGlobusPlan(req, mockHostileBackendFetch);
-    assert.equal(guardedPlan.source, 'offline');
-    assert.equal(guardedPlan.globus_command, offline.globus_command);
+    const wrongShape = await requestDreamsGlobusPlan(req, (async () => new Response('{}', { status: 200 })) as typeof fetch);
+    assert.equal(wrongShape.source, 'offline');
+    assert.ok(wrongShape.notice);
   });
 
   it('wires DREAMS Project (Globus) tab in Hdf5Modal with official links, importer notes, and zero raw title= attributes', () => {
@@ -158,7 +161,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
 
     assert.ok(hdf5Src.includes("import { DreamsProjectTab } from './DreamsProjectTab';"));
     assert.ok(hdf5Src.includes('data-sim-tab="dreams"'));
-    assert.ok(hdf5Src.includes('DREAMS Project (Globus)'));
+    assert.ok(hdf5Src.includes('<span>DREAMS</span>'));
     assert.ok(hdf5Src.includes('data-slot="dreams-tab-host"'));
 
     // Verify official links and compatibility note in DreamsProjectTab
@@ -167,7 +170,9 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     assert.ok(tabSrc.includes('snap_*.hdf5'));
     assert.ok(tabSrc.includes('fof_subhalo_tab_*.hdf5'));
     assert.ok(tabSrc.includes('RAMSES'));
-    assert.ok(tabSrc.includes('Local Files / Universal Importer'));
+    assert.ok(!tabSrc.includes('Copied sanitized'), 'no stale copy text');
+    assert.ok(tabSrc.includes('Copy failed'), 'clipboard failure is reported');
+    assert.ok(!/copy-ready/i.test(tabSrc + libSrc), 'no copy-ready claim');
 
     // Zero raw HTML title= attributes and zero middle dots/bullets in DREAMS files
     assert.ok(!/\btitle=/.test(tabSrc), 'DreamsProjectTab.ts must not contain raw HTML title= attributes');
@@ -191,9 +196,10 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       'docs-site must link to Garcia, Torrey et al. 2026 arXiv:2612.02576',
     );
     assert.ok(html.includes('Garcia, Torrey et al. 2026'), 'docs-site must cite Garcia, Torrey et al. 2026');
-    assert.ok(html.includes('h-peak/k-peak'), 'docs-site must list h-peak/k-peak DM model');
-    assert.ok(html.includes('Atomic DM'), 'docs-site must list Atomic DM model');
+    assert.ok(html.includes('h-peak/k-peak') && html.includes('Atomic DM'));
     assert.ok(html.includes('globus transfer'), 'docs-site must include Globus transfer CLI snippet');
+    assert.ok(html.includes('datasets are private') && html.includes('hosts no DREAMS data'));
+    assert.ok(!html.includes('/DREAMS/') && !html.includes('DREAMS_GLOBUS_ENDPOINT_ID'));
     assert.ok(html.includes('snap_*.hdf5') && html.includes('fof_subhalo_tab_*.hdf5'));
     assert.ok(html.includes('RAMSES'));
 

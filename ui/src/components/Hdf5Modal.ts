@@ -1126,7 +1126,7 @@ export class Hdf5Modal {
           <div>
             <div class="sim-modal-title">Open Simulation &amp; Catalogs</div>
             <div class="sim-modal-sub">
-              Snapshots, multi-file snapdirs, FITS 3D cubes, TNG Web API, DREAMS Project (Globus) &amp; catalogs
+              Snapshots, multi-file snapdirs, FITS 3D cubes, direct TNG Web API &amp; supplementary catalogs
             </div>
           </div>
           <button type="button" class="icon-btn" data-action="close" aria-label="Close">${iconSvg('close', 14)}</button>
@@ -1183,7 +1183,7 @@ export class Hdf5Modal {
             data-sim-tab="dreams"
           >
             ${renderShellGlassIcon('status-orbit', 15)}
-            <span>DREAMS Project (Globus)</span>
+            <span>DREAMS</span>
           </button>
         </div>
 

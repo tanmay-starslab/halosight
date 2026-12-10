@@ -1,11 +1,12 @@
 /**
- * The DREAMS Project (DaRk mattEr and Astrophysics with Machine learning and Simulations)
- * catalog metadata, official references, and sanitized Globus Transfer Command Builder.
+ * The DREAMS Project catalog labels and a Globus transfer command checker.
  *
- * Official data access docs:
- *   https://dreams-project.readthedocs.io/en/latest/data_access.html
- * Mass-Varied Suite paper:
- *   Garcia, Torrey et al. 2026 (arXiv:2612.02576)
+ * Collection endpoint ID and remote paths are NOT known to HaloSight: they come from the
+ * DREAMS Globus collection documentation (access is granted per user, the datasets are
+ * private) and are always user-supplied. Nothing here hosts or mirrors DREAMS data.
+ *
+ * Data access docs: https://dreams-project.readthedocs.io/en/latest/data_access.html
+ * Mass-Varied Suite: Garcia, Torrey et al. 2026 (arXiv:2612.02576)
  */
 
 import { API_BASE } from '../api/client';
@@ -17,9 +18,6 @@ export const DREAMS_MASS_VARIED_ARXIV_URL = 'https://arxiv.org/abs/2612.02576';
 
 export const DREAMS_MASS_VARIED_CITATION = 'Garcia, Torrey et al. 2026 (arXiv:2612.02576)';
 
-export const DREAMS_GLOBUS_SOURCE_ENDPOINT = 'DREAMS_GLOBUS_ENDPOINT_ID';
-export const DREAMS_GLOBUS_DEST_ENDPOINT = 'YOUR_LOCAL_GLOBUS_ENDPOINT_ID';
-
 export type DreamsDmModelId = 'cdm' | 'wdm' | 'hpeak_kpeak' | 'ethos' | 'atomic_dm';
 
 export type DreamsSuiteId = 'mw_zoom' | 'dwarf_zoom' | 'mass_varied' | 'cosmobox';
@@ -30,14 +28,12 @@ export interface DreamsDmModelSpec {
   id: DreamsDmModelId;
   label: string;
   shortLabel: string;
-  remoteDir: string;
   summary: string;
 }
 
 export interface DreamsSuiteSpec {
   id: DreamsSuiteId;
   label: string;
-  remoteDir: string;
   codes: DreamsCodeId[];
   summary: string;
   reference?: string;
@@ -57,35 +53,30 @@ export const DREAMS_DM_MODELS: readonly DreamsDmModelSpec[] = [
     id: 'cdm',
     label: 'CDM',
     shortLabel: 'CDM',
-    remoteDir: 'CDM',
     summary: 'Cold Dark Matter fiducial and astrophysical/cosmological parameter sweeps',
   },
   {
     id: 'wdm',
     label: 'WDM',
     shortLabel: 'WDM',
-    remoteDir: 'WDM',
     summary: 'Warm Dark Matter thermal-relic mass variations with small-scale power suppression',
   },
   {
     id: 'hpeak_kpeak',
     label: 'h-peak/k-peak',
     shortLabel: 'h-peak/k-peak',
-    remoteDir: 'h-peak_k-peak',
     summary: 'Non-CDM primordial power spectrum bump models parameterized by peak scale and amplitude',
   },
   {
     id: 'ethos',
     label: 'ETHOS',
     shortLabel: 'ETHOS',
-    remoteDir: 'ETHOS',
     summary: 'Effective Theory of Structure Formation with dark acoustic oscillations and self-interactions',
   },
   {
     id: 'atomic_dm',
     label: 'Atomic DM',
     shortLabel: 'Atomic DM',
-    remoteDir: 'Atomic_DM',
     summary: 'Dissipative atomic dark matter suites exploring dark cooling and dark-disk morphology',
   },
 ] as const;
@@ -118,21 +109,18 @@ export const DREAMS_SUITES: readonly DreamsSuiteSpec[] = [
   {
     id: 'mw_zoom',
     label: 'MW Zoom-in',
-    remoteDir: 'MW_zooms',
     codes: ['illustristng_arepo', 'nbody'],
     summary: 'Milky Way-mass zoom-in suites sampling dark matter physics and baryonic feedback',
   },
   {
     id: 'dwarf_zoom',
     label: 'Dwarf Zoom-in',
-    remoteDir: 'Dwarf_zooms',
     codes: ['illustristng_arepo', 'ramses', 'nbody'],
     summary: 'High-resolution dwarf galaxy zoom-ins sensitive to small-scale dark matter structure',
   },
   {
     id: 'mass_varied',
     label: 'Mass-Varied',
-    remoteDir: 'Mass_Varied',
     codes: ['illustristng_arepo', 'nbody'],
     summary: 'Mass-Varied Suite spanning dwarf-to-group halos across varied cosmology and feedback',
     reference: DREAMS_MASS_VARIED_CITATION,
@@ -141,17 +129,43 @@ export const DREAMS_SUITES: readonly DreamsSuiteSpec[] = [
   {
     id: 'cosmobox',
     label: 'CosmoBox',
-    remoteDir: 'CosmoBox',
     codes: ['illustristng_arepo', 'ramses', 'nbody'],
     summary: 'Uniform cosmological volumes across dark matter models and hydrodynamical codes',
   },
 ] as const;
 
+/** Names the server's `POST /api/dreams/globus-plan` accepts (crates/cgs-server/src/dreams_api.rs). */
+const API_SIM_TYPE: Record<DreamsSuiteId, string> = {
+  mw_zoom: 'MW_ZoomIn',
+  dwarf_zoom: 'Dwarf_ZoomIn',
+  mass_varied: 'MassVaried_ZoomIn',
+  cosmobox: 'CosmoBox',
+};
+const API_DM_MODEL: Record<DreamsDmModelId, string> = {
+  cdm: 'CDM',
+  wdm: 'WDM',
+  hpeak_kpeak: 'h-peak/k-peak',
+  ethos: 'ETHOS',
+  atomic_dm: 'AtomicDM',
+};
+const API_CODE: Record<DreamsCodeId, string> = {
+  illustristng_arepo: 'IllustrisTNG (Arepo)',
+  ramses: 'RAMSES',
+  nbody: 'N-body',
+};
+
 export interface DreamsGlobusPlanRequest {
   dm_model: DreamsDmModelId;
   suite: DreamsSuiteId;
   code?: DreamsCodeId;
+  /** Absolute folder on the user's machine. */
   local_destination: string;
+  /** From the DREAMS Globus collection documentation. */
+  source_endpoint: string;
+  /** From the DREAMS Globus collection documentation. */
+  source_path: string;
+  /** The user's own Globus endpoint ID. */
+  local_endpoint: string;
 }
 
 export interface SanitizedDestinationResult {
@@ -164,22 +178,28 @@ export interface DreamsGlobusPlanResponse {
   dm_model: DreamsDmModelId;
   suite: DreamsSuiteId;
   code: DreamsCodeId;
-  remote_path: string;
   local_destination: string;
+  /** Empty until every user-supplied field is valid. */
   globus_command: string;
+  /** Names of user-supplied fields that are empty or invalid. */
+  missing: string[];
+  expected_files: string[];
   data_access_url: string;
   warnings: string[];
+  /** 'api': server validated the request. 'offline': checked in the browser only. */
   source: 'api' | 'offline';
+  /** Why the server was not used, when it was asked. */
+  notice?: string;
 }
 
 const VALID_DM_SET = new Set<string>(DREAMS_DM_MODELS.map((m) => m.id));
 const VALID_SUITE_SET = new Set<string>(DREAMS_SUITES.map((s) => s.id));
 const VALID_CODE_SET = new Set<string>(DREAMS_SIMULATION_CODES.map((c) => c.id));
 
-// Characters that could break out of quotes or trigger shell expansion/command chaining.
-const SHELL_METACHAR_RE = /[;&|$`(){}[\]<>!\\"'*?\r\n\t\0]/g;
-// Allowed safe POSIX path characters after sanitization.
-const UNSAFE_PATH_CHAR_RE = /[^A-Za-z0-9._/~+-]/g;
+const SHELL_METACHAR_RE = /[;&|$`(){}[\]<>!\\"'*?\r\n\t\0]/;
+// Same alphabet as the server's validate_safe_local_path.
+const UNSAFE_PATH_CHAR_RE = /[^A-Za-z0-9._/-]/g;
+const ENDPOINT_RE = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 
 export function normalizeDmModel(raw: string): DreamsDmModelId {
   return VALID_DM_SET.has(raw) ? (raw as DreamsDmModelId) : 'cdm';
@@ -197,192 +217,151 @@ export function normalizeCode(raw: string | undefined, suite: DreamsSuiteId): Dr
   return suiteSpec.codes[0] ?? 'illustristng_arepo';
 }
 
-export function defaultLocalDestination(suite: DreamsSuiteId, dmModel: DreamsDmModelId): string {
-  return `~/dreams-data/${suite}/${dmModel}/`;
-}
-
 /**
- * Strictly sanitizes a user-provided local destination path for safe inclusion in a
- * single-quoted `globus transfer` CLI command. Removes shell metacharacters, command
- * substitution sequences, quotes, control characters, and `..` path traversal segments.
+ * Sanitizes a user-provided absolute local folder for use in a `globus transfer` command.
+ * Empty input stays empty (the user must choose a folder); the server rejects relative paths
+ * by making them absolute, so only absolute paths are accepted.
  */
-export function sanitizeLocalDestinationPath(
-  rawPath: string,
-  suite: DreamsSuiteId = 'mass_varied',
-  dmModel: DreamsDmModelId = 'cdm',
-): SanitizedDestinationResult {
+export function sanitizeLocalDestinationPath(rawPath: string): SanitizedDestinationResult {
   const warnings: string[] = [];
   const trimmed = (rawPath ?? '').trim();
-  const fallback = defaultLocalDestination(suite, dmModel);
-
-  if (!trimmed) {
-    return { sanitized: fallback, modified: false, warnings };
-  }
+  if (!trimmed) return { sanitized: '', modified: false, warnings };
 
   let cleaned = trimmed;
-
   if (SHELL_METACHAR_RE.test(cleaned)) {
-    warnings.push('Removed shell metacharacters from destination path for safety.');
-    cleaned = cleaned.replace(SHELL_METACHAR_RE, '');
+    warnings.push('Removed shell characters from the folder.');
+    cleaned = cleaned.replace(new RegExp(SHELL_METACHAR_RE.source, 'g'), '');
   }
-
   if (UNSAFE_PATH_CHAR_RE.test(cleaned)) {
-    warnings.push('Stripped unsupported path characters (spaces or special symbols).');
+    warnings.push('Replaced unsupported characters in the folder.');
     cleaned = cleaned.replace(UNSAFE_PATH_CHAR_RE, '_');
   }
 
-  // Normalize repeated slashes and reject path traversal segments.
-  const isAbsolute = cleaned.startsWith('/');
-  const startsTilde = cleaned.startsWith('~/') || cleaned === '~';
-  const rawSegments = cleaned.split('/').filter((seg) => seg.length > 0);
-  const safeSegments: string[] = [];
+  const segments: string[] = [];
   let strippedTraversal = false;
-
-  for (let i = 0; i < rawSegments.length; i++) {
-    const seg = rawSegments[i];
-    if (i === 0 && seg === '~' && startsTilde) {
-      safeSegments.push('~');
-      continue;
-    }
+  for (const seg of cleaned.split('/').filter((x) => x.length > 0)) {
     if (seg === '..' || seg === '.') {
       strippedTraversal = true;
       continue;
     }
-    // Strip leading dashes from a segment that could be misread as CLI flags if unquoted.
-    const noLeadingDash = seg.replace(/^-+/, '');
-    if (noLeadingDash.length > 0) {
-      safeSegments.push(noLeadingDash);
-    }
+    const noDash = seg.replace(/^-+/, '');
+    if (noDash) segments.push(noDash);
   }
+  if (strippedTraversal) warnings.push('Removed . and .. from the folder.');
 
-  if (strippedTraversal) {
-    warnings.push('Removed relative traversal segments (. or ..) from destination path.');
+  if (!cleaned.startsWith('/') || segments.length === 0) {
+    warnings.push('Use an absolute folder such as /scratch/you/dreams.');
+    return { sanitized: '', modified: true, warnings };
   }
+  const rebuilt = `/${segments.join('/')}/`;
+  return { sanitized: rebuilt, modified: rebuilt !== trimmed && `${trimmed}/` !== rebuilt, warnings };
+}
 
-  let rebuilt = safeSegments.join('/');
-  if (isAbsolute) {
-    rebuilt = `/${rebuilt}`;
-  }
+function expectedFilesFor(code: DreamsCodeId): string[] {
+  const spec = DREAMS_SIMULATION_CODES.find((c) => c.id === code);
+  return spec ? [spec.snapshotPattern, spec.catalogPattern] : [];
+}
 
-  if (!rebuilt || rebuilt === '/' || rebuilt === '~') {
-    warnings.push('Reverted to default safe destination path.');
-    return { sanitized: fallback, modified: true, warnings };
-  }
-
-  if (!rebuilt.endsWith('/')) {
-    rebuilt = `${rebuilt}/`;
-  }
-
-  const modified = rebuilt !== trimmed && `${trimmed}/` !== rebuilt;
-  return { sanitized: rebuilt, modified, warnings };
+function cleanRemotePath(raw: string): string {
+  const t = (raw ?? '').trim();
+  if (!t.startsWith('/') || /[^A-Za-z0-9._/-]/.test(t) || t.split('/').includes('..')) return '';
+  return t;
 }
 
 /**
- * Deterministic offline Globus transfer plan builder.
- * Produces the exact same sanitized `globus transfer` command offline as online.
+ * Builds the plan from user-supplied fields only. The command is emitted only when the
+ * collection endpoint, remote path, own endpoint and local folder are all present and valid.
  */
 export function buildOfflineGlobusPlan(req: DreamsGlobusPlanRequest): DreamsGlobusPlanResponse {
   const dmModel = normalizeDmModel(req.dm_model);
   const suite = normalizeSuite(req.suite);
   const code = normalizeCode(req.code, suite);
+  const dest = sanitizeLocalDestinationPath(req.local_destination);
+  const srcEp = (req.source_endpoint ?? '').trim();
+  const dstEp = (req.local_endpoint ?? '').trim();
+  const srcPath = cleanRemotePath(req.source_path);
 
-  const dmSpec = DREAMS_DM_MODELS.find((m) => m.id === dmModel) ?? DREAMS_DM_MODELS[0];
-  const suiteSpec = DREAMS_SUITES.find((s) => s.id === suite) ?? DREAMS_SUITES[2];
-  const destCheck = sanitizeLocalDestinationPath(req.local_destination, suite, dmModel);
+  const missing: string[] = [];
+  if (!ENDPOINT_RE.test(srcEp)) missing.push('Collection endpoint ID');
+  if (!srcPath) missing.push('Collection path');
+  if (!ENDPOINT_RE.test(dstEp)) missing.push('Your endpoint ID');
+  if (!dest.sanitized) missing.push('Local folder');
 
-  const codeDir =
-    code === 'ramses' ? 'RAMSES' : code === 'nbody' ? 'Nbody' : 'TNG';
-  const remotePath = `/DREAMS/${suiteSpec.remoteDir}/${codeDir}/${dmSpec.remoteDir}/`;
-  const transferLabel = `DREAMS-${suiteSpec.remoteDir}-${dmSpec.remoteDir}`;
-
-  const globusCommand = [
-    'globus transfer',
-    '--recursive',
-    '--sync-level checksum',
-    `--label '${transferLabel}'`,
-    `'${DREAMS_GLOBUS_SOURCE_ENDPOINT}:${remotePath}'`,
-    `'${DREAMS_GLOBUS_DEST_ENDPOINT}:${destCheck.sanitized}'`,
-  ].join(' ');
+  const globusCommand = missing.length
+    ? ''
+    : `globus transfer ${srcEp}:${srcPath} ${dstEp}:${dest.sanitized} --recursive --label "HaloSight DREAMS"`;
 
   return {
     dm_model: dmModel,
     suite,
     code,
-    remote_path: remotePath,
-    local_destination: destCheck.sanitized,
+    local_destination: dest.sanitized,
     globus_command: globusCommand,
+    missing,
+    expected_files: expectedFilesFor(code),
     data_access_url: DREAMS_DATA_ACCESS_URL,
-    warnings: destCheck.warnings,
+    warnings: dest.warnings,
     source: 'offline',
   };
 }
 
 /**
- * Calls `POST /api/dreams/globus-plan` when the HaloSight backend is reachable and supports it,
- * or falls back seamlessly to the deterministic offline command builder.
+ * Asks `POST /api/dreams/globus-plan` to validate the request. The server's `remote_path` and
+ * `commands.transfer` are templates built from an unsourced layout, so they are not shown;
+ * only its normalised `local_path`, `expected_files` and error text are used. On any failure
+ * the browser-checked plan is returned with `notice` saying why.
  */
 export async function requestDreamsGlobusPlan(
   req: DreamsGlobusPlanRequest,
   fetchImpl: typeof fetch = fetch,
 ): Promise<DreamsGlobusPlanResponse> {
-  const offlinePlan = buildOfflineGlobusPlan(req);
+  const local = buildOfflineGlobusPlan(req);
+  const fail = (notice: string): DreamsGlobusPlanResponse => ({ ...local, notice });
+  if (!local.local_destination) return fail('Enter a local folder to check with the server.');
 
   try {
+    const body: Record<string, string> = {
+      sim_type: API_SIM_TYPE[local.suite],
+      dm_model: API_DM_MODEL[local.dm_model],
+      code: API_CODE[local.code],
+      local_path: local.local_destination,
+    };
+    if (ENDPOINT_RE.test((req.local_endpoint ?? '').trim())) {
+      body.local_endpoint_id = req.local_endpoint.trim();
+    }
     const res = await fetchImpl(`${API_BASE}/api/dreams/globus-plan`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        dm_model: offlinePlan.dm_model,
-        suite: offlinePlan.suite,
-        code: offlinePlan.code,
-        local_destination: offlinePlan.local_destination,
-      }),
+      body: JSON.stringify(body),
     });
-
     if (!res.ok) {
-      return offlinePlan;
+      let detail = `HTTP ${res.status}`;
+      try {
+        const err = (await res.json()) as { error?: unknown };
+        if (typeof err?.error === 'string') detail = err.error;
+      } catch {
+        /* keep status text */
+      }
+      return fail(`Server rejected the request: ${detail}`);
     }
-
-    const payload = (await res.json()) as Partial<DreamsGlobusPlanResponse> | null;
-    if (!payload || typeof payload.globus_command !== 'string') {
-      return offlinePlan;
+    const p = (await res.json()) as {
+      local_path?: unknown;
+      expected_files?: unknown;
+      commands?: { transfer?: unknown };
+    } | null;
+    if (!p || typeof p.local_path !== 'string' || typeof p.commands?.transfer !== 'string') {
+      return fail('Server reply was not a DREAMS plan.');
     }
-
-    // Validate backend command has no unsafe shell metacharacters outside expected single quotes.
-    const cmd = payload.globus_command.trim();
-    if (!cmd.startsWith('globus transfer ') || /[;&|$`<>!\r\n\0]/.test(cmd)) {
-      return offlinePlan;
-    }
-
-    const mergedWarnings = [
-      ...offlinePlan.warnings,
-      ...(Array.isArray(payload.warnings)
-        ? payload.warnings.filter((w): w is string => typeof w === 'string')
-        : []),
-    ];
-
+    const normalised = sanitizeLocalDestinationPath(p.local_path);
     return {
-      dm_model: offlinePlan.dm_model,
-      suite: offlinePlan.suite,
-      code: offlinePlan.code,
-      remote_path:
-        typeof payload.remote_path === 'string' && payload.remote_path.startsWith('/')
-          ? payload.remote_path
-          : offlinePlan.remote_path,
-      local_destination:
-        typeof payload.local_destination === 'string'
-          ? sanitizeLocalDestinationPath(
-              payload.local_destination,
-              offlinePlan.suite,
-              offlinePlan.dm_model,
-            ).sanitized
-          : offlinePlan.local_destination,
-      globus_command: cmd,
-      data_access_url: DREAMS_DATA_ACCESS_URL,
-      warnings: Array.from(new Set(mergedWarnings)),
+      ...local,
+      local_destination: normalised.sanitized || local.local_destination,
+      expected_files: Array.isArray(p.expected_files)
+        ? p.expected_files.filter((f): f is string => typeof f === 'string')
+        : local.expected_files,
       source: 'api',
     };
   } catch {
-    return offlinePlan;
+    return fail('Server not reachable.');
   }
 }
