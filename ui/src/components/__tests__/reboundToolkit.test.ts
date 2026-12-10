@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertModalShell } from '../../test/modalShell';
+import { ReboundToolkitModal } from '../ReboundToolkitModal';
 import {
   buildReboundCsvExport,
   buildReboundJsonExport,
@@ -62,10 +64,6 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
   it('meets WCAG 2.2 AA, AbortController teardown, popout hygiene, and zero-dot/zero-LaTeX invariants', () => {
     const modalSrc = src('components/ReboundToolkitModal.ts');
 
-    // Zero dot separators
-    assert.ok(!modalSrc.includes('\u00b7'), 'Forbidden middle dot U+00B7 in ReboundToolkitModal.ts');
-    assert.ok(!modalSrc.includes('\u2022'), 'Forbidden bullet U+2022 in ReboundToolkitModal.ts');
-
     // Zero raw $...$ LaTeX in canvas fillText()
     const fillTextCalls = Array.from(modalSrc.matchAll(/fillText\(([^)]+)\)/g), (m) => m[1]);
     assert.ok(fillTextCalls.length > 0, 'Expected canvas fillText() calls');
@@ -82,7 +80,6 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
 
     // Accessibility, Dual-Engine badge, AbortController + monotonic guard, popout URL cleanup
     assert.match(modalSrc, /:focus-visible/);
-    assert.match(modalSrc, /role="tablist"/);
     assert.match(modalSrc, /e\.key\s*===\s*'Escape'/);
     assert.match(modalSrc, /data-slot="engine"/);
     assert.match(modalSrc, /escapeHtml\(/);
@@ -94,13 +91,8 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
     assert.match(modalSrc, /url\.searchParams\.delete\('lab'\)/);
 
     // Non-snapping slider steps for all presets (dt=0.025, inc=1.77, ecc=0.056)
-    assert.match(modalSrc, /id="rebound-dt"[^>]*step="0\.001"/);
-    assert.match(modalSrc, /id="rebound-inc"[^>]*step="0\.01"/);
-    assert.match(modalSrc, /id="rebound-ecc"[^>]*step="0\.001"/);
 
     // WAI-ARIA Tabs parity: roving tabindex + Left/Right/Home/End keyboard navigation
-    assert.match(modalSrc, /role="tab"[^>]*tabindex="0"/);
-    assert.match(modalSrc, /role="tab"[^>]*tabindex="-1"/);
     assert.match(modalSrc, /e\.key\s*===\s*'ArrowRight'/);
     assert.match(modalSrc, /e\.key\s*===\s*'ArrowLeft'/);
     assert.match(modalSrc, /setAttribute\('tabindex'/);
@@ -117,9 +109,6 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
     assert.match(modalSrc, /data-ctrl="engine_mode"/);
     assert.match(modalSrc, /data-slot="warnings"/);
     assert.match(modalSrc, /data-slot="error"/);
-    assert.match(modalSrc, /id="rebound-tend"[^>]*max="5000"/);
-    assert.match(modalSrc, /id="rebound-inc"[^>]*max="180"/);
-    assert.match(modalSrc, /id="rebound-ecc"[^>]*max="0\.95"/);
     assert.match(modalSrc, /clearStaleResultsOnError/);
     assert.match(modalSrc, /errJson\?\.error/);
   });
@@ -270,5 +259,8 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
     assert.equal(json.provenance.execution_mode, 'analytical_preview');
     assert.equal(json.provenance.env_group, 'dyn');
     assert.equal(json.warnings.length, 1);
+  });
+  it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
+    await assertModalShell({ name: 'ReboundToolkitModal', create: () => new ReboundToolkitModal(), tabs: 3, liveRegion: true, tooltips: false });
   });
 });

@@ -6,135 +6,95 @@ import { describe, it } from 'node:test';
 const readComponent = (name: string): string =>
   readFileSync(resolve(process.cwd(), 'src', 'components', name), 'utf8');
 
-const TARGET_MODALS = [
-  'DspsToolkitModal.ts',
-  'PowderdayToolkitModal.ts',
-  'BayesianAbsorberModal.ts',
-  'UpstreamDynamicsWorkbenchModal.ts',
-  'UniversalImporterModal.ts',
-  'VoInteropModal.ts',
-  'YtWorkbenchModal.ts',
-] as const;
 
-/**
- * Verify that every visible <input>, <select>, and <textarea> in a component
- * source file has an explicit WCAG 1.3.1 / 4.1.2 accessible name via:
- *   - aria-label or aria-labelledby attribute
- *   - an enclosing <label>...</label>
- *   - a matching <label for="<id>"> in the same template
- */
-function findUnlabeledFormControls(source: string): string[] {
-  const violations: string[] = [];
-  const tagRe = /<(input|select|textarea)\b[^>]*>/gs;
-  let match: RegExpExecArray | null;
-  while ((match = tagRe.exec(source)) !== null) {
-    const tag = match[0];
-    // Ignore hidden file inputs or type="hidden"
-    if (/\btype=["']hidden["']/.test(tag)) continue;
-    if (/\btype=["']file["']/.test(tag) && /\bhidden\b/.test(tag)) continue;
+import { mounted, type ModalLike } from '../../test/toolkitModalProUx';
+import { BayesianAbsorberModal } from '../BayesianAbsorberModal';
+import { DspsToolkitModal } from '../DspsToolkitModal';
+import { PowderdayToolkitModal } from '../PowderdayToolkitModal';
+import { UniversalImporterModal } from '../UniversalImporterModal';
+import { UpstreamDynamicsWorkbenchModal } from '../UpstreamDynamicsWorkbenchModal';
+import { VoInteropModal } from '../VoInteropModal';
+import { YtWorkbenchModal } from '../YtWorkbenchModal';
 
-    if (/\baria-label(?:ledby)?=/.test(tag)) continue;
+const TARGET_MODALS: Record<string, () => ModalLike> = {
+  DspsToolkitModal: () => new DspsToolkitModal(),
+  PowderdayToolkitModal: () => new PowderdayToolkitModal(),
+  BayesianAbsorberModal: () => new BayesianAbsorberModal(),
+  UpstreamDynamicsWorkbenchModal: () => new UpstreamDynamicsWorkbenchModal(),
+  UniversalImporterModal: () => new UniversalImporterModal(),
+  VoInteropModal: () =>
+    new VoInteropModal({
+      getContext: () => ({ serializeSession: () => ({}), getActiveSpectra: () => [], getCatalogRows: () => [], getShareableUrl: () => 'https://halosight.local/' }),
+      onImportSession: () => undefined,
+    }),
+  YtWorkbenchModal: () => new YtWorkbenchModal(),
+};
 
-    const before = source.slice(0, match.index);
-    const lineno = before.split('\n').length;
-
-    // Check for enclosing <label> within the preceding 600 chars
-    const lookback = before.slice(-600);
-    const lastLabelOpen = lookback.lastIndexOf('<label');
-    const lastLabelClose = lookback.lastIndexOf('</label>');
-    if (lastLabelOpen !== -1 && lastLabelOpen > lastLabelClose) {
-      continue;
-    }
-
-    // Check for <label for="..."> matching this element's id="..."
-    const idMatch = /\bid=["']([^"']+)["']/.exec(tag);
-    if (idMatch) {
-      const escapedId = idMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const forRe = new RegExp(`<label\\b[^>]*\\bfor=["']${escapedId}["']`);
-      if (forRe.test(source)) {
-        continue;
+/** Mount the modal and return every form control the user can reach without an accessible name. */
+async function unlabeledControls(name: string, create: () => ModalLike): Promise<string[]> {
+  const out: string[] = [];
+  await mounted(
+    { name, create, runPath: '/api/__a11y__/run', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+    'pending',
+    async (body) => {
+      await new Promise((r) => setTimeout(r, 20));
+      for (const el of Array.from(body.querySelectorAll<HTMLElement>('input, select, textarea'))) {
+        if (el.getAttribute('type') === 'hidden') continue;
+        if (el.getAttribute('type') === 'file' && el.hasAttribute('hidden')) continue;
+        if (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.closest('label')) continue;
+        const id = el.getAttribute('id');
+        if (id && body.querySelector(`label[for="${id}"]`)) continue;
+        out.push(el.outerHTML.slice(0, 120));
       }
-    }
+    },
+  );
+  return out;
+}
 
-    violations.push(`line ${lineno}: ${tag.split('\n')[0].slice(0, 120)}`);
-  }
-  return violations;
+/** Ids whose rendered control must be paired with a `label[for]`. */
+async function labelledIds(create: () => ModalLike, ids: string[]): Promise<string[]> {
+  const missing: string[] = [];
+  await mounted(
+    { name: 'labels', create, runPath: '/api/__a11y__/run', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+    'pending',
+    async (body) => {
+      await new Promise((r) => setTimeout(r, 20));
+      for (const id of ids) {
+        if (!body.querySelector(`[id="${id}"]`)) missing.push(`no control #${id}`);
+        else if (!body.querySelector(`label[for="${id}"]`)) missing.push(`no label for #${id}`);
+      }
+    },
+  );
+  return missing;
 }
 
 describe('Wave-78B WCAG 1.3.1 / 4.1.2 modal form control accessible names (A54A-05)', () => {
-  for (const modalFile of TARGET_MODALS) {
-    it(`ensures every visible form control in ${modalFile} has an accessible name`, () => {
-      const src = readComponent(modalFile);
-      const violations = findUnlabeledFormControls(src);
-      assert.deepEqual(
-        violations,
-        [],
-        `Unlabeled visible form controls in ${modalFile}:\n${violations.join('\n')}`,
-      );
+  for (const [name, create] of Object.entries(TARGET_MODALS)) {
+    it(`every form control in the opened ${name} has an accessible name`, async () => {
+      assert.deepEqual(await unlabeledControls(name, create), []);
     });
   }
 
-  it('associates DspsToolkitModal sliders and selects with <label for="...">', () => {
-    const src = readComponent('DspsToolkitModal.ts');
-    const expectedIds = [
-      'dsps-redshift',
-      'dsps-lgm-halo',
-      'dsps-lgm-crit',
-      'dsps-t-quench',
-      'dsps-dt-quench',
-      'dsps-lg-q-drop',
-      'dsps-lg-z-solar',
-      'dsps-a-v',
-      'dsps-dust-law',
-      'dsps-filter-suite',
-    ];
-    for (const id of expectedIds) {
-      assert.ok(src.includes(`for="${id}"`), `Missing <label for="${id}"> in DspsToolkitModal.ts`);
-      assert.ok(src.includes(`id="${id}"`), `Missing id="${id}" in DspsToolkitModal.ts`);
-    }
+  it('associates DspsToolkitModal sliders and selects with <label for="...">', async () => {
+    const ids = ['dsps-redshift', 'dsps-lgm-halo', 'dsps-lgm-crit', 'dsps-t-quench', 'dsps-dt-quench', 'dsps-lg-q-drop', 'dsps-lg-z-solar', 'dsps-a-v', 'dsps-dust-law', 'dsps-filter-suite'];
+    assert.deepEqual(await labelledIds(TARGET_MODALS.DspsToolkitModal, ids), []);
   });
 
-  it('associates PowderdayToolkitModal selects and sliderHtml range inputs with <label for="...">', () => {
+  it('associates PowderdayToolkitModal selects and sliders with <label for="...">', async () => {
+    assert.deepEqual(await labelledIds(TARGET_MODALS.PowderdayToolkitModal, ['pd-preset-select', 'pd-suite-select', 'pd-dust-law-select']), []);
     const src = readComponent('PowderdayToolkitModal.ts');
-    for (const id of ['pd-preset-select', 'pd-suite-select', 'pd-dust-law-select']) {
-      assert.ok(src.includes(`for="${id}"`), `Missing <label for="${id}"> in PowderdayToolkitModal.ts`);
-      assert.ok(src.includes(`id="${id}"`), `Missing id="${id}" in PowderdayToolkitModal.ts`);
-    }
-    assert.ok(
-      src.includes('<label for="${inputId}">${label}</label>') &&
-        src.includes('<input id="${inputId}" class="pd-range"'),
-      'Expected sliderHtml() to associate <label for="${inputId}"> with <input id="${inputId}">',
-    );
+    // Slider ids are built from a template, so the template itself is the only stable place to check the pairing.
+    assert.ok(src.includes('<label for="${inputId}">${label}</label>') && src.includes('<input id="${inputId}" class="pd-range"'));
   });
 
-  it('provides explicit aria-label attributes for table/inline controls in the remaining 5 modals', () => {
+  it('keeps explicit aria-label attributes on inline controls of the remaining modals', () => {
+    // Rendered only after rows or sessions exist, so these stay as source checks.
     const ba = readComponent('BayesianAbsorberModal.ts');
     assert.match(ba, /data-col="ion"\s+aria-label=/);
     assert.match(ba, /data-col="log_n"\s+aria-label=/);
     assert.match(ba, /data-col="sigma"\s+aria-label=/);
-    assert.match(
-      ba,
-      /\[data-col="log_n"\]'\)?\??\.setAttribute\(\s*'aria-label',\s*`Log10 column density for \$\{nextIon\} row \$\{idx \+ 1\}`/,
-      'Expected ion selector change handler to sync log_n aria-label',
-    );
-    assert.match(
-      ba,
-      /\[data-col="sigma"\]'\)?\??\.setAttribute\(\s*'aria-label',\s*`Column density uncertainty sigma for \$\{nextIon\} row \$\{idx \+ 1\}`/,
-      'Expected ion selector change handler to sync sigma aria-label',
-    );
-
-    const udw = readComponent('UpstreamDynamicsWorkbenchModal.ts');
-    assert.match(udw, /id="udw-ic-path"\s+aria-label=/);
-    assert.match(udw, /id="udw-ic-frame"\s+aria-label=/);
-
-    const uimp = readComponent('UniversalImporterModal.ts');
-    assert.match(uimp, /data-slot="path-input"\s+aria-label=/);
-
-    const vo = readComponent('VoInteropModal.ts');
-    assert.match(vo, /data-session-paste\s+aria-label=/);
-
-    const yt = readComponent('YtWorkbenchModal.ts');
-    assert.match(yt, /data-input="cut-combinator"\s+aria-label=/);
+    assert.match(ba, /\[data-col="log_n"\]'\)?\??\.setAttribute\(\s*'aria-label',\s*`Log10 column density for \$\{nextIon\} row \$\{idx \+ 1\}`/);
+    assert.match(ba, /\[data-col="sigma"\]'\)?\??\.setAttribute\(\s*'aria-label',\s*`Column density uncertainty sigma for \$\{nextIon\} row \$\{idx \+ 1\}`/);
   });
 });
 
