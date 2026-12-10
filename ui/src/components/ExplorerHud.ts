@@ -31,6 +31,7 @@ import {
   SPECTRA_CAST_EVENT,
   type SpectraCastDetail,
 } from './explorerHudModel';
+import { setInlineParts } from '../lib/inlineParts';
 
 export interface ExplorerHudActions {
   onCameraPreset: (preset: CameraPreset) => void;
@@ -469,7 +470,7 @@ export class ExplorerHud {
           <span class="exp-picker-dot" aria-hidden="true"></span>
           <span class="exp-picker-labels">
             <span class="exp-picker-title" data-slot="picker-title">Milky Way Analog</span>
-            <span class="exp-picker-sub mono" data-slot="picker-sub">TNG50 Spiral Galaxy | 1.6M ly across</span>
+            <span class="exp-picker-sub mono cgs-parts" data-slot="picker-sub"><span>TNG50 Spiral Galaxy</span> <span>1.6M ly across</span></span>
           </span>
           <svg class="exp-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M4 6l4 4 4-4"/>
@@ -1065,7 +1066,7 @@ export class ExplorerHud {
         : `${Math.round(spanLy).toLocaleString()} ly across`;
 
     this.pickerTitleEl.textContent = stop ? stop.title : fallback.title;
-    this.pickerSubEl.textContent = `${stop ? stop.subtitle : obj.suite} | ${shortLy}`;
+    setInlineParts(this.pickerSubEl, [stop ? stop.subtitle : obj.suite, shortLy]);
 
     this.storyTagEl.textContent = stop ? stop.environmentTag : fallback.tag;
     this.storyHeadingEl.textContent = stop ? stop.title : fallback.title;

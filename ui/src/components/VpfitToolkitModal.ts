@@ -613,7 +613,7 @@ export class VpfitToolkitModal {
           <div class="vpfit-title-group">
             <h2 id="vpfit-modal-title" class="vpfit-title">VPFIT / VoigtFit Absorber</h2>
             <span class="vpfit-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical Voigt profile preview; switches to Real Upstream when VoigtFit executes">Analytical Preview</span>
-            <span class="vpfit-cite-tag">Carswell &amp; Webb (2014) | Krogager (2018)</span>
+            <span class="vpfit-cite-tag cgs-parts"><span>Carswell &amp; Webb (2014)</span> <span>Krogager (2018)</span></span>
           </div>
           <div class="vpfit-controls">
             <label class="vpfit-field">
