@@ -16,6 +16,7 @@ import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { headerViewTooltips, noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
 import { latestView3dRules, starToggleReasons, VIEW3D_RULES_EVENT } from '../lib/controlGate';
+import { runFeedbackCommand, type FeedbackCommand } from '../lib/feedbackReport';
 import { WorkspaceBar } from './WorkspaceBar';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
 import { pinDropdown, scrollSidewaysOnWheel, unpinDropdown } from '../lib/headerMenuPlacement';
@@ -92,6 +93,7 @@ export interface TopHeaderActions {
   onExportSession?: () => void;
   onCopyLink?: () => void;
   onOpenShortcuts?: () => void;
+  onFeedback?: (cmd: FeedbackCommand) => void;
 }
 
 type MenuName = 'file' | 'view' | 'help' | null;
@@ -647,6 +649,15 @@ export class TopHeader {
                 <span>Data Credits &amp; Citations</span>
               </button>
               <div class="menu-divider"></div>
+              <button class="menu-option" role="menuitem" data-cmd="report-problem">
+                <span>Report a Problem</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="send-feedback">
+                <span>Send Feedback</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="copy-diagnostics">
+                <span>Copy Diagnostics</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="open-github">
                 <span>GitHub Repository &amp; Issues ↗</span>
               </button>
@@ -1319,6 +1330,13 @@ export class TopHeader {
       case 'open-github':
         uisfx.play('click');
         window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
+        break;
+      case 'report-problem':
+      case 'send-feedback':
+      case 'copy-diagnostics':
+        uisfx.play('click');
+        if (this.actions.onFeedback) this.actions.onFeedback(cmd);
+        else void runFeedbackCommand(cmd);
         break;
       case 'open-labs-hub':
         this.actions.onOpenLabsHub?.();

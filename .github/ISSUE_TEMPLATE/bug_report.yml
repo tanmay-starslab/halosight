@@ -1,0 +1,43 @@
+name: Report a problem
+description: Something in HaloSight is broken, wrong, or confusing
+title: "[Bug] "
+labels: ["type: bug", "status: needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Opened from Help, Report a Problem, the fields below are pre-filled. Nothing is sent until you press Submit. Please review the diagnostics and remove anything private.
+  - type: input
+    id: version
+    attributes:
+      label: HaloSight version
+      description: Help, About HaloSight, or the version printed by `cgs --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Data set or preset used, the clicks or command, and any error text.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Pre-filled by the app. No file paths or user names are included.
+      render: text

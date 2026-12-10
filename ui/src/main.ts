@@ -130,6 +130,7 @@ import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
 import { createLazyBgActivityController } from './lib/bgActivityLazy';
 import { createToastController } from './lib/toastController';
+import { runFeedbackCommand } from './lib/feedbackReport';
 import {
   consumeEscapeEvent,
   hasOpenMenuOverlay,
@@ -888,6 +889,9 @@ function bootstrap(): () => void {
       void copyShareableLink();
     },
     onOpenShortcuts: () => toggleShortcutsModal(),
+    onFeedback: (cmd) => {
+      void runFeedbackCommand(cmd, (msg, sub) => showToast(msg, sub), copyTextReliable);
+    },
   });
 
   const showToast = createToastController(root, {
@@ -4831,6 +4835,9 @@ function bootstrap(): () => void {
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenDocs: () => openDocsPortal(),
+      onFeedback: (cmd) => {
+        void runFeedbackCommand(cmd, (msg, sub) => showToast(msg, sub), copyTextReliable);
+      },
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),

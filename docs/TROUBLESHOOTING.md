@@ -91,3 +91,12 @@ export PATH="$HOME/.cargo/bin:$PATH"
 rustup component add clippy
 make check
 ```
+
+## Reporting a problem or sending feedback
+
+Use Help, Report a Problem or Help, Send Feedback (also in the command palette). HaloSight opens a pre-filled GitHub issue form in your browser, or in the system browser on desktop. Nothing is sent by the app: there is no telemetry and no server-side collection, so the issue exists only if you press Submit on GitHub.
+
+The pre-filled diagnostics are the HaloSight version, build commit when known, engine (desktop, local server or browser), OS and browser name, current scale, suite, object id and view, and the last error message shown. File paths and user names are removed. If the list is too long for a link it is cut and says so. Help, Copy Diagnostics copies the same text for email or chat.
+
+Security issues go through a private advisory instead, see [SECURITY.md](../SECURITY.md).
+
