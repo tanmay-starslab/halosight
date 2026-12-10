@@ -1012,6 +1012,15 @@ pub fn hii_fraction_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshi
         .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 3))
 }
 
+/// CLOUDY c23.01 / FG20 electron density per hydrogen, `n_e / n_H` (extra LUT row 4, stored as
+/// `n_e / (1.5 n_H)`; see `NE_NORM` in `scripts/cloudy_c23_fg20_grid.py`). Includes the
+/// electrons from He and the metals, which the `1.16 f(H II) + 1e-4 f(H I)` closure misses in
+/// cool dense gas (#2783).
+pub fn ne_over_nh_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> f64 {
+    1.5 * InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
+        .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 4))
+}
+
 /// Exact CLOUDY c17.03 4D quadrilinear `log10(f_ion)` given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
 /// Returns `f64::NEG_INFINITY` when the ionization fraction is below the `-12.0` table floor.
 #[inline]
@@ -3578,6 +3587,8 @@ where
     // Self-consistent electron density (fully ionized H + He gives n_e/n_H ~= 1.16; residual floor in neutral gas).
     let n_e_cm3 = match n_e_override {
         Some(ne) if ne.is_finite() && ne >= 0.0 => ne,
+        // Embedded c23.01 table (exact H II available): CLOUDY's own n_e.
+        _ if exact_hii.is_some() => n_h_cm3 * ne_over_nh_c23(n_h_cm3, temp_k, metallicity_zsun, redshift),
         _ => n_h_cm3 * (1.16 * f_hii + 1.0e-4 * f_hi),
     };
 
