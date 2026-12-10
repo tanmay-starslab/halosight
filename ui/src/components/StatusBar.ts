@@ -147,6 +147,8 @@ function ensureStatusBarStyles(): void {
       box-shadow: none;
     }
     .status-bar .status-link-btn {
+      white-space: nowrap;
+      flex-shrink: 0;
       font-size: 12px;
       min-height: 24px;
       min-width: 24px;
