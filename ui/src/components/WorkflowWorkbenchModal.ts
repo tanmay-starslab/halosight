@@ -129,8 +129,8 @@ export class WorkflowWorkbenchModal {
         </div>
 
         <div class="wf-footer">
-          <span class="wf-footer-meta mono" data-slot="footer-meta">
-            Deep-linkable via ?workflow=&lt;id&gt;&amp;step=&lt;n&gt; | Progress saved locally
+          <span class="wf-footer-meta mono cgs-parts" data-slot="footer-meta">
+            <span>Deep-linkable via ?workflow=&lt;id&gt;&amp;step=&lt;n&gt;</span> <span>Progress saved locally</span>
           </span>
           <div class="wf-footer-right">
             <span class="wf-footer-hint">Click any pipeline step node to jump directly into that lab</span>

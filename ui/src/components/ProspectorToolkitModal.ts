@@ -30,6 +30,7 @@ import {
   type SedPhotometryInputPoint,
   type UpstreamSedExecutionResult,
 } from '../lib/sedSpectraRealTools';
+import { setInlineParts } from '../lib/inlineParts';
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
 export type ProspectorPresetId =
   | 'star_forming_disk'
@@ -1166,7 +1167,11 @@ export class ProspectorToolkitModal {
       }
     }
     if (best) {
-      this.hoverReadoutEl.textContent = `Obs ${best.obs_wave_um.toFixed(3)} \u03bcm | Rest ${best.rest_wave_um.toFixed(3)} \u03bcm | Total ${best.total_flux_ujy.toPrecision(3)} \u03bcJy`;
+      setInlineParts(this.hoverReadoutEl, [
+        `Obs ${best.obs_wave_um.toFixed(3)} \u03bcm`,
+        `Rest ${best.rest_wave_um.toFixed(3)} \u03bcm`,
+        `Total ${best.total_flux_ujy.toPrecision(3)} \u03bcJy`,
+      ]);
     }
   }
 

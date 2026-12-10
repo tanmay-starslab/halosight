@@ -23,6 +23,7 @@ import type { AdaptiveLodBrick3D, AdaptiveLodViewportState } from './Viewport3D'
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
 export interface AdaptiveLodModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onSyncViewportLod?: (state: AdaptiveLodViewportState) => void;
@@ -1371,7 +1372,7 @@ export class AdaptiveLodModal {
         this.redrawSliceCanvas();
         this.opts.onNotify?.(
           `Focused ${hotspot.classification} in 3D`,
-          `r = ${hotspot.radius_kpc.toFixed(1)} kpc | L${hotspot.depth} (dx = ${hotspot.voxel_size_kpc.toFixed(2)} kpc)`,
+          joinInlineParts([`r = ${hotspot.radius_kpc.toFixed(1)} kpc`, `L${hotspot.depth} (dx = ${hotspot.voxel_size_kpc.toFixed(2)} kpc)`]),
         );
       });
     });
@@ -1570,7 +1571,7 @@ export class AdaptiveLodModal {
       lx += 34;
     }
 
-    this.sliceMetaEl.textContent = `${m.non_empty_leaf_nodes} active bricks | ${m.empty_leaf_nodes} empty skipped`;
+    setInlineParts(this.sliceMetaEl, [`${m.non_empty_leaf_nodes} active bricks`, `${m.empty_leaf_nodes} empty skipped`]);
   }
 
   private redrawHistogramCanvas(): void {
