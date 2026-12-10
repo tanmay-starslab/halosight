@@ -28,6 +28,7 @@ export async function mountRealToolsModal(
     bar: HTMLElement;
     requests: { path: string; body: Record<string, unknown> }[];
     notes: string[];
+    blobCount: () => number;
   }) => Promise<void>,
 ): Promise<void> {
   await withDom(async ({ document }) => {
@@ -50,6 +51,12 @@ export async function mountRealToolsModal(
       }
       return json({ error: 'not found' }, 404);
     }) as typeof fetch;
+    let blobs = 0;
+    const origCreate = URL.createObjectURL;
+    URL.createObjectURL = ((b: Blob) => {
+      blobs++;
+      return origCreate ? origCreate.call(URL, b) : 'blob:test';
+    }) as typeof URL.createObjectURL;
     const modal = c.create((m) => notes.push(m));
     try {
       if (modal.el && !modal.el.isConnected) document.body.appendChild(modal.el);
@@ -57,7 +64,7 @@ export async function mountRealToolsModal(
       await tick(30);
       const bar = document.body.querySelector<HTMLElement>(`[data-realtools-bar="${c.toolkit}"]`);
       assert.ok(bar, `${c.file}: bar for '${c.toolkit}' must render inside the open modal`);
-      await fn({ root: document.body, bar, requests, notes });
+      await fn({ root: document.body, bar, requests, notes, blobCount: () => blobs });
     } finally {
       try {
         modal.close?.({ silent: true });
@@ -66,13 +73,14 @@ export async function mountRealToolsModal(
       }
       await tick(0);
       globalThis.fetch = origFetch;
+      URL.createObjectURL = origCreate;
     }
   });
 }
 
 /** Shared assertions for every modal that hosts a real-tools bar. */
 export async function assertRealToolsModal(c: RealToolsModalCase): Promise<void> {
-  await mountRealToolsModal(c, async ({ root, bar, requests, notes }) => {
+  await mountRealToolsModal(c, async ({ root, bar, requests, notes, blobCount }) => {
     // refreshEnvStatus ran on open and resolved this modal's own env group
     assert.ok(requests.some((r) => r.path === '/api/envs'), `${c.file}: must refresh managed env status on open`);
     assert.match(bar.querySelector('[data-rt-env-meta]')?.textContent ?? '', new RegExp(`Managed ${c.group} env ready`));
@@ -87,18 +95,22 @@ export async function assertRealToolsModal(c: RealToolsModalCase): Promise<void>
     assert.match(label, /^Upstream \(/, `${c.file}: bar badge after a successful run`);
     const outside = Array.from(root.querySelectorAll('*')).filter((e) => !bar.contains(e) && e.children.length === 0 && (e.textContent ?? '').includes(label));
     assert.ok(outside.length > 0, `${c.file}: header badge must show '${label}' via onStatusChanged`);
-    // script, JSON and CSV exports are wired: each is an enabled control that downloads or reports nothing to export yet
+    // script, JSON and CSV exports are wired: each is an enabled control, any message is an export outcome, and
+    // a missing/throwing getXExport (neither download nor notice) is caught for at least one control per modal
+    let observed = 0;
     for (const [sel, ext] of [['[data-rt-export-py]', '.py'], ['[data-rt-export-json]', '.json'], ['[data-rt-export-csv]', '.csv']] as const) {
       const btn = bar.querySelector<HTMLButtonElement>(sel);
       assert.ok(btn && !btn.disabled, `${c.file}: ${sel} must be an enabled control`);
       const before = notes.length;
+      const blobsBefore = blobCount();
       btn.click();
       await tick(5);
       const fresh = notes.slice(before);
+      if (fresh.length > 0 || blobCount() > blobsBefore) observed++;
       const re = new RegExp(`^Downloaded .*\\${ext}$|ready to export`);
-      // modals that do not forward onNotify stay silent; any message that does arrive must be an export outcome
       assert.ok(fresh.every((n) => re.test(n)), `${c.file}: ${sel} raised ${JSON.stringify(fresh)}`);
     }
+    assert.ok(observed >= 2, `${c.file}: at least two exports must download or notify (got ${observed})`);
     // hygiene: no dot or bullet separators, no native title tooltips
     assert.equal(/[\u00b7\u2022]/.test(root.textContent ?? ''), false, `${c.file}: no middle-dot or bullet separators`);
     assert.equal(root.querySelectorAll('[title]').length, 0, `${c.file}: no native title= tooltips`);

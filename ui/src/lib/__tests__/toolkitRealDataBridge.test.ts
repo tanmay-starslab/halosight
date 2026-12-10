@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import {
@@ -202,5 +204,12 @@ describe('toolkitRealDataBridge (Wave 3b real upload, honest provenance, hand-of
         globalThis.fetch = origFetch;
       }
     });
+  });
+
+  it('source-level: light-theme restyle rule and no dot separators anywhere in the module', () => {
+    // happy-dom does not apply the injected <style>, so the CSS rule and unrendered strings stay a source check
+    const src = readFileSync(resolve(process.cwd(), 'src/lib/toolkitRealDataBridge.ts'), 'utf8');
+    assert.match(src, /\[data-theme="light"\] \.hs-real-bridge-bar/);
+    assert.equal(/[\u00b7\u2022]/.test(src), false, 'no middle dot or bullet in module source');
   });
 });
