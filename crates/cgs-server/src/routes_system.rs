@@ -351,7 +351,13 @@ fn shared_sysinfo_telemetry_cache() -> SysinfoTelemetryCache {
 }
 
 fn sample_sysinfo_telemetry() -> TelemetrySnapshot {
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        return TelemetrySnapshot {
+            process_rss_bytes: None,
+            ram_used_mb: 0,
+            ram_total_mb: 0,
+        };
+    };
     sys.refresh_memory();
     let process_rss_bytes = sysinfo::get_current_pid().ok().and_then(|pid| {
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);

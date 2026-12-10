@@ -174,7 +174,7 @@ fn inspect_npz_fields(path: &Path) -> Result<Vec<DiscoveredField>, IoError> {
     let mut entry_names = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        entry_names.push(entry.name().to_string());
+        entry_names.push(entry.name()?.to_string());
     }
 
     let find_entry = |candidates: &[&str]| -> Option<String> {

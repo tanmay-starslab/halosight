@@ -100,7 +100,7 @@ fn build_kd_shards(entries: &mut [([f32; 3], u32)], depth: u32) -> Vec<KdShard> 
             pts.push(p);
             orig_ids.push(id);
         }
-        let tree = ImmutableKdTree::new_from_slice(&pts);
+        let tree = ImmutableKdTree::new_from_slice(&pts).expect("kd-tree build");
         return vec![KdShard {
             aabb_min,
             aabb_max,
@@ -371,7 +371,7 @@ impl SpatialIndex {
                     d2.sqrt() + support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap)
                 })
                 .fold(0.0_f64, f64::max);
-            (sr, KdBackend::Single(ImmutableKdTree::new_from_slice(&points)))
+            (sr, KdBackend::Single(ImmutableKdTree::new_from_slice(&points).expect("kd-tree build")))
         };
 
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -483,11 +483,14 @@ impl SpatialIndex {
         let one = std::num::NonZeroUsize::MIN;
         match &self.tree {
             KdBackend::Single(tree) => {
-                let nn = tree.nearest_one::<SquaredEuclidean>(&point_kpc);
+                let nn = tree.query(&point_kpc).nearest_one::<SquaredEuclidean<f32>>().execute();
                 let mut best_id = nn.item as usize;
                 if best_id != 0 {
                     if let Some(tied) = tree
-                        .best_n_within::<SquaredEuclidean>(&point_kpc, nn.distance, one)
+                        .query(&point_kpc)
+.best_n_within::<SquaredEuclidean<f32>>(nn.distance, one)
+.execute()
+                        .into_iter()
                         .next()
                     {
                         best_id = best_id.min(tied.item as usize);
@@ -509,7 +512,7 @@ impl SpatialIndex {
                     }
                 }
                 let first = &shards[closest_idx];
-                let nn0 = first.tree.nearest_one::<SquaredEuclidean>(&point_kpc);
+                let nn0 = first.tree.query(&point_kpc).nearest_one::<SquaredEuclidean<f32>>().execute();
                 let mut best_dist2 = nn0.distance;
                 let mut best_id = first.orig_ids[nn0.item as usize] as usize;
 
@@ -518,7 +521,7 @@ impl SpatialIndex {
                         continue;
                     }
                     let shard = &shards[i];
-                    let nn = shard.tree.nearest_one::<SquaredEuclidean>(&point_kpc);
+                    let nn = shard.tree.query(&point_kpc).nearest_one::<SquaredEuclidean<f32>>().execute();
                     let orig = shard.orig_ids[nn.item as usize] as usize;
                     if nn.distance < best_dist2 || (nn.distance == best_dist2 && orig < best_id) {
                         best_dist2 = nn.distance;
@@ -533,7 +536,10 @@ impl SpatialIndex {
                         let shard = &shards[i];
                         if let Some(tied) = shard
                             .tree
-                            .best_n_within::<SquaredEuclidean>(&point_kpc, best_dist2, one)
+                            .query(&point_kpc)
+.best_n_within::<SquaredEuclidean<f32>>(best_dist2, one)
+.execute()
+                            .into_iter()
                             .next()
                         {
                             let orig = shard.orig_ids[tied.item as usize] as usize;
@@ -576,7 +582,7 @@ impl SpatialIndex {
         match &self.tree {
             KdBackend::Single(tree) => {
                 out.extend(
-                    tree.nearest_n::<SquaredEuclidean>(&point_kpc, nz)
+                    tree.query(&point_kpc).nearest_n::<SquaredEuclidean<f32>>(nz).execute()
                         .into_iter()
                         .map(|nn| (nn.item as usize, nn.distance.sqrt())),
                 );
@@ -612,7 +618,7 @@ impl SpatialIndex {
                             continue;
                         };
                         let prev_len = best.len();
-                        for nn in shard.tree.nearest_n::<SquaredEuclidean>(&point_kpc, nz_shard) {
+                        for nn in shard.tree.query(&point_kpc).nearest_n::<SquaredEuclidean<f32>>(nz_shard).execute() {
                             let orig = shard.orig_ids[nn.item as usize] as usize;
                             if best.len() < qty || nn.distance <= threshold {
                                 best.push((nn.distance, orig));
@@ -660,7 +666,10 @@ impl SpatialIndex {
         let r2 = radius_kpc * radius_kpc;
         match &self.tree {
             KdBackend::Single(tree) => tree
-                .within_unsorted::<SquaredEuclidean>(&center_kpc, r2)
+                .query(&center_kpc)
+.within::<SquaredEuclidean<f32>>(r2)
+.unsorted()
+.execute()
                 .into_iter()
                 .map(|nn| nn.item as usize)
                 .collect(),
@@ -673,7 +682,10 @@ impl SpatialIndex {
                     out.extend(
                         shard
                             .tree
-                            .within_unsorted::<SquaredEuclidean>(&center_kpc, r2)
+                            .query(&center_kpc)
+.within::<SquaredEuclidean<f32>>(r2)
+.unsorted()
+.execute()
                             .into_iter()
                             .map(|nn| shard.orig_ids[nn.item as usize] as usize),
                     );

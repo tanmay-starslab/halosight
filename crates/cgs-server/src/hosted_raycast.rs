@@ -520,7 +520,10 @@ impl HostedLimits {
 pub(crate) fn hosted_limits(disk_quota_bytes: u64) -> HostedLimits {
     static RAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ram = *RAM.get_or_init(|| {
-        let mut sys = sysinfo::System::new();
+        // 0 when the platform cannot report memory, as sysinfo 0.33 did silently
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return 0;
+        };
         sys.refresh_memory();
         sys.total_memory()
     });
