@@ -45,7 +45,7 @@ export interface TabElementLike {
   hasAttribute?(name: string): boolean;
   tabIndex: number;
   disabled?: boolean;
-  hidden?: boolean;
+  hidden?: boolean | 'until-found';
   focus(): void;
   click(): void;
 }
