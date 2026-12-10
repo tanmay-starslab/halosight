@@ -2078,7 +2078,7 @@ export class RamsesToolkitModal {
     ctx.fillStyle = pal.text;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText('Blue bars: log₁₀(AMR Cells) | Amber line: Mass Fraction fM(L)', pad.l, 15);
+    ctx.fillText('Blue bars: log₁₀(AMR Cells), Amber line: Mass Fraction fM(L)', pad.l, 15);
 
     if (this.uploadedDataset && this.uploadedDataset.rows.length > 0 && levels.length > 0) {
       const pairs = extractNumericPairs(
@@ -2216,7 +2216,7 @@ export class RamsesToolkitModal {
     ctx.fillText('log₁₀(nH / cm⁻³)', pad.l + pw / 2, h - 6);
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.text;
-    ctx.fillText('Cyan: Effective T | Amber: Polytropic Floor | Red dashed: Truelove Limit', pad.l, 15);
+    ctx.fillText('Cyan: Effective T, Amber: Polytropic Floor, Red dashed: Truelove Limit', pad.l, 15);
   }
 
   private drawMachPdfChart(
@@ -2357,7 +2357,7 @@ export class RamsesToolkitModal {
     ctx.fillText('Log Overdensity s = ln(ρ / ρ₀)', pad.l + pw / 2, h - 6);
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.text;
-    drawMathText(ctx, 'Cyan: Volume PDF p_{V}(s) | Green: Mass PDF p_{M}(s) | Amber: s_{crit}', pad.l, 15, {
+    drawMathText(ctx, 'Cyan: Volume PDF p_{V}(s), Green: Mass PDF p_{M}(s), Amber: s_{crit}', pad.l, 15, {
       color: pal.text,
       align: 'left',
     });

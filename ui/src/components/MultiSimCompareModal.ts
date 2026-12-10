@@ -711,7 +711,7 @@ export class MultiSimCompareModal {
 
           <div class="ms-mode-group">
             <div class="ms-seg" role="group" aria-label="Viewport comparison mode">
-              <button type="button" class="ms-seg-btn active" data-display-mode="side_by_side">A | B | ${formatMathHtml('Δ')}</button>
+              <button type="button" class="ms-seg-btn active" data-display-mode="side_by_side">A, B, ${formatMathHtml('Δ')}</button>
               <button type="button" class="ms-seg-btn" data-display-mode="split_curtain">Swipe</button>
               <button type="button" class="ms-seg-btn" data-display-mode="blink">Blink</button>
               <button type="button" class="ms-seg-btn" data-display-mode="residual">${formatMathHtml('Δ(A−B)')}</button>
@@ -1192,7 +1192,7 @@ export class MultiSimCompareModal {
       if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       this.data = payload;
       this.offscreenKey = '';
-      this.statusEl.textContent = `${payload.grid_size}x${payload.grid_size} | ${payload.elapsed_ms.toFixed(0)} ms`;
+      this.statusEl.textContent = `${payload.grid_size}x${payload.grid_size}, ${payload.elapsed_ms.toFixed(0)} ms`;
       this.renderScorecard();
       this.updateHoverReadout();
       this.drawAllCanvases();
@@ -1241,29 +1241,29 @@ export class MultiSimCompareModal {
 
     const kpiHtml = [
       {
-        label: 'Pearson <em>r</em> | SSIM',
-        val: `${fmtFixed(sc.pearson_r, 3)} | ${fmtFixed(sc.ssim, 3)}`,
+        label: 'Pearson <em>r</em>, SSIM',
+        val: `${fmtFixed(sc.pearson_r, 3)}, ${fmtFixed(sc.ssim, 3)}`,
         sub: `KS <em>D</em> = ${fmtFixed(sc.ks_stat_field, 2)}`,
       },
       {
-        label: 'RMSE | Med Δ',
+        label: 'RMSE, Med Δ',
         val: `${fmtFixed(sc.rmse_dex, 2)} dex`,
         sub: `Δ<sub>med</sub> = ${fmtSigned(sc.median_delta_dex, 2)} dex`,
       },
       {
         label: 'Phase EMD (<em>W</em><sub>1</sub>)',
         val: `${fmtFixed(sc.emd_phase_w1, 2)} dex`,
-        sub: `<em>W</em><sub>1</sub>(${formatMathHtml('n_H')}) ${fmtFixed(sc.w1_log_nh, 2)} | <em>W</em><sub>1</sub>(<em>T</em>) ${fmtFixed(sc.w1_log_t, 2)}`,
+        sub: `<em>W</em><sub>1</sub>(${formatMathHtml('n_H')}) ${fmtFixed(sc.w1_log_nh, 2)}, <em>W</em><sub>1</sub>(<em>T</em>) ${fmtFixed(sc.w1_log_t, 2)}`,
       },
       {
         label: `${formatMathHtml('Δf_c(O VI)')} &lt; 0.5 ${formatMathHtml('R_200c')}`,
         val: `${fmtSigned(sc.delta_fc_ovi, 2)}`,
-        sub: `${formatMathHtml('Δf_c(H I)')} ${fmtSigned(sc.delta_fc_hi, 2)} | Mg II ${fmtSigned(sc.delta_fc_mgii, 2)}`,
+        sub: `${formatMathHtml('Δf_c(H I)')} ${fmtSigned(sc.delta_fc_hi, 2)}, Mg II ${fmtSigned(sc.delta_fc_mgii, 2)}`,
       },
       {
         label: 'Δlog <em>M</em><sub>CGM</sub>',
         val: `${fmtSigned(sc.delta_log_m_cgm_dex, 2)} dex`,
-        sub: `A: ${fmtLogMass(sc.m_cgm_a_msun)} | B: ${fmtLogMass(sc.m_cgm_b_msun)}`,
+        sub: `A: ${fmtLogMass(sc.m_cgm_a_msun)}, B: ${fmtLogMass(sc.m_cgm_b_msun)}`,
       },
       {
         label: '<em>f</em><sub>cool</sub> (A vs B)',
@@ -1517,7 +1517,7 @@ export class MultiSimCompareModal {
             : box.kind === 'DELTA'
               ? 'Δ = log(A) − log(B)'
               : box.kind === 'CURTAIN'
-                ? `A (${d.sim_a.suite}) | B (${d.sim_b.suite})`
+                ? `A (${d.sim_a.suite}), B (${d.sim_b.suite})`
                 : this.blinkShowB
                   ? `BLINK B: ${d.sim_b.suite}`
                   : `BLINK A: ${d.sim_a.suite}`;
@@ -2082,7 +2082,7 @@ export class MultiSimCompareModal {
     ctx.strokeStyle = isLight ? 'rgba(20, 24, 34, 0.24)' : 'rgba(255, 255, 255, 0.18)';
     ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, pw - 1, ph - 1);
 
-    drawMathText(ctx, 'f_c (< 0.5 R_200c)   A: Amber  |  B: Cyan', pad.l + pw * 0.5, pad.t - 5, {
+    drawMathText(ctx, 'f_c (< 0.5 R_200c)   A: Amber ,  B: Cyan', pad.l + pw * 0.5, pad.t - 5, {
       size: 9.5,
       color: muted,
       align: 'center',

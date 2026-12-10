@@ -1062,7 +1062,7 @@ export class MacroRecorderModal {
               <span class="mrm-badge">nbformat 4.5</span>
               <span class="mrm-badge mrm-badge-sha" data-slot="sha-pill">SHA-256 pending</span>
             </div>
-            <div class="mrm-subtitle">ParaView-style pipeline trace | Parameter lifting | Standalone .py, executable .ipynb &amp; batch sweeps</div>
+            <div class="mrm-subtitle">ParaView-style pipeline trace, Parameter lifting, Standalone .py, executable .ipynb &amp; batch sweeps</div>
           </div>
           <div class="mrm-header-right">
             <div class="mrm-tabs" role="tablist" aria-label="Macro output preview tabs">
@@ -1517,7 +1517,7 @@ export class MacroRecorderModal {
       macroStore.setLastSha256(sha);
       this.shaPillEl.textContent = `SHA-256 ${sha.slice(0, 12)}`;
       this.shaPillEl.dataset.tooltip = `Canonical pipeline SHA-256: ${sha}`;
-      this.statusEl.textContent = `Compiled ${this.compiledNotebook.cell_count} cells | ${this.compiledPython.line_count} py lines`;
+      this.statusEl.textContent = `Compiled ${this.compiledNotebook.cell_count} cells, ${this.compiledPython.line_count} py lines`;
       this.renderLiftedParams();
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
@@ -1553,8 +1553,8 @@ export class MacroRecorderModal {
         return;
       }
       this.previewMetaEl.innerHTML = `
-        <span><strong>${escapeHtml(nb.filename)}</strong> | nbformat ${nb.nbformat}.${nb.nbformat_minor} | ${nb.cell_count} cells</span>
-        <span class="mono">${escapeHtml(nb.referenced_labs.join(' | ') || 'Ready')}</span>
+        <span><strong>${escapeHtml(nb.filename)}</strong>, nbformat ${nb.nbformat}.${nb.nbformat_minor}, ${nb.cell_count} cells</span>
+        <span class="mono">${escapeHtml(nb.referenced_labs.join(', ') || 'Ready')}</span>
       `;
       this.previewScrollEl.innerHTML = nb.cells
         .map((cell, idx) => {
@@ -1588,7 +1588,7 @@ export class MacroRecorderModal {
         return;
       }
       this.previewMetaEl.innerHTML = `
-        <span><strong>${escapeHtml(py.filename)}</strong> | ${py.line_count} lines | PEP 8 + CgsClient</span>
+        <span><strong>${escapeHtml(py.filename)}</strong>, ${py.line_count} lines, PEP 8 + CgsClient</span>
         <span class="mono">${py.lifted_params.length} lifted PARAMS</span>
       `;
       this.previewScrollEl.innerHTML = `<pre class="mrm-code-panel">${highlightPythonHtml(py.python_script)}</pre>`;
@@ -1598,7 +1598,7 @@ export class MacroRecorderModal {
     if (this.activeTab === 'batch') {
       const batch = this.batchPlan;
       this.previewMetaEl.innerHTML = `
-        <span>Multi-Object Batch Sweep Compiler | CSV Aggregation</span>
+        <span>Multi-Object Batch Sweep Compiler, CSV Aggregation</span>
         <span class="mono">${batch ? `${Number(batch.target_count)} targets -> ${escapeHtml(batch.output_csv)}` : 'Configure sweep targets below'}</span>
       `;
 
@@ -1668,7 +1668,7 @@ export class MacroRecorderModal {
     const valid = this.validationReport?.valid ?? true;
     const verified = this.validationReport?.integrity_verified ?? true;
     this.previewMetaEl.innerHTML = `
-      <span><strong>.cgs-macro.json</strong> | schema v1.0 | ${valid ? 'Schema Valid' : 'Schema Errors'} | ${verified ? 'SHA-256 Verified' : 'Edited'}</span>
+      <span><strong>.cgs-macro.json</strong>, schema v1.0, ${valid ? 'Schema Valid' : 'Schema Errors'}, ${verified ? 'SHA-256 Verified' : 'Edited'}</span>
       <span class="mono">${escapeHtml(this.validationReport?.computed_sha256.slice(0, 16) ?? 'pending')}</span>
     `;
     this.previewScrollEl.innerHTML = `<pre class="mrm-code-panel">${escapeHtml(jsonText)}</pre>`;

@@ -510,7 +510,7 @@ export class ObsOverlayPicker {
     this.btnEl.dataset.tipTitle = 'Observational Benchmarks Overlay';
     this.btnEl.dataset.tip =
       'Overlay published HST/COS, ACCEPT, or Planck literature datasets or upload a custom CSV/TSV.';
-    this.btnEl.dataset.tipPhysics = 'COS-Halos  |  COS-GASS  |  ACCEPT  |  KS-test scorecard';
+    this.btnEl.dataset.tipPhysics = 'COS-Halos ,  COS-GASS ,  ACCEPT ,  KS-test scorecard';
 
     this.popoverEl = document.createElement('div');
     this.popoverEl.className = 'obs-popover';
@@ -688,7 +688,7 @@ export class ObsOverlayPicker {
               <span class="obs-pop-title">${escapeHtml(s.short_label)}</span>
               <span class="obs-pop-tag">${escapeHtml(s.is_custom ? 'Custom' : `z ${s.redshift_range}`)}</span>
             </div>
-            <div class="obs-pop-sub">${escapeHtml(ionsBadge)} | ${s.points.length} pts | ${escapeHtml(s.bibcode)}</div>
+            <div class="obs-pop-sub">${escapeHtml(ionsBadge)}, ${s.points.length} pts, ${escapeHtml(s.bibcode)}</div>
           </button>
         `;
       }),
@@ -1308,7 +1308,7 @@ export function formatObsPointTooltip(hit: ObsScreenHit): string {
       : pt.limit_flag === 'upper_limit'
         ? ' (Upper Limit)'
         : ' (Lower Limit)';
-  const nameTag = pt.label ? `${pt.label} | ` : '';
+  const nameTag = pt.label ? `${pt.label}, ` : '';
   const subTag = pt.sub_sample && pt.sub_sample !== 'All' ? ` [${pt.sub_sample}]` : '';
   const ionTag = pt.ion ? `${pt.ion} ` : '';
   const xAltUnit = resolveObsXAltUnit(survey);
@@ -1318,7 +1318,7 @@ export function formatObsPointTooltip(hit: ObsScreenHit): string {
       ? ` (${pt.x_alt.toFixed(xAltDigits)}${xAltUnit ? ` ${xAltUnit}` : ''})`
       : '';
   const yFmt = Math.abs(pt.y) >= 1e-2 && Math.abs(pt.y) < 1e4 ? pt.y.toFixed(2) : pt.y.toExponential(2);
-  return `${survey.short_label}${subTag}\n${nameTag}x = ${pt.x.toFixed(2)} ${survey.x_unit}${xAltStr} | ${ionTag}${limPrefix}${yFmt}${errStr}\n${survey.citation}`;
+  return `${survey.short_label}${subTag}\n${nameTag}x = ${pt.x.toFixed(2)} ${survey.x_unit}${xAltStr}, ${ionTag}${limPrefix}${yFmt}${errStr}\n${survey.citation}`;
 }
 
 export function renderScorecardIntoElement(

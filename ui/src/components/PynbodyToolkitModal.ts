@@ -1577,7 +1577,7 @@ export class PynbodyToolkitModal {
 
     const statusEl = this.backdrop.querySelector<HTMLElement>('[data-slot="status"]');
     if (statusEl) {
-      statusEl.textContent = `${data.target_name} | ${data.sim_format_label} | R_half = ${formatFinite(data.r_half_star_kpc, 2)} kpc | t_dep = ${formatFinite(data.depletion_time_gyr, 2)} Gyr | ${formatFinite(data.elapsed_ms, 2)} ms`;
+      statusEl.textContent = `${data.target_name}, ${data.sim_format_label}, R_half = ${formatFinite(data.r_half_star_kpc, 2)} kpc, t_dep = ${formatFinite(data.depletion_time_gyr, 2)} Gyr, ${formatFinite(data.elapsed_ms, 2)} ms`;
     }
 
     this.renderActiveTabPlots(data);

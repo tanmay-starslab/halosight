@@ -1241,7 +1241,7 @@ export class RoiBundlePanel {
     const unit = this.activeObject?.unit ?? 'kpc';
     const d0 = Math.round(this.roiBox.depth_start_frac * 100);
     const d1 = Math.round(this.roiBox.depth_end_frac * 100);
-    const depthSuffix = d0 > 0 || d1 < 100 ? ` | Z ${d0}%-${d1}%` : '';
+    const depthSuffix = d0 > 0 || d1 < 100 ? `, Z ${d0}%-${d1}%` : '';
     this.dimsBadgeEl.textContent = `${w.toFixed(0)} × ${h.toFixed(0)} ${unit}${depthSuffix}`;
   }
 
@@ -1699,7 +1699,7 @@ export class RoiBundlePanel {
         ctx.stroke();
         ctx.globalAlpha = 1;
 
-        this.hoverReadoutEl.textContent = `Bin ${dist.bin_centers[binIdx].toFixed(2)} | Count ${dist.counts[binIdx]}`;
+        this.hoverReadoutEl.textContent = `Bin ${dist.bin_centers[binIdx].toFixed(2)}, Count ${dist.counts[binIdx]}`;
         this.hoverReadoutEl.classList.add('is-visible');
       } else {
         this.hoverReadoutEl.classList.remove('is-visible');
@@ -1916,7 +1916,7 @@ export class RoiBundlePanel {
         const valTxt = isTau
           ? `τ med ${s.median_tau[idx].toFixed(2)}`
           : `F med ${s.median_flux[idx].toFixed(2)} [${s.p16_flux[idx].toFixed(2)}, ${s.p84_flux[idx].toFixed(2)}]`;
-        this.hoverReadoutEl.textContent = `${vTxt} | ${valTxt}`;
+        this.hoverReadoutEl.textContent = `${vTxt}, ${valTxt}`;
         this.hoverReadoutEl.classList.add('is-visible');
       } else {
         this.hoverReadoutEl.classList.remove('is-visible');

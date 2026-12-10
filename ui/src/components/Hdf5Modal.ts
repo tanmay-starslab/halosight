@@ -1214,7 +1214,7 @@ export class Hdf5Modal {
               <span class="sim-region-caret" aria-hidden="true">▸</span>
               <span>Region &amp; Memory Budget</span>
             </span>
-            <span class="sim-region-summary-badge mono" data-slot="region-summary-badge">Full Cutout | Auto</span>
+            <span class="sim-region-summary-badge mono" data-slot="region-summary-badge">Full Cutout, Auto</span>
           </summary>
           <div class="sim-region-body">
             <div class="sim-region-hint" data-slot="region-ram-hint" hidden></div>
@@ -2209,7 +2209,7 @@ export class Hdf5Modal {
     const isLarge = (this.lastInspection?.gasCount ?? 0) > 5_000_000;
     const budgetText =
       this.budgetMode === 'auto' && isLarge ? 'Auto (1M cap)' : budgetLabels[this.budgetMode];
-    this.regionSummaryBadgeEl.textContent = `${regionLabel} | ${budgetText}`;
+    this.regionSummaryBadgeEl.textContent = `${regionLabel}, ${budgetText}`;
   }
 
   private syncLargeSimulationRamHint(info: NormalizedInspection): void {
@@ -2490,7 +2490,7 @@ export class Hdf5Modal {
     }
 
     const joinLabel = ov.join_mode === 'inner' ? 'Inner' : 'Left';
-    this.catAttachedMetaEl.textContent = `${count} ${count === 1 ? 'table' : 'tables'} | ${ov.row_count.toLocaleString('en-US')} rows | ${ov.columns.length} cols | ${joinLabel} (${ov.join_elapsed_ms.toFixed(1)} ms)`;
+    this.catAttachedMetaEl.textContent = `${count} ${count === 1 ? 'table' : 'tables'}, ${ov.row_count.toLocaleString('en-US')} rows, ${ov.columns.length} cols, ${joinLabel} (${ov.join_elapsed_ms.toFixed(1)} ms)`;
 
     this.catAttachedListEl.innerHTML = ov.catalogs
       .map((cat) => {
@@ -2613,7 +2613,7 @@ export class Hdf5Modal {
       this.catFeedbackEl.textContent = `Joined ${ov.loaded_count} tables (${ov.row_count.toLocaleString('en-US')} rows, ${ov.columns.length} columns) in ${ov.join_elapsed_ms.toFixed(1)} ms`;
       this.opts.onNotify?.(
         'Attached supplementary catalog',
-        `${ov.loaded_count} tables | ${ov.columns.length} joined columns`,
+        `${ov.loaded_count} tables, ${ov.columns.length} joined columns`,
       );
     } catch (err) {
       this.catFeedbackEl.classList.add('is-error');
@@ -2635,7 +2635,7 @@ export class Hdf5Modal {
       this.catFeedbackEl.textContent = `Loaded TNG50-1 Demo Bundle: ${ov.loaded_count} joined tables, ${ov.row_count} subhalos, ${ov.columns.length} columns (${ov.join_elapsed_ms.toFixed(1)} ms)`;
       this.opts.onNotify?.(
         'Loaded TNG50-1 Supplementary Bundle',
-        `${ov.loaded_count} catalogs | ${ov.row_count} subhalos`,
+        `${ov.loaded_count} catalogs, ${ov.row_count} subhalos`,
       );
     } catch (err) {
       this.catFeedbackEl.classList.add('is-error');
