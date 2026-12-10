@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Help menu and command palette: Report a Problem, Send Feedback and Copy Diagnostics, with GitHub issue forms
+
 ## [0.9.0] - 2026-12-09
 
 One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-notes.md](docs/releases/0.9.0-detailed-notes.md).

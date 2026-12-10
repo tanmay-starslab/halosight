@@ -1,3 +1,4 @@
+import { noteToastForFeedback } from './feedbackToastLog';
 import { setInlineParts } from './inlineParts';
 export interface ToastControllerOptions {
   /** Dynamic CSS loader; must resolve when toast stylesheet is active. */
@@ -98,6 +99,7 @@ export function createToastController(
   };
 
   return (message: string, sub?: ToastSub) => {
+    noteToastForFeedback(message, sub);
     if (toastCssLoaded) {
       showNow(message, sub);
       return;

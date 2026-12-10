@@ -204,6 +204,10 @@ Physics verification benchmarks and timings: [paper/benchmark_summary.md](paper/
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | macOS Gatekeeper, HDF5, WebGL2 and ports |
 | [Contributing](CONTRIBUTING.md) | Developer workflow and repository rules |
 
+## Support
+
+Help, Report a Problem and Help, Send Feedback open a pre-filled GitHub issue in your browser. Help, Copy Diagnostics copies the same details as text. Nothing is sent until you press Submit on GitHub. See [Reporting problems](docs/TROUBLESHOOTING.md#reporting-a-problem-or-sending-feedback).
+
 ## Citation
 
 If HaloSight helps your research, please cite it with [CITATION.cff](CITATION.cff), together with the simulations and CLOUDY tables listed in [USEOFDATA.md](USEOFDATA.md).

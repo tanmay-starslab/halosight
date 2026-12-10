@@ -1,3 +1,4 @@
+import { runFeedbackCommand, type FeedbackCommand } from '../lib/feedbackReport';
 import '../styles/palette-card-shell.css';
 import '../styles/command-palette.css';
 import { isTauriRuntime, toServerAssetUrl } from '../api/coreClient';
@@ -218,6 +219,7 @@ export interface CommandPaletteActions {
   onCopyCitationsBibtex?: () => void;
   onOpenShortcuts?: () => void;
   onOpenDocs?: () => void;
+  onFeedback?: (cmd: FeedbackCommand) => void;
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
@@ -2405,6 +2407,17 @@ export class CommandPalette {
         settingsStore.update({ showPerfFooter: next });
       },
     );
+    const feedbackItems: [FeedbackCommand, string, string, string][] = [
+      ['report-problem', 'Report a Problem', 'Open a pre-filled GitHub bug report', 'bug issue report problem error broken'],
+      ['send-feedback', 'Send Feedback', 'Open a pre-filled GitHub feedback form', 'feedback suggestion idea request comment'],
+      ['copy-diagnostics', 'Copy Diagnostics', 'Copy version, engine and view details as text', 'diagnostics copy debug info version system'],
+    ];
+    for (const [cmd, title, subtitle, keywords] of feedbackItems) {
+      this.pushItem(items, 'Actions', title, subtitle, keywords, 21, () => {
+        if (this.extraActions.onFeedback) this.extraActions.onFeedback(cmd);
+        else void runFeedbackCommand(cmd);
+      });
+    }
     this.pushItem(
       items,
       'Actions',
