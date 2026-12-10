@@ -851,7 +851,7 @@ export class StellarWindModal {
       const result = (await resp.json()) as StellarWindResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = result;
-      this.statusEl.textContent = `${result.spectral_type} | ${result.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${result.spectral_type}, ${result.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderBenchTable();
       this.updateBadges();
@@ -912,17 +912,17 @@ export class StellarWindModal {
       <div class="swind-kpi swind-kpi-cool">
         <div class="swind-kpi-label">Wind Speed <i>v</i><sub>w</sub>(<i>a</i>)</div>
         <div class="swind-kpi-val mono">${s.v_wind_orbit_kms.toFixed(0)} km/s</div>
-        <div class="swind-kpi-sub"><i>c</i><sub>s</sub> = ${s.c_s_kms.toFixed(0)} km/s | <i>r</i><sub>c</sub> = ${s.r_sonic_rstar.toFixed(1)} <i>R</i><sub>&#9733;</sub></div>
+        <div class="swind-kpi-sub"><i>c</i><sub>s</sub> = ${s.c_s_kms.toFixed(0)} km/s, <i>r</i><sub>c</sub> = ${s.r_sonic_rstar.toFixed(1)} <i>R</i><sub>&#9733;</sub></div>
       </div>
       <div class="swind-kpi ${alfClass}">
         <div class="swind-kpi-label">Alfv&#233;n Mach <i>M</i><sub>A</sub></div>
         <div class="swind-kpi-val mono">${s.mach_alfven_orbit.toFixed(2)}</div>
-        <div class="swind-kpi-sub">${s.is_sub_alfvenic ? 'Sub-Alfv&#233;nic' : 'Super-Alfv&#233;nic'} | <i>r</i><sub>A</sub> = ${s.r_alfven_rstar.toFixed(1)} <i>R</i><sub>&#9733;</sub></div>
+        <div class="swind-kpi-sub">${s.is_sub_alfvenic ? 'Sub-Alfv&#233;nic' : 'Super-Alfv&#233;nic'}, <i>r</i><sub>A</sub> = ${s.r_alfven_rstar.toFixed(1)} <i>R</i><sub>&#9733;</sub></div>
       </div>
       <div class="swind-kpi swind-kpi-accent">
         <div class="swind-kpi-label">Ram Pressure <i>P</i><sub>ram</sub></div>
         <div class="swind-kpi-val mono">${formatSciHtml(s.p_ram_orbit_npa, 1)} nPa</div>
-        <div class="swind-kpi-sub">${formatSciHtml(s.p_ram_ratio_earth, 1)}&#215; Earth | <i>B</i> = ${formatSciHtml(s.b_wind_orbit_nt, 1)} nT</div>
+        <div class="swind-kpi-sub">${formatSciHtml(s.p_ram_ratio_earth, 1)}&#215; Earth, <i>B</i> = ${formatSciHtml(s.b_wind_orbit_nt, 1)} nT</div>
       </div>
       <div class="swind-kpi ${mpClass}">
         <div class="swind-kpi-label">Magnetopause <i>R</i><sub>MP</sub></div>
@@ -932,12 +932,12 @@ export class StellarWindModal {
       <div class="swind-kpi swind-kpi-warm">
         <div class="swind-kpi-label">XUV Escape Rate</div>
         <div class="swind-kpi-val mono">${formatSciHtml(s.m_dot_esc_now_g_s, 1)} g/s</div>
-        <div class="swind-kpi-sub"><i>K</i><sub>tide</sub> = ${s.k_tide.toFixed(2)} | <i>F</i><sub>XUV</sub> = ${formatSciHtml(s.f_xuv_ratio_earth, 1)}&#215;&#8853;</div>
+        <div class="swind-kpi-sub"><i>K</i><sub>tide</sub> = ${s.k_tide.toFixed(2)}, <i>F</i><sub>XUV</sub> = ${formatSciHtml(s.f_xuv_ratio_earth, 1)}&#215;&#8853;</div>
       </div>
       <div class="swind-kpi swind-kpi-accent">
         <div class="swind-kpi-label">5 Gyr Radius <i>R</i><sub>p</sub></div>
         <div class="swind-kpi-val mono">${s.r_planet_init_rearth.toFixed(2)} &#8594; ${s.r_planet_final_rearth.toFixed(2)} <i>R</i><sub>&#8853;</sub></div>
-        <div class="swind-kpi-sub">Retained ${s.envelope_retained_pct.toFixed(0)}% | Score ${s.habitability_score.toFixed(0)}</div>
+        <div class="swind-kpi-sub">Retained ${s.envelope_retained_pct.toFixed(0)}%, Score ${s.habitability_score.toFixed(0)}</div>
       </div>
     `;
   }

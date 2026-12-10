@@ -676,7 +676,7 @@ export class Wave3dRealToolsBar {
       const stepInfo = p.of > 0 ? ` (${p.step}/${p.of})` : '';
       const phaseText = p.phase ? `${p.phase}${stepInfo}` : 'installing';
       this.showSummary(
-        `Managed ${this.cfg.envGroup} env: ${phaseText}${p.line ? ` | ${p.line}` : ''}`,
+        `Managed ${this.cfg.envGroup} env: ${phaseText}${p.line ? `, ${p.line}` : ''}`,
       );
     });
     this.activeOpId = null;
@@ -711,7 +711,7 @@ export class Wave3dRealToolsBar {
         const srcTag = typeof res.result.input_source === 'string' ? res.result.input_source : 'parameters';
         this.showSummary(`Upstream ${engineTag} completed (${srcTag}).`);
       } else if (res.warnings.length > 0) {
-        this.showSummary(`Analytical Preview active: ${res.warnings.join(' | ')}`);
+        this.showSummary(`Analytical Preview active: ${res.warnings.join(', ')}`);
       }
     } catch (err) {
       this.engineMode = 'analytical_preview';
@@ -763,7 +763,7 @@ export class Wave3dRealToolsBar {
 
     this.clearUploadBtn.hidden = this.upload === null;
     if (this.upload && (!this.summaryEl.textContent || this.summaryEl.hidden)) {
-      const warn = this.upload.warnings.length > 0 ? ` | Note: ${this.upload.warnings[0]}` : '';
+      const warn = this.upload.warnings.length > 0 ? `, Note: ${this.upload.warnings[0]}` : '';
       this.showSummary(`${formatUploadSummary(this.upload)}${warn}`);
     } else if (!this.upload && !this.lastUpstream && !this.activeOpId) {
       this.showSummary('');

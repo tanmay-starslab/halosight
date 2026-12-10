@@ -414,15 +414,15 @@ function formatNumericValue(val: unknown, kind?: string): string {
 
 const CUTOUT_PROFILE_HINTS: Record<TngCutoutProfile, string> = {
   cgm_minimal:
-    '10 gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR, NeutralHydrogenAbundance, GFM_Metals) | ~3x smaller than Full; native H I and tracked metals. Mini snapshots lack the last two, so spectra there use solar-scaled metals and CLOUDY H I.',
+    '10 gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR, NeutralHydrogenAbundance, GFM_Metals): ~3x smaller than Full; native H I and tracked metals. Mini snapshots lack the last two, so spectra there use solar-scaled metals and CLOUDY H I.',
   mhd_metals:
-    'CGM Minimal + MagneticField (11 gas fields) | MHD topology without stellar/DM overhead.',
+    'CGM Minimal + MagneticField (11 gas fields): MHD topology without stellar/DM overhead.',
   standard:
-    'Gas + Stars + Black Holes (PartType0/4/5) | Full multi-component rendering & stellar light.',
+    'Gas + Stars + Black Holes (PartType0/4/5): Full multi-component rendering & stellar light.',
   gas_only:
     'All standard gas fields + MagneticField + NeutralHydrogenAbundance (no stars or DM).',
   full:
-    'All Gas + Stars + BH + Dark Matter fields | Largest download; may take longer on massive TNG50-1 halos.',
+    'All Gas + Stars + BH + Dark Matter fields: Largest download; may take longer on massive TNG50-1 halos.',
 };
 
 interface BatchQueueEntry {
@@ -1027,7 +1027,7 @@ export class TngApiTab {
       <div class="tng-section-card tng-batch-card" data-slot="tng-batch-panel">
         <div class="tng-card-head">
           <span class="tng-card-title">Multi-Subhalo Batch Cutout Queue</span>
-          <span class="tng-card-sub mono" data-slot="tng-batch-summary">0 queued | Sequential rate-safe prefetch</span>
+          <span class="tng-card-sub mono" data-slot="tng-batch-summary">0 queued, Sequential rate-safe prefetch</span>
         </div>
         <div class="tng-batch-controls">
           <input
@@ -1055,7 +1055,7 @@ export class TngApiTab {
       <div class="tng-section-card" data-slot="tng-search-panel">
         <div class="tng-card-head">
           <span class="tng-card-title">Multi-Category Subhalo Search Builder</span>
-          <span class="tng-card-sub mono" data-slot="tng-search-count">${this.searchCategories.length} categories | ${this.searchFields.length} TNG Subfind fields</span>
+          <span class="tng-card-sub mono" data-slot="tng-search-count">${this.searchCategories.length} categories, ${this.searchFields.length} TNG Subfind fields</span>
         </div>
 
         <div class="tng-presets-strip" data-slot="tng-presets-strip" aria-label="Science search presets"></div>
@@ -2123,7 +2123,7 @@ export class TngApiTab {
             ? `: ${res.sample_simulations.slice(0, 5).join(', ')}${res.simulation_count > 5 ? ', ...' : ''}`
             : '';
         this.setKeyStatus(
-          `${prefix} (${res.simulation_count} TNG ${simWord} accessible${samples} | ${formatLatency(res.elapsed_ms)})`,
+          `${prefix} (${res.simulation_count} TNG ${simWord} accessible${samples}, ${formatLatency(res.elapsed_ms)})`,
           'success',
         );
       } else {
@@ -2181,7 +2181,7 @@ export class TngApiTab {
       this.searchRows = res.results;
       this.totalCount = res.count;
       this.pageOffset = res.offset ?? offset;
-      this.searchCountEl.textContent = `${res.results.length} shown (${res.count.toLocaleString('en-US')} total) | ${formatLatency(res.elapsed_ms)}`;
+      this.searchCountEl.textContent = `${res.results.length} shown (${res.count.toLocaleString('en-US')} total), ${formatLatency(res.elapsed_ms)}`;
       this.renderSearchTableHeader();
       this.renderSearchRows();
       this.renderPagination();
@@ -2389,7 +2389,7 @@ export class TngApiTab {
     if (done > 0) summaryParts.push(`${done} ready`);
     if (errs > 0) summaryParts.push(`${errs} failed`);
     summaryParts.push('Sequential rate-safe prefetch');
-    this.batchSummaryEl.textContent = summaryParts.join(' | ');
+    this.batchSummaryEl.textContent = summaryParts.join(', ');
 
     const runLabel = this.batchRunBtn.querySelector('span');
     if (runLabel) runLabel.textContent = `Fetch Batch (${n})`;
@@ -2651,7 +2651,7 @@ export class TngApiTab {
     const totalBytes = this.cachedTotalBytes || this.cachedCutouts.reduce((acc, c) => acc + (c.size_bytes || 0), 0);
     this.cachedCountEl.textContent =
       n > 0
-        ? `${n} ${n === 1 ? 'cutout' : 'cutouts'} | ${formatBytes(totalBytes)}`
+        ? `${n} ${n === 1 ? 'cutout' : 'cutouts'}, ${formatBytes(totalBytes)}`
         : '0 cutouts';
     this.cachedStripEl.innerHTML = '';
 
@@ -2672,7 +2672,7 @@ export class TngApiTab {
 
       const mstarBit =
         item.meta && typeof item.meta.log_mstar === 'number'
-          ? ` | log M* ${item.meta.log_mstar.toFixed(2)}`
+          ? `, log M* ${item.meta.log_mstar.toFixed(2)}`
           : '';
       const mpbBadge = item.has_mpb ? `<span class="tng-mpb-badge">MPB</span>` : '';
       const shaText = item.sha256_short ?? item.meta?.sha256_short ?? null;
@@ -3086,7 +3086,7 @@ export class TngApiTab {
       const summaryBit = firstLine
         ? (() => {
             const s = formatSalsaLineSummary(firstLine);
-            return ` | ${s.ionLabel}: log N=${s.logNText}, EW=${s.ewText}`;
+            return `, ${s.ionLabel}: log N=${s.logNText}, EW=${s.ewText}`;
           })()
         : '';
       this.setSalsaStatus(
@@ -3189,7 +3189,7 @@ export class TngApiTab {
         { maxRetries: 2 },
       );
       this.setSalsaStatus(
-        `Matched ${sightlines.length} SALSA rays | Pinned Ray #${payload.ray_index ?? '?'} (${instrument} ${ion})`,
+        `Matched ${sightlines.length} SALSA rays, Pinned Ray #${payload.ray_index ?? '?'} (${instrument} ${ion})`,
         'success',
       );
       await this.onLoadSalsaSpectrum?.({
@@ -3223,7 +3223,7 @@ export class TngApiTab {
       const sim = info.simName ?? 'SALSA HDF5';
       const inst = info.instrument ?? 'unknown';
       this.setSalsaStatus(
-        `Inspected ${sim} | ${inst} | ${count} rays | Lines: ${lines}`,
+        `Inspected ${sim}, ${inst}, ${count} rays, Lines: ${lines}`,
         'success',
       );
     } catch (err) {
@@ -3291,7 +3291,7 @@ export class TngApiTab {
     const progress = formatArchiveProgress(job);
     this.salsaArchiveProgressEl.hidden = false;
     this.salsaArchiveProgressEl.dataset.status = job.status;
-    this.salsaArchiveStatusEl.textContent = `${progress.statusLabel} | ${job.filename}`;
+    this.salsaArchiveStatusEl.textContent = `${progress.statusLabel}, ${job.filename}`;
     this.salsaArchiveBytesEl.textContent = progress.bytesText;
 
     const pct = progress.percent;
@@ -3482,8 +3482,8 @@ export class TngApiTab {
         row.type = 'button';
         row.className = 'tng-salsa-file-item mono';
         const label = file.is_integral
-          ? `z=${file.z_tag} | ${file.config} | LOS ${file.ion.toUpperCase()} integral`
-          : `z=${file.z_tag} | ${file.config} | ${file.instrument} | ${file.ion}`;
+          ? `z=${file.z_tag}, ${file.config}, LOS ${file.ion.toUpperCase()} integral`
+          : `z=${file.z_tag}, ${file.config}, ${file.instrument}, ${file.ion}`;
         const badge = file.cached_locally ? ' [SSD]' : '';
         row.textContent = `${label}${badge}`;
         row.dataset.tooltip = file.filename;

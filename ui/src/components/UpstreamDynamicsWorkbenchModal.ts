@@ -1043,7 +1043,7 @@ export class UpstreamDynamicsWorkbenchModal {
           <span style="display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex-shrink:0;">${getLabGlassIcon('upstream-dynamics-workbench', 28)}</span>
           <div style="min-width:0;">
             <div style="font-size:15px;font-weight:700;color:#f8fafc;">Upstream Galactic Dynamics &amp; Dark Matter Halo Workbench</div>
-            <div style="font-size:12px;color:#94a3b8;">Agama | galax | gala | galpy | halox | colossus</div>
+            <div style="font-size:12px;color:#94a3b8;">Agama, galax, gala, galpy, halox, colossus</div>
           </div>
           ${modeBadge}
         </div>
@@ -1166,7 +1166,7 @@ export class UpstreamDynamicsWorkbenchModal {
                     .filter(([k, v]) => k !== 'sampler' && (typeof v === 'number' || typeof v === 'string'))
                     .slice(0, 6)
                     .map(([k, v]) => `${escapeHtml(k)}=${typeof v === 'number' ? Number(v).toPrecision(4) : escapeHtml(String(v))}`)
-                    .join(' | ')}
+                    .join(', ')}
                 </div>`
               : ''
           }

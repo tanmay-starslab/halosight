@@ -1062,7 +1062,7 @@ export class WorkerSupervisorPanel {
     if (hint.slurmJobId) parts.push(`Slurm Job ${hint.slurmJobId}`);
     const matched = matchWorkerForDagHint(this.workers, hint);
     parts.push(matched ? `Focused worker ${matched.name}` : 'No matching active worker yet');
-    sub.textContent = parts.join(' | ');
+    sub.textContent = parts.join(', ');
     textWrap.append(title, sub);
 
     const actions = document.createElement('div');
@@ -1519,7 +1519,7 @@ export class WorkerSupervisorPanel {
     const meta = document.createElement('div');
     meta.className = 'worker-sup-muted';
     const pidLabel = w.pid != null ? `PID ${w.pid}` : 'No active PID';
-    meta.textContent = `${WORKER_KIND_LABELS[w.kind]} | Role: ${w.role} | ${pidLabel} | Workdir: ${w.workdir}`;
+    meta.textContent = `${WORKER_KIND_LABELS[w.kind]}, Role: ${w.role}, ${pidLabel}, Workdir: ${w.workdir}`;
     info.append(h4, meta);
 
     header.append(info, this.buildInspectorHeaderActions(w));
