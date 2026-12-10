@@ -50,7 +50,7 @@ describe('SettingsModal mounted', () => {
         assert.equal(t.getAttribute('tabindex'), t.dataset.settingsNav === 'spectra' ? '0' : '-1', t.dataset.settingsNav);
       }
       assert.equal(el.querySelector('[data-settings-nav="spectra"]')?.getAttribute('aria-selected'), 'true');
-      assert.equal(/[·•]/.test(el.textContent ?? ''), false, 'no middle dot or bullet separators');
+      assert.equal(/[\u00b7\u2022]/.test(el.textContent ?? ''), false, 'no middle dot or bullet separators');
       assert.equal(el.querySelectorAll('[title]').length, 0, 'no native title= tooltips');
     });
   });
