@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { assertModalShell } from '../../test/modalShell';
+import { mounted } from '../../test/toolkitModalProUx';
 import { ReboundToolkitModal } from '../ReboundToolkitModal';
 import {
   buildReboundCsvExport,
@@ -262,5 +263,25 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
   });
   it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
     await assertModalShell({ name: 'ReboundToolkitModal', create: () => new ReboundToolkitModal(), tabs: 3, liveRegion: true, tooltips: false });
+  });
+  it('renders non-snapping slider steps and limits, and roving tabindex on the tabs', async () => {
+    await mounted(
+      { name: 'ReboundToolkitModal', create: () => new ReboundToolkitModal(), runPath: '/api/__shell__/run', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+      'pending',
+      async (body) => {
+        await new Promise((r) => setTimeout(r, 20));
+        const attrs = (id: string) => {
+          const el = body.querySelector(`[id="${id}"]`);
+          assert.ok(el, `#${id} rendered`);
+          return ['step', 'max'].map((a) => el.getAttribute(a));
+        };
+        assert.deepEqual(attrs('rebound-dt'), ['0.001', '2.0']);
+        assert.deepEqual(attrs('rebound-inc'), ['0.01', '180']);
+        assert.deepEqual(attrs('rebound-ecc'), ['0.001', '0.95']);
+        assert.deepEqual(attrs('rebound-tend'), ['1', '5000']);
+        const tabindex = Array.from(body.querySelectorAll('[role="tab"]')).map((t) => t.getAttribute('tabindex'));
+        assert.ok(tabindex.includes('0') && tabindex.includes('-1'), 'roving tabindex');
+      },
+    );
   });
 });
