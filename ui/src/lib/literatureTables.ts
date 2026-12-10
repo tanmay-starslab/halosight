@@ -1578,7 +1578,7 @@ export function convertLiteratureTableToObsUploadCsv(
   if (series.provenance.bibcode && !series.provenance.citation?.includes(series.provenance.bibcode)) {
     citationParts.push(`ADS: ${series.provenance.bibcode}`);
   }
-  const combinedCitation = citationParts.join(' | ').replace(/[\r\n]+/g, ' ').trim();
+  const combinedCitation = citationParts.join('; ').replace(/[\r\n]+/g, ' ').trim();
   if (combinedCitation) {
     lines.push(`# citation: ${combinedCitation}`);
   }
