@@ -263,7 +263,7 @@ export function formatSubsetBadgeLabel(input: SubsetBadgeLabelInput): string {
   const brushIon = input.brushIonLabel?.trim() || '';
   const hasMassFrac =
     typeof input.massFraction === 'number' && Number.isFinite(input.massFraction);
-  const fmSuffix = hasMassFrac ? ` | f_M ${(input.massFraction! * 100).toFixed(1)}%` : '';
+  const fmSuffix = hasMassFrac ? `   f_M ${(input.massFraction! * 100).toFixed(1)}%` : '';
 
   if (input.hasExplicitLos) {
     const focusRaw = canonicalIonKey(brushIon || input.selectedIonId || 'OVI') || 'ovi';

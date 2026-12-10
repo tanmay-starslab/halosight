@@ -242,7 +242,7 @@ describe('subset overlay data resolution & fallback', () => {
       massFraction: 0.227,
       hasExplicitLos: false,
     });
-    assert.equal(hostedLabel, 'Brushed: HI 1216 [-561, -58] km/s | f_M 22.7%');
+    assert.equal(hostedLabel, 'Brushed: HI 1216 [-561, -58] km/s   f_M 22.7%');
     assert.ok(!hostedLabel.includes('log N'), 'hosted sightline badge must omit synthetic-chord log N');
     assert.ok(!hostedLabel.includes('O VI'), 'hosted sightline badge must not default to O VI');
 
