@@ -96,4 +96,96 @@ describe('MacroStore.importBundle validation', () => {
     // Store state was not corrupted
     assert.equal(store.get().steps.length, initialSteps);
   });
+
+  it('rejects missing/empty/null schema_version, >500 steps, mistyped optional fields, and empty steps', () => {
+    const store = new MacroStore();
+    const validStep = {
+      id: 'step-1',
+      label: 'Load',
+      enabled: true,
+      kind: { type: 'load_snapshot', object_id: 'cgm-472' },
+    };
+
+    // Missing schema_version
+    const missingSchema = store.importBundle(JSON.stringify({ steps: [validStep] }));
+    assert.equal(missingSchema.ok, false);
+    assert.match(missingSchema.error ?? '', /schema_version/i);
+
+    // Empty schema_version
+    const emptySchema = store.importBundle(
+      JSON.stringify({ schema_version: '', steps: [validStep] }),
+    );
+    assert.equal(emptySchema.ok, false);
+
+    // Null schema_version
+    const nullSchema = store.importBundle(
+      JSON.stringify({ schema_version: null, steps: [validStep] }),
+    );
+    assert.equal(nullSchema.ok, false);
+
+    // > 500 steps rejected instead of silently truncated
+    const tooManySteps = Array.from({ length: 501 }, (_, i) => ({
+      id: `step-${i + 1}`,
+      label: `Load ${i + 1}`,
+      enabled: true,
+      kind: { type: 'load_snapshot', object_id: 'cgm-472' },
+    }));
+    const overLimit = store.importBundle(
+      JSON.stringify({ schema_version: '1.0', steps: tooManySteps }),
+    );
+    assert.equal(overLimit.ok, false);
+    assert.match(overLimit.error ?? '', /500/);
+
+    // Mistyped optional field (`redshift: 'bad'`) rejected instead of stripped
+    const badRedshift = store.importBundle(
+      JSON.stringify({
+        schema_version: '1.0',
+        steps: [
+          {
+            id: 'step-1',
+            label: 'Bad redshift',
+            enabled: true,
+            kind: { type: 'load_snapshot', object_id: 'cgm-472', redshift: 'bad' },
+          },
+        ],
+      }),
+    );
+    assert.equal(badRedshift.ok, false);
+    assert.match(badRedshift.error ?? '', /redshift/i);
+
+    // Mistyped optional field (`fov_deg: 'bad'`) on set_camera rejected
+    const badFov = store.importBundle(
+      JSON.stringify({
+        schema_version: '1.0',
+        steps: [
+          {
+            id: 'step-1',
+            label: 'Bad fov',
+            enabled: true,
+            kind: { type: 'set_camera', preset: 'edge-on', fov_deg: 'bad' },
+          },
+        ],
+      }),
+    );
+    assert.equal(badFov.ok, false);
+    assert.match(badFov.error ?? '', /fov_deg/i);
+
+    // Empty load_snapshot rejected
+    const emptyLoad = store.importBundle(
+      JSON.stringify({
+        schema_version: '1.0',
+        steps: [{ id: 'step-1', label: 'Empty load', enabled: true, kind: { type: 'load_snapshot' } }],
+      }),
+    );
+    assert.equal(emptyLoad.ok, false);
+
+    // Empty set_camera rejected
+    const emptyCam = store.importBundle(
+      JSON.stringify({
+        schema_version: '1.0',
+        steps: [{ id: 'step-1', label: 'Empty cam', enabled: true, kind: { type: 'set_camera' } }],
+      }),
+    );
+    assert.equal(emptyCam.ok, false);
+  });
 });

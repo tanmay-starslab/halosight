@@ -8,10 +8,10 @@ import {
   resolveToolkitGlassIconId,
 } from '../toolkitGlassIcons';
 
-describe('toolkitGlassIcons (Pack I3 — 30 Dual-Engine Toolkits)', () => {
-  it('provides 100% bespoke icon coverage for all 30 registered Dual-Engine Toolkits', () => {
+describe('toolkitGlassIcons (Pack I3 — 47 Dual-Engine Toolkits)', () => {
+  it('provides 100% bespoke icon coverage for all 47 registered Dual-Engine Toolkits', () => {
     const registry = getToolkitRegistry();
-    assert.ok(registry.length >= 31, `Expected at least 31 registered toolkits, got ${registry.length}`);
+    assert.equal(registry.length, 47, `Expected 47 registered toolkits, got ${registry.length}`);
 
     const missing: string[] = [];
     for (const spec of registry) {
@@ -70,7 +70,7 @@ describe('toolkitGlassIcons (Pack I3 — 30 Dual-Engine Toolkits)', () => {
     }
   });
 
-  it('has ZERO duplicate SVG <defs> IDs across all 30 toolkit icons', () => {
+  it('has ZERO duplicate SVG <defs> IDs across all 47 toolkit icons', () => {
     const seen = new Map<string, string>();
     const duplicates: string[] = [];
 

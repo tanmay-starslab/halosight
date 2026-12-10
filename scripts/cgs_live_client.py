@@ -51,17 +51,21 @@ import sys
 import threading
 import time
 import urllib.parse
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
-SDK_VERSION = "0.8.0"
+SDK_VERSION = "0.9.0"
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_HANDSHAKE_HEADER_BYTES = 64 * 1024  # 64 KiB
 MAX_WS_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_WS_CONTROL_FRAMES = 64
+MAX_SKIPPED_NOTIFICATIONS = 256
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_NOTIFICATIONS = 1000
 
 try:
     from _cgs_http_common import (
+        BINARY_ACCEPT,
+        BINARY_MIME,
         _IDEMPOTENT_HTTP_METHODS,
         _TASK_ID_RE,
         _TOOLKIT_SLUG_RE,
@@ -71,6 +75,7 @@ try:
         _resolve_ssl_context,
         _validate_no_crlf,
         _validate_timeout,
+        decode_binary_payload,
         validate_base_url,
         validate_task_id,
         validate_toolkit_id,
@@ -78,6 +83,8 @@ try:
 except ImportError:
     try:
         from scripts._cgs_http_common import (
+            BINARY_ACCEPT,
+            BINARY_MIME,
             _IDEMPOTENT_HTTP_METHODS,
             _TASK_ID_RE,
             _TOOLKIT_SLUG_RE,
@@ -87,6 +94,7 @@ except ImportError:
             _resolve_ssl_context,
             _validate_no_crlf,
             _validate_timeout,
+            decode_binary_payload,
             validate_base_url,
             validate_task_id,
             validate_toolkit_id,
@@ -97,6 +105,8 @@ except ImportError:
             sys.path.insert(0, _script_dir)
         try:
             from _cgs_http_common import (
+                BINARY_ACCEPT,
+                BINARY_MIME,
                 _IDEMPOTENT_HTTP_METHODS,
                 _TASK_ID_RE,
                 _TOOLKIT_SLUG_RE,
@@ -106,16 +116,22 @@ except ImportError:
                 _resolve_ssl_context,
                 _validate_no_crlf,
                 _validate_timeout,
+                decode_binary_payload,
                 validate_base_url,
                 validate_task_id,
                 validate_toolkit_id,
             )
         except ImportError:
             # Standalone single-file fallback when copied without sibling `_cgs_http_common.py`.
+            BINARY_MIME = "application/x-cgs-bin"
+            BINARY_ACCEPT = f"{BINARY_MIME}, application/json;q=0.9"
             _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
             _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
             _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
             _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+            def decode_binary_payload(raw: bytes) -> Any:
+                raise RuntimeError("CGSBIN01 decoder requires scripts/_cgs_http_common.py")
 
             def _is_retryable_request(method: str, headers: Any = None) -> bool:
                 if method.upper() in _IDEMPOTENT_HTTP_METHODS:
@@ -479,9 +495,14 @@ class _MinimalWebSocket:
             self._close_sock_raw()
             raise
 
-    def _read_exact(self, n: int) -> bytes:
+    def _read_exact(self, n: int, *, deadline: float | None = None) -> bytes:
         assert self._sock is not None
         while len(self._buf) < n:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("WebSocket receive timed out")
+                self._sock.settimeout(remaining)
             chunk = self._sock.recv(max(4096, n - len(self._buf)))
             if not chunk:
                 raise ConnectionError("WebSocket connection closed unexpectedly")
@@ -511,36 +532,47 @@ class _MinimalWebSocket:
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
 
-    def recv_text(self) -> str:
+    def recv_text(self, *, deadline: float | None = None) -> str:
+        effective_deadline = (
+            deadline if deadline is not None else time.monotonic() + self.timeout
+        )
         fragments: list[bytes] = []
         total_bytes = 0
+        control_frames = 0
         while True:
-            b1, b2 = self._read_exact(2)
+            if effective_deadline - time.monotonic() <= 0.0:
+                raise TimeoutError("WebSocket receive timed out")
+            b1, b2 = self._read_exact(2, deadline=effective_deadline)
             fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
             if length == 126:
-                length = struct.unpack("!H", self._read_exact(2))[0]
+                length = struct.unpack("!H", self._read_exact(2, deadline=effective_deadline))[0]
             elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8))[0]
+                length = struct.unpack("!Q", self._read_exact(8, deadline=effective_deadline))[0]
             if length > MAX_WS_FRAME_PAYLOAD_BYTES:
                 self.close()
                 raise ValueError(
                     f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_PAYLOAD_BYTES} bytes"
                 )
-            mask = self._read_exact(4) if masked else b""
-            payload = self._read_exact(length) if length > 0 else b""
+            mask = self._read_exact(4, deadline=effective_deadline) if masked else b""
+            payload = self._read_exact(length, deadline=effective_deadline) if length > 0 else b""
             if masked:
                 payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
 
             if opcode == 0x8:  # Close
                 self.close()
                 raise ConnectionError("WebSocket closed by server")
-            if opcode == 0x9:  # Ping -> Pong
-                self._send_frame(0xA, payload)
-                continue
-            if opcode == 0xA:  # Pong
+            if opcode in (0x9, 0xA):  # Ping / Pong
+                control_frames += 1
+                if control_frames > MAX_WS_CONTROL_FRAMES:
+                    self.close()
+                    raise ConnectionError(
+                        f"WebSocket exceeded {MAX_WS_CONTROL_FRAMES} consecutive control frames"
+                    )
+                if opcode == 0x9:
+                    self._send_frame(0xA, payload)
                 continue
             if opcode in (0x1, 0x2, 0x0):
                 total_bytes += len(payload)
@@ -552,6 +584,9 @@ class _MinimalWebSocket:
                 fragments.append(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8")
+                continue
+            self.close()
+            raise ConnectionError(f"Unsupported WebSocket opcode: 0x{opcode:x}")
 
     def close(self) -> None:
         if self._sock is not None:
@@ -598,6 +633,7 @@ class HaloSightLiveClient:
         url: str = "http://127.0.0.1:8790",
         *,
         token: str | None = None,
+        live_token: str | None = None,
         timeout: float = 30.0,
         ssl_context: ssl.SSLContext | None = None,
         ca_bundle: str | os.PathLike[str] | None = None,
@@ -612,12 +648,24 @@ class HaloSightLiveClient:
         if scheme not in ("http", "https", "ws", "wss"):
             raise ValueError(f"Unsupported CGS server URL scheme: {url!r}")
 
-        self._host = parsed.hostname or "127.0.0.1"
-        host_fmt = f"[{self._host}]" if ":" in self._host else self._host
         is_tls = scheme in ("https", "wss")
-        self._port = parsed.port or (443 if is_tls else 80)
         self._http_scheme = "https" if is_tls else "http"
         ws_scheme = "wss" if is_tls else "ws"
+
+        # Validate host, port, absence of control chars, and absence of embedded userinfo.
+        if scheme in ("http", "https"):
+            validate_base_url(raw_url, allow_query=False)
+        else:
+            http_equiv = urllib.parse.urlunsplit(
+                (self._http_scheme, parsed.netloc, parsed.path, "", "")
+            )
+            validate_base_url(http_equiv, allow_query=False)
+            if parsed.fragment:
+                raise ValueError("Invalid CGS_URL: fragments are not allowed")
+
+        self._host = parsed.hostname or "127.0.0.1"
+        host_fmt = f"[{self._host}]" if ":" in self._host else self._host
+        self._port = parsed.port or (443 if is_tls else 80)
 
         base_path = ""
         if scheme in ("http", "https"):
@@ -639,6 +687,19 @@ class HaloSightLiveClient:
             else (os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None)
         )
         self.token = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
+        if live_token is not None:
+            resolved_live_token: str | None = live_token or None
+        elif token is not None:
+            resolved_live_token = self.token
+        else:
+            resolved_live_token = (
+                os.environ.get("CGS_LIVE_TOKEN") or os.environ.get("CGS_AUTH_TOKEN") or None
+            )
+        self.live_token = (
+            _validate_no_crlf(resolved_live_token, "live_token")
+            if resolved_live_token is not None
+            else None
+        )
         self.timeout = _validate_timeout(timeout, "timeout")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
@@ -657,7 +718,7 @@ class HaloSightLiveClient:
         if self._ws is None:
             ws = _MinimalWebSocket(
                 self.url,
-                token=self.token,
+                token=self.live_token if self.live_token is not None else self.token,
                 timeout=self.timeout,
                 ssl_context=self._ssl_context,
             )
@@ -676,51 +737,140 @@ class HaloSightLiveClient:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def create_embed_ticket(self) -> CgsResult:
+        """Mint a short-lived, single-use browser authentication handoff ticket via `POST /api/auth/embed-ticket`."""
+        return self._http_json("POST", "/api/auth/embed-ticket", {}, title="Embed Auth Ticket")
+
+    def embed(
+        self,
+        workspace: str | None = None,
+        object_id: str | None = None,
+        height: int = 680,
+        *,
+        width: int | str = "100%",
+        title: str = "HaloSight Workbench",
+        authenticate: bool = True,
+    ) -> Any:
+        """Return a Jupyter/IPython-displayable iframe widget for this HaloSight server.
+
+        When `self.token` is set and `authenticate=True`, mints a single-use handoff ticket via
+        `POST /api/auth/embed-ticket` so the iframe establishes an `HttpOnly` `cgs_token` cookie
+        without embedding `CGS_AUTH_TOKEN` in HTML or notebook outputs.
+        """
+        import html as _html
+
+        query_params: dict[str, str] = {}
+        if workspace:
+            query_params["workspace"] = str(workspace)
+        if object_id:
+            query_params["object_id"] = str(object_id)
+        next_path = "/"
+        if query_params:
+            next_path = "/?" + urllib.parse.urlencode(query_params)
+
+        src = f"{self.base_url}{next_path}"
+        if self.token and authenticate:
+            resp = self.create_embed_ticket()
+            ticket = resp.get("ticket") if isinstance(resp, Mapping) else None
+            redeem_path = resp.get("redeem_path") if isinstance(resp, Mapping) else "/auth/embed"
+            if isinstance(ticket, str) and ticket.strip():
+                redeem = redeem_path.strip() if isinstance(redeem_path, str) and redeem_path.strip() else "/auth/embed"
+                qs = urllib.parse.urlencode({"ticket": ticket.strip(), "next": next_path})
+                src = f"{self.base_url}{redeem}?{qs}"
+
+        w_str = f"{width}px" if isinstance(width, int) else str(width)
+        h_str = f"{int(height)}px"
+        iframe_html = (
+            f'<iframe src="{_html.escape(src, quote=True)}" '
+            f'title="{_html.escape(title, quote=True)}" '
+            f'style="width:{_html.escape(w_str, quote=True)};height:{_html.escape(h_str, quote=True)};border:0;border-radius:8px;" '
+            f'allow="fullscreen"></iframe>'
+        )
+
+        class _EmbedIframe:
+            def __init__(self, html_str: str, url_str: str) -> None:
+                self.html = html_str
+                self.url = url_str
+
+            def _repr_html_(self) -> str:
+                return self.html
+
+            def __repr__(self) -> str:
+                return f"<HaloSightEmbed url={self.url!r}>"
+
+        return _EmbedIframe(iframe_html, src)
+
     # ------------------------------------------------------------------
     # Live JSON-RPC 2.0 WebSocket Control
     # ------------------------------------------------------------------
 
     def rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        """Send a JSON-RPC 2.0 request over `/ws/live` and wait for matching `id`."""
-        if self._ws is None:
-            self.connect()
-        assert self._ws is not None
+        """Send a JSON-RPC 2.0 request over `/ws/live` and wait for matching `id`.
 
-        req_id = self._next_id
-        self._next_id += 1
-        req = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params or {},
-        }
-        encoded = _json_dumps_strict(req)
-        try:
-            self._ws.send_text(encoded)
+        Transparently reconnects once if a previously open WebSocket was closed while idle.
+        """
+        for attempt in range(2):
+            reused_socket = self._ws is not None
+            if self._ws is None:
+                self.connect()
+            assert self._ws is not None
 
-            while True:
-                raw = self._ws.recv_text()
-                msg = json.loads(raw)
-                if not isinstance(msg, dict):
-                    raise ValueError("Expected JSON-RPC object frame")
-                if msg.get("id") == req_id:
-                    if "error" in msg and msg["error"] is not None:
-                        err = msg["error"]
-                        raise LiveRpcError(
-                            int(err.get("code", -32000)),
-                            str(err.get("message", "Unknown JSON-RPC error")),
-                            err.get("data"),
+            req_id = self._next_id
+            self._next_id += 1
+            req = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params or {},
+            }
+            encoded = _json_dumps_strict(req)
+            deadline = time.monotonic() + self.timeout
+            skipped_notifications = 0
+            received_any_frame = False
+            try:
+                self._ws.send_text(encoded)
+
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"JSON-RPC call '{method}' timed out")
+                    raw = (
+                        self._ws.recv_text(deadline=deadline)
+                        if isinstance(self._ws, _MinimalWebSocket)
+                        else self._ws.recv_text()
+                    )
+                    received_any_frame = True
+                    msg = json.loads(raw)
+                    if not isinstance(msg, dict):
+                        raise ValueError("Expected JSON-RPC object frame")
+                    if msg.get("id") == req_id:
+                        if "error" in msg and msg["error"] is not None:
+                            err = msg["error"]
+                            raise LiveRpcError(
+                                int(err.get("code", -32000)),
+                                str(err.get("message", "Unknown JSON-RPC error")),
+                                err.get("data"),
+                            )
+                        res = msg.get("result")
+                        if isinstance(res, dict):
+                            return CgsResult(res, title=f"RPC {method}", endpoint="/ws/live")
+                        return res
+                    skipped_notifications += 1
+                    if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
+                        raise ConnectionError(
+                            f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
                         )
-                    res = msg.get("result")
-                    if isinstance(res, dict):
-                        return CgsResult(res, title=f"RPC {method}", endpoint="/ws/live")
-                    return res
-                self.notifications.append(msg)
-        except LiveRpcError:
-            raise
-        except Exception:
-            self.close()
-            raise
+                    self.notifications.append(msg)
+            except LiveRpcError:
+                raise
+            except (ConnectionError, OSError):
+                self.close()
+                if reused_socket and attempt == 0 and not received_any_frame:
+                    continue
+                raise
+            except Exception:
+                self.close()
+                raise
+        raise ConnectionError(f"JSON-RPC call '{method}' failed after reconnect")
 
     def get_state(self) -> CgsResult:
         return self.rpc("get_state")
@@ -859,12 +1009,13 @@ class HaloSightLiveClient:
         *,
         extra_headers: dict[str, str] | None = None,
         title: str | None = None,
+        binary: bool = False,
     ) -> CgsResult:
         _validate_no_crlf(path, "path")
         if self.token is not None:
             _validate_no_crlf(self.token, "token")
         full_path = f"{self._base_path}{path}" if self._base_path else path
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": BINARY_ACCEPT if binary else "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if extra_headers:
@@ -905,10 +1056,14 @@ class HaloSightLiveClient:
                     raise RuntimeError(
                         f"{method} {full_path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
                     )
+                ct = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
                 try:
-                    text = raw.decode("utf-8")
-                    parsed = json.loads(text) if text.strip() else {}
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    if ct == BINARY_MIME:
+                        parsed = decode_binary_payload(raw)
+                    else:
+                        text = raw.decode("utf-8")
+                        parsed = json.loads(text) if text.strip() else {}
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                     raise RuntimeError(
                         f"{method} {full_path} returned non-JSON HTTP {resp.status} response: {exc}"
                     ) from exc
@@ -1031,6 +1186,11 @@ class HaloSightLiveClient:
         impact_b_kpc: float | None = None,
         azimuth_deg: float = 0.0,
         inclination_deg: float = 45.0,
+        hi_model: str | None = None,
+        include_absorbers: bool = False,
+        spice: dict[str, Any] | None = None,
+        salsa_compat: bool | None = None,
+        binary: bool = False,
         **kwargs: Any,
     ) -> CgsResult:
         """Cast a 3D sightline via `POST /api/ray/cast` using `RayCastApiRequest` schema."""
@@ -1075,20 +1235,48 @@ class HaloSightLiveClient:
             ray["hubble_flow"] = bool(hubble_flow)
 
         payload: dict[str, Any] = {"ray": ray, **kwargs}
-        return self._http_json("POST", "/api/ray/cast", payload, title="Sightline Ray Cast")
+        if hi_model is not None:
+            if hi_model not in ("snapshot", "cloudy"):
+                raise ValueError(f"Invalid hi_model {hi_model!r}: expected 'snapshot' or 'cloudy'")
+            payload["hi_model"] = hi_model
+        if include_absorbers:
+            payload["include_absorbers"] = True
+        if spice is not None or salsa_compat is not None:
+            if spice is not None and not isinstance(spice, dict):
+                raise ValueError(f"spice must be a dict, got {type(spice).__name__}")
+            if salsa_compat is not None and not isinstance(salsa_compat, bool):
+                raise ValueError(f"salsa_compat must be a bool, got {salsa_compat!r}")
+            merged_spice: dict[str, Any] = dict(spice) if spice is not None else {}
+            if salsa_compat is not None:
+                merged_spice["salsa_compat"] = salsa_compat
+            payload["spice"] = merged_spice
+        return self._http_json(
+            "POST",
+            "/api/ray/cast",
+            payload,
+            title="Sightline Ray Cast",
+            **({"binary": True} if binary else {}),
+        )
 
-    def spectrum(self, payload: dict[str, Any] | None = None) -> CgsResult:
+    def spectrum(self, payload: dict[str, Any] | None = None, *, binary: bool = False) -> CgsResult:
+        opts: dict[str, Any] = {"binary": True} if binary else {}
         if payload is None:
-            return self._http_json("GET", "/api/spectrum", title="16-Ion Absorption Spectrum")
-        return self._http_json("POST", "/api/spectrum", payload, title="16-Ion Absorption Spectrum")
+            return self._http_json("GET", "/api/spectrum", title="16-Ion Absorption Spectrum", **opts)
+        return self._http_json("POST", "/api/spectrum", payload, title="16-Ion Absorption Spectrum", **opts)
 
     def roi_histogram(self, payload: dict[str, Any]) -> CgsResult:
         """Call `POST /api/roi/histogram` for 3D ROI cell distributions."""
         return self._http_json("POST", "/api/roi/histogram", payload, title="3D ROI Histogram")
 
-    def ray_bundle(self, payload: dict[str, Any]) -> CgsResult:
+    def ray_bundle(self, payload: dict[str, Any], *, binary: bool = False) -> CgsResult:
         """Call `POST /api/ray/bundle` for n x n 16-ion sightline bundles."""
-        return self._http_json("POST", "/api/ray/bundle", payload, title="16-Ion Ray Bundle")
+        return self._http_json(
+            "POST",
+            "/api/ray/bundle",
+            payload,
+            title="16-Ion Ray Bundle",
+            **({"binary": True} if binary else {}),
+        )
 
     # ------------------------------------------------------------------
     # Waves 28B–42A Full-Observatory Typed API Methods
@@ -1202,6 +1390,7 @@ class HaloSightLiveClient:
         preset: str | None = None,
         nx: int | None = None,
         ny: int | None = None,
+        binary: bool = False,
         **kwargs: Any,
     ) -> CgsResult:
         """Call `POST /api/projections/map` for X-Ray SB, Compton-y, FRB DM & Faraday RM maps."""
@@ -1228,7 +1417,11 @@ class HaloSightLiveClient:
             }
         )
         return self._http_json(
-            "POST", "/api/projections/map", payload, title="Multi-Messenger Maps"
+            "POST",
+            "/api/projections/map",
+            payload,
+            title="Multi-Messenger Maps",
+            **({"binary": True} if binary else {}),
         )
 
     def xray_microcalorimeter(
@@ -1506,13 +1699,71 @@ class HaloSightLiveClient:
         self,
         toolkit_id: str,
         payload: dict[str, Any] | None = None,
+        *,
+        prefer_upstream: bool | None = None,
+        engine_mode: str | None = None,
         **kwargs: Any,
     ) -> CgsResult:
         """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
         slug = validate_toolkit_id(toolkit_id)
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if prefer_upstream is not None:
+            if not isinstance(prefer_upstream, bool):
+                raise ValueError(f"prefer_upstream must be a bool, got {prefer_upstream!r}")
+            body["prefer_upstream"] = prefer_upstream
+        if engine_mode is not None:
+            if engine_mode not in ("auto", "preview", "upstream"):
+                raise ValueError(f"Invalid engine_mode {engine_mode!r}: expected 'auto', 'preview', or 'upstream'")
+            body["engine_mode"] = engine_mode
         return self._http_json("POST", f"/api/toolkits/{slug}/run", body, title=f"Toolkit Run ({slug})")
+
+    def toolkit_upstream(
+        self,
+        toolkit_id: str,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Run a toolkit's dedicated upstream route (`POST /api/toolkits/{toolkit_id}/upstream`)."""
+        slug = validate_toolkit_id(toolkit_id)
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._http_json("POST", f"/api/toolkits/{slug}/upstream", body, title=f"Toolkit Upstream ({slug})")
+
+    def local_viz_manifest(
+        self,
+        *,
+        n: int | None = None,
+        object_id: str | None = None,
+        scale: str | None = None,
+        suite: str | None = None,
+        box_size: float | None = None,
+        stretch: str | None = None,
+        model: str | None = None,
+    ) -> CgsResult:
+        """Fetch the live `tng50-viz/2` volume manifest (`GET /api/local-viz/manifest_v2.json`)."""
+        q: dict[str, Any] = {}
+        if n is not None:
+            if isinstance(n, bool) or not isinstance(n, int) or not (16 <= n <= 256):
+                raise ValueError(f"n must be an integer in [16, 256], got {n!r}")
+            q["n"] = n
+        if object_id is not None:
+            q["object_id"] = object_id
+        if scale is not None:
+            q["scale"] = scale
+        if suite is not None:
+            q["suite"] = suite
+        if box_size is not None:
+            if isinstance(box_size, bool) or not math.isfinite(float(box_size)) or float(box_size) <= 0.0:
+                raise ValueError(f"box_size must be a finite positive number, got {box_size!r}")
+            q["box_size"] = float(box_size)
+        if stretch is not None:
+            q["stretch"] = stretch
+        if model is not None:
+            q["model"] = model
+        qs = urllib.parse.urlencode(q)
+        path = f"/api/local-viz/manifest_v2.json?{qs}" if qs else "/api/local-viz/manifest_v2.json"
+        return self._http_json("GET", path, title="Local-Viz Manifest (tng50-viz/2)")
 
     def ai_tools(self) -> CgsResult:
         """Fetch the MCP-compatible AI tool manifest (`GET /api/ai/tools`)."""
@@ -1626,20 +1877,36 @@ class HaloSightLiveClient:
                 body["preset_id"] = alias_preset
         return self._http_json("POST", "/api/jwst-nebular/analyze", body, title="JWST Nebular Analysis")
 
-    def maps_render(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
+    def maps_render(
+        self, payload: dict[str, Any] | None = None, *, binary: bool = False, **kwargs: Any
+    ) -> CgsResult:
         """Render a 2D temet-style field map (`POST /api/maps/render`)."""
         body = {**(payload or {}), **kwargs}
-        return self._http_json("POST", "/api/maps/render", body, title="2D Field Map")
+        return self._http_json(
+            "POST",
+            "/api/maps/render",
+            body,
+            title="2D Field Map",
+            **({"binary": True} if binary else {}),
+        )
 
     def maps_fits(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> bytes:
         """Render a 2D field map as raw FITS/WCS bytes (`POST /api/maps/fits`)."""
         body = {**(payload or {}), **kwargs}
         return self._http_bytes("POST", "/api/maps/fits", body, accept="application/fits")
 
-    def maps_panel_grid(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
+    def maps_panel_grid(
+        self, payload: dict[str, Any] | None = None, *, binary: bool = False, **kwargs: Any
+    ) -> CgsResult:
         """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`)."""
         body = {**(payload or {}), **kwargs}
-        return self._http_json("POST", "/api/maps/panel-grid", body, title="2D Map Panel Grid")
+        return self._http_json(
+            "POST",
+            "/api/maps/panel-grid",
+            body,
+            title="2D Map Panel Grid",
+            **({"binary": True} if binary else {}),
+        )
 
     # ------------------------------------------------------------------
     # Waves 59B-65B Science Labs & Standard FITS Exporters

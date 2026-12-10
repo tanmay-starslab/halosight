@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -475,10 +476,23 @@ def generate_fig2_psnr_vs_prefix_budget(
     else:
         ax_psnr.set_ylim(20.0, 45.0)
     min_b = min(all_budgets) if all_budgets else 1.0 / 64.0
-    max_psnr_b = max(all_psnr_budgets) if all_psnr_budgets else 0.25
-    psnr_x_hi = max(0.55, min(1.15, max_psnr_b * 1.35))
-    ax_psnr.set_xlim(min_b * 0.78, psnr_x_hi)
-    default_psnr_ticks = [t for t in (1.0 / 64.0, 1.0 / 16.0, 1.0 / 4.0, 0.5, 1.0) if min_b * 0.78 <= t <= psnr_x_hi]
+    psnr_x_lo = min_b * 0.78
+    max_psnr_b = max(all_psnr_budgets) if all_psnr_budgets else max(all_budgets, default=0.25)
+    psnr_x_hi = max(
+        min_b * 1.35,
+        0.55 if all_psnr_budgets else 1.15,
+        min(1.15, max_psnr_b * 1.35),
+    )
+    if psnr_x_hi <= psnr_x_lo:
+        psnr_x_hi = psnr_x_lo * 1.5
+    ax_psnr.set_xlim(psnr_x_lo, psnr_x_hi)
+    default_psnr_ticks = [
+        t
+        for t in (1.0 / 64.0, 1.0 / 16.0, 1.0 / 4.0, 0.5, 1.0)
+        if psnr_x_lo <= t <= psnr_x_hi
+    ]
+    if not default_psnr_ticks and all_psnr_budgets:
+        default_psnr_ticks = sorted(set(all_psnr_budgets))
     if default_psnr_ticks:
         ax_psnr.set_xticks(default_psnr_ticks)
     ax_psnr.xaxis.set_major_formatter(FuncFormatter(_format_pct_tick))
@@ -527,17 +541,24 @@ def generate_fig2_psnr_vs_prefix_budget(
         linewidth=0.9,
         alpha=0.9,
     )
+    unique_ratios = sorted(
+        {float(r["target_ratio"]) for r in report["results"] if float(r["target_ratio"]) > 0.0},
+        reverse=True,
+    )
+    mb_ticks = [1.0 / r for r in unique_ratios] if unique_ratios else [1.0 / 64.0, 1.0 / 16.0, 1.0 / 4.0, 1.0]
     max_b = max(all_budgets) if all_budgets else 1.0
-    ax_mb.set_xlim(min_b * 0.78, max(1.35, max_b * 1.35))
+    mb_x_lo = min(min_b, min(mb_ticks)) * 0.78
+    mb_x_hi = max(1.35, max_b * 1.35, max(mb_ticks) * 1.35)
+    ax_mb.set_xlim(mb_x_lo, mb_x_hi)
     y_min_mb = max(min(all_mbs) * 0.55 if all_mbs else 1.0e-3, 1.0e-6)
     y_max_mb = max(max(all_mbs) if all_mbs else 1.0, grid_f32_mb) * 2.4
     ax_mb.set_ylim(y_min_mb, y_max_mb)
-    ax_mb.set_xticks([1.0 / 64.0, 1.0 / 16.0, 1.0 / 4.0, 1.0])
+    ax_mb.set_xticks(mb_ticks)
     ax_mb.xaxis.set_major_formatter(FuncFormatter(_format_pct_tick))
     ax_mb.xaxis.set_minor_formatter(NullFormatter())
 
     ax_mb.text(
-        min_b * 0.85,
+        mb_x_lo * 1.09,
         grid_f32_mb * 1.12,
         rf"$256^3$ float32 grid ({grid_f32_mb:.0f} MB)",
         ha="left",
@@ -546,7 +567,7 @@ def generate_fig2_psnr_vs_prefix_budget(
         color=OKABE_ITO["black"],
     )
     ax_mb.text(
-        min_b * 0.85,
+        mb_x_lo * 1.09,
         grid_u8_mb * 1.12,
         rf"$256^3$ uint8 grid ({grid_u8_mb:.0f} MB)",
         ha="left",
@@ -772,24 +793,24 @@ def generate_fig3_build_and_render_scaling(
     return _save_figure(fig, out_dir, "fig3_build_and_render_scaling")
 
 
+_LATEX_ESCAPE_MAP = {
+    "\\": r"\textbackslash{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "{": r"\{",
+    "}": r"\}",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
+_LATEX_ESCAPE_RE = re.compile("|".join(re.escape(k) for k in _LATEX_ESCAPE_MAP))
+
+
 def _latex_escape(text: str) -> str:
-    """Escape special LaTeX characters in plain text strings."""
-    replacements = (
-        ("\\", r"\textbackslash{}"),
-        ("&", r"\&"),
-        ("%", r"\%"),
-        ("$", r"\$"),
-        ("#", r"\#"),
-        ("_", r"\_"),
-        ("{", r"\{"),
-        ("}", r"\}"),
-        ("~", r"\textasciitilde{}"),
-        ("^", r"\textasciicircum{}"),
-    )
-    out = text
-    for old, new in replacements:
-        out = out.replace(old, new)
-    return out
+    """Escape special LaTeX characters in plain text strings in a single pass."""
+    return _LATEX_ESCAPE_RE.sub(lambda m: _LATEX_ESCAPE_MAP[m.group(0)], text)
 
 
 def _fmt_sci_tex(val: float) -> str:
@@ -817,15 +838,20 @@ def render_latex_table(report: dict[str, Any]) -> str:
 
     grid_f32_mb = float(cfg.get("grid_256_f32_mb", 64.0))
 
+    seed_val = int(cfg.get("seed", QUICK_SEED))
+    grid_size_val = int(cfg.get("grid_size", QUICK_GRID_SIZE))
+    fov_kpc_val = float(cfg.get("fov_kpc", 70.0))
+
     snap = report.get("snapshot")
     if isinstance(snap, dict):
         snap_name = _latex_escape(Path(str(snap.get("path", "snapshot.hdf5"))).name)
         sim_code = _latex_escape(str(snap.get("sim_code", "HDF5")))
-        source_desc = f"HDF5 snapshot \\texttt{{{snap_name}}} ({sim_code})"
+        source_desc = (
+            f"HDF5 snapshot \\texttt{{{snap_name}}} ({sim_code}; "
+            f"seed {seed_val}, {grid_size_val}$\\times${grid_size_val} "
+            f"projection over {fov_kpc_val:.1f}~kpc FOV)"
+        )
     else:
-        seed_val = int(cfg.get("seed", QUICK_SEED))
-        grid_size_val = int(cfg.get("grid_size", QUICK_GRID_SIZE))
-        fov_kpc_val = float(cfg.get("fov_kpc", 70.0))
         source_desc = (
             f"synthetic multi-phase galaxy benchmark "
             f"(seed {seed_val}, {grid_size_val}$\\times${grid_size_val} "

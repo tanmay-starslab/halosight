@@ -103,6 +103,12 @@ function convolveLsfDirect(flux: ArrayLike<number>, sigmaPix: number): Float64Ar
   return out;
 }
 
+/** Per-pixel sigma of `apply_photon_noise`: 1/snr on the continuum, a 0.15 floor inside absorption. */
+export function photonSigma(f: number, snr: number): number {
+  const s = Math.min(Math.max(snr, 1e-3), 1e4);
+  return Math.sqrt((Math.max(f, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15)) / s;
+}
+
 /** Exact port of `apply_photon_noise` (SplitMix64 + Box-Muller, sigma_bg = 0.15). */
 export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: bigint): Float64Array {
   let state = (seed + GOLDEN) & M64;
@@ -113,16 +119,68 @@ export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: big
     z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & M64;
     return Number((z ^ (z >> 31n)) >> 11n) / 2 ** 53;
   };
-  const s = Math.min(Math.max(snr, 1e-3), 1e4);
   const out = new Float64Array(flux.length);
   for (let i = 0; i < flux.length; i++) {
     const f = flux[i];
-    const sigma = Math.sqrt(Math.max(f, 0) + 0.15 * 0.15) / s;
+    const sigma = photonSigma(f, snr);
     const u1 = Math.max(nextF64(), 1e-12);
     const u2 = nextF64();
     out[i] = f + Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2) * sigma;
   }
   return out;
+}
+
+/**
+ * Effective per-pixel continuum S/N for a spectrum.
+ *
+ * When `spec.fluxErr` is present (populated by the Rust backend using the active LSF — including
+ * tabulated COS LP4 FWHM — or by hosted/reconvolved synthesis), derive S/N_pix directly from
+ * `fluxErr` so caliper EW and log N error bars match the synthesized noise regardless of `rUV`.
+ */
+export function continuumPixelSnr(
+  spec: Pick<IonSpectrum, 'velocity' | 'fluxErr' | 'voigtFit' | 'intrinsic'>,
+  snrRes: number,
+  resolvingPower: number,
+): number {
+  const n = spec.velocity.length;
+  if (spec.fluxErr && spec.fluxErr.length === n && n > 0) {
+    const fluxRef =
+      spec.voigtFit && spec.voigtFit.length === n
+        ? spec.voigtFit
+        : spec.intrinsic && spec.intrinsic.length === n
+          ? spec.intrinsic
+          : null;
+    let bestIdx = -1;
+    let bestFlux = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const err = spec.fluxErr[i];
+      if (!(Number.isFinite(err) && err > 0)) continue;
+      const f = fluxRef && Number.isFinite(fluxRef[i]) ? fluxRef[i] : 1;
+      if (f > bestFlux) {
+        bestFlux = f;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      const err = spec.fluxErr[bestIdx];
+      let flat = true;
+      for (let i = 0; i < n; i++) {
+        const e = spec.fluxErr[i];
+        if (Number.isFinite(e) && e > 0 && Math.abs(e - err) > 1e-5 * err) {
+          flat = false;
+          break;
+        }
+      }
+      const scale =
+        !flat && bestFlux < 0.99
+          ? Math.sqrt((Math.max(bestFlux, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15))
+          : 1;
+      const snr = scale / err;
+      if (Number.isFinite(snr) && snr > 0) return snr;
+    }
+  }
+  const dv = n > 1 ? Math.abs(spec.velocity[1] - spec.velocity[0]) : 0;
+  return snrPerPixel(snrRes, dv, resolvingPower);
 }
 
 /**
@@ -144,5 +202,6 @@ export function reconvolveServerSpectrum(
   const lsf = r > 0 ? convolveLsf(flux, dv, r) : Float64Array.from(flux);
   const snrPix = snr > 0 ? snrPerPixel(Math.min(Math.max(snr, 1), 1e4), dv, r) : 0;
   const noisy = snrPix > 0 ? applyPhotonNoise(lsf, snrPix, serverIonNoiseSeed(baseSeed, ionIndex)) : lsf;
-  return { ...sp, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy) };
+  const fluxErr = snrPix > 0 ? Float32Array.from(lsf, (f) => photonSigma(f, snrPix)) : undefined;
+  return { ...sp, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy), fluxErr };
 }

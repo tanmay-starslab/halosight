@@ -17,6 +17,7 @@ import {
   type RenderGlassIconName,
 } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { applyRuleTargets, type View3dRulesMessage } from '../lib/controlGate';
 import {
   applyTransferFunction2DPresetToState,
   isTransferFunction2DPresetId,
@@ -26,6 +27,13 @@ import {
   type TransferFunction2DPresetId,
   type TransferFunction2DPresetSummary,
 } from '../lib/transferFunction2d';
+import {
+  clampKeyDuration,
+  frameCount,
+  parseCameraPose,
+  poseAtFrame,
+  type CameraKeyframe,
+} from '../lib/cameraPath';
 
 export type RenderStudioTabId = 'volume' | 'stars' | 'camera' | 'postfx' | 'slice' | 'presets';
 
@@ -219,7 +227,19 @@ export interface RenderStudioHost {
   applySplatRenderMode?(config: SplatRenderModeConfig): void;
   applyStudioTransferFunction2D?(payload: RenderStudioTransferFunction2DPayload): void;
   onRenderStudioOpenChange?(open: boolean): void;
+  /** 88B export card: the shown gas cube for the offline HTML (Viewport3D.requestExportCube). */
+  requestExportCube?(): Promise<Record<string, unknown> | null>;
+  /** c5 camera path and movie: request/response with the 3D view (Viewport3D.requestViewer). */
+  requestViewer?(type: string, payload?: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown> | null>;
 }
+
+/** Offline movie sizes (16:9); 3840x2160 is the cap the 3D view accepts. */
+export const MOVIE_SIZES: ReadonlyArray<{ id: string; w: number; h: number }> = [
+  { id: '1080p', w: 1920, h: 1080 },
+  { id: '1440p', w: 2560, h: 1440 },
+  { id: '4K', w: 3840, h: 2160 },
+];
+export const MOVIE_FPS: readonly number[] = [24, 30, 60];
 
 export const STARRED_PRESETS_STORAGE_KEY = 'halosight.renderStudio.starredPresets.v1';
 const MAX_STARRED_PRESETS = 24;
@@ -546,7 +566,7 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function sanitizeLoadedState(raw: unknown): RenderStudioState {
+export function sanitizeLoadedState(raw: unknown): RenderStudioState {
   const base = createDefaultRenderStudioState();
   if (!raw || typeof raw !== 'object') return base;
   const obj = raw as Record<string, unknown>;
@@ -596,7 +616,7 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (typeof c.autoOrbit === 'boolean') base.camera.autoOrbit = c.autoOrbit;
     base.camera.orbitSpeed = clamp(Number(c.orbitSpeed ?? base.camera.orbitSpeed), 0, 45);
     if (typeof c.orbitReverse === 'boolean') base.camera.orbitReverse = c.orbitReverse;
-    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 20, 90);
+    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 15, 90);
     if (c.projection === 'persp' || c.projection === 'ortho') base.camera.projection = c.projection;
     if (typeof c.bookmark === 'string' && CAMERA_BOOKMARKS.some((b) => b.id === c.bookmark)) {
       base.camera.bookmark = c.bookmark as StudioCameraBookmark;
@@ -731,7 +751,7 @@ const TAB_DEFS: ReadonlyArray<{ id: RenderStudioTabId; label: string; tip: strin
   {
     id: 'presets',
     label: 'Presets',
-    tip: 'Pro visual presets and starred custom 3D look bookmarks',
+    tip: 'Visual presets and starred custom 3D look bookmarks',
     iconName: 'ctrl-presets',
   },
 ];
@@ -797,6 +817,7 @@ function ensureRenderStudioStyles(): void {
   color: var(--accent-text);
 }
 .cgs-rs-panel {
+  position: relative;
   pointer-events: auto;
   width: min(332px, 100%);
   box-sizing: border-box;
@@ -817,6 +838,17 @@ function ensureRenderStudioStyles(): void {
   overflow: hidden;
   transform-origin: top right;
   transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.cgs-rs-panel[data-cursor="progress"],
+.cgs-rs-panel [data-cursor="progress"] {
+  cursor: progress;
+}
+.cgs-rs-panel[data-cursor="wait"],
+.cgs-rs-panel [data-cursor="wait"] {
+  cursor: wait;
+}
+.cgs-rs-computing-pill {
+  max-width: 145px;
 }
 .cgs-rs-panel[hidden] {
   display: none !important;
@@ -1006,7 +1038,7 @@ function ensureRenderStudioStyles(): void {
   margin: 0;
   accent-color: var(--gold);
   cursor: pointer;
-  height: 18px;
+  height: 24px;
 }
 .cgs-rs-val {
   font-family: var(--font-mono);
@@ -1025,8 +1057,8 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch {
   appearance: none;
   position: relative;
-  width: 34px;
-  height: 19px;
+  width: 36px;
+  height: 24px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(255, 255, 255, 0.12);
@@ -1037,10 +1069,10 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch::after {
   content: '';
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 13px;
-  height: 13px;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: #f4f4f5;
   transition: transform 140ms ease;
@@ -1050,7 +1082,7 @@ function ensureRenderStudioStyles(): void {
   border-color: #e5bc66;
 }
 .cgs-rs-switch[aria-checked="true"]::after {
-  transform: translateX(15px);
+  transform: translateX(12px);
   background: #ffffff;
 }
 [data-theme="light"] .cgs-rs-switch {
@@ -1074,6 +1106,15 @@ function ensureRenderStudioStyles(): void {
 [data-theme="light"] .cgs-rs-seg {
   background: rgba(24, 24, 27, 0.06);
   border-color: rgba(24, 24, 27, 0.12);
+}
+/* Controls the shared view3d_rules turn off: dimmed, no hover, reason in the tooltip */
+.cgs-rs-panel button:disabled,
+.cgs-rs-panel input:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.cgs-rs-panel button:disabled:hover {
+  background: transparent;
 }
 .cgs-rs-seg-btn {
   appearance: none;
@@ -1294,6 +1335,18 @@ function ensureRenderStudioStyles(): void {
   align-items: center;
   gap: 5px;
 }
+.cgs-rs-campath-name {
+  flex: 1;
+  min-width: 0;
+}
+.cgs-rs-input.cgs-rs-campath-dur {
+  flex: 0 0 64px;
+  width: 64px;
+}
+.cgs-rs-movie-btn {
+  height: 28px;
+  margin-left: auto;
+}
 .cgs-rs-star-restore {
   flex: 1;
   min-width: 0;
@@ -1307,12 +1360,42 @@ function ensureRenderStudioStyles(): void {
 [data-theme="light"] .cgs-rs-star-empty {
   color: #52525b;
 }
+[data-rs-export-status] {
+  overflow-wrap: anywhere;
+}
+[data-rs-export-status]:empty {
+  display: none;
+}
+[data-rs-export-status].is-ok {
+  color: var(--emerald, #34d399);
+}
+[data-rs-export-status].is-error {
+  color: #f87171;
+}
+[data-theme="light"] [data-rs-export-status].is-ok {
+  color: #14532d;
+}
+[data-theme="light"] [data-rs-export-status].is-error {
+  color: #b91c1c;
+}
+.cgs-rs-export-skeleton[hidden] {
+  display: none !important;
+}
+.cgs-rs-export-skeleton-label {
+  font-size: 10.5px;
+  color: #b4b4be;
+}
+[data-theme="light"] .cgs-rs-export-skeleton-label {
+  color: #52525b;
+}
 .cgs-rs-btn-sm {
   appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
+  min-width: 24px;
+  min-height: 24px;
   height: 24px;
   padding: 0 8px;
   border-radius: 6px;
@@ -1459,29 +1542,45 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-tf-handle {
   position: absolute;
   top: 50%;
-  width: 14px;
+  width: 24px;
   height: 28px;
   padding: 0;
   margin: 0;
   transform: translate(-50%, -50%);
   border-radius: 6px;
-  border: 1.5px solid var(--cgs-accent, #7db2f0);
-  background: rgba(18, 22, 30, 0.92);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  border: none;
+  background: transparent;
+  box-shadow: none;
   cursor: grab;
   touch-action: none;
   z-index: 2;
 }
+.cgs-rs-tf-handle::before {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 0;
+  width: 14px;
+  height: 28px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1.5px solid var(--cgs-accent, #7db2f0);
+  background: rgba(18, 22, 30, 0.92);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
 .cgs-rs-tf-handle:active,
 .cgs-rs-tf-handle.is-dragging {
   cursor: grabbing;
+}
+.cgs-rs-tf-handle:active::before,
+.cgs-rs-tf-handle.is-dragging::before {
   background: var(--cgs-accent, #7db2f0);
 }
 .cgs-rs-tf-handle:focus-visible {
   outline: 2px solid var(--cgs-accent, #7db2f0);
   outline-offset: 2px;
 }
-:root[data-theme="light"] .cgs-rs-tf-handle {
+:root[data-theme="light"] .cgs-rs-tf-handle::before {
   background: rgba(255, 255, 255, 0.96);
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
 }
@@ -1666,13 +1765,48 @@ function ensureRenderStudioStyles(): void {
   .cgs-rs-engine-btn,
   .cgs-rs-cmap-btn,
   .cgs-rs-chip-btn,
-  .cgs-rs-preset-card {
+  .cgs-rs-preset-card,
+  .cgs-rs-panel .cgs-loading-hairline::after,
+  .cgs-rs-panel .cgs-computing-pill::before,
+  .cgs-rs-panel .cgs-computing-dot,
+  .cgs-rs-panel .cgs-skeleton-line::after {
+    animation: none !important;
     transition: none !important;
   }
 }
 `;
   document.head.appendChild(style);
 }
+
+/** Studio controls for each view3d_rules key (portals/shared/js/view3d_rules.js). */
+export const STUDIO_RULE_TARGETS: Record<string, readonly string[]> = {
+  fov: ['[data-rs-control="cam-fov"]'],
+  colorblindSafe: ['[data-rs-cmap]'],
+  starDependents: [
+    '[data-rs-control="stars-size"]',
+    '[data-rs-control="stars-crisp"]',
+    '[data-rs-control="stars-bright"]',
+    '[data-rs-control="stars-blend"]',
+    '[data-rs-toggle-ctrl="dust-visible"]',
+  ],
+  dustDependents: ['[data-rs-control="dust-strength"]', '[data-rs-seg="dust-law"] [data-rs-seg-val]'],
+  volumeOnly: ['[data-rs-control="vol-opacity"]', '[data-rs-control="vol-floor"]', '[data-rs-control="vol-ceil"]'],
+  turntable: ['[data-rs-toggle-ctrl="cam-turntable"]'],
+  splatEngines: [
+    '[data-rs-seg="render-engine-mode"] [data-rs-seg-val="astro-3dgs"]',
+    '[data-rs-seg="render-engine-mode"] [data-rs-seg-val="hybrid-volume-3dgs"]',
+  ],
+  radiativeTransfer: ['[data-rs-seg="splat-rt-mode"] [data-rs-seg-val]'],
+  halo: [
+    '[data-rs-toggle-ctrl="ov-virial"]',
+    '[data-rs-toggle-ctrl="ov-rings"]',
+    '[data-rs-cam-bookmark="face-on"]',
+    '[data-rs-cam-bookmark="edge-on"]',
+    '[data-rs-cam-bookmark="zoom-core"]',
+    '[data-rs-cam-bookmark="virial-r200c"]',
+    '[data-rs-cam-bookmark="wide-halo"]',
+  ],
+};
 
 export class RenderStudioPanel {
   readonly el: HTMLElement;
@@ -1688,11 +1822,25 @@ export class RenderStudioPanel {
 
   private toggleBtn!: HTMLButtonElement;
   private panelEl!: HTMLElement;
+  private loadingHairlineEl!: HTMLElement;
+  private computingPillEl!: HTMLElement;
+  private computingTextEl!: HTMLElement;
+  private exportSectionEl: HTMLElement | null = null;
+  private exportSkeletonEl: HTMLElement | null = null;
+  private exportSkeletonLabelEl: HTMLElement | null = null;
+  private activeExportTasks = new Map<string, string>();
   private trackEl!: HTMLElement;
   private tabButtons = new Map<RenderStudioTabId, HTMLButtonElement>();
   private panes = new Map<RenderStudioTabId, HTMLElement>();
   private starListEl!: HTMLElement;
   private starNameInput!: HTMLInputElement;
+  private cameraKeys: CameraKeyframe[] = [];
+  private keyListEl!: HTMLElement;
+  private keyStatusEl!: HTMLElement;
+  private movieBusy = false;
+  private movieCancel = false;
+  private movieAbort: AbortController | null = null;
+  private disposed = false;
   private tfHistCanvas: HTMLCanvasElement | null = null;
   private tfHistBandEl: HTMLElement | null = null;
   private tfMinHandleEl: HTMLButtonElement | null = null;
@@ -1809,6 +1957,29 @@ export class RenderStudioPanel {
   }
 
   /** Synchronize externally toggled store/viewport state without re-emitting commands. */
+  /**
+   * Mirror the drawer state the Studio shares (projection, FOV, orbit, stars, dust, colours, opacity) so later
+   * full-state emits re-send what the drawer already shows, then gate controls by the shared rule table.
+   */
+  applyView3dRules(msg: View3dRulesMessage): void {
+    const { rules, view } = msg;
+    const { camera, stars, volume } = this.state;
+    if (view.projection === 'persp' || view.projection === 'ortho') camera.projection = view.projection;
+    if (Number.isFinite(view.fov) && (view.fov as number) > 0) camera.fov = view.fov as number;
+    if (Number.isFinite(view.orbitSpeed)) camera.orbitSpeed = view.orbitSpeed as number;
+    if (typeof view.orbitOn === 'boolean') camera.autoOrbit = view.orbitOn;
+    if (typeof view.starsOn === 'boolean') stars.starsVisible = view.starsOn;
+    if (typeof view.dustOn === 'boolean') stars.dustVisible = view.dustOn;
+    if (view.dustLaw && ['skirt', 'temet', 'calzetti', 'cardelli', 'pei'].includes(view.dustLaw)) {
+      stars.dustLaw = view.dustLaw as StudioDustLaw;
+    }
+    // The drawer's map may not be a Studio swatch (tng_dusk): keep its name so a volume emit re-sends the same map.
+    if (view.cmap) volume.colormap = view.cmap as StudioColormapId;
+    if (Number.isFinite(view.opacity) && (view.opacity as number) > 0) volume.opacity = view.opacity as number;
+    this.syncControlsFromState();
+    applyRuleTargets(this.panelEl, STUDIO_RULE_TARGETS, rules);
+  }
+
   syncExternalState(patch: {
     autoOrbit?: boolean;
     showVirialSphere?: boolean;
@@ -2019,7 +2190,63 @@ export class RenderStudioPanel {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.movieCancel = true;
+    this.movieAbort?.abort();
+    this.movieAbort = null;
+    this.activeExportTasks.clear();
+    this.setExportActivity('__reset__', null);
+    this.setExportSkeletonVisible(false);
     this.el.remove();
+  }
+
+  private setExportActivity(key: string, label: string | null): void {
+    const active = (this.activeExportTasks ??= new Map<string, string>());
+    if (label && label.trim().length > 0) {
+      active.set(key, label);
+    } else {
+      active.delete(key);
+    }
+    const busy = active.size > 0;
+    if (this.loadingHairlineEl) {
+      this.loadingHairlineEl.hidden = !busy;
+    }
+    if (this.computingPillEl && this.computingTextEl) {
+      this.computingPillEl.hidden = !busy;
+      if (busy) {
+        const latest = Array.from(active.values())[active.size - 1];
+        this.computingTextEl.textContent = latest;
+      }
+    }
+    if (this.panelEl) {
+      if (busy) {
+        if (this.panelEl.dataset) this.panelEl.dataset.cursor = 'progress';
+      } else {
+        if (this.panelEl.dataset) delete this.panelEl.dataset.cursor;
+      }
+    }
+    if (this.exportSectionEl) {
+      if (busy) {
+        if (this.exportSectionEl.dataset) this.exportSectionEl.dataset.cursor = 'progress';
+      } else {
+        if (this.exportSectionEl.dataset) delete this.exportSectionEl.dataset.cursor;
+      }
+    }
+  }
+
+  private setExportSkeletonVisible(visible: boolean, label?: string): void {
+    if (!this.exportSkeletonEl) return;
+    this.exportSkeletonEl.hidden = !visible;
+    this.exportSkeletonEl.setAttribute?.('aria-busy', visible ? 'true' : 'false');
+    if (label && this.exportSkeletonLabelEl) {
+      this.exportSkeletonLabelEl.textContent = label;
+    }
+  }
+
+  private setExportStatus(status: HTMLElement, text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    status.textContent = text;
+    status.classList.toggle('is-ok', tone === 'ok');
+    status.classList.toggle('is-error', tone === 'error');
   }
 
   private emitRenderStudio(): void {
@@ -2061,6 +2288,7 @@ export class RenderStudioPanel {
     toggle.type = 'button';
     toggle.className = 'cgs-rs-toggle';
     toggle.setAttribute('data-rs-toggle', '');
+    toggle.setAttribute('data-cursor', 'pointer');
     toggle.setAttribute('data-tooltip', 'Open 3D Render Studio controls');
     toggle.setAttribute('aria-expanded', 'false');
     toggle.setAttribute('aria-controls', 'cgs-render-studio-panel');
@@ -2079,9 +2307,32 @@ export class RenderStudioPanel {
     panel.setAttribute('data-rs-panel', '');
     this.panelEl = panel;
 
+    const hairline = document.createElement('div');
+    hairline.className = 'cgs-loading-hairline';
+    hairline.setAttribute('data-rs-loading-hairline', '');
+    hairline.hidden = true;
+    hairline.setAttribute('aria-hidden', 'true');
+    this.loadingHairlineEl = hairline;
+
     const head = document.createElement('div');
     head.className = 'cgs-rs-head';
     head.innerHTML = `<span class="cgs-rs-title">Render Studio</span>`;
+
+    const computingPill = document.createElement('div');
+    computingPill.className = 'cgs-computing-pill cgs-computing-pill--inline cgs-rs-computing-pill';
+    computingPill.setAttribute('data-rs-computing-pill', '');
+    computingPill.setAttribute('role', 'status');
+    computingPill.setAttribute('aria-live', 'polite');
+    computingPill.hidden = true;
+    const computingDot = document.createElement('span');
+    computingDot.className = 'cgs-computing-dot';
+    computingDot.setAttribute('aria-hidden', 'true');
+    const computingText = document.createElement('span');
+    computingText.setAttribute('data-slot', 'rs-computing-text');
+    computingText.textContent = 'Working…';
+    computingPill.append(computingDot, computingText);
+    this.computingPillEl = computingPill;
+    this.computingTextEl = computingText;
 
     const headActions = document.createElement('div');
     headActions.className = 'cgs-rs-head-actions';
@@ -2090,6 +2341,7 @@ export class RenderStudioPanel {
     quickStar.type = 'button';
     quickStar.className = 'cgs-rs-icon-btn';
     quickStar.setAttribute('data-rs-quick-star', '');
+    quickStar.setAttribute('data-cursor', 'pointer');
     quickStar.setAttribute('aria-label', 'Star current 3D look');
     quickStar.setAttribute('data-tooltip', 'Save current 3D look to starred presets');
     quickStar.innerHTML = renderShellGlassIcon('star-pin', 15);
@@ -2102,6 +2354,7 @@ export class RenderStudioPanel {
     resetBtn.type = 'button';
     resetBtn.className = 'cgs-rs-icon-btn';
     resetBtn.setAttribute('data-rs-reset-all', '');
+    resetBtn.setAttribute('data-cursor', 'pointer');
     resetBtn.setAttribute('aria-label', 'Reset Render Studio defaults');
     resetBtn.setAttribute('data-tooltip', 'Reset all 3D Render Studio controls');
     resetBtn.innerHTML = renderControlGlassIcon('cam-reset', 15);
@@ -2111,13 +2364,14 @@ export class RenderStudioPanel {
     closeBtn.type = 'button';
     closeBtn.className = 'cgs-rs-icon-btn';
     closeBtn.setAttribute('data-rs-close', '');
+    closeBtn.setAttribute('data-cursor', 'pointer');
     closeBtn.setAttribute('aria-label', 'Collapse Render Studio');
     closeBtn.setAttribute('data-tooltip', 'Collapse Render Studio panel');
     closeBtn.innerHTML =
       '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
     closeBtn.addEventListener('click', () => this.setOpen(false));
 
-    headActions.append(quickStar, resetBtn, closeBtn);
+    headActions.append(computingPill, quickStar, resetBtn, closeBtn);
     head.appendChild(headActions);
 
     const tablist = document.createElement('div');
@@ -2134,6 +2388,7 @@ export class RenderStudioPanel {
       btn.setAttribute('aria-controls', `cgs-rs-pane-${def.id}`);
       btn.setAttribute('aria-selected', 'false');
       btn.setAttribute('data-rs-tab', def.id);
+      btn.setAttribute('data-cursor', 'pointer');
       btn.setAttribute('data-tooltip', def.tip);
       btn.innerHTML = `${renderControlGlassIcon(def.iconName, 20)}<span>${def.label}</span>`;
       btn.addEventListener('click', () => this.setActiveTab(def.id));
@@ -2172,7 +2427,7 @@ export class RenderStudioPanel {
     );
 
     viewport.appendChild(track);
-    panel.append(head, tablist, viewport);
+    panel.append(hairline, head, tablist, viewport);
     this.el.append(toggle, panel);
   }
 
@@ -2213,6 +2468,7 @@ export class RenderStudioPanel {
     input.max = String(opts.max);
     input.step = String(opts.step);
     input.setAttribute('data-rs-control', opts.id);
+    input.setAttribute('data-cursor', 'pointer');
     input.setAttribute('data-tooltip', opts.tip);
 
     const out = document.createElement('output');
@@ -2255,6 +2511,7 @@ export class RenderStudioPanel {
     btn.setAttribute('aria-labelledby', lbl.id);
     btn.setAttribute('aria-checked', 'false');
     btn.setAttribute('data-rs-toggle-ctrl', opts.id);
+    btn.setAttribute('data-cursor', 'pointer');
     btn.setAttribute('data-tooltip', opts.tip);
     btn.addEventListener('click', () => {
       const next = btn.getAttribute('aria-checked') !== 'true';
@@ -2285,6 +2542,7 @@ export class RenderStudioPanel {
       btn.className = 'cgs-rs-seg-btn';
       btn.textContent = opt.label;
       btn.setAttribute('data-rs-seg-val', opt.value);
+      btn.setAttribute('data-cursor', 'pointer');
       btn.setAttribute('data-tooltip', opt.tip);
       btn.setAttribute('aria-pressed', 'false');
       btn.addEventListener('click', () => {
@@ -2781,6 +3039,7 @@ export class RenderStudioPanel {
       btn.type = 'button';
       btn.className = 'cgs-rs-cmap-btn';
       btn.setAttribute('data-rs-cmap', cm.id);
+      btn.setAttribute('data-cursor', 'pointer');
       btn.setAttribute('data-tooltip', `Apply ${cm.label} colormap LUT`);
       btn.setAttribute('aria-pressed', 'false');
       btn.innerHTML = `<span>${cm.label}</span><span class="cgs-rs-cmap-swatch" style="background:${cm.gradient}"></span>`;
@@ -2860,6 +3119,7 @@ export class RenderStudioPanel {
     tf2dClearBtn.className = 'cgs-rs-btn-sm';
     tf2dClearBtn.textContent = '1D Off';
     tf2dClearBtn.setAttribute('data-rs-tf2d-clear', '');
+    tf2dClearBtn.setAttribute('data-cursor', 'pointer');
     tf2dClearBtn.setAttribute(
       'data-tooltip',
       'Disable 2D gradient transfer shading and return to standard 1D transfer curve',
@@ -2880,6 +3140,7 @@ export class RenderStudioPanel {
       btn.type = 'button';
       btn.className = 'cgs-rs-preset-card';
       btn.setAttribute('data-rs-tf2d-preset', preset.id);
+      btn.setAttribute('data-cursor', 'pointer');
       btn.setAttribute('data-tooltip', preset.description);
       btn.setAttribute('aria-pressed', 'false');
       const tag = DRISHTI_2D_TF_TAGS[preset.id];
@@ -3067,8 +3328,8 @@ export class RenderStudioPanel {
       this.createSliderRow({
         id: 'cam-fov',
         label: 'Field of View',
-        tip: 'Vertical camera field of view (20 to 90 deg)',
-        min: 20,
+        tip: 'Vertical camera field of view (15 to 90 deg)',
+        min: 15,
         max: 90,
         step: 1,
         format: (v) => `${Math.round(v)} deg`,
@@ -3101,6 +3362,7 @@ export class RenderStudioPanel {
     resetCamBtn.className = 'cgs-rs-btn-sm';
     resetCamBtn.innerHTML = `${renderControlGlassIcon('cam-reset', 20)}<span>Reset Camera</span>`;
     resetCamBtn.setAttribute('data-rs-cam-reset', '');
+    resetCamBtn.setAttribute('data-cursor', 'pointer');
     resetCamBtn.setAttribute('data-tooltip', 'Restore default calibrated camera view');
     resetCamBtn.addEventListener('click', () => {
       this.state.camera.bookmark = null;
@@ -3118,6 +3380,7 @@ export class RenderStudioPanel {
       btn.className = 'cgs-rs-chip-btn';
       btn.innerHTML = `${renderControlGlassIcon(bm.icon, 20)}<span>${bm.label}</span>`;
       btn.setAttribute('data-rs-cam-bookmark', bm.id);
+      btn.setAttribute('data-cursor', 'pointer');
       btn.setAttribute('data-tooltip', bm.tip);
       btn.setAttribute('aria-pressed', 'false');
       btn.addEventListener('click', () => {
@@ -3129,8 +3392,128 @@ export class RenderStudioPanel {
     }
     bookSec.appendChild(bookGrid);
 
-    pane.append(motionSec, bookSec);
+    pane.append(motionSec, bookSec, this.buildCameraPathSection());
     return pane;
+  }
+
+  /** c5: keyframes of an offline camera path; the Export card in Presets renders them as a movie. */
+  private buildCameraPathSection(): HTMLElement {
+    const sec = document.createElement('div');
+    sec.className = 'cgs-rs-section';
+    sec.setAttribute('data-rs-campath-section', '');
+    const head = document.createElement('div');
+    head.className = 'cgs-rs-sec-head';
+    head.innerHTML = '<span>Camera Path</span>';
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'cgs-rs-btn-sm';
+    addBtn.textContent = 'Add Key';
+    addBtn.setAttribute('data-rs-campath-add', '');
+    addBtn.setAttribute('data-cursor', 'pointer');
+    addBtn.setAttribute('data-tooltip', 'Add the current view as a keyframe');
+    addBtn.addEventListener('click', () => void this.addCameraKey());
+    head.appendChild(addBtn);
+
+    const list = document.createElement('div');
+    list.className = 'cgs-rs-star-list';
+    list.setAttribute('data-rs-campath-list', '');
+    this.keyListEl = list;
+    const status = document.createElement('div');
+    status.className = 'cgs-rs-star-empty';
+    status.setAttribute('data-rs-export-status', '');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    this.keyStatusEl = status;
+    sec.append(head, list, status);
+    this.renderCameraKeys();
+    return sec;
+  }
+
+  private async addCameraKey(): Promise<void> {
+    const res = this.host.requestViewer ? await this.host.requestViewer('cgs:camera-pose') : null;
+    const rawPose = res?.pose as { projection?: unknown } | undefined;
+    if (rawPose && rawPose.projection === 'ortho') {
+      this.keyStatusEl.textContent = 'Switch the 3D view to perspective before adding camera path keys';
+      return;
+    }
+    const pose = parseCameraPose(res?.pose);
+    if (!pose) {
+      this.keyStatusEl.textContent = 'The 3D view is not ready';
+      return;
+    }
+    this.keyStatusEl.textContent = '';
+    this.cameraKeys.push({ ...pose, duration: 2 });
+    this.renderCameraKeys();
+  }
+
+  private renderCameraKeys(): void {
+    const list = this.keyListEl;
+    list.textContent = '';
+    if (this.cameraKeys.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cgs-rs-star-empty';
+      empty.textContent = 'No keyframes yet.';
+      list.appendChild(empty);
+      return;
+    }
+    const svg = (d: string) =>
+      `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+    const iconBtn = (attr: string, label: string, d: string, disabled: boolean, onClick: () => void) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cgs-rs-icon-btn';
+      b.setAttribute(attr, '');
+      b.setAttribute('aria-label', label);
+      b.setAttribute('data-tooltip', label);
+      b.disabled = disabled;
+      b.innerHTML = svg(d);
+      b.addEventListener('click', onClick);
+      return b;
+    };
+    const move = (i: number, j: number) => {
+      const keys = this.cameraKeys;
+      [keys[i], keys[j]] = [keys[j], keys[i]];
+      this.renderCameraKeys();
+    };
+    const last = this.cameraKeys.length - 1;
+    this.cameraKeys.forEach((key, i) => {
+      const row = document.createElement('div');
+      row.className = 'cgs-rs-star-item';
+      row.setAttribute('data-rs-campath-key', String(i));
+      const name = document.createElement('span');
+      name.className = 'cgs-rs-label cgs-rs-campath-name';
+      name.textContent = `Key ${i + 1}`;
+      row.appendChild(name);
+      if (i < last) {
+        const dur = document.createElement('input');
+        dur.type = 'number';
+        dur.className = 'cgs-rs-input cgs-rs-campath-dur';
+        dur.min = '0.1';
+        dur.max = '600';
+        dur.step = '0.1';
+        dur.value = String(key.duration);
+        dur.setAttribute('aria-label', `Seconds from key ${i + 1} to key ${i + 2}`);
+        dur.setAttribute('data-tooltip', 'Seconds to the next key');
+        dur.addEventListener('change', () => {
+          key.duration = clampKeyDuration(Number(dur.value));
+          dur.value = String(key.duration);
+        });
+        row.appendChild(dur);
+      }
+      row.append(
+        iconBtn('data-rs-campath-up', `Move key ${i + 1} earlier`, 'M4 10l4-4 4 4', i === 0, () => move(i, i - 1)),
+        iconBtn('data-rs-campath-down', `Move key ${i + 1} later`, 'M4 6l4 4 4-4', i === last, () => move(i, i + 1)),
+        iconBtn('data-rs-campath-delete', `Delete key ${i + 1}`, 'M4 4l8 8M12 4l-8 8', false, () => {
+          this.cameraKeys.splice(i, 1);
+          this.renderCameraKeys();
+        }),
+      );
+      list.appendChild(row);
+    });
+  }
+
+  getCameraKeys(): CameraKeyframe[] {
+    return this.cameraKeys.map((k) => ({ ...k }));
   }
 
   private buildPostFxPane(): HTMLElement {
@@ -3407,8 +3790,8 @@ export class RenderStudioPanel {
       }),
       this.createToggleRow({
         id: 'ov-scale',
-        label: 'Scale Bar (kpc)',
-        tip: 'Toggle physical length scale bar in kpc',
+        label: 'Scale Bar',
+        tip: 'Toggle the physical length scale bar',
         onChange: (checked) => {
           this.state.overlays.showScaleBar = checked;
           this.emitRenderStudio();
@@ -3452,12 +3835,13 @@ export class RenderStudioPanel {
 
     const proSec = document.createElement('div');
     proSec.className = 'cgs-rs-section';
-    proSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Pro Looks</span></div>';
+    proSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Looks</span></div>';
     for (const preset of PRO_LOOK_PRESETS) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cgs-rs-preset-card';
       btn.setAttribute('data-rs-pro-preset', preset.id);
+      btn.setAttribute('data-cursor', 'pointer');
       btn.setAttribute('data-tooltip', `Apply ${preset.label} preset`);
       btn.setAttribute('aria-pressed', 'false');
       btn.innerHTML = `<span>${preset.label}</span><span class="cgs-rs-preset-tag">${preset.tag}</span>`;
@@ -3490,6 +3874,7 @@ export class RenderStudioPanel {
     saveBtn.type = 'button';
     saveBtn.className = 'cgs-rs-chip-btn';
     saveBtn.setAttribute('data-rs-star-save', '');
+    saveBtn.setAttribute('data-cursor', 'pointer');
     saveBtn.setAttribute('data-tooltip', 'Star and save current 3D render and camera state');
     saveBtn.innerHTML = `${renderShellGlassIcon('star-filled', 14)}<span>Star</span>`;
     saveBtn.addEventListener('click', () => this.starCurrentPreset());
@@ -3501,8 +3886,264 @@ export class RenderStudioPanel {
     this.starListEl = list;
 
     starSec.append(form, list);
-    pane.append(proSec, starSec);
+    pane.append(proSec, starSec, this.buildExportSection());
     return pane;
+  }
+
+  /** 88B: publication PNG through the existing Export Studio, and a self-contained offline HTML of the 3D view. */
+  private buildExportSection(): HTMLElement {
+    const sec = document.createElement('div');
+    sec.className = 'cgs-rs-section';
+    sec.setAttribute('data-rs-export-section', '');
+    sec.innerHTML = '<div class="cgs-rs-sec-head"><span>Export</span></div>';
+    this.exportSectionEl = sec;
+    const grid = document.createElement('div');
+    grid.className = 'cgs-rs-chip-grid';
+    const status = document.createElement('div');
+    status.className = 'cgs-rs-star-empty';
+    status.setAttribute('data-rs-export-status', '');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+
+    const skeleton = document.createElement('div');
+    skeleton.className = 'cgs-skeleton-card cgs-rs-export-skeleton';
+    skeleton.setAttribute('data-rs-export-skeleton', '');
+    skeleton.setAttribute('role', 'status');
+    skeleton.setAttribute('aria-live', 'polite');
+    skeleton.setAttribute('aria-busy', 'false');
+    skeleton.setAttribute('aria-label', 'Preparing 3D export');
+    skeleton.hidden = true;
+    skeleton.innerHTML = `
+      <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:52%"></div>
+      <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:84%"></div>
+      <div class="cgs-rs-export-skeleton-label" data-rs-export-skeleton-label>Preparing export…</div>
+    `;
+    this.exportSkeletonEl = skeleton;
+    this.exportSkeletonLabelEl = skeleton.querySelector('[data-rs-export-skeleton-label]');
+
+    const pngBtn = document.createElement('button');
+    pngBtn.type = 'button';
+    pngBtn.className = 'cgs-rs-chip-btn';
+    pngBtn.setAttribute('data-rs-export-png', '');
+    pngBtn.setAttribute('data-cursor', 'pointer');
+    pngBtn.setAttribute('data-tooltip', 'Publication figure at 300 or 450 DPI in Export');
+    pngBtn.innerHTML = `${renderControlGlassIcon('export-png', 20)}<span>Figure PNG</span>`;
+    pngBtn.addEventListener('click', () => {
+      window.dispatchEvent(new CustomEvent('cgs:open-export-studio', { detail: { mode: 'figure' } }));
+    });
+
+    const htmlBtn = document.createElement('button');
+    htmlBtn.type = 'button';
+    htmlBtn.className = 'cgs-rs-chip-btn';
+    htmlBtn.setAttribute('data-rs-export-html', '');
+    htmlBtn.setAttribute('data-cursor', 'pointer');
+    htmlBtn.setAttribute('data-tooltip', 'Interactive 3D volume render in one HTML file that opens offline (gas cube, downsampled)');
+    htmlBtn.innerHTML = `${renderControlGlassIcon('export-html', 20)}<span>Offline HTML</span>`;
+    htmlBtn.addEventListener('click', () => {
+      void this.exportOfflineHtml(htmlBtn, status);
+    });
+
+    grid.append(pngBtn, htmlBtn);
+
+    const movieRow = document.createElement('div');
+    movieRow.className = 'cgs-rs-star-item';
+    const sizeSel = document.createElement('select');
+    sizeSel.className = 'cgs-rs-input';
+    sizeSel.setAttribute('data-rs-movie-size', '');
+    sizeSel.setAttribute('data-cursor', 'pointer');
+    sizeSel.setAttribute('aria-label', 'Movie frame size');
+    sizeSel.setAttribute('data-tooltip', 'Movie frame size in pixels');
+    const option = (label: string, value: string, selected = false) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = label;
+      o.selected = selected;
+      return o;
+    };
+    for (const sz of MOVIE_SIZES) sizeSel.appendChild(option(sz.id, sz.id));
+    const fpsSel = document.createElement('select');
+    fpsSel.className = 'cgs-rs-input';
+    fpsSel.setAttribute('data-rs-movie-fps', '');
+    fpsSel.setAttribute('data-cursor', 'pointer');
+    fpsSel.setAttribute('aria-label', 'Movie frame rate');
+    fpsSel.setAttribute('data-tooltip', 'Frames per second of the movie');
+    for (const f of MOVIE_FPS) fpsSel.appendChild(option(`${f} fps`, String(f), f === 30));
+    const movieBtn = document.createElement('button');
+    movieBtn.type = 'button';
+    movieBtn.className = 'cgs-rs-btn-sm cgs-rs-movie-btn';
+    movieBtn.textContent = 'Render Movie';
+    movieBtn.setAttribute('data-rs-movie-render', '');
+    movieBtn.setAttribute('data-cursor', 'pointer');
+    movieBtn.setAttribute(
+      'data-tooltip',
+      'Render the Camera Path frame by frame: PNG sequence, and MP4 when ffmpeg is installed',
+    );
+    movieBtn.addEventListener('click', () => {
+      const sz = MOVIE_SIZES.find((m) => m.id === sizeSel.value) ?? MOVIE_SIZES[0];
+      void this.renderMovie(movieBtn, status, sz.w, sz.h, Number(fpsSel.value));
+    });
+    movieRow.append(sizeSel, fpsSel, movieBtn);
+
+    sec.append(grid, movieRow, skeleton, status);
+    return sec;
+  }
+
+  /** c5: frame i of the path is rendered at t = i/fps by the 3D view and streamed to cgs-server (movie_api.rs). */
+  private async renderMovie(btn: HTMLButtonElement, status: HTMLElement, w: number, h: number, fps: number): Promise<void> {
+    if (this.movieBusy) {
+      this.movieCancel = true;
+      this.movieAbort?.abort();
+      return;
+    }
+    const viewer = this.host.requestViewer?.bind(this.host);
+    if (!viewer) {
+      this.setExportStatus(status, 'Not available in this view', 'error');
+      return;
+    }
+    const keys = this.getCameraKeys();
+    if (keys.length < 2) {
+      this.setExportStatus(status, 'Add two or more keys in Camera', 'error');
+      return;
+    }
+    this.movieBusy = true;
+    this.movieCancel = false;
+    const abort = new AbortController();
+    this.movieAbort = abort;
+    btn.textContent = 'Cancel';
+    if (btn.dataset) btn.dataset.cursor = 'pointer';
+    btn.setAttribute?.('aria-busy', 'true');
+    this.setExportActivity('movie', 'Rendering movie…');
+    this.setExportSkeletonVisible(true, 'Initializing movie capture…');
+    this.setExportStatus(status, 'Initializing movie capture…');
+    const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+    const n = frameCount(keys, safeFps);
+    const dropped = new Set<string>();
+    const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let jobUploaded = false;
+    let apiBase = '';
+    const errorOf = async (res: Response) => {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      return body?.error || `HTTP ${res.status}`;
+    };
+    const cleanupServerJob = async () => {
+      if (!jobUploaded) return;
+      jobUploaded = false;
+      await fetch(`${apiBase}/api/movie/job?job=${job}`, { method: 'DELETE' }).catch(() => {});
+    };
+    try {
+      const [{ API_BASE }, { triggerBlobDownload }] = await Promise.all([
+        import('../api/coreClient'),
+        import('../lib/exportUtils'),
+      ]);
+      apiBase = API_BASE;
+      for (let i = 0; i < n; i++) {
+        if (this.movieCancel) throw new Error('cancelled');
+        const r = await viewer('cgs:movie-frame', { pose: poseAtFrame(keys, safeFps, i), width: w, height: h }, 120000);
+        if (this.movieCancel) throw new Error('cancelled');
+        if (!r) throw new Error('the 3D view did not answer');
+        if (typeof r.error === 'string') throw new Error(r.error);
+        if (!(r.png instanceof ArrayBuffer)) throw new Error('no frame data');
+        if (Array.isArray(r.dropped)) for (const L of r.dropped) dropped.add(String(L));
+        jobUploaded = true;
+        const res = await fetch(`${API_BASE}/api/movie/frame?job=${job}&index=${i}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/png' },
+          signal: abort.signal,
+          body: r.png,
+        });
+        if (!res.ok) throw new Error(await errorOf(res));
+        if (i === 0) {
+          this.setExportSkeletonVisible(false);
+        }
+        const frameLabel = `Frame ${i + 1} of ${n}`;
+        this.setExportActivity('movie', frameLabel);
+        this.setExportStatus(status, frameLabel);
+      }
+      if (this.movieCancel) throw new Error('cancelled');
+      this.setExportSkeletonVisible(false);
+      this.setExportActivity('movie', 'Encoding movie…');
+      this.setExportStatus(status, 'Encoding');
+      const fin = await fetch(`${API_BASE}/api/movie/finish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: abort.signal,
+        body: JSON.stringify({ job, fps: safeFps }),
+      });
+      if (!fin.ok) throw new Error(await errorOf(fin));
+      const out = (await fin.json()) as { dir: string; frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
+      if (out.frames !== n) throw new Error(`the server holds ${out.frames} of ${n} frames`);
+      const budget = dropped.size ? `; GPU budget skipped ${[...dropped].join(', ')}` : '';
+      if (out.mp4) {
+        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`, { signal: abort.signal });
+        if (!mp4.ok) throw new Error(await errorOf(mp4));
+        triggerBlobDownload(await mp4.blob(), `halosight-${job}.mp4`, 5000);
+        await cleanupServerJob();
+        this.setExportStatus(status, `Saved MP4, ${out.frames} frames${budget}`, 'ok');
+      } else if (!out.ffmpeg) {
+        this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)${budget}`, 'ok');
+      } else {
+        this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`, 'error');
+      }
+    } catch (err) {
+      await cleanupServerJob();
+      const msg = this.movieCancel && err instanceof Error && err.name === 'AbortError'
+        ? 'cancelled'
+        : (err instanceof Error ? err.message : String(err));
+      this.setExportStatus(status, `Movie stopped: ${msg}`, 'error');
+    } finally {
+      if (this.movieAbort === abort) {
+        this.movieAbort = null;
+      }
+      await viewer('cgs:movie-end', {}, 5000).catch(() => {});
+      this.movieBusy = false;
+      btn.textContent = 'Render Movie';
+      if (btn.dataset) btn.dataset.cursor = 'pointer';
+      btn.removeAttribute?.('aria-busy');
+      this.setExportSkeletonVisible(false);
+      this.setExportActivity('movie', null);
+    }
+  }
+
+  private async exportOfflineHtml(btn: HTMLButtonElement, status: HTMLElement): Promise<void> {
+    if (this.disposed) return;
+    if (!this.host.requestExportCube) {
+      this.setExportStatus(status, 'Not available in this view', 'error');
+      return;
+    }
+    btn.disabled = true;
+    if (btn.dataset) btn.dataset.cursor = 'wait';
+    btn.setAttribute?.('aria-busy', 'true');
+    this.setExportActivity('offline-html', 'Preparing Offline HTML…');
+    this.setExportSkeletonVisible(true, 'Preparing offline 3D HTML…');
+    this.setExportStatus(status, 'Preparing');
+    try {
+      const [{ parseExportCube, buildOfflineVolumeHtml, offlineVolumeFilename }, { triggerBlobDownload }] =
+        await Promise.all([import('../lib/offlineVolumeHtml'), import('../lib/exportUtils')]);
+      if (this.disposed) return;
+      const rawCube = await this.host.requestExportCube();
+      if (this.disposed) return;
+      const cube = parseExportCube(rawCube);
+      if (typeof cube === 'string') {
+        this.setExportStatus(status, cube, 'error');
+        return;
+      }
+      const name = offlineVolumeFilename(cube);
+      const html = buildOfflineVolumeHtml(cube);
+      if (this.disposed) return;
+      triggerBlobDownload(new Blob([html], { type: 'text/html;charset=utf-8' }), name, 5000);
+      this.setExportStatus(status, `Saved ${name}`, 'ok');
+    } catch (err) {
+      if (this.disposed) return;
+      this.setExportStatus(status, `Export failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      if (!this.disposed) {
+        btn.disabled = false;
+        if (btn.dataset) btn.dataset.cursor = 'pointer';
+        btn.removeAttribute?.('aria-busy');
+        this.setExportSkeletonVisible(false);
+        this.setExportActivity('offline-html', null);
+      }
+    }
   }
 
   private renderStarredList(): void {

@@ -102,7 +102,7 @@ class TestCgsClientV2(unittest.TestCase):
         self.client = CgsClient(self.base_url)
 
     def test_url_normalization_and_alias(self) -> None:
-        self.assertEqual(SDK_VERSION, "0.8.0")
+        self.assertEqual(SDK_VERSION, "0.9.0")
         self.assertTrue(issubclass(CgsClient, CosmicGasLiveClient))
         c_http = CgsClient("http://127.0.0.1:19061")
         self.assertEqual(c_http.base_url, "http://127.0.0.1:19061")
@@ -570,6 +570,179 @@ class TestCgsClientV2(unittest.TestCase):
             )
         self.assertEqual(res_idem["ok"], True)
         self.assertEqual(fake_conn_idem.request.call_count, 2)
+
+    def test_binary_payload_decoding_and_negotiation(self) -> None:
+        from pathlib import Path
+        from scripts._cgs_http_common import BINARY_MIME
+
+        fixture = Path(__file__).resolve().parents[1] / "crates/cgs-server/tests/fixtures/binary_payload"
+        raw_bin = (fixture / "payload.bin").read_bytes()
+        expected = json.loads((fixture / "payload.json").read_text(encoding="utf-8"))
+
+        bin_resp = mock.MagicMock()
+        bin_resp.status = 200
+        bin_resp.read.return_value = raw_bin
+        bin_resp.getheader.side_effect = lambda k, d=None: BINARY_MIME if k.lower() == "content-type" else d
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = bin_resp
+
+        c = CgsClient("http://127.0.0.1:8790")
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            res = c.maps_panel_grid({"panels": ["T", "density"]}, binary=True)
+        self.assertEqual(dict(res), expected)
+        sent_headers = fake_conn.request.call_args.kwargs["headers"]
+        self.assertTrue(sent_headers["Accept"].startswith(BINARY_MIME))
+
+    def test_url_validation_rejects_userinfo_control_chars_and_bad_ports(self) -> None:
+        from scripts._cgs_http_common import validate_base_url
+
+        for bad in (
+            "http://user:pass@127.0.0.1:8790",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:8790?foo=bar",
+            "http://127.0.0.1:8790#frag",
+            "http://127.0.0.1:8790\x00",
+        ):
+            with self.assertRaises(ValueError, msg=f"validate_base_url should reject {bad!r}"):
+                validate_base_url(bad, allow_query=False)
+            with self.assertRaises(ValueError, msg=f"CgsClient should reject {bad!r}"):
+                CgsClient(bad)
+
+        with self.assertRaises(ValueError):
+            CgsClient("ws://user:pass@127.0.0.1:8790/ws/live")
+
+    def test_ws_unknown_opcode_and_control_frame_and_notification_caps(self) -> None:
+        from cgs_live_client import MAX_WS_CONTROL_FRAMES, _MinimalWebSocket
+
+        def _make_frame(opcode: int, payload: bytes = b"") -> bytes:
+            return bytes([0x80 | (opcode & 0x0F), len(payload)]) + payload
+
+        # Unknown opcode 0x3 must raise ConnectionError instead of being silently skipped.
+        ws = _MinimalWebSocket("ws://127.0.0.1:8790/ws/live", timeout=2.0)
+        fake_sock = mock.MagicMock()
+        ws._sock = fake_sock
+        ws._buf = bytearray(_make_frame(0x3, b"x") + _make_frame(0x1, b"hello"))
+        with self.assertRaises(ConnectionError):
+            ws.recv_text()
+
+        # Exceeding MAX_WS_CONTROL_FRAMES consecutive Pong frames must raise ConnectionError.
+        ws2 = _MinimalWebSocket("ws://127.0.0.1:8790/ws/live", timeout=2.0)
+        ws2._sock = mock.MagicMock()
+        ws2._buf = bytearray(_make_frame(0xA, b"") * (MAX_WS_CONTROL_FRAMES + 2))
+        with self.assertRaises(ConnectionError):
+            ws2.recv_text()
+
+        # Exceeding MAX_SKIPPED_NOTIFICATIONS in rpc() must raise ConnectionError.
+        class _FloodWs:
+            def send_text(self, _text: str) -> None:
+                pass
+
+            def recv_text(self) -> str:
+                return json.dumps({"jsonrpc": "2.0", "method": "state_updated", "params": {}})
+
+            def close(self) -> None:
+                pass
+
+        c = CgsClient("http://127.0.0.1:8790", timeout=2.0)
+        c._ws = _FloodWs()  # type: ignore[assignment]
+        with self.assertRaisesRegex(ConnectionError, "skipped notifications"):
+            c.rpc("ping")
+
+    def test_create_embed_ticket_and_embed_parity(self) -> None:
+        c = CgsClient("http://127.0.0.1:8790", token="secret-auth-tok")
+        with mock.patch.object(
+            c,
+            "create_embed_ticket",
+            return_value={"auth_required": True, "ticket": "ticket-abc123", "redeem_path": "/auth/embed"},
+        ) as mocked:
+            widget = c.embed(workspace="spectra", object_id="cgm-488530", height=500)
+        mocked.assert_called_once()
+        html_out = widget._repr_html_()
+        self.assertIn("/auth/embed?", html_out)
+        self.assertIn("ticket=ticket-abc123", html_out)
+        self.assertNotIn("secret-auth-tok", html_out)
+
+    def test_rpc_reconnects_once_on_idle_closed_socket(self) -> None:
+        class _DeadWs:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def send_text(self, _text: str) -> None:
+                raise ConnectionError("WebSocket closed by server")
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FreshWs:
+            def __init__(self) -> None:
+                self.last_id: int | None = None
+
+            def send_text(self, text: str) -> None:
+                self.last_id = json.loads(text)["id"]
+
+            def recv_text(self) -> str:
+                return json.dumps({"jsonrpc": "2.0", "id": self.last_id, "result": {"status": "ok"}})
+
+            def close(self) -> None:
+                pass
+
+        c = CgsClient("http://127.0.0.1:8790", token="auth-tok", live_token="live-tok")
+        dead = _DeadWs()
+        fresh = _FreshWs()
+        c._ws = dead  # type: ignore[assignment]
+
+        def _fake_connect() -> CgsClient:
+            c._ws = fresh  # type: ignore[assignment]
+            return c
+
+        with mock.patch.object(c, "connect", side_effect=_fake_connect) as m_conn:
+            res = c.rpc("ping")
+        self.assertTrue(dead.closed)
+        m_conn.assert_called_once()
+        self.assertEqual(res["status"], "ok")
+
+    def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz(self) -> None:
+        c = CgsClient("http://127.0.0.1:8790")
+        calls: list[tuple[str, str, Any]] = []
+
+        def fake_http_json(
+            method: str,
+            path: str,
+            body: Any = None,
+            *,
+            title: str = "",
+            binary: bool = False,
+        ) -> Any:
+            calls.append((method, path, body))
+            return {"ok": True}
+
+        with mock.patch.object(c, "_http_json", side_effect=fake_http_json):
+            c.cast_ray(hi_model="cloudy", include_absorbers=True, salsa_compat=True)
+            self.assertEqual(calls[-1][1], "/api/ray/cast")
+            self.assertEqual(calls[-1][2]["hi_model"], "cloudy")
+            self.assertTrue(calls[-1][2]["include_absorbers"])
+            self.assertEqual(calls[-1][2]["spice"], {"salsa_compat": True})
+
+            c.toolkit_run("colossus", {}, prefer_upstream=True, engine_mode="upstream")
+            self.assertEqual(calls[-1][1], "/api/toolkits/colossus/run")
+            self.assertEqual(calls[-1][2], {"prefer_upstream": True, "engine_mode": "upstream"})
+
+            c.toolkit_upstream("bagpipes", {"preset_id": "highz"})
+            self.assertEqual(calls[-1][1], "/api/toolkits/bagpipes/upstream")
+            self.assertEqual(calls[-1][2], {"preset_id": "highz"})
+
+            c.local_viz_manifest(n=64, model="c23-fg20", object_id="cgm-488530")
+            self.assertEqual(calls[-1][0], "GET")
+            self.assertTrue(calls[-1][1].startswith("/api/local-viz/manifest_v2.json?"))
+            self.assertIn("n=64", calls[-1][1])
+            self.assertIn("model=c23-fg20", calls[-1][1])
+
+            with self.assertRaises(ValueError):
+                c.cast_ray(hi_model="bogus")
+            with self.assertRaises(ValueError):
+                c.toolkit_run("colossus", {}, engine_mode="bad")
+            with self.assertRaises(ValueError):
+                c.local_viz_manifest(n=8)
 
 
 if __name__ == "__main__":

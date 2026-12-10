@@ -1,7 +1,10 @@
 import '../styles/terminal-drawer.css';
 import { API_BASE } from '../api/client';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { lockGlobalCursor, setElementCursor } from '../lib/cursorState';
+import { ModalFocusTrap, resolveModalOpenerElement } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { terminalPresetState } from '../lib/controlRules';
+import { isPtyShellTarget } from '../lib/shortcutKeys';
 import { settingsStore, type StudioSettings } from '../state/settingsStore';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -53,6 +56,107 @@ export interface TerminalDrawerOptions {
   apiBase?: string;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
+  /** Set false when ModalManager owns focus restoration on close. */
+  restoreFocusOnClose?: boolean;
+}
+
+export const MAX_TERMINAL_DRAWER_ENTRIES = 50;
+export const TERMINAL_MIN_HEIGHT_PX = 180;
+/** Matches settingsStore.clampTerminalHeightPx upper bound (520px) so dragged heights persist without snap-back. */
+export const TERMINAL_MAX_HEIGHT_PX = 520;
+
+export function clampTerminalHeightPx(heightPx: number, viewportHeight = 900): number {
+  const maxAllowed = Math.max(
+    TERMINAL_MIN_HEIGHT_PX,
+    Math.min(TERMINAL_MAX_HEIGHT_PX, Math.round(viewportHeight * 0.78)),
+  );
+  if (!Number.isFinite(heightPx)) return 360;
+  return Math.max(TERMINAL_MIN_HEIGHT_PX, Math.min(maxAllowed, Math.round(heightPx)));
+}
+
+/**
+ * Determine whether an Escape keydown event should close the TerminalDrawer.
+ * Returns false during IME composition or when focus/target is inside an interactive
+ * xterm/PTY shell so terminal applications (vim, less, fzf, readline) receive ESC intact.
+ */
+export function shouldTerminalEscapeClose(
+  ev: {
+    key?: string;
+    isComposing?: boolean;
+    keyCode?: number;
+    defaultPrevented?: boolean;
+    target?: EventTarget | null;
+  },
+  opts?: { ignoreDefaultPrevented?: boolean },
+): boolean {
+  if (ev.key !== 'Escape') return false;
+  if (!opts?.ignoreDefaultPrevented && ev.defaultPrevented) return false;
+  if (ev.isComposing || ev.keyCode === 229) return false;
+  if (isPtyShellTarget(ev.target ?? null)) return false;
+  if (typeof document !== 'undefined' && isPtyShellTarget(document.activeElement)) return false;
+  return true;
+}
+
+let terminalErgonomicsStylesInjected = false;
+function ensureTerminalDrawerErgonomicsStyles(): void {
+  if (terminalErgonomicsStylesInjected || typeof document === 'undefined') return;
+  terminalErgonomicsStylesInjected = true;
+  if (document.getElementById('cgs-terminal-drawer-ergonomics-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cgs-terminal-drawer-ergonomics-styles';
+  style.textContent = `
+    .terminal-drawer-resize-handle {
+      height: 10px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      touch-action: none;
+      user-select: none;
+      background: transparent;
+      border-bottom: 1px solid transparent;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+    .terminal-drawer-resize-handle::after {
+      content: '';
+      width: 36px;
+      height: 3px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      opacity: 0.7;
+      transition: opacity 140ms ease, background-color 140ms ease, width 140ms ease;
+    }
+    .terminal-drawer-resize-handle:hover,
+    .terminal-drawer-resize-handle.is-resizing {
+      background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+      border-bottom-color: var(--accent-border);
+    }
+    .terminal-drawer-resize-handle:hover::after,
+    .terminal-drawer-resize-handle.is-resizing::after {
+      width: 48px;
+      opacity: 1;
+      background: var(--accent-text);
+    }
+    .terminal-drawer-resize-handle:focus-visible {
+      outline: 2px solid var(--focus-ring, var(--accent, #38bdf8));
+      outline-offset: -2px;
+    }
+    .terminal-drawer .terminal-btn,
+    .terminal-drawer .terminal-preset-btn {
+      min-height: 24px;
+      min-width: 24px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .terminal-drawer-resize-handle,
+      .terminal-drawer-resize-handle::after {
+        transition: none;
+      }
+    }
+  `;
+  document.head.appendChild(style);
 }
 
 export const TERMINAL_PRESETS: readonly TerminalPreset[] = [
@@ -185,7 +289,9 @@ export class TerminalDrawer {
   private readonly apiBase: string;
   private readonly onNotify?: (message: string, sub?: string) => void;
   private readonly onClose?: () => void;
+  private readonly restoreFocusOnClose: boolean;
 
+  private readonly resizeHandleEl: HTMLElement;
   private readonly statusPillEl: HTMLElement;
   private readonly metaEl: HTMLElement;
   private readonly bannerEl: HTMLElement;
@@ -194,6 +300,9 @@ export class TerminalDrawer {
   private readonly formEl: HTMLFormElement;
   private readonly inputEl: HTMLInputElement;
   private readonly runBtnEl: HTMLButtonElement;
+  private clearBtnEl: HTMLButtonElement | null = null;
+  private currentHeightPx = 360;
+  private activeResizeCleanup: (() => void) | null = null;
 
   private openState = false;
   private running = false;
@@ -221,19 +330,38 @@ export class TerminalDrawer {
   private artifactAbortControllers = new Set<AbortController>();
   private statusSeq = 0;
   private execSeq = 0;
+  private entryCardMap = new Map<
+    string,
+    { el: HTMLElement; saveBtn: HTMLButtonElement; savedLabel?: string; isSaving: boolean }
+  >();
+  private emptyEl: HTMLElement | null = null;
 
   constructor(opts: TerminalDrawerOptions = {}) {
+    ensureTerminalDrawerErgonomicsStyles();
     this.apiBase = opts.apiBase ?? API_BASE;
     this.onNotify = opts.onNotify;
     this.onClose = opts.onClose;
+    this.restoreFocusOnClose = opts.restoreFocusOnClose ?? true;
 
     this.el = document.createElement('section');
     this.el.className = 'terminal-drawer';
     this.el.setAttribute('role', 'dialog');
-    this.el.setAttribute('aria-modal', 'false');
+    this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-label', 'Local Terminal');
     this.el.hidden = true;
     this.el.tabIndex = -1;
+
+    this.resizeHandleEl = document.createElement('div');
+    this.resizeHandleEl.className = 'terminal-drawer-resize-handle';
+    this.resizeHandleEl.setAttribute('role', 'separator');
+    this.resizeHandleEl.setAttribute('aria-orientation', 'horizontal');
+    this.resizeHandleEl.setAttribute('aria-label', 'Resize local terminal height');
+    this.resizeHandleEl.setAttribute('aria-valuemin', String(TERMINAL_MIN_HEIGHT_PX));
+    this.resizeHandleEl.setAttribute('aria-valuemax', String(TERMINAL_MAX_HEIGHT_PX));
+    this.resizeHandleEl.setAttribute('aria-valuenow', String(this.currentHeightPx));
+    this.resizeHandleEl.dataset.resizeHandle = 'terminal-height';
+    this.resizeHandleEl.tabIndex = 0;
+    setElementCursor(this.resizeHandleEl, 'row-resize');
 
     const header = document.createElement('div');
     header.className = 'terminal-drawer-header';
@@ -247,6 +375,9 @@ export class TerminalDrawer {
 
     this.statusPillEl = document.createElement('span');
     this.statusPillEl.className = 'terminal-status-pill is-disabled';
+    this.statusPillEl.setAttribute('role', 'status');
+    this.statusPillEl.setAttribute('aria-live', 'polite');
+    this.statusPillEl.setAttribute('aria-atomic', 'true');
     this.statusPillEl.textContent = 'Disabled';
 
     this.metaEl = document.createElement('div');
@@ -261,6 +392,7 @@ export class TerminalDrawer {
     refreshBtn.type = 'button';
     refreshBtn.className = 'terminal-btn';
     refreshBtn.textContent = 'Refresh';
+    setElementCursor(refreshBtn, 'pointer');
     refreshBtn.addEventListener('click', () => {
       void this.refreshStatus();
     });
@@ -269,6 +401,8 @@ export class TerminalDrawer {
     clearBtn.type = 'button';
     clearBtn.className = 'terminal-btn';
     clearBtn.textContent = 'Clear';
+    setElementCursor(clearBtn, 'pointer');
+    this.clearBtnEl = clearBtn;
     clearBtn.addEventListener('click', () => {
       this.entries = [];
       this.renderLog();
@@ -279,6 +413,7 @@ export class TerminalDrawer {
     closeBtn.className = 'terminal-btn terminal-btn-close';
     closeBtn.setAttribute('aria-label', 'Close Local Terminal');
     closeBtn.textContent = 'Close';
+    setElementCursor(closeBtn, 'pointer');
     closeBtn.addEventListener('click', () => {
       this.close();
     });
@@ -320,10 +455,11 @@ export class TerminalDrawer {
     this.runBtnEl.type = 'submit';
     this.runBtnEl.className = 'terminal-btn terminal-btn-primary';
     this.runBtnEl.textContent = 'Run';
+    setElementCursor(this.runBtnEl, 'pointer');
 
     this.formEl.append(promptSpan, this.inputEl, this.runBtnEl);
 
-    this.el.append(header, this.bannerEl, this.presetsEl, this.logEl, this.formEl);
+    this.el.append(this.resizeHandleEl, header, this.bannerEl, this.presetsEl, this.logEl, this.formEl);
     this.bindEvents();
     this.applyTerminalSettings(settingsStore.get());
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
@@ -340,6 +476,15 @@ export class TerminalDrawer {
     this.renderLog();
   }
 
+  private applyTerminalHeightPx(heightPx: number): void {
+    const vpHeight = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 900;
+    const clamped = clampTerminalHeightPx(heightPx, vpHeight);
+    this.currentHeightPx = clamped;
+    this.el.style.setProperty('--cgs-terminal-height', `${clamped}px`);
+    this.el.dataset.terminalHeightPx = String(clamped);
+    this.resizeHandleEl.setAttribute('aria-valuenow', String(clamped));
+  }
+
   private applyTerminalSettings(
     settings: Pick<
       StudioSettings,
@@ -347,13 +492,77 @@ export class TerminalDrawer {
     >,
   ): void {
     this.el.style.setProperty('--cgs-terminal-font-size', `${settings.terminalFontSize}px`);
-    this.el.style.setProperty('--cgs-terminal-height', `${settings.terminalHeightPx}px`);
     this.el.dataset.terminalFontSize = String(settings.terminalFontSize);
-    this.el.dataset.terminalHeightPx = String(settings.terminalHeightPx);
+    this.applyTerminalHeightPx(settings.terminalHeightPx);
     this.autoSaveArtifacts = settings.terminalAutoSaveArtifacts;
   }
 
   private bindEvents(): void {
+    this.resizeHandleEl.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      ev.preventDefault();
+      this.activeResizeCleanup?.();
+      const startY = ev.clientY;
+      const rectHeight =
+        typeof this.el.getBoundingClientRect === 'function' ? this.el.getBoundingClientRect().height : 0;
+      const startHeight = rectHeight > 0 ? rectHeight : this.currentHeightPx;
+      let latestHeight = startHeight;
+
+      this.resizeHandleEl.classList.add('is-resizing');
+      lockGlobalCursor('row-resize');
+      try {
+        this.resizeHandleEl.setPointerCapture?.(ev.pointerId);
+      } catch {
+        // Ignore in headless/mock DOM
+      }
+
+      const onMove = (moveEv: PointerEvent) => {
+        const delta = startY - moveEv.clientY;
+        const nextHeight = clampTerminalHeightPx(
+          startHeight + delta,
+          typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 900,
+        );
+        latestHeight = nextHeight;
+        this.applyTerminalHeightPx(nextHeight);
+      };
+
+      const finish = () => {
+        if (!this.activeResizeCleanup) return;
+        this.activeResizeCleanup = null;
+        this.resizeHandleEl.classList.remove('is-resizing');
+        lockGlobalCursor(null);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        if (Math.round(latestHeight) !== Math.round(startHeight)) {
+          settingsStore.update({ terminalHeightPx: Math.round(latestHeight) });
+        }
+      };
+
+      this.activeResizeCleanup = () => {
+        this.activeResizeCleanup = null;
+        this.resizeHandleEl.classList.remove('is-resizing');
+        lockGlobalCursor(null);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+
+    this.resizeHandleEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        const step = ev.shiftKey ? 48 : 24;
+        const next = this.currentHeightPx + (ev.key === 'ArrowUp' ? step : -step);
+        this.applyTerminalHeightPx(next);
+        settingsStore.update({ terminalHeightPx: this.currentHeightPx });
+      }
+    });
+
     this.formEl.addEventListener('submit', (ev) => {
       ev.preventDefault();
       const cmd = this.inputEl.value.trim();
@@ -391,6 +600,13 @@ export class TerminalDrawer {
 
     this.el.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
+        if (ev.isComposing || ev.keyCode === 229) {
+          ev.stopPropagation();
+          return;
+        }
+        if (!shouldTerminalEscapeClose(ev)) {
+          return;
+        }
         consumeEscapeEvent(ev);
         this.close();
       }
@@ -410,7 +626,9 @@ export class TerminalDrawer {
       btn.className = 'terminal-preset-btn';
       btn.dataset.presetId = preset.id;
       btn.textContent = preset.label;
+      setElementCursor(btn, 'pointer');
       btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') === 'true') return;
         this.inputEl.value = preset.command;
         this.historyCursor = -1;
         if (this.status.enabled && !this.running) {
@@ -441,7 +659,7 @@ export class TerminalDrawer {
     if (this.status.cwd) {
       const cwdChip = document.createElement('span');
       cwdChip.className = 'terminal-meta-chip terminal-meta-cwd';
-      cwdChip.title = this.status.cwd;
+      cwdChip.dataset.tooltip = this.status.cwd;
       cwdChip.textContent = this.status.cwd;
       this.metaEl.appendChild(cwdChip);
     }
@@ -475,7 +693,7 @@ export class TerminalDrawer {
         </div>
         <div class="terminal-optin-cmd">
           <code>${escapeHtml(OPT_IN_COMMAND_SNIPPET)}</code>
-          <button type="button" class="terminal-btn" data-terminal-copy-optin>Copy</button>
+          <button type="button" class="terminal-btn" data-terminal-copy-optin data-cursor="pointer">Copy</button>
         </div>
       `;
       const copyBtn = this.bannerEl.querySelector<HTMLButtonElement>('[data-terminal-copy-optin]');
@@ -492,21 +710,74 @@ export class TerminalDrawer {
     this.inputEl.disabled = !enabled || this.running;
     this.runBtnEl.disabled = !enabled || this.running;
     this.runBtnEl.textContent = this.running ? 'Running...' : 'Run';
+    setElementCursor(this.runBtnEl, this.runBtnEl.disabled ? 'not-allowed' : 'pointer');
+
+    const preset = terminalPresetState(enabled, this.running);
+    this.presetsEl.querySelectorAll<HTMLButtonElement>('.terminal-preset-btn').forEach((b) => {
+      b.setAttribute('aria-disabled', String(preset.disabled));
+      setElementCursor(b, preset.disabled ? 'not-allowed' : 'pointer');
+      if (preset.disabled) b.dataset.tooltip = preset.reason;
+      else delete b.dataset.tooltip;
+    });
+  }
+
+  private pushEntry(entry: TerminalEntry): void {
+    this.entries.push(entry);
+    if (this.entries.length > MAX_TERMINAL_DRAWER_ENTRIES) {
+      this.entries.splice(0, this.entries.length - MAX_TERMINAL_DRAWER_ENTRIES);
+    }
   }
 
   private renderLog(): void {
-    this.logEl.innerHTML = '';
+    if (this.clearBtnEl) {
+      this.clearBtnEl.disabled = this.entries.length === 0;
+      setElementCursor(this.clearBtnEl, this.clearBtnEl.disabled ? 'not-allowed' : 'pointer');
+    }
     if (this.entries.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'terminal-empty';
-      empty.textContent = this.status.enabled
+      for (const card of this.entryCardMap.values()) {
+        card.el.remove();
+      }
+      this.entryCardMap.clear();
+      if (!this.emptyEl) {
+        this.emptyEl = document.createElement('div');
+        this.emptyEl.className = 'terminal-empty';
+        this.logEl.appendChild(this.emptyEl);
+      }
+      this.emptyEl.textContent = this.status.enabled
         ? 'Select a preset or enter a command below to run it locally.'
         : 'Enable local terminal opt-in to run CLI commands and save outputs as artifacts.';
-      this.logEl.appendChild(empty);
       return;
     }
 
+    if (this.emptyEl) {
+      this.emptyEl.remove();
+      this.emptyEl = null;
+    }
+
+    const activeIds = new Set(this.entries.map((e) => e.id));
+    for (const [id, card] of this.entryCardMap.entries()) {
+      if (!activeIds.has(id)) {
+        card.el.remove();
+        this.entryCardMap.delete(id);
+      }
+    }
+
+    let appended = false;
     for (const entry of this.entries) {
+      const isSaving = this.savingEntryIds.has(entry.id);
+      const existing = this.entryCardMap.get(entry.id);
+      if (existing) {
+        if (existing.savedLabel !== entry.savedArtifactLabel || existing.isSaving !== isSaving) {
+          existing.savedLabel = entry.savedArtifactLabel;
+          existing.isSaving = isSaving;
+          existing.saveBtn.textContent =
+            entry.savedArtifactLabel ?? (isSaving ? 'Saving...' : 'Save as Artifact');
+          existing.saveBtn.disabled = Boolean(entry.savedArtifactLabel) || isSaving;
+          setElementCursor(existing.saveBtn, existing.saveBtn.disabled ? 'not-allowed' : 'pointer');
+        }
+        continue;
+      }
+
       const card = document.createElement('article');
       card.className = 'terminal-entry';
       card.dataset.entryId = entry.id;
@@ -543,13 +814,13 @@ export class TerminalDrawer {
         badges.appendChild(truncBadge);
       }
 
-      const isSaving = this.savingEntryIds.has(entry.id);
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
       saveBtn.className = 'terminal-btn terminal-btn-artifact';
       saveBtn.dataset.saveArtifact = entry.id;
       saveBtn.textContent = entry.savedArtifactLabel ?? (isSaving ? 'Saving...' : 'Save as Artifact');
       saveBtn.disabled = Boolean(entry.savedArtifactLabel) || isSaving;
+      setElementCursor(saveBtn, saveBtn.disabled ? 'not-allowed' : 'pointer');
       saveBtn.addEventListener('click', () => {
         void this.saveAsArtifact(entry, saveBtn);
       });
@@ -579,10 +850,19 @@ export class TerminalDrawer {
         card.appendChild(errBox);
       }
 
+      this.entryCardMap.set(entry.id, {
+        el: card,
+        saveBtn,
+        savedLabel: entry.savedArtifactLabel,
+        isSaving,
+      });
       this.logEl.appendChild(card);
+      appended = true;
     }
 
-    this.logEl.scrollTop = this.logEl.scrollHeight;
+    if (appended) {
+      this.logEl.scrollTop = this.logEl.scrollHeight;
+    }
   }
 
   private abortPendingRequests(): void {
@@ -663,7 +943,7 @@ export class TerminalDrawer {
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
 
       if (!resp.ok) {
-        this.entries.push({
+        this.pushEntry({
           id,
           command: trimmed,
           cwd: this.status.cwd ?? '',
@@ -691,14 +971,14 @@ export class TerminalDrawer {
           timed_out: Boolean(data.timed_out),
           duration_ms: data.duration_ms ?? 0,
         };
-        this.entries.push(entry);
+        this.pushEntry(entry);
         if (this.autoSaveArtifacts && !entry.timed_out && entry.exit_code === 0) {
           void this.autoSaveEntryArtifact(entry);
         }
       }
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
-      this.entries.push({
+      this.pushEntry({
         id,
         command: trimmed,
         cwd: this.status.cwd ?? '',
@@ -774,36 +1054,61 @@ export class TerminalDrawer {
   open(): void {
     if (!this.openState) {
       const active = document.activeElement;
-      this.returnFocusEl = active instanceof HTMLElement ? active : null;
+      this.returnFocusEl = resolveModalOpenerElement(active instanceof HTMLElement ? active : null);
     }
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('is-open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: (ev) => {
+        if (!shouldTerminalEscapeClose(ev, { ignoreDefaultPrevented: true })) return;
+        this.close();
+      },
+    })).activate({ focusFirst: false });
+    if (!this.inputEl.disabled) {
+      this.inputEl.focus();
+    } else {
+      this.el.focus();
+    }
     uisfx.play('click');
     void this.refreshStatus().then(() => {
       if (this.openState) {
-        if (!this.inputEl.disabled) {
-          this.inputEl.focus();
-        } else {
-          this.el.focus();
+        const cur = document.activeElement;
+        const userMovedInside =
+          cur instanceof HTMLElement && cur !== this.el && this.el.contains(cur);
+        if (!userMovedInside) {
+          if (!this.inputEl.disabled) {
+            this.inputEl.focus();
+          } else {
+            this.el.focus();
+          }
         }
       }
     });
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
+    this.activeResizeCleanup?.();
     this.abortPendingRequests();
     if (!this.openState) return;
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('is-open');
     this.el.hidden = true;
-    this.onClose?.();
-    if (this.returnFocusEl && document.contains(this.returnFocusEl)) {
-      this.returnFocusEl.focus();
-    }
+    const focusTarget = this.returnFocusEl;
     this.returnFocusEl = null;
+    if (!opts?.silent) {
+      this.onClose?.();
+    }
+    if (
+      this.restoreFocusOnClose &&
+      !opts?.silent &&
+      opts?.restoreFocus !== false &&
+      focusTarget &&
+      document.contains(focusTarget)
+    ) {
+      focusTarget.focus({ preventScroll: true });
+    }
   }
 
   isOpen(): boolean {
@@ -843,9 +1148,16 @@ export class TerminalDrawer {
 
   destroy(): void {
     this.destroyed = true;
+    this.activeResizeCleanup?.();
+    this.openState = false;
+    this.el.classList.remove('is-open');
+    this.el.hidden = true;
+    this.returnFocusEl = null;
     this.abortPendingRequests();
     this.focusTrap?.destroy();
     this.savingEntryIds.clear();
+    this.entryCardMap.clear();
+    this.emptyEl = null;
     this.unsubSettings?.();
     this.unsubSettings = null;
     this.el.remove();

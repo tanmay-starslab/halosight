@@ -26,9 +26,11 @@
 //!   resolving powers, LSF Gaussian convolution, and curated CGM/IGM transitions.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Speed of light in km/s.
@@ -38,6 +40,15 @@ pub const C_KMS: f64 = 299_792.458;
 /// `m_e c / (pi e^2) = 3.768e14 cm^-2 (km/s)^-1` when `lambda_0` is in Angstroms.
 pub const AODM_CONSTANT: f64 = 3.768_094_2e14;
 
+/// Curated CGM/IGM preset identifiers supported by `RbcodesToolkitRequest::from_preset`.
+pub const VALID_PRESET_IDS: &[&str] = &[
+    "cos_ovi_cgm",
+    "hires_mgii_outflow",
+    "uves_civ_highz",
+    "muse_mgii_downbarrel",
+    "jwst_hi_lya_highz",
+];
+
 const MAX_POLY_ORDER: usize = 6;
 const MAX_CLIP_ITERS: usize = 20;
 const MIN_CUSTOM_PIXELS: usize = 16;
@@ -46,8 +57,35 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const MAX_COMPONENTS: usize = 6;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_BRIDGE_PROCS: usize = 4;
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, RbcodesBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheMap = HashMap<(String, bool), (Instant, RbcodesBridgeStatus)>;
+static BRIDGE_CACHE: OnceLock<Mutex<BridgeCacheMap>> = OnceLock::new();
+static BRIDGE_CONCURRENCY: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+struct BridgeConcurrencyGuard;
+
+impl BridgeConcurrencyGuard {
+    fn acquire() -> Self {
+        let (lock, cvar) = BRIDGE_CONCURRENCY.get_or_init(|| (Mutex::new(0), Condvar::new()));
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_BRIDGE_PROCS {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for BridgeConcurrencyGuard {
+    fn drop(&mut self) {
+        if let Some((lock, cvar)) = BRIDGE_CONCURRENCY.get() {
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            cvar.notify_one();
+        }
+    }
+}
 
 /// Orthogonal polynomial basis for continuum fitting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -706,6 +744,13 @@ fn validate_transition_name(s: &str) -> Result<(), String> {
 
 fn validate_request(req: &RbcodesToolkitRequest) -> Result<(), String> {
     validate_safe_slug(&req.preset_id, "preset_id")?;
+    if req.preset_id != "custom" && !VALID_PRESET_IDS.contains(&req.preset_id.as_str()) {
+        return Err(format!(
+            "Unknown preset_id '{}'. Valid presets: {}, custom",
+            req.preset_id,
+            VALID_PRESET_IDS.join(", ")
+        ));
+    }
     validate_transition_name(&req.transition_name)?;
 
     if !req.rest_wavelength_a.is_finite()
@@ -930,34 +975,71 @@ fn voigt_hjerting(a: f64, u: f64) -> f64 {
 }
 
 /// Convolve 1D flux profile with a Gaussian instrumental LSF of given `fwhm_kms`.
+/// Uses a stack-allocated symmetric kernel and branchless interior slice dot-product.
 fn convolve_lsf_gaussian(flux: &[f64], dv_kms: f64, fwhm_kms: f64) -> Vec<f64> {
     let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms.max(1e-6);
-    if sigma_pix < 0.25 || flux.len() < 5 {
+    let n = flux.len();
+    if sigma_pix < 0.25 || n < 5 {
         return flux.to_vec();
     }
-    let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
-    let mut kernel = Vec::with_capacity((2 * half_w + 1) as usize);
-    let mut ksum = 0.0;
-    for k in -half_w..=half_w {
-        let x = k as f64 / sigma_pix;
+    let hw = (4.0 * sigma_pix).ceil().clamp(1.0, 128.0) as usize;
+    let klen = 2 * hw + 1;
+    let mut kernel = [0.0_f64; 257];
+    let inv_sigma = 1.0 / sigma_pix;
+    kernel[hw] = 1.0;
+    let mut ksum = 1.0;
+    for d in 1..=hw {
+        let x = (d as f64) * inv_sigma;
         let w = (-0.5 * x * x).exp();
-        kernel.push(w);
-        ksum += w;
+        kernel[hw - d] = w;
+        kernel[hw + d] = w;
+        ksum += 2.0 * w;
     }
-    for w in &mut kernel {
-        *w /= ksum;
+    let inv_ksum = 1.0 / ksum;
+    let kslice = &mut kernel[..klen];
+    for w in kslice.iter_mut() {
+        *w *= inv_ksum;
     }
 
-    let n = flux.len();
     let mut out = vec![0.0; n];
-    for (i, slot) in out.iter_mut().enumerate() {
+    let hw_isize = hw as isize;
+    let n_m1_isize = (n - 1) as isize;
+    let left_end = hw.min(n);
+    for (i, slot) in out.iter_mut().enumerate().take(left_end) {
         let mut acc = 0.0;
-        for (j, &kw) in kernel.iter().enumerate() {
-            let offset = j as isize - half_w;
-            let idx = (i as isize + offset).clamp(0, (n - 1) as isize) as usize;
+        for (j, &kw) in kslice.iter().enumerate() {
+            let idx = (i as isize + j as isize - hw_isize).clamp(0, n_m1_isize) as usize;
             acc += flux[idx] * kw;
         }
         *slot = acc;
+    }
+    if n > 2 * hw {
+        let interior_end = n - hw;
+        for (i, slot) in out.iter_mut().enumerate().take(interior_end).skip(hw) {
+            let window = &flux[(i - hw)..(i - hw + klen)];
+            let mut acc = 0.0;
+            for (&f_val, &kw) in window.iter().zip(kslice.iter()) {
+                acc += f_val * kw;
+            }
+            *slot = acc;
+        }
+        for (i, slot) in out.iter_mut().enumerate().skip(interior_end) {
+            let mut acc = 0.0;
+            for (j, &kw) in kslice.iter().enumerate() {
+                let idx = (i as isize + j as isize - hw_isize).clamp(0, n_m1_isize) as usize;
+                acc += flux[idx] * kw;
+            }
+            *slot = acc;
+        }
+    } else {
+        for (i, slot) in out.iter_mut().enumerate().skip(left_end) {
+            let mut acc = 0.0;
+            for (j, &kw) in kslice.iter().enumerate() {
+                let idx = (i as isize + j as isize - hw_isize).clamp(0, n_m1_isize) as usize;
+                acc += flux[idx] * kw;
+            }
+            *slot = acc;
+        }
     }
     out
 }
@@ -968,7 +1050,9 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     let dv = req.instrument.pixel_kms();
     let half_w = req.slice_half_width_kms;
     let n_pix = (((2.0 * half_w) / dv).round() as usize).clamp(80, 1200);
-    let step_v = (2.0 * half_w) / (n_pix - 1) as f64;
+    let inv_n_m1 = 1.0 / ((n_pix - 1) as f64);
+    let step_v = (2.0 * half_w) * inv_n_m1;
+    const INV_C_KMS: f64 = 1.0 / C_KMS;
 
     let lam_center = req.rest_wavelength_a * (1.0 + req.z_abs);
     let mut wave = Vec::with_capacity(n_pix);
@@ -976,7 +1060,7 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     for i in 0..n_pix {
         let v = -half_w + i as f64 * step_v;
         vel.push(v);
-        wave.push(lam_center * (1.0 + v / C_KMS));
+        wave.push(lam_center * (1.0 + v * INV_C_KMS));
     }
 
     // Compute optical depth tau(v) across all Voigt components.
@@ -986,30 +1070,37 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     // 0.0149715 * 1e-8 / 1e5 = 1.49715e-15
     let mut tau = vec![0.0_f64; n_pix];
     for comp in &req.components {
+        let inv_b = 1.0 / comp.b_kms;
         let col_n = 10.0_f64.powf(comp.log_n);
-        let tau0 = 1.497_147_5e-15 * col_n * req.f_osc * req.rest_wavelength_a / comp.b_kms;
+        let tau0 = 1.497_147_5e-15 * col_n * req.f_osc * req.rest_wavelength_a * inv_b;
         // Damping parameter a = gamma * lambda_0[cm] / (4 * pi * b[cm/s])
         let a_damp = req.gamma_s_inv * (req.rest_wavelength_a * 1e-8)
             / (4.0 * PI * comp.b_kms * 1e5);
-        for (i, &v) in vel.iter().enumerate() {
-            let u = (v - comp.v_offset_kms) / comp.b_kms;
-            tau[i] += tau0 * voigt_hjerting(a_damp, u);
+        let v_off = comp.v_offset_kms;
+        for (t_slot, &v) in tau.iter_mut().zip(vel.iter()) {
+            let u = (v - v_off) * inv_b;
+            *t_slot += tau0 * voigt_hjerting(a_damp, u);
         }
     }
 
-    let raw_trans: Vec<f64> = tau.iter().map(|&t| (-t.min(80.0)).exp()).collect();
-    let convolved_trans = convolve_lsf_gaussian(&raw_trans, step_v, req.instrument.fwhm_kms());
+    // Transform tau in-place into transmission to avoid an extra n_pix heap allocation
+    for t in &mut tau {
+        *t = (-t.min(80.0)).exp();
+    }
+    let convolved_trans = convolve_lsf_gaussian(&tau, step_v, req.instrument.fwhm_kms());
 
     // Realistic gently tilted + quadratic quasar continuum (F_cont ~ 1.0 - 1.35)
     let mut rng = Rng::new(req.seed);
     let mut flux = Vec::with_capacity(n_pix);
     let mut error = Vec::with_capacity(n_pix);
+    let two_inv_n_m1 = 2.0 * inv_n_m1;
+    let inv_snr = 1.0 / req.snr;
     for (i, &trans) in convolved_trans.iter().enumerate().take(n_pix) {
-        let x = 2.0 * (i as f64) / ((n_pix - 1) as f64) - 1.0;
-        let true_cont = 1.12 + 0.14 * x - 0.05 * x * x + 0.018 * x * x * x;
+        let x = (i as f64) * two_inv_n_m1 - 1.0;
+        let true_cont = 1.12 + x * (0.14 + x * (-0.05 + 0.018 * x));
         let noiseless = true_cont * trans;
         // Photon + read noise floor
-        let sigma = (true_cont / req.snr) * (0.35 + 0.65 * trans.clamp(0.05, 1.0)).sqrt();
+        let sigma = (true_cont * inv_snr) * (0.35 + 0.65 * trans.clamp(0.05, 1.0)).sqrt();
         let noisy = noiseless + sigma * rng.next_normal();
         flux.push(noisy);
         error.push(sigma.max(1e-4));
@@ -1063,7 +1154,7 @@ fn fit_continuum_sigma_clipped(
     let v_hi = vel.last().copied().unwrap_or(1.0);
     let v_span = (v_hi - v_lo).abs().max(1e-6);
 
-    // Rescale flux and error by a positive characteristic scale (median positive flux)
+    // Rescale flux and error by a positive characteristic scale (O(N) median selection)
     // so internal regularization and positivity floors are dimensionless and preserve
     // physical CGS f_lambda spectra (~1e-16 .. 1e-13 erg/s/cm^2/A).
     let flux_scale = {
@@ -1073,8 +1164,9 @@ fn fit_continuum_sigma_clipped(
             .filter(|f| f.is_finite() && *f > 0.0)
             .collect();
         if !pos.is_empty() {
-            pos.sort_by(|a, b| a.total_cmp(b));
-            pos[pos.len() / 2].max(1e-300)
+            let mid = pos.len() / 2;
+            let (_, med, _) = pos.select_nth_unstable_by(mid, f64::total_cmp);
+            med.max(1e-300)
         } else {
             let mut mag: Vec<f64> = flux
                 .iter()
@@ -1083,8 +1175,9 @@ fn fit_continuum_sigma_clipped(
                 .map(|f| f.abs())
                 .collect();
             if !mag.is_empty() {
-                mag.sort_by(|a, b| a.total_cmp(b));
-                mag[mag.len() / 2].max(1e-300)
+                let mid = mag.len() / 2;
+                let (_, med, _) = mag.select_nth_unstable_by(mid, f64::total_cmp);
+                med.max(1e-300)
             } else {
                 1.0
             }
@@ -1095,10 +1188,11 @@ fn fit_continuum_sigma_clipped(
     let scaled_error: Vec<f64> = error.iter().map(|&e| e * inv_flux_scale).collect();
 
     // Precompute polynomial basis rows and inverse variances once across all clipping iterations
+    let two_over_v_span = 2.0 / v_span;
     let basis_rows: Vec<[f64; MAX_CONTINUUM_DIM]> = vel
         .iter()
         .map(|&v| {
-            let xn = (2.0 * (v - v_lo) / v_span - 1.0).clamp(-1.0, 1.0);
+            let xn = ((v - v_lo) * two_over_v_span - 1.0).clamp(-1.0, 1.0);
             eval_ortho_basis_array(basis, poly_order, xn)
         })
         .collect();
@@ -1125,6 +1219,7 @@ fn fit_continuum_sigma_clipped(
     let m_dim = poly_order + 1;
     let mut coeffs = [0.0; MAX_CONTINUUM_DIM];
     let mut continuum = vec![1.0; n];
+    let mut scratch_clip: Vec<usize> = Vec::with_capacity(32);
     let mut iters_used = 0usize;
 
     for iter in 0..max_clip_iters {
@@ -1202,8 +1297,8 @@ fn fit_continuum_sigma_clipped(
         let var_r = sum_sq / ((n_unmasked - 1).max(1) as f64);
         let std_r = var_r.sqrt().max(1e-9);
 
-        // Count newly clipped pixels first so we can break cleanly without cloning `mask`
-        let mut newly_clipped = 0usize;
+        // Collect newly clipped indices once per iteration (avoids duplicate residual scan)
+        scratch_clip.clear();
         for i in 0..n {
             if !mask[i] {
                 continue;
@@ -1211,22 +1306,16 @@ fn fit_continuum_sigma_clipped(
             let r = scaled_flux[i] - continuum[i];
             let scale = std_r.max(scaled_error[i]);
             if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
-                newly_clipped += 1;
+                scratch_clip.push(i);
             }
         }
 
+        let newly_clipped = scratch_clip.len();
         if newly_clipped == 0 || n_unmasked.saturating_sub(newly_clipped) < min_needed {
             break;
         }
-        for i in 0..n {
-            if !mask[i] {
-                continue;
-            }
-            let r = scaled_flux[i] - continuum[i];
-            let scale = std_r.max(scaled_error[i]);
-            if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
-                mask[i] = false;
-            }
+        for &idx in &scratch_clip {
+            mask[idx] = false;
         }
         n_unmasked -= newly_clipped;
     }
@@ -1240,7 +1329,8 @@ fn fit_continuum_sigma_clipped(
             let diff = scaled_flux[i] - continuum[i];
             let rel = diff / continuum[i].max(1e-6);
             sum_sq_norm += rel * rel;
-            chi2 += (diff / scaled_error[i].max(1e-9)).powi(2);
+            let z = diff / scaled_error[i].max(1e-9);
+            chi2 += z * z;
             n_used += 1;
         }
     }
@@ -1276,6 +1366,22 @@ fn fit_continuum_sigma_clipped(
     (continuum, mask, summary)
 }
 
+/// Local velocity step `dv[i]` on velocity grid `vel` (avoids allocating a temporary `dv` Vec).
+#[inline]
+fn velocity_step_at(vel: &[f64], i: usize) -> f64 {
+    let n = vel.len();
+    let step = if i == 0 && n > 1 {
+        (vel[1] - vel[0]).abs()
+    } else if i + 1 == n && n > 1 {
+        (vel[n - 1] - vel[n - 2]).abs()
+    } else if n > 2 {
+        0.5 * (vel[i + 1] - vel[i - 1]).abs()
+    } else {
+        1.0
+    };
+    step.max(1e-6)
+}
+
 /// Measure rest-frame equivalent width `W_r`, AODM column density `log10 N`,
 /// centroid velocity, `v_90`, velocity dispersion, and asymmetry within `[v_min, v_max]`.
 #[allow(clippy::too_many_arguments)]
@@ -1290,77 +1396,79 @@ fn measure_ew_aodm_kinematics(
     v_max_kms: f64,
 ) -> (AbsorptionMeasurements, Vec<f64>, Vec<f64>) {
     let n = vel.len();
-    let mut dv = vec![0.0; n];
-    for i in 0..n {
-        let step = if i == 0 && n > 1 {
-            (vel[1] - vel[0]).abs()
-        } else if i + 1 == n && n > 1 {
-            (vel[n - 1] - vel[n - 2]).abs()
-        } else if n > 2 {
-            0.5 * (vel[i + 1] - vel[i - 1]).abs()
-        } else {
-            1.0
-        };
-        dv[i] = step.max(1e-6);
-    }
-
-    let mut tau_a_profile = vec![0.0; n];
-    let mut n_a_profile = vec![0.0; n];
+    let mut tau_a_profile = Vec::with_capacity(n);
+    let mut n_a_profile = Vec::with_capacity(n);
     let aodm_prefactor = AODM_CONSTANT / (f_osc * rest_wavelength_a);
-
-    for i in 0..n {
-        let floor = norm_err[i].clamp(0.01, 0.5);
-        let f_clamped = norm_flux[i].clamp(floor, 1.5);
-        let tau = (-f_clamped.ln()).max(0.0);
-        tau_a_profile[i] = sanitize_finite(tau, 0.0);
-        n_a_profile[i] = sanitize_finite(aodm_prefactor * tau, 0.0);
-    }
+    let rest_over_c = rest_wavelength_a / C_KMS;
 
     let mut n_win = 0usize;
     let mut ew_a = 0.0;
     let mut ew_var_a = 0.0;
-    let mut col_n = 0.0;
-    let mut col_n_var = 0.0;
+    let mut col_n_raw = 0.0;
+    let mut col_n_var_raw = 0.0;
     let mut max_tau_a = 0.0_f64;
     let mut sat_count = 0usize;
 
-    // Centroid velocity accumulators
+    // Centroid velocity, S/N, and cumulative optical-depth accumulators fused into one pass
     let mut cent_num = 0.0;
     let mut cent_den = 0.0;
-    let mut win_indices: Vec<usize> = Vec::new();
+    let mut snr_sum = 0.0;
+    let mut snr_count = 0usize;
+    let mut win_indices: Vec<usize> = Vec::with_capacity(n);
+    let mut cum_tau: Vec<f64> = Vec::with_capacity(n);
+    let mut running_tau = 0.0;
 
+    // Single fused pass computes -ln(f_clamped) once per pixel for both profile arrays and window integration.
     for i in 0..n {
+        let err_i = norm_err[i];
+        let flux_i = norm_flux[i];
+        let floor = err_i.clamp(0.01, 0.5);
+        let f_clamped = flux_i.clamp(floor, 1.5);
+        // Allow signed apparent optical depth tau_a = -ln(f_clamped) during integration so
+        // continuum noise fluctuations cancel unbiasedly rather than rectifying into a positive bias.
+        let tau_signed = -f_clamped.ln();
+        let tau_pos = sanitize_finite(tau_signed.max(0.0), 0.0);
+        tau_a_profile.push(tau_pos);
+        n_a_profile.push(sanitize_finite(aodm_prefactor * tau_pos, 0.0));
+
+        if continuum_mask[i] && err_i > 1e-9 {
+            snr_sum += flux_i.abs() / err_i;
+            snr_count += 1;
+        }
+
         let v = vel[i];
         if v < v_min_kms || v > v_max_kms {
             continue;
         }
+        let dv_i = velocity_step_at(vel, i);
         n_win += 1;
         win_indices.push(i);
+        running_tau += tau_pos * dv_i;
+        cum_tau.push(running_tau);
 
-        let dlam_rest = rest_wavelength_a * (dv[i] / C_KMS);
-        let depth = 1.0 - norm_flux[i];
+        let dlam_rest = dv_i * rest_over_c;
+        let depth = 1.0 - flux_i;
         ew_a += depth * dlam_rest;
-        ew_var_a += (norm_err[i] * dlam_rest).powi(2);
+        let ew_term = err_i * dlam_rest;
+        ew_var_a += ew_term * ew_term;
 
-        let floor = norm_err[i].clamp(0.01, 0.5);
-        if norm_flux[i] <= floor {
+        if flux_i <= floor {
             sat_count += 1;
         }
-        let f_eff = norm_flux[i].clamp(floor, 1.5);
-        // Allow signed apparent optical depth tau_a = -ln(f_eff) during integration so
-        // continuum noise fluctuations cancel unbiasedly rather than rectifying into a positive bias.
-        let tau = -f_eff.ln();
-        if tau > max_tau_a {
-            max_tau_a = tau;
+        if tau_signed > max_tau_a {
+            max_tau_a = tau_signed;
         }
-        let sigma_tau = (norm_err[i] / f_eff).min(5.0);
-        col_n += aodm_prefactor * tau * dv[i];
-        col_n_var += (aodm_prefactor * sigma_tau * dv[i]).powi(2);
+        let sigma_tau = (err_i / f_clamped).min(5.0);
+        col_n_raw += tau_signed * dv_i;
+        let cn_sig = sigma_tau * dv_i;
+        col_n_var_raw += cn_sig * cn_sig;
 
-        let w_pos = depth.max(0.0) * dv[i];
+        let w_pos = depth.max(0.0) * dv_i;
         cent_num += v * w_pos;
         cent_den += w_pos;
     }
+    let col_n = aodm_prefactor * col_n_raw;
+    let col_n_var = (aodm_prefactor * aodm_prefactor) * col_n_var_raw;
 
     let ew_err_a = ew_var_a.sqrt();
     let ew_ma = ew_a * 1_000.0;
@@ -1394,45 +1502,42 @@ fn measure_ew_aodm_kinematics(
     };
     let mut cent_err_var = 0.0;
     if cent_den > 1e-9 {
+        let inv_cent_den = 1.0 / cent_den;
         for &i in &win_indices {
-            let d = (vel[i] - v_centroid_kms) * norm_err[i] * dv[i] / cent_den;
+            let dv_i = velocity_step_at(vel, i);
+            let d = (vel[i] - v_centroid_kms) * norm_err[i] * dv_i * inv_cent_den;
             cent_err_var += d * d;
         }
     }
     let v_centroid_err_kms = cent_err_var.sqrt().min((v_max_kms - v_min_kms).abs());
 
-    // Cumulative optical depth percentiles for v_05, v_50, v_95, v_90, sigma_v, asymmetry
-    let mut cum_tau = Vec::with_capacity(win_indices.len());
-    let mut running = 0.0;
-    for &i in &win_indices {
-        running += tau_a_profile[i] * dv[i];
-        cum_tau.push(running);
-    }
-    let total_tau = running;
+    // Cumulative optical depth percentiles via O(log N) binary search on pixel edges:
+    // cum_tau[k] is the cumulative integral up to the right edge of pixel k (vel[i] + 0.5*dv_i),
+    // and c0 = cum_tau[k - 1] (or 0 for k == 0) is the integral up to its left edge (vel[i] - 0.5*dv_i).
+    let total_tau = running_tau;
 
     let interp_percentile = |frac: f64| -> f64 {
         if win_indices.is_empty() || total_tau <= 1e-12 {
             return 0.5 * (v_min_kms + v_max_kms);
         }
-        let target = frac * total_tau;
-        for k in 0..cum_tau.len() {
-            if cum_tau[k] >= target {
-                if k == 0 {
-                    return vel[win_indices[0]];
-                }
-                let c0 = cum_tau[k - 1];
-                let c1 = cum_tau[k];
-                let t = if (c1 - c0).abs() > 1e-12 {
-                    ((target - c0) / (c1 - c0)).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                let v0 = vel[win_indices[k - 1]];
-                let v1 = vel[win_indices[k]];
-                return v0 + t * (v1 - v0);
-            }
+        let target = (frac * total_tau).clamp(0.0, total_tau);
+        let k = cum_tau.partition_point(|&c| c < target);
+        if k >= cum_tau.len() {
+            let last_idx = *win_indices.last().unwrap();
+            let dv_last = velocity_step_at(vel, last_idx);
+            return vel[last_idx] + 0.5 * dv_last;
         }
-        vel[*win_indices.last().unwrap()]
+        let c0 = if k == 0 { 0.0 } else { cum_tau[k - 1] };
+        let c1 = cum_tau[k];
+        let t = if (c1 - c0).abs() > 1e-12 {
+            ((target - c0) / (c1 - c0)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let idx = win_indices[k];
+        let dv_i = velocity_step_at(vel, idx);
+        let v_left = vel[idx] - 0.5 * dv_i;
+        v_left + t * dv_i
     };
 
     let v_05_kms = interp_percentile(0.05);
@@ -1442,16 +1547,20 @@ fn measure_ew_aodm_kinematics(
 
     // Optical-depth-weighted velocity dispersion sigma_v
     let v_dispersion_kms = if total_tau > 1e-12 {
+        let inv_total_tau = 1.0 / total_tau;
         let mean_v: f64 = win_indices
             .iter()
-            .map(|&i| vel[i] * tau_a_profile[i] * dv[i])
+            .map(|&i| vel[i] * tau_a_profile[i] * velocity_step_at(vel, i))
             .sum::<f64>()
-            / total_tau;
+            * inv_total_tau;
         let var_v: f64 = win_indices
             .iter()
-            .map(|&i| (vel[i] - mean_v).powi(2) * tau_a_profile[i] * dv[i])
+            .map(|&i| {
+                let dv_v = vel[i] - mean_v;
+                dv_v * dv_v * tau_a_profile[i] * velocity_step_at(vel, i)
+            })
             .sum::<f64>()
-            / total_tau;
+            * inv_total_tau;
         var_v.max(0.0).sqrt()
     } else {
         0.0
@@ -1463,17 +1572,10 @@ fn measure_ew_aodm_kinematics(
         0.0
     };
 
-    // Measured S/N from continuum-fit pixels
-    let mut snr_vals: Vec<f64> = Vec::new();
-    for i in 0..n {
-        if continuum_mask[i] && norm_err[i] > 1e-9 {
-            snr_vals.push(norm_flux[i].abs() / norm_err[i]);
-        }
-    }
-    let measured_snr = if snr_vals.is_empty() {
+    let measured_snr = if snr_count == 0 {
         0.0
     } else {
-        snr_vals.iter().sum::<f64>() / (snr_vals.len() as f64)
+        snr_sum / (snr_count as f64)
     };
 
     let measurements = AbsorptionMeasurements {
@@ -1548,9 +1650,10 @@ fn generate_run_rbcodes_py_with_spectrum(
     raw_flux: &[f64],
     raw_error: &[f64],
 ) -> String {
-    let basis_name = match req.continuum_basis {
-        ContinuumBasis::Legendre => "legendre",
-        ContinuumBasis::Chebyshev => "chebyshev",
+    let basis_note = if req.continuum_basis == ContinuumBasis::Chebyshev {
+        "# Note: HaloSight Analytical Preview used Chebyshev; rbcodes 3.x non-interactive\n# fit_continuum uses Legendre polynomials (Legendre=<order>).\n"
+    } else {
+        ""
     };
     let wave_py = format_py_float_array(wave, 5);
     let flux_py = format_py_float_array(raw_flux, 6);
@@ -1585,20 +1688,20 @@ spec.slice_spec(
     use_vel=True,
 )
 
-# 3. Fit continuum with {basis} polynomial (order={order}) & sigma-clipping
-spec.fit_continuum(
+# 3. Fit continuum with Legendre polynomial (degree={order}) & weights (rbcodes 3.x API)
+{basis_note}spec.fit_continuum(
     mask=[{vmin:.1}, {vmax:.1}],
-    order={order},
+    Legendre={order},
     use_weights=True,
-    legendre={is_legendre},
 )
 
 # 4. Measure rest-frame equivalent width W_r, AODM log10(N), centroid velocity, and v_90
+# Note: rbcodes 3.x compute_EW draws f_osc from its built-in atomic line list
+# (requested f_osc = {fosc:.5}; inspect spec.fval after compute_EW if using custom f_osc).
 spec.compute_EW(
     {lam:.4},
     vmin={vmin:.1},
     vmax={vmax:.1},
-    f0={fosc:.5},
     SNR=True,
 )
 
@@ -1618,13 +1721,8 @@ print(f"v_90      = {{getattr(spec, 'v90', np.nan):.1f}} km/s")
         flux_py = flux_py,
         err_py = err_py,
         half_w = req.slice_half_width_kms,
-        basis = basis_name,
+        basis_note = basis_note,
         order = req.poly_order,
-        is_legendre = if req.continuum_basis == ContinuumBasis::Legendre {
-            "True"
-        } else {
-            "False"
-        },
         vmin = req.v_min_kms,
         vmax = req.v_max_kms,
     )
@@ -1662,39 +1760,124 @@ pub fn rbcodes_bibtex() -> String {
     .to_string()
 }
 
+/// Resolve the default Python executable when no managed env path is supplied by the caller.
+/// Checks `CGS_PYTHON`, active `VIRTUAL_ENV`, active `CONDA_PREFIX`, then falls back to `python3`.
+fn resolve_default_python_executable() -> String {
+    if let Ok(explicit) = std::env::var("CGS_PYTHON") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(prefix) = std::env::var(env_var) {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed).join("bin").join("python");
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+                let candidate3 = PathBuf::from(trimmed).join("bin").join("python3");
+                if candidate3.is_file() {
+                    return candidate3.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "python3".to_string()
+}
+
+/// Scrub sensitive credentials from subprocess environments and, when running inside a
+/// managed `uv` environment, isolate Python from host `PYTHONPATH` / user-site packages.
+fn prepare_rbcodes_subprocess(cmd: &mut Command, isolate_managed_env: bool) {
+    const SECRET_KEYS: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "MISTRAL_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "CGS_API_TOKEN",
+        "CGS_AUTH_TOKEN",
+        "DATABASE_URL",
+    ];
+    for key in SECRET_KEYS {
+        cmd.env_remove(key);
+    }
+    if isolate_managed_env {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+}
+
 /// Probe local Python environment for optional `rbcodes` / `linetools` / `astropy` / `scipy` bridge.
 /// Cached for 60s and strictly bounded in timeout and output bytes via `subprocess_probe`.
 /// Never exposes raw host filesystem paths.
 pub fn detect_local_rbcodes_bridge() -> RbcodesBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    detect_local_rbcodes_bridge_with_python(None, false)
+}
+
+/// Probe a specific Python executable (e.g. HaloSight's managed `cgm` env) for `rbcodes`.
+/// Cached per `(python_exe, isolate_managed_env)` for 60s. Never exposes raw host paths.
+pub fn detect_local_rbcodes_bridge_with_python(
+    python_exe: Option<&str>,
+    isolate_managed_env: bool,
+) -> RbcodesBridgeStatus {
+    let resolved_py = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(resolve_default_python_executable);
+    let cache_key = (resolved_py.clone(), isolate_managed_env);
+
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
             if ts.elapsed() < BRIDGE_CACHE_TTL {
                 return cached.clone();
             }
         }
     }
 
-    let status = probe_local_rbcodes_uncached();
+    let status = probe_local_rbcodes_uncached_for(&resolved_py, isolate_managed_env);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        guard.insert(cache_key, (Instant::now(), status.clone()));
     }
     status
 }
 
-fn probe_local_rbcodes_uncached() -> RbcodesBridgeStatus {
+/// Uncached probe against a specific Python executable. Requires `import rbcodes` and
+/// `from rbcodes.GUIs.rb_spec import rb_spec` to succeed before reporting `rbcodes` ready.
+pub fn probe_local_rbcodes_uncached_for(
+    python_exe: &str,
+    isolate_managed_env: bool,
+) -> RbcodesBridgeStatus {
     let probe_script = r#"
 import importlib.util, json
 def has(pkg):
     return importlib.util.find_spec(pkg) is not None
 rb_ver = None
-rb_ok = has("rbcodes")
-if rb_ok:
+rb_ok = False
+if has("rbcodes"):
     try:
         import rbcodes
+        from rbcodes.GUIs.rb_spec import rb_spec  # noqa: F401
         rb_ver = getattr(rbcodes, "__version__", "installed")
+        rb_ok = True
     except Exception:
-        rb_ver = "installed"
+        rb_ok = False
+        rb_ver = None
 print(json.dumps({
     "rbcodes": rb_ok,
     "rbcodes_version": rb_ver,
@@ -1704,8 +1887,9 @@ print(json.dumps({
 }))
 "#;
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_exe);
     cmd.args(["-c", probe_script]);
+    prepare_rbcodes_subprocess(&mut cmd, isolate_managed_env);
 
     let probed = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
@@ -1718,15 +1902,19 @@ print(json.dumps({
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 let rbcodes_ok = val["rbcodes"].as_bool().unwrap_or(false);
-                let rbcodes_ver = val["rbcodes_version"].as_str().map(ToOwned::to_owned);
+                let rbcodes_ver = if rbcodes_ok {
+                    val["rbcodes_version"].as_str().map(ToOwned::to_owned)
+                } else {
+                    None
+                };
                 let linetools_ok = val["linetools"].as_bool().unwrap_or(false);
                 let astropy_ok = val["astropy"].as_bool().unwrap_or(false);
                 let scipy_ok = val["scipy"].as_bool().unwrap_or(false);
                 return RbcodesBridgeStatus {
                     toolkit: "rbcodes".to_string(),
                     native_available: true,
-                    native_engine_label: "Instant Rust rbcodes Continuum/AODM/v90 Engine"
-                        .to_string(),
+                    native_engine_label:
+                        "Analytical Preview (Rust rbcodes Continuum/AODM/v90 Engine)".to_string(),
                     python_bridge_available: rbcodes_ok,
                     rbcodes_installed: rbcodes_ok,
                     rbcodes_version: rbcodes_ver,
@@ -1736,10 +1924,10 @@ print(json.dumps({
                     install_command: "pip install git+https://github.com/rongmon/rbcodes.git"
                         .to_string(),
                     notes: if rbcodes_ok {
-                        "Local Python rbcodes bridge detected alongside native Rust engine."
+                        "Local Python rbcodes bridge detected alongside Rust Analytical Preview."
                             .to_string()
                     } else {
-                        "Running on Instant Rust rbcodes engine (install rongmon/rbcodes for optional Python bridge)."
+                        "Running on Rust Analytical Preview (install rongmon/rbcodes in the managed cgm environment for upstream Python execution)."
                             .to_string()
                     },
                 };
@@ -1750,7 +1938,8 @@ print(json.dumps({
     RbcodesBridgeStatus {
         toolkit: "rbcodes".to_string(),
         native_available: true,
-        native_engine_label: "Instant Rust rbcodes Continuum/AODM/v90 Engine".to_string(),
+        native_engine_label: "Analytical Preview (Rust rbcodes Continuum/AODM/v90 Engine)"
+            .to_string(),
         python_bridge_available: false,
         rbcodes_installed: false,
         rbcodes_version: None,
@@ -1758,7 +1947,7 @@ print(json.dumps({
         astropy_installed: false,
         scipy_installed: false,
         install_command: "pip install git+https://github.com/rongmon/rbcodes.git".to_string(),
-        notes: "Running on Instant Rust rbcodes engine (Python rbcodes bridge not installed)."
+        notes: "Running on Rust Analytical Preview (Python rbcodes bridge not installed)."
             .to_string(),
     }
 }
@@ -1771,16 +1960,58 @@ struct PythonRbcodesBridgeOutput {
     log_n_aodm_err: f64,
     v_centroid_kms: Option<f64>,
     v_90_kms: Option<f64>,
+    #[serde(default)]
+    v_05_kms: Option<f64>,
+    #[serde(default)]
+    v_50_kms: Option<f64>,
+    #[serde(default)]
+    v_95_kms: Option<f64>,
+    /// Oscillator strength rbcodes took from its own line list (it ignores the request's f).
+    fval: Option<f64>,
+    /// Rest wavelength (A) of the line-list transition rbcodes matched with method='closest'.
+    trans_wave: Option<f64>,
+}
+
+/// rbcodes slices and integrates around the *closest* line in its own list (its C IV 1548 is
+/// 1548.195 A, not 1548.204 A). Its result stands for the requested line only when that line sits
+/// within one mean pixel of it, i.e. the data cannot tell the two apart.
+fn rbcodes_line_matches(
+    trans_wave: Option<f64>,
+    rest_wavelength_a: f64,
+    velocity_kms: &[f64],
+) -> bool {
+    let (Some(first), Some(last), Some(w)) =
+        (velocity_kms.first(), velocity_kms.last(), trans_wave)
+    else {
+        return false;
+    };
+    if velocity_kms.len() < 2 {
+        return false;
+    }
+    let dv_pix_kms = (last - first).abs() / (velocity_kms.len() - 1) as f64;
+    ((w - rest_wavelength_a) / rest_wavelength_a).abs() * C_KMS <= dv_pix_kms
+}
+
+/// rb_spec.compute_EW uses the f-value of the matched line in its own list, so its column density
+/// matches the request only when that f equals `f_osc`. It reports logN = 0 for a non-detection
+/// (N <= 0), which is a sentinel, not a value.
+fn rbcodes_log_n_usable(fval: Option<f64>, f_osc: f64, log_n: f64) -> bool {
+    fval == Some(f_osc) && log_n > 0.0
 }
 
 /// Attempt to execute the local Python `rbcodes` bridge on the exact analyzed spectrum.
 /// Returns `Some(output)` only when `rbcodes` runs cleanly and produces finite measurements.
+/// Enforces bounded concurrency (`MAX_CONCURRENT_BRIDGE_PROCS`), secret scrubbing, and
+/// managed-env isolation.
 fn try_run_python_rbcodes_bridge(
     req: &RbcodesToolkitRequest,
     wave: &[f64],
     raw_flux: &[f64],
     raw_error: &[f64],
+    python_exe: &str,
+    isolate_managed_env: bool,
 ) -> Option<PythonRbcodesBridgeOutput> {
+    let _slot = BridgeConcurrencyGuard::acquire();
     let payload = serde_json::json!({
         "wave": wave,
         "flux": raw_flux,
@@ -1797,37 +2028,39 @@ fn try_run_python_rbcodes_bridge(
     let payload_bytes = serde_json::to_vec(&payload).ok()?;
 
     let bridge_script = r#"
-import json, math, sys
+import contextlib, json, math, sys
 import numpy as np
 from rbcodes.GUIs.rb_spec import rb_spec
 
 cfg = json.load(sys.stdin)
 
-spec = rb_spec.from_data(
-    np.asarray(cfg["wave"], dtype=float),
-    np.asarray(cfg["flux"], dtype=float),
-    np.asarray(cfg["error"], dtype=float),
-)
-spec.shift_spec(float(cfg["z_abs"]))
-spec.slice_spec(
-    float(cfg["rest_wavelength_a"]),
-    -float(cfg["slice_half_width_kms"]),
-    float(cfg["slice_half_width_kms"]),
-    use_vel=True,
-)
-spec.fit_continuum(
-    mask=[float(cfg["v_min_kms"]), float(cfg["v_max_kms"])],
-    order=int(cfg["poly_order"]),
-    use_weights=True,
-    legendre=bool(cfg["is_legendre"]),
-)
-spec.compute_EW(
-    float(cfg["rest_wavelength_a"]),
-    vmin=float(cfg["v_min_kms"]),
-    vmax=float(cfg["v_max_kms"]),
-    f0=float(cfg["f_osc"]),
-    SNR=True,
-)
+# rbcodes prints progress to stdout; keep stdout for the JSON result only.
+with contextlib.redirect_stdout(sys.stderr):
+  spec = rb_spec.from_data(
+      np.asarray(cfg["wave"], dtype=float),
+      np.asarray(cfg["flux"], dtype=float),
+      np.asarray(cfg["error"], dtype=float),
+  )
+  spec.shift_spec(float(cfg["z_abs"]))
+  spec.slice_spec(
+      float(cfg["rest_wavelength_a"]),
+      -float(cfg["slice_half_width_kms"]),
+      float(cfg["slice_half_width_kms"]),
+      use_vel=True,
+  )
+  # rb_spec.fit_continuum takes the Legendre order as `Legendre=` (rbcodes 3.x); it has no
+  # non-interactive Chebyshev fit, so the bridge is only called for the Legendre basis.
+  spec.fit_continuum(
+      mask=[float(cfg["v_min_kms"]), float(cfg["v_max_kms"])],
+      Legendre=int(cfg["poly_order"]),
+      use_weights=True,
+  )
+  spec.compute_EW(
+      float(cfg["rest_wavelength_a"]),
+      vmin=float(cfg["v_min_kms"]),
+      vmax=float(cfg["v_max_kms"]),
+      SNR=True,
+  )
 def opt_finite(val):
     try:
         f = float(val)
@@ -1842,12 +2075,18 @@ out = {
     "log_n_aodm_err": float(spec.logN_e),
     "v_centroid_kms": opt_finite(getattr(spec, "vel_centroid", None)),
     "v_90_kms": opt_finite(getattr(spec, "v90", None)),
+    "v_05_kms": opt_finite(getattr(spec, "v05", None)),
+    "v_50_kms": opt_finite(getattr(spec, "v50", None)),
+    "v_95_kms": opt_finite(getattr(spec, "v95", None)),
+    "fval": opt_finite(getattr(spec, "fval", None)),
+    "trans_wave": opt_finite(getattr(spec, "trans_wave", None)),
 }
 print(json.dumps(out))
 "#;
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_exe);
     cmd.args(["-c", bridge_script]);
+    prepare_rbcodes_subprocess(&mut cmd, isolate_managed_env);
 
     let probed = crate::subprocess_probe::run_bounded_command_with_stdin_timeout(
         &mut cmd,
@@ -1878,6 +2117,16 @@ print(json.dumps(out))
 /// computes rest-frame equivalent width `W_r`, AODM column density `log10 N`, centroid velocity,
 /// and `v_90` kinematics, and exports canonical `run_rbcodes.py` + BibTeX.
 pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkitResult, String> {
+    run_rbcodes_toolkit_with_python(req, None, false)
+}
+
+/// Run the Dual-Engine rbcodes CGM spectroscopy toolkit using an explicit Python executable
+/// (e.g. HaloSight's managed `cgm` uv environment) when `req.prefer_python_bridge` is enabled.
+pub fn run_rbcodes_toolkit_with_python(
+    req: &RbcodesToolkitRequest,
+    python_exe: Option<&str>,
+    isolate_managed_env: bool,
+) -> Result<RbcodesToolkitResult, String> {
     validate_request(req)?;
 
     let (wave, raw_flux, raw_error) = if let Some(custom) = &req.custom_spectrum {
@@ -1945,29 +2194,81 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
     );
 
     let mut engine_used = "native_rust_rbcodes".to_string();
-    if req.prefer_python_bridge && detect_local_rbcodes_bridge().rbcodes_installed {
-        if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error) {
-            measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
-            measurements.ew_rest_err_a =
-                sanitize_finite(py_out.ew_rest_err_a.abs(), measurements.ew_rest_err_a);
-            measurements.ew_rest_ma = measurements.ew_rest_a * 1_000.0;
-            measurements.ew_rest_err_ma = measurements.ew_rest_err_a * 1_000.0;
-            measurements.ew_rest_3sigma_ma = 3.0 * measurements.ew_rest_err_ma;
-            measurements.ew_snr = if measurements.ew_rest_err_a > 1e-12 {
-                measurements.ew_rest_a / measurements.ew_rest_err_a
-            } else {
-                0.0
-            };
-            measurements.log_n_aodm = sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
-            measurements.log_n_aodm_err =
-                sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
-            if let Some(vc) = py_out.v_centroid_kms {
-                measurements.v_centroid_kms = sanitize_finite(vc, measurements.v_centroid_kms);
+    if req.prefer_python_bridge && req.continuum_basis == ContinuumBasis::Legendre {
+        let resolved_py = python_exe
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(resolve_default_python_executable);
+        if detect_local_rbcodes_bridge_with_python(Some(&resolved_py), isolate_managed_env)
+            .rbcodes_installed
+        {
+            if let Some(py_out) = try_run_python_rbcodes_bridge(
+                req,
+                &wave,
+                &raw_flux,
+                &raw_error,
+                &resolved_py,
+                isolate_managed_env,
+            )
+            .filter(|o| rbcodes_line_matches(o.trans_wave, req.rest_wavelength_a, &velocity_kms))
+            {
+                measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
+                measurements.ew_rest_err_a =
+                    sanitize_finite(py_out.ew_rest_err_a.abs(), measurements.ew_rest_err_a);
+                measurements.ew_rest_ma = measurements.ew_rest_a * 1_000.0;
+                measurements.ew_rest_err_ma = measurements.ew_rest_err_a * 1_000.0;
+                measurements.ew_rest_3sigma_ma = 3.0 * measurements.ew_rest_err_ma;
+                measurements.ew_snr = if measurements.ew_rest_err_a > 1e-12 {
+                    measurements.ew_rest_a / measurements.ew_rest_err_a
+                } else {
+                    0.0
+                };
+                // rb_spec.compute_EW uses the f-value of the nearest line in its own list, so its
+                // column density only matches the request when that f-value equals req.f_osc.
+                // Synchronize linear col_density_aodm_cm2 and its uncertainty with log_n_aodm.
+                if rbcodes_log_n_usable(py_out.fval, req.f_osc, py_out.log_n_aodm) {
+                    measurements.log_n_aodm =
+                        sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
+                    measurements.log_n_aodm_err =
+                        sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+                    let col_n = 10.0_f64.powf(measurements.log_n_aodm);
+                    measurements.col_density_aodm_cm2 =
+                        sanitize_finite(col_n, measurements.col_density_aodm_cm2);
+                    measurements.col_density_aodm_err_cm2 = sanitize_finite(
+                        col_n * std::f64::consts::LN_10 * measurements.log_n_aodm_err,
+                        measurements.col_density_aodm_err_cm2,
+                    );
+                }
+                if let Some(vc) = py_out.v_centroid_kms {
+                    measurements.v_centroid_kms =
+                        sanitize_finite(vc, measurements.v_centroid_kms);
+                }
+                if let Some(v50) = py_out.v_50_kms {
+                    measurements.v_50_kms = sanitize_finite(v50, measurements.v_50_kms);
+                }
+                if let (Some(v05), Some(v95)) = (py_out.v_05_kms, py_out.v_95_kms) {
+                    measurements.v_05_kms = sanitize_finite(v05, measurements.v_05_kms);
+                    measurements.v_95_kms = sanitize_finite(v95, measurements.v_95_kms);
+                    measurements.v_90_kms =
+                        (measurements.v_95_kms - measurements.v_05_kms).max(0.0);
+                } else if let Some(v90) = py_out.v_90_kms {
+                    let v90_clean = sanitize_finite(v90.max(0.0), measurements.v_90_kms);
+                    let mid = 0.5 * (measurements.v_05_kms + measurements.v_95_kms);
+                    measurements.v_90_kms = v90_clean;
+                    measurements.v_05_kms = mid - 0.5 * v90_clean;
+                    measurements.v_95_kms = mid + 0.5 * v90_clean;
+                }
+                measurements.v_asymmetry = if measurements.v_90_kms > 1e-6 {
+                    ((measurements.v_95_kms + measurements.v_05_kms
+                        - 2.0 * measurements.v_50_kms)
+                        / measurements.v_90_kms)
+                        .clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                engine_used = "python_rbcodes_bridge".to_string();
             }
-            if let Some(v90) = py_out.v_90_kms {
-                measurements.v_90_kms = sanitize_finite(v90.max(0.0), measurements.v_90_kms);
-            }
-            engine_used = "python_rbcodes_bridge".to_string();
         }
     }
 
@@ -2003,6 +2304,28 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rbcodes_bridge_gates_line_match_and_log_n() {
+        let grid = |step_a: f64| -> Vec<f64> {
+            (0..801)
+                .map(|i| C_KMS * (step_a * (i as f64 - 400.0)) / 1548.204)
+                .collect()
+        };
+        // rbcodes' C IV 1548.195 vs the requested 1548.204 is 1.7 km/s.
+        assert!(rbcodes_line_matches(Some(1548.195), 1548.204, &grid(0.01)));
+        assert!(!rbcodes_line_matches(
+            Some(1548.195),
+            1548.204,
+            &grid(0.002)
+        ));
+        assert!(!rbcodes_line_matches(None, 1548.204, &grid(0.01)));
+        assert!(!rbcodes_line_matches(Some(1548.204), 1548.204, &[0.0]));
+        assert!(rbcodes_log_n_usable(Some(0.1908), 0.1908, 13.6));
+        assert!(!rbcodes_log_n_usable(Some(0.1908), 0.1899, 13.6));
+        assert!(!rbcodes_log_n_usable(Some(0.1908), 0.1908, 0.0));
+        assert!(!rbcodes_log_n_usable(None, 0.1908, 13.6));
+    }
 
     #[test]
     fn default_cos_ovi_preset_recovers_aodm_and_kinematics() {
@@ -2312,8 +2635,47 @@ mod tests {
         let req = RbcodesToolkitRequest::default();
         let script = generate_run_rbcodes_py(&req);
         assert!(!script.is_empty());
-        assert!(script.contains("rbcodes"));
-        assert!(script.contains("import"));
+        assert!(script.contains("from rbcodes.GUIs.rb_spec import rb_spec"));
+        assert!(script.contains(&format!("Legendre={}", req.poly_order)));
+        assert!(
+            !script.contains("order="),
+            "run_rbcodes.py must not emit legacy order= kwarg"
+        );
+        assert!(
+            !script.contains("legendre="),
+            "run_rbcodes.py must not emit lowercase legendre= kwarg"
+        );
+        assert!(
+            !script.contains("f0="),
+            "run_rbcodes.py must not emit invalid f0= kwarg to compute_EW"
+        );
+
+        let cheb_req = RbcodesToolkitRequest {
+            continuum_basis: ContinuumBasis::Chebyshev,
+            ..Default::default()
+        };
+        let cheb_script = generate_run_rbcodes_py(&cheb_req);
+        assert!(cheb_script.contains("Chebyshev"));
+        assert!(cheb_script.contains("Legendre="));
+
+        // Verify valid Python syntax via py_compile if python3 is available
+        let tmp_py = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-syntax-{}.py",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp_py, &script).is_ok() {
+            if let Ok(out) = Command::new("python3")
+                .args(["-m", "py_compile", tmp_py.to_str().unwrap_or("")])
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "run_rbcodes.py failed py_compile: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let _ = std::fs::remove_file(&tmp_py);
+        }
     }
 
     #[test]
@@ -2371,5 +2733,385 @@ mod tests {
             ((ratio - scale) / scale).abs() < 1.0e-6,
             "continuum_flux must scale by 1e-15, got ratio {ratio:.3e}"
         );
+    }
+
+    #[test]
+    fn perf_b55_lsf_conv_and_aodm_single_pass_golden_parity() {
+        // 1. Verify split-interior branchless LSF convolution matches naive clamped-edge reference
+        let flux: Vec<f64> = (0..180)
+            .map(|i| {
+                let x = (i as f64 - 90.0) / 15.0;
+                1.0 - 0.7 * (-0.5 * x * x).exp() + 0.05 * (i as f64 * 0.21).sin()
+            })
+            .collect();
+        let dv_kms = 2.5;
+        let fwhm_kms = 16.0;
+        let out_opt = convolve_lsf_gaussian(&flux, dv_kms, fwhm_kms);
+
+        let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms;
+        let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
+        let mut kernel: Vec<f64> = (-half_w..=half_w)
+            .map(|k| (-0.5 * (k as f64 / sigma_pix).powi(2)).exp())
+            .collect();
+        let ksum: f64 = kernel.iter().sum();
+        for w in &mut kernel {
+            *w /= ksum;
+        }
+        for (i, &got) in out_opt.iter().enumerate() {
+            let mut expected = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let idx = (i as isize + j as isize - half_w).clamp(0, (flux.len() - 1) as isize) as usize;
+                expected += flux[idx] * kw;
+            }
+            let rel = (got - expected).abs() / expected.abs().max(1.0);
+            assert!(rel <= 1.0e-12, "LSF convolution mismatch at {i}: rel={rel:.3e}");
+        }
+
+        // 2. Verify single-pass AODM + zero-alloc S/N matches reference EW and column density
+        let vel: Vec<f64> = (0..120).map(|i| -300.0 + (i as f64) * 5.0).collect();
+        let norm_flux: Vec<f64> = vel
+            .iter()
+            .map(|&v| 1.0 - 0.55 * (-0.5 * (v / 35.0).powi(2)).exp())
+            .collect();
+        let norm_err = vec![0.04; vel.len()];
+        let mask: Vec<bool> = vel.iter().map(|&v| v < -120.0 || v > 120.0).collect();
+        let (meas, tau_a, _) = measure_ew_aodm_kinematics(
+            &vel, &norm_flux, &norm_err, &mask, 1031.9261, 0.1325, -120.0, 120.0,
+        );
+        let aodm_pref = AODM_CONSTANT / (0.1325 * 1031.9261);
+        let mut ref_ew = 0.0;
+        let mut ref_col_n = 0.0;
+        for i in 0..vel.len() {
+            if vel[i] >= -120.0 && vel[i] <= 120.0 {
+                let dvi = 5.0;
+                ref_ew += (1.0 - norm_flux[i]) * (1031.9261 * (dvi / C_KMS));
+                let floor = norm_err[i].clamp(0.01, 0.5);
+                let f_eff = norm_flux[i].clamp(floor, 1.5);
+                ref_col_n += aodm_pref * (-f_eff.ln()) * dvi;
+            }
+        }
+        let rel_ew = (meas.ew_rest_a - ref_ew).abs() / ref_ew.abs().max(1.0e-12);
+        let rel_n = (meas.col_density_aodm_cm2 - ref_col_n).abs() / ref_col_n.abs().max(1.0);
+        assert!(rel_ew <= 1.0e-12, "EW parity mismatch: rel={rel_ew:.3e}");
+        assert!(rel_n <= 1.0e-12, "AODM col_n parity mismatch: rel={rel_n:.3e}");
+        assert_eq!(tau_a.len(), vel.len());
+    }
+
+    #[test]
+    fn perf_b53_rbcodes_symmetric_lsf_fused_aodm_and_zero_alloc_snr_parity() {
+        // 1. Symmetric Gaussian LSF convolution with interior fast-path matches naive clamped loop to <= 1e-13
+        let flux: Vec<f64> = (0..120)
+            .map(|i| 1.0 - 0.65 * (-0.5 * ((i as f64 - 55.0) / 6.0).powi(2)).exp())
+            .collect();
+        let dv_kms = 2.2;
+        let fwhm_kms = 16.5;
+        let got = convolve_lsf_gaussian(&flux, dv_kms, fwhm_kms);
+
+        let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms;
+        let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
+        let mut kernel = Vec::new();
+        let mut ksum = 0.0;
+        for k in -half_w..=half_w {
+            let x = k as f64 / sigma_pix;
+            let w = (-0.5 * x * x).exp();
+            kernel.push(w);
+            ksum += w;
+        }
+        for w in &mut kernel {
+            *w /= ksum;
+        }
+        for (i, &g) in got.iter().enumerate() {
+            let mut ref_acc = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let idx = (i as isize + (j as isize - half_w)).clamp(0, (flux.len() - 1) as isize)
+                    as usize;
+                ref_acc += flux[idx] * kw;
+            }
+            assert!(
+                (g - ref_acc).abs() <= 1e-13 * ref_acc.abs().max(1.0),
+                "convolve_lsf_gaussian mismatch at i={i}: got={g}, ref={ref_acc}"
+            );
+        }
+
+        // 2. End-to-end synthetic spectrum + fused AODM/EW/SNR parity check
+        let req = RbcodesToolkitRequest::from_preset("cos_ovi_cgm");
+        let res = run_rbcodes_toolkit(&req).expect("rbcodes batch53 parity run");
+        assert!(res.measurements.ew_rest_ma.is_finite() && res.measurements.ew_rest_ma > 0.0);
+        assert!(res.measurements.log_n_aodm.is_finite());
+        assert!(res.measurements.measured_snr.is_finite() && res.measurements.measured_snr > 0.0);
+    }
+
+    #[test]
+    fn wave106a_rbcodes_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Symmetric stack-kernel + branchless-interior LSF convolution vs direct clamped reference
+        let flux: Vec<f64> = (0..256)
+            .map(|i| 1.0 - 0.7 * (-((i as f64 - 128.0) / 7.5).powi(2)).exp())
+            .collect();
+        let dv_kms = 2.5;
+        let fwhm_kms = 16.65;
+        let fast = convolve_lsf_gaussian(&flux, dv_kms, fwhm_kms);
+        let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms;
+        let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
+        let mut kernel = Vec::new();
+        let mut ksum = 0.0;
+        for k in -half_w..=half_w {
+            let x = k as f64 / sigma_pix;
+            let w = (-0.5 * x * x).exp();
+            kernel.push(w);
+            ksum += w;
+        }
+        for w in &mut kernel {
+            *w /= ksum;
+        }
+        for (i, &got) in fast.iter().enumerate() {
+            let mut acc = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let idx = (i as isize + j as isize - half_w).clamp(0, (flux.len() - 1) as isize) as usize;
+                acc += flux[idx] * kw;
+            }
+            assert!(rel(got, acc) <= 1.0e-12, "LSF convolution mismatch at i={i}: {got} vs {acc}");
+        }
+
+        // 2. Full preset runs: verify fused EW/AODM/S/N and binary-search v_90 parity
+        for preset_id in [
+            "cos_ovi_cgm",
+            "hires_mgii_outflow",
+            "uves_civ_highz",
+            "muse_mgii_downbarrel",
+            "jwst_hi_lya_highz",
+        ] {
+            let req = RbcodesToolkitRequest::from_preset(preset_id);
+            let res = run_rbcodes_toolkit(&req).expect("preset must succeed");
+            let mut ew_ref = 0.0;
+            let mut snr_sum = 0.0;
+            let mut snr_n = 0usize;
+            for i in 0..res.velocity_kms.len() {
+                if res.continuum_mask[i] && res.normalized_error[i] > 1e-9 {
+                    snr_sum += res.normalized_flux[i].abs() / res.normalized_error[i];
+                    snr_n += 1;
+                }
+                let v = res.velocity_kms[i];
+                if v >= req.v_min_kms && v <= req.v_max_kms {
+                    let dv_i = velocity_step_at(&res.velocity_kms, i);
+                    ew_ref += (1.0 - res.normalized_flux[i]) * req.rest_wavelength_a * (dv_i / C_KMS);
+                }
+            }
+            assert!(rel(res.measurements.ew_rest_a, ew_ref) <= 1.0e-12, "EW mismatch in {preset_id}");
+            let snr_ref = if snr_n > 0 { snr_sum / snr_n as f64 } else { 0.0 };
+            assert!(rel(res.measurements.measured_snr, snr_ref) <= 1.0e-12, "SNR mismatch in {preset_id}");
+            assert!(res.measurements.v_90_kms >= 0.0 && res.measurements.v_90_kms.is_finite());
+        }
+    }
+
+    #[test]
+    fn r14_symmetric_profile_percentiles_have_zero_half_pixel_bias() {
+        // Test both COS (dv = 2.5 km/s) and JWST (dv = 18.0 km/s) symmetric grids centered at v = 0.
+        for (label, dv, half_n) in [("cos", 2.5_f64, 80_i32), ("jwst", 18.0_f64, 15_i32)] {
+            let vel: Vec<f64> = (-half_n..=half_n).map(|k| (k as f64) * dv).collect();
+            let sigma = 20.0_f64;
+            let norm_flux: Vec<f64> = vel
+                .iter()
+                .map(|&v| (-1.2 * (-0.5 * (v / sigma).powi(2)).exp()).exp())
+                .collect();
+            let norm_err = vec![0.01; vel.len()];
+            let mask: Vec<bool> = vel.iter().map(|&v| v.abs() > 150.0).collect();
+
+            let (meas, _, _) = measure_ew_aodm_kinematics(
+                &vel, &norm_flux, &norm_err, &mask, 1215.6701, 0.4164, -150.0, 150.0,
+            );
+            assert!(
+                meas.v_50_kms.abs() < 1e-6,
+                "{label}: symmetric profile must have v_50 = 0, got {}",
+                meas.v_50_kms
+            );
+            assert!(
+                (meas.v_05_kms + meas.v_95_kms).abs() < 1e-6,
+                "{label}: symmetric profile must have v_05 + v_95 = 0, got v05={}, v95={}",
+                meas.v_05_kms,
+                meas.v_95_kms
+            );
+            assert!(
+                (meas.v_90_kms - (meas.v_95_kms - meas.v_05_kms)).abs() < 1e-9,
+                "{label}: v_90 must equal v_95 - v_05"
+            );
+        }
+    }
+
+    #[test]
+    fn r14_unknown_preset_id_rejected_and_custom_accepted() {
+        let bad_json = r#"{"preset_id": "cos_civ_1548"}"#;
+        let bad_req: RbcodesToolkitRequest = serde_json::from_str(bad_json).unwrap();
+        let err = run_rbcodes_toolkit(&bad_req).unwrap_err();
+        assert!(
+            err.contains("Unknown preset_id"),
+            "expected unknown preset error, got: {err}"
+        );
+
+        let custom_json = r#"{"preset_id": "custom"}"#;
+        let custom_req: RbcodesToolkitRequest = serde_json::from_str(custom_json).unwrap();
+        let res = run_rbcodes_toolkit(&custom_req).expect("custom preset_id must succeed");
+        assert_eq!(res.preset_id, "custom");
+    }
+
+    #[test]
+    fn r14_jwst_narrow_slice_lsf_preserves_4sigma_kernel() {
+        // At slice_half_width_kms = 100.0 with JWST (fwhm = 111.03 km/s), n_pix = 80,
+        // step_v = 200 / 79 = 2.5316 km/s, sigma_pix = 18.62, 4 * sigma_pix = 74.5 > 40.
+        let half_w = 100.0_f64;
+        let n_pix = 80usize;
+        let step_v = (2.0 * half_w) / (n_pix - 1) as f64;
+        let fwhm_kms = InstrumentPreset::Jwst.fwhm_kms();
+        let sigma_pix = (fwhm_kms / 2.354_820_045) / step_v;
+        assert!(4.0 * sigma_pix > 40.0, "test expects 4*sigma_pix > 40");
+
+        // Constant profile must remain exactly 1.0, and a delta-like spike must match the full 4-sigma kernel.
+        let mut spike = vec![0.0_f64; 201];
+        spike[100] = 1.0;
+        let conv = convolve_lsf_gaussian(&spike, step_v, fwhm_kms);
+        // At 60 pixels from center (~3.2 sigma), old hw=40 cap produced 0.0; new hw=128 preserves wing.
+        assert!(
+            conv[160] > 1.0e-5,
+            "LSF wing at 60 px (~3.2 sigma) must not be truncated to zero, got {}",
+            conv[160]
+        );
+        let total: f64 = conv.iter().sum();
+        assert!(
+            (total - 1.0).abs() < 1e-6,
+            "LSF kernel must be normalized to 1.0, got {total}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14_broken_rbcodes_import_rejected_by_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-broken-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pkg_dir = dir.join("site").join("rbcodes");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        // Package exists for find_spec("rbcodes") but raises ImportError when imported.
+        std::fs::write(
+            pkg_dir.join("__init__.py"),
+            "raise ImportError('broken native dependency')\n",
+        )
+        .unwrap();
+
+        let wrapper = dir.join("fake_python.sh");
+        let script = format!(
+            "#!/bin/sh\nPYTHONPATH=\"{}\" exec python3 \"$@\"\n",
+            dir.join("site").display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).unwrap();
+
+        let status = probe_local_rbcodes_uncached_for(wrapper.to_str().unwrap(), false);
+        assert!(
+            !status.rbcodes_installed,
+            "broken import rbcodes must not report rbcodes_installed=true"
+        );
+        assert!(!status.python_bridge_available);
+        assert!(status.rbcodes_version.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14_python_bridge_executes_and_synchronizes_col_density_and_v90() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-bridge-exec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let guis_dir = dir.join("site").join("rbcodes").join("GUIs");
+        std::fs::create_dir_all(&guis_dir).unwrap();
+        std::fs::write(
+            dir.join("site").join("numpy.py"),
+            "def asarray(x, dtype=None):\n    return [float(v) for v in x]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("site").join("rbcodes").join("__init__.py"),
+            "__version__ = '3.1.0-test'\n",
+        )
+        .unwrap();
+        std::fs::write(guis_dir.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            guis_dir.join("rb_spec.py"),
+            r#"
+class rb_spec:
+    def __init__(self, wave, flux, error):
+        self.wave = wave
+        self.flux = flux
+        self.error = error
+    @classmethod
+    def from_data(cls, wave, flux, error):
+        return cls(wave, flux, error)
+    def shift_spec(self, z):
+        self.z = z
+    def slice_spec(self, lam, vmin, vmax, use_vel=True):
+        self.trans_wave = float(lam)
+    def fit_continuum(self, mask=None, Legendre=1, use_weights=True):
+        self.legendre_order = Legendre
+    def compute_EW(self, lam, vmin=-150.0, vmax=150.0, SNR=True):
+        self.W = 0.215
+        self.W_e = 0.012
+        self.logN = 14.42
+        self.logN_e = 0.04
+        self.vel_centroid = -7.5
+        self.v90 = 132.0
+        self.fval = 0.13254
+        self.trans_wave = float(lam)
+"#,
+        )
+        .unwrap();
+
+        let wrapper = dir.join("fake_python.sh");
+        let script = format!(
+            "#!/bin/sh\nPYTHONPATH=\"{}\" exec python3 \"$@\"\n",
+            dir.join("site").display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).unwrap();
+
+        let mut req = RbcodesToolkitRequest::from_preset("cos_ovi_cgm");
+        req.prefer_python_bridge = true;
+        let res = run_rbcodes_toolkit_with_python(&req, Some(wrapper.to_str().unwrap()), false)
+            .expect("bridge run must succeed");
+
+        assert_eq!(res.engine_used, "python_rbcodes_bridge");
+        assert!((res.measurements.ew_rest_a - 0.215).abs() < 1e-9);
+        assert!((res.measurements.log_n_aodm - 14.42).abs() < 1e-9);
+        let expected_col_n = 10.0_f64.powf(14.42);
+        let rel_col = (res.measurements.col_density_aodm_cm2 - expected_col_n).abs() / expected_col_n;
+        assert!(
+            rel_col < 1e-9,
+            "col_density_aodm_cm2 must equal 10^log_n_aodm, rel={rel_col}"
+        );
+        assert!(
+            ((res.measurements.v_95_kms - res.measurements.v_05_kms) - res.measurements.v_90_kms)
+                .abs()
+                < 1e-9,
+            "v_95 - v_05 must equal v_90 under python_rbcodes_bridge"
+        );
+        assert!((res.measurements.v_90_kms - 132.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

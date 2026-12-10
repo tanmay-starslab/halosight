@@ -6,11 +6,11 @@
 //! poor multi-component Voigt fits) with explicit `Option<f64>` fields and human-readable reasons.
 
 use crate::ionization::{
-    IonId, CLOUDY_ION_PROVENANCE, NH_MAX, NH_MIN, REDSHIFT_GRID, T_MAX, T_MIN, Z_MAX, Z_MIN,
+    IonId, IonizationModel, NH_MAX, NH_MIN, REDSHIFT_GRID, T_MAX, T_MIN, Z_MAX, Z_MIN,
 };
 use crate::kinematics::SpectrumKinematics;
 use crate::raycast::RayCellSample;
-use crate::snapshot::{GasSnapshot, EEOS_NH_THRESHOLD_CM3, EEOS_TCOLD_K};
+use crate::snapshot::{GasSnapshot, SfGasModel};
 use crate::voigt::IonSpectrum;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -18,18 +18,359 @@ use std::time::Instant;
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
 
-/// Typed scientific provenance capsule attached to `/api/ray/cast` and `/api/spectrum` responses.
+/// Per-axis path-weighted fractions of evaluated gas cells whose `(z, n_H, T, Z)` lay outside
+/// the CLOUDY ionization LUT bounds and were clamped to the table edge (no extrapolation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LutOutOfRange {
+    /// True when any evaluated UV-background redshift lay outside `REDSHIFT_GRID`.
+    #[serde(default)]
+    pub z_clamped: bool,
+    /// Path-weighted fraction of cells clamped on redshift (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_z: f32,
+    /// Path-weighted fraction of cells with `n_H < 10^NH_MIN` or non-finite/non-positive (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_nh_low: f32,
+    /// Path-weighted fraction of cells with `n_H > 10^NH_MAX` (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_nh_high: f32,
+    /// Path-weighted fraction of cells with `T < 10^T_MIN` or non-finite/non-positive (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_t_low: f32,
+    /// Path-weighted fraction of cells with `T > 10^T_MAX` (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_t_high: f32,
+    /// Path-weighted fraction of cells with `Z < 10^Z_MIN` or non-finite/non-positive (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_z_met_low: f32,
+    /// Path-weighted fraction of cells with `Z > 10^Z_MAX` (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_z_met_high: f32,
+    /// Path-weighted fraction of cells clamped on at least one axis (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_any: f32,
+}
+
+impl LutOutOfRange {
+    /// Returns `true` if any axis had non-zero clamping or `z_clamped` is set.
+    #[inline]
+    pub fn any_clamped(&self) -> bool {
+        self.z_clamped || self.frac_path_any > 0.0
+    }
+}
+
+/// Reusable, Rayon-mergeable accumulator for per-axis path-weighted CLOUDY LUT clamping.
+///
+/// Hoists linear LUT bounds once so inner per-cell loops perform pure floating-point comparisons
+/// with zero `log10()` calls. Falls back to uniform cell weights if all pushed weights are zero.
+#[derive(Debug, Clone, Copy)]
+pub struct LutOutOfRangeAcc {
+    z_min: f64,
+    z_max: f64,
+    nh_lin_min: f64,
+    nh_lin_max: f64,
+    t_lin_min: f64,
+    t_lin_max: f64,
+    z_lin_min: f64,
+    z_lin_max: f64,
+    z_clamped: bool,
+    w_total: f64,
+    w_z: f64,
+    w_nh_low: f64,
+    w_nh_high: f64,
+    w_t_low: f64,
+    w_t_high: f64,
+    w_z_met_low: f64,
+    w_z_met_high: f64,
+    w_any: f64,
+    n_cells: usize,
+    c_z: usize,
+    c_nh_low: usize,
+    c_nh_high: usize,
+    c_t_low: usize,
+    c_t_high: usize,
+    c_z_met_low: usize,
+    c_z_met_high: usize,
+    c_any: usize,
+}
+
+impl Default for LutOutOfRangeAcc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LutOutOfRangeAcc {
+    pub fn new() -> Self {
+        Self {
+            z_min: REDSHIFT_GRID[0],
+            z_max: REDSHIFT_GRID[REDSHIFT_GRID.len() - 1],
+            nh_lin_min: 10.0_f64.powf(NH_MIN),
+            nh_lin_max: 10.0_f64.powf(NH_MAX),
+            t_lin_min: 10.0_f64.powf(T_MIN),
+            t_lin_max: 10.0_f64.powf(T_MAX),
+            z_lin_min: 10.0_f64.powf(Z_MIN),
+            z_lin_max: 10.0_f64.powf(Z_MAX),
+            z_clamped: false,
+            w_total: 0.0,
+            w_z: 0.0,
+            w_nh_low: 0.0,
+            w_nh_high: 0.0,
+            w_t_low: 0.0,
+            w_t_high: 0.0,
+            w_z_met_low: 0.0,
+            w_z_met_high: 0.0,
+            w_any: 0.0,
+            n_cells: 0,
+            c_z: 0,
+            c_nh_low: 0,
+            c_nh_high: 0,
+            c_t_low: 0,
+            c_t_high: 0,
+            c_z_met_low: 0,
+            c_z_met_high: 0,
+            c_any: 0,
+        }
+    }
+
+    /// Returns `true` if `z` lies outside `REDSHIFT_GRID`.
+    #[inline]
+    pub fn is_z_outside(&self, z: f64) -> bool {
+        !z.is_finite() || z < self.z_min - 1e-6 || z > self.z_max + 1e-6
+    }
+
+    /// Record one cell with path weight `weight` (e.g. `dl_kpc` for rays, `hsml_kpc` for maps).
+    /// Returns `true` if the cell was clamped on any axis.
+    #[inline]
+    pub fn push(&mut self, weight: f64, z: f64, nh: f64, temp: f64, z_met: f64) -> bool {
+        let w = if weight.is_finite() && weight > 0.0 {
+            weight
+        } else {
+            0.0
+        };
+        self.n_cells += 1;
+        self.w_total += w;
+
+        let z_c = self.is_z_outside(z);
+        let nh_low = !nh.is_finite() || nh <= 0.0 || nh < self.nh_lin_min;
+        let nh_high = nh.is_finite() && nh > self.nh_lin_max;
+        let t_low = !temp.is_finite() || temp <= 0.0 || temp < self.t_lin_min;
+        let t_high = temp.is_finite() && temp > self.t_lin_max;
+        let z_met_low = !z_met.is_finite() || z_met <= 0.0 || z_met < self.z_lin_min;
+        let z_met_high = z_met.is_finite() && z_met > self.z_lin_max;
+
+        let any = z_c || nh_low || nh_high || t_low || t_high || z_met_low || z_met_high;
+
+        if z_c {
+            self.z_clamped = true;
+            self.w_z += w;
+            self.c_z += 1;
+        }
+        if nh_low {
+            self.w_nh_low += w;
+            self.c_nh_low += 1;
+        }
+        if nh_high {
+            self.w_nh_high += w;
+            self.c_nh_high += 1;
+        }
+        if t_low {
+            self.w_t_low += w;
+            self.c_t_low += 1;
+        }
+        if t_high {
+            self.w_t_high += w;
+            self.c_t_high += 1;
+        }
+        if z_met_low {
+            self.w_z_met_low += w;
+            self.c_z_met_low += 1;
+        }
+        if z_met_high {
+            self.w_z_met_high += w;
+            self.c_z_met_high += 1;
+        }
+        if any {
+            self.w_any += w;
+            self.c_any += 1;
+        }
+        any
+    }
+
+    /// Merge another accumulator (e.g. from a parallel Rayon worker or another survey ray).
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.z_clamped |= other.z_clamped;
+        self.w_total += other.w_total;
+        self.w_z += other.w_z;
+        self.w_nh_low += other.w_nh_low;
+        self.w_nh_high += other.w_nh_high;
+        self.w_t_low += other.w_t_low;
+        self.w_t_high += other.w_t_high;
+        self.w_z_met_low += other.w_z_met_low;
+        self.w_z_met_high += other.w_z_met_high;
+        self.w_any += other.w_any;
+        self.n_cells += other.n_cells;
+        self.c_z += other.c_z;
+        self.c_nh_low += other.c_nh_low;
+        self.c_nh_high += other.c_nh_high;
+        self.c_t_low += other.c_t_low;
+        self.c_t_high += other.c_t_high;
+        self.c_z_met_low += other.c_z_met_low;
+        self.c_z_met_high += other.c_z_met_high;
+        self.c_any += other.c_any;
+    }
+
+    /// Cell-count clamped fraction (`0.0..=1.0`), matching legacy `lut_clamped_fraction`.
+    #[inline]
+    pub fn cell_clamped_fraction(&self, fallback_z_clamped: bool) -> f32 {
+        if self.n_cells > 0 {
+            (self.c_any as f32) / (self.n_cells as f32)
+        } else if fallback_z_clamped {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Finalize into path-weighted per-axis fractions.
+    pub fn finish(&self, fallback_z_clamped: bool) -> LutOutOfRange {
+        if self.n_cells == 0 {
+            return LutOutOfRange {
+                z_clamped: fallback_z_clamped,
+                frac_path_z: if fallback_z_clamped { 1.0 } else { 0.0 },
+                frac_path_any: if fallback_z_clamped { 1.0 } else { 0.0 },
+                ..LutOutOfRange::default()
+            };
+        }
+        let ratio = |w: f64, c: usize| -> f32 {
+            let v = if self.w_total > 0.0 {
+                (w / self.w_total) as f32
+            } else {
+                (c as f32) / (self.n_cells as f32)
+            };
+            v.clamp(0.0, 1.0)
+        };
+        LutOutOfRange {
+            z_clamped: self.z_clamped,
+            frac_path_z: ratio(self.w_z, self.c_z),
+            frac_path_nh_low: ratio(self.w_nh_low, self.c_nh_low),
+            frac_path_nh_high: ratio(self.w_nh_high, self.c_nh_high),
+            frac_path_t_low: ratio(self.w_t_low, self.c_t_low),
+            frac_path_t_high: ratio(self.w_t_high, self.c_t_high),
+            frac_path_z_met_low: ratio(self.w_z_met_low, self.c_z_met_low),
+            frac_path_z_met_high: ratio(self.w_z_met_high, self.c_z_met_high),
+            frac_path_any: ratio(self.w_any, self.c_any),
+        }
+    }
+}
+
+/// Compute path-weighted per-axis CLOUDY LUT clamping for a slice of ray cell samples
+/// (used by single rays, compound rays, and Trident LightRay imports).
+pub fn compute_ray_lut_out_of_range(
+    samples: &[RayCellSample],
+    sample_redshifts: Option<&[f64]>,
+    redshift: f64,
+) -> LutOutOfRange {
+    let mut acc = LutOutOfRangeAcc::new();
+    let fallback_z = acc.is_z_outside(redshift);
+    for (i, cell) in samples.iter().enumerate() {
+        let z_i = sample_redshifts
+            .and_then(|zs| zs.get(i).copied())
+            .unwrap_or(redshift);
+        acc.push(cell.dl_kpc, z_i, cell.nh_cm3, cell.temp_k, cell.z_zsun);
+    }
+    acc.finish(fallback_z)
+}
+
+/// Build a [`AnomalyFlag`] of kind [`AnomalyKind::LutBoundaryClamped`] from a [`LutOutOfRange`]
+/// summary (and optional cell-count fraction) when clamping exceeds the 5% threshold or `z` is
+/// clamped.
+pub fn lut_boundary_anomaly(
+    lut: &LutOutOfRange,
+    cell_clamped_fraction: f32,
+    model: IonizationModel,
+) -> Option<AnomalyFlag> {
+    let eff_frac = lut.frac_path_any.max(cell_clamped_fraction);
+    if eff_frac <= 0.05 && !lut.z_clamped {
+        return None;
+    }
+    let z_min = REDSHIFT_GRID[0];
+    let z_max = REDSHIFT_GRID[REDSHIFT_GRID.len() - 1];
+    let pct = (eff_frac as f64) * 100.0;
+    let model_label = model.label();
+    Some(AnomalyFlag {
+        kind: AnomalyKind::LutBoundaryClamped,
+        severity: if eff_frac > 0.25 || lut.z_clamped {
+            AnomalySeverity::Warning
+        } else {
+            AnomalySeverity::Info
+        },
+        ion: None,
+        metric_value: Some(pct),
+        summary: if lut.z_clamped {
+            format!(
+                "{pct:.0}% of sightline path clamped at {model_label} LUT boundary; UV background redshift outside z = {z_min} to {z_max} held at the table edge"
+            )
+        } else {
+            format!("{pct:.0}% of sightline path clamped at {model_label} LUT boundary")
+        },
+    })
+}
+
+/// Build an [`AnomalyFlag`] of kind [`AnomalyKind::NonFiniteIonDensity`] when SPICE
+/// absorber extraction skips one or more cells with non-finite (`NaN`/`Inf`) ion density,
+/// path length, or column product.
+pub fn spice_non_finite_anomaly(
+    non_finite_cells_skipped: usize,
+    policy: crate::absorbers::NonFiniteCellPolicy,
+) -> Option<AnomalyFlag> {
+    if non_finite_cells_skipped == 0 {
+        return None;
+    }
+    let handling = match policy {
+        crate::absorbers::NonFiniteCellPolicy::Bridge => {
+            "masked with zero column and bridged across clouds (affected absorber columns are lower bounds)"
+        }
+        crate::absorbers::NonFiniteCellPolicy::Split => {
+            "masked with zero column and left unbridged (clouds adjacent to bad cells are split)"
+        }
+    };
+    Some(AnomalyFlag {
+        kind: AnomalyKind::NonFiniteIonDensity,
+        severity: AnomalySeverity::Warning,
+        ion: None,
+        metric_value: Some(non_finite_cells_skipped as f64),
+        summary: format!(
+            "SPICE skipped {non_finite_cells_skipped} cell-ion sample(s) with non-finite (NaN/Inf) ion density or path length; {handling}"
+        ),
+    })
+}
+
+/// Typed scientific provenance capsule attached to `/api/ray/cast`, `/api/spectrum`, and
+/// `/api/raycast/compound` responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvenanceCapsule {
     pub cloudy_table: String,
     /// `"parttype4"` when true stellar particles are present; `"gas-proxy"` otherwise.
     pub stars_source: String,
-    /// True if Springel & Hernquist (2003) eEOS cold-phase reconstruction was applied to the snapshot.
+    /// True if sub-grid eEOS / pressurized-ISM cold-phase reconstruction was applied to the snapshot.
     pub eeos_applied: bool,
+    /// Sub-grid star-forming / pressurized-ISM equation-of-state model for this snapshot format
+    /// (`"none"`, `"sh03_eeos"`, `"eagle_polytrope"`, or `"simba_pressurized_ism"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sf_gas_model: Option<String>,
     /// Fraction of intersected sightline cells subject to eEOS cold-phase reconstruction (`0.0..=1.0`).
     pub eeos_sightline_fraction: f32,
     /// Fraction of intersected sightline cells whose `(z, nH, Z, T)` fell outside CLOUDY c17.03 LUT bounds.
     pub lut_clamped_fraction: f32,
+    /// True when the UV-background redshift of any cell lay outside the table's `REDSHIFT_GRID`
+    /// and was clamped to its edge (no extrapolation).
+    #[serde(default)]
+    pub lut_z_clamped: bool,
+    /// Path-weighted per-axis CLOUDY LUT out-of-range breakdown (`z`, `n_H` low/high, `T` low/high, `Z` low/high).
+    #[serde(default)]
+    pub lut_out_of_range: LutOutOfRange,
     /// Median `log10(n_H / cm^-3)` along the sightline (`None` if no valid gas cells intersected).
     pub median_log_nh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,6 +398,7 @@ pub enum AnomalyKind {
     HighVelocityCloud,
     VoigtPoorFit,
     LutBoundaryClamped,
+    NonFiniteIonDensity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -127,16 +469,18 @@ fn is_high_ion(ion: IonId) -> bool {
     )
 }
 
-/// Returns `true` if a ray sample belongs to the Springel & Hernquist (2003) eEOS cold-phase
-/// regime, mirroring [`GasSnapshot::apply_eeos_cold_phase`]:
-/// - Grid/AMR formats (`Ramses`, `Enzo`, `AthenaPP`) never use the SPH/AREPO eEOS.
+/// Returns `true` if a ray sample belongs to the snapshot's sub-grid eEOS / pressurized-ISM
+/// cold-phase regime, mirroring [`GasSnapshot::apply_eeos_cold_phase`]:
+/// - Formats with [`SfGasModel::None`] (grid/AMR, FIRE-2, FITS, yt-generic) never clamp.
 /// - When per-cell SFR is present (`snapshot.has_sfr()`), only star-forming cells
-///   (`sfr > 0` and `n_H >= EEOS_SF_NH_FLOOR_CM3`) count as eEOS cells, preventing dense
+///   (`sfr > 0` and `n_H >= model.sf_nh_floor_cm3(Z)`) count as eEOS/ISM cells, preventing dense
 ///   non-star-forming clouds from being overcounted.
-/// - Without per-cell SFR, cells above `EEOS_NH_THRESHOLD_CM3` (or clamped to `T_cold` with
-///   `n_H >= 0.05 cm^-3` when `eeos_applied`) count as eEOS cells.
+/// - Without per-cell SFR, uses [`SfGasModel::is_nosfr_cold_phase`] (`n_H >= 0.10 cm^-3` for
+///   SH03/EAGLE; `n_H >= 0.13 cm^-3` and within `0.5 dex` of SIMBA's `gamma_eos = 4/3` floor
+///   for SIMBA).
 pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: bool) -> bool {
-    if !snapshot.meta.format.uses_eeos() {
+    let model = snapshot.sf_gas_model();
+    if !model.applies_cold_phase() {
         return false;
     }
     let nh = cell.nh_cm3;
@@ -149,18 +493,15 @@ pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: 
             .get(cell.cell_index)
             .copied()
             .unwrap_or(0.0);
-        let nh_floor = snapshot.meta.format.eeos_sf_nh_floor_cm3(cell.z_zsun);
+        let nh_floor = model.sf_nh_floor_cm3(cell.z_zsun);
         sfr > 0.0 && nh >= nh_floor
     } else {
-        nh >= (EEOS_NH_THRESHOLD_CM3 as f64)
-            || (eeos_applied
-                && cell.temp_k.is_finite()
-                && cell.temp_k <= (EEOS_TCOLD_K as f64) + 5.0
-                && nh >= 0.05)
+        model.is_nosfr_cold_phase(nh, cell.temp_k, eeos_applied)
     }
 }
 
-/// Evaluate provenance capsule and all 6 automated sightline anomaly detectors in `< 0.1 ms`.
+/// Evaluate provenance capsule and all 6 automated sightline anomaly detectors in `< 0.1 ms`
+/// using the default CLOUDY c17.03 / FG11 ionization model.
 pub fn flag_sightline_anomalies(
     snapshot: &GasSnapshot,
     samples: &[RayCellSample],
@@ -168,48 +509,122 @@ pub fn flag_sightline_anomalies(
     kinematics: Option<&[&SpectrumKinematics]>,
     redshift_override: Option<f64>,
 ) -> SightlineDiagnostics {
+    flag_sightline_anomalies_with_model(
+        snapshot,
+        samples,
+        spectra,
+        kinematics,
+        redshift_override,
+        IonizationModel::Cloudy17Fg11,
+    )
+}
+
+/// Evaluate provenance capsule and all 6 automated sightline anomaly detectors in `< 0.1 ms`,
+/// recording provenance and LUT-boundary warnings for the specified `model`.
+pub fn flag_sightline_anomalies_with_model(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    redshift_override: Option<f64>,
+    model: IonizationModel,
+) -> SightlineDiagnostics {
+    flag_anomalies_impl(
+        snapshot,
+        samples,
+        None,
+        spectra,
+        kinematics,
+        redshift_override,
+        model,
+    )
+}
+
+/// [`flag_sightline_anomalies`] for a compound light-ray whose ions were evaluated at each
+/// sample's own `z(s)` (`sample_redshifts`, 1:1 with `samples`); `z_start` labels the capsule.
+pub fn flag_compound_ray_anomalies(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    sample_redshifts: &[f64],
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    z_start: f64,
+) -> SightlineDiagnostics {
+    flag_compound_ray_anomalies_with_model(
+        snapshot,
+        samples,
+        sample_redshifts,
+        spectra,
+        kinematics,
+        z_start,
+        IonizationModel::Cloudy17Fg11,
+    )
+}
+
+/// [`flag_compound_ray_anomalies`] with an explicit [`IonizationModel`] for provenance and
+/// LUT-boundary diagnostic messages.
+pub fn flag_compound_ray_anomalies_with_model(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    sample_redshifts: &[f64],
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    z_start: f64,
+    model: IonizationModel,
+) -> SightlineDiagnostics {
+    flag_anomalies_impl(
+        snapshot,
+        samples,
+        Some(sample_redshifts),
+        spectra,
+        kinematics,
+        Some(z_start),
+        model,
+    )
+}
+
+fn flag_anomalies_impl(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    sample_redshifts: Option<&[f64]>,
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    redshift_override: Option<f64>,
+    model: IonizationModel,
+) -> SightlineDiagnostics {
     let t0 = Instant::now();
     let z_eval = redshift_override.unwrap_or(snapshot.meta.redshift);
-    let z_min = REDSHIFT_GRID[0];
-    let z_max = REDSHIFT_GRID[REDSHIFT_GRID.len() - 1];
-    let z_clamped = z_eval < z_min - 1e-6 || z_eval > z_max + 1e-6;
+    let mut lut_acc = LutOutOfRangeAcc::new();
+    let z_clamped = lut_acc.is_z_outside(z_eval);
 
     let stars_source = if snapshot.stars.as_ref().is_some_and(|s| !s.is_empty()) {
         "parttype4".to_string()
     } else {
         "gas-proxy".to_string()
     };
-    let format_uses_eeos = snapshot.meta.format.uses_eeos();
+    let sf_model = snapshot.sf_gas_model();
+    let format_uses_eeos = sf_model.applies_cold_phase();
     let eeos_applied = format_uses_eeos && snapshot.meta.eeos_reconstructed_cells > 0;
     let has_sfr = snapshot.has_sfr();
     let sfr_slice = snapshot.sfr_msun_yr.as_slice();
-    let sim_format = snapshot.meta.format;
-    let eeos_nh_thresh = EEOS_NH_THRESHOLD_CM3 as f64;
-    let eeos_tcold_thresh = (EEOS_TCOLD_K as f64) + 5.0;
-
-    // Hoist linear CLOUDY LUT bounds so the per-cell loop avoids 3x log10() calls per cell.
-    let nh_lin_min = 10.0_f64.powf(NH_MIN);
-    let nh_lin_max = 10.0_f64.powf(NH_MAX);
-    let t_lin_min = 10.0_f64.powf(T_MIN);
-    let t_lin_max = 10.0_f64.powf(T_MAX);
-    let z_lin_min = 10.0_f64.powf(Z_MIN);
-    let z_lin_max = 10.0_f64.powf(Z_MAX);
 
     let mut nh_vals = Vec::with_capacity(samples.len());
     let mut t_vals = Vec::with_capacity(samples.len());
     let mut total_nh_cm2 = 0.0_f64;
     let mut eeos_nh_cm2 = 0.0_f64;
     let mut eeos_cells = 0usize;
-    let mut lut_clamped_cells = 0usize;
     let mut max_hvc_cell_v = 0.0_f64;
 
-    for cell in samples {
+    for (i, cell) in samples.iter().enumerate() {
+        let z_i = sample_redshifts
+            .and_then(|zs| zs.get(i).copied())
+            .unwrap_or(z_eval);
         let dl_cm = cell.dl_kpc.max(0.0) * KPC_TO_CM;
         let nh = cell.nh_cm3;
         let temp = cell.temp_k;
         let z_met = cell.z_zsun;
 
-        let nh_clamped = if nh.is_finite() && nh > 0.0 {
+        if nh.is_finite() && nh > 0.0 {
             nh_vals.push(nh);
             let cell_col = nh * dl_cm;
             total_nh_cm2 += cell_col;
@@ -217,13 +632,9 @@ pub fn flag_sightline_anomalies(
             if format_uses_eeos {
                 let is_eeos = if has_sfr {
                     let sfr = sfr_slice.get(cell.cell_index).copied().unwrap_or(0.0);
-                    sfr > 0.0 && nh >= sim_format.eeos_sf_nh_floor_cm3(z_met)
+                    sfr > 0.0 && nh >= sf_model.sf_nh_floor_cm3(z_met)
                 } else {
-                    nh >= eeos_nh_thresh
-                        || (eeos_applied
-                            && temp.is_finite()
-                            && temp <= eeos_tcold_thresh
-                            && nh >= 0.05)
+                    sf_model.is_nosfr_cold_phase(nh, temp, eeos_applied)
                 };
                 if is_eeos {
                     eeos_cells += 1;
@@ -234,26 +645,13 @@ pub fn flag_sightline_anomalies(
             if cell_col >= 1e18 && cell.v_los_kms.is_finite() {
                 max_hvc_cell_v = max_hvc_cell_v.max(cell.v_los_kms.abs());
             }
-            !(nh_lin_min..=nh_lin_max).contains(&nh)
-        } else {
-            true
-        };
-
-        let t_clamped = if temp.is_finite() && temp > 0.0 {
-            t_vals.push(temp);
-            !(t_lin_min..=t_lin_max).contains(&temp)
-        } else {
-            true
-        };
-
-        if z_clamped
-            || nh_clamped
-            || t_clamped
-            || !z_met.is_finite()
-            || !(z_lin_min..=z_lin_max).contains(&z_met)
-        {
-            lut_clamped_cells += 1;
         }
+
+        if temp.is_finite() && temp > 0.0 {
+            t_vals.push(temp);
+        }
+
+        lut_acc.push(cell.dl_kpc, z_i, nh, temp, z_met);
     }
 
     let n_cells = samples.len();
@@ -264,13 +662,9 @@ pub fn flag_sightline_anomalies(
     } else {
         0.0
     };
-    let lut_clamped_fraction = if n_cells > 0 {
-        (lut_clamped_cells as f32) / (n_cells as f32)
-    } else if z_clamped {
-        1.0
-    } else {
-        0.0
-    };
+    let lut_clamped_fraction = lut_acc.cell_clamped_fraction(z_clamped);
+    let lut_out_of_range = lut_acc.finish(z_clamped);
+    let lut_z_clamped = lut_out_of_range.z_clamped;
 
     let median_log_nh = median_log10_of_positive(&mut nh_vals);
     let median_log_nh_reason = if median_log_nh.is_none() {
@@ -296,11 +690,14 @@ pub fn flag_sightline_anomalies(
     };
 
     let provenance = ProvenanceCapsule {
-        cloudy_table: CLOUDY_ION_PROVENANCE.to_string(),
+        cloudy_table: model.provenance().to_string(),
         stars_source,
         eeos_applied,
+        sf_gas_model: Some(sf_model.as_str().to_string()),
         eeos_sightline_fraction,
         lut_clamped_fraction,
+        lut_z_clamped,
+        lut_out_of_range,
         median_log_nh,
         median_log_nh_reason,
         median_log_t,
@@ -326,33 +723,27 @@ pub fn flag_sightline_anomalies(
     };
     if eeos_col_frac >= 0.25 || eeos_sightline_fraction >= 0.20 {
         let pct = (eeos_col_frac.max(eeos_sightline_fraction as f64) * 100.0).min(100.0);
+        let summary = match sf_model {
+            SfGasModel::SimbaPressurizedIsm => format!(
+                "SIMBA pressurized-ISM cold-phase override contributes {pct:.0}% of sightline column (T clamped to 10^4 K)"
+            ),
+            _ => format!(
+                "eEOS cold-phase override contributes {pct:.0}% of sightline column (T clamped to 10^3 K)"
+            ),
+        };
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::EeosDominated,
             severity: AnomalySeverity::Warning,
             ion: None,
             metric_value: Some(pct),
-            summary: format!(
-                "eEOS cold-phase override contributes {pct:.0}% of sightline column (T clamped to 10^3 K)"
-            ),
+            summary,
         });
     }
 
-    // 2. LutBoundaryClamped: > 5% of sightline cells outside CLOUDY c17.03 LUT grid
-    if lut_clamped_fraction > 0.05 {
-        let pct = (lut_clamped_fraction as f64) * 100.0;
-        anomalies.push(AnomalyFlag {
-            kind: AnomalyKind::LutBoundaryClamped,
-            severity: if lut_clamped_fraction > 0.25 {
-                AnomalySeverity::Warning
-            } else {
-                AnomalySeverity::Info
-            },
-            ion: None,
-            metric_value: Some(pct),
-            summary: format!(
-                "{pct:.0}% of sightline cells clamped at CLOUDY c17.03 LUT boundary"
-            ),
-        });
+    // 2. LutBoundaryClamped: > 5% of sightline path (or cells) outside CLOUDY LUT grid, or any
+    //    cell whose UV background was taken at the table's edge redshift.
+    if let Some(flag) = lut_boundary_anomaly(&lut_out_of_range, lut_clamped_fraction, model) {
+        anomalies.push(flag);
     }
 
     // 3-6. Per-spectrum anomaly checks (borrow ion names to avoid per-update String clones)
@@ -525,6 +916,7 @@ mod tests {
                 model_flux: vec![1.0, (-tau_peak).exp(), 1.0],
                 reduced_chi2: c,
             }),
+            lsf_warning: None,
         }
     }
 
@@ -592,6 +984,57 @@ mod tests {
         for a in &diag.anomalies {
             assert!(!a.summary.contains('·') && !a.summary.contains('•'));
         }
+    }
+
+    #[test]
+    fn test_compound_ray_reports_per_sample_redshift_clamping() {
+        // The CLOUDY c17.03 table spans z = 0..3 (ionization::REDSHIFT_GRID); a compound ray whose
+        // far end passes z = 3 gets the z = 3 UV background there, and the response must say so.
+        let snap = GasSnapshot::generate_synthetic_cgm(50, 3);
+        let cell = |i: usize| RayCellSample {
+            s_kpc: i as f64,
+            dl_kpc: 1.0,
+            v_los_kms: 0.0,
+            nh_cm3: 1e-3,
+            temp_k: 1e5,
+            z_zsun: 0.3,
+            cell_index: i,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        let samples: Vec<RayCellSample> = (0..40).map(cell).collect();
+        // 1 of 40 cells beyond z = 3: below the 5% cell threshold, still flagged.
+        let mut zs: Vec<f64> = (0..40).map(|i| 2.9 + 0.0025 * i as f64).collect();
+        zs[39] = 3.05;
+        let diag = flag_compound_ray_anomalies(&snap, &samples, &zs, &[], None, 2.9);
+        assert!(diag.provenance.lut_z_clamped);
+        assert!((diag.provenance.lut_clamped_fraction - 1.0 / 40.0).abs() < 1e-6);
+        let flag = diag
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::LutBoundaryClamped)
+            .expect("z clamp must be flagged");
+        assert_eq!(flag.severity, AnomalySeverity::Warning);
+        assert!(flag.summary.contains("redshift"));
+
+        // All samples inside the table: nothing clamped, nothing flagged.
+        zs[39] = 2.99;
+        let ok = flag_compound_ray_anomalies(&snap, &samples, &zs, &[], None, 2.9);
+        assert!(!ok.provenance.lut_z_clamped);
+        assert_eq!(ok.provenance.lut_clamped_fraction, 0.0);
+        assert!(ok.anomalies.iter().all(|a| a.kind != AnomalyKind::LutBoundaryClamped));
+
+        // n_H below the table floor (log n_H = -7, ionization::NH_MIN) counts as clamped, apart
+        // from the redshift flag.
+        let mut low = samples.clone();
+        low[5].nh_cm3 = 1e-8;
+        let lo = flag_compound_ray_anomalies(&snap, &low, &zs, &[], None, 2.9);
+        assert!(!lo.provenance.lut_z_clamped);
+        assert!((lo.provenance.lut_clamped_fraction - 1.0 / 40.0).abs() < 1e-6);
+
+        // Single-redshift path: z = 4 clamps every cell.
+        let hi = flag_sightline_anomalies(&snap, &samples, &[], None, Some(4.0));
+        assert!(hi.provenance.lut_z_clamped);
+        assert_eq!(hi.provenance.lut_clamped_fraction, 1.0);
     }
 
     #[test]
@@ -930,5 +1373,197 @@ mod tests {
                 (ref_clamped as f32) / (count as f32)
             );
         }
+    }
+
+    #[test]
+    fn flag_anomalies_with_c23_model_reports_c23_provenance_and_lut_label() {
+        let snap = GasSnapshot::generate_synthetic_cgm(32, 11);
+        let clamped = RayCellSample {
+            s_kpc: 5.0,
+            dl_kpc: 1.0,
+            v_los_kms: 0.0,
+            nh_cm3: 1e-9, // below NH_MIN -> triggers LutBoundaryClamped
+            temp_k: 1e4,
+            z_zsun: 0.5,
+            cell_index: 0,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        let diag = flag_sightline_anomalies_with_model(
+            &snap,
+            std::slice::from_ref(&clamped),
+            &[],
+            None,
+            Some(0.5),
+            IonizationModel::Cloudy23Fg20,
+        );
+        assert_eq!(
+            diag.provenance.cloudy_table,
+            crate::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let lut_flag = diag
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::LutBoundaryClamped)
+            .expect("expected LutBoundaryClamped flag");
+        assert!(
+            lut_flag.summary.contains("c23.01"),
+            "expected c23.01 in LutBoundaryClamped summary, got: {}",
+            lut_flag.summary
+        );
+        assert!(
+            !lut_flag.summary.contains("c17.03"),
+            "c23-fg20 summary must not mention c17.03: {}",
+            lut_flag.summary
+        );
+
+        let comp = flag_compound_ray_anomalies_with_model(
+            &snap,
+            &[clamped],
+            &[3.5],
+            &[],
+            None,
+            3.5,
+            IonizationModel::Cloudy23Fg20,
+        );
+        assert_eq!(
+            comp.provenance.cloudy_table,
+            crate::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let comp_lut = comp
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::LutBoundaryClamped)
+            .expect("expected LutBoundaryClamped flag for compound ray");
+        assert!(comp_lut.summary.contains("c23.01"));
+        assert!(!comp_lut.summary.contains("c17.03"));
+    }
+
+    #[test]
+    fn test_lut_out_of_range_path_weighted_per_axis_and_merge() {
+        let snap = GasSnapshot::generate_synthetic_cgm(32, 7);
+        let mk = |i: usize, dl: f64, nh: f64, temp: f64, z_met: f64| RayCellSample {
+            s_kpc: i as f64,
+            dl_kpc: dl,
+            v_los_kms: 0.0,
+            nh_cm3: nh,
+            temp_k: temp,
+            z_zsun: z_met,
+            cell_index: i,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        // Total path = 100 kpc:
+        // - 50 kpc clean
+        // - 20 kpc n_H low (< 1e-7)
+        // - 10 kpc n_H high (> 1e4) + T low (< 10^1)
+        // - 10 kpc T high (> 10^9) + Z high (> 10^1)
+        // - 10 kpc Z low (< 10^-4) + z out of range (3.5)
+        let samples = vec![
+            mk(0, 50.0, 1e-3, 1e5, 0.3),
+            mk(1, 20.0, 1e-9, 1e5, 0.3),
+            mk(2, 10.0, 1e5, 5.0, 0.3),
+            mk(3, 10.0, 1e-3, 1e10, 25.0),
+            mk(4, 10.0, 1e-3, 1e5, 1e-6),
+        ];
+        let zs = vec![0.5, 0.5, 0.5, 0.5, 3.5];
+
+        let diag = flag_compound_ray_anomalies(&snap, &samples, &zs, &[], None, 0.5);
+        let oor = diag.provenance.lut_out_of_range;
+        assert!(oor.z_clamped);
+        assert!((oor.frac_path_z - 0.10).abs() < 1e-6, "frac_path_z={}", oor.frac_path_z);
+        assert!((oor.frac_path_nh_low - 0.20).abs() < 1e-6);
+        assert!((oor.frac_path_nh_high - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_t_low - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_t_high - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_z_met_low - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_z_met_high - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_any - 0.50).abs() < 1e-6);
+        // Cell count fraction is 4/5 = 0.80, distinct from path-weighted 0.50
+        assert!((diag.provenance.lut_clamped_fraction - 0.80).abs() < 1e-6);
+
+        // Verify LutOutOfRangeAcc::merge reproduces identical fractions
+        let mut left = LutOutOfRangeAcc::new();
+        let mut right = LutOutOfRangeAcc::new();
+        for (idx, (s, &z)) in samples.iter().zip(zs.iter()).enumerate() {
+            if idx < 2 {
+                left.push(s.dl_kpc, z, s.nh_cm3, s.temp_k, s.z_zsun);
+            } else {
+                right.push(s.dl_kpc, z, s.nh_cm3, s.temp_k, s.z_zsun);
+            }
+        }
+        left.merge(right);
+        assert_eq!(left.finish(false), oor);
+
+        // Zero-dl fallback must still report uniform cell weights without NaN
+        let zero_dl = vec![
+            mk(0, 0.0, 1e-3, 1e5, 0.3),
+            mk(1, 0.0, 1e-9, 1e5, 0.3),
+        ];
+        let z_oor = compute_ray_lut_out_of_range(&zero_dl, None, 0.5);
+        assert!(!z_oor.z_clamped);
+        assert!((z_oor.frac_path_nh_low - 0.5).abs() < 1e-6);
+        assert!((z_oor.frac_path_any - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_spice_non_finite_anomaly_reports_warning_when_cells_skipped() {
+        use crate::absorbers::NonFiniteCellPolicy;
+
+        assert!(spice_non_finite_anomaly(0, NonFiniteCellPolicy::Bridge).is_none());
+        let bridged = spice_non_finite_anomaly(3, NonFiniteCellPolicy::Bridge)
+            .expect("expected warning flag when cells skipped");
+        assert_eq!(bridged.kind, AnomalyKind::NonFiniteIonDensity);
+        assert_eq!(bridged.severity, AnomalySeverity::Warning);
+        assert_eq!(bridged.metric_value, Some(3.0));
+        assert!(bridged.summary.contains("3 cell-ion sample(s)"));
+        assert!(bridged.summary.contains("lower bounds"));
+
+        let split = spice_non_finite_anomaly(2, NonFiniteCellPolicy::Split)
+            .expect("expected warning flag in split mode");
+        assert_eq!(split.kind, AnomalyKind::NonFiniteIonDensity);
+        assert_eq!(split.metric_value, Some(2.0));
+        assert!(split.summary.contains("unbridged"));
+    }
+
+    #[test]
+    fn test_simba_provenance_and_anomaly_reports_pressurized_ism_model() {
+        let mut simba = GasSnapshot::generate_synthetic_cgm(2, 77);
+        simba.meta.format = crate::snapshot::SimFormat::Simba;
+        simba.nh_cm3.copy_from_slice(&[2.0, 0.10]);
+        simba.temp_k.copy_from_slice(&[3.0e4, 2.0e4]);
+        simba.sfr_msun_yr.copy_from_slice(&[0.4, 0.1]);
+        assert_eq!(simba.apply_eeos_cold_phase(), 1);
+        assert_eq!(simba.temp_k[0], crate::snapshot::SIMBA_ISM_TCOLD_K);
+        assert_eq!(simba.temp_k[1], 2.0e4);
+
+        let mk = |i: usize| RayCellSample {
+            s_kpc: i as f64,
+            dl_kpc: 1.0,
+            v_los_kms: 0.0,
+            nh_cm3: simba.nh_cm3[i] as f64,
+            temp_k: simba.temp_k[i] as f64,
+            z_zsun: 1.0,
+            cell_index: i,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        let samples = vec![mk(0), mk(1)];
+        assert!(is_eeos_cell(&simba, &samples[0], true));
+        assert!(!is_eeos_cell(&simba, &samples[1], true));
+
+        let diag = flag_sightline_anomalies(&simba, &samples, &[], None, None);
+        assert!(diag.provenance.eeos_applied);
+        assert_eq!(
+            diag.provenance.sf_gas_model.as_deref(),
+            Some("simba_pressurized_ism")
+        );
+        let eeos_flag = diag
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::EeosDominated)
+            .expect("SIMBA sightline dominated by pressurized ISM should flag EeosDominated");
+        assert!(
+            eeos_flag.summary.contains("10^4 K"),
+            "SIMBA anomaly should report 10^4 K, got: {}",
+            eeos_flag.summary
+        );
     }
 }

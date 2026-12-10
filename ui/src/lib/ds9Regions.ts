@@ -224,9 +224,13 @@ function parseKeyValueMeta(meta: string): Record<string, string> {
     const keyStart = i;
     while (i < len && /[a-zA-Z0-9_-]/.test(meta[i])) i++;
     const key = meta.slice(keyStart, i).toLowerCase();
+    const keyEnd = i;
     while (i < len && /\s/.test(meta[i])) i++;
     if (!key || i >= len || meta[i] !== '=') {
-      while (i < len && !/\s/.test(meta[i])) i++;
+      // Only skip the rest of the current non-key=val token if we didn't already advance over whitespace to a new token
+      if (i === keyEnd) {
+        while (i < len && !/\s/.test(meta[i])) i++;
+      }
       continue;
     }
     i++; // consume '='

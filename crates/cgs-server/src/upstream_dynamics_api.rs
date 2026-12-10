@@ -13,7 +13,7 @@
 //!   `engine_mode: "upstream" | "builtin_preview"` provenance + reproducible Python script.
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::{resolve_python_executable, security, AppState};
 
@@ -57,6 +57,24 @@ fn dynamics_run_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_DYNAMICS_RUNS))
 }
 
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Cached status with the managed envs it was probed in, so an env install or removal is seen
+/// at once rather than after the TTL.
+type StatusCacheEntry = (Instant, Vec<(&'static str, String)>, serde_json::Value);
+
+fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<StatusCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DynamicsStatusQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
 /// Supported initial-condition table extensions for `/api/upstream-dynamics/load-ic`.
 const ALLOWED_IC_EXTENSIONS: &[&str] = &["csv", "tsv", "dat", "txt", "fits", "fit"];
 /// Maximum initial-condition file size accepted by `/api/upstream-dynamics/load-ic` (25 MiB).
@@ -71,9 +89,11 @@ const SHORT_TIMEOUT_SECS: u64 = 15;
 const RUN_TIMEOUT_SECS: u64 = 60;
 
 const VALID_ENGINES: &[&str] = &[
-    "agama", "galax", "gala", "galpy", "halox", "colossus", "auto",
+    "agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "auto",
 ];
-const VALID_WORKFLOWS: &[&str] = &["orbit", "actions", "stream", "potential", "hmf"];
+const VALID_WORKFLOWS: &[&str] = &["orbit", "actions", "stream", "potential", "hmf", "fit"];
+/// Maximum uploaded inline CSV/TSV/DAT table size (4 MiB).
+const MAX_UPLOAD_IC_BYTES: usize = 4 * 1024 * 1024;
 const VALID_COMPONENT_KINDS: &[&str] = &[
     "nfw",
     "miyamoto_nagai",
@@ -82,14 +102,36 @@ const VALID_COMPONENT_KINDS: &[&str] = &[
     "isothermal",
     "jaffe",
 ];
-const VALID_HMF_MODELS: &[&str] = &["tinker08", "sheth99", "watson13", "press74"];
-const VALID_MDEFS: &[&str] = &["200m", "200c", "vir"];
+const VALID_HMF_MODELS: &[&str] = &["tinker08", "tinker10", "sheth99", "watson13", "press74"];
+const VALID_MDEFS: &[&str] = &["200m", "200c", "500c", "vir"];
+const VALID_CONC_MODELS: &[&str] = &["diemer19", "dutton14"];
+const VALID_MASS_UNITS: &[&str] = &["msun", "msun_h"];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoadIcRequest {
     pub path: String,
     #[serde(default = "default_frame")]
     pub frame: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UploadIcRequest {
+    #[serde(default = "default_upload_filename")]
+    pub file_name: String,
+    pub content: String,
+    #[serde(default = "default_frame")]
+    pub frame: String,
+}
+
+fn default_upload_filename() -> String {
+    "uploaded_ic.csv".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedRotationPoint {
+    pub r_kpc: f64,
+    pub v_circ_kms: f64,
+    pub v_err_kms: f64,
 }
 
 fn default_frame() -> String {
@@ -135,6 +177,22 @@ pub struct CosmologySpec {
     pub hmf_model: String,
     #[serde(default = "default_mdef")]
     pub mdef: String,
+    #[serde(default = "default_omega_m")]
+    pub omega_m: f64,
+    #[serde(default = "default_omega_b")]
+    pub omega_b: f64,
+    #[serde(default = "default_h")]
+    pub h: f64,
+    #[serde(default = "default_sigma8")]
+    pub sigma8: f64,
+    #[serde(default = "default_n_s")]
+    pub n_s: f64,
+    #[serde(default = "default_conc_model")]
+    pub conc_model: String,
+    #[serde(default = "default_include_bao")]
+    pub include_bao: bool,
+    #[serde(default = "default_mass_unit")]
+    pub mass_unit: String,
 }
 
 fn default_log10_m_min() -> f64 {
@@ -152,6 +210,30 @@ fn default_hmf_model() -> String {
 fn default_mdef() -> String {
     "200m".to_string()
 }
+fn default_omega_m() -> f64 {
+    0.3153
+}
+fn default_omega_b() -> f64 {
+    0.0493
+}
+fn default_h() -> f64 {
+    0.6736
+}
+fn default_sigma8() -> f64 {
+    0.8111
+}
+fn default_n_s() -> f64 {
+    0.9649
+}
+fn default_conc_model() -> String {
+    "diemer19".to_string()
+}
+fn default_include_bao() -> bool {
+    true
+}
+fn default_mass_unit() -> String {
+    "msun".to_string()
+}
 
 impl Default for CosmologySpec {
     fn default() -> Self {
@@ -162,6 +244,14 @@ impl Default for CosmologySpec {
             n_mass_bins: default_n_mass_bins(),
             hmf_model: default_hmf_model(),
             mdef: default_mdef(),
+            omega_m: default_omega_m(),
+            omega_b: default_omega_b(),
+            h: default_h(),
+            sigma8: default_sigma8(),
+            n_s: default_n_s(),
+            conc_model: default_conc_model(),
+            include_bao: default_include_bao(),
+            mass_unit: default_mass_unit(),
         }
     }
 }
@@ -188,6 +278,19 @@ pub struct UpstreamDynamicsRunRequest {
     pub seed: u64,
     #[serde(default)]
     pub cosmology: CosmologySpec,
+    #[serde(default)]
+    pub observed_rotation_curve: Vec<ObservedRotationPoint>,
+    #[serde(default = "default_n_walkers")]
+    pub n_walkers: usize,
+    #[serde(default = "default_n_live")]
+    pub n_live: usize,
+}
+
+fn default_n_walkers() -> usize {
+    16
+}
+fn default_n_live() -> usize {
+    80
 }
 
 fn default_engine() -> String {
@@ -220,12 +323,7 @@ pub fn locate_worker_script() -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/upstream_dynamics_worker.py"),
-        PathBuf::from("../scripts/upstream_dynamics_worker.py"),
-        PathBuf::from("../../scripts/upstream_dynamics_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/upstream_dynamics_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("upstream_dynamics_worker.py");
     for candidate in candidates {
         if candidate.is_file() {
             return Ok(candidate);
@@ -338,8 +436,8 @@ pub fn validate_run_request(req: &UpstreamDynamicsRunRequest) -> Result<(), Stri
     {
         return Err("cosmology mass range must satisfy 6 <= log10_m_min < log10_m_max <= 17".to_string());
     }
-    if !(12..=120).contains(&c.n_mass_bins) {
-        return Err("cosmology.n_mass_bins must be within [12, 120]".to_string());
+    if !(12..=128).contains(&c.n_mass_bins) {
+        return Err("cosmology.n_mass_bins must be within [12, 128]".to_string());
     }
     let hmf_model = c.hmf_model.trim().to_ascii_lowercase();
     if !VALID_HMF_MODELS.contains(&hmf_model.as_str()) {
@@ -349,55 +447,123 @@ pub fn validate_run_request(req: &UpstreamDynamicsRunRequest) -> Result<(), Stri
     if !VALID_MDEFS.contains(&mdef.as_str()) {
         return Err(format!("Unsupported mdef '{}'", c.mdef));
     }
+    if !c.omega_m.is_finite() || !(0.10..=0.60).contains(&c.omega_m) {
+        return Err("cosmology.omega_m must be finite and within [0.10, 0.60]".to_string());
+    }
+    if !c.omega_b.is_finite() || !(0.01..=0.12).contains(&c.omega_b) {
+        return Err("cosmology.omega_b must be finite and within [0.01, 0.12]".to_string());
+    }
+    if c.omega_b >= c.omega_m - 0.01 {
+        return Err("cosmology.omega_b must be less than omega_m - 0.01".to_string());
+    }
+    if !c.h.is_finite() || !(0.45..=0.95).contains(&c.h) {
+        return Err("cosmology.h must be finite and within [0.45, 0.95]".to_string());
+    }
+    if !c.sigma8.is_finite() || !(0.40..=1.30).contains(&c.sigma8) {
+        return Err("cosmology.sigma8 must be finite and within [0.40, 1.30]".to_string());
+    }
+    if !c.n_s.is_finite() || !(0.80..=1.15).contains(&c.n_s) {
+        return Err("cosmology.n_s must be finite and within [0.80, 1.15]".to_string());
+    }
+    let conc_model = c.conc_model.trim().to_ascii_lowercase();
+    if !VALID_CONC_MODELS.contains(&conc_model.as_str()) {
+        return Err(format!("Unsupported conc_model '{}'", c.conc_model));
+    }
+    let mass_unit = c.mass_unit.trim().to_ascii_lowercase();
+    if !VALID_MASS_UNITS.contains(&mass_unit.as_str()) {
+        return Err(format!("Unsupported mass_unit '{}'", c.mass_unit));
+    }
+
+    if req.observed_rotation_curve.len() > 2000 {
+        return Err("At most 2000 observed rotation-curve points are supported".to_string());
+    }
+    for (idx, pt) in req.observed_rotation_curve.iter().enumerate() {
+        if !pt.r_kpc.is_finite()
+            || !pt.v_circ_kms.is_finite()
+            || !pt.v_err_kms.is_finite()
+            || pt.r_kpc <= 0.0
+            || pt.r_kpc > 1.0e4
+            || pt.v_circ_kms < 0.0
+            || pt.v_circ_kms > 1.0e4
+            || pt.v_err_kms <= 0.0
+            || pt.v_err_kms > 1.0e4
+        {
+            return Err(format!(
+                "Observed rotation-curve point #{idx} has invalid or non-finite values"
+            ));
+        }
+    }
+    if !(8..=128).contains(&req.n_walkers) {
+        return Err("n_walkers must be within [8, 128]".to_string());
+    }
+    if !(40..=250).contains(&req.n_live) {
+        return Err("n_live must be within [40, 250]".to_string());
+    }
 
     Ok(())
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+/// Toolkit a run uses: `auto` is resolved as the worker does (colossus for HMF, emcee for fit, else agama).
+fn run_toolkit(req: &UpstreamDynamicsRunRequest) -> String {
+    let engine = req.engine.trim().to_ascii_lowercase();
+    match engine.as_str() {
+        "auto" if req.workflow.trim().eq_ignore_ascii_case("hmf") => "colossus".into(),
+        "auto" if req.workflow.trim().eq_ignore_ascii_case("fit") => "emcee".into(),
+        "auto" => "agama".into(),
+        _ => engine,
     }
-    Ok(buf)
 }
 
+/// Status rows that name a run engine (or managed runtime dependency like `jax`) follow its env.
+fn engine_group(name: &str) -> Option<&'static str> {
+    (VALID_ENGINES.contains(&name) || name == "jax")
+        .then(|| crate::envs::group_for_toolkit(name))
+        .flatten()
+}
+
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn run_worker_command(
+    python: (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<String>,
     timeout_secs: u64,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let _permit = if subcommand == "run" {
-        Some(
-            dynamics_run_semaphore()
-                .acquire()
-                .await
-                .map_err(|_| {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Dynamics worker concurrency limiter unavailable".to_string(),
-                    )
-                })?,
-        )
-    } else {
-        None
-    };
+    run_worker_command_with_semaphore(
+        python,
+        subcommand,
+        stdin_json,
+        timeout_secs,
+        dynamics_run_semaphore(),
+        SEMAPHORE_ACQUIRE_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_worker_command_with_semaphore(
+    (python, group): (&str, Option<&str>),
+    subcommand: &str,
+    stdin_json: Option<String>,
+    timeout_secs: u64,
+    semaphore: &Semaphore,
+    acquire_timeout: Duration,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let _permit = tokio::time::timeout(acquire_timeout, semaphore.acquire())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Upstream dynamics worker busy; retry shortly".to_string(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Dynamics worker concurrency limiter unavailable".to_string(),
+            )
+        })?;
 
     let script = locate_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let python = resolve_python_executable();
-
-    let mut cmd = Command::new(&python);
+    let mut cmd = Command::new(python);
     cmd.arg(&script)
         .arg(subcommand)
         .stdin(if stdin_json.is_some() {
@@ -417,6 +583,7 @@ async fn run_worker_command(
         }
     }
     cmd.env("MPLBACKEND", "Agg");
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     #[cfg(unix)]
     {
@@ -454,8 +621,8 @@ async fn run_worker_command(
         };
         let (_, out_res, err_res, status_res) = tokio::join!(
             write_fut,
-            read_bounded(stdout_pipe, MAX_WORKER_STDOUT_BYTES),
-            read_bounded(stderr_pipe, MAX_WORKER_STDERR_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stdout_pipe, MAX_WORKER_STDOUT_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stderr_pipe, MAX_WORKER_STDERR_BYTES),
             child.wait()
         );
         (out_res, err_res, status_res)
@@ -485,8 +652,8 @@ async fn run_worker_command(
             format!("Worker wait error: {e}"),
         )
     })?;
-    let stdout_bytes = out_res.unwrap_or_default();
-    let stderr_bytes = err_res.unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) = out_res.unwrap_or_default();
+    let (stderr_bytes, _) = err_res.unwrap_or_default();
 
     if !status.success() {
         let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
@@ -503,6 +670,13 @@ async fn run_worker_command(
         return Err((code, detail));
     }
 
+    if stdout_truncated || stdout_bytes.len() > MAX_WORKER_STDOUT_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Upstream dynamics worker output exceeded 8 MiB safety cap".to_string(),
+        ));
+    }
+
     serde_json::from_slice(&stdout_bytes).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -512,9 +686,62 @@ async fn run_worker_command(
 }
 
 /// `GET /api/upstream-dynamics/status`
-pub async fn status_handler() -> Response {
-    match run_worker_command("status", None, SHORT_TIMEOUT_SECS).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+pub async fn status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<DynamicsStatusQuery>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
+    let groups = state
+        .envs
+        .managed_groups(VALID_ENGINES.iter().copied().chain(std::iter::once("jax")));
+    if !query.refresh {
+        let guard = status_cache().lock().await;
+        if let Some((ts, g, cached)) = guard.as_ref() {
+            if ts.elapsed() < STATUS_CACHE_TTL && *g == groups {
+                return (StatusCode::OK, Json(cached.clone())).into_response();
+            }
+        }
+    }
+
+    let default_python = resolve_python_executable();
+    match run_worker_command((&default_python, None), "status", None, SHORT_TIMEOUT_SECS).await {
+        Ok(mut val) => {
+            // Rows of engines that run in an installed managed env describe that env.
+            for (g, py) in &groups {
+                let probe = run_worker_command((py, Some(g)), "status", None, SHORT_TIMEOUT_SECS)
+                    .await
+                    .map_err(|(_, e)| e);
+                crate::envs::overlay_status_rows(
+                    &mut val,
+                    &probe,
+                    g,
+                    ("libraries", "name", "installed"),
+                    engine_group,
+                );
+            }
+            if !groups.is_empty() {
+                let any = val["libraries"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|r| {
+                        r["installed"] == true
+                            && r["name"]
+                                .as_str()
+                                .is_some_and(|n| VALID_ENGINES.contains(&n))
+                    })
+                });
+                val["any_upstream_installed"] = serde_json::json!(any);
+            }
+            let mut guard = status_cache().lock().await;
+            *guard = Some((Instant::now(), groups, val.clone()));
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -524,12 +751,24 @@ pub async fn load_ic_handler(
     State(state): State<AppState>,
     Json(req): Json<LoadIcRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     let frame = req.frame.trim().to_ascii_lowercase();
-    if !matches!(frame.as_str(), "auto" | "cartesian" | "icrs") {
+    if !matches!(
+        frame.as_str(),
+        "auto" | "cartesian" | "icrs" | "rotation_curve"
+    ) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "frame must be one of: auto, cartesian, icrs"
+                "error": "frame must be one of: auto, cartesian, icrs, rotation_curve"
             })),
         )
             .into_response();
@@ -611,14 +850,116 @@ pub async fn load_ic_handler(
         }
     };
 
-    match run_worker_command("load-ic", Some(payload_str), SHORT_TIMEOUT_SECS).await {
+    // Reading a file needs no toolkit: the default interpreter, as before.
+    let default_python = resolve_python_executable();
+    match run_worker_command(
+        (&default_python, None),
+        "load-ic",
+        Some(payload_str),
+        SHORT_TIMEOUT_SECS,
+    )
+    .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// `POST /api/upstream-dynamics/upload-ic` — parse browser-uploaded CSV/TSV/DAT phase-space ICs
+/// or observed rotation-curve tables.
+pub async fn upload_ic_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UploadIcRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
+    let frame = req.frame.trim().to_ascii_lowercase();
+    if !matches!(
+        frame.as_str(),
+        "auto" | "cartesian" | "icrs" | "rotation_curve"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "frame must be one of: auto, cartesian, icrs, rotation_curve"
+            })),
+        )
+            .into_response();
+    }
+
+    if req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded table content must not be empty" })),
+        )
+            .into_response();
+    }
+    if req.content.len() > MAX_UPLOAD_IC_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "Uploaded table exceeds 4 MiB safety limit" })),
+        )
+            .into_response();
+    }
+    if req.content.as_bytes().contains(&0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded table contains forbidden NUL byte" })),
+        )
+            .into_response();
+    }
+
+    let worker_payload = serde_json::json!({
+        "file_name": req.file_name,
+        "content": req.content,
+        "frame": frame,
+    });
+    let payload_str = match serde_json::to_string(&worker_payload) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("JSON serialization error: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let default_python = resolve_python_executable();
+    match run_worker_command(
+        (&default_python, None),
+        "upload-ic",
+        Some(payload_str),
+        SHORT_TIMEOUT_SECS,
+    )
+    .await
+    {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
 
 /// `POST /api/upstream-dynamics/run`
-pub async fn run_handler(Json(req): Json<UpstreamDynamicsRunRequest>) -> Response {
+pub async fn run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UpstreamDynamicsRunRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     if let Err(msg) = validate_run_request(&req) {
         return (
             StatusCode::BAD_REQUEST,
@@ -638,8 +979,16 @@ pub async fn run_handler(Json(req): Json<UpstreamDynamicsRunRequest>) -> Respons
         }
     };
 
-    match run_worker_command("run", Some(payload_str), RUN_TIMEOUT_SECS).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+    let (python, group) = state
+        .envs
+        .toolkit_python(&run_toolkit(&req), resolve_python_executable);
+    match run_worker_command((&python, group), "run", Some(payload_str), RUN_TIMEOUT_SECS).await {
+        Ok(mut val) => {
+            if let Some(o) = val.as_object_mut() {
+                o.insert("env_group".into(), serde_json::json!(group));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -810,7 +1159,12 @@ mod tests {
         assert_eq!(val2["count"], 1);
 
         // 3. Reject traversal & outside-root path
-        for bad_path in ["../../etc/passwd", "/etc/passwd"] {
+        let outside_existing = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/passwd"
+        };
+        for bad_path in ["../../etc/passwd", outside_existing] {
             let bad_req = Request::builder()
                 .method("POST")
                 .uri("/api/upstream-dynamics/load-ic")
@@ -933,6 +1287,82 @@ mod tests {
             .unwrap()
             .contains("colossus"));
 
+        // 3b. HMF run (halox) with tinker10, 500c, 128 bins, and full cosmology parameters
+        let req_halox_10 = Request::builder()
+            .method("POST")
+            .uri("/api/upstream-dynamics/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "engine": "halox",
+                    "workflow": "hmf",
+                    "cosmology": {
+                        "z": 0.5,
+                        "log10_m_min": 12.5,
+                        "log10_m_max": 15.5,
+                        "n_mass_bins": 128,
+                        "hmf_model": "tinker10",
+                        "mdef": "500c",
+                        "omega_m": 0.339,
+                        "omega_b": 0.0486,
+                        "h": 0.681,
+                        "sigma8": 0.733,
+                        "n_s": 0.965,
+                        "conc_model": "diemer19",
+                        "include_bao": false,
+                        "mass_unit": "msun_h"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_halox_10 = app.clone().oneshot(req_halox_10).await.unwrap();
+        assert_eq!(resp_halox_10.status(), StatusCode::OK);
+        let val_halox_10: serde_json::Value = serde_json::from_slice(
+            &resp_halox_10.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(val_halox_10["engine_requested"], "halox");
+        assert_eq!(val_halox_10["hmf"].as_array().unwrap().len(), 128);
+        assert!(val_halox_10["reproducible_script"]
+            .as_str()
+            .unwrap()
+            .contains("tinker08_mass_function"));
+        assert!(val_halox_10["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("fkeruzore/halox"));
+
+        // 3c. HMF run (halox) with tinker08 and 200m
+        let req_halox_08 = Request::builder()
+            .method("POST")
+            .uri("/api/upstream-dynamics/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "engine": "halox",
+                    "workflow": "hmf",
+                    "cosmology": {
+                        "z": 0.0,
+                        "log10_m_min": 10.0,
+                        "log10_m_max": 15.5,
+                        "n_mass_bins": 32,
+                        "hmf_model": "tinker08",
+                        "mdef": "200m",
+                        "mass_unit": "msun_h"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_halox_08 = app.clone().oneshot(req_halox_08).await.unwrap();
+        assert_eq!(resp_halox_08.status(), StatusCode::OK);
+        let val_halox_08: serde_json::Value = serde_json::from_slice(
+            &resp_halox_08.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(val_halox_08["hmf"].as_array().unwrap().len(), 32);
+
         // 4. Invalid request returns 400
         let bad_req = Request::builder()
             .method("POST")
@@ -946,5 +1376,133 @@ mod tests {
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn audit66a_08_semaphore_gates_status_and_load_ic() {
+        // Use an isolated Semaphore so parallel `cargo test` siblings using the
+        // process-global `dynamics_run_semaphore()` are never starved.
+        let local_sem = Semaphore::new(MAX_CONCURRENT_DYNAMICS_RUNS);
+        let _permits = local_sem
+            .acquire_many(MAX_CONCURRENT_DYNAMICS_RUNS as u32)
+            .await
+            .unwrap();
+        let fast_timeout = Duration::from_millis(50);
+
+        let status_res = run_worker_command_with_semaphore(
+            ("python3", None),
+            "status",
+            None,
+            SHORT_TIMEOUT_SECS,
+            &local_sem,
+            fast_timeout,
+        )
+        .await;
+        assert_eq!(status_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+
+        let load_res = run_worker_command_with_semaphore(
+            ("python3", None),
+            "load-ic",
+            None,
+            SHORT_TIMEOUT_SECS,
+            &local_sem,
+            fast_timeout,
+        )
+        .await;
+        assert_eq!(load_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn api_upstream_dynamics_upload_ic_and_fit_workflow_contract() {
+        let state = AppState::new(std::env::temp_dir(), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Upload rotation-curve CSV
+        let upload_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-dynamics/upload-ic")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "file_name": "mw_rc.csv",
+                            "frame": "auto",
+                            "content": "r_kpc,v_circ_kms,v_err_kms\n4.0,220.0,6.0\n8.122,232.0,6.0\n15.0,218.0,7.0\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+        let body = upload_resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["detected_frame"], "rotation_curve");
+        assert_eq!(parsed["count"], 3);
+
+        // 2. Reject NUL bytes in upload-ic
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-dynamics/upload-ic")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "file_name": "bad.csv",
+                            "content": "r_kpc,v_circ_kms\n4.0,220.0\u{0000}\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Run emcee fit workflow on uploaded rotation-curve points
+        let fit_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-dynamics/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "engine": "emcee",
+                            "workflow": "fit",
+                            "observed_rotation_curve": parsed["observed_rotation_curve"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fit_resp.status(), StatusCode::OK);
+        let fit_bytes = fit_resp.into_body().collect().await.unwrap().to_bytes();
+        let fit_json: serde_json::Value = serde_json::from_slice(&fit_bytes).unwrap();
+        assert!(fit_json["engine_label"].is_string());
+        assert!(fit_json["engine_steps"].is_array());
+        assert!(fit_json["fit_result"]["parameters"].is_array());
+    }
+
+    #[tokio::test]
+    async fn engine_group_overlays_jax_and_drain_reader_reports_truncation() {
+        assert_eq!(engine_group("jax"), Some("jax"));
+        assert_eq!(engine_group("galpy"), Some("dyn"));
+        assert_eq!(engine_group("emcee"), Some("cgm"));
+
+        let oversized = vec![b'x'; 2048];
+        let (buf, truncated) =
+            crate::upstream_runner::read_bounded_and_drain(&oversized[..], 512)
+                .await
+                .unwrap();
+        assert_eq!(buf.len(), 512);
+        assert!(truncated, "overflowing stream must set truncated=true while draining");
     }
 }

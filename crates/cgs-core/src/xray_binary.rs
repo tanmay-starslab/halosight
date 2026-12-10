@@ -684,16 +684,27 @@ fn compute_fe_diskline_grid_with_beaming_exp(
     let r_br = 4.5_f64;
     let inv_r_br = 1.0 / r_br;
     let dq = (q - 3.0).clamp(0.0, 2.8);
-    for ir in 0..N_R {
-        let ln_r = ln_r_in + (ir as f64 + 0.5) * d_ln_r;
-        let r = ln_r.exp();
+    let exp_d_ln_r = d_ln_r.exp();
+    let mut r = (ln_r_in + 0.5 * d_ln_r).exp();
+    let exp_neg_dq_d_ln_r = if dq > 0.0 { (-dq * d_ln_r).exp() } else { 1.0 };
+    let mut rbr_over_r_dq = if dq > 0.0 {
+        (r_br / r).powf(dq)
+    } else {
+        1.0
+    };
+    let g_red_thresh = 4.5 / FE_KA_REST_KEV;
+    let fe_ka_inv_de = FE_KA_REST_KEV * inv_de;
+    let e_min_inv_de = e_min * inv_de;
+    let max_bin_idx = n_bins - 2;
+
+    for _ir in 0..N_R {
         // Lamp-post reflection emissivity (Wilkins & Fabian 2012 / Dauser+13):
         // (r^2 + h^2)^(-3/2) times relativistic light-bending inner focusing inside r_br.
         let r_sq = r * r;
         let r_sq_h2 = r_sq + h_corona_sq;
         let base_em = 1.0 / (r_sq_h2 * r_sq_h2.sqrt());
         let r_over_rbr = r * inv_r_br;
-        let inner_focus = 1.0 + 0.55 * (r_br / r).powf(dq) / (1.0 + r_over_rbr * r_over_rbr);
+        let inner_focus = 1.0 + 0.55 * rbr_over_r_dq / (1.0 + r_over_rbr * r_over_rbr);
         let emiss = base_em * inner_focus;
         let radial_weight = emiss * r_sq * d_ln_r;
 
@@ -704,7 +715,8 @@ fn compute_fe_diskline_grid_with_beaming_exp(
         let denom_r32_a = r_32 + a;
         let omega_k = 1.0 / denom_r32_a;
         let disc = (r_32 - 3.0 * r_sqrt + 2.0 * a).max(1.0e-5);
-        let inv_ut = (r_sqrt.sqrt() * r_sqrt * disc.sqrt()) / denom_r32_a;
+        // r_sqrt.sqrt() * r_sqrt * disc.sqrt() == sqrt(r_k^(1/2) * r_k * disc) == sqrt(r_32 * disc)
+        let inv_ut = (r_32 * disc).sqrt() * omega_k;
         let r_bend = 1.95_f64.min(0.85 * r_k);
         let r_bend_over_r = r_bend / r_k;
         let cos_alpha = (cos_i * (1.0 - r_bend_over_r) + r_bend_over_r).clamp(0.08, 1.0);
@@ -723,52 +735,94 @@ fn compute_fe_diskline_grid_with_beaming_exp(
             let g = (inv_ut / doppler_denom).clamp(0.05, 1.65);
             let area_boost = 1.0 + area_boost_coeff * one_plus_cos_psi;
 
-            let e_obs = FE_KA_REST_KEV * g;
-            let g_beam = match beaming_exp {
-                4 => {
-                    let g2 = g * g;
-                    g2 * g2
-                }
-                3 => g * g * g,
-                _ => g.powi(beaming_exp),
+            let g_beam = if beaming_exp == 4 {
+                let g2 = g * g;
+                g2 * g2
+            } else if beaming_exp == 3 {
+                g * g * g
+            } else {
+                g.powi(beaming_exp)
             };
             let flux_elem = g_beam * ring_weight * area_boost;
             if !flux_elem.is_finite() || flux_elem <= 0.0 {
                 continue;
             }
+            let e_obs = FE_KA_REST_KEV * g;
             total_flux += flux_elem;
             weighted_e += flux_elem * e_obs;
-            if e_obs < 4.5 {
+            if g < g_red_thresh {
                 red_flux_lt45 += flux_elem;
             }
             if e_obs >= e_min && e_obs <= e_max {
-                let pos = (e_obs - e_min) * inv_de;
-                let idx = (pos.floor() as usize).min(n_bins - 2);
+                let pos = g * fe_ka_inv_de - e_min_inv_de;
+                let idx = (pos.floor() as usize).min(max_bin_idx);
                 let frac = (pos - idx as f64).clamp(0.0, 1.0);
                 raw[idx] += flux_elem * (1.0 - frac);
                 raw[idx + 1] += flux_elem * frac;
             }
         }
+
+        r *= exp_d_ln_r;
+        rbr_over_r_dq *= exp_neg_dq_d_ln_r;
     }
 
     // Convolve with light Gaussian kernel (sigma = 0.055 keV) for smooth physical line profile
-    let sigma_bins = 0.055 / de;
+    let sigma_bins = 0.055 * inv_de;
+    let inv_sigma_bins = 1.0 / sigma_bins;
     let half_w = (3.5 * sigma_bins).ceil() as isize;
     let half_w_u = half_w.max(0) as usize;
-    let mut gauss_kernel = Vec::with_capacity(half_w_u + 1);
-    for d in 0..=half_w_u {
-        let x = d as f64 / sigma_bins;
-        gauss_kernel.push((-0.5 * x * x).exp());
-    }
+    let mut stack_kernel = [0.0_f64; 32];
+    let mut heap_kernel = Vec::new();
+    let gauss_kernel: &[f64] = if half_w_u < stack_kernel.len() {
+        for (d, slot) in stack_kernel.iter_mut().take(half_w_u + 1).enumerate() {
+            let x = d as f64 * inv_sigma_bins;
+            *slot = (-0.5 * x * x).exp();
+        }
+        &stack_kernel[..=half_w_u]
+    } else {
+        heap_kernel.reserve(half_w_u + 1);
+        for d in 0..=half_w_u {
+            let x = d as f64 * inv_sigma_bins;
+            heap_kernel.push((-0.5 * x * x).exp());
+        }
+        &heap_kernel
+    };
+    let full_wsum = gauss_kernel[0]
+        + 2.0 * gauss_kernel[1..].iter().copied().sum::<f64>();
+    let inv_full_wsum = if full_wsum > 0.0 { 1.0 / full_wsum } else { 0.0 };
+    let interior_lo = half_w_u.min(n_bins);
+    let interior_hi = n_bins.saturating_sub(half_w_u).max(interior_lo);
+
     let mut smoothed = vec![0.0_f64; n_bins];
-    for i in 0..n_bins {
+    for i in 0..interior_lo {
+        let mut acc = 0.0;
+        let mut wsum = 0.0;
+        let j_hi = (i + half_w_u).min(n_bins - 1);
+        for (j, &rv) in raw.iter().enumerate().take(j_hi + 1) {
+            let w = gauss_kernel[i.abs_diff(j)];
+            acc += rv * w;
+            wsum += w;
+        }
+        smoothed[i] = if wsum > 0.0 { acc / wsum } else { raw[i] };
+    }
+    for i in interior_lo..interior_hi {
+        let mut acc = raw[i] * gauss_kernel[0];
+        for (d, &w) in gauss_kernel.iter().enumerate().skip(1) {
+            acc += (raw[i - d] + raw[i + d]) * w;
+        }
+        smoothed[i] = if inv_full_wsum > 0.0 {
+            acc * inv_full_wsum
+        } else {
+            raw[i]
+        };
+    }
+    for i in interior_hi..n_bins {
         let mut acc = 0.0;
         let mut wsum = 0.0;
         let j_lo = i.saturating_sub(half_w_u);
-        let j_hi = (i + half_w_u).min(n_bins - 1);
-        for j in j_lo..=j_hi {
+        for (j, &rv) in raw.iter().enumerate().skip(j_lo) {
             let w = gauss_kernel[i.abs_diff(j)];
-            acc += raw[j] * w;
+            acc += rv * w;
             wsum += w;
         }
         smoothed[i] = if wsum > 0.0 { acc / wsum } else { raw[i] };
@@ -824,15 +878,17 @@ struct SedBuildOutput {
     fe_ew_ev: f64,
 }
 
+const SED_N_BINS: usize = 220;
+
 struct BroadbandSedGrid {
-    energies: Vec<f64>,
-    inv_energies: Vec<f64>,
-    e4: Vec<f64>,
-    ln_e: Vec<f64>,
-    e_pow_135: Vec<f64>,
-    hump_rise_fe: Vec<f64>,
-    soft_refl: Vec<f64>,
-    ism_sigma: Vec<f64>,
+    energies: [f64; SED_N_BINS],
+    inv_energies: [f64; SED_N_BINS],
+    e4: [f64; SED_N_BINS],
+    ln_e: [f64; SED_N_BINS],
+    e_pow_135: [f64; SED_N_BINS],
+    hump_rise_fe: [f64; SED_N_BINS],
+    soft_refl: [f64; SED_N_BINS],
+    ism_sigma: [f64; SED_N_BINS],
     d_ln_e: f64,
     idx_64: usize,
 }
@@ -840,33 +896,32 @@ struct BroadbandSedGrid {
 fn broadband_sed_grid() -> &'static BroadbandSedGrid {
     static GRID: OnceLock<BroadbandSedGrid> = OnceLock::new();
     GRID.get_or_init(|| {
-        let n_bins = 220usize;
         let e_min = 0.5_f64;
         let e_max = 200.0_f64;
-        let d_ln_e = (e_max / e_min).ln() / (n_bins - 1) as f64;
-        let mut energies = Vec::with_capacity(n_bins);
-        let mut inv_energies = Vec::with_capacity(n_bins);
-        let mut e4 = Vec::with_capacity(n_bins);
-        let mut ln_e = Vec::with_capacity(n_bins);
-        let mut e_pow_135 = Vec::with_capacity(n_bins);
-        let mut hump_rise_fe = Vec::with_capacity(n_bins);
-        let mut soft_refl = Vec::with_capacity(n_bins);
-        let mut ism_sigma = Vec::with_capacity(n_bins);
+        let d_ln_e = (e_max / e_min).ln() / (SED_N_BINS - 1) as f64;
+        let mut energies = [0.0_f64; SED_N_BINS];
+        let mut inv_energies = [0.0_f64; SED_N_BINS];
+        let mut e4 = [0.0_f64; SED_N_BINS];
+        let mut ln_e = [0.0_f64; SED_N_BINS];
+        let mut e_pow_135 = [0.0_f64; SED_N_BINS];
+        let mut hump_rise_fe = [0.0_f64; SED_N_BINS];
+        let mut soft_refl = [0.0_f64; SED_N_BINS];
+        let mut ism_sigma = [0.0_f64; SED_N_BINS];
 
-        for i in 0..n_bins {
+        for i in 0..SED_N_BINS {
             let e = e_min * (i as f64 * d_ln_e).exp();
             let e2 = e * e;
-            energies.push(e);
-            inv_energies.push(1.0 / e);
-            e4.push(e2 * e2);
-            ln_e.push(e.ln());
-            e_pow_135.push(e.powf(1.35));
+            energies[i] = e;
+            inv_energies[i] = 1.0 / e;
+            e4[i] = e2 * e2;
+            ln_e[i] = e.ln();
+            e_pow_135[i] = e.powf(1.35);
             let hr = (e / 14.0).powf(1.85);
             let hump_rise = hr / (1.0 + hr);
             let fe_k_edge = if e > 7.11 { 0.82 } else { 1.0 };
-            hump_rise_fe.push(0.78 * hump_rise * fe_k_edge);
-            soft_refl.push(0.09 * (e / 2.0).powf(-0.4) * (-e / 6.0).exp());
-            ism_sigma.push(ism_photoelectric_sigma_cm2(e));
+            hump_rise_fe[i] = 0.78 * hump_rise * fe_k_edge;
+            soft_refl[i] = 0.09 * (e / 2.0).powf(-0.4) * (-e / 6.0).exp();
+            ism_sigma[i] = ism_photoelectric_sigma_cm2(e);
         }
         let idx_64 = energies
             .iter()
@@ -877,7 +932,7 @@ fn broadband_sed_grid() -> &'static BroadbandSedGrid {
                     .total_cmp(&(*b - FE_KA_REST_KEV).abs())
             })
             .map(|(i, _)| i)
-            .unwrap_or(n_bins / 2);
+            .unwrap_or(SED_N_BINS / 2);
 
         BroadbandSedGrid {
             energies,
@@ -916,16 +971,18 @@ fn build_broadband_sed(
     let r_out = (r_in * 180.0).max(500.0);
     let n_rad = 64usize;
     let d_ln_r = (r_out / r_in).ln() / n_rad as f64;
-    let ln_r_in = r_in.ln();
-    let inv_r_in = 1.0 / r_in;
     let inv_peak_f = 7.0 / (36.0_f64 / 49.0_f64).powi(3);
 
-    // Accumulate sum(area_w / expm1(E / kT_r)) and multiply by E^4 once after radial sum
-    let mut disk_shape = vec![0.0_f64; n_bins];
-    for ir in 0..n_rad {
-        let r = (ln_r_in + (ir as f64 + 0.5) * d_ln_r).exp();
-        let inv_x = r_in / r;
-        let nt_factor = (inv_x * inv_x * inv_x * (1.0 - inv_x.sqrt()).max(1.0e-6) * inv_peak_f)
+    // Accumulate sum(area_w / expm1(E / kT_r)) on stack buffer and multiply by E^4 once
+    let mut disk_shape = [0.0_f64; SED_N_BINS];
+    let exp_d_ln_r = d_ln_r.exp();
+    let inv_exp_d_ln_r = 1.0 / exp_d_ln_r;
+    let inv_exp_half_d_ln_r = (-0.5 * d_ln_r).exp();
+    let mut r = r_in * (0.5 * d_ln_r).exp();
+    let mut inv_x = inv_exp_half_d_ln_r;
+    let mut inv_x_sqrt = inv_x.sqrt();
+    for _ir in 0..n_rad {
+        let nt_factor = (inv_x * inv_x * inv_x * (1.0 - inv_x_sqrt).max(1.0e-6) * inv_peak_f)
             .sqrt()
             .sqrt();
         let kt_r = (kt_in_kev * nt_factor).max(0.005);
@@ -943,13 +1000,15 @@ fn build_broadband_sed(
             };
             disk_shape[ie] += area_w / denom;
         }
+        r *= exp_d_ln_r;
+        inv_x *= inv_exp_d_ln_r;
+        inv_x_sqrt *= inv_exp_half_d_ln_r;
     }
-    let _ = inv_r_in;
-    for ie in 0..n_bins {
+    for ie in 0..SED_N_BINS {
         disk_shape[ie] *= grid.e4[ie];
     }
     // Integrate d(ln E) of E F_E to normalize disk bolometric flux
-    let disk_integral: f64 = disk_shape.iter().sum::<f64>() * d_ln_e;
+    let disk_integral: f64 = disk_shape[..n_bins].iter().sum::<f64>() * d_ln_e;
     let f_sc = req.scattering_frac.clamp(0.02, 0.95);
     let f_bol_total = l_bol_erg_s * inv_4pi_d2;
     let f_disk_target = f_bol_total * (1.0 - f_sc);
@@ -965,16 +1024,16 @@ fn build_broadband_sed(
     let inv_e_cut = 1.0 / e_cut;
     let exp_gamma = 2.0 - gamma;
     let e_seed = (1.65 * kt_in_kev).clamp(0.12, 3.5);
-    let mut corona_shape = vec![0.0_f64; n_bins];
-    for ie in 0..n_bins {
+    let mut corona_shape = [0.0_f64; SED_N_BINS];
+    for ie in 0..SED_N_BINS {
         let e = energies[ie];
-        let r = e_seed * grid.inv_energies[ie];
-        let r2 = r * r;
+        let r_s = e_seed * grid.inv_energies[ie];
+        let r2 = r_s * r_s;
         let low_roll = 1.0 / (1.0 + r2 * r2).sqrt();
         // E F_E = E^(2 - Gamma) * exp(-E/E_cut) * low_roll
         corona_shape[ie] = (exp_gamma * grid.ln_e[ie] - e * inv_e_cut).exp() * low_roll;
     }
-    let cor_integral: f64 = corona_shape.iter().sum::<f64>() * d_ln_e;
+    let cor_integral: f64 = corona_shape[..n_bins].iter().sum::<f64>() * d_ln_e;
     let f_cor_target = f_bol_total * f_sc;
     let cor_scale = if cor_integral > 0.0 {
         f_cor_target / cor_integral
@@ -1039,12 +1098,12 @@ fn build_broadband_sed(
 
         // Band fluxes: integral of F_E dE = integral of (E F_E) d(ln E)
         if (2.0..6.0).contains(&e) {
-            flux_2_6 += ef_total_unabs * d_ln_e;
+            flux_2_6 += ef_total_unabs;
         } else if (6.0..=10.0).contains(&e) {
-            flux_6_10 += ef_total_unabs * d_ln_e;
+            flux_6_10 += ef_total_unabs;
         }
         if (10.0..=79.0).contains(&e) {
-            flux_10_79 += ef_total_unabs * d_ln_e;
+            flux_10_79 += ef_total_unabs;
         }
 
         points.push(BroadbandSedPoint {
@@ -1056,6 +1115,9 @@ fn build_broadband_sed(
             ef_e_total_abs: ef_total_abs,
         });
     }
+    flux_2_6 *= d_ln_e;
+    flux_6_10 *= d_ln_e;
+    flux_10_79 *= d_ln_e;
 
     let flux_2_10 = (flux_2_6 + flux_6_10).max(1.0e-22);
     let hardness_ratio = (flux_6_10 / flux_2_6.max(1.0e-22)).clamp(0.01, 4.0);
@@ -1119,25 +1181,28 @@ fn build_hid_turtle_track(m_bh_msun: f64, distance_kpc: f64) -> Vec<HidTrackPoin
     ];
 
     let sub_steps = 5usize;
+    let inv_sub_steps = 1.0 / sub_steps as f64;
     let mut out = Vec::with_capacity((knots.len() - 1) * sub_steps + 1);
     let total_segs = (knots.len() - 1) * sub_steps;
+    let inv_total_segs = 1.0 / total_segs as f64;
     for seg in 0..(knots.len() - 1) {
         let (hr0, le0, st0, jet0) = knots[seg];
         let (hr1, le1, st1, jet1) = knots[seg + 1];
+        let mut edd_2_10 = 10.0_f64.powf(le0);
+        let edd_step = 10.0_f64.powf((le1 - le0) * inv_sub_steps);
         for k in 0..sub_steps {
-            let t = k as f64 / sub_steps as f64;
+            let t = k as f64 * inv_sub_steps;
             let hr = hr0 + (hr1 - hr0) * t;
-            let log_edd = le0 + (le1 - le0) * t;
-            let edd_2_10 = 10.0_f64.powf(log_edd);
             let idx = seg * sub_steps + k;
             out.push(HidTrackPoint {
-                phase: idx as f64 / total_segs as f64,
+                phase: idx as f64 * inv_total_segs,
                 state_name: if t < 0.5 { st0 } else { st1 }.to_string(),
                 jet_regime: if t < 0.5 { jet0 } else { jet1 }.to_string(),
                 hardness_ratio: hr,
                 flux_2_10_cgs: (edd_2_10 * f_edd_cgs).max(1.0e-18),
                 edd_2_10,
             });
+            edd_2_10 *= edd_step;
         }
     }
     let last = knots[knots.len() - 1];
@@ -1506,7 +1571,7 @@ pub fn get_xray_binary_benchmarks() -> XrayBinaryBenchmarksBundle {
 
 pub fn format_xray_binary_csv(res: &XrayBinaryResult) -> String {
     let mut out = String::with_capacity(24_000);
-    out.push_str("# Cosmic Gas Studio - Relativistic Black Hole X-Ray Binary Observatory\r\n");
+    out.push_str("# HaloSight - Relativistic Black Hole X-Ray Binary Observatory\r\n");
     let _ = write!(
         out,
         "# Target: {} | M_BH={:.2} Msun | a*={:.3} | r_ISCO={:.3} r_g | eta={:.2}% | i={:.1} deg | kT_in={:.3} keV | EW_Fe={:.1} eV | State={}\r\n",
@@ -1588,7 +1653,7 @@ pub fn format_xray_binary_apj_latex(res: &XrayBinaryResult) -> String {
         );
     }
     out.push_str("\\enddata\n");
-    out.push_str("\\tablecomments{Computed with Cosmic Gas Studio pure-Rust Kerr BPT72 ISCO, Novikov-Thorne disk blackbody ($f_{\\rm col}=1.7$), thermal Comptonization, and ray-traced Fe~K$\\alpha$ reflection engine.}\n");
+    out.push_str("\\tablecomments{Computed with HaloSight pure-Rust Kerr BPT72 ISCO, Novikov-Thorne disk blackbody ($f_{\\rm col}=1.7$), thermal Comptonization, and ray-traced Fe~K$\\alpha$ reflection engine.}\n");
     out.push_str("\\end{deluxetable*}\n");
     out
 }
@@ -2083,5 +2148,109 @@ mod tests {
         assert!(csv.contains("sed,") && csv.contains("fe_ka,"));
         let tex = format_xray_binary_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_wave107f_xray_binary_golden_parity() {
+        // 1. Fe K-alpha diskline geometric radial recurrence + stack Gaussian smoothing parity
+        let n_fe = 160usize;
+        let fe_energies: Vec<f64> = (0..n_fe)
+            .map(|i| 2.5 + 6.0 * (i as f64) / (n_fe - 1) as f64)
+            .collect();
+        let prof = compute_fe_diskline_grid(&fe_energies, 0.95, 1.0, 42.0, 4.2);
+        assert_eq!(prof.bins.len(), n_fe);
+        let max_bin = prof.bins.iter().copied().fold(0.0_f64, f64::max);
+        assert!((max_bin - 1.0).abs() <= 1.0e-12);
+        assert!(prof.centroid_kev > 3.5 && prof.centroid_kev < 6.8);
+        assert!(prof.red_wing_frac_lt45 > 0.0 && prof.red_wing_frac_lt45 < 1.0);
+
+        // 2. Broadband SED stack-buffer Novikov-Thorne recurrence parity vs direct radial sum
+        let req = XrayBinaryRequest::from_preset(BhxrbPreset::all()[0]);
+        let res = analyze_xray_binary(&req);
+        assert_eq!(res.sed.len(), SED_N_BINS);
+        let r_isco = bhxrb_kerr_isco_rg(req.spin_a);
+        let r_in = (r_isco * req.r_in_over_isco.clamp(1.0, 20.0)).max(r_isco);
+        let r_out = (r_in * 180.0).max(500.0);
+        let d_ln_r = (r_out / r_in).ln() / 64.0;
+        let ln_r_in = r_in.ln();
+        let inv_peak_f = 7.0 / (36.0_f64 / 49.0_f64).powi(3);
+        let grid = broadband_sed_grid();
+        let mut ref_disk = vec![0.0_f64; grid.energies.len()];
+        for ir in 0..64 {
+            let r = (ln_r_in + (ir as f64 + 0.5) * d_ln_r).exp();
+            let inv_x = r_in / r;
+            let nt_factor = (inv_x.powi(3) * (1.0 - inv_x.sqrt()).max(1.0e-6) * inv_peak_f).powf(0.25);
+            let kt_r = (res.kt_in_kev * nt_factor).max(0.005);
+            let area_w = r * r * d_ln_r;
+            for (ie, &e) in grid.energies.iter().enumerate() {
+                let x = e / kt_r;
+                if x > 500.0 {
+                    break;
+                }
+                let denom = if x < 1.0e-5 { x + 0.5 * x * x } else { x.exp_m1() };
+                ref_disk[ie] += area_w / denom;
+            }
+        }
+        for (ie, slot) in ref_disk.iter_mut().enumerate() {
+            *slot *= grid.e4[ie];
+        }
+        let ref_int: f64 = ref_disk.iter().sum::<f64>() * grid.d_ln_e;
+        let opt_int: f64 = res.sed.iter().map(|p| p.ef_e_disk).sum::<f64>() * grid.d_ln_e;
+        let scale = opt_int / ref_int;
+        for (ie, pt) in res.sed.iter().enumerate() {
+            let expected = ref_disk[ie] * scale;
+            if expected > 1.0e-28 {
+                assert!(
+                    (pt.ef_e_disk - expected).abs() / expected <= 1.0e-12,
+                    "broadband disk parity mismatch at ie={ie}: {} vs {}",
+                    pt.ef_e_disk,
+                    expected
+                );
+            }
+        }
+
+        // 3. HID turtle track geometric edd_2_10 stepping parity
+        let track = build_hid_turtle_track(10.0, 3.0);
+        assert_eq!(track.len(), 81);
+        assert!((track[0].edd_2_10 - 10.0_f64.powf(-3.50)).abs() / 10.0_f64.powf(-3.50) <= 1.0e-12);
+        assert!((track[80].edd_2_10 - 10.0_f64.powf(-3.50)).abs() / 10.0_f64.powf(-3.50) <= 1.0e-12);
+    }
+
+    #[test]
+    fn wave106e_xray_binary_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Verify multiplicative r & (r_br/r)^dq recurrence in Fe K-alpha diskline against direct powf
+        let r_in = bhxrb_kerr_isco_rg(0.95);
+        let r_out = 400.0_f64.max(r_in * 10.0);
+        let n_r = 140usize;
+        let d_ln_r = (r_out / r_in).ln() / n_r as f64;
+        let ln_r_in = r_in.ln();
+        let dq = 1.7_f64;
+        let r_br = 4.5_f64;
+        let r_step = d_ln_r.exp();
+        let mut r_cur = (ln_r_in + 0.5 * d_ln_r).exp();
+        let dq_step = (-dq * d_ln_r).exp();
+        let mut pow_cur = (r_br / r_cur).powf(dq);
+        for ir in 0..n_r {
+            let r_ref = (ln_r_in + (ir as f64 + 0.5) * d_ln_r).exp();
+            let pow_ref = (r_br / r_ref).powf(dq);
+            assert!(rel(r_cur, r_ref) <= 1.0e-12);
+            assert!(rel(pow_cur, pow_ref) <= 1.0e-12);
+            r_cur *= r_step;
+            pow_cur *= dq_step;
+        }
+
+        // 2. Verify full Fe K-alpha diskline + Novikov-Thorne stack-buffered SED invariants
+        let req = XrayBinaryRequest::from_preset(BhxrbPreset::Gx3394Hard);
+        let res = analyze_xray_binary(&req);
+        assert_eq!(res.sed.len(), SED_N_BINS);
+        assert!(res.flux_2_10_cgs > 0.0 && res.flux_2_10_cgs.is_finite());
+        assert!(res.fe_centroid_kev > 4.0 && res.fe_centroid_kev < 7.0);
+        assert!(
+            res.fe_line_profile
+                .iter()
+                .all(|p| p.flux_active.is_finite() && p.flux_active >= 0.0)
+        );
     }
 }

@@ -13,7 +13,7 @@ import type {
   TransferPresetId,
 } from '../types';
 
-export const APP_VERSION = '0.8.0';
+export const APP_VERSION = '0.9.0';
 
 export const EMISSION_LINES_12: EmissionLineSpec[] = [
   { id: 'Ha_6563', label: 'Hα 6563 Å', short: 'Hα', wave_a: 6562.81, band: 'Optical', sb_min: -21.5, sb_max: -14.5, colormap: 'inferno' },
@@ -49,16 +49,52 @@ export interface DustLawSpec {
   id: DustLawId;
   label: string;
   shortLabel: string;
-  vec: [number, number, number]; // Wavelength-dependent extinction A_i, A_r, A_g
-  scat: number;                  // Henyey-Greenstein forward scattering weight
+  vec: [number, number, number]; // Wavelength-dependent extinction A_i/A_V, A_r/A_V, A_g/A_V at SDSS (0.748, 0.617, 0.469) um
+  scat: number;                  // Henyey-Greenstein forward scattering weight (0 for pure extinction or effective attenuation)
+  source: string;                // Literature provenance for vec and scat
 }
 
 export const DUST_LAWS: DustLawSpec[] = [
-  { id: 'skirt', label: 'SKIRT (THEMIS + HG)', shortLabel: 'SKIRT THEMIS', vec: [0.58, 0.78, 1.15], scat: 0.45 },
-  { id: 'temet', label: 'Temet MW (Cardelli+89)', shortLabel: 'Temet MW', vec: [0.68, 0.89, 1.17], scat: 0.25 },
-  { id: 'calzetti', label: 'Calzetti+00 starburst', shortLabel: 'Calzetti+00', vec: [0.73, 0.89, 1.16], scat: 0.15 },
-  { id: 'cardelli', label: 'Milky Way (CCM89)', shortLabel: 'CCM89 MW', vec: [0.66, 0.88, 1.22], scat: 0.0 },
-  { id: 'pei', label: 'FIRE Studio (Pei+92)', shortLabel: 'Pei+92', vec: [0.65, 0.84, 1.19], scat: 0.0 },
+  {
+    id: 'skirt',
+    label: 'SKIRT (THEMIS + HG)',
+    shortLabel: 'SKIRT THEMIS',
+    vec: [0.58, 0.78, 1.15],
+    scat: 0.45,
+    source: 'Jones et al. (2017) A&A 602, A46 / Camps & Baes (2020) A&C 31, 100381 (THEMIS diffuse-ISM 3-band WebGL effective approximation + HG scattering)',
+  },
+  {
+    id: 'temet',
+    label: 'Temet MW (Cardelli+89)',
+    shortLabel: 'Temet MW',
+    vec: [0.673, 0.887, 1.224],
+    scat: 0.25,
+    source: 'Cardelli, Clayton & Mathis (1989) ApJ 345, 245 (R_V = 3.1) via Schlegel, Finkbeiner & Davis (1998) ApJ 500, 525 Table 6 (A_{i,r,g}/E(B-V) = 2.086, 2.751, 3.793; A_lambda/A_V = A_lambda/3.1) + HG scattering',
+  },
+  {
+    id: 'calzetti',
+    label: 'Calzetti+00 starburst',
+    shortLabel: 'Calzetti+00',
+    vec: [0.694, 0.880, 1.176],
+    scat: 0.0,
+    source: 'Calzetti et al. (2000) ApJ 533, 682 Eq. (4) (R_V = 4.05) at SDSS i,r,g (0.748, 0.617, 0.469 um); effective attenuation curve (scattering already included, scat = 0)',
+  },
+  {
+    id: 'cardelli',
+    label: 'Milky Way (CCM89)',
+    shortLabel: 'CCM89 MW',
+    vec: [0.673, 0.887, 1.224],
+    scat: 0.0,
+    source: 'Cardelli, Clayton & Mathis (1989) ApJ 345, 245 (R_V = 3.1) via Schlegel, Finkbeiner & Davis (1998) ApJ 500, 525 Table 6 (A_{i,r,g}/E(B-V) = 2.086, 2.751, 3.793; A_lambda/A_V = A_lambda/3.1)',
+  },
+  {
+    id: 'pei',
+    label: 'FIRE Studio (Pei+92)',
+    shortLabel: 'Pei+92',
+    vec: [0.658, 0.863, 1.202],
+    scat: 0.0,
+    source: 'Pei (1992) ApJ 395, 130 Eq. (20) & Table 4 Milky Way (R_V = 3.08), xi(lambda)/xi(0.55 um) at SDSS i,r,g (0.748, 0.617, 0.469 um)',
+  },
 ];
 
 export const DUST_LAW_MAP: Record<DustLawId, DustLawSpec> = Object.fromEntries(
@@ -100,7 +136,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     rangeLabel: '31 AU – 1 kpc',
     statsLabel: '6 regimes, 720 rays',
     pluralNoun: 'regimes',
-    objectCount: 6,
+    singularNoun: 'regime',
     unit: 'pc',
     defaultBoxSize: 250,
     defaultImpactMax: 120,
@@ -110,9 +146,9 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'CGM',
     name: 'Circumgalactic Medium',
     rangeLabel: '12 pc – 400 kpc',
-    statsLabel: '507 galaxies, 9 suites',
+    statsLabel: '507 galaxies, 15 suites',
     pluralNoun: 'galaxies',
-    objectCount: 507,
+    singularNoun: 'galaxy',
     unit: 'kpc',
     defaultBoxSize: 320,
     defaultImpactMax: 150,
@@ -124,7 +160,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     rangeLabel: '15 kpc – 4 Mpc',
     statsLabel: '382 clusters',
     pluralNoun: 'clusters',
-    objectCount: 382,
+    singularNoun: 'cluster',
     unit: 'Mpc',
     defaultBoxSize: 3.2,
     defaultImpactMax: 1.5,
@@ -136,7 +172,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     rangeLabel: '25 kpc – 303 Mpc',
     statsLabel: '6 whole-box volumes',
     pluralNoun: 'volumes',
-    objectCount: 6,
+    singularNoun: 'volume',
     unit: 'Mpc',
     defaultBoxSize: 100,
     defaultImpactMax: 45,
@@ -248,7 +284,7 @@ export const IONS_16: IonTransition[] = [
   { id: 'OVII_21.6', ion: 'OVII', wavelengthA: 21.6019, label: 'OVII 21.6', band: 'X-ray', logTpeak: 6.3, fOsc: 0.696, gamma: 3.31e12, defaultEnabled: true },
   { id: 'OVIII_18.97', ion: 'OVIII', wavelengthA: 18.9689, label: 'OVIII 18.97', band: 'X-ray', logTpeak: 6.5, fOsc: 0.416, gamma: 2.57e12, defaultEnabled: true },
   { id: 'NeIX_13.45', ion: 'NeIX', wavelengthA: 13.447, label: 'NeIX 13.45', band: 'X-ray', logTpeak: 6.6, fOsc: 0.724, gamma: 8.87e12, defaultEnabled: true },
-  { id: 'FeXVII_15.01', ion: 'FeXVII', wavelengthA: 15.014, label: 'FeXVII 15.01', band: 'X-ray', logTpeak: 6.75, fOsc: 2.49, gamma: 2.70e13, defaultEnabled: true },
+  { id: 'FeXVII_15.01', ion: 'FeXVII', wavelengthA: 15.014, label: 'FeXVII 15.01', band: 'X-ray', logTpeak: 6.75, fOsc: 2.31, gamma: 2.28e13, defaultEnabled: true },
 ];
 
 interface RawCatalogEntry {
@@ -287,6 +323,13 @@ function resolveHostedPack(raw: RawCatalogEntry): {
     const vizBaseUrl = raw.vizUrl
       ? expand(raw.vizUrl)
       : `https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/${rawId}/viz/`;
+    if (raw.id === 'ism-RTML_50pc') {
+      return {
+        baseUrl: '/portals/ism/data/',
+        vizBaseUrl,
+        vizManifestUrl: '/portals/ism/data/viz/manifest_v2.json',
+      };
+    }
     const baseUrl =
       raw.baseUrl && raw.baseUrl.startsWith('http')
         ? ensureTrailingSlash(raw.baseUrl)
@@ -311,6 +354,16 @@ function resolveHostedPack(raw: RawCatalogEntry): {
   }
 
   if (raw.scale === 'ICM') {
+    if (raw.id === 'icm-tngc_h14258311') {
+      const vizBaseUrl = raw.vizUrl
+        ? expand(raw.vizUrl)
+        : 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-3d-0/resolve/main/tngc_h14258311/viz/';
+      return {
+        baseUrl: '/portals/icm/data/',
+        vizBaseUrl,
+        vizManifestUrl: '/portals/icm/data/viz/manifest_v2.json',
+      };
+    }
     const baseUrl =
       raw.baseUrl && raw.baseUrl.startsWith('http')
         ? ensureTrailingSlash(raw.baseUrl)
@@ -323,6 +376,13 @@ function resolveHostedPack(raw: RawCatalogEntry): {
   const vizBaseUrl = raw.vizUrl
     ? expand(raw.vizUrl)
     : `https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main/${rawId}/viz/`;
+  if (raw.id === 'igm-simba100_cosmic_web') {
+    return {
+      baseUrl: '/portals/igm/data/',
+      vizBaseUrl,
+      vizManifestUrl: '/portals/igm/data/viz/manifest_v2.json',
+    };
+  }
   const baseUrl =
     raw.baseUrl && raw.baseUrl.startsWith('http')
       ? ensureTrailingSlash(raw.baseUrl)
@@ -463,7 +523,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'ISM',
     suite: 'RTML-Athena++',
     redshift: 0,
-    massLabel: 'L = 0.0 pc',
+    massLabel: 'L = 50 pc',
     m200c: 10000000,
     mstar: 100000,
     r200c: 0.025,
@@ -482,7 +542,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'ISM',
     suite: 'TIGRESS / PRFM Clustered-SN Superbubble',
     redshift: 0,
-    massLabel: 'L = 0.2 pc',
+    massLabel: 'L = 500 pc',
     m200c: 320000000,
     mstar: 18000000,
     r200c: 0.25,
@@ -501,7 +561,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'CGM',
     suite: 'TNG50-1',
     redshift: 0,
-    massLabel: 'M* = 10^111400000000.00 M☉',
+    massLabel: 'M★ 10¹¹˙⁰ M☉',
     m200c: 1595000000000,
     mstar: 111400000000,
     r200c: 246.4,
@@ -520,7 +580,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'CGM',
     suite: 'FIRE-2',
     redshift: 0,
-    massLabel: 'M* = 10^93138547065.20 M☉',
+    massLabel: 'M★ 10¹¹˙⁰ M☉',
     m200c: 1076096794624,
     mstar: 93138547065.2,
     r200c: 211,
@@ -539,7 +599,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'CGM',
     suite: 'Auriga',
     redshift: 0,
-    massLabel: 'M* = 10^366052814.20 M☉',
+    massLabel: 'M★ 10⁸˙⁶ M☉',
     m200c: 47869877212.3,
     mstar: 366052814.2,
     r200c: 103.6,
@@ -558,7 +618,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'ICM',
     suite: 'TNG-Cluster',
     redshift: 0,
-    massLabel: 'M200c = 10^705475958167257.12 M☉',
+    massLabel: 'M₂₀₀ 10¹⁴˙⁸ M☉',
     m200c: 705475958167257.1,
     mstar: 2998331857100.7,
     r200c: 1877.1,
@@ -577,7 +637,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'IGM',
     suite: 'SIMBA-100',
     redshift: 0,
-    massLabel: 'L = 18.4 Mpc',
+    massLabel: 'L = 147.1 Mpc',
     m200c: 1444000000000000,
     mstar: 35000000000000,
     r200c: 18382.35,
@@ -596,7 +656,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'IGM',
     suite: 'TNG100-1',
     redshift: 0,
-    massLabel: 'L = 13.8 Mpc',
+    massLabel: 'L = 110.7 Mpc',
     m200c: 770200000000000,
     mstar: 19200000000000,
     r200c: 13839.68,
@@ -611,6 +671,12 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
 ];
 
 export const CATALOG_TOTAL_COUNT = 901;
+
+/** "1 cluster", "3 galaxies": count label for a scale, with the correct singular. */
+export function scaleObjectLabel(scale: ScaleId, n: number): string {
+  const meta = SCALES[scale];
+  return `${n} ${n === 1 ? meta.singularNoun : meta.pluralNoun}`;
+}
 
 export const CATALOG_OBJECTS: CosmicObject[] = SEED_CATALOG_RAW.map(normalizeEntry);
 

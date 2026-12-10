@@ -1,11 +1,23 @@
 import '../styles/settings-modal.css';
+import '../styles/settings-accent-theme.css';
+import '../styles/accent-themes-optional.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { canInstallBackend, installBackendPackage, installFailureLine } from '../lib/backendInstall';
+import { ManagedEnvsSection } from './ManagedEnvsSection';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { API_BASE, syncServerCacheQuota } from '../api/client';
+import { API_BASE, getClientCacheBytes, syncServerCacheQuota } from '../api/client';
+import {
+  cancelDesktopOpenRouterOAuthListener,
+  fetchBackendsStatusJson,
+  isTauriRuntime,
+} from '../api/coreClient';
 import {
   buildOpenRouterAuthUrl,
   createPkcePair,
   detectLocalAiProviders,
+  generateOAuthState,
+  runDesktopOpenRouterOAuth,
+  storeOAuthState,
   storePkceVerifier,
   type DetectedAiProviders,
 } from '../lib/aiAuth';
@@ -25,7 +37,9 @@ import {
   WORKSPACE_LAYOUT_PRESETS,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
+  getAiModelCapabilities,
   getAiProviderApiKey,
+  getEffectiveAiKeyStorageMode,
   isAiSessionStorageOptIn,
   sanitizeBaseUrl,
   setAiKeyStorageMode,
@@ -71,11 +85,24 @@ import {
 import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
-import { SHORTCUT_GROUPS } from './ShortcutsModal';
+import { SHORTCUT_GROUPS, shortcutScope } from './ShortcutsModal';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
+import {
+  FPS_CAP_OPTIONS,
+  IONIZATION_TABLE_OPTIONS,
+  RENDERER_OPTIONS,
+  activeLayoutPresetId,
+  backendUpstreamState,
+  controlState,
+  effectiveBackendMode,
+  effectiveFpsCap,
+  effectiveRendererPreference,
+  settingsControlRules,
+} from '../lib/controlRules';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import {
@@ -165,6 +192,8 @@ export interface BackendPackageStatusItem {
   version: string | null;
   mode: BackendExecutionMode;
   effective_mode?: string;
+  /** False when the package is detected but HaloSight does not execute it (built-in engine runs). */
+  upstream_exec?: boolean;
   install_cmd: string;
   upgrade_cmd?: string;
   mamba_cmd?: string;
@@ -245,7 +274,8 @@ export function buildBulkMissingBackendsCommand(
       pushUnique(pipInstallPkgs, pipMatch[1].trim().split(/\s+/));
       continue;
     }
-    pushUnique(extraCmds, [raw]);
+    // Source-build hints ("No pip package: ...") are not shell commands; keep them out of the chain.
+    if (/^(pip|mamba|conda)\s/.test(raw)) pushUnique(extraCmds, [raw]);
   }
 
   const parts: string[] = [];
@@ -374,13 +404,17 @@ function renderShortcutTableRows(): string {
     const rows = group.items
       .map((item) => {
         const keysHtml = item.keys
-          .map((k) => `<kbd class="kbd settings-shortcut-key">${escapeHtml(k)}</kbd>`)
+          .map((k) => `<kbd class="kbd settings-shortcut-key">${escapeHtml(formatShortcutLabel(k))}</kbd>`)
           .join('<span class="settings-shortcut-or" aria-hidden="true">/</span>');
-        const keywords = `${group.title} ${item.description} ${item.keys.join(' ')}`.toLowerCase();
+        const keywords = `${group.title} ${item.description} ${item.keys.map((k) => formatShortcutLabel(k)).join(' ')}`.toLowerCase();
         return `
           <tr class="settings-shortcut-row" data-shortcut-item data-search-text="${escapeHtml(keywords)}">
             <td class="settings-shortcut-cat">${escapeHtml(group.title)}</td>
-            <td class="settings-shortcut-desc">${escapeHtml(item.description)}</td>
+            <td class="settings-shortcut-desc">${escapeHtml(item.description)}${
+              shortcutScope(group, item)
+                ? ` <span class="shortcuts-scope">${escapeHtml(shortcutScope(group, item))}</span>`
+                : ''
+            }</td>
             <td class="settings-shortcut-keys">${keysHtml}</td>
           </tr>
         `;
@@ -419,9 +453,13 @@ export class SettingsModal {
   private backendsCmdFlavor: BackendCmdFlavor = 'pip';
   private backendsLoading = false;
   private backendsError: string | null = null;
+  /** The running or last finished in-app install, shown under its row. */
+  private backendInstall: { id: string; line: string; running: boolean } | null = null;
+  private managedEnvs: ManagedEnvsSection | null = null;
   private aiTestAbort: AbortController | null = null;
   private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
+  private desktopOAuthListenerId: string | null = null;
   private lastDetected: DetectedAiProviders | null = null;
   private lastDiscoverySummary: AiAuthDiscoverySummary | null = null;
   private detectError: string | null = null;
@@ -481,6 +519,7 @@ export class SettingsModal {
       }
       if (this.activeTab === 'scientific_backends') {
         void this.refreshBackendsStatus(false);
+        void this.managedEnvs?.refresh();
       }
     }
       this._bindRovingTablists();
@@ -499,6 +538,7 @@ export class SettingsModal {
     this.abortAiTestProbe();
     this.resetAiKeyInputState();
     this.abortDetectProbe();
+    this.abortDesktopOAuth();
     this.disarmResetButtons();
     if (!opts.silent) {
       uisfx.play('popover-close');
@@ -528,6 +568,7 @@ export class SettingsModal {
     }
     if (normalized === 'scientific_backends' && this.openState) {
       void this.refreshBackendsStatus(false);
+      void this.managedEnvs?.refresh();
     }
   }
 
@@ -598,6 +639,9 @@ export class SettingsModal {
       }
 
       for (const grp of groups) {
+        if (grp.hasAttribute('data-search-row') && !grp.hidden) {
+          continue;
+        }
         const childRows = Array.from(grp.querySelectorAll<HTMLElement>('[data-search-row], [data-shortcut-item]'));
         if (childRows.length > 0) {
           grp.hidden = !childRows.some((c) => !c.hidden);
@@ -630,7 +674,7 @@ export class SettingsModal {
           <div class="settings-header-left">
             <span class="settings-header-icon" aria-hidden="true">${renderShellGlassIcon('settings-gear', 22)}</span>
             <h2 id="cgs-settings-title" class="settings-title">Settings</h2>
-            <kbd class="kbd settings-shortcut-badge">⌘,</kbd>
+            <kbd class="kbd settings-shortcut-badge">${formatShortcutLabel('Mod+,')}</kbd>
           </div>
           <div class="settings-header-actions">
             <button type="button" class="mini-pill-btn" data-action="export-settings" aria-label="Export settings JSON">Export JSON</button>
@@ -723,14 +767,14 @@ export class SettingsModal {
 
               <div class="settings-group" data-slot="experience-mode-group">
                 <div class="settings-group-heading">Experience Mode</div>
-                <div class="settings-row" data-search-row data-search-keywords="experience mode beginner guided advanced research hints callouts onboarding">
+                <div class="settings-row" data-search-row data-search-keywords="experience mode beginner guided advanced hints explanations physical intuition onboarding">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Workspace Experience</div>
-                    <div class="settings-row-sub">Guided mode shows plain-language scientific hints; Advanced mode keeps the full workbench quiet. All tools remain available in both modes.</div>
+                    <div class="settings-row-sub">Guided turns Physical Intuition cards on by default in Spectra and the Labs Hub. Every tool stays available in both modes.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Workspace experience mode">
-                    <button type="button" class="segmented-btn" data-setting-seg="experienceMode" data-value="guided" aria-pressed="false">Guided / Beginner</button>
-                    <button type="button" class="segmented-btn active" data-setting-seg="experienceMode" data-value="advanced" aria-pressed="true">Advanced Research</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="experienceMode" data-value="guided" aria-pressed="false">Guided</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="experienceMode" data-value="advanced" aria-pressed="true">Advanced</button>
                   </div>
                 </div>
               </div>
@@ -816,6 +860,50 @@ export class SettingsModal {
                     <button type="button" class="segmented-btn active" data-setting-seg="fontScale" data-value="100">100%</button>
                     <button type="button" class="segmented-btn" data-setting-seg="fontScale" data-value="110">110%</button>
                     <button type="button" class="segmented-btn" data-setting-seg="fontScale" data-value="120">120%</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="3d brightness exposure volume luminance postfx">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">
+                      <span>3D Brightness (Exposure)</span>
+                      <span class="settings-value-badge mono" data-slot="viewport-exposure-val">1.00x</span>
+                    </div>
+                    <div class="settings-row-sub">Live GPU post-processing exposure multiplier for the 3D viewport (0.5x to 3.5x).</div>
+                  </div>
+                  <div class="settings-range-wrap">
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="3.5"
+                      step="0.05"
+                      value="1"
+                      class="settings-range"
+                      data-setting-range="viewportExposure"
+                      aria-label="3D Brightness Exposure multiplier"
+                    />
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="ui brightness display contrast luminance overall">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">
+                      <span>UI Brightness</span>
+                      <span class="settings-value-badge mono" data-slot="ui-brightness-val">100%</span>
+                    </div>
+                    <div class="settings-row-sub">Overall application display brightness (80% to 135%).</div>
+                  </div>
+                  <div class="settings-range-wrap">
+                    <input
+                      type="range"
+                      min="80"
+                      max="135"
+                      step="5"
+                      value="100"
+                      class="settings-range"
+                      data-setting-range="uiBrightness"
+                      aria-label="UI Brightness percentage"
+                    />
                   </div>
                 </div>
 
@@ -958,7 +1046,7 @@ export class SettingsModal {
                     aria-checked="true"
                     class="settings-switch"
                     data-setting="tooltipsEnabled"
-                    aria-label="Enable Tooltips Across Studio"
+                    aria-label="Enable Tooltips"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
 
@@ -1016,21 +1104,6 @@ export class SettingsModal {
                     class="settings-switch"
                     data-setting="tooltipShowPhysics"
                     aria-label="Show Physics Equations and Units in Tooltips"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
-
-                <div class="settings-row" data-search-row data-search-keywords="beginner explanations scientific intuition callouts progressive disclosure">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Beginner Explanations</div>
-                    <div class="settings-row-sub">Show progressive-disclosure scientific intuition callouts.</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="false"
-                    class="settings-switch"
-                    data-setting="showBeginnerExplanations"
-                    aria-label="Show Beginner Scientific Explanations"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
               </div>
@@ -1177,10 +1250,10 @@ export class SettingsModal {
                     <div class="settings-row-sub">Preferred 3D volume raymarcher backend.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Renderer preference">
-                    <button type="button" class="segmented-btn active" data-setting-seg="rendererPreference" data-value="auto">Auto WebGPU</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="webgpu">WebGPU</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="webgl2">WebGL2</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="cpu">CPU</button>
+                    ${RENDERER_OPTIONS.map(
+                      (o) =>
+                        `<button type="button" class="segmented-btn${o.value === 'auto' ? ' active' : ''}" data-setting-seg="rendererPreference" data-value="${o.value}">${o.label}</button>`,
+                    ).join('')}
                   </div>
                 </div>
 
@@ -1218,10 +1291,10 @@ export class SettingsModal {
                     <div class="settings-row-sub">Maximum 3D viewport frames per second.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Frame rate cap">
-                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="30">30 FPS</button>
-                    <button type="button" class="segmented-btn active" data-setting-seg="fpsCap" data-value="60">60 FPS</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="120">120 FPS</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="0">Uncapped</button>
+                    ${FPS_CAP_OPTIONS.map(
+                      (o) =>
+                        `<button type="button" class="segmented-btn${o.value === 60 ? ' active' : ''}" data-setting-seg="fpsCap" data-value="${o.value}">${o.label}</button>`,
+                    ).join('')}
                   </div>
                 </div>
 
@@ -1284,15 +1357,16 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="ionization table hm12 fg20 cie cloudy uvb">
+                <div class="settings-row" data-search-row data-search-keywords="ionization table fg11 hm12 fg20 cie cloudy uvb">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Ionization Table Default</div>
-                    <div class="settings-row-sub">Photoionization / collisional equilibrium table for ion fractions.</div>
+                    <div class="settings-row-sub">Ion-fraction table for spectra and the CLOUDY toolkit background.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Ionization table">
-                    <button type="button" class="segmented-btn active" data-setting-seg="ionizationTable" data-value="hm12">HM12</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="ionizationTable" data-value="fg20">FG20</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="ionizationTable" data-value="cie">CIE</button>
+                    ${IONIZATION_TABLE_OPTIONS.map(
+                      (o) =>
+                        `<button type="button" class="segmented-btn${o.value === 'fg11' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
+                    ).join('')}
                   </div>
                 </div>
 
@@ -1344,7 +1418,7 @@ export class SettingsModal {
                         <span>IllustrisTNG API Key</span>
                         <span class="settings-status-pill" data-diag="tng-key-badge">Checking...</span>
                       </div>
-                      <div class="settings-row-sub" data-diag="tng-meta">Saved in browser localStorage by default (never logged or exported).</div>
+                      <div class="settings-row-sub" data-diag="tng-meta">Stored in browser localStorage when "Remember key locally" is checked (never logged or exported).</div>
                     </div>
                     <button type="button" class="mini-pill-btn" data-action="open-tng-tab">Open TNG Tab</button>
                   </div>
@@ -1446,10 +1520,12 @@ export class SettingsModal {
               <div
                 class="settings-group settings-offline-packs-section"
                 data-section="offline-data-packs"
-                data-search-row
-                data-search-keywords="offline data packs local cache cgs-pack preview 64 256 mmap hugging face archive streaming"
               >
-                <div class="settings-row settings-row-stacked settings-offline-header-row">
+                <div
+                  class="settings-row settings-row-stacked settings-offline-header-row"
+                  data-search-row
+                  data-search-keywords="offline data packs local cache cgs-pack preview 64 256 mmap hugging face archive streaming"
+                >
                   <div class="settings-offline-head">
                     <div class="settings-row-text">
                       <div class="settings-row-title">Offline Data Packs &amp; Cache</div>
@@ -1560,6 +1636,19 @@ export class SettingsModal {
                 <div class="settings-backends-error" data-slot="backends-error" role="alert" hidden></div>
               </div>
 
+              <div class="settings-diag-card settings-backends-env-card settings-envs-card" data-slot="managed-envs" data-search-row data-search-keywords="managed environments install update remove repair uv lock pinned disk cache">
+                <div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Loading managed environments">
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:42%"></div>
+                    <div class="cgs-skeleton-line" style="width:76%"></div>
+                  </div>
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:36%"></div>
+                    <div class="cgs-skeleton-line" style="width:68%"></div>
+                  </div>
+                </div>
+              </div>
+
               <div class="settings-group settings-backends-toolbar" data-search-row data-search-keywords="filter search pip mamba upgrade install command upstream preview">
                 <div class="settings-backends-controls-row">
                   <input
@@ -1598,7 +1687,20 @@ export class SettingsModal {
               </div>
 
               <div class="settings-backends-list" data-slot="backends-list" role="list" aria-label="Upstream astrophysics packages">
-                <div class="settings-backends-empty">Loading scientific backends...</div>
+                <div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Loading scientific backends">
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:34%"></div>
+                    <div class="cgs-skeleton-line" style="width:78%"></div>
+                  </div>
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:28%"></div>
+                    <div class="cgs-skeleton-line" style="width:72%"></div>
+                  </div>
+                  <div class="cgs-skeleton-card">
+                    <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:40%"></div>
+                    <div class="cgs-skeleton-line" style="width:64%"></div>
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -1620,7 +1722,7 @@ export class SettingsModal {
                 <div class="settings-row settings-row-stack" data-search-row data-search-keywords="detect local providers env ollama vllm claude codex gemini cli openrouter oauth google pkce sign in">
                   <div class="settings-row-top">
                     <div class="settings-row-text">
-                      <div class="settings-row-title">Zero-Friction Authentication</div>
+                      <div class="settings-row-title">AI Provider Sign-In</div>
                       <div class="settings-row-sub">Detect server environment keys (never sent to browser), local Ollama models, and installed CLIs (claude, codex, gemini, ollama, vllm), or sign in via OpenRouter OAuth PKCE.</div>
                     </div>
                   </div>
@@ -1787,7 +1889,7 @@ export class SettingsModal {
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Tool execution policy">
                     <button type="button" class="segmented-btn active" data-setting-seg="aiToolPolicy" data-value="ask">Ask Before Compute</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="read_only_auto">Auto Read-Only</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="auto_readonly">Auto Read-Only</button>
                     <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="full_auto">Full Auto</button>
                   </div>
                 </div>
@@ -1825,9 +1927,9 @@ export class SettingsModal {
                       class="settings-text-input mono"
                       data-slot="ai-max-steps"
                       min="1"
-                      max="50"
+                      max="5"
                       step="1"
-                      value="12"
+                      value="5"
                       aria-label="Maximum tool steps per run"
                     />
                   </div>
@@ -1925,6 +2027,17 @@ export class SettingsModal {
   }
 
   private bindEvents(): void {
+    // Capture phase: a control marked aria-disabled by applyControlRules never acts.
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if ((e.target as Element | null)?.closest?.('[aria-disabled="true"]')) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      },
+      true,
+    );
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
         this.close();
@@ -2015,6 +2128,8 @@ export class SettingsModal {
     });
 
     this.bindBackendsEvents();
+    const envsHost = this.el.querySelector<HTMLElement>('[data-slot="managed-envs"]');
+    if (envsHost) this.managedEnvs = new ManagedEnvsSection(envsHost, (title, detail) => this.opts.onNotify?.(title, detail));
 
     // Segmented controls
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting-seg]').forEach((btn) => {
@@ -2149,6 +2264,7 @@ export class SettingsModal {
     // Reasoning effort segmented buttons
     this.el.querySelectorAll<HTMLButtonElement>('[data-ai-effort]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') === 'true') return;
         const effort = btn.dataset.aiEffort as AiReasoningEffort;
         if (!effort) return;
         uisfx.play('select');
@@ -2158,19 +2274,33 @@ export class SettingsModal {
     });
 
     // Temperature & Max Output Tokens
+    const parseFiniteInputNumber = (raw: string): number | null => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : null;
+    };
+
     const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
     tempInput?.addEventListener('change', () => {
+      if (tempInput.readOnly || tempInput.getAttribute('aria-disabled') === 'true') return;
       const cur = settingsStore.get();
-      settingsStore.updateAiProviderProfile(cur.aiProvider, {
-        temperature: Number(tempInput.value),
-      });
+      const n = parseFiniteInputNumber(tempInput.value);
+      if (n !== null) {
+        settingsStore.updateAiProviderProfile(cur.aiProvider, { temperature: n });
+      }
+      const next = settingsStore.get();
+      tempInput.value = String(next.aiProfiles[next.aiProvider]?.temperature ?? 0.2);
     });
     const maxTokInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-tokens"]');
     maxTokInput?.addEventListener('change', () => {
       const cur = settingsStore.get();
-      settingsStore.updateAiProviderProfile(cur.aiProvider, {
-        maxOutputTokens: Number(maxTokInput.value),
-      });
+      const n = parseFiniteInputNumber(maxTokInput.value);
+      if (n !== null) {
+        settingsStore.updateAiProviderProfile(cur.aiProvider, { maxOutputTokens: n });
+      }
+      const next = settingsStore.get();
+      maxTokInput.value = String(next.aiProfiles[next.aiProvider]?.maxOutputTokens ?? 4096);
     });
 
     // Tool allowlist checkboxes
@@ -2193,11 +2323,19 @@ export class SettingsModal {
     });
     const maxStepsInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-steps"]');
     maxStepsInput?.addEventListener('change', () => {
-      settingsStore.update({ aiMaxToolSteps: Number(maxStepsInput.value) });
+      const n = parseFiniteInputNumber(maxStepsInput.value);
+      if (n !== null) {
+        settingsStore.update({ aiMaxToolSteps: n });
+      }
+      maxStepsInput.value = String(settingsStore.get().aiMaxToolSteps);
     });
     const tokenBudgetInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-token-budget"]');
     tokenBudgetInput?.addEventListener('change', () => {
-      settingsStore.update({ aiTokenBudget: Number(tokenBudgetInput.value) });
+      const n = parseFiniteInputNumber(tokenBudgetInput.value);
+      if (n !== null) {
+        settingsStore.update({ aiTokenBudget: n });
+      }
+      tokenBudgetInput.value = String(settingsStore.get().aiTokenBudget);
     });
 
     // Test Connection button
@@ -2228,6 +2366,10 @@ export class SettingsModal {
         const key = input.dataset.settingRange;
         if (key === 'defaultSpectraSplitPct') {
           settingsStore.update({ defaultSpectraSplitPct: Number(input.value) });
+        } else if (key === 'viewportExposure') {
+          settingsStore.update({ viewportExposure: Number(input.value) });
+        } else if (key === 'uiBrightness') {
+          settingsStore.update({ uiBrightness: Number(input.value) / 100 });
         } else if (key === 'terminalFontSize') {
           settingsStore.update({ terminalFontSize: Number(input.value) });
         } else if (key === 'terminalHeightPx') {
@@ -2253,6 +2395,7 @@ export class SettingsModal {
         const key = input.dataset.settingInput;
         if (key === 'slurmPartition') {
           settingsStore.update({ slurmPartition: input.value });
+          input.value = settingsStore.get().slurmPartition;
         } else if (key === 'aiBaseUrl') {
           const cur = settingsStore.get();
           const defUrl = AI_PROVIDER_DEFAULTS[cur.aiProvider].baseUrl;
@@ -2267,6 +2410,7 @@ export class SettingsModal {
         } else if (key === 'aiModelId') {
           const cur = settingsStore.get();
           settingsStore.updateAiProviderProfile(cur.aiProvider, { modelId: input.value });
+          input.value = settingsStore.get().aiModelId;
         }
       });
     });
@@ -2276,7 +2420,11 @@ export class SettingsModal {
       input.addEventListener('change', () => {
         const key = input.dataset.settingNumber;
         if (key === 'slurmCores') {
-          settingsStore.update({ slurmCores: Number(input.value) });
+          const n = parseFiniteInputNumber(input.value);
+          if (n !== null) {
+            settingsStore.update({ slurmCores: n });
+          }
+          input.value = String(settingsStore.get().slurmCores);
         }
       });
     });
@@ -2286,6 +2434,8 @@ export class SettingsModal {
     const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
     tngRemember?.addEventListener('change', () => {
       setTngRememberSessionEnabled(tngRemember.checked);
+      this.syncKeyBadges();
+      if (this.openState) void this.refreshDiagnostics();
     });
     this.el.querySelector('[data-action="save-tng-key"]')?.addEventListener('click', () => {
       if (!tngInput) return;
@@ -2480,6 +2630,15 @@ export class SettingsModal {
         const res = settingsStore.importJson(text);
         if (res.ok) {
           uisfx.play('select');
+          const imported = settingsStore.get();
+          if (res.appliedKeys.includes('cacheQuotaMb')) {
+            void syncServerCacheQuota(imported.cacheQuotaMb).then(() => {
+              if (this.openState) void this.refreshDiagnostics();
+            });
+          }
+          if (res.appliedKeys.includes('backendModeByToolkit')) {
+            void this.syncImportedBackendModes(imported.backendModeByToolkit);
+          }
           this.opts.onNotify?.('Settings imported', `Applied ${res.appliedKeys.length} preferences`);
         } else {
           this.opts.onNotify?.('Import failed', res.error ?? 'Invalid settings JSON');
@@ -2531,7 +2690,13 @@ export class SettingsModal {
         this.disarmResetButtons();
         uisfx.play('select');
         settingsStore.reset();
+        store.patch({ swapPanes: false });
+        setPreferLocalOfflinePacks(true);
+        this.syncOfflineDataPacksUI();
         this.resetBackendModes();
+        void syncServerCacheQuota(settingsStore.get().cacheQuotaMb).then(() => {
+          if (this.openState) void this.refreshDiagnostics();
+        });
         this.opts.onNotify?.('Settings restored to defaults', 'All categories reset');
       });
     });
@@ -2639,7 +2804,15 @@ export class SettingsModal {
       if (statusEl && statusEl.textContent?.startsWith('Probing ')) {
         statusEl.textContent = '';
       }
+      this.renderAuthDiscoverySummary?.(false);
     }
+  }
+
+  private abortDesktopOAuth(): void {
+    const listenerId = this.desktopOAuthListenerId;
+    if (!listenerId) return;
+    this.desktopOAuthListenerId = null;
+    void cancelDesktopOpenRouterOAuthListener(listenerId);
   }
 
   private resetAiKeyInputState(): void {
@@ -2742,9 +2915,9 @@ export class SettingsModal {
 
   private syncKeyBadges(): void {
     const hasTng = Boolean(getTngSessionApiKey());
-    const clearTngBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-tng-key"]');
+    const clearTngBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="clear-tng-key"]');
     if (clearTngBtn) clearTngBtn.hidden = !hasTng;
-    const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
+    const tngRemember = this.el?.querySelector?.<HTMLInputElement>('[data-slot="tng-remember-session"]');
     if (tngRemember) tngRemember.checked = isTngRememberSessionEnabled();
 
     const settings = settingsStore.get();
@@ -2752,8 +2925,9 @@ export class SettingsModal {
     const activeDef = AI_PROVIDER_DEFAULTS[activeProvider];
     const hasAi = Boolean(getAiProviderApiKey(activeProvider));
     const mode = getAiKeyStorageMode(activeProvider);
+    const serverEnvAllowed = this.lastDetected?.server_env_allowed !== false;
 
-    const aiBadge = this.el.querySelector<HTMLElement>('[data-slot="ai-key-badge"]');
+    const aiBadge = this.el?.querySelector?.<HTMLElement>('[data-slot="ai-key-badge"]');
     if (aiBadge) {
       if (!activeDef.requiresKey && !hasAi) {
         aiBadge.textContent = 'Local (No Key)';
@@ -2764,19 +2938,19 @@ export class SettingsModal {
         aiBadge.classList.add('is-on');
         aiBadge.classList.remove('is-off');
       } else if (settings.aiUseServerEnv) {
-        aiBadge.textContent = 'Server Env';
-        aiBadge.classList.add('is-on');
-        aiBadge.classList.remove('is-off');
+        aiBadge.textContent = serverEnvAllowed ? 'Server Env' : 'Env Locked';
+        aiBadge.classList.toggle('is-on', serverEnvAllowed);
+        aiBadge.classList.toggle('is-off', !serverEnvAllowed);
       } else {
         aiBadge.textContent = 'No Key';
         aiBadge.classList.remove('is-on');
         aiBadge.classList.add('is-off');
       }
     }
-    const clearAiBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-ai-key"]');
+    const clearAiBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="clear-ai-key"]');
     if (clearAiBtn) clearAiBtn.hidden = !hasAi;
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-ai-key-mode]').forEach((btn) => {
+    this.el?.querySelectorAll?.<HTMLButtonElement>('[data-ai-key-mode]')?.forEach((btn) => {
       const isActive = btn.dataset.aiKeyMode === mode;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-pressed', String(isActive));
@@ -2787,22 +2961,29 @@ export class SettingsModal {
       const def = AI_PROVIDER_DEFAULTS[p];
       const pHasKey = Boolean(getAiProviderApiKey(p));
       const pMode = getAiKeyStorageMode(p);
-      const dot = this.el.querySelector<HTMLElement>(`[data-ai-provider-dot="${p}"]`);
+      const pServerEnv =
+        def.requiresKey &&
+        !pHasKey &&
+        p === activeProvider &&
+        Boolean(settings.aiUseServerEnv);
+      const dot = this.el?.querySelector?.<HTMLElement>(`[data-ai-provider-dot="${p}"]`);
       if (dot) {
-        dot.classList.toggle('is-ready', pHasKey || !def.requiresKey);
+        dot.classList.toggle('is-ready', pHasKey || !def.requiresKey || (pServerEnv && serverEnvAllowed));
       }
-      const statusEl = this.el.querySelector<HTMLElement>(`[data-ai-provider-status="${p}"]`);
+      const statusEl = this.el?.querySelector?.<HTMLElement>(`[data-ai-provider-status="${p}"]`);
       if (statusEl) {
         if (!def.requiresKey && !pHasKey) {
           statusEl.textContent = 'Local';
         } else if (pHasKey) {
           statusEl.textContent = pMode === 'device' ? 'Device key' : 'Session key';
+        } else if (pServerEnv) {
+          statusEl.textContent = serverEnvAllowed ? 'Server env' : 'Env locked';
         } else {
           statusEl.textContent = 'No key';
         }
       }
     }
-    this.renderAuthDiscoverySummary(this.detectAbort !== null);
+    this.renderAuthDiscoverySummary?.(this.detectAbort !== null);
   }
 
   private syncAiProvidersUI(settings: StudioSettings): void {
@@ -2843,17 +3024,41 @@ export class SettingsModal {
       presetSel.value = def.modelPresets.includes(profile.modelId) ? profile.modelId : '__custom__';
     }
 
+    const caps = getAiModelCapabilities(active, profile.modelId);
+    const modelLabel = profile.modelId.trim() || 'This model';
+
     // Reasoning effort
     this.el.querySelectorAll<HTMLButtonElement>('[data-ai-effort]').forEach((btn) => {
-      const isActive = btn.dataset.aiEffort === profile.reasoningEffort;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-pressed', String(isActive));
+      if (!caps.supportsEffort) {
+        btn.setAttribute('aria-disabled', 'true');
+        btn.dataset.tooltip = `${modelLabel} does not support reasoning effort`;
+        btn.classList.remove('active');
+        btn.setAttribute('aria-pressed', 'false');
+      } else {
+        btn.removeAttribute('aria-disabled');
+        delete btn.dataset.tooltip;
+        const isActive = btn.dataset.aiEffort === profile.reasoningEffort;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      }
     });
 
     // Temperature & Max Output Tokens
     const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
-    if (tempInput && document.activeElement !== tempInput) {
-      tempInput.value = String(profile.temperature);
+    if (tempInput) {
+      if (caps.fixedTemperature !== null) {
+        tempInput.readOnly = true;
+        tempInput.setAttribute('aria-disabled', 'true');
+        tempInput.dataset.tooltip = `${modelLabel} fixes temperature at ${caps.fixedTemperature} (omitted from requests)`;
+        tempInput.value = String(caps.fixedTemperature);
+      } else {
+        tempInput.readOnly = false;
+        tempInput.removeAttribute('aria-disabled');
+        delete tempInput.dataset.tooltip;
+        if (document.activeElement !== tempInput) {
+          tempInput.value = String(profile.temperature);
+        }
+      }
     }
     const maxTokInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-tokens"]');
     if (maxTokInput && document.activeElement !== maxTokInput) {
@@ -2871,7 +3076,7 @@ export class SettingsModal {
     // Per-tool allowlist checkboxes
     this.el.querySelectorAll<HTMLInputElement>('[data-ai-tool-toggle]').forEach((cb) => {
       const id = cb.dataset.aiToolToggle as AiToolId;
-      if (id && id in settings.aiToolAllowlist) {
+      if (id && Object.prototype.hasOwnProperty.call(settings.aiToolAllowlist, id)) {
         cb.checked = Boolean(settings.aiToolAllowlist[id]);
         cb.closest('[data-ai-tool-chip]')?.classList.toggle('is-enabled', cb.checked);
       }
@@ -2908,6 +3113,7 @@ export class SettingsModal {
     this.el.querySelector('[data-action="refresh-backends"]')?.addEventListener('click', () => {
       uisfx.play('select');
       void this.refreshBackendsStatus(true);
+      void this.managedEnvs?.refresh(true);
     });
 
     const searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="backends-search"]');
@@ -2975,12 +3181,23 @@ export class SettingsModal {
         return;
       }
 
+      const installBtn = target.closest<HTMLButtonElement>('[data-action="install-backend"]');
+      if (installBtn) {
+        const pkgId = installBtn.dataset.backendId;
+        if (pkgId && !this.backendInstall?.running) {
+          uisfx.play('select');
+          void this.runBackendInstall(pkgId);
+        }
+        return;
+      }
+
       const copyBtn = target.closest<HTMLButtonElement>('[data-action="copy-backend-cmd"]');
       if (copyBtn) {
         const cmd = copyBtn.dataset.cmd ?? '';
         if (cmd) {
           uisfx.play('select');
-          void this.copyBackendCommand(cmd, 'Install command copied', copyBtn);
+          const isCmd = /^(pip|mamba|conda)\s/.test(cmd);
+          void this.copyBackendCommand(cmd, isCmd ? 'Install command copied' : 'Install note copied', copyBtn);
         }
       }
     });
@@ -3002,8 +3219,98 @@ export class SettingsModal {
     }
   }
 
+  private async runBackendInstall(pkgId: string): Promise<void> {
+    const pkg = this.backendsPayload?.packages.find((p) => p.id === pkgId);
+    const name = pkg?.name ?? pkgId;
+    this.backendInstall = { id: pkgId, line: 'Starting pip', running: true };
+    this.renderBackendsList();
+    let lastLog: string | null = null;
+    const showLine = (line: string) => {
+      if (this.backendInstall?.id !== pkgId) return;
+      this.backendInstall.line = line;
+      this.el.querySelectorAll<HTMLElement>('[data-backend-progress]').forEach((el) => {
+        if (el.dataset.backendProgress === pkgId) el.textContent = line;
+      });
+    };
+    let ok = false;
+    try {
+      const result = await installBackendPackage(pkgId, (line) => {
+        lastLog = line;
+        showLine(line);
+      });
+      ok = result.ok;
+      if (!ok) showLine(installFailureLine(result, lastLog));
+      this.opts.onNotify?.(ok ? `Installed ${name}` : `Install failed: ${name}`, ok ? undefined : this.backendInstall?.line);
+    } catch (err) {
+      showLine(err instanceof Error ? err.message : String(err));
+      this.opts.onNotify?.(`Install failed: ${name}`, this.backendInstall?.line);
+    }
+    if (this.backendInstall?.id === pkgId) this.backendInstall.running = false;
+    if (ok) {
+      this.backendInstall = null;
+      await this.refreshBackendsStatus(true);
+    } else {
+      this.renderBackendsList();
+    }
+  }
+
   private resolveCommandForPackage(pkg: BackendPackageStatusItem): string {
     return resolveBackendPackageCommand(pkg, this.backendsCmdFlavor);
+  }
+
+  private async syncImportedBackendModes(
+    modes: Record<string, BackendExecutionMode>,
+  ): Promise<void> {
+    for (const ctrl of this.backendModeAborts.values()) {
+      ctrl.abort();
+    }
+    this.backendModeAborts.clear();
+    this.pendingBackendModeKeys.clear();
+    const cleanModes: Record<string, BackendExecutionMode> = {};
+    for (const [k, v] of Object.entries(modes)) {
+      const nk = k.trim().toLowerCase();
+      if (nk && (v === 'upstream' || v === 'preview')) {
+        cleanModes[nk] = v;
+      }
+    }
+    if (this.backendsPayload) {
+      this.backendsPayload.modes = { ...cleanModes };
+      for (const pkg of this.backendsPayload.packages) {
+        const nk = pkg.id.trim().toLowerCase();
+        const mode: BackendExecutionMode = Object.prototype.hasOwnProperty.call(cleanModes, nk)
+          ? cleanModes[nk]
+          : 'auto';
+        pkg.mode = mode;
+        pkg.effective_mode =
+          mode === 'preview' ? 'preview' : pkg.installed ? 'upstream' : 'preview';
+      }
+      setCachedBackendsStatus(this.backendsPayload);
+      this.renderBackendsList();
+    }
+    try {
+      const resetResp = await fetch(`${API_BASE}/api/backends/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reset: true }),
+      });
+      if (!resetResp.ok) {
+        this.opts.onNotify?.('Imported locally', 'Server backend mode sync returned an error');
+        return;
+      }
+      for (const [toolkit, mode] of Object.entries(cleanModes)) {
+        const resp = await fetch(`${API_BASE}/api/backends/mode`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ toolkit, mode }),
+        });
+        if (!resp.ok) {
+          this.opts.onNotify?.('Imported locally', 'Server backend mode sync returned an error');
+          return;
+        }
+      }
+    } catch {
+      this.opts.onNotify?.('Imported locally', 'Server unreachable while syncing backend modes');
+    }
   }
 
   private resetBackendModes(): void {
@@ -3118,14 +3425,11 @@ export class SettingsModal {
     }
 
     try {
-      const url = forceRefresh
-        ? `${API_BASE}/api/backends/status?refresh=1`
-        : `${API_BASE}/api/backends/status`;
-      const resp = await fetch(url, { signal: controller.signal });
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-      const data = (await resp.json()) as BackendsStatusPayload;
+      // Coalesced GET /api/backends/status (appends ?refresh=true when forceRefresh is set)
+      const data = await fetchBackendsStatusJson<BackendsStatusPayload>({
+        refresh: forceRefresh,
+        signal: controller.signal,
+      });
       if (controller.signal.aborted) return;
       this.backendsPayload = {
         ...data,
@@ -3203,7 +3507,13 @@ export class SettingsModal {
       exeEl.setAttribute('data-tooltip', payload.python_executable || 'python3');
     }
     if (summaryEl) {
-      summaryEl.textContent = `${payload.installed_packages} / ${payload.total_packages} Native Upstream`;
+      const pkgs = Array.isArray(payload.packages) ? payload.packages : [];
+      const nativeUpstreamCount =
+        pkgs.length > 0
+          ? pkgs.filter((p) => p.installed && p.upstream_exec !== false).length
+          : payload.installed_packages;
+      const totalCount = pkgs.length > 0 ? pkgs.length : payload.total_packages;
+      summaryEl.textContent = `${nativeUpstreamCount} / ${totalCount} Native Upstream`;
     }
   }
 
@@ -3236,11 +3546,24 @@ export class SettingsModal {
     }
 
     if (!this.backendsPayload) {
-      listEl.innerHTML = `<div class="settings-backends-empty">${
-        this.backendsLoading
-          ? 'Scanning Python environment...'
-          : 'Unable to load backend package catalog.'
-      }</div>`;
+      if (this.backendsLoading) {
+        listEl.innerHTML = `<div class="cgs-skeleton-stack" role="status" aria-busy="true" aria-label="Scanning Python environment">
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:34%"></div>
+            <div class="cgs-skeleton-line" style="width:78%"></div>
+          </div>
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:28%"></div>
+            <div class="cgs-skeleton-line" style="width:72%"></div>
+          </div>
+          <div class="cgs-skeleton-card">
+            <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:40%"></div>
+            <div class="cgs-skeleton-line" style="width:64%"></div>
+          </div>
+        </div>`;
+      } else {
+        listEl.innerHTML = '<div class="settings-backends-empty">Unable to load backend package catalog.</div>';
+      }
       return;
     }
 
@@ -3266,13 +3589,40 @@ export class SettingsModal {
     listEl.innerHTML = filtered
       .map((pkg) => {
         const normKey = pkg.id.trim().toLowerCase();
-        const activeMode: BackendExecutionMode =
-          localModes[normKey] ?? pkg.mode ?? 'auto';
-        const statusText = pkg.installed
-          ? `Native Upstream ${pkg.version && pkg.version !== 'installed' ? `v${pkg.version}` : 'Installed'}`
-          : 'Built-in Preview';
-        const statusClass = pkg.installed ? 'is-native' : 'is-preview';
+        const upstreamState = backendUpstreamState(pkg);
+        const modeOverride = Object.prototype.hasOwnProperty.call(localModes, normKey)
+          ? localModes[normKey]
+          : undefined;
+        const activeMode: BackendExecutionMode = effectiveBackendMode(
+          modeOverride ?? pkg.mode ?? 'auto',
+          pkg,
+        );
+        const runsUpstream = pkg.installed && pkg.upstream_exec !== false;
+        const verText = pkg.version && pkg.version !== 'installed' ? `v${pkg.version}` : 'Installed';
+        const statusText = runsUpstream
+          ? `Native Upstream ${verText}`
+          : pkg.installed
+            ? `Detected ${verText}`
+            : 'Built-in Preview';
+        const statusClass = runsUpstream ? 'is-native' : 'is-preview';
+        const statusTip = pkg.installed && !runsUpstream
+          ? ' data-tooltip="Installed; the toolkit still runs the built-in engine"'
+          : '';
         const cmd = this.resolveCommandForPackage(pkg);
+        const install = this.backendInstall?.id === pkg.id ? this.backendInstall : null;
+        const installBtn = canInstallBackend(pkg)
+          ? `<button
+                type="button"
+                class="mini-pill-btn settings-backend-install-btn"
+                data-action="install-backend"
+                data-backend-id="${escapeHtml(pkg.id)}"
+                data-tooltip="Run ${escapeHtml(pkg.install_cmd)} in the server environment"
+                ${this.backendInstall?.running ? 'disabled' : ''}
+              >${install?.running ? 'Installing' : 'Install'}</button>`
+          : '';
+        const progress = install
+          ? `<div class="settings-backend-progress mono" role="status" data-backend-progress="${escapeHtml(pkg.id)}">${escapeHtml(install.line)}</div>`
+          : '';
         const cmdBtnLabel =
           this.backendsCmdFlavor === 'upgrade'
             ? 'Copy Upgrade'
@@ -3286,7 +3636,7 @@ export class SettingsModal {
               <div class="settings-backend-head">
                 <span class="settings-backend-name">${escapeHtml(pkg.name)}</span>
                 <span class="settings-backend-cat">${escapeHtml(pkg.category)}</span>
-                <span class="settings-backend-badge ${statusClass}" data-backend-status="${escapeHtml(pkg.id)}">${escapeHtml(statusText)}</span>
+                <span class="settings-backend-badge ${statusClass}" data-backend-status="${escapeHtml(pkg.id)}"${statusTip}>${escapeHtml(statusText)}</span>
               </div>
               <div class="settings-backend-meta mono">
                 <span>${pkg.kind === 'binary' ? 'CLI' : 'import'} ${escapeHtml(pkg.import_name)}</span>
@@ -3312,7 +3662,8 @@ export class SettingsModal {
                   data-backend-id="${escapeHtml(pkg.id)}"
                   data-backend-mode="upstream"
                   aria-pressed="${activeMode === 'upstream' ? 'true' : 'false'}"
-                  data-tooltip="Prefer real upstream Python or CLI backend"
+                  ${upstreamState.disabled ? 'aria-disabled="true"' : ''}
+                  data-tooltip="${escapeHtml(upstreamState.disabled ? upstreamState.reason : 'Prefer real upstream Python or CLI backend')}"
                 >Real Upstream</button>
                 <button
                   type="button"
@@ -3331,7 +3682,9 @@ export class SettingsModal {
                 data-cmd="${escapeHtml(cmd)}"
                 data-tooltip="${escapeHtml(cmd)}"
               >${cmdBtnLabel}</button>
+              ${installBtn}
             </div>
+            ${progress}
           </div>
         `;
       })
@@ -3349,13 +3702,54 @@ export class SettingsModal {
     }
   }
 
+  /** Disable (with a reason) every control that cannot take effect in the current state. */
+  private applyControlRules(settings: StudioSettings): void {
+    const rules = settingsControlRules({
+      tooltipsEnabled: settings.tooltipsEnabled,
+      powerSaveMode: settings.powerSaveMode,
+      hasWebGpu: typeof navigator !== 'undefined' && 'gpu' in navigator,
+    });
+    this.el
+      .querySelectorAll<HTMLButtonElement>('[data-setting], [data-setting-seg]')
+      .forEach((btn) => {
+        const key = btn.dataset.setting ?? btn.dataset.settingSeg ?? '';
+        const st = controlState(rules, key, btn.dataset.settingSeg ? btn.dataset.value : undefined);
+        if (st.disabled) {
+          btn.setAttribute('aria-disabled', 'true');
+          btn.dataset.tooltip = st.reason;
+        } else if (btn.getAttribute('aria-disabled') === 'true') {
+          btn.removeAttribute('aria-disabled');
+          delete btn.dataset.tooltip;
+        }
+      });
+    this.el.querySelectorAll<HTMLElement>('.settings-row').forEach((row) => {
+      const ctrls = row.querySelectorAll('[data-setting], [data-setting-seg]');
+      const allOff =
+        ctrls.length > 0 &&
+        Array.from(ctrls).every((c) => c.getAttribute('aria-disabled') === 'true');
+      row.classList.toggle('is-dependent-off', allOff);
+      // Inline reason: a data-tooltip cannot show when the row is off because tooltips are off.
+      const title = row.querySelector<HTMLElement>('.settings-row-title');
+      let note = row.querySelector<HTMLElement>('.settings-row-off-reason');
+      if (allOff && title) {
+        if (!note) {
+          note = document.createElement('span');
+          note.className = 'settings-row-off-reason';
+          title.appendChild(note);
+        }
+        note.textContent = (ctrls[0] as HTMLElement).dataset.tooltip ?? '';
+      } else {
+        note?.remove();
+      }
+    });
+  }
+
   private syncUI(settings: StudioSettings): void {
     const boolKeys: Array<keyof StudioSettings> = [
       'tooltipsEnabled',
       'tooltipShowShortcuts',
       'tooltipShowPhysics',
       'tooltipShowDetails',
-      'showBeginnerExplanations',
       'colorblindSafe',
       'reducedMotion',
       'showPerfFooter',
@@ -3392,16 +3786,16 @@ export class SettingsModal {
     syncSeg('tooltipDelayMs', String(settings.tooltipDelayMs));
     syncSeg('themePreference', settings.themePreference);
     syncSeg('accentTheme', settings.accentTheme);
-    syncSeg('workspaceLayoutPreset', settings.workspaceLayoutPreset);
+    syncSeg('workspaceLayoutPreset', activeLayoutPresetId(WORKSPACE_LAYOUT_PRESETS, settings));
     syncSeg('brandLogo', settings.brandLogo);
     syncSeg('iconStyle', settings.iconStyle);
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
     syncSeg('fontScale', String(settings.fontScale));
     syncSeg('defaultScale', settings.defaultScale);
-    syncSeg('rendererPreference', settings.rendererPreference);
+    syncSeg('rendererPreference', effectiveRendererPreference(settings.rendererPreference, settings.powerSaveMode));
     syncSeg('svoBrickBudgetMb', String(settings.svoBrickBudgetMb));
-    syncSeg('fpsCap', String(settings.fpsCap));
+    syncSeg('fpsCap', String(effectiveFpsCap(settings.fpsCap, settings.powerSaveMode)));
     syncSeg('defaultCameraProjection', settings.defaultCameraProjection);
     syncSeg('lsfMode', settings.lsfMode);
     syncSeg('velocityFrame', settings.velocityFrame);
@@ -3411,6 +3805,7 @@ export class SettingsModal {
     syncSeg('cacheQuotaMb', String(settings.cacheQuotaMb));
     syncSeg('aiProvider', settings.aiProvider);
     syncSeg('aiToolPolicy', settings.aiToolPolicy);
+    this.applyControlRules(settings);
 
     // Range sliders
     const splitRange = this.el.querySelector<HTMLInputElement>(
@@ -3419,6 +3814,21 @@ export class SettingsModal {
     if (splitRange) splitRange.value = String(settings.defaultSpectraSplitPct);
     const splitVal = this.el.querySelector<HTMLElement>('[data-slot="spectra-split-val"]');
     if (splitVal) splitVal.textContent = `${settings.defaultSpectraSplitPct}%`;
+
+    const expRange = this.el.querySelector<HTMLInputElement>(
+      '[data-setting-range="viewportExposure"]',
+    );
+    if (expRange) expRange.value = String(settings.viewportExposure);
+    const expVal = this.el.querySelector<HTMLElement>('[data-slot="viewport-exposure-val"]');
+    if (expVal) expVal.textContent = `${settings.viewportExposure.toFixed(2)}x`;
+
+    const uiBrightPct = Math.round(settings.uiBrightness * 100);
+    const uiBrightRange = this.el.querySelector<HTMLInputElement>(
+      '[data-setting-range="uiBrightness"]',
+    );
+    if (uiBrightRange) uiBrightRange.value = String(uiBrightPct);
+    const uiBrightVal = this.el.querySelector<HTMLElement>('[data-slot="ui-brightness-val"]');
+    if (uiBrightVal) uiBrightVal.textContent = `${uiBrightPct}%`;
 
     const termFontRange = this.el.querySelector<HTMLInputElement>(
       '[data-setting-range="terminalFontSize"]',
@@ -3472,6 +3882,12 @@ export class SettingsModal {
       switchBtn.classList.toggle('is-checked', preferLocal);
     }
 
+    const browserCacheEl = this.el.querySelector<HTMLElement>('[data-diag="offline-browser-cache"]');
+    if (browserCacheEl) {
+      const cacheBytes = status ? status.browserMemoryCacheBytes : getClientCacheBytes();
+      browserCacheEl.textContent = `In-memory catalog and sightline metadata cache: ${formatByteCount(cacheBytes)}`;
+    }
+
     if (status) {
       const badgeEl = this.el.querySelector<HTMLElement>('[data-diag="offline-connectivity-badge"]');
       if (badgeEl) {
@@ -3482,10 +3898,6 @@ export class SettingsModal {
       const summaryEl = this.el.querySelector<HTMLElement>('[data-diag="offline-cache-summary"]');
       if (summaryEl) {
         summaryEl.textContent = status.summaryLine;
-      }
-      const browserCacheEl = this.el.querySelector<HTMLElement>('[data-diag="offline-browser-cache"]');
-      if (browserCacheEl) {
-        browserCacheEl.textContent = `In-memory catalog and sightline metadata cache: ${formatByteCount(status.browserMemoryCacheBytes)}`;
       }
       const tiersEl = this.el.querySelector<HTMLElement>('[data-slot="offline-pack-tiers"]');
       if (tiersEl) {
@@ -3585,12 +3997,18 @@ export class SettingsModal {
         `${simCount} TNG simulations  |  ${cutoutCount} cached cutout${cutoutCount === 1 ? '' : 's'}`,
       );
     } else {
+      const rememberLocally = isTngRememberSessionEnabled();
       setPill(
         'tng-key-badge',
-        hasSessionKey ? 'Session Key Saved' : 'Offline',
+        hasSessionKey ? (rememberLocally ? 'Local Key Saved' : 'Session Key Saved') : 'Offline',
         hasSessionKey ? 'warn' : 'off',
       );
-      setText('tng-meta', 'Session-only credential, never saved to localStorage.');
+      setText(
+        'tng-meta',
+        rememberLocally
+          ? 'TNG server offline. Key is stored locally in browser localStorage across sessions (never logged or exported).'
+          : 'TNG server offline. Session-only credential in tab sessionStorage, never saved to localStorage.',
+      );
     }
 
     // 3. SSD & Memory Cache
@@ -3645,16 +4063,25 @@ export class SettingsModal {
     try {
       const detected = await detectLocalAiProviders(API_BASE, fetch, controller.signal);
       if (controller.signal.aborted) return;
+      if (this.detectAbort === controller) {
+        this.detectAbort = null;
+        if (detectBtn) detectBtn.disabled = false;
+      }
       this.lastDetected = detected;
       this.detectError = null;
       this.renderDetectedBadges(detected);
+      this.syncKeyBadges();
     } catch {
       if (controller.signal.aborted) return;
+      if (this.detectAbort === controller) {
+        this.detectAbort = null;
+        if (detectBtn) detectBtn.disabled = false;
+      }
       this.lastDetected = null;
       this.detectError = 'Local provider detection unavailable (server offline).';
       this.resetDetectedBadgesOffline();
       if (statusEl) statusEl.textContent = this.detectError;
-      this.renderAuthDiscoverySummary?.(false);
+      this.syncKeyBadges();
     } finally {
       if (this.detectAbort === controller) {
         this.detectAbort = null;
@@ -3685,10 +4112,16 @@ export class SettingsModal {
     const slot = this.el?.querySelector?.<HTMLElement>('[data-slot="ai-auth-discovery-summary"]');
     if (!slot) return;
     const settings = settingsStore.get();
+    const openRouterKey = getAiProviderApiKey('openrouter');
+    const openRouterStorageMode = openRouterKey
+      ? getEffectiveAiKeyStorageMode('openrouter')
+      : 'none';
     const summary = buildAiAuthDiscoverySummary(this.lastDetected, {
       activeProvider: settings.aiProvider,
-      hasOpenRouterSessionKey: Boolean(getAiProviderApiKey('openrouter')),
-      sessionStorageOptIn: isAiSessionStorageOptIn(),
+      hasOpenRouterSessionKey: Boolean(openRouterKey),
+      openRouterStorageMode,
+      sessionStorageOptIn:
+        openRouterStorageMode === 'session' || isAiSessionStorageOptIn(),
       hasActiveProviderKey: Boolean(getAiProviderApiKey(settings.aiProvider)),
       useServerEnv: Boolean(settings.aiUseServerEnv),
       probing,
@@ -3707,6 +4140,7 @@ export class SettingsModal {
       pill.classList.toggle('is-off', !active);
     };
 
+    const serverEnvAllowed = detected.server_env_allowed !== false;
     const envActiveNames: string[] = [];
     if (detected.env_keys.anthropic) envActiveNames.push('Anthropic');
     if (detected.env_keys.openai) envActiveNames.push('OpenAI');
@@ -3716,8 +4150,12 @@ export class SettingsModal {
 
     updateBadge(
       'env',
-      envActiveNames.length > 0 ? `Env (${envActiveNames.join(', ')})` : 'Env (None)',
-      envActiveNames.length > 0,
+      envActiveNames.length > 0
+        ? serverEnvAllowed
+          ? `Env (${envActiveNames.join(', ')})`
+          : `Env Locked (${envActiveNames.join(', ')})`
+        : 'Env (None)',
+      envActiveNames.length > 0 && serverEnvAllowed,
     );
 
     const ollamaCount = detected.ollama.models.length;
@@ -3748,7 +4186,13 @@ export class SettingsModal {
     const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
     if (statusEl) {
       const summaryParts: string[] = [];
-      if (envActiveNames.length > 0) summaryParts.push(`Env keys: ${envActiveNames.join(', ')}`);
+      if (envActiveNames.length > 0) {
+        summaryParts.push(
+          serverEnvAllowed
+            ? `Env keys: ${envActiveNames.join(', ')}`
+            : `Env keys locked (${envActiveNames.join(', ')}; set CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)`,
+        );
+      }
       if (detected.ollama.reachable) {
         summaryParts.push(
           ollamaCount > 0
@@ -3772,15 +4216,43 @@ export class SettingsModal {
   private async startOpenRouterOAuth(): Promise<void> {
     const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
     try {
+      if (isTauriRuntime()) {
+        const result = await runDesktopOpenRouterOAuth({
+          apiBase: API_BASE,
+          onNotify: this.opts.onNotify,
+          onStatus: (msg) => {
+            if (statusEl) statusEl.textContent = msg;
+          },
+          onListenerStarted: (id) => {
+            this.desktopOAuthListenerId = id;
+          },
+        });
+        this.desktopOAuthListenerId = null;
+        if (result.status === 'completed') {
+          if (statusEl) statusEl.textContent = 'Signed in with OpenRouter.';
+          this.syncKeyBadges();
+        } else if (result.status === 'failed' && statusEl) {
+          statusEl.textContent = result.error;
+        }
+        return;
+      }
+
       const { verifier, challenge } = await createPkcePair(64);
-      storePkceVerifier(verifier);
+      const state = generateOAuthState();
       const callbackUrl = `${window.location.origin}${window.location.pathname}`;
-      const authUrl = buildOpenRouterAuthUrl(callbackUrl, challenge);
+      const authUrl = buildOpenRouterAuthUrl(callbackUrl, challenge, state);
+      storePkceVerifier(verifier);
+      storeOAuthState(state);
       if (statusEl) statusEl.textContent = 'Redirecting to OpenRouter OAuth PKCE sign-in...';
       window.location.assign(authUrl);
-    } catch {
-      if (statusEl) statusEl.textContent = 'Could not initialize OpenRouter OAuth PKCE flow.';
-      this.opts.onNotify?.('OpenRouter OAuth unavailable', 'Web Crypto API is required for PKCE');
+    } catch (err) {
+      this.desktopOAuthListenerId = null;
+      const detail =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not initialize OpenRouter OAuth PKCE flow.';
+      if (statusEl) statusEl.textContent = detail;
+      this.opts.onNotify?.('OpenRouter OAuth unavailable', detail);
     }
   }
 
@@ -3800,6 +4272,8 @@ export class SettingsModal {
     this.pendingBackendModeKeys?.clear();
     this.clearAllCopyButtonTimers();
     this.disarmResetButtons();
+    this.managedEnvs?.destroy();
+    this.managedEnvs = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubSettings?.();

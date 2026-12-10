@@ -5,12 +5,13 @@
  *  1. An instant native Rust/WASM interactive engine inside HaloSight, and
  *  2. A canonical external code bridge (install command, deck filename, citation/BibTeX).
  *
- * Pre-populated with the flagship 6 toolkits and cleanly extensible to all 38 planned toolkits.
+ * Pre-populated with all 47 built-in Dual-Engine toolkits and cleanly extensible to 48 planned toolkits.
  */
 
 import {
-  TOOLKIT_ID_ALIASES,
+  normalizeToolkitId as normalizeKnownToolkitId,
   registerKnownToolkitId,
+  resetKnownToolkitIds,
   unregisterKnownToolkitId,
 } from './toolkitIds';
 
@@ -34,8 +35,10 @@ export type ToolkitDomain =
 export type FlagshipToolkitId =
   | 'prospector'
   | 'cloudy'
-  | 'trident'
+  | 'trident-yt'
+  | 'yt-workbench'
   | 'galfit'
+  | 'voigtfit'
   | 'vpfit'
   | 'ppxf'
   | 'radex'
@@ -105,13 +108,13 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {22},
   doi     = {10.3847/1538-4365/abef67}
 }`,
-    nativeEngineLabel: 'Instant Rust SPS Engine',
+    nativeEngineLabel: 'Rust SPS Engine',
     externalCodeName: 'Prospector + FSPS',
     upstreamPackage: 'astro-prospector',
     upstreamImportProbe: 'prospect',
     minUpstreamVersion: '1.3.0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install astro-prospector python-fsps',
+    installCmd: "pip install 'astro-prospector<2' fsps 'dynesty<3' astro-sedpy",
     canonicalDeckFilename: 'prospector_params.py',
     supportsPopout: true,
     deepLinkLabId: 'prospector',
@@ -133,7 +136,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {327--343},
   doi     = {10.22201/ia.01851101p.2023.59.02.12}
 }`,
-    nativeEngineLabel: 'Instant Rust CLOUDY Grid',
+    nativeEngineLabel: 'Rust CLOUDY Grid',
     externalCodeName: 'CLOUDY C23',
     upstreamPackage: 'cloudy',
     upstreamImportProbe: 'cloudy',
@@ -146,7 +149,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['photoionization', 'ionization', 'metallicity', 'nebular', 'uvb', 'mcmc'],
   },
   {
-    id: 'trident',
+    id: 'trident-yt',
     name: 'Trident',
     domain: 'synthetic-spectra',
     domainLabel: 'Synthetic Absorption Spectra',
@@ -162,7 +165,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {59},
   doi     = {10.3847/1538-4357/aa7e2d}
 }`,
-    nativeEngineLabel: 'Instant Rust Raycaster',
+    nativeEngineLabel: 'Rust Raycaster',
     externalCodeName: 'Trident + yt',
     upstreamPackage: 'trident',
     upstreamImportProbe: 'trident',
@@ -220,13 +223,13 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {2097--2129},
   doi     = {10.1088/0004-6256/139/6/2097}
 }`,
-    nativeEngineLabel: 'Instant Rust Sérsic Profiler',
+    nativeEngineLabel: 'Rust Sérsic Profiler',
     externalCodeName: 'GALFIT 3',
     upstreamPackage: 'galfit',
     upstreamImportProbe: 'galfit',
     minUpstreamVersion: '3.0.5',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'brew install galfit',
+    installCmd: 'mamba install -c conda-forge galfit',
     canonicalDeckFilename: 'galfit.feedme',
     supportsPopout: true,
     deepLinkLabId: 'galfit',
@@ -278,8 +281,9 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     id: 'vpfit',
     name: 'VPFIT',
     domain: 'absorption-lines',
-    domainLabel: 'Voigt Profile Fitting',
-    summary: 'Multi-component Voigt absorption line fitting for column density log₁₀ N and Doppler b.',
+    domainLabel: 'Voigt Profile',
+    summary:
+      'Multi-component Voigt absorber forward evaluator with thermal/turbulent tying and vpfit.f26 / run_voigtfit.py export.',
     citation: 'Carswell & Webb (2014), ASCL, 1408.015',
     bibtex: `@misc{Carswell2014Vpfit,
   author       = {Carswell, Robert F. and Webb, John K.},
@@ -288,17 +292,17 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   year         = {2014},
   eid          = {ascl:1408.015}
 }`,
-    nativeEngineLabel: 'Instant Rust Voigt & AOD',
+    nativeEngineLabel: 'Analytical Preview (Rust Voigt)',
     externalCodeName: 'VPFIT 12',
     upstreamPackage: 'vpfit',
     upstreamImportProbe: 'vpfit',
     minUpstreamVersion: '12.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'conda install -c conda-forge vpfit',
-    canonicalDeckFilename: 'vpfit_fort.26',
+    installCmd: 'https://people.ast.cam.ac.uk/~rfc/vpfit.html (or pip install VoigtFit)',
+    canonicalDeckFilename: 'vpfit.f26',
     supportsPopout: true,
     deepLinkLabId: 'vpfit-toolkit',
-    keywords: ['voigt', 'aod', 'column density', 'doppler', 'quasar', 'absorber', 'hires'],
+    keywords: ['voigt', 'column density', 'doppler', 'quasar', 'absorber', 'hires', 'vpfit', 'voigtfit'],
   },
   {
     id: 'ppxf',
@@ -317,7 +321,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {3273--3300},
   doi     = {10.1093/mnras/stad2597}
 }`,
-    nativeEngineLabel: 'Instant Rust LOSVD Solver',
+    nativeEngineLabel: 'Rust LOSVD Solver',
     externalCodeName: 'pPXF',
     upstreamPackage: 'ppxf',
     upstreamImportProbe: 'ppxf',
@@ -345,13 +349,13 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {627--635},
   doi     = {10.1051/0004-6361:20066820}
 }`,
-    nativeEngineLabel: 'Instant Rust Non-LTE LVG',
-    externalCodeName: 'RADEX + DESPOTIC',
-    upstreamPackage: 'spectralradex',
-    upstreamImportProbe: 'spectralradex',
-    minUpstreamVersion: '0.3.0',
-    supportedInputExtensions: ['.dat', '.csv', '.fits'],
-    installCmd: 'pip install despotic spectralradex',
+    nativeEngineLabel: 'Analytical Preview (Built-in Rust)',
+    externalCodeName: 'RADEX + pythonradex + DESPOTIC',
+    upstreamPackage: 'pythonradex',
+    upstreamImportProbe: 'pythonradex',
+    minUpstreamVersion: '3.0.0',
+    supportedInputExtensions: ['.dat', '.csv', '.fits', '.hdf5', '.h5'],
+    installCmd: 'pip install pythonradex',
     canonicalDeckFilename: 'radex.inp',
     supportsPopout: true,
     deepLinkLabId: 'radex',
@@ -374,7 +378,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {1503--1513},
   doi     = {10.1086/591786}
 }`,
-    nativeEngineLabel: 'Instant Rust EAZY + SEP Engine',
+    nativeEngineLabel: 'Rust EAZY + SEP Engine',
     externalCodeName: 'EAZY + SExtractor / SEP',
     upstreamPackage: 'eazy',
     upstreamImportProbe: 'eazy',
@@ -402,7 +406,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A42},
   doi     = {10.1051/0004-6361/201323152}
 }`,
-    nativeEngineLabel: 'Instant Rust 5-Level Solver',
+    nativeEngineLabel: 'Rust 5-Level Solver',
     externalCodeName: 'PyNeb',
     upstreamPackage: 'PyNeb',
     upstreamImportProbe: 'pyneb',
@@ -430,13 +434,13 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A103},
   doi     = {10.1051/0004-6361/201834156}
 }`,
-    nativeEngineLabel: 'Instant Rust Energy-Balance SED',
+    nativeEngineLabel: 'Rust Energy-Balance SED',
     externalCodeName: 'CIGALE (pcigale)',
     upstreamPackage: 'pcigale',
     upstreamImportProbe: 'pcigale',
     minUpstreamVersion: '2022.1',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'pip install pcigale',
+    installCmd: 'pip install git+https://gitlab.lam.fr/cigale/cigale.git',
     canonicalDeckFilename: 'pcigale.ini',
     supportsPopout: true,
     deepLinkLabId: 'cigale-toolkit',
@@ -458,7 +462,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {19},
   doi     = {10.1088/0067-0049/211/2/19}
 }`,
-    nativeEngineLabel: 'Instant Rust Grackle & AMR Engine',
+    nativeEngineLabel: 'Rust Grackle & AMR Engine',
     externalCodeName: 'Enzo + PyGrackle + yt',
     upstreamPackage: 'pygrackle',
     upstreamImportProbe: 'pygrackle',
@@ -486,13 +490,13 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {337--364},
   doi     = {10.1051/0004-6361:20011817}
 }`,
-    nativeEngineLabel: 'Instant Rust AMR Octree Solver',
-    externalCodeName: 'RAMSES / Pymses / yt',
-    upstreamPackage: 'pymses',
-    upstreamImportProbe: 'pymses',
-    minUpstreamVersion: '4.1.0',
+    nativeEngineLabel: 'Rust AMR Octree Solver',
+    externalCodeName: 'RAMSES / Osyris / yt / Pymses',
+    upstreamPackage: 'osyris',
+    upstreamImportProbe: 'osyris',
+    minUpstreamVersion: '3.0.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install pymses yt',
+    installCmd: 'pip install osyris yt',
     canonicalDeckFilename: 'ramses.nml',
     supportsPopout: true,
     deepLinkLabId: 'ramses-toolkit',
@@ -514,7 +518,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {473--476},
   doi     = {10.1086/309179}
 }`,
-    nativeEngineLabel: 'Instant Rust Boltzmann Solver',
+    nativeEngineLabel: 'Rust Boltzmann Solver',
     externalCodeName: 'CAMB / CLASS (camb, classy)',
     upstreamPackage: 'camb',
     upstreamImportProbe: 'camb',
@@ -542,7 +546,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {189-201},
   doi     = {10.1016/j.dark.2018.11.002}
 }`,
-    nativeEngineLabel: 'Instant Rust SIE + Shear + NFW Lensing',
+    nativeEngineLabel: 'Rust SIE + Shear + NFW Lensing',
     externalCodeName: 'lenstronomy (Python)',
     upstreamPackage: 'lenstronomy',
     upstreamImportProbe: 'lenstronomy',
@@ -570,13 +574,13 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   volume    = {101},
   pages     = {17}
 }`,
-    nativeEngineLabel: 'Instant Rust XSPEC / Sherpa Engine',
+    nativeEngineLabel: 'Rust XSPEC / Sherpa Engine',
     externalCodeName: 'HEASoft XSPEC v12 + CIAO Sherpa',
     upstreamPackage: 'pyxspec',
     upstreamImportProbe: 'xspec',
     minUpstreamVersion: '12.13',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'conda install -c https://cxc.cfa.harvard.edu/conda/ciao sherpa',
+    installCmd: 'mamba install -c conda-forge heasoft',
     canonicalDeckFilename: 'xspec_fit.xcm',
     supportsPopout: true,
     deepLinkLabId: 'xspec-toolkit',
@@ -598,7 +602,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {100381},
   doi     = {10.1016/j.ascom.2020.100381}
 }`,
-    nativeEngineLabel: 'Instant Rust 3D Dust RT Engine',
+    nativeEngineLabel: 'Rust 3D Dust RT Engine',
     externalCodeName: 'SKIRT 9 / RADMC-3D',
     upstreamPackage: 'skirt-pts',
     upstreamImportProbe: 'pts',
@@ -627,7 +631,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {306},
   doi     = {10.1086/670067}
 }`,
-    nativeEngineLabel: 'Instant Rust MCMC + Nested Sampler',
+    nativeEngineLabel: 'Rust MCMC + Nested Sampler',
     externalCodeName: 'emcee / dynesty',
     upstreamPackage: 'emcee',
     upstreamImportProbe: 'emcee',
@@ -655,7 +659,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {791},
   doi     = {10.1111/j.1365-2966.2009.15715.x}
 }`,
-    nativeEngineLabel: 'Instant Rust Voronoi & SubLink Solver',
+    nativeEngineLabel: 'Rust Voronoi & SubLink Solver',
     externalCodeName: 'AREPO + illustris_python',
     upstreamPackage: 'illustris_python',
     upstreamImportProbe: 'illustris_python',
@@ -687,7 +691,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {4379--4401},
   doi     = {10.1093/mnras/sty2169}
 }`,
-    nativeEngineLabel: 'Instant Rust Bagpipes Engine',
+    nativeEngineLabel: 'Rust Bagpipes Engine',
     externalCodeName: 'Bagpipes',
     upstreamPackage: 'bagpipes',
     upstreamImportProbe: 'bagpipes',
@@ -716,13 +720,13 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {109},
   doi     = {10.1088/0004-637X/762/2/109}
 }`,
-    nativeEngineLabel: 'Instant Rust 6D Phase-Space FOF',
+    nativeEngineLabel: 'Rust 6D Phase-Space FOF',
     externalCodeName: 'ROCKSTAR + Consistent-Trees',
-    upstreamPackage: 'rockstar',
-    upstreamImportProbe: 'rockstar',
-    minUpstreamVersion: '0.99.9',
+    upstreamPackage: 'ytree',
+    upstreamImportProbe: 'ytree',
+    minUpstreamVersion: '3.0.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'git clone https://bitbucket.org/gfcstanford/rockstar && make; pip install ytree',
+    installCmd: 'pip install ytree; mamba install -c conda-forge rockstar',
     canonicalDeckFilename: 'rockstar.cfg',
     supportsPopout: true,
     deepLinkLabId: 'rockstar-toolkit',
@@ -752,12 +756,12 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {23},
   doi     = {10.3847/1538-4365/aac832}
 }`,
-    nativeEngineLabel: 'Instant Rust Halo & Disk Profiler',
+    nativeEngineLabel: 'Rust Halo & Disk Profiler',
     externalCodeName: 'pynbody + Tangos',
     upstreamPackage: 'pynbody',
     upstreamImportProbe: 'pynbody',
     minUpstreamVersion: '1.6.0',
-    supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
+    supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv', '.txt'],
     installCmd: 'pip install pynbody tangos',
     canonicalDeckFilename: 'run_pynbody_tangos.py',
     supportsPopout: true,
@@ -793,7 +797,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {388},
   doi     = {10.21105/joss.00388}
 }`,
-    nativeEngineLabel: 'Instant Rust Symplectic Integrator',
+    nativeEngineLabel: 'Rust Symplectic Integrator',
     externalCodeName: 'galpy + gala',
     upstreamPackage: 'galpy',
     upstreamImportProbe: 'galpy',
@@ -832,14 +836,14 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   title     = {galax: Galactic Dynamics in JAX},
   year      = {2024},
   publisher = {Zenodo},
-  doi       = {10.5281/zenodo.10887574}
+  doi       = {10.5281/zenodo.11553485}
 }`,
-    nativeEngineLabel: 'Instant Rust Symplectic Dual-Number Engine',
+    nativeEngineLabel: 'Rust Symplectic Dual-Number Engine',
     externalCodeName: 'galax + JAX',
     upstreamPackage: 'galax',
     upstreamImportProbe: 'galax',
-    minUpstreamVersion: '0.2.0',
-    supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
+    minUpstreamVersion: '0.1.0',
+    supportedInputExtensions: ['.csv', '.txt', '.dat'],
     installCmd: 'pip install galax jax diffrax unxt',
     canonicalDeckFilename: 'run_galax.py',
     supportsPopout: true,
@@ -877,7 +881,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {35},
   doi     = {10.3847/1538-4365/aaee8c}
 }`,
-    nativeEngineLabel: 'Instant Rust COLOSSUS Engine',
+    nativeEngineLabel: 'Rust COLOSSUS Engine',
     externalCodeName: 'COLOSSUS',
     upstreamPackage: 'colossus',
     upstreamImportProbe: 'colossus',
@@ -906,7 +910,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {190},
   doi     = {10.3847/1538-3881/aa859f}
 }`,
-    nativeEngineLabel: 'Instant Rust Halo Model Engine',
+    nativeEngineLabel: 'Rust Halo Model Engine',
     externalCodeName: 'halotools + halomod',
     upstreamPackage: 'halotools',
     upstreamImportProbe: 'halotools',
@@ -950,7 +954,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'powderday',
     minUpstreamVersion: '0.2.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.fits', '.dat', '.csv'],
-    installCmd: 'pip install powderday firefly-stellar-pops fsps',
+    installCmd: 'pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion',
     canonicalDeckFilename: 'run_powderday_firefly.py',
     supportsPopout: true,
     deepLinkLabId: 'powderday',
@@ -986,7 +990,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {709--728},
   doi     = {10.1086/591439}
 }`,
-    nativeEngineLabel: 'Instant Rust Forward-Mode Autodiff',
+    nativeEngineLabel: 'Rust Forward-Mode Autodiff',
     externalCodeName: 'halox + JAX',
     upstreamPackage: 'halox',
     upstreamImportProbe: 'halox',
@@ -1015,7 +1019,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {1741-1756},
   doi     = {10.1093/mnras/stad456}
 }`,
-    nativeEngineLabel: 'Instant Rust DSPS/Diffstar Autodiff Engine',
+    nativeEngineLabel: 'Rust DSPS/Diffstar Autodiff Engine',
     externalCodeName: 'DSPS / Diffstar (JAX)',
     upstreamPackage: 'dsps',
     upstreamImportProbe: 'dsps',
@@ -1044,7 +1048,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A128},
   doi     = {10.1051/0004-6361/201118085}
 }`,
-    nativeEngineLabel: 'Instant Rust WHFast & Verlet',
+    nativeEngineLabel: 'Rust WHFast & Verlet',
     externalCodeName: 'REBOUND (C99 / Python)',
     upstreamPackage: 'rebound',
     upstreamImportProbe: 'rebound',
@@ -1086,12 +1090,12 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {4},
   doi     = {10.3847/1538-4365/ab929b}
 }`,
-    nativeEngineLabel: 'Instant Rust FV-MHD Solver',
+    nativeEngineLabel: 'Rust FV-MHD Solver',
     externalCodeName: 'Athena++ / PLUTO',
     upstreamPackage: 'athena-read',
     upstreamImportProbe: 'athena_read',
     minUpstreamVersion: '0.1.0',
-    supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
+    supportedInputExtensions: ['.athdf', '.hdf5', '.h5', '.dat', '.csv'],
     installCmd: 'git clone https://github.com/PrincetonUniversity/athena.git',
     canonicalDeckFilename: 'athinput.mhd',
     supportsPopout: true,
@@ -1115,7 +1119,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {29},
   doi     = {10.3847/1538-4365/227/2/29}
 }`,
-    nativeEngineLabel: 'Instant Rust Roche & LC/RV Engine',
+    nativeEngineLabel: 'Rust Roche & LC/RV Engine',
     externalCodeName: 'PHOEBE 2',
     upstreamPackage: 'phoebe',
     upstreamImportProbe: 'phoebe',
@@ -1131,7 +1135,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     id: 'gizmo-fire',
     name: 'GIZMO / FIRE-2',
     domain: 'dynamics',
-    domainLabel: 'Feedback & Outflow Studio',
+    domainLabel: 'Feedback & Outflow',
     summary: 'Bursty SFH, feedback loading, multiphase CGM outflow profiles, and KS depletion diagnostics.',
     citation: 'Hopkins (2015), MNRAS, 450, 53; Wetzel et al. (2023), ApJS, 265, 44',
     bibtex: `@article{Wetzel2023FIRE2DR1,
@@ -1144,7 +1148,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {44},
   doi     = {10.3847/1538-4365/acb99a}
 }`,
-    nativeEngineLabel: 'Instant Rust FIRE-2 Engine',
+    nativeEngineLabel: 'Rust FIRE-2 Engine',
     externalCodeName: 'gizmo_analysis + fire_studio',
     upstreamPackage: 'gizmo_analysis',
     upstreamImportProbe: 'gizmo_analysis',
@@ -1173,13 +1177,13 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {3},
   doi     = {10.1088/0067-0049/192/1/3}
 }`,
-    nativeEngineLabel: 'Instant Rust Stellar Track Solver',
+    nativeEngineLabel: 'Rust Stellar Track Solver',
     externalCodeName: 'MESA r24.08 + py_mesa_reader',
     upstreamPackage: 'mesa_reader',
     upstreamImportProbe: 'mesa_reader',
     minUpstreamVersion: '0.3.0',
     supportedInputExtensions: ['.dat', '.csv', '.hdf5'],
-    installCmd: 'pip install mesa-reader',
+    installCmd: 'pip install mesa_reader',
     canonicalDeckFilename: 'inlist_project',
     supportsPopout: true,
     deepLinkLabId: 'mesa',
@@ -1203,13 +1207,13 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {2378--2419},
   doi     = {10.1093/mnras/stae922}
 }`,
-    nativeEngineLabel: 'Instant Rust SWIFT SPH Core',
+    nativeEngineLabel: 'Rust SWIFT SPH Core',
     externalCodeName: 'SWIFT + swiftsimio',
     upstreamPackage: 'swiftsimio',
     upstreamImportProbe: 'swiftsimio',
     minUpstreamVersion: '9.0.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install swiftsimio velociraptor unyt',
+    installCmd: 'pip install swiftsimio',
     canonicalDeckFilename: 'run_swiftsimio.py',
     supportsPopout: true,
     deepLinkLabId: 'swift',
@@ -1234,7 +1238,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domain: 'synthetic-spectra',
     domainLabel: 'JWST/HST Slitless Grism Spectroscopy',
     summary:
-      'JWST NIRISS (GR150R/C), NIRCam WFSS, and HST WFC3 (G102/G141) multi-PA 2D dispersed grism beam forward-modeling, contamination subtraction, joint 2D p(z) fitting, and 2D emission-line maps.',
+      'Synthetic forward model (not upstream grizli) for JWST NIRISS (GR150R/C), NIRCam WFSS and HST WFC3 (G102/G141): multi-PA 2D grism beams, contamination subtraction, template p(z) fit and line fluxes measured from the fit, plus a run_grizli.py export for real beams.',
     citation: 'Brammer (2019), ASCL 1905.001 (gbrammer/grizli); Brammer & Matharu (2021), Zenodo',
     bibtex: `@software{Brammer2019grizli,
   author    = {Brammer, Gabriel},
@@ -1244,7 +1248,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   eid       = {ascl:1905.001},
   url       = {https://github.com/gbrammer/grizli}
 }`,
-    nativeEngineLabel: 'Instant Rust JWST/HST Grism Core',
+    nativeEngineLabel: 'Rust JWST/HST Grism Core',
     externalCodeName: 'grizli (gbrammer/grizli)',
     upstreamPackage: 'grizli',
     upstreamImportProbe: 'grizli',
@@ -1288,7 +1292,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   howpublished = {GitHub Repository, \\url{https://github.com/rongmon/rbcodes}},
   year         = {2022}
 }`,
-    nativeEngineLabel: 'Instant Rust rbcodes Engine',
+    nativeEngineLabel: 'Rust rbcodes Engine',
     externalCodeName: 'rongmon/rbcodes',
     upstreamPackage: 'rbcodes',
     upstreamImportProbe: 'rbcodes',
@@ -1332,7 +1336,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   doi       = {10.5281/zenodo.7299500},
   url       = {https://github.com/gbrammer/msaexp}
 }`,
-    nativeEngineLabel: 'Instant Rust JWST NIRSpec MSA Core',
+    nativeEngineLabel: 'Rust JWST NIRSpec MSA Core',
     externalCodeName: 'msaexp (gbrammer/msaexp)',
     upstreamPackage: 'msaexp',
     upstreamImportProbe: 'msaexp',
@@ -1373,13 +1377,13 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   year    = {2017},
   doi     = {10.5281/zenodo.1045480}
 }`,
-    nativeEngineLabel: 'Instant Rust IGM/CGM CDDF & Covering Engine',
+    nativeEngineLabel: 'Rust IGM/CGM CDDF & Covering Engine',
     externalCodeName: 'pyigm (IGM / CGM)',
     upstreamPackage: 'pyigm',
     upstreamImportProbe: 'pyigm',
-    minUpstreamVersion: '1.1.0',
+    minUpstreamVersion: '0.1.dev0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install pyigm linetools astropy',
+    installCmd: 'pip install git+https://github.com/pyigm/pyigm.git linetools astropy',
     canonicalDeckFilename: 'run_pyigm.py',
     supportsPopout: true,
     deepLinkLabId: 'pyigm',
@@ -1391,21 +1395,25 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domain: 'dynamics',
     domainLabel: 'Anisotropic Halo ICs',
     summary:
-      'Spherical velocity-anisotropic phase-space-truncated equilibrium halos (Osipkov-Merritt & Cuddeford) with Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
-    citation: 'Chiang (2024), PIANISTpy; Binney & Tremaine (2008); Cuddeford (1991), MNRAS, 253, 414',
-    bibtex: `@misc{ChiangPIANISTpy,
-  author       = {Chiang, Barry T.},
-  title        = {{PIANISTpy}: Particle Initial conditions with ANISoTropy},
-  howpublished = {GitHub repository, \\url{https://github.com/barrytchiang/PIANISTpy}},
-  year         = {2024}
+      'Spherical velocity-anisotropic equilibrium halos (Osipkov-Merritt & Cuddeford) with a radial density taper, Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
+    citation: 'Chiang, van den Bosch & Schive (2026), arXiv:2610.28758; Binney & Tremaine (2008); Cuddeford (1991), MNRAS, 253, 414',
+    bibtex: `@article{Chiang2026PIANISTpy,
+  author        = {Chiang, Barry T. and van den Bosch, Frank C. and Schive, Hsi-Yu},
+  title         = {{PIANISTpy}: A JAX-based Python package for velocity-anisotropic astrophysical equilibrium models},
+  journal       = {arXiv e-prints},
+  year          = {2026},
+  eprint        = {2610.28758},
+  archivePrefix = {arXiv},
+  doi           = {10.48550/arXiv.2610.28758},
+  url           = {https://github.com/barrytchiang/PIANISTpy}
 }`,
-    nativeEngineLabel: 'Instant Rust Anisotropic DF & IC Solver',
+    nativeEngineLabel: 'Rust Anisotropic DF & IC Solver',
     externalCodeName: 'PIANISTpy + JAX',
     upstreamPackage: 'pianistpy',
     upstreamImportProbe: 'pianistpy',
     minUpstreamVersion: '0.1.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git',
+    installCmd: 'pip install pianistpy',
     canonicalDeckFilename: 'run_pianistpy.py',
     supportsPopout: true,
     deepLinkLabId: 'pianistpy',
@@ -1444,7 +1452,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {1525--1544},
   doi     = {10.1093/mnras/sty2672}
 }`,
-    nativeEngineLabel: 'Instant Rust Staeckel-Fudge & f(J) Solver',
+    nativeEngineLabel: 'Rust Staeckel-Fudge & f(J) Solver',
     externalCodeName: 'Agama (Oxford Galactic Dynamics)',
     upstreamPackage: 'agama',
     upstreamImportProbe: 'agama',
@@ -1487,7 +1495,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.1036773}
 }`,
-    nativeEngineLabel: 'Instant Rust AODM & LineList Core',
+    nativeEngineLabel: 'Rust AODM & LineList Core',
     externalCodeName: 'pypeit/linetools + Astropy',
     upstreamPackage: 'linetools',
     upstreamImportProbe: 'linetools',
@@ -1528,7 +1536,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   pages   = {A154},
   doi     = {10.1051/0004-6361/201834961}
 }`,
-    nativeEngineLabel: 'Instant Rust Resonant MCRT & IFU Core',
+    nativeEngineLabel: 'Rust Resonant MCRT & IFU Core',
     externalCodeName: 'RASCAS / COLT + MPDAF',
     upstreamPackage: 'rascas',
     upstreamImportProbe: 'rascas',
@@ -1560,23 +1568,23 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domainLabel: 'SED & Stellar Populations',
     summary:
       'Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies (z = 0..15): starburst, AGN torus, and cirrus-host decomposition across NIRCam, MIRI, HST, and ALMA bands.',
-    citation: 'Varnava & Efstathiou (2024), MNRAS, 528, 6997; Efstathiou et al. (2022), MNRAS, 512, 5183',
+    citation: 'Varnava & Efstathiou (2024), MNRAS, 531, 2304; Efstathiou et al. (2022), MNRAS, 512, 5183',
     bibtex: `@article{Varnava2024SMART,
   author  = {Varnava, Charalambia and Efstathiou, Andreas},
-  title   = {SMART: Spectral energy distribution Markov chain Monte Carlo analysis with radiative transfer models},
+  title   = {SMART: spectral energy distributions Markov chain analysis with radiative transfer models},
   journal = {MNRAS},
   year    = {2024},
-  volume  = {528},
-  pages   = {6997--7017},
-  doi     = {10.1093/mnras/stae419}
+  volume  = {531},
+  pages   = {2304--2329},
+  doi     = {10.1093/mnras/stae1141}
 }`,
-    nativeEngineLabel: 'Instant Rust RT-SED + Ensemble MCMC Core',
+    nativeEngineLabel: 'Rust RT-SED + Ensemble MCMC Core',
     externalCodeName: 'ch-var/SMART + emcee',
-    upstreamPackage: 'smart-astro',
+    upstreamPackage: 'smart',
     upstreamImportProbe: 'smart',
     minUpstreamVersion: '1.0.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'pip install git+https://github.com/ch-var/SMART.git emcee astropy',
+    installCmd: 'No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)',
     canonicalDeckFilename: 'run_smart.py',
     supportsPopout: true,
     deepLinkLabId: 'smart',
@@ -1603,17 +1611,17 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domainLabel: 'Panchromatic UV-to-Radio SED Modeling',
     summary:
       'In-situ, delayed-exponential, and log-normal SFHs with two-component Charlot & Fall (2000) birth-cloud + diffuse ISM dust attenuation, energy-balanced MBB + PAH FIR/sub-mm re-emission, and free-free + synchrotron radio continuum.',
-    citation: 'Ronconi et al. (2024), A&A, 688, A118; Charlot & Fall (2000), ApJ, 539, 718; Pantoni et al. (2019), ApJ, 880, 129',
+    citation: 'Ronconi et al. (2024), A&A, 685, A161; Charlot & Fall (2000), ApJ, 539, 718; Pantoni et al. (2019), ApJ, 880, 129',
     bibtex: `@article{Ronconi2024galapy,
-  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  author  = {{Ronconi}, T. and {Lapi}, A. and {Torsello}, M. and {Bressan}, A. and {Donevski}, D. and {Pantoni}, L. and {Behiri}, M. and {Boco}, L. and {Cimatti}, A. and {D'Amato}, Q. and {Danese}, L. and {Giulietti}, M. and {Perrotta}, F. and {Silva}, L. and {Talia}, M. and {Massardi}, M.},
   title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
   journal = {Astronomy \\& Astrophysics},
   year    = {2024},
-  volume  = {688},
-  pages   = {A118},
-  doi     = {10.1051/0004-6361/202348241}
+  volume  = {685},
+  pages   = {A161},
+  doi     = {10.1051/0004-6361/202346978}
 }`,
-    nativeEngineLabel: 'Instant Rust Panchromatic SED & Dust Core',
+    nativeEngineLabel: 'Rust Panchromatic SED & Dust Core',
     externalCodeName: 'TommasoRonconi/galapy + Astropy',
     upstreamPackage: 'galapy-fit',
     upstreamImportProbe: 'galapy',
@@ -1647,19 +1655,18 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domainLabel: 'Voronoi Resonant-Line MCRT',
     summary:
       'Byrohl & Nelson GPU/MPI Voronoi Monte Carlo radiative transfer for Ly-α, Mg II 2796/2803, and C IV 1548/1551 CGM halos with core-skipping, f_esc, emergent double-peaked spectra, and SB(r).',
-    citation: 'Byrohl & Nelson (2023), MNRAS, 520, 1724; Byrohl et al. (2021), MNRAS, 506, 5129',
-    bibtex: `@ARTICLE{Byrohl2023THOR,
+    citation: 'Byrohl & Nelson (2026), A&A, arXiv:2507.11603; Byrohl et al. (2021), MNRAS, 506, 5129',
+    bibtex: `@ARTICLE{Byrohl2026,
   author  = {{Byrohl}, Chris and {Nelson}, Dylan},
-  title   = "{The origin and structure of Lyman-alpha haloes in TNG50: THOR Voronoi Monte Carlo radiative transfer}",
-  journal = {\\mnras},
-  year    = 2023,
-  volume  = {520},
-  pages   = {1724-1748},
-  doi     = {10.1093/mnras/stad118}
+  title   = "{THOR: A GPU-accelerated and MPI-parallel radiative transfer code}",
+  journal = {\\aap},
+  year    = 2026,
+  doi     = {10.1051/0004-6361/202556517},
+  eprint  = {2507.11603}
 }`,
-    nativeEngineLabel: 'Instant Rust Voronoi MCRT Core',
+    nativeEngineLabel: 'Rust Voronoi MCRT Core',
     externalCodeName: 'THOR (Byrohl & Nelson) GPU/MPI MCRT',
-    upstreamPackage: 'thor-orbit',
+    upstreamPackage: 'thor',
     upstreamImportProbe: 'thor',
     minUpstreamVersion: '1.0.0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
@@ -1700,11 +1707,8 @@ seedFlagshipToolkits();
 
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');
-  if (!cleaned) return null;
-  const canonical = TOOLKIT_ID_ALIASES[cleaned] ?? cleaned;
-  return registryMap.has(canonical) ? canonical : null;
+  const canonical = normalizeKnownToolkitId(raw);
+  return canonical && registryMap.has(canonical) ? canonical : null;
 }
 
 export function getToolkitRegistry(): readonly ExternalToolkitSpec[] {
@@ -1739,6 +1743,7 @@ export function unregisterToolkitSpec(id: string): boolean {
 
 export function resetToolkitRegistry(): void {
   registryMap.clear();
+  resetKnownToolkitIds();
   seedFlagshipToolkits();
 }
 
@@ -1860,6 +1865,7 @@ export function generateCanonicalDeckPreview(
         `save ionization means "${targetStem}.ion" last`,
       ].join('\n');
 
+    case 'trident-yt':
     case 'trident':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
@@ -2109,7 +2115,8 @@ export function generateCanonicalDeckPreview(
         `from cgs_client import CgsClient`,
         `client = CgsClient("http://127.0.0.1:8790")`,
         `res = client.run_smart(preset_id="ceers_obscured_agn", redshift=${z.toFixed(4)}, n_walkers=16, n_steps=320, seed=42)`,
-        `print("logM* =", res["posterior"]["log10_m_star"]["median"], "f_AGN =", res["posterior"]["f_agn"]["median"])`,
+        `post = {p["name"]: p["p50"] for p in res["posteriors"]}`,
+        `print("logM* =", post["log10_m_star"], "f_AGN =", post["f_agn"])`,
       ].join('\n');
 
     case 'thor':
@@ -2303,8 +2310,8 @@ export function generateCanonicalDeckPreview(
         `data 1:1 ${targetStem}.pha`,
         `ignore **-0.3 10.0-**`,
         `statistic cstat`,
-        `abund wilm`,
-        `xsect vern`,
+        `abund angr`,
+        `xsect bcmc`,
         `model phabs*(apec + powerlaw)`,
         `0.08000  0.001  0.0  0.0  50.0  50.0`,
         `0.8500   0.01   0.1  0.1  20.0  20.0`,
@@ -2352,8 +2359,8 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `sampler = emcee.EnsembleSampler(24, 3, log_prob, moves=emcee.moves.StretchMove(a=2.0))`,
         `sampler.run_mcmc(p0, 360, progress=False)`,
-        `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=60)`,
-        `dsampler.run_nested(dlogz_init=0.10, print_progress=False)`,
+        `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3)`,
+        `dsampler.run_nested(nlive_init=60, dlogz_init=0.10, print_progress=False)`,
       ].join('\n');
 
     case 'halox':
@@ -2361,10 +2368,16 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: fkeruzore/halox + JAX)`,
         `import jax`,
         `import jax.numpy as jnp`,
-        `from halox import hmf as hx_hmf`,
+        `import jax_cosmo as jc`,
+        `from halox import bias as hx_bias, hmf as hx_hmf`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
-        `masses = jnp.logspace(10.0, 15.5, 64)`,
-        `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
+        `masses = jnp.logspace(10.0, 15.5, 64)  # [h^-1 Msun]`,
+        `def log_dn_dlnm(s8):`,
+        `    cosmo = jc.Cosmology(Omega_c=0.2660, Omega_b=0.0493, Omega_k=0.0, h=0.6736, n_s=0.9649, sigma8=s8, w0=-1.0, wa=0.0)`,
+        `    return jnp.log(hx_hmf.tinker08_mass_function(masses, ${z.toFixed(4)}, cosmo, delta_c=200.0))`,
+        `jac_s8 = jax.jacfwd(log_dn_dlnm)(0.8111)`,
+        `cosmo0 = jc.Cosmology(Omega_c=0.2660, Omega_b=0.0493, Omega_k=0.0, h=0.6736, n_s=0.9649, sigma8=0.8111, w0=-1.0, wa=0.0)`,
+        `bias_t10 = hx_bias.tinker10_bias(masses, ${z.toFixed(4)}, cosmo0, delta_c=200.0)`,
       ].join('\n');
 
     case 'dsps':
@@ -2389,12 +2402,13 @@ export function generateCanonicalDeckPreview(
 
     case 'grizli':
       return [
-        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: gbrammer/grizli)`,
+        `# ${deckHeaderName} (HaloSight grizli Bridge: gbrammer/grizli)`,
         `from grizli import multifit, utils`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,
         `t0 = utils.load_templates(fwhm=1200, line_complexes=True)`,
-        `fit = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], t0=t0)`,
+        `fit, fig = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], templates=t0)`,
+        `print('Best-fit grism z:', fit['zbest'])`,
       ].join('\n');
 
     case 'msaexp':
@@ -2402,13 +2416,15 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import msaexp.spectrum`,
         `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
-        `spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(`,
+        `# msaexp >= 0.9 returns (Figure, astropy Table, dict); the best redshift is data["z"]`,
+        `fig, sp, data = msaexp.spectrum.fit_redshift(`,
         `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
         `    z0=[0.1, 15.0],`,
         `    nspline=6,`,
         `    scale_disp=1.3,`,
         `    is_prism=True,`,
         `)`,
+        `print("z =", data["z"])`,
       ].join('\n');
 
     case 'agama':

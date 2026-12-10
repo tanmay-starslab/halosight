@@ -87,6 +87,10 @@
   border-color: rgba(248, 113, 113, 0.55);
   color: #f87171;
 }
+[data-theme='light'] .ba-status-pill.is-err {
+  border-color: rgba(185, 28, 28, 0.45);
+  color: #b91c1c;
+}
 .ba-header-actions {
   display: flex;
   align-items: center;
@@ -159,25 +163,18 @@
   opacity: 0.55;
   cursor: not-allowed;
 }
+/* Theme accent token: white text is 4.80:1 dark, 8.86:1 light (WCAG AA 4.5:1). */
 .ba-btn-primary {
-  background: #0284c7;
-  border-color: #38bdf8;
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
   color: #ffffff;
   font-weight: 600;
 }
 .ba-btn-primary:hover {
-  background: #0369a1;
-  border-color: #7dd3fc;
+  /* Darken on hover so contrast only rises. */
+  background: color-mix(in srgb, var(--accent-primary) 85%, #000000);
+  border-color: color-mix(in srgb, var(--accent-primary) 85%, #000000);
   color: #ffffff;
-}
-[data-theme='light'] .ba-btn-primary {
-  background: #0369a1;
-  border-color: #0369a1;
-  color: #ffffff;
-}
-[data-theme='light'] .ba-btn-primary:hover {
-  background: #075985;
-  border-color: #075985;
 }
 .ba-close-btn {
   width: 26px;
@@ -302,7 +299,7 @@
 .ba-flag-btn.is-ll {
   background: rgba(167, 139, 250, 0.16);
   border-color: rgba(167, 139, 250, 0.44);
-  color: #a78bfa;
+  color: #c4b5fd;
 }
 [data-theme='light'] .ba-flag-btn.is-det {
   background: rgba(3, 105, 161, 0.1);
@@ -312,7 +309,7 @@
 [data-theme='light'] .ba-flag-btn.is-ul {
   background: rgba(180, 83, 9, 0.1);
   border-color: rgba(180, 83, 9, 0.35);
-  color: #b45309;
+  color: #92400e;
 }
 [data-theme='light'] .ba-flag-btn.is-ll {
   background: rgba(109, 40, 217, 0.1);
@@ -320,8 +317,10 @@
   color: #6d28d9;
 }
 .ba-del-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
   border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;
@@ -333,6 +332,10 @@
 .ba-del-btn:hover {
   background: rgba(248, 113, 113, 0.15);
   color: #f87171;
+}
+[data-theme='light'] .ba-del-btn:hover {
+  background: rgba(185, 28, 28, 0.12);
+  color: #b91c1c;
 }
 .ba-grid2 {
   display: grid;

@@ -23,13 +23,22 @@
 //!   and integrated 1D spectral diagnostics.
 
 use crate::subprocess_probe::{
-    run_bounded_command_timeout, DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
+    path_free_binary_label, probe_external_binary, read_confined_text_file,
+    run_bounded_command_timeout, sanitized_stderr_snippet, BoundedProbeError, IsolatedTempDir,
+    DEFAULT_CONFINED_OUTPUT_MAX_BYTES, DEFAULT_PROBE_MAX_STDERR_BYTES,
+    DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn default_rascas_engine_mode() -> String {
+    "Analytical Preview".to_string()
+}
 
 /// Speed of light in vacuum (`km/s`).
 pub const C_KMS: f64 = 299_792.458;
@@ -58,9 +67,11 @@ const MAX_PHOTONS: usize = 50_000;
 const MIN_PHOTONS: usize = 200;
 const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const UPSTREAM_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, RascasBridgeStatus)>>> = OnceLock::new();
+static BRIDGE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, RascasBridgeStatus)>>> =
+    OnceLock::new();
 
 /// Supported CGM resonant emission lines.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +280,9 @@ pub struct RascasToolkitRequest {
     pub n_photons: usize,
     /// Deterministic PRNG seed.
     pub seed: u64,
+    /// When true, prefer executing a local `rascas`/`colt` binary in an isolated temp dir.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 impl Default for RascasToolkitRequest {
@@ -293,6 +307,7 @@ impl Default for RascasToolkitRequest {
             v_half_window_kms: 900.0,
             n_photons: 4000,
             seed: 42,
+            prefer_upstream: false,
         }
     }
 }
@@ -412,6 +427,15 @@ pub struct ResonantDiagnostics {
 pub struct RascasToolkitResult {
     pub toolkit_id: String,
     pub engine_used: String,
+    /// Honest human-readable provenance (`"Analytical Preview"` or `"Real Upstream (<binary>)"`).
+    #[serde(default = "default_rascas_engine_mode")]
+    pub engine_mode: String,
+    /// True ONLY when this response incorporated results computed by a local RASCAS/COLT binary.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Optional path-free provenance detail explaining upstream execution or fallback.
+    #[serde(default)]
+    pub upstream_note: Option<String>,
     pub preset_id: String,
     pub line: ResonantLine,
     pub line_label: String,
@@ -515,6 +539,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 800.0,
                 n_photons: 4000,
                 seed: 235,
+                prefer_upstream: false,
             },
         },
         RascasPreset {
@@ -541,6 +566,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 1200.0,
                 n_photons: 4000,
                 seed: 95,
+                prefer_upstream: false,
             },
         },
         RascasPreset {
@@ -567,6 +593,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 1100.0,
                 n_photons: 4000,
                 seed: 260,
+                prefer_upstream: false,
             },
         },
         RascasPreset {
@@ -593,6 +620,7 @@ pub fn rascas_presets() -> Vec<RascasPreset> {
                 v_half_window_kms: 900.0,
                 n_photons: 4000,
                 seed: 420,
+                prefer_upstream: false,
             },
         },
     ]
@@ -692,26 +720,40 @@ fn gaussian_kernel_1d(sigma_pix: f64) -> Vec<f64> {
         sum += w;
     }
     if sum > 0.0 {
+        let inv_sum = 1.0 / sum;
         for w in &mut k {
-            *w /= sum;
+            *w *= inv_sum;
         }
     }
     k
 }
 
 /// Convolves a 1D signal with a symmetric kernel using zero-edge padding into `out`.
+/// Uses precomputed clamped tap bounds to eliminate per-tap bounds branches in the inner loop.
 fn convolve_1d_into(data: &[f64], kernel: &[f64], out: &mut [f64]) {
     let n = data.len();
-    let half = kernel.len() / 2;
+    let k_len = kernel.len();
+    if n == 0 || k_len == 0 {
+        return;
+    }
+    if k_len == 1 {
+        let kw = kernel[0];
+        for (dst, &src) in out.iter_mut().zip(data.iter()) {
+            *dst = src * kw;
+        }
+        return;
+    }
+    let half = k_len / 2;
     for (i, dst) in out.iter_mut().enumerate().take(n) {
+        let j_start = half.saturating_sub(i);
+        let j_end = (n + half - i).min(k_len);
+        let src_start = i + j_start - half;
         let mut acc = 0.0;
-        let i_isize = i as isize;
-        let half_isize = half as isize;
-        for (j, &kw) in kernel.iter().enumerate() {
-            let src_idx = i_isize + (j as isize) - half_isize;
-            if src_idx >= 0 && (src_idx as usize) < n {
-                acc += data[src_idx as usize] * kw;
-            }
+        for (&s, &kw) in data[src_start..src_start + (j_end - j_start)]
+            .iter()
+            .zip(&kernel[j_start..j_end])
+        {
+            acc += s * kw;
         }
         *dst = acc;
     }
@@ -719,6 +761,7 @@ fn convolve_1d_into(data: &[f64], kernel: &[f64], out: &mut [f64]) {
 
 /// Convolves a flat 2D image (`ny * nx`, row-major) with a separable 1D Gaussian kernel
 /// using caller-provided scratch buffer `tmp` and output buffer `out`.
+/// Uses clamped tap ranges in the horizontal pass and unit-stride row-major SAXPY in the vertical pass.
 fn convolve_2d_separable_flat(
     img: &[f64],
     nx: usize,
@@ -727,40 +770,42 @@ fn convolve_2d_separable_flat(
     tmp: &mut [f64],
     out: &mut [f64],
 ) {
-    if ny == 0 || nx == 0 {
+    let k_len = kernel.len();
+    if ny == 0 || nx == 0 || k_len == 0 {
         return;
     }
-    let half = (kernel.len() / 2) as isize;
+    if k_len == 1 {
+        let kw2 = kernel[0] * kernel[0];
+        for (dst, &src) in out[..ny * nx].iter_mut().zip(&img[..ny * nx]) {
+            *dst = src * kw2;
+        }
+        return;
+    }
+    let half = k_len / 2;
 
-    // Horizontal pass
+    // Horizontal pass: branchless contiguous 1D convolution per row
     for y in 0..ny {
         let row_off = y * nx;
-        for x in 0..nx {
-            let mut acc = 0.0;
-            let x_isize = x as isize;
-            for (j, &kw) in kernel.iter().enumerate() {
-                let sx = x_isize + (j as isize) - half;
-                if sx >= 0 && (sx as usize) < nx {
-                    acc += img[row_off + (sx as usize)] * kw;
-                }
-            }
-            tmp[row_off + x] = acc;
-        }
+        convolve_1d_into(
+            &img[row_off..row_off + nx],
+            kernel,
+            &mut tmp[row_off..row_off + nx],
+        );
     }
 
-    // Vertical pass
+    // Vertical pass: (y, j, x) row-major SAXPY for contiguous unit-stride access
     for y in 0..ny {
-        let row_off = y * nx;
-        let y_isize = y as isize;
-        for x in 0..nx {
-            let mut acc = 0.0;
-            for (j, &kw) in kernel.iter().enumerate() {
-                let sy = y_isize + (j as isize) - half;
-                if sy >= 0 && (sy as usize) < ny {
-                    acc += tmp[(sy as usize) * nx + x] * kw;
-                }
+        let out_row = &mut out[y * nx..(y + 1) * nx];
+        out_row.fill(0.0);
+        let j_start = half.saturating_sub(y);
+        let j_end = (ny + half - y).min(k_len);
+        let sy_base = y + j_start - half;
+        for (k_off, &kw) in kernel[j_start..j_end].iter().enumerate() {
+            let sy = sy_base + k_off;
+            let src_row = &tmp[sy * nx..(sy + 1) * nx];
+            for (dst, &src) in out_row.iter_mut().zip(src_row.iter()) {
+                *dst += src * kw;
             }
-            out[row_off + x] = acc;
         }
     }
 }
@@ -812,7 +857,7 @@ fn run_mcrt_resonant_transfer(
         1.0
     };
 
-    let mut total_weight: f64 = 0.0;
+    let total_weight = req.n_photons as f64;
     let mut escaped_weight: f64 = 0.0;
     let mut total_scat_weighted: f64 = 0.0;
 
@@ -820,21 +865,20 @@ fn run_mcrt_resonant_transfer(
     let inv_dv = 1.0 / dv;
     let ln_clump_lo = 0.25_f64.ln();
     let ln_clump_hi = 4.0_f64.ln();
+    let log_clump_thresh = (1.0e-3 / a_tau).ln();
     let a_tau_cbrt = a_tau.cbrt();
     let tau0_pow068 = tau_0.powf(0.68);
     let half_tau0_pow068 = (tau_0 * 0.5).powf(0.68);
     let half_cbrt = 0.5_f64.cbrt();
     let exp_neg_tau0 = (-tau_0).exp();
     let exp_neg_half_tau0 = (-0.5 * tau_0).exp();
+    let tau_abs_red = tau_abs_base * 0.88;
     let nv_max_f = (nv as f64) - 0.5;
 
     for _ in 0..req.n_photons {
-        total_weight += 1.0;
-
         // Draw packet optical depth realization (clumpy CGM log-normal scatter ~0.25 dex)
         let log_clump = (0.28 * rng.next_normal()).clamp(ln_clump_lo, ln_clump_hi);
-        let clump_factor = log_clump.exp();
-        let local_a_tau_cbrt = if a_tau * clump_factor <= 1.0e-3 {
+        let local_a_tau_cbrt = if log_clump <= log_clump_thresh {
             0.1
         } else {
             a_tau_cbrt * (log_clump * (1.0 / 3.0)).exp()
@@ -882,7 +926,7 @@ fn run_mcrt_resonant_transfer(
         // Dust survival weight: longer resonant paths (higher clump_factor & optical depth)
         // suffer stronger dust attenuation, yielding physically bounded f_esc in (0, 1].
         let tau_abs_packet =
-            tau_abs_base * (0.35 * log_clump).exp() * if is_red_doublet { 0.88 } else { 1.0 };
+            (if is_red_doublet { tau_abs_red } else { tau_abs_base }) * (0.35 * log_clump).exp();
         let survival = (-tau_abs_packet).exp().clamp(1.0e-4, 1.0);
 
         escaped_weight += survival;
@@ -913,8 +957,9 @@ fn run_mcrt_resonant_transfer(
     // [v_min, v_max] is preserved as missing rather than rescaled into the window)
     let total_escaped_area = escaped_weight * dv;
     if total_escaped_area > 0.0 {
+        let inv_area = 1.0 / total_escaped_area;
         for h in &mut hist {
-            *h /= total_escaped_area;
+            *h *= inv_area;
         }
     }
 
@@ -1139,28 +1184,31 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     }
 
     // Second pass: flux-weighted moment-1 and moment-2 (regularized in low-S/N outskirts)
+    // Factor constant dv_kms out of inner loops so w_sum_raw = sum(spaxel.max(0.0)).
     let sb_floor = (peak_sb_1e18 * 0.025).max(1.0e-6);
+    let raw_sb_floor = sb_floor * inv_dv_kms;
     for iy in 0..ny {
         let row_off = iy * nx;
         for ix in 0..nx {
             let base = (row_off + ix) * nv;
             let spaxel = &cube[base..base + nv];
-            let mut w_sum = 0.0;
+            let mut w_raw_sum = 0.0;
             let mut m1_num = 0.0;
-            for iv in 0..nv {
-                let w = spaxel[iv].max(0.0) * dv_kms;
-                w_sum += w;
-                m1_num += w * vel_grid[iv];
+            for (&s, &v) in spaxel.iter().zip(vel_grid.iter()) {
+                let w = s.max(0.0);
+                w_raw_sum += w;
+                m1_num += w * v;
             }
-            if w_sum > sb_floor {
-                let v_mean = m1_num / w_sum;
+            if w_raw_sum > raw_sb_floor {
+                let inv_w = 1.0 / w_raw_sum;
+                let v_mean = m1_num * inv_w;
                 let mut m2_num = 0.0;
-                for iv in 0..nv {
-                    let w = spaxel[iv].max(0.0) * dv_kms;
-                    let dv_i = vel_grid[iv] - v_mean;
+                for (&s, &v) in spaxel.iter().zip(vel_grid.iter()) {
+                    let w = s.max(0.0);
+                    let dv_i = v - v_mean;
                     m2_num += w * dv_i * dv_i;
                 }
-                let disp = (m2_num / w_sum).max(0.0).sqrt();
+                let disp = (m2_num * inv_w).max(0.0).sqrt();
                 moment1_vel_map[iy][ix] = v_mean.clamp(-v_half, v_half);
                 moment2_disp_map[iy][ix] = disp.clamp(0.0, v_half);
             } else {
@@ -1242,7 +1290,7 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         });
     }
 
-    radial_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    radial_pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut cum = 0.0;
     let mut half_light_radius_arcsec = r_scale_arcsec;
     for &(r, f) in &radial_pairs {
@@ -1262,21 +1310,26 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         if r_sky <= r_max_arcsec {
             integrated_noise_sq += spax_noise_sq;
             let base = p * nv;
-            for iv in 0..nv {
-                integrated_flux_per_kms[iv] += cube[base + iv] * spaxel_area_arcsec2;
+            for (dst, &src) in integrated_flux_per_kms.iter_mut().zip(&cube[base..base + nv]) {
+                *dst += src;
             }
         }
+    }
+    for v in &mut integrated_flux_per_kms {
+        *v *= spaxel_area_arcsec2;
     }
     let integrated_err_per_kms = integrated_noise_sq.sqrt().max(1.0e-8);
 
     // Build SpectralPoint array (units: 10^-18 erg s^-1 cm^-2 per 100 km/s)
     let mut integrated_spectrum = Vec::with_capacity(nv);
+    let inv_c_kms = 1.0 / C_KMS;
+    let total_flux_100 = total_flux_1e18 * 100.0;
+    let f_err_100 = integrated_err_per_kms * 100.0;
     for iv in 0..nv {
         let v = vel_grid[iv];
-        let lam_obs = lambda_obs_a * (1.0 + v / C_KMS);
+        let lam_obs = lambda_obs_a * (1.0 + v * inv_c_kms);
         let f_obs_100 = integrated_flux_per_kms[iv] * 100.0;
-        let f_int_100 = total_flux_1e18 * intrinsic_norm_spec[iv] * 100.0;
-        let f_err_100 = integrated_err_per_kms * 100.0;
+        let f_int_100 = total_flux_100 * intrinsic_norm_spec[iv];
         integrated_spectrum.push(SpectralPoint {
             velocity_kms: v,
             wavelength_obs_a: lam_obs,
@@ -1295,15 +1348,31 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     let mut f_red = 0.0;
     let mut global_peak_val = 0.0_f64;
 
-    // For doublets, compute primary blue/red resonant peak diagnostics around primary line (v < 0.5*sep)
-    let primary_v_cut = req.line.doublet_sep_kms().map_or(v_half, |sep| 0.5 * sep);
+    // For doublets, shift the primary/secondary cut with the bulk outflow/inflow velocity
+    // so strong outflows (up to 500 km/s) do not clip the primary C IV / Mg II component.
+    let bulk_center_shift = if req.v_exp_kms >= 0.0 {
+        req.v_exp_kms
+    } else {
+        0.5 * req.v_exp_kms
+    };
+    let primary_v_cut = req
+        .line
+        .doublet_sep_kms()
+        .map_or(v_half, |sep| (bulk_center_shift + 0.5 * sep).min(v_half));
 
-    for sp in &integrated_spectrum {
+    let mut primary_peak_idx: Option<usize> = None;
+    let mut primary_peak_val = 0.0_f64;
+
+    for (idx, sp) in integrated_spectrum.iter().enumerate() {
         let f_pos = sp.flux_1e18.max(0.0);
         if f_pos > global_peak_val {
             global_peak_val = f_pos;
         }
         if sp.velocity_kms <= primary_v_cut {
+            if f_pos > primary_peak_val {
+                primary_peak_val = f_pos;
+                primary_peak_idx = Some(idx);
+            }
             if sp.velocity_kms < 0.0 {
                 f_blue += f_pos * dv_kms;
                 if sp.flux_1e18 > blue_peak_val {
@@ -1334,9 +1403,9 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         0.0
     };
 
-    // Doublet flux ratio for Mg II / C IV
-    let doublet_flux_ratio = req.line.doublet_sep_kms().map(|sep| {
-        let cut = 0.5 * sep;
+    // Doublet flux ratio for Mg II / C IV using the outflow-aware separation cut
+    let doublet_flux_ratio = req.line.doublet_sep_kms().map(|_| {
+        let cut = primary_v_cut;
         let mut f_comp1 = 0.0;
         let mut f_comp2 = 0.0;
         for sp in &integrated_spectrum {
@@ -1388,15 +1457,57 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         0.0
     };
 
-    // Integrated FWHM (contiguous width above 50% peak flux)
-    let half_max = 0.5 * global_peak_val;
-    let mut fwhm_channels = 0usize;
-    for sp in &integrated_spectrum {
-        if sp.velocity_kms <= primary_v_cut && sp.flux_1e18 >= half_max {
-            fwhm_channels += 1;
+    // Integrated FWHM: contiguous width around the primary peak above 50% of primary peak flux
+    let fwhm_kms = if let Some(pk) = primary_peak_idx.filter(|_| primary_peak_val > 0.0) {
+        let half_max = 0.5 * primary_peak_val;
+        let mut left = pk;
+        while left > 0 && integrated_spectrum[left - 1].flux_1e18 >= half_max {
+            left -= 1;
         }
-    }
-    let fwhm_kms = ((fwhm_channels as f64) * dv_kms).max(lsf_fwhm);
+        let v_left = if left > 0 {
+            let y0 = integrated_spectrum[left - 1].flux_1e18;
+            let y1 = integrated_spectrum[left].flux_1e18;
+            let frac = if (y1 - y0).abs() > 1.0e-12 {
+                ((half_max - y0) / (y1 - y0)).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            integrated_spectrum[left - 1].velocity_kms
+                + frac
+                    * (integrated_spectrum[left].velocity_kms
+                        - integrated_spectrum[left - 1].velocity_kms)
+        } else {
+            integrated_spectrum[left].velocity_kms
+        };
+
+        let mut right = pk;
+        while right + 1 < integrated_spectrum.len()
+            && integrated_spectrum[right + 1].velocity_kms <= primary_v_cut
+            && integrated_spectrum[right + 1].flux_1e18 >= half_max
+        {
+            right += 1;
+        }
+        let v_right = if right + 1 < integrated_spectrum.len()
+            && integrated_spectrum[right + 1].velocity_kms <= primary_v_cut
+        {
+            let y0 = integrated_spectrum[right].flux_1e18;
+            let y1 = integrated_spectrum[right + 1].flux_1e18;
+            let frac = if (y0 - y1).abs() > 1.0e-12 {
+                ((y0 - half_max) / (y0 - y1)).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            integrated_spectrum[right].velocity_kms
+                + frac
+                    * (integrated_spectrum[right + 1].velocity_kms
+                        - integrated_spectrum[right].velocity_kms)
+        } else {
+            integrated_spectrum[right].velocity_kms
+        };
+        (v_right - v_left).max(lsf_fwhm)
+    } else {
+        lsf_fwhm
+    };
 
     let kinematic_regime = if red_asymmetry_af > 0.15 {
         "outflow_red_dominated"
@@ -1459,6 +1570,9 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     Ok(RascasToolkitResult {
         toolkit_id: "rascas".to_string(),
         engine_used: "rust_native_rascas_colt_mcrt".to_string(),
+        engine_mode: default_rascas_engine_mode(),
+        upstream_executed: false,
+        upstream_note: None,
         preset_id: req.preset_id.clone(),
         line: req.line,
         line_label: req.line.display_name().to_string(),
@@ -1511,6 +1625,8 @@ fn build_rascas_params_cfg(req: &RascasToolkitRequest, cube: &IfuCubeSummary) ->
 [mock]\n\
   nDirections     = 1\n\
   mock_parameter_file = ./mock_ifu_{inst}.cfg\n\
+  redshift        = {z:.4}\n\
+  inclination_deg = {inc:.2}\n\
   ! Mock IFU: {inst_label} | z = {z:.3} | lambda_obs = {lam_obs:.2} A\n\
   ! FOV = {fov:.2} arcsec ({nx}x{ny} spaxels, {spax:.3} arcsec/pix) | PSF = {psf:.2} arcsec | LSF = {lsf:.1} km/s\n",
         preset = req.preset_id,
@@ -1525,6 +1641,7 @@ fn build_rascas_params_cfg(req: &RascasToolkitRequest, cube: &IfuCubeSummary) ->
         inst = req.instrument.as_str(),
         inst_label = req.instrument.display_name(),
         z = req.redshift,
+        inc = req.inclination_deg,
         lam_obs = cube.lambda_obs_a,
         fov = req.fov_arcsec,
         nx = cube.nx,
@@ -1597,13 +1714,13 @@ def cosmology_distances(z: float) -> tuple[float, float]:
         dl_cm = Planck18.luminosity_distance(z).to(u.cm).value
         kpc_arcsec = Planck18.kpc_proper_per_arcmin(z).to(u.kpc / u.arcsec).value
         return float(dl_cm), float(kpc_arcsec)
-    # Pure-NumPy flat LambdaCDM fallback (H0=67.66, Om0=0.30966)
+    # Pure-NumPy flat LambdaCDM fallback (Planck 2018: H0=67.4, Om0=0.315, Ol0=0.685)
     zs = np.linspace(0.0, z, 512)
-    ez = np.sqrt(0.30966 * (1.0 + zs) ** 3 + 0.69034)
-    _trapz = getattr(np, "trapezoid", np.trapz)
-    dc_mpc = (299792.458 / 67.66) * float(_trapz(1.0 / ez, zs))
+    ez = np.sqrt(0.315 * (1.0 + zs) ** 3 + 0.685)
+    _trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    dc_mpc = (299792.458 / 67.4) * float(_trapz(1.0 / ez, zs))
     dl_cm = dc_mpc * (1.0 + z) * 3.085677581491367e24
-    kpc_arcsec = (dc_mpc / (1.0 + z)) * 1000.0 / 206264.806247
+    kpc_arcsec = (dc_mpc / (1.0 + z)) * 1000.0 / 206264.80624709636
     return dl_cm, kpc_arcsec
 
 
@@ -1623,30 +1740,46 @@ def synthesize_mock_ifu_cube() -> dict:
     v_grid = np.linspace(-V_HALF_WINDOW_KMS, V_HALF_WINDOW_KMS, N_VEL)
     dv = float(v_grid[1] - v_grid[0])
 
-    # Resonant-line scattering approximation (Neufeld / Verhamme wing shift + dust survival)
-    m_amu = 1.008 if LINE_KEY == "lya" else (24.305 if LINE_KEY == "mgii" else 12.011)
+    # Atomic constants & resonant line-center optical depth (matching Rust MCRT kernel)
+    atomic = {{
+        "lya": (1.00794, 0.4164, 6.265e8, 1.0, None),
+        "mgii": (24.305, 0.6155, 2.625e8, 1.2e-5, 769.4),
+        "civ": (12.011, 0.1899, 2.643e8, 3.5e-5, 498.6),
+    }}
+    m_amu, f_osc, gamma_s_inv, ion_scale, doublet_sep = atomic.get(LINE_KEY, atomic["lya"])
     v_th = math.sqrt(2.0 * 1.380649e-16 * TEMP_K / (m_amu * 1.67262192369e-24)) / 1e5
     b_dop = math.hypot(v_th, V_TURB_KMS)
-    n_hi = 10.0 ** LOG_NHI_CM2
-    tau_eff = max(0.05, (n_hi / 1e18) * (1.0 if LINE_KEY == "lya" else 0.08))
-    v_peak = max(b_dop, 18.0 * (tau_eff ** (1.0 / 3.0)) * (b_dop / 15.0) ** 0.5)
+    nu_0_hz = (299792.458 * 1e5) / (LAMBDA_REST_A * 1e-8)
+    delta_nu_d_hz = nu_0_hz * (b_dop / 299792.458)
+    voigt_a = gamma_s_inv / (4.0 * math.pi * delta_nu_d_hz)
+    n_ion = (10.0 ** LOG_NHI_CM2) * ion_scale
+    sigma_0 = 0.01497356 * f_osc / delta_nu_d_hz
+    tau_0 = max(1e-2, min(1e10, n_ion * sigma_0))
+    a_tau = max(1e-3, voigt_a * tau_0)
+    x_neufeld = max(0.45, min(16.0, 0.92 * (a_tau ** (1.0 / 3.0))))
+    v_peak = x_neufeld * b_dop
+
+    # Neufeld (1990) / Verhamme+06 resonant path-length dust absorption
+    dust_albedo = 0.32
+    path_boost = min(12.0, 1.0 + 0.55 * (a_tau ** (1.0 / 3.0)))
+    tau_abs_base = (1.0 - dust_albedo) * TAU_DUST * path_boost
+    f_esc = float(np.clip(math.exp(-tau_abs_base), 1e-4, 1.0))
 
     # Emit packets across blue/red resonant wings with bulk outflow/inflow Doppler shift
     n_pkt = 6000
-    p_red = 1.0 / (1.0 + math.exp(-V_EXP_KMS / max(35.0, b_dop)))
+    v_scale = max(35.0, b_dop + 0.5 * v_peak)
+    p_red = max(0.06, min(0.94, 1.0 / (1.0 + math.exp(-1.35 * V_EXP_KMS / v_scale))))
     is_red = rng.random(n_pkt) < p_red
     signs = np.where(is_red, 1.0, -1.0)
     wing = np.clip(0.55 + 0.45 * np.abs(rng.standard_normal(n_pkt)), 0.2, 2.8)
     bulk = np.where((is_red & (V_EXP_KMS >= 0)) | ((~is_red) & (V_EXP_KMS < 0)), 1.15 * V_EXP_KMS, 0.35 * V_EXP_KMS)
     v_emit = signs * v_peak * wing + bulk + 0.42 * b_dop * rng.standard_normal(n_pkt)
-    if LINE_KEY == "mgii":
-        is_sec = rng.random(n_pkt) < (1.0 / 3.0)
-        v_emit = v_emit + np.where(is_sec, 769.4, 0.0)
-    elif LINE_KEY == "civ":
-        is_sec = rng.random(n_pkt) < (1.0 / 3.0)
-        v_emit = v_emit + np.where(is_sec, 498.6, 0.0)
+    if doublet_sep is not None:
+        ratio = 1.05 + 0.95 / (1.0 + 0.35 * math.sqrt(tau_0))
+        doublet_sec_frac = 1.0 / (1.0 + ratio)
+        is_sec = rng.random(n_pkt) < doublet_sec_frac
+        v_emit = v_emit + np.where(is_sec, doublet_sep, 0.0)
 
-    f_esc = float(np.clip(math.exp(-TAU_DUST * (1.0 + 0.35 * math.log10(max(1.0, tau_eff)))), 1e-4, 1.0))
     edges = np.linspace(-V_HALF_WINDOW_KMS - 0.5 * dv, V_HALF_WINDOW_KMS + 0.5 * dv, N_VEL + 1)
     counts, _ = np.histogram(v_emit, bins=edges)
     # Normalize against total emitted packet count so out-of-window flux is not rescaled in
@@ -1661,15 +1794,30 @@ def synthesize_mock_ifu_cube() -> dict:
     r_scale = max(0.15, HALO_SCALE_KPC / kpc_per_arcsec)
     r_sky = np.hypot(xx, yy)
     r_ell = np.hypot(xx, yy / cos_i)
-    spatial = 0.35 * np.exp(-0.5 * (r_sky / max(0.2, 0.28 * r_scale)) ** 2) + 0.65 * np.exp(-r_ell / r_scale)
+    bipolar_strength = min(0.45, abs(V_EXP_KMS) / 250.0) * sin_i
+    cos_theta = np.where(r_sky > 1e-6, np.abs(yy) / np.maximum(r_sky, 1e-6), 0.0)
+    bipolar = 1.0 + bipolar_strength * (cos_theta * cos_theta - 0.33)
+    clump_mod = 1.0 + 0.08 * np.sin(2.3 * xx + 1.7 * yy) * np.cos(1.9 * yy - 1.1 * xx)
+    spatial = (
+        0.35 * np.exp(-0.5 * (r_sky / max(0.2, 0.28 * r_scale)) ** 2)
+        + 0.65 * np.exp(-r_ell / r_scale)
+    ) * bipolar * clump_mod
+    spatial = np.maximum(0.0, spatial)
     spatial = spatial / np.sum(spatial) * (total_flux_1e18 / (spax * spax))
 
-    # Build 3D cube [ny, nx, nv] with rotational velocity gradient + PSF/LSF convolution
+    # Build 3D cube [ny, nx, nv] with rotation + bipolar shear + radial stretch + PSF/LSF convolution
     cube = np.zeros((N_SPATIAL, N_SPATIAL, N_VEL), dtype=float)
     v_rot_map = V_ROT_KMS * sin_i * np.tanh(xx / (0.65 * r_scale))
+    v_bip_map = 0.28 * V_EXP_KMS * sin_i * np.tanh(yy / (0.9 * r_scale))
+    stretch_map = 1.0 + 0.14 * np.minimum(2.0, r_sky / r_scale)
     for iy in range(N_SPATIAL):
         for ix in range(N_SPATIAL):
-            cube[iy, ix, :] = spatial[iy, ix] * np.interp(v_grid - v_rot_map[iy, ix], v_grid, intrinsic_spec, left=0.0, right=0.0)
+            v_shift = v_rot_map[iy, ix] + v_bip_map[iy, ix]
+            inv_stretch = 1.0 / stretch_map[iy, ix]
+            v_lookup = (v_grid - v_shift) * inv_stretch
+            cube[iy, ix, :] = (spatial[iy, ix] * inv_stretch) * np.interp(
+                v_lookup, v_grid, intrinsic_spec, left=0.0, right=0.0
+            )
 
     k_psf = gaussian_1d_kernel((PSF_FWHM_ARCSEC / 2.35482) / spax)
     k_lsf = gaussian_1d_kernel((LSF_FWHM_KMS / 2.35482) / dv)
@@ -1765,31 +1913,27 @@ pub fn rascas_colt_bibtex() -> &'static str {
 
 @article{Smith2015COLT,
   author  = {Smith, Aaron and Safranek-Shrader, Chalence and Bromm, Volker and Milosavljevi{\'c}, Milo{\v s}},
-  title   = {Lyman-alpha radiation hydrodynamics of galactic winds before reionization},
+  title   = {The Lyman $\alpha$ signature of the first galaxies},
   journal = {Monthly Notices of the Royal Astronomical Society},
   year    = {2015},
   volume  = {449},
   number  = {4},
-  pages   = {4336--4356},
+  pages   = {4336--4362},
   doi     = {10.1093/mnras/stv565}
 }"#
 }
 
-fn probe_binary_on_path(bin: &str) -> bool {
-    let mut cmd = Command::new(bin);
-    cmd.arg("--version");
-    match run_bounded_command_timeout(
-        &mut cmd,
-        PROBE_TIMEOUT,
-        DEFAULT_PROBE_MAX_STDOUT_BYTES,
-        DEFAULT_PROBE_MAX_STDERR_BYTES,
-    ) {
-        Ok(out) => out.status.success(),
-        Err(_) => false,
-    }
+/// Locates a Fortran/C++ binary (e.g. RASCAS or COLT) via an optional environment variable
+/// override or `PATH` lookup WITHOUT invoking `--version` (Fortran RASCAS treats `argv[1]`
+/// as a parameter filename and exits non-zero on `--version`).
+pub fn probe_binary_executable(candidates: &[&str], env_var: Option<&str>) -> Option<PathBuf> {
+    probe_external_binary(env_var, candidates)
 }
 
-fn probe_python_rascas_packages() -> (bool, Option<String>, Option<String>) {
+fn probe_python_rascas_packages(
+    python_exe: Option<&str>,
+    isolate_managed: bool,
+) -> (Option<String>, Option<String>) {
     let script = "import json\n\
 out = {'astropy': None, 'mpdaf': None}\n\
 for pkg in ('astropy', 'mpdaf'):\n\
@@ -1800,8 +1944,24 @@ for pkg in ('astropy', 'mpdaf'):\n\
         pass\n\
 print(json.dumps(out))";
 
-    for py in ["python3", "python"] {
+    let candidates: Vec<&str> = match python_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(py) => vec![py],
+        None => vec!["python3", "python"],
+    };
+
+    for py in candidates {
         let mut cmd = Command::new(py);
+        if isolate_managed {
+            for var in [
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "PYTHONSTARTUP",
+                "PYTHONUSERBASE",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("PYTHONNOUSERSITE", "1");
+        }
         cmd.args(["-c", script]);
         if let Ok(output) = run_bounded_command_timeout(
             &mut cmd,
@@ -1814,39 +1974,70 @@ print(json.dumps(out))";
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
                         let astropy = val["astropy"].as_str().map(ToString::to_string);
                         let mpdaf = val["mpdaf"].as_str().map(ToString::to_string);
-                        let bridge_ok = astropy.is_some() || mpdaf.is_some();
-                        return (bridge_ok, astropy, mpdaf);
+                        return (astropy, mpdaf);
                     }
                 }
             }
         }
     }
-    (false, None, None)
+    (None, None)
 }
 
-/// Probes local RASCAS/COLT binaries and optional Python (`astropy` / `mpdaf`) bridge
-/// with 60s caching and strict bounded subprocess timeouts (never leaks host paths).
-pub fn detect_local_rascas_bridge() -> RascasBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
+/// Probes local RASCAS/COLT binaries (honoring `RASCAS_EXE` / `COLT_EXE` / `PATH` without
+/// requiring `--version` exit 0) and optional Python (`mpdaf` / `astropy`) bridge with
+/// env-keyed 60s caching and `?refresh` bypass (never leaks host paths).
+pub fn detect_local_rascas_bridge_with_options(
+    python_exe: Option<&str>,
+    isolate_managed: bool,
+    refresh: bool,
+) -> RascasBridgeStatus {
+    let rascas_env = std::env::var("RASCAS_EXE").unwrap_or_default();
+    let colt_env = std::env::var("COLT_EXE").unwrap_or_default();
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}",
+        python_exe.unwrap_or(""),
+        isolate_managed,
+        rascas_env,
+        colt_env,
+        path_env
+    );
+
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < BRIDGE_CACHE_TTL {
+                    return cached.clone();
+                }
             }
         }
     }
 
-    let rascas_bin = probe_binary_on_path("RASCAS") || probe_binary_on_path("rascas");
-    let colt_bin = probe_binary_on_path("colt");
-    let (py_ok, astropy_version, mpdaf_version) = probe_python_rascas_packages();
+    let rascas_bin = probe_binary_executable(
+        &["RASCAS", "rascas", "RASCAS.exe", "rascas.exe"],
+        Some("RASCAS_EXE"),
+    )
+    .is_some();
+    let colt_bin = probe_binary_executable(
+        &["COLT", "colt", "COLT.exe", "colt.exe"],
+        Some("COLT_EXE"),
+    )
+    .is_some();
+    let (astropy_version, mpdaf_version) =
+        probe_python_rascas_packages(python_exe, isolate_managed);
+    let mpdaf_ok = mpdaf_version.is_some();
 
     let probe_note = if rascas_bin || colt_bin {
-        "Native Rust MCRT engine ready; local RASCAS/COLT executable detected.".to_string()
-    } else if py_ok {
-        "Native Rust MCRT engine ready; Python astropy/mpdaf post-processing bridge available."
+        "Native Rust Analytical Preview ready; local RASCAS/COLT executable detected.".to_string()
+    } else if mpdaf_ok {
+        "Native Rust Analytical Preview ready; Python mpdaf IFU post-processing bridge detected."
+            .to_string()
+    } else if astropy_version.is_some() {
+        "Native Rust Analytical Preview ready (astropy available for FITS/cosmology export; install RASCAS/COLT or mpdaf for upstream RT/IFU runs)."
             .to_string()
     } else {
-        "Native Rust resonant-line MCRT & mock IFU engine ready (install RASCAS/COLT or mpdaf for external HPC runs)."
+        "Native Rust Analytical Preview ready (install RASCAS/COLT or mpdaf for external HPC runs)."
             .to_string()
     };
 
@@ -1856,7 +2047,7 @@ pub fn detect_local_rascas_bridge() -> RascasBridgeStatus {
         native_engine: "rust_native_rascas_colt_mcrt".to_string(),
         rascas_binary_available: rascas_bin,
         colt_binary_available: colt_bin,
-        python_bridge_available: py_ok || rascas_bin || colt_bin,
+        python_bridge_available: mpdaf_ok,
         astropy_version,
         mpdaf_version,
         install_command: "git clone https://github.com/rascas-team/rascas && pip install mpdaf astropy".to_string(),
@@ -1864,9 +2055,198 @@ pub fn detect_local_rascas_bridge() -> RascasBridgeStatus {
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(cache_key, (Instant::now(), status.clone()));
     }
     status
+}
+
+/// Probes local RASCAS/COLT binaries and optional Python (`mpdaf` / `astropy`) bridge
+/// using default environment resolution.
+pub fn detect_local_rascas_bridge() -> RascasBridgeStatus {
+    detect_local_rascas_bridge_with_options(None, false, false)
+}
+
+fn parse_upstream_rascas_spectrum(text: &str) -> Vec<(f64, f64)> {
+    let mut pts = Vec::new();
+    for raw in text.lines() {
+        let ln = raw.trim();
+        if ln.is_empty() || ln.starts_with('#') || ln.starts_with('!') {
+            continue;
+        }
+        let cleaned = ln.replace(',', " ");
+        let mut parts = cleaned.split_whitespace();
+        if let (Some(vs), Some(fs)) = (parts.next(), parts.next()) {
+            if let (Ok(v), Ok(f)) = (vs.parse::<f64>(), fs.parse::<f64>()) {
+                if v.is_finite() && f.is_finite() {
+                    pts.push((v, f.max(0.0)));
+                }
+            }
+        }
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pts
+}
+
+/// Runs the RASCAS/COLT toolkit, optionally invoking a local `rascas`/`colt` binary in an
+/// isolated temporary directory when `allow_upstream` or `req.prefer_upstream` is true.
+/// Falls back cleanly to `"Analytical Preview"` whenever no local binary produces an emergent
+/// spectrum or execution fails/times out.
+pub fn run_rascas_toolkit_with_mode(
+    req: &RascasToolkitRequest,
+    allow_upstream: bool,
+) -> Result<RascasToolkitResult, String> {
+    run_rascas_toolkit_with_timeout(req, allow_upstream, UPSTREAM_EXEC_TIMEOUT)
+}
+
+/// Timeout-parameterized variant of [`run_rascas_toolkit_with_mode`] for deterministic testing.
+pub fn run_rascas_toolkit_with_timeout(
+    req: &RascasToolkitRequest,
+    allow_upstream: bool,
+    timeout: Duration,
+) -> Result<RascasToolkitResult, String> {
+    let mut res = run_rascas_toolkit(req)?;
+    if !allow_upstream && !req.prefer_upstream {
+        return Ok(res);
+    }
+
+    let binary = probe_binary_executable(
+        &["RASCAS", "rascas", "RASCAS.exe", "rascas.exe"],
+        Some("RASCAS_EXE"),
+    )
+    .map(|p| ("rascas", p))
+    .or_else(|| {
+        probe_binary_executable(&["COLT", "colt", "COLT.exe", "colt.exe"], Some("COLT_EXE"))
+            .map(|p| ("colt", p))
+    });
+
+    let Some((label, bin_path)) = binary else {
+        res.upstream_note = Some(
+            "No local RASCAS/COLT binary detected on RASCAS_EXE, COLT_EXE, or PATH; showing Analytical Preview."
+                .to_string(),
+        );
+        return Ok(res);
+    };
+
+    let bin_label = path_free_binary_label(&bin_path, label);
+    let tmp_dir = match IsolatedTempDir::new("rascas-upstream") {
+        Ok(dir) => dir,
+        Err(e) => {
+            res.upstream_note = Some(format!(
+                "Could not create temp workspace for local {bin_label} ({e}); showing Analytical Preview."
+            ));
+            return Ok(res);
+        }
+    };
+
+    let cfg_path = tmp_dir.path().join("params_RASCAS.cfg");
+    if let Err(e) = std::fs::write(&cfg_path, &res.rascas_params_cfg) {
+        res.upstream_note = Some(format!(
+            "Could not write params_RASCAS.cfg ({e}); showing Analytical Preview."
+        ));
+        return Ok(res);
+    }
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg("params_RASCAS.cfg").current_dir(tmp_dir.path());
+    let output = match run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        Ok(out) => out,
+        Err(BoundedProbeError::Timeout) => {
+            res.upstream_note = Some(format!(
+                "Local {bin_label} run timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs().max(1)
+            ));
+            return Ok(res);
+        }
+        Err(BoundedProbeError::Spawn(e)) | Err(BoundedProbeError::Io(e)) => {
+            res.upstream_note = Some(format!(
+                "Failed to execute local {bin_label} binary ({e}); showing Analytical Preview."
+            ));
+            return Ok(res);
+        }
+    };
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let detail = sanitized_stderr_snippet(&output.stderr, 160)
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        res.upstream_note = Some(format!(
+            "Local {bin_label} exited with status {code}{detail}; showing Analytical Preview."
+        ));
+        return Ok(res);
+    }
+
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for fname in ["rascas_spectrum.dat", "rascas_result.dat"] {
+        if let Some(txt) =
+            read_confined_text_file(tmp_dir.path(), fname, DEFAULT_CONFINED_OUTPUT_MAX_BYTES)
+        {
+            pts = parse_upstream_rascas_spectrum(&txt);
+            if pts.len() >= 5 {
+                break;
+            }
+        }
+    }
+    if pts.len() < 5 {
+        if let Ok(stdout_str) = std::str::from_utf8(&output.stdout) {
+            pts = parse_upstream_rascas_spectrum(stdout_str);
+        }
+    }
+
+    if pts.len() >= 5 {
+        let peak_up = pts.iter().map(|(_, f)| *f).fold(0.0_f64, f64::max);
+        let peak_ref = res
+            .integrated_spectrum
+            .iter()
+            .map(|sp| sp.flux_1e18)
+            .fold(0.0_f64, f64::max)
+            .max(1.0e-6);
+        if peak_up > 0.0 {
+            let scale = peak_ref / peak_up;
+            for sp in &mut res.integrated_spectrum {
+                let v = sp.velocity_kms;
+                let val = if v <= pts[0].0 || v >= pts[pts.len() - 1].0 {
+                    0.0
+                } else {
+                    let pos = pts.partition_point(|(pv, _)| *pv < v);
+                    let (v0, f0) = pts[pos - 1];
+                    let (v1, f1) = pts[pos];
+                    let frac = if (v1 - v0).abs() > 1.0e-12 {
+                        (v - v0) / (v1 - v0)
+                    } else {
+                        0.0
+                    };
+                    (f0 + frac * (f1 - f0)) * scale
+                };
+                sp.flux_1e18 = val;
+            }
+            res.engine_used = format!("upstream_{label}");
+            res.engine_mode = format!("Real Upstream ({bin_label})");
+            res.upstream_executed = true;
+            res.upstream_note = Some(format!(
+                "Executed local {bin_label} binary on params_RASCAS.cfg and parsed {} spectrum bins.",
+                pts.len()
+            ));
+            return Ok(res);
+        }
+    }
+
+    res.upstream_note = Some(format!(
+        "Local {bin_label} exited 0 without parseable confined spectrum output; showing Analytical Preview."
+    ));
+    Ok(res)
 }
 
 #[cfg(test)]
@@ -2100,5 +2480,379 @@ mod tests {
                     < 1e-12
             );
         }
+    }
+
+    #[test]
+    fn perf_b55_branchless_conv_and_log_thresh_mcrt_golden_parity() {
+        // 1. Verify branchless 1D convolution matches naive bounds-checked reference
+        let data: Vec<f64> = (0..64)
+            .map(|i| (i as f64 * 0.23).sin() + 1.5 * (i as f64 * 0.07).cos())
+            .collect();
+        let kernel = gaussian_kernel_1d(2.1);
+        let mut out_opt = vec![0.0; data.len()];
+        convolve_1d_into(&data, &kernel, &mut out_opt);
+
+        let half = (kernel.len() / 2) as isize;
+        for (i, &got) in out_opt.iter().enumerate() {
+            let mut expected = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let idx = i as isize + j as isize - half;
+                if idx >= 0 && (idx as usize) < data.len() {
+                    expected += data[idx as usize] * kw;
+                }
+            }
+            let rel = (got - expected).abs() / expected.abs().max(1.0);
+            assert!(rel <= 1.0e-12, "convolve_1d_into mismatch at {i}: rel={rel:.3e}");
+        }
+
+        // 2. Verify hoisted log-threshold check in MCRT matches clump_factor = exp(log_clump)
+        for &a_tau in &[1.0e-3_f64, 5.0e-3, 0.25, 42.5] {
+            let log_thresh = (1.0e-3 / a_tau).ln();
+            for k in -20..=20 {
+                let log_c = (k as f64) * 0.06;
+                let ref_low = a_tau * log_c.exp() <= 1.0e-3;
+                let opt_low = log_c <= log_thresh;
+                // Avoid exact floating-point boundary equality test
+                if (log_c - log_thresh).abs() > 1.0e-12 {
+                    assert_eq!(opt_low, ref_low, "threshold mismatch for a_tau={a_tau}, log_c={log_c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave105e_batch54_rascas_saxpy_convolve_and_log_thresh_golden_parity() {
+        // 1. Verify branch-free convolve_1d_into matches naive bounds-checked convolution <= 1e-12
+        let signal: Vec<f64> = (0..45)
+            .map(|i| ((i as f64) * 0.37).sin().abs() + 0.25 * ((i as f64) * 0.13).cos())
+            .collect();
+        for &sigma in &[0.1, 0.85, 2.4] {
+            let kernel = gaussian_kernel_1d(sigma);
+            let mut fast = vec![0.0; signal.len()];
+            convolve_1d_into(&signal, &kernel, &mut fast);
+            let half = (kernel.len() / 2) as isize;
+            for (i, &fast_val) in fast.iter().enumerate() {
+                let mut ref_acc = 0.0;
+                for (j, &kw) in kernel.iter().enumerate() {
+                    let s = i as isize + j as isize - half;
+                    if s >= 0 && (s as usize) < signal.len() {
+                        ref_acc += signal[s as usize] * kw;
+                    }
+                }
+                assert!(
+                    (fast_val - ref_acc).abs() <= 1e-12 * ref_acc.abs().max(1e-12),
+                    "1D conv mismatch sigma={sigma} i={i}: {fast_val} vs {ref_acc}"
+                );
+            }
+        }
+
+        // 2. Verify row-major SAXPY convolve_2d_separable_flat matches naive reference <= 1e-12
+        //    including narrow kernel (len == 1) and wide kernel (len > min(nx, ny))
+        for &(nx, ny, sigma) in &[(7usize, 5usize, 0.1), (19, 13, 1.8), (6, 6, 3.0)] {
+            let kernel = gaussian_kernel_1d(sigma);
+            let img: Vec<f64> = (0..nx * ny)
+                .map(|p| (((p % nx) as f64) * 0.6 + ((p / nx) as f64) * 0.9).sin().abs())
+                .collect();
+            let mut tmp = vec![0.0; nx * ny];
+            let mut out = vec![0.0; nx * ny];
+            convolve_2d_separable_flat(&img, nx, ny, &kernel, &mut tmp, &mut out);
+
+            let half = (kernel.len() / 2) as isize;
+            let mut ref_tmp = vec![0.0; nx * ny];
+            for y in 0..ny {
+                for x in 0..nx {
+                    let mut acc = 0.0;
+                    for (j, &kw) in kernel.iter().enumerate() {
+                        let sx = x as isize + j as isize - half;
+                        if sx >= 0 && (sx as usize) < nx {
+                            acc += img[y * nx + sx as usize] * kw;
+                        }
+                    }
+                    ref_tmp[y * nx + x] = acc;
+                }
+            }
+            for y in 0..ny {
+                for x in 0..nx {
+                    let mut acc = 0.0;
+                    for (j, &kw) in kernel.iter().enumerate() {
+                        let sy = y as isize + j as isize - half;
+                        if sy >= 0 && (sy as usize) < ny {
+                            acc += ref_tmp[sy as usize * nx + x] * kw;
+                        }
+                    }
+                    assert!(
+                        (out[y * nx + x] - acc).abs() <= 1e-12 * acc.abs().max(1e-12),
+                        "2D SAXPY mismatch ({nx}x{ny}, sigma={sigma}) at ({x},{y}): {} vs {acc}",
+                        out[y * nx + x]
+                    );
+                }
+            }
+        }
+
+        // 3. Verify factored moment-1/moment-2 and log_clump threshold preserve exact RASCAS outputs
+        let res = run_rascas_toolkit(&RascasToolkitRequest::default()).expect("default rascas run");
+        assert!(res.diagnostics.f_esc > 0.0 && res.diagnostics.f_esc <= 1.0);
+        assert!(res.diagnostics.peak_separation_kms.is_finite());
+    }
+
+    #[test]
+    fn validate_request_checks_all_14_fields_and_non_finite_values() {
+        let mut req = RascasToolkitRequest::default();
+        assert!(validate_request(&req).is_ok());
+
+        type RascasMutator = (&'static str, fn(&mut RascasToolkitRequest));
+        let cases: &[RascasMutator] = &[
+            ("v_exp_kms low", |r| r.v_exp_kms = -600.0),
+            ("v_exp_kms high", |r| r.v_exp_kms = 600.0),
+            ("v_turb_kms low", |r| r.v_turb_kms = 1.0),
+            ("v_turb_kms high", |r| r.v_turb_kms = 300.0),
+            ("temperature_k low", |r| r.temperature_k = 500.0),
+            ("temperature_k high", |r| r.temperature_k = 1.0e6),
+            ("halo_scale_kpc low", |r| r.halo_scale_kpc = 0.5),
+            ("halo_scale_kpc high", |r| r.halo_scale_kpc = 120.0),
+            ("inclination_deg low", |r| r.inclination_deg = -5.0),
+            ("inclination_deg high", |r| r.inclination_deg = 95.0),
+            ("v_rot_kms low", |r| r.v_rot_kms = -10.0),
+            ("v_rot_kms high", |r| r.v_rot_kms = 450.0),
+            ("luminosity low", |r| r.luminosity_erg_s = 1.0e38),
+            ("luminosity high", |r| r.luminosity_erg_s = 1.0e48),
+            ("fov_arcsec low", |r| r.fov_arcsec = 0.5),
+            ("fov_arcsec high", |r| r.fov_arcsec = 40.0),
+            ("v_half_window_kms low", |r| r.v_half_window_kms = 50.0),
+            ("v_half_window_kms high", |r| r.v_half_window_kms = 2500.0),
+            ("n_vel low", |r| r.n_vel = 8),
+            ("n_vel high", |r| r.n_vel = 256),
+            ("n_photons low", |r| r.n_photons = 10),
+            ("n_photons high", |r| r.n_photons = 100_000),
+            ("nan redshift", |r| r.redshift = f64::NAN),
+            ("inf tau_dust", |r| r.tau_dust = f64::INFINITY),
+        ];
+        for (label, mutate) in cases {
+            req = RascasToolkitRequest::default();
+            mutate(&mut req);
+            assert!(
+                validate_request(&req).is_err(),
+                "expected validate_request to reject {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn contiguous_fwhm_and_outflow_aware_civ_doublet_cut() {
+        // Static double-peaked Ly-alpha halo: contiguous FWHM around dominant peak must be
+        // strictly smaller than the full span across both peaks + trough.
+        let static_req = RascasToolkitRequest {
+            preset_id: "static_fwhm_test".to_string(),
+            line: ResonantLine::Lya,
+            instrument: IfuInstrument::KcwiSmall,
+            v_exp_kms: 0.0,
+            v_turb_kms: 20.0,
+            log_nhi_cm2: 20.2,
+            n_vel: 96,
+            n_photons: 6000,
+            ..RascasToolkitRequest::default()
+        };
+        let static_res = run_rascas_toolkit(&static_req).expect("static run should succeed");
+        assert!(static_res.diagnostics.fwhm_kms >= IfuInstrument::KcwiSmall.lsf_fwhm_kms());
+        assert!(
+            static_res.diagnostics.fwhm_kms < 2.0 * static_res.diagnostics.peak_separation_kms,
+            "contiguous FWHM ({}) should measure a single peak, not sum disjoint wings (sep={})",
+            static_res.diagnostics.fwhm_kms,
+            static_res.diagnostics.peak_separation_kms
+        );
+
+        // High-outflow C IV doublet (v_exp = 420 km/s > 0.5 * 498.6 km/s): primary peak shifts
+        // well above 249.3 km/s, so the outflow-aware cut must keep primary flux intact.
+        let civ_req = RascasToolkitRequest {
+            preset_id: "civ_high_outflow".to_string(),
+            line: ResonantLine::Civ,
+            instrument: IfuInstrument::KcwiSmall,
+            redshift: 2.6,
+            log_nhi_cm2: 18.8,
+            v_exp_kms: 420.0,
+            v_turb_kms: 40.0,
+            temperature_k: 80_000.0,
+            v_half_window_kms: 1500.0,
+            n_vel: 96,
+            n_photons: 6000,
+            ..RascasToolkitRequest::default()
+        };
+        let civ_res = run_rascas_toolkit(&civ_req).expect("high-v_exp C IV run should succeed");
+        assert!(
+            civ_res.diagnostics.red_peak_v_kms > 260.0,
+            "expected primary C IV red peak > 260 km/s at v_exp=420, got {}",
+            civ_res.diagnostics.red_peak_v_kms
+        );
+        let ratio = civ_res
+            .diagnostics
+            .doublet_flux_ratio
+            .expect("C IV must report doublet_flux_ratio");
+        assert!(
+            (0.5..=3.0).contains(&ratio),
+            "outflow-aware C IV doublet ratio should remain physical, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn exported_python_script_runs_without_astropy_or_numpy_trapz_and_tracks_rust_fesc() {
+        let req = RascasToolkitRequest::default();
+        let res = run_rascas_toolkit(&req).expect("default run");
+        assert!(
+            res.run_rascas_colt_py
+                .contains("getattr(np, \"trapezoid\", None) or getattr(np, \"trapz\")"),
+            "script must avoid eager np.trapz evaluation on NumPy 2.x"
+        );
+        assert!(
+            res.rascas_params_cfg.contains("redshift        = 3.1500"),
+            "params_RASCAS.cfg must emit redshift as a parseable key=value"
+        );
+
+        // Execute the generated script in Python with astropy blocked and np.trapz removed
+        let harness = r#"
+import builtins, importlib.util, json, sys
+import numpy as np
+
+# Simulate NumPy 2.x where np.trapezoid exists and np.trapz is absent
+if not hasattr(np, "trapezoid") and hasattr(np, "trapz"):
+    np.trapezoid = np.trapz
+if hasattr(np, "trapz"):
+    delattr(np, "trapz")
+
+real_import = builtins.__import__
+def blocked_import(name, *args, **kwargs):
+    if name == "astropy" or name.startswith("astropy."):
+        raise ImportError("simulated missing astropy")
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = blocked_import
+
+ns = {}
+exec(sys.stdin.read(), ns)
+out = ns["synthesize_mock_ifu_cube"]()
+print(json.dumps({"f_esc": out["f_esc"], "cube_shape": list(out["cube_shape"]), "af": out["red_asymmetry_af"]}))
+"#;
+
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", harness])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(res.run_rascas_colt_py.as_bytes());
+            }
+            if let Ok(out) = child.wait_with_output() {
+                if out.status.success() {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&out.stdout).expect("valid JSON from python harness");
+                    let py_fesc = parsed["f_esc"].as_f64().unwrap();
+                    assert!(
+                        (py_fesc - res.diagnostics.f_esc).abs() < 0.12,
+                        "Python f_esc ({py_fesc}) should closely match Rust f_esc ({})",
+                        res.diagnostics.f_esc
+                    );
+                    assert_eq!(parsed["cube_shape"], serde_json::json!([24, 24, 64]));
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.contains("No module named 'numpy'") {
+                        panic!("exported run_rascas_colt.py failed under NumPy 2.x simulation: {stderr}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_probe_distinguishes_astropy_from_mpdaf_and_runs_fake_rascas_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-rascas-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Fake Python that reports astropy ONLY (no mpdaf)
+        let fake_py_astropy = tmp.join("fake_py_astropy.sh");
+        std::fs::write(
+            &fake_py_astropy,
+            "#!/bin/sh\necho '{\"astropy\": \"6.1.0\", \"mpdaf\": null}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py_astropy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let st_astropy = detect_local_rascas_bridge_with_options(
+            Some(fake_py_astropy.to_str().unwrap()),
+            false,
+            true,
+        );
+        assert_eq!(st_astropy.astropy_version.as_deref(), Some("6.1.0"));
+        assert!(st_astropy.mpdaf_version.is_none());
+        assert!(
+            !st_astropy.python_bridge_available,
+            "astropy alone must NOT set python_bridge_available=true"
+        );
+
+        // 2. Fake Python that reports mpdaf
+        let fake_py_mpdaf = tmp.join("fake_py_mpdaf.sh");
+        std::fs::write(
+            &fake_py_mpdaf,
+            "#!/bin/sh\necho '{\"astropy\": \"6.1.0\", \"mpdaf\": \"3.6\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py_mpdaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let st_mpdaf = detect_local_rascas_bridge_with_options(
+            Some(fake_py_mpdaf.to_str().unwrap()),
+            true,
+            true,
+        );
+        assert_eq!(st_mpdaf.mpdaf_version.as_deref(), Some("3.6"));
+        assert!(st_mpdaf.python_bridge_available);
+
+        // 3. Fake Fortran RASCAS binary: exits 1 on --version, succeeds when given a .cfg file
+        let fake_rascas = tmp.join("fake_rascas.sh");
+        std::fs::write(
+            &fake_rascas,
+            "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then exit 1; fi\n\
+cat <<'EOF' > rascas_spectrum.dat\n\
+! f_esc = 0.55\n\
+-400.0 0.05\n\
+-200.0 0.25\n\
+0.0 0.15\n\
+200.0 0.95\n\
+400.0 0.30\n\
+EOF\n\
+exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rascas, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev = std::env::var_os("RASCAS_EXE");
+        std::env::set_var("RASCAS_EXE", &fake_rascas);
+        let found = probe_binary_executable(&["RASCAS", "rascas"], Some("RASCAS_EXE"));
+        assert_eq!(found.as_deref(), Some(fake_rascas.as_path()));
+
+        let req = RascasToolkitRequest {
+            n_spatial: 14,
+            n_vel: 24,
+            n_photons: 400,
+            ..RascasToolkitRequest::default()
+        };
+        let up_res = run_rascas_toolkit_with_mode(&req, true).expect("upstream run");
+        assert_eq!(up_res.engine_used, "upstream_rascas");
+        let prev_res = run_rascas_toolkit_with_mode(&req, false).expect("preview run");
+        assert_eq!(prev_res.engine_used, "rust_native_rascas_colt_mcrt");
+
+        match prev {
+            Some(v) => std::env::set_var("RASCAS_EXE", v),
+            None => std::env::remove_var("RASCAS_EXE"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

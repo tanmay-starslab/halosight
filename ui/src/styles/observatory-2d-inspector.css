@@ -44,6 +44,7 @@
   font-size: 10.5px;
   font-weight: 500;
   padding: 2px 7px;
+  min-height: 24px; /* WCAG 2.2 SC 2.5.8 */
   border-radius: 5px;
   cursor: pointer;
   line-height: 1.3;
@@ -72,6 +73,8 @@
   border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
 }
 .obs2d-chip-btn {
+  min-width: 24px;
+  min-height: 24px;
   height: 24px;
   padding: 0 8px;
   border-radius: 6px;
@@ -83,17 +86,31 @@
   cursor: pointer;
   white-space: nowrap;
   box-shadow: none;
-  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease, opacity 110ms ease;
 }
 [data-theme='light'] .obs2d-chip-btn {
   background: transparent;
   border-color: transparent;
   color: var(--text-secondary, #4b4b4b);
 }
-.obs2d-chip-btn:hover {
+.obs2d-chip-btn:hover:not(:disabled) {
   color: var(--text-primary);
   background: var(--bg-hover);
   border-color: var(--border-hairline);
+}
+.obs2d-chip-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.obs2d-clear-count {
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.obs2d-clear-count:empty {
+  display: none;
 }
 .obs2d-chip-btn.active {
   border-color: var(--accent-border);
@@ -150,7 +167,11 @@
 }
 .obs2d-slider {
   width: 58px;
-  height: 14px;
+  min-height: 24px; /* WCAG 2.2 SC 2.5.8 */
+  height: 24px;
+  margin: 0;
+  padding: 5px 0;
+  background: transparent;
   accent-color: var(--gold, #f5b841);
   cursor: pointer;
 }
@@ -405,7 +426,7 @@
   }
   .obs2d-chip-btn,
   .obs2d-select {
-    height: 22px;
+    height: 24px;
     padding: 0 6px;
     font-size: 10px;
   }
@@ -417,4 +438,54 @@
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* Phones: stack the profiler and region-stats cards instead of squeezing them side by side. */
+@media (max-width: 600px) {
+  .obs2d-drawer {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 0;
+  }
+}
+
+/* One toolbar row; rarely used controls live in the More menu (owner rule: don't overwhelm). */
+.obs2d-more {
+  position: relative;
+  display: inline-flex;
+}
+.obs2d-more-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: max-content;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface, #212121);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+}
+[data-theme='light'] .obs2d-more-menu {
+  background: var(--bg-surface, #ffffff);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+}
+.obs2d-more-menu[hidden] {
+  display: none;
+}
+.obs2d-more-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+.obs2d-card[hidden] {
+  display: none;
+}
+.obs2d-drawer:has(> .obs2d-card[hidden]) {
+  grid-template-columns: minmax(0, 1fr);
 }

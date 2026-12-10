@@ -8,7 +8,8 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 export type CrTransportMode = 'combined' | 'diffusion' | 'streaming';
 export type CrTabId = 'support' | 'calorimetry' | 'instability' | 'spectrum';
 
@@ -784,12 +785,12 @@ export class CosmicRaysModal {
     ).join('');
 
     this.el.innerHTML = `
-      <div class="cr-card" role="dialog" aria-modal="true" aria-label="Cosmic Ray Transport and Non-Thermal Feedback Studio">
+      <div class="cr-card" role="dialog" aria-modal="true" aria-label="Cosmic Ray Transport and Non-Thermal Feedback">
         <div class="cr-header">
           <div class="cr-header-left">
             <span class="cr-badge">${iconSvg('shockwave', 12)}<span>Wave 49A</span></span>
             <div class="cr-title-wrap">
-              <h2 class="cr-title">Cosmic Ray Transport &amp; Non-Thermal Feedback Studio</h2>
+              <h2 class="cr-title">Cosmic Ray Transport &amp; Non-Thermal Feedback</h2>
               <div class="cr-subtitle">${formatMathHtml('Spherical Diffusion, Alfvén Streaming, Fermi-LAT $L_\\gamma$ Calorimetry & CR-Supported CGM (Ji+20 | Hopkins+21 | Butsky+23)')}</div>
             </div>
           </div>
@@ -799,9 +800,10 @@ export class CosmicRaysModal {
               type="button"
               class="icon-btn"
               data-action="close"
-              aria-label="Close Cosmic Ray Studio"
-              data-tip-title="Close Studio"
-              data-tip="Close the Cosmic Ray Transport Studio (Esc)."
+              data-cursor="pointer"
+              aria-label="Close Cosmic Ray Transport"
+              data-tip-title="Close"
+              data-tip="Close Cosmic Ray Transport (Esc)."
             >${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -825,9 +827,9 @@ export class CosmicRaysModal {
           >
             <span class="cr-ctrl-label">Transport</span>
             <div class="cr-seg" role="group" aria-label="Transport Mode">
-              <button type="button" class="cr-seg-btn active" data-mode="combined">Combined</button>
-              <button type="button" class="cr-seg-btn" data-mode="diffusion">Diffusion</button>
-              <button type="button" class="cr-seg-btn" data-mode="streaming">Streaming</button>
+              <button type="button" class="cr-seg-btn active" data-mode="combined" data-cursor="pointer">Combined</button>
+              <button type="button" class="cr-seg-btn" data-mode="diffusion" data-cursor="pointer">Diffusion</button>
+              <button type="button" class="cr-seg-btn" data-mode="streaming" data-cursor="pointer">Streaming</button>
             </div>
           </div>
 
@@ -872,36 +874,40 @@ export class CosmicRaysModal {
           <button
             type="button"
             class="cr-tab-btn active"
-            role="tab"
+            role="tab" tabindex="0"
             aria-selected="true"
             data-tab="support"
+            data-cursor="pointer"
             data-tip-title="Radial Pressure Support"
             data-tip="Compare P(CR)(r), P(th)(r), and P(CR)/P(th) across Diffusion, Alfvén Streaming, and Combined transport."
           >${formatMathHtml('$P_{\\rm CR}/P_{\\rm th}$ Radial Support & Streaming vs Diffusion')}</button>
           <button
             type="button"
             class="cr-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-tab="calorimetry"
+            data-cursor="pointer"
             data-tip-title="Fermi-LAT and CTA Calorimetry"
             data-tip="Hadronic pi0 -> 2 gamma luminosity L_gamma(0.1-100 GeV) vs SFR benchmarked against 10 Fermi-LAT SF galaxies and CTA."
           >${formatMathHtml('Fermi-LAT $L_\\gamma$–SFR Calorimetry')}</button>
           <button
             type="button"
             class="cr-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-tab="instability"
+            data-cursor="pointer"
             data-tip-title="Thermal Instability and Ion Shift"
             data-tip="Evaluate CR precipitation suppression (t(cool)/t(ff))CR and predicted Mg II, C IV, and O VI covering fraction boosts."
           >${formatMathHtml('CR-Modified $t_{\\rm cool}/t_{\\rm ff}$ & Ion Phase Shift')}</button>
           <button
             type="button"
             class="cr-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-tab="spectrum"
+            data-cursor="pointer"
             data-tip-title="CR Spectrum and Timescales"
             data-tip="Steady-state E^2 dN/dE proton spectrum (0.1 GeV to 100 TeV), radial cooling/transport timescales, and CSV / ApJ LaTeX export."
           >${formatMathHtml('CR Spectrum & Timescales ($\\tau_{\\rm had}, \\tau_{\\rm Coul}, \\tau_{\\rm diff}$)')}</button>
@@ -910,7 +916,7 @@ export class CosmicRaysModal {
         <div class="cr-body">
           <div class="cr-canvas-pane">
             <div class="cr-canvas-host">
-              <canvas class="cr-canvas" data-slot="canvas"></canvas>
+              <canvas role="img" class="cr-canvas" data-slot="canvas" data-cursor="crosshair" aria-label="Cosmic Rays diagnostic plot"></canvas>
             </div>
             <div class="cr-caption-bar" data-slot="caption">
               <span>Computing radial cosmic ray transport...</span>
@@ -932,6 +938,7 @@ export class CosmicRaysModal {
     this.canvasEl = this.el.querySelector('[data-slot="canvas"]')!;
     this.captionEl = this.el.querySelector('[data-slot="caption"]')!;
     this.sidePaneEl = this.el.querySelector('[data-slot="sidebar"]')!;
+    this.renderSidebar();
   }
 
   private bindEvents(): void {
@@ -1012,11 +1019,7 @@ export class CosmicRaysModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
   }
 
   private syncModeButtons(): void {
@@ -1100,8 +1103,12 @@ export class CosmicRaysModal {
       this.redrawCanvas();
     } catch (err) {
       if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.fetchSeq) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
       this.statusPillEl.textContent = 'Server Error';
-      this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${String(err)}`;
+      this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${errMsg}`;
+      if (!this.result && this.sidePaneEl) {
+        this.sidePaneEl.innerHTML = `<div class="cr-section-box" role="alert">Failed to run Cosmic Ray solver: ${escapeHtml(errMsg)}</div>`;
+      }
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
@@ -1141,7 +1148,14 @@ export class CosmicRaysModal {
   private renderSidebar(): void {
     const r = this.result;
     if (!r) {
-      this.sidePaneEl.innerHTML = `<div class="cr-section-box">Solving spherical cosmic ray transport...</div>`;
+      this.sidePaneEl.innerHTML = renderSkeletonCardStack({
+        label: 'Solving spherical cosmic ray transport',
+        cards: [
+          { titleWidth: 52, lineWidths: [82, 64] },
+          { titleWidth: 44, lineWidths: [76, 58] },
+          { titleWidth: 60, lineWidths: [86, 70] },
+        ],
+      });
       return;
     }
 
@@ -1376,9 +1390,9 @@ export class CosmicRaysModal {
         <div class="cr-section-box">
           <div class="cr-section-head"><span>Publication Export</span></div>
           <div class="cr-btn-row">
-            <button type="button" class="cr-action-btn primary" data-export="csv">${iconSvg('download', 12)}<span>Download CSV</span></button>
-            <button type="button" class="cr-action-btn" data-export="latex">${iconSvg('file', 12)}<span>ApJ LaTeX</span></button>
-            <button type="button" class="cr-action-btn" data-export="copy-latex"><span>Copy LaTeX</span></button>
+            <button type="button" class="cr-action-btn primary" data-export="csv" data-cursor="pointer">${iconSvg('download', 12)}<span>Download CSV</span></button>
+            <button type="button" class="cr-action-btn" data-export="latex" data-cursor="pointer">${iconSvg('file', 12)}<span>ApJ LaTeX</span></button>
+            <button type="button" class="cr-action-btn" data-export="copy-latex" data-cursor="pointer"><span>Copy LaTeX</span></button>
           </div>
           <pre class="cr-latex-preview" data-slot="latex-preview">${escapeHtml(preview)}</pre>
         </div>

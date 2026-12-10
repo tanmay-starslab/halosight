@@ -5,15 +5,12 @@
    ============================================================================ */
 
 .agent-ws-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: var(--z-modal);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: var(--modal-scrim);
+}
+
+.modal-backdrop.agent-ws-backdrop {
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
 .agent-ws-dialog {
@@ -1149,6 +1146,26 @@
   color: #7f1d1d;
 }
 
+.astro-orca-pill.is-simulated-mode {
+  background: #78350f;
+  color: #fffbeb;
+}
+
+.astro-orca-pill.is-live-mode {
+  background: #14532d;
+  color: #f0fdf4;
+}
+
+[data-theme='light'] .astro-orca-pill.is-simulated-mode {
+  background: #fef3c7;
+  color: #78350f;
+}
+
+[data-theme='light'] .astro-orca-pill.is-live-mode {
+  background: #dcfce7;
+  color: #14532d;
+}
+
 .astro-orca-gate-box {
   display: flex;
   flex-direction: column;
@@ -1561,7 +1578,7 @@
 }
 
 .tw-tab.is-active {
-  border-color: var(--accent-primary, #38bdf8);
+  border-color: var(--accent-primary-text, #38bdf8);
   background: var(--bg-surface-solid);
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08) inset;
 }
@@ -1659,6 +1676,39 @@
 .tw-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.tw-btn[aria-pressed='true'] {
+  background: var(--bg-hover, rgba(148, 163, 184, 0.16));
+  border-color: var(--border-strong);
+}
+
+/* Shell mode hides the command log, snippets and input; class display rules must not win over it. */
+.tw-panel > [hidden] {
+  display: none !important;
+}
+
+.tw-tablist[inert] {
+  opacity: 0.5;
+}
+
+.tw-pty {
+  flex: 1 1 auto;
+  min-height: 240px;
+  padding: 6px 4px 6px 10px;
+  border-radius: 9px;
+  background: #171717;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+
+[data-theme='light'] .tw-pty {
+  background: #fbfaf8;
+  border-color: #d6d3cd;
+}
+
+.tw-pty .xterm {
+  height: 100%;
 }
 
 .tw-btn-primary {
@@ -2005,7 +2055,7 @@
 .tw-crumb:focus-visible,
 .tw-snippet-btn:focus-visible,
 .tw-output:focus-visible {
-  outline: 2px solid var(--accent-primary, #38bdf8);
+  outline: 2px solid var(--accent-primary-text, #38bdf8);
   outline-offset: 2px;
 }
 
@@ -2291,9 +2341,24 @@
   border-color: var(--accent);
 }
 
-.worker-sup-card:focus-visible {
+.worker-sup-card:focus-visible,
+.worker-sup-card-select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.worker-sup-card-select {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .worker-sup-card.is-selected {

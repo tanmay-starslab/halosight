@@ -44,6 +44,16 @@ function positionIndicator(container: HTMLElement, activeEl: HTMLElement | null)
   indicator.style.transform = `translate3d(${left}px, ${top}px, 0)`;
 }
 
+export function disconnectSwipePillIndicator(container: HTMLElement | null | undefined): void {
+  if (!container) return;
+  const existing = trackObservers.get(container);
+  if (existing) {
+    existing.ro.disconnect();
+    existing.activeEl = null;
+    trackObservers.delete(container);
+  }
+}
+
 export function syncSwipePillIndicator(
   container: HTMLElement | null | undefined,
   activeEl: HTMLElement | null | undefined,
@@ -60,6 +70,12 @@ export function syncSwipePillIndicator(
       const state: TrackState = {
         activeEl: target,
         ro: new ResizeObserver(() => {
+          if (!container.isConnected) {
+            state.ro.disconnect();
+            state.activeEl = null;
+            trackObservers.delete(container);
+            return;
+          }
           positionIndicator(container, state.activeEl);
         }),
       };

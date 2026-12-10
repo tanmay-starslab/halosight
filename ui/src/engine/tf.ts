@@ -1,5 +1,5 @@
 // Transfer-Function preset constants ported from portals/cgm/js/tf.js
-// (THOR-style volume rendering, Byrohl & Nelson 2025, §3.5.3; Nelson+16 Fig. 13 shells).
+// (THOR-style volume rendering, Byrohl & Nelson 2026; Nelson+16 Fig. 13 shells).
 
 export type TFPresetName = 'ramp' | 'thor' | 'nelson16' | 'iso' | 'clouds';
 

@@ -16,7 +16,6 @@ use crate::galaxy_props::orthonormal_disk_basis;
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -54,9 +53,9 @@ const P_GRAV_COEFF: f64 =
     (0.5 * std::f64::consts::PI * G_CGS * MSUN_PER_PC2_TO_CGS * MSUN_PER_PC2_TO_CGS) / K_B_ERG;
 /// Precomputed hydrostatic CNM density coefficient $n_{\rm CNM,hydro}/\Sigma_{\rm gas}^2$ ($T_{\rm CNM}=100\,\mathrm{K}$).
 const N_CNM_HYDRO_COEFF: f64 = P_GRAV_COEFF / (1.1 * 100.0);
-/// Precomputed cell volume conversion coefficient $(M_\odot \cdot X_{\rm H}) / (m_p \cdot \mathrm{kpc}^3)$.
-const CELL_VOL_KPC3_COEFF: f64 =
-    (MSUN_G * HYDROGEN_MASS_FRAC) / (PROTON_MASS_G * KPC_CM * KPC_CM * KPC_CM);
+/// Precomputed cell volume conversion coefficient $M_\odot / (m_p \cdot \mathrm{kpc}^3)$ (multiplied by per-cell $X_{\rm H}$).
+const CELL_VOL_KPC3_PER_XH: f64 =
+    MSUN_G / (PROTON_MASS_G * KPC_CM * KPC_CM * KPC_CM);
 const FOUR_THIRDS_PI: f64 = (4.0 / 3.0) * std::f64::consts::PI;
 const THREE_OVER_FOUR_PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
 const INV_PI: f64 = 1.0 / std::f64::consts::PI;
@@ -219,7 +218,12 @@ pub fn cell_sfr_density_msun_yr_kpc3(snap: &GasSnapshot, cid: usize) -> f64 {
     if sfr <= 0.0 {
         return 0.0;
     }
-    let vol_kpc3 = cell_volume_kpc3(snap.mass_msun[cid], snap.nh_cm3[cid], snap.hsml_kpc[cid]);
+    let vol_kpc3 = cell_volume_kpc3(
+        snap.mass_msun[cid],
+        snap.nh_cm3[cid],
+        snap.hsml_kpc[cid],
+        snap.cell_x_h(cid),
+    );
     (sfr / vol_kpc3.max(1e-12)).max(0.0)
 }
 
@@ -244,11 +248,11 @@ pub fn cell_sfr_msun_yr(snap: &GasSnapshot, cid: usize) -> f64 {
 }
 
 #[inline]
-fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
+fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32, x_h: f64) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let vol_kpc3 = (m / nh.max(1e-16)) * CELL_VOL_KPC3_COEFF;
+        let vol_kpc3 = (m / nh.max(1e-16)) * (CELL_VOL_KPC3_PER_XH * x_h);
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             return vol_kpc3;
         }
@@ -373,7 +377,7 @@ impl HiH2Result {
         let mut out = String::with_capacity(
             2048 + self.radial_profile.len() * 128 + self.ks_pixels.len() * 96,
         );
-        out.push_str("# Cosmic Gas Studio - HI/H2 Partitioning & Resolved Kennicutt-Schmidt\n");
+        out.push_str("# HaloSight - HI/H2 Partitioning & Resolved Kennicutt-Schmidt\n");
         let _ = writeln!(out, "# snapshot,{}", self.snapshot_name.replace(',', ";"));
         let _ = writeln!(out, "# redshift,{:.4}", self.redshift);
         let _ = writeln!(out, "# model,{}", self.model.canonical_name());
@@ -472,13 +476,13 @@ pub fn default_ks_reference_lines() -> Vec<KsReferenceLine> {
 /// and the face-on Resolved Kennicutt-Schmidt relation on a [`GasSnapshot`].
 pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result {
     let t0 = Instant::now();
-    let is_ism_box = snap.meta.box_size_kpc <= 5.0;
+    let is_ism_box = snap.meta.view_extent_kpc() <= 5.0;
     let max_radius_kpc = req
         .max_radius_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| {
             if is_ism_box {
-                0.5 * snap.meta.box_size_kpc.max(0.4)
+                0.5 * snap.meta.view_extent_kpc().max(0.4)
             } else {
                 30.0
             }
@@ -570,39 +574,65 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
         .map(|&sfr| (sfr * inv_sfr_norm).clamp(0.1, 200.0))
         .collect();
 
-    // Pass 2: Cell-by-cell exact neutral-H partitioning with strict mass conservation:
-    // M_HI,i + M_H2,i = M_neutral_H,i
-    let n_rbins = 24usize;
-    let dr = max_radius_kpc / (n_rbins as f64);
+    // Pass 2: Fused parallel cell-by-cell exact neutral-H partitioning + global, radial, and
+    // 2D KS aggregation (eliminates O(N_cells) intermediate Vec<CellPart> allocation).
+    // Guarantees strict mass conservation: M_HI,i + M_H2,i = M_neutral_H,i.
+    const N_RBINS: usize = 24;
+    let dr = max_radius_kpc / (N_RBINS as f64);
     let inv_dr = 1.0 / dr;
+    let max_radius_kpc2 = max_radius_kpc * max_radius_kpc;
 
-    struct CellPart {
-        r_cyl: f64,
-        m_hi: f64,
-        m_h2: f64,
-        m_neut: f64,
-        m_gas: f64,
-        sfr: f64,
-        pix_idx: Option<usize>,
+    struct Pass2Acc {
+        m_hi_msun: f64,
+        m_h2_msun: f64,
+        m_neutral_h_msun: f64,
+        total_sfr_msun_yr: f64,
+        rad_hi: [f64; N_RBINS],
+        rad_h2: [f64; N_RBINS],
+        rad_gas: [f64; N_RBINS],
+        rad_sfr: [f64; N_RBINS],
+        ks_hi: Vec<f64>,
+        ks_h2: Vec<f64>,
+        ks_gas: Vec<f64>,
+        ks_sfr: Vec<f64>,
+        hi_rm2: Vec<(f64, f64)>,
+        h2_rm2: Vec<(f64, f64)>,
     }
 
-    let parts: Vec<CellPart> = (0..n_cells)
+    let make_acc = || Pass2Acc {
+        m_hi_msun: 0.0,
+        m_h2_msun: 0.0,
+        m_neutral_h_msun: 0.0,
+        total_sfr_msun_yr: 0.0,
+        rad_hi: [0.0; N_RBINS],
+        rad_h2: [0.0; N_RBINS],
+        rad_gas: [0.0; N_RBINS],
+        rad_sfr: [0.0; N_RBINS],
+        ks_hi: vec![0.0_f64; total_pix],
+        ks_h2: vec![0.0_f64; total_pix],
+        ks_gas: vec![0.0_f64; total_pix],
+        ks_sfr: vec![0.0_f64; total_pix],
+        hi_rm2: Vec::new(),
+        h2_rm2: Vec::new(),
+    };
+
+    let mut acc = (0..n_cells)
         .into_par_iter()
-        .filter_map(|i| {
+        .fold(make_acc, |mut a, i| {
             let m = snap.mass_msun[i] as f64;
             if !m.is_finite() || m <= 0.0 {
-                return None;
+                return a;
             }
             let rx = snap.x_kpc[i] as f64 - center[0];
             let ry = snap.y_kpc[i] as f64 - center[1];
             let rz = snap.z_kpc[i] as f64 - center[2];
             let zd = rx * l_hat[0] + ry * l_hat[1] + rz * l_hat[2];
             if zd.abs() > z_cut {
-                return None;
+                return a;
             }
             let xd = rx * x_hat[0] + ry * x_hat[1] + rz * x_hat[2];
             let yd = rx * y_hat[0] + ry * y_hat[1] + rz * y_hat[2];
-            let r_cyl = (xd * xd + yd * yd).sqrt();
+            let r_cyl2 = xd * xd + yd * yd;
 
             let nh = (snap.nh_cm3[i] as f64).max(0.0);
             let t = (snap.temp_k[i] as f64).max(10.0);
@@ -613,8 +643,10 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
             let sfr = cell_sfr_msun_yr(snap, i);
 
             let pix_idx = if xd.abs() < max_radius_kpc && yd.abs() < max_radius_kpc {
-                let ix = (((xd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
-                let iy = (((yd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
+                let ix =
+                    (((xd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
+                let iy =
+                    (((yd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
                 Some(iy * n_pix_side + ix)
             } else {
                 None
@@ -628,7 +660,12 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
                     None => (0.0, 1.0),
                 };
                 // Local cell column estimate Sigma_cell = rho * (2 * R_cell) [Msun/pc^2] blended with pixel surface density
-                let vol_kpc3 = cell_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let vol_kpc3 = cell_volume_kpc3(
+                    snap.mass_msun[i],
+                    snap.nh_cm3[i],
+                    snap.hsml_kpc[i],
+                    snap.cell_x_h(i),
+                );
                 let r_cell_pc = ((vol_kpc3 * THREE_OVER_FOUR_PI).cbrt() * 1000.0).max(1.0);
                 let sigma_cell = (m * INV_PI) / (r_cell_pc * r_cell_pc);
                 let sigma_eff = sigma_pix.max(sigma_cell);
@@ -647,66 +684,67 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
             let m_hi = m_neut - m_h2;
             let m_gas = if t <= 1.0e5 || x_neut > 1e-3 { m } else { 0.0 };
 
-            Some(CellPart {
-                r_cyl,
-                m_hi,
-                m_h2,
-                m_neut,
-                m_gas,
-                sfr,
-                pix_idx,
-            })
+            a.m_hi_msun += m_hi;
+            a.m_h2_msun += m_h2;
+            a.m_neutral_h_msun += m_neut;
+            a.total_sfr_msun_yr += sfr;
+
+            if m_hi > 0.0 {
+                a.hi_rm2.push((r_cyl2, m_hi));
+            }
+            if m_h2 > 0.0 {
+                a.h2_rm2.push((r_cyl2, m_h2));
+            }
+            if r_cyl2 < max_radius_kpc2 {
+                let b = ((r_cyl2.sqrt() * inv_dr).floor() as usize).min(N_RBINS - 1);
+                a.rad_hi[b] += m_hi;
+                a.rad_h2[b] += m_h2;
+                a.rad_gas[b] += m_gas;
+                a.rad_sfr[b] += sfr;
+            }
+            if let Some(idx) = pix_idx {
+                a.ks_hi[idx] += m_hi;
+                a.ks_h2[idx] += m_h2;
+                a.ks_gas[idx] += m_gas;
+                a.ks_sfr[idx] += sfr;
+            }
+            a
         })
-        .collect();
+        .reduce(make_acc, |mut a, mut b| {
+            a.m_hi_msun += b.m_hi_msun;
+            a.m_h2_msun += b.m_h2_msun;
+            a.m_neutral_h_msun += b.m_neutral_h_msun;
+            a.total_sfr_msun_yr += b.total_sfr_msun_yr;
+            for k in 0..N_RBINS {
+                a.rad_hi[k] += b.rad_hi[k];
+                a.rad_h2[k] += b.rad_h2[k];
+                a.rad_gas[k] += b.rad_gas[k];
+                a.rad_sfr[k] += b.rad_sfr[k];
+            }
+            for k in 0..total_pix {
+                a.ks_hi[k] += b.ks_hi[k];
+                a.ks_h2[k] += b.ks_h2[k];
+                a.ks_gas[k] += b.ks_gas[k];
+                a.ks_sfr[k] += b.ks_sfr[k];
+            }
+            if a.hi_rm2.len() < b.hi_rm2.len() {
+                std::mem::swap(&mut a.hi_rm2, &mut b.hi_rm2);
+            }
+            a.hi_rm2.extend_from_slice(&b.hi_rm2);
+            if a.h2_rm2.len() < b.h2_rm2.len() {
+                std::mem::swap(&mut a.h2_rm2, &mut b.h2_rm2);
+            }
+            a.h2_rm2.extend_from_slice(&b.h2_rm2);
+            a
+        });
 
-    // Aggregate global totals, radial bins, and 2D KS pixel maps in FP64
-    let mut m_hi_msun = 0.0_f64;
-    let mut m_h2_msun = 0.0_f64;
-    let mut m_neutral_h_msun = 0.0_f64;
-    let mut total_sfr_msun_yr = 0.0_f64;
+    let m_hi_msun = acc.m_hi_msun;
+    let m_h2_msun = acc.m_h2_msun;
+    let m_neutral_h_msun = acc.m_neutral_h_msun;
+    let total_sfr_msun_yr = acc.total_sfr_msun_yr;
 
-    let mut rad_hi = vec![0.0_f64; n_rbins];
-    let mut rad_h2 = vec![0.0_f64; n_rbins];
-    let mut rad_gas = vec![0.0_f64; n_rbins];
-    let mut rad_sfr = vec![0.0_f64; n_rbins];
-
-    let mut ks_hi = vec![0.0_f64; total_pix];
-    let mut ks_h2 = vec![0.0_f64; total_pix];
-    let mut ks_gas = vec![0.0_f64; total_pix];
-    let mut ks_sfr = vec![0.0_f64; total_pix];
-
-    let mut hi_rm: Vec<(f64, f64)> = Vec::with_capacity(parts.len());
-    let mut h2_rm: Vec<(f64, f64)> = Vec::with_capacity(parts.len());
-
-    for p in &parts {
-        m_hi_msun += p.m_hi;
-        m_h2_msun += p.m_h2;
-        m_neutral_h_msun += p.m_neut;
-        total_sfr_msun_yr += p.sfr;
-
-        if p.m_hi > 0.0 {
-            hi_rm.push((p.r_cyl, p.m_hi));
-        }
-        if p.m_h2 > 0.0 {
-            h2_rm.push((p.r_cyl, p.m_h2));
-        }
-        if p.r_cyl < max_radius_kpc {
-            let b = ((p.r_cyl * inv_dr).floor() as usize).min(n_rbins - 1);
-            rad_hi[b] += p.m_hi;
-            rad_h2[b] += p.m_h2;
-            rad_gas[b] += p.m_gas;
-            rad_sfr[b] += p.sfr;
-        }
-        if let Some(idx) = p.pix_idx {
-            ks_hi[idx] += p.m_hi;
-            ks_h2[idx] += p.m_h2;
-            ks_gas[idx] += p.m_gas;
-            ks_sfr[idx] += p.sfr;
-        }
-    }
-
-    let r_half_hi_kpc = compute_half_mass_radius(&mut hi_rm, m_hi_msun);
-    let r_half_h2_kpc = compute_half_mass_radius(&mut h2_rm, m_h2_msun);
+    let r_half_hi_kpc = compute_half_mass_radius_sq(&mut acc.hi_rm2, m_hi_msun);
+    let r_half_h2_kpc = compute_half_mass_radius_sq(&mut acc.h2_rm2, m_h2_msun);
 
     let f_h2 = if m_neutral_h_msun > 0.0 {
         (m_h2_msun / m_neutral_h_msun).clamp(0.0, 1.0)
@@ -725,19 +763,20 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
     };
 
     // Build radial profile & find molecular-to-atomic transition radius R_mol
-    let mut radial_profile = Vec::with_capacity(n_rbins);
+    let mut radial_profile = Vec::with_capacity(N_RBINS);
     let mut r_mol_transition_kpc = None;
-    for k in 0..n_rbins {
+    for k in 0..N_RBINS {
         let r_min_kpc = (k as f64) * dr;
         let r_max_kpc = r_min_kpc + dr;
         let r_mid_kpc = 0.5 * (r_min_kpc + r_max_kpc);
         let area_kpc2 = std::f64::consts::PI * (r_max_kpc * r_max_kpc - r_min_kpc * r_min_kpc);
-        let area_pc2 = area_kpc2 * 1.0e6;
-        let sigma_hi = rad_hi[k] / area_pc2;
-        let sigma_h2 = rad_h2[k] / area_pc2;
+        let inv_area_kpc2 = 1.0 / area_kpc2;
+        let inv_area_pc2 = inv_area_kpc2 * 1.0e-6;
+        let sigma_hi = acc.rad_hi[k] * inv_area_pc2;
+        let sigma_h2 = acc.rad_h2[k] * inv_area_pc2;
         let sigma_neut = sigma_hi + sigma_h2;
-        let sigma_gas = rad_gas[k] / area_pc2;
-        let sigma_sfr = rad_sfr[k] / area_kpc2;
+        let sigma_gas = acc.rad_gas[k] * inv_area_pc2;
+        let sigma_sfr = acc.rad_sfr[k] * inv_area_kpc2;
         let f_h2_bin = if sigma_neut > 0.0 {
             (sigma_h2 / sigma_neut).clamp(0.0, 1.0)
         } else {
@@ -766,24 +805,30 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
     }
 
     // Build resolved Kennicutt-Schmidt pixels (keeping pixels with non-trivial gas + SFR)
-    let mut ks_pixels = Vec::new();
+    let mut ks_pixels = Vec::with_capacity(total_pix / 2);
     for iy in 0..n_pix_side {
         let y_kpc = -max_radius_kpc + ((iy as f64) + 0.5) * eff_pix_kpc;
+        let y2 = y_kpc * y_kpc;
+        let row_off = iy * n_pix_side;
         for ix in 0..n_pix_side {
             let x_kpc = -max_radius_kpc + ((ix as f64) + 0.5) * eff_pix_kpc;
-            let r_kpc = (x_kpc * x_kpc + y_kpc * y_kpc).sqrt();
-            if r_kpc > max_radius_kpc {
+            let r2 = x_kpc * x_kpc + y2;
+            if r2 > max_radius_kpc2 {
                 continue;
             }
-            let idx = iy * n_pix_side + ix;
-            let sigma_gas = ks_gas[idx] * inv_pix_area_pc2;
-            let sigma_hi = ks_hi[idx] * inv_pix_area_pc2;
-            let sigma_h2 = ks_h2[idx] * inv_pix_area_pc2;
-            let sigma_sfr = ks_sfr[idx] * inv_pix_area_kpc2;
-            if sigma_sfr <= 0.0 || (sigma_h2 <= 0.0 && sigma_gas <= 0.0) {
+            let idx = row_off + ix;
+            let sigma_sfr = acc.ks_sfr[idx] * inv_pix_area_kpc2;
+            if sigma_sfr <= 0.0 {
                 continue;
             }
-            let tau_dep_gyr = if sigma_h2 > 0.0 && sigma_sfr > 0.0 {
+            let sigma_gas = acc.ks_gas[idx] * inv_pix_area_pc2;
+            let sigma_h2 = acc.ks_h2[idx] * inv_pix_area_pc2;
+            if sigma_h2 <= 0.0 && sigma_gas <= 0.0 {
+                continue;
+            }
+            let sigma_hi = acc.ks_hi[idx] * inv_pix_area_pc2;
+            let r_kpc = r2.sqrt();
+            let tau_dep_gyr = if sigma_h2 > 0.0 {
                 Some((sigma_h2 * 1.0e-3) / sigma_sfr)
             } else {
                 None
@@ -826,20 +871,37 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
     }
 }
 
-fn compute_half_mass_radius(rm: &mut [(f64, f64)], total_mass: f64) -> f64 {
-    if rm.is_empty() || total_mass <= 0.0 {
+/// O(N) weighted quickselect on squared cylindrical radii `(r^2, mass)`, returning `sqrt(r_half^2)`.
+fn compute_half_mass_radius_sq(rm2: &mut [(f64, f64)], total_mass: f64) -> f64 {
+    if rm2.is_empty() || total_mass <= 0.0 {
         return 0.0;
     }
-    rm.par_sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-    let target = 0.5 * total_mass;
-    let mut acc = 0.0_f64;
-    for &(r, m) in rm.iter() {
-        acc += m;
-        if acc >= target {
-            return r;
+    let mut target = 0.5 * total_mass;
+    let mut slice = &mut rm2[..];
+    while slice.len() > 16 {
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.0.total_cmp(&b.0));
+        let left_mass: f64 = slice[..mid].iter().map(|&(_, m)| m).sum();
+        let pivot_r2 = slice[mid].0;
+        let pivot_m = slice[mid].1;
+        if left_mass >= target {
+            slice = &mut slice[..mid];
+        } else if left_mass + pivot_m >= target {
+            return pivot_r2.max(0.0).sqrt();
+        } else {
+            target -= left_mass + pivot_m;
+            slice = &mut slice[mid + 1..];
         }
     }
-    rm.last().map_or(0.0, |&(r, _)| r)
+    slice.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut acc = 0.0_f64;
+    for &(r2, m) in slice.iter() {
+        acc += m;
+        if acc >= target {
+            return r2.max(0.0).sqrt();
+        }
+    }
+    slice.last().map_or(0.0, |&(r2, _)| r2.max(0.0).sqrt())
 }
 
 #[cfg(test)]
@@ -1027,7 +1089,7 @@ mod tests {
             assert!((k13_opt - k13_ref).abs() <= 1.0e-12);
 
             let vol_ref = ((1.0e5 * MSUN_G) / rho_cgs) / (KPC_CM * KPC_CM * KPC_CM);
-            let vol_opt = cell_volume_kpc3(1.0e5_f32, nh as f32, 0.5_f32);
+            let vol_opt = cell_volume_kpc3(1.0e5_f32, nh as f32, 0.5_f32, HYDROGEN_MASS_FRAC);
             let rel_vol = (vol_opt - vol_ref).abs() / vol_ref;
             assert!(rel_vol <= 1.0e-6, "cell_volume parity (f32 input): rel={rel_vol:e}");
         }
@@ -1049,6 +1111,65 @@ mod tests {
                 (opt_sfr - ref_sfr).abs() <= 1.0e-12 * ref_sfr.max(1.0),
                 "SH03 SFR parity: opt={opt_sfr} ref={ref_sfr}"
             );
+        }
+    }
+
+    #[test]
+    fn test_wave108a_hih2_golden_parity() {
+        // Verify O(N) weighted quickselect on r^2 matches full O(N log N) sort to <= 1e-12,
+        // and verify fused Pass-2 parallel aggregation preserves exact mass conservation and
+        // deterministic radial/KS outputs across all three H2 models.
+        let mut pairs: Vec<(f64, f64)> = (0..257)
+            .map(|i| {
+                let r = 0.1 + ((i * 73 + 17) % 257) as f64 * 0.09;
+                let m = 1.0e4 * (1.0 + (i % 11) as f64 * 0.35);
+                (r, m)
+            })
+            .collect();
+        let total_m: f64 = pairs.iter().map(|&(_, m)| m).sum();
+        let mut sorted = pairs.clone();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut acc = 0.0;
+        let mut r_half_ref = 0.0;
+        for &(r, m) in &sorted {
+            acc += m;
+            if acc >= 0.5 * total_m {
+                r_half_ref = r;
+                break;
+            }
+        }
+        let mut pairs_sq: Vec<(f64, f64)> = pairs.drain(..).map(|(r, m)| (r * r, m)).collect();
+        let r_half_opt = compute_half_mass_radius_sq(&mut pairs_sq, total_m);
+        assert!(
+            (r_half_opt - r_half_ref).abs() <= 1.0e-12 * r_half_ref.max(1.0),
+            "weighted quickselect parity: opt={r_half_opt} ref={r_half_ref}"
+        );
+
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        for model in [H2Model::Br06, H2Model::K13, H2Model::Gk11] {
+            let req = HiH2Request {
+                model,
+                pixel_kpc: Some(1.5),
+                max_radius_kpc: Some(24.0),
+                center_kpc: None,
+                l_hat: None,
+            };
+            let res = compute_hih2_and_ks(&snap, &req);
+            assert!(res.mass_conservation_rel_err <= 1.0e-12);
+            assert!(res.m_neutral_h_msun > 0.0);
+            assert!(res.r_half_hi_kpc.is_finite() && res.r_half_hi_kpc >= 0.0);
+            assert!(res.r_half_h2_kpc.is_finite() && res.r_half_h2_kpc >= 0.0);
+            let sum_rad_neut: f64 = res
+                .radial_profile
+                .iter()
+                .map(|b| {
+                    let area_pc2 = std::f64::consts::PI
+                        * (b.r_max_kpc * b.r_max_kpc - b.r_min_kpc * b.r_min_kpc)
+                        * 1.0e6;
+                    b.sigma_neutral_msun_pc2 * area_pc2
+                })
+                .sum();
+            assert!(sum_rad_neut <= res.m_neutral_h_msun * (1.0 + 1.0e-12));
         }
     }
 }

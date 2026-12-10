@@ -23,6 +23,7 @@ import {
 } from './ObsOverlayPicker';
 
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 const STYLES_ID = 'cgs-radial-profiles-w30a-styles';
 const K_B_KEV = 8.617333262e-8;
@@ -166,7 +167,7 @@ function ensureStyles(): void {
     .rp-seg {
       display: inline-flex;
       align-items: center;
-      height: 24px;
+      height: 30px;
       padding: 2px;
       border-radius: 7px;
       background: var(--bg-hover);
@@ -175,7 +176,9 @@ function ensureStyles(): void {
       flex-shrink: 0;
     }
     .rp-seg-btn {
-      height: 18px;
+      height: 24px;
+      min-height: 24px;
+      min-width: 24px;
       padding: 0 7px;
       border-radius: 5px;
       font-size: 11px;
@@ -255,6 +258,8 @@ function ensureStyles(): void {
       align-items: center;
       gap: 4px;
       height: 24px;
+      min-height: 24px;
+      min-width: 24px;
       padding: 0 8px;
       border-radius: 6px;
       font-size: 11px;
@@ -419,6 +424,37 @@ function ensureStyles(): void {
     .rp-loading-bar.active {
       opacity: 1;
     }
+    .rp-cold-skeleton {
+      position: absolute;
+      inset: 0;
+      z-index: 12;
+      padding: 7px 8px;
+      background: var(--canvas-bg);
+      display: flex;
+      flex-direction: column;
+    }
+    .rp-cold-skeleton[hidden] {
+      display: none;
+    }
+    .rp-cold-skeleton .cgs-skeleton-stack.rp-skeleton-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+      padding: 0;
+    }
+    .rp-cold-skeleton .cgs-skeleton-card {
+      height: 100%;
+      justify-content: center;
+      border-radius: 9px;
+    }
+    .rp-scorecard-skeleton {
+      min-width: 180px;
+      max-width: 260px;
+      padding: 2px 0;
+    }
     @container (max-width: 680px) {
       .rp-source-tag {
         display: none;
@@ -444,7 +480,7 @@ function ensureStyles(): void {
         font-size: 10px;
       }
       .radial-profiles-root .obs-picker-btn {
-        height: 22px;
+        height: 24px;
         padding: 0 5px;
         font-size: 10px;
       }
@@ -513,6 +549,7 @@ export class RadialProfilesPanel {
   private hoveredPanel: PanelId | null = null;
 
   private loadingEl!: HTMLElement;
+  private coldSkeletonEl!: HTMLElement;
   private ccPillEl!: HTMLElement;
   private sourceTagEl!: HTMLElement;
   private csvBtnEl!: HTMLButtonElement;
@@ -532,6 +569,9 @@ export class RadialProfilesPanel {
   private ctxs!: Record<PanelId, CanvasRenderingContext2D>;
   private plotMetas: Partial<Record<PanelId, ChartPlotMeta>> = {};
   private resizeObserver: ResizeObserver;
+  private destroyed = false;
+  private resizeRafId: number | null = null;
+  private exportFlashTimers = new Set<number>();
 
   constructor() {
     ensureStyles();
@@ -564,6 +604,7 @@ export class RadialProfilesPanel {
               type="button"
               class="rp-seg-btn active"
               data-rp-sector="all_sky"
+              data-cursor="pointer"
               data-tip-title="All-Sky Spherical Shells"
               data-tip="Average gas thermodynamics over full 4π solid-angle concentric radial shells."
               data-tip-physics="Full 4π spherical average"
@@ -572,6 +613,7 @@ export class RadialProfilesPanel {
               type="button"
               class="rp-seg-btn"
               data-rp-sector="major_disk"
+              data-cursor="pointer"
               data-tip-title="Major-Axis Disk Sector"
               data-tip="Restrict radial profiles to the equatorial disk plane to isolate co-rotating accretion."
               data-tip-physics="|Φ| < 30° from galaxy major axis"
@@ -580,6 +622,7 @@ export class RadialProfilesPanel {
               type="button"
               class="rp-seg-btn"
               data-rp-sector="minor_outflow"
+              data-cursor="pointer"
               data-tip-title="Minor-Axis Outflow Cone"
               data-tip="Restrict radial profiles to the biconical polar region driven by stellar or AGN winds."
               data-tip-physics="|Φ| > 60° along polar minor axis"
@@ -590,6 +633,7 @@ export class RadialProfilesPanel {
               type="button"
               class="rp-seg-btn active"
               data-rp-xaxis="r200"
+              data-cursor="pointer"
               data-tip-title="Virial-Normalized Radius"
               data-tip="Scale galactocentric radius by R₂₀₀c for self-similar halo &amp; cluster comparisons."
               data-tip-physics="x = r / R₂₀₀c"
@@ -598,6 +642,7 @@ export class RadialProfilesPanel {
               type="button"
               class="rp-seg-btn"
               data-rp-xaxis="kpc"
+              data-cursor="pointer"
               data-tip-title="Physical Radius [kpc]"
               data-tip="Display proper galactocentric distance in kiloparsecs."
               data-tip-physics="x = r [kpc]"
@@ -606,12 +651,13 @@ export class RadialProfilesPanel {
           <span data-rp-obs-slot style="display:inline-flex;align-items:center;flex-shrink:0;"></span>
         </div>
         <div class="rp-header-group is-right">
-          <span class="rp-cc-pill" data-rp-cc-pill data-tip-title="Cool-Core Classification" data-tip="Hudson+10 &amp; Lehle+24 cool-core diagnostic from central entropy K₀ and cooling time t_cool,0.">Computing profile...</span>
+          <span class="rp-cc-pill" data-rp-cc-pill data-tip-title="Cool-Core Classification" data-tip="Hudson+10 &amp; Lehle+24 cool-core diagnostic from central entropy K₀ and cooling time t_cool,0.">Awaiting profile</span>
           <span class="rp-source-tag" data-rp-source-tag data-tip-title="Profile Provenance" data-tip="Backend engine source and Rust radial binning compute latency.">--</span>
           <button
             type="button"
             class="rp-export-btn"
             data-rp-export="csv"
+            data-cursor="pointer"
             data-tip-title="Export Radial Profile (CSV)"
             data-tip="Download all radial shells (nₑ, T(sl), K, t(cool)/t(ff), Ṁ) as an RFC-4180 CSV table."
           >
@@ -622,6 +668,7 @@ export class RadialProfilesPanel {
             type="button"
             class="rp-export-btn"
             data-rp-export="latex"
+            data-cursor="pointer"
             data-tip-title="Export Radial Profile (LaTeX)"
             data-tip="Download a formatted ApJ/MNRAS deluxetable ready for manuscript inclusion."
           >
@@ -633,28 +680,48 @@ export class RadialProfilesPanel {
 
       <div class="rp-grid" data-rp-grid>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="density-temp" aria-label="Electron Density and Temperature Radial Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="density-temp" data-cursor="crosshair" aria-label="Electron Density and Temperature Radial Profile"></canvas>
         </div>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="entropy" aria-label="Adiabatic Entropy K(r) Radial Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="entropy" data-cursor="crosshair" aria-label="Adiabatic Entropy K(r) Radial Profile"></canvas>
         </div>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="precipitation" aria-label="Precipitation Ratio t_cool over t_ff Radial Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="precipitation" data-cursor="crosshair" aria-label="Precipitation Ratio t_cool over t_ff Radial Profile"></canvas>
         </div>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="mdot" aria-label="Multi-Phase Radial Mass Flux Mdot Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="mdot" data-cursor="crosshair" aria-label="Multi-Phase Radial Mass Flux Mdot Profile"></canvas>
+        </div>
+        <div class="rp-cold-skeleton" data-rp-cold-skeleton>
+          ${renderSkeletonCardStack({
+            label: 'Computing radial thermodynamic profiles',
+            className: 'rp-skeleton-grid',
+            cards: [
+              { titleWidth: 52, lineWidths: [84, 68, 76], compact: true },
+              { titleWidth: 46, lineWidths: [78, 62, 70], compact: true },
+              { titleWidth: 58, lineWidths: [82, 66, 72], compact: true },
+              { titleWidth: 48, lineWidths: [80, 64, 74], compact: true },
+            ],
+          })}
         </div>
         <div class="rp-tooltip" data-rp-tooltip aria-hidden="true"></div>
       </div>
 
       <div class="rp-scorecard" data-rp-scorecard>
-        <div class="rp-metrics-row" data-rp-metrics></div>
+        <div class="rp-metrics-row" data-rp-metrics>
+          ${renderSkeletonLines({
+            label: 'Computing cool-core scorecard metrics',
+            widths: [64],
+            compact: true,
+            className: 'rp-scorecard-skeleton',
+          })}
+        </div>
         <div class="obs-scorecard-pill is-inline" data-rp-obs-scorecard hidden></div>
-        <span class="rp-prov" title="${provTitle}">Hudson+10 / Voit+15 / Mazzotta+04 / Lehle+24</span>
+        <span class="rp-prov" data-cursor="help" data-tooltip="${provTitle}">Hudson+10 / Voit+15 / Mazzotta+04 / Lehle+24</span>
       </div>
     `;
 
     this.loadingEl = this.el.querySelector('[data-rp-loading]')!;
+    this.coldSkeletonEl = this.el.querySelector('[data-rp-cold-skeleton]')!;
     this.ccPillEl = this.el.querySelector('[data-rp-cc-pill]')!;
     this.sourceTagEl = this.el.querySelector('[data-rp-source-tag]')!;
     this.csvBtnEl = this.el.querySelector('[data-rp-export="csv"]')!;
@@ -767,13 +834,17 @@ export class RadialProfilesPanel {
   }
 
   private flashExportButton(btn: HTMLButtonElement, label: string): void {
+    if (this.destroyed) return;
     const span = btn.querySelector('span');
     btn.classList.add('is-done');
     if (span) span.textContent = 'Saved';
-    window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      this.exportFlashTimers.delete(timerId);
+      if (this.destroyed) return;
       btn.classList.remove('is-done');
       if (span) span.textContent = label;
     }, 1100);
+    this.exportFlashTimers.add(timerId);
   }
 
   private safeSlug(): string {
@@ -788,7 +859,15 @@ export class RadialProfilesPanel {
       if (changed || !this.data) {
         this.refresh(false);
       }
-      requestAnimationFrame(() => this.resize());
+      if (this.resizeRafId !== null) {
+        cancelAnimationFrame(this.resizeRafId);
+        this.resizeRafId = null;
+      }
+      this.resizeRafId = requestAnimationFrame(() => {
+        this.resizeRafId = null;
+        if (this.destroyed) return;
+        this.resize();
+      });
     } else {
       this.hoveredBinIdx = null;
       this.hoveredPanel = null;
@@ -834,6 +913,9 @@ export class RadialProfilesPanel {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.loadingEl.classList.add('active');
+    if (!this.data) {
+      this.coldSkeletonEl.hidden = false;
+    }
 
     const obj = u.object;
     const req: RadialProfilesRequest = {
@@ -858,6 +940,7 @@ export class RadialProfilesPanel {
         if (ctrl.signal.aborted) return;
         this.data = res;
         this.loadingEl.classList.remove('active');
+        this.coldSkeletonEl.hidden = true;
         this.syncHeaderAndScorecard(res);
         this.refreshObsCrossmatch();
         this.resize();
@@ -867,6 +950,11 @@ export class RadialProfilesPanel {
           return;
         }
         this.loadingEl.classList.remove('active');
+        this.coldSkeletonEl.hidden = true;
+        if (!this.data) {
+          this.ccPillEl.textContent = 'Profile unavailable';
+          this.scorecardMetricsEl.innerHTML = '';
+        }
       });
   }
 
@@ -880,13 +968,13 @@ export class RadialProfilesPanel {
     this.ccPillEl.innerHTML = formatMathHtml(
       `${code} | t_c/t_ff ${fmtCompact(sc.min_tcool_tff, 1)} | K_0 ${fmtCompact(sc.k0_kev_cm2, 1)}`,
     );
-    this.ccPillEl.title = `${sc.classification} | min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)} | t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
+    this.ccPillEl.dataset.tooltip = `${sc.classification} | min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)} | t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
 
     const isLocal = res.source_kind.toLowerCase().includes('voronoi');
     const shortSrc = isLocal ? '3D Voronoi' : 'Virial Ref';
     const msStr = res.elapsed_ms < 10 ? res.elapsed_ms.toFixed(1) : Math.round(res.elapsed_ms).toString();
     this.sourceTagEl.textContent = `${shortSrc} | ${msStr} ms`;
-    this.sourceTagEl.title = `${res.source_kind} | ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''} | Computed in ${res.elapsed_ms.toFixed(1)} ms`;
+    this.sourceTagEl.dataset.tooltip = `${res.source_kind} | ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''} | Computed in ${res.elapsed_ms.toFixed(1)} ms`;
 
     const relaxCls = sc.relaxedness_label === 'Relaxed' ? 'is-relaxed' : 'is-disturbed';
     const bhseStr = sc.b_hse_median != null && Number.isFinite(sc.b_hse_median)
@@ -894,13 +982,13 @@ export class RadialProfilesPanel {
       : '--';
 
     this.scorecardMetricsEl.innerHTML = `
-      <span class="rp-metric" title="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('K_0')}</span><span class="rp-metric-v">${formatMathHtml(`${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`)}</span></span>
-      <span class="rp-metric" title="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('t_cool,0')}</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
-      <span class="rp-metric" title="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">${formatMathHtml('c_SB')}</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
-      <span class="rp-metric" title="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">${formatMathHtml('alpha_SB')}</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
-      <span class="rp-metric" title="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">${formatMathHtml('min t_c/t_ff')}</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
-      <span class="rp-metric" title="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">${formatMathHtml('Δr/R_200c')}</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
-      <span class="rp-metric" title="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">${formatMathHtml('b_HSE')}</span><span class="rp-metric-v">${bhseStr}</span></span>
+      <span class="rp-metric" data-tooltip="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('K_0')}</span><span class="rp-metric-v">${formatMathHtml(`${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`)}</span></span>
+      <span class="rp-metric" data-tooltip="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('t_cool,0')}</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
+      <span class="rp-metric" data-tooltip="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">${formatMathHtml('c_SB')}</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
+      <span class="rp-metric" data-tooltip="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">${formatMathHtml('alpha_SB')}</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
+      <span class="rp-metric" data-tooltip="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">${formatMathHtml('min t_c/t_ff')}</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
+      <span class="rp-metric" data-tooltip="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">${formatMathHtml('Δr/R_200c')}</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
+      <span class="rp-metric" data-tooltip="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">${formatMathHtml('b_HSE')}</span><span class="rp-metric-v">${bhseStr}</span></span>
     `;
   }
 
@@ -1960,8 +2048,19 @@ export class RadialProfilesPanel {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    for (const timerId of this.exportFlashTimers) {
+      window.clearTimeout(timerId);
+    }
+    this.exportFlashTimers.clear();
     this.abortCtrl?.abort();
+    this.abortCtrl = null;
     this.obsCrossmatchAbort?.abort();
+    this.obsCrossmatchAbort = null;
     this.obsPicker.dispose();
     this.resizeObserver.disconnect();
   }

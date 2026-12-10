@@ -10,7 +10,14 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import {
+  McmcSimRealToolsBar,
+  type EngineProvenanceMode,
+  type UploadedDatasetInspection,
+  type UpstreamRunResponse,
+} from '../lib/mcmcSimRealTools';
 export type EazySepTabId = 'eazy' | 'sextractor' | 'exports';
 export type EazyPresetId =
   | 'jwst_highz_dropout'
@@ -171,6 +178,141 @@ export function parseFiniteInput(raw: string, fallback: number): number {
   if (trimmed.length === 0) return fallback;
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export function clampNum(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+export interface UploadedPhotometryBand {
+  band: string;
+  lambda_um: number;
+  flux_ujy: number;
+  flux_err_ujy: number;
+}
+
+/**
+ * Parse broadband photometry rows from an uploaded tabular catalog (CSV/TSV/DAT/ECSV/CAT).
+ */
+export function parseUploadedPhotometryBands(
+  upload: UploadedDatasetInspection | null,
+): UploadedPhotometryBand[] {
+  if (!upload) return [];
+  const ext = upload.filename.slice(upload.filename.lastIndexOf('.')).toLowerCase();
+  if (ext === '.fits' || ext === '.fit') return [];
+
+  let rows: string[][] = [];
+  if (upload.contentBase64) {
+    try {
+      const text = atob(upload.contentBase64);
+      const lines = text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('#'));
+      if (lines.length >= 2) {
+        const delim = lines[0].includes(',') ? ',' : lines[0].includes('\t') ? '\t' : null;
+        rows = lines.map((ln) =>
+          delim ? ln.split(delim).map((c) => c.trim()) : ln.split(/\s+/),
+        );
+      }
+    } catch {
+      rows = [];
+    }
+  }
+  if (rows.length < 2 && upload.columns.length > 0 && upload.preview_rows.length > 0) {
+    rows = [
+      upload.columns,
+      ...upload.preview_rows.map((r) => upload.columns.map((c) => String(r[c] ?? ''))),
+    ];
+  }
+  if (rows.length < 2) return [];
+
+  const headers = rows[0].map((h) => h.trim().toLowerCase());
+  const findCol = (cands: readonly string[]): number => {
+    for (const c of cands) {
+      const exact = headers.indexOf(c);
+      if (exact >= 0) return exact;
+    }
+    for (let i = 0; i < headers.length; i++) {
+      for (const c of cands) {
+        if (headers[i].includes(c)) return i;
+      }
+    }
+    return -1;
+  };
+
+  const bandCol = findCol(['band', 'filter', 'filter_name', 'name']);
+  const lamCol = findCol(['lambda_um', 'wavelength_um', 'lambda', 'wavelength', 'lam_um', 'wave']);
+  const fluxCol = findCol(['flux_ujy', 'fnu_ujy', 'flux', 'fnu', 'f_nu']);
+  const errCol = findCol(['flux_err_ujy', 'flux_err', 'fnu_err', 'ferr', 'err', 'sigma']);
+  if (lamCol < 0 || fluxCol < 0) return [];
+
+  const out: UploadedPhotometryBand[] = [];
+  for (let i = 1; i < rows.length && out.length < 64; i++) {
+    const r = rows[i];
+    if (Math.max(lamCol, fluxCol) >= r.length) continue;
+    let lam = Number(r[lamCol]);
+    const flux = Number(r[fluxCol]);
+    if (!Number.isFinite(lam) || !Number.isFinite(flux) || lam <= 0) continue;
+    if (lam > 100) lam *= 1e-4; // Angstroms -> microns
+    const rawErr = errCol >= 0 && errCol < r.length ? Number(r[errCol]) : NaN;
+    const err = Number.isFinite(rawErr) && rawErr > 0 ? rawErr : Math.max(Math.abs(flux) * 0.05, 1e-3);
+    const bandName =
+      bandCol >= 0 && bandCol < r.length && r[bandCol].trim().length > 0
+        ? r[bandCol].trim()
+        : `B${out.length + 1}`;
+    out.push({ band: bandName, lambda_um: lam, flux_ujy: flux, flux_err_ujy: err });
+  }
+  return out;
+}
+
+/**
+ * Linearly interpolate p(z) at an arbitrary redshift z along a sorted pz_curve.
+ */
+export function interpolatePzAt(pts: readonly EazyPzPoint[], z: number): number {
+  if (!pts.length) return 0;
+  if (z <= pts[0].z) return pts[0].p_z;
+  if (z >= pts[pts.length - 1].z) return pts[pts.length - 1].p_z;
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i].z >= z) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const span = b.z - a.z;
+      const t = span > 1e-12 ? (z - a.z) / span : 0;
+      return a.p_z + t * (b.p_z - a.p_z);
+    }
+  }
+  return pts[pts.length - 1].p_z;
+}
+
+/**
+ * Build the [z_16, z_84] 68% CI curve samples with interpolated endpoints so narrow CIs
+ * falling strictly between two grid points are still shaded accurately.
+ */
+export function buildPzCiSegment(
+  pts: readonly EazyPzPoint[],
+  z16: number,
+  z84: number,
+): Array<{ z: number; p_z: number }> {
+  if (!pts.length || !Number.isFinite(z16) || !Number.isFinite(z84)) return [];
+  const lo = Math.max(pts[0].z, Math.min(z16, z84));
+  const hi = Math.min(pts[pts.length - 1].z, Math.max(z16, z84));
+  if (hi <= lo) return [];
+  const seg: Array<{ z: number; p_z: number }> = [{ z: lo, p_z: interpolatePzAt(pts, lo) }];
+  for (const pt of pts) {
+    if (pt.z > lo && pt.z < hi) {
+      seg.push({ z: pt.z, p_z: pt.p_z });
+    }
+  }
+  seg.push({ z: hi, p_z: interpolatePzAt(pts, hi) });
+  return seg;
+}
+
+/**
+ * Return a wavelength-sorted copy of SED band fits for monotonic polyline rendering.
+ */
+export function sortBandFitsByWavelength<T extends { lambda_um: number }>(bands: readonly T[]): T[] {
+  return [...bands].sort((a, b) => a.lambda_um - b.lambda_um);
 }
 
 function prepCanvas(
@@ -407,6 +549,9 @@ function ensureStyles(): void {
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 10px;
 }
+.ezs-kpi-skeleton {
+  grid-column: 1 / -1;
+}
 .ezs-kpi {
   padding: 10px 12px;
   border-radius: 8px;
@@ -566,12 +711,18 @@ export class EazySextractorToolkitModal {
   private runAbortController: AbortController | null = null;
   private runGen = 0;
 
+  // Real-tools / upload / upstream state
+  private uploadedBands: UploadedPhotometryBand[] = [];
+  private realToolsMode: EngineProvenanceMode = 'analytical_preview';
+  private realToolsBadgeLabel: string | null = null;
+
   private bodyEl!: HTMLDivElement;
   private tabBtns = new Map<EazySepTabId, HTMLButtonElement>();
   private pzCanvas: HTMLCanvasElement | null = null;
   private sedCanvas: HTMLCanvasElement | null = null;
   private fieldCanvas: HTMLCanvasElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
   private unsubStore: (() => void) | null = null;
   private readonly onWindowResize = (): void => {
     this.redrawCanvases();
@@ -596,31 +747,157 @@ export class EazySextractorToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'EAZY Photo-z and SExtractor SEP Studio');
+    this.el.setAttribute('aria-label', 'EAZY Photo-z and SExtractor SEP');
 
     const dialog = document.createElement('div');
     dialog.className = 'ezs-dialog';
     dialog.innerHTML = `
       <div class="ezs-header">
         <div class="ezs-title-wrap">
-          <h2 class="ezs-title">EAZY Photo-z &amp; SExtractor / SEP Studio</h2>
+          <h2 class="ezs-title">EAZY Photo-z &amp; SExtractor / SEP</h2>
           <p class="ezs-subtitle">Brammer+08 NNLS p(z) posterior | Bertin &amp; Arnouts 1996 + Barbary 2016 2D extraction</p>
         </div>
         <div class="ezs-header-right">
           <span class="ezs-engine-badge" data-ezs-engine-badge aria-live="polite">Engine: Pending</span>
           <div class="ezs-tabs" role="tablist" aria-label="Toolkit views">
-            <button type="button" class="ezs-tab active" data-tab="eazy" role="tab" aria-selected="true">EAZY Photo-z</button>
-            <button type="button" class="ezs-tab" data-tab="sextractor" role="tab" aria-selected="false">SExtractor / SEP</button>
-            <button type="button" class="ezs-tab" data-tab="exports" role="tab" aria-selected="false">Exports</button>
+            <button type="button" id="ezs-tab-eazy" class="ezs-tab active" data-tab="eazy" data-cursor="pointer" role="tab" aria-selected="true" aria-controls="ezs-tabpanel" tabindex="0">EAZY Photo-z</button>
+            <button type="button" id="ezs-tab-sextractor" class="ezs-tab" data-tab="sextractor" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">SExtractor / SEP</button>
+            <button type="button" id="ezs-tab-exports" class="ezs-tab" data-tab="exports" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">Exports</button>
           </div>
-          <button type="button" class="ezs-close" aria-label="Close EAZY and SExtractor studio">${iconSvg('close', 14)}</button>
+          <button type="button" class="ezs-close" data-cursor="pointer" aria-label="Close EAZY and SExtractor studio">${iconSvg('close', 14)}</button>
         </div>
       </div>
       <div class="ezs-engine-notice" data-ezs-fallback-banner role="status" hidden></div>
-      <div class="ezs-body"></div>
+      <div data-ezs-realtools-slot></div>
+      <div class="ezs-body" id="ezs-tabpanel" role="tabpanel" aria-labelledby="ezs-tab-eazy"></div>
     `;
     this.el.appendChild(dialog);
     this.bodyEl = dialog.querySelector('.ezs-body') as HTMLDivElement;
+    const rtSlot = dialog.querySelector<HTMLElement>('[data-ezs-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'eazy-sextractor',
+        envGroup: 'sed',
+        upstreamLabel: 'eazy + sep',
+        acceptExtensions: ['.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.ecsv', '.cat'],
+        uploadHint: 'FITS / Catalog CSV',
+        getParams: () => ({
+          preset: this.preset,
+          z_max: this.zMax,
+          z_step: this.zStep,
+          sys_err: this.sysErr,
+          apply_prior: this.applyPrior,
+          detect_thresh: this.detectThresh,
+          min_area: this.minArea,
+          back_size: this.backSize,
+          deblend_mincont: this.deblendMincont,
+          kron_k: this.kronK,
+        }),
+        getScriptExport: (upload) => {
+          if (!this.data) return null;
+          let content = this.data.exports.run_sep_py;
+          if (upload?.filename) {
+            const safePath = JSON.stringify(upload.filename);
+            content = content.replace(
+              'fits_path: str = "science.fits"',
+              `fits_path: str = ${safePath}`,
+            );
+          }
+          return { filename: 'run_sep.py', content };
+        },
+        getJsonExport: () =>
+          this.data
+            ? { filename: `eazy_sextractor_${this.preset}.json`, data: this.data }
+            : null,
+        getCsvExport: (upload, upstreamResult) => {
+          const baseTag = upload?.filename
+            ? upload.filename.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_')
+            : this.preset;
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            const uRes = upstreamResult.result;
+            if (Array.isArray(uRes.sources)) {
+              const srcs = uRes.sources as Array<Record<string, unknown>>;
+              return {
+                filename: `sextractor_upstream_${baseTag}.csv`,
+                headers: [
+                  'id',
+                  'x',
+                  'y',
+                  'a_px',
+                  'b_px',
+                  'ellipticity',
+                  'kron_radius',
+                  'flux_auto',
+                  'mag_auto',
+                  'half_light_radius_px',
+                  'peak_snr',
+                  'flags',
+                ],
+                rows: srcs.map((s, idx) => [
+                  Number(s.id ?? idx + 1),
+                  Number(s.x ?? 0),
+                  Number(s.y ?? 0),
+                  Number(s.a_px ?? s.a ?? 0),
+                  Number(s.b_px ?? s.b ?? 0),
+                  Number(s.ellipticity ?? 0),
+                  Number(s.kron_radius ?? 0),
+                  Number(s.flux_auto ?? s.flux ?? 0),
+                  Number(s.mag_auto ?? 0),
+                  Number(s.half_light_radius_px ?? 0),
+                  Number(s.peak_snr ?? 0),
+                  Number(s.flags ?? 0),
+                ]),
+              };
+            }
+            if (Array.isArray(uRes.band_fits)) {
+              const fits = uRes.band_fits as Array<Record<string, unknown>>;
+              return {
+                filename: `eazy_upstream_${baseTag}.csv`,
+                headers: ['band', 'lambda_um', 'flux_obs_ujy', 'flux_err_ujy', 'flux_model_ujy'],
+                rows: fits.map((b) => [
+                  String(b.band ?? ''),
+                  Number(b.lambda_um ?? 0),
+                  Number(b.flux_obs_ujy ?? 0),
+                  Number(b.flux_err_ujy ?? 0),
+                  Number(b.flux_model_ujy ?? 0),
+                ]),
+              };
+            }
+          }
+          if (!this.data) return null;
+          return {
+            filename: `sextractor_sources_${baseTag}.csv`,
+            headers: ['id', 'x', 'y', 'a_px', 'b_px', 'ellipticity', 'kron_radius', 'flux_auto', 'mag_auto', 'peak_snr', 'flags'],
+            rows: this.data.sextractor.sources.map((s) => [
+              s.id,
+              s.x,
+              s.y,
+              s.a_px,
+              s.b_px,
+              s.ellipticity,
+              s.kron_radius,
+              s.flux_auto,
+              s.mag_auto,
+              s.peak_snr,
+              s.flags,
+            ]),
+          };
+        },
+        onUploadChanged: (upload) => {
+          this.handleUploadChanged(upload);
+        },
+        onUpstreamResult: (res) => {
+          this.handleUpstreamResult(res);
+        },
+        onStatusChanged: (mode, label) => {
+          this.realToolsMode = mode;
+          this.realToolsBadgeLabel = label;
+          this.syncEngineProvenance();
+        },
+        onNotify: (msg, detail) => this.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     dialog.querySelectorAll<HTMLButtonElement>('.ezs-tab').forEach((btn) => {
       const tab = btn.dataset.tab as EazySepTabId;
@@ -673,6 +950,7 @@ export class EazySextractorToolkitModal {
     } else {
       requestAnimationFrame(() => this.redrawCanvases());
     }
+    void this.realToolsBar?.refreshEnvStatus();
       this._bindRovingTablists();
   }
 
@@ -685,10 +963,11 @@ export class EazySextractorToolkitModal {
     this.loading = false;
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean }): void {
     this.abortPendingRun();
+    this.realToolsBar?.cancelEnvRefresh();
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
@@ -707,6 +986,8 @@ export class EazySextractorToolkitModal {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     if (this.unsubStore) {
       this.unsubStore();
       this.unsubStore = null;
@@ -722,11 +1003,187 @@ export class EazySextractorToolkitModal {
   }
 
   private syncTabButtons(): void {
-    this.tabBtns.forEach((btn, id) => {
-      const active = id === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    const tabs = Array.from(this.tabBtns.values());
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
+    this.bodyEl?.setAttribute('aria-labelledby', `ezs-tab-${this.activeTab}`);
+  }
+
+  private handleUploadChanged(upload: UploadedDatasetInspection | null): void {
+    if (!upload) {
+      this.uploadedBands = [];
+      this.realToolsMode = 'analytical_preview';
+      this.syncEngineProvenance();
+      if (this.isOpen()) {
+        void this.runPipeline();
+      }
+      return;
+    }
+    const parsedBands = parseUploadedPhotometryBands(upload);
+    if (parsedBands.length >= 2) {
+      this.uploadedBands = parsedBands;
+      this.activeTab = 'eazy';
+      this.syncTabButtons();
+      void this.runPipeline();
+    } else {
+      this.uploadedBands = [];
+    }
+  }
+
+  private handleUpstreamResult(res: UpstreamRunResponse): void {
+    this.realToolsMode = res.engine_mode;
+    const payload = res.result;
+
+    if (res.engine_mode === 'upstream' && payload) {
+      const mode = String(payload.mode ?? '');
+      if (mode === 'sep_extract' || Array.isArray(payload.sources)) {
+        const rawSources = Array.isArray(payload.sources)
+          ? (payload.sources as Array<Record<string, unknown>>)
+          : [];
+        const mappedSources: ExtractedSource[] = rawSources.map((s, idx) => {
+          const aPx = Number(s.a_px ?? s.a ?? 1.5);
+          const bPx = Number(s.b_px ?? s.b ?? 1.2);
+          const kronR = Number(s.kron_radius ?? 2.5);
+          const kronA = Number(s.kron_a_px ?? this.kronK * kronR * aPx);
+          const kronB = Number(s.kron_b_px ?? this.kronK * kronR * bPx);
+          const fluxAuto = Number(s.flux_auto ?? s.flux ?? 0);
+          return {
+            id: Number(s.id ?? idx + 1),
+            x: Number(s.x ?? 0),
+            y: Number(s.y ?? 0),
+            a_px: aPx,
+            b_px: bPx,
+            theta_deg: Number(s.theta_deg ?? 0),
+            ellipticity: Number(s.ellipticity ?? Math.max(0, 1 - bPx / Math.max(aPx, 1e-6))),
+            kron_radius: kronR,
+            kron_a_px: kronA,
+            kron_b_px: kronB,
+            flux_auto: fluxAuto,
+            fluxerr_auto: Number(s.fluxerr_auto ?? 0),
+            mag_auto: Number(s.mag_auto ?? 28.08 - 2.5 * Math.log10(Math.max(fluxAuto, 1e-6))),
+            half_light_radius_px: Number(s.half_light_radius_px ?? aPx),
+            iso_area_px: Number(s.iso_area_px ?? 0),
+            peak_flux: Number(s.peak ?? 0),
+            peak_snr: Number(s.peak_snr ?? 0),
+            deblended: Boolean(s.deblended ?? false),
+            flags: Number(s.flags ?? 0),
+          };
+        });
+        const w = Number(payload.preview_width ?? payload.width ?? (Array.isArray(payload.shape) ? payload.shape[1] : 96));
+        const h = Number(payload.preview_height ?? payload.height ?? (Array.isArray(payload.shape) ? payload.shape[0] : 96));
+        const previewSub = Array.isArray(payload.preview_sub_image)
+          ? (payload.preview_sub_image as number[])
+          : new Array(Math.max(0, w * h)).fill(0);
+        const bw = Math.max(8, Number(payload.back_size ?? this.backSize));
+        const prevData = this.data;
+        const nextSep: SextractorResult = {
+          width: w,
+          height: h,
+          global_back: Number(payload.global_back ?? 0),
+          global_rms: Number(payload.global_rms ?? 1),
+          mesh_nx: Math.max(1, Math.ceil(w / bw)),
+          mesh_ny: Math.max(1, Math.ceil(h / bw)),
+          mesh_back: [],
+          mesh_rms: [],
+          image: previewSub,
+          background_2d: [],
+          sub_image: previewSub,
+          segmap: new Array(previewSub.length).fill(0),
+          sources: mappedSources,
+          n_detected: Number(payload.n_sources ?? mappedSources.length),
+          n_deblended: Number(payload.n_deblended ?? mappedSources.filter((s) => s.deblended).length),
+        };
+        if (prevData) {
+          this.data = {
+            ...prevData,
+            sextractor: nextSep,
+            engine: prevData.engine
+              ? {
+                  ...prevData.engine,
+                  requested_mode: 'upstream',
+                  active_engine: 'sep_python',
+                  fallback_reason: null,
+                }
+              : undefined,
+          };
+        }
+        this.selectedSourceId = null;
+        this.activeTab = 'sextractor';
+        this.syncTabButtons();
+        this.render();
+        requestAnimationFrame(() => this.redrawCanvases());
+        return;
+      }
+
+      if (mode === 'eazy_photoz' || typeof payload.z_peak === 'number') {
+        const pzCurve = Array.isArray(payload.pz_curve)
+          ? (payload.pz_curve as EazyPzPoint[])
+          : [];
+        const bandFits = Array.isArray(payload.band_fits)
+          ? (payload.band_fits as Array<Record<string, unknown>>).map((b) => {
+              const obs = Number(b.flux_obs_ujy ?? 0);
+              const err = Math.max(Number(b.flux_err_ujy ?? 1), 1e-6);
+              const mod = Number(b.flux_model_ujy ?? obs);
+              return {
+                band: String(b.band ?? ''),
+                lambda_um: Number(b.lambda_um ?? 1),
+                flux_obs_ujy: obs,
+                flux_err_ujy: err,
+                flux_model_ujy: mod,
+                residual_sigma: (obs - mod) / err,
+              };
+            })
+          : [];
+        const prevData = this.data;
+        if (prevData) {
+          this.data = {
+            ...prevData,
+            eazy: {
+              ...prevData.eazy,
+              preset: String(payload.filename ?? 'uploaded_catalog'),
+              z_true_ref: null,
+              z_peak: Number(payload.z_peak ?? prevData.eazy.z_peak),
+              z_med: Number(payload.z_med ?? prevData.eazy.z_med),
+              z_16: Number(payload.z_16 ?? prevData.eazy.z_16),
+              z_84: Number(payload.z_84 ?? prevData.eazy.z_84),
+              odds: Number(payload.odds ?? prevData.eazy.odds),
+              chi2_red: Number(payload.chi2_red ?? prevData.eazy.chi2_red),
+              pz_integral: Number(payload.pz_integral ?? 1.0),
+              pz_curve: pzCurve.length > 0 ? pzCurve : prevData.eazy.pz_curve,
+              band_fits: bandFits.length > 0 ? bandFits : prevData.eazy.band_fits,
+            },
+            engine: prevData.engine
+              ? {
+                  ...prevData.engine,
+                  requested_mode: 'upstream',
+                  active_engine: 'eazy_py',
+                  fallback_reason: null,
+                }
+              : undefined,
+          };
+        }
+        this.activeTab = 'eazy';
+        this.syncTabButtons();
+        this.render();
+        requestAnimationFrame(() => this.redrawCanvases());
+        return;
+      }
+    }
+
+    // Analytical preview fallback from worker with parsed photometry bands
+    if (payload && Array.isArray(payload.bands) && payload.bands.length >= 2) {
+      this.uploadedBands = (payload.bands as Array<Record<string, unknown>>).map((b, i) => ({
+        band: String(b.band ?? `B${i + 1}`),
+        lambda_um: Number(b.lambda_um ?? 1),
+        flux_ujy: Number(b.flux_ujy ?? 0),
+        flux_err_ujy: Math.max(Number(b.flux_err_ujy ?? 0.1), 1e-6),
+      }));
+      this.activeTab = 'eazy';
+      this.syncTabButtons();
+      void this.runPipeline();
+      return;
+    }
+
+    this.syncEngineProvenance();
   }
 
   private async runPipeline(): Promise<void> {
@@ -746,7 +1203,8 @@ export class EazySextractorToolkitModal {
         signal: controller.signal,
         body: JSON.stringify({
           eazy: {
-            preset: this.preset,
+            preset: this.uploadedBands.length >= 2 ? 'custom' : this.preset,
+            bands: this.uploadedBands.length >= 2 ? this.uploadedBands : undefined,
             z_min: 0.0,
             z_max: this.zMax,
             z_step: this.zStep,
@@ -780,6 +1238,7 @@ export class EazySextractorToolkitModal {
         return;
       }
       this.data = parsed;
+      this.realToolsMode = 'analytical_preview';
       if (
         this.selectedSourceId !== null &&
         !this.data.sextractor.sources.some((s) => s.id === this.selectedSourceId)
@@ -814,11 +1273,19 @@ export class EazySextractorToolkitModal {
     const engine = this.data?.engine;
 
     if (badge) {
-      if (engine) {
-        const label = formatEazyEngineLabel(engine.active_engine);
+      if (this.realToolsMode === 'upstream' && this.realToolsBadgeLabel) {
+        badge.textContent = this.realToolsBadgeLabel;
+        badge.dataset.engineActive = engine?.active_engine ?? 'upstream';
+        badge.classList.remove('is-fallback');
+        badge.removeAttribute('data-tooltip');
+      } else if (engine) {
+        const label =
+          this.realToolsBadgeLabel && this.realToolsMode === 'analytical_preview'
+            ? this.realToolsBadgeLabel
+            : `Engine: ${formatEazyEngineLabel(engine.active_engine)}`;
         const reason = engine.fallback_reason?.trim() ?? '';
         const hasFallback = reason.length > 0;
-        badge.textContent = hasFallback ? `Engine: ${label} (fallback)` : `Engine: ${label}`;
+        badge.textContent = hasFallback ? `${label} (fallback)` : label;
         badge.dataset.engineActive = engine.active_engine;
         badge.classList.toggle('is-fallback', hasFallback);
         if (hasFallback) {
@@ -826,6 +1293,11 @@ export class EazySextractorToolkitModal {
         } else {
           badge.removeAttribute('data-tooltip');
         }
+      } else if (this.realToolsBadgeLabel) {
+        badge.textContent = this.realToolsBadgeLabel;
+        delete badge.dataset.engineActive;
+        badge.classList.remove('is-fallback');
+        badge.removeAttribute('data-tooltip');
       } else if (this.loading) {
         badge.textContent = 'Engine: Running...';
         delete badge.dataset.engineActive;
@@ -868,37 +1340,19 @@ export class EazySextractorToolkitModal {
 
   private renderEazyTab(): void {
     const eazy = this.data?.eazy ?? null;
+    const isColdLoading = this.loading && !eazy;
     const presetOpts = EAZY_PRESETS.map(
       (p) =>
         `<option value="${p.id}"${p.id === this.preset ? ' selected' : ''}>${escapeHtml(p.label)}</option>`,
     ).join('');
 
-    this.bodyEl.innerHTML = `
-      <div class="ezs-controls">
-        <div class="ezs-field">
-          <label for="ezs-preset">Photometry Preset</label>
-          <select id="ezs-preset">${presetOpts}</select>
-        </div>
-        <div class="ezs-field">
-          <label for="ezs-zmax">z<sub>max</sub></label>
-          <input id="ezs-zmax" type="number" min="2" max="15" step="0.5" value="${this.zMax}">
-        </div>
-        <div class="ezs-field">
-          <label for="ezs-zstep">&Delta;z</label>
-          <input id="ezs-zstep" type="number" min="0.01" max="0.2" step="0.01" value="${this.zStep}">
-        </div>
-        <div class="ezs-field">
-          <label for="ezs-syserr">Template Sys Err</label>
-          <input id="ezs-syserr" type="number" min="0" max="0.2" step="0.01" value="${this.sysErr}">
-        </div>
-        <label class="ezs-check">
-          <input id="ezs-prior" type="checkbox"${this.applyPrior ? ' checked' : ''}>
-          <span>Magnitude prior</span>
-        </label>
-        <button type="button" class="ezs-btn" id="ezs-run-btn">${this.loading ? 'Solving...' : 'Run EAZY'}</button>
-      </div>
-      ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
-      <div class="ezs-kpi-grid">
+    const kpiHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Computing EAZY photometric redshift summary',
+          className: 'ezs-kpi-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [82, 64], compact: true }],
+        })
+      : `
         <div class="ezs-kpi">
           <div class="ezs-kpi-label">z<sub>peak</sub></div>
           <div class="ezs-kpi-val">${eazy ? fmtNum(eazy.z_peak, 3) : '--'}</div>
@@ -919,21 +1373,68 @@ export class EazySextractorToolkitModal {
           <div class="ezs-kpi-label">&chi;&sup2;<sub>red</sub></div>
           <div class="ezs-kpi-val">${eazy ? fmtNum(eazy.chi2_red, 2) : '--'}</div>
         </div>
+      `;
+
+    const pzBodyHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Computing EAZY redshift posterior p(z)',
+          cards: [
+            { titleWidth: 44, lineWidths: [90, 80, 72] },
+            { titleWidth: 34, lineWidths: [68], compact: true },
+          ],
+        })
+      : '<canvas role="img" class="ezs-canvas" id="ezs-pz-canvas" data-cursor="crosshair" aria-label="Eazy Sextractor ezs pz plot"></canvas>';
+
+    const sedBodyHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Fitting broadband SED NNLS templates',
+          cards: [
+            { titleWidth: 42, lineWidths: [88, 78, 66] },
+            { titleWidth: 36, lineWidths: [64], compact: true },
+          ],
+        })
+      : '<canvas role="img" class="ezs-canvas" id="ezs-sed-canvas" data-cursor="crosshair" aria-label="Eazy Sextractor ezs SED plot"></canvas>';
+
+    this.bodyEl.innerHTML = `
+      <div class="ezs-controls">
+        <div class="ezs-field">
+          <label for="ezs-preset">Photometry Preset</label>
+          <select id="ezs-preset" data-cursor="pointer">${presetOpts}</select>
+        </div>
+        <div class="ezs-field">
+          <label for="ezs-zmax">z<sub>max</sub></label>
+          <input id="ezs-zmax" type="number" min="2" max="15" step="0.5" value="${this.zMax}">
+        </div>
+        <div class="ezs-field">
+          <label for="ezs-zstep">&Delta;z</label>
+          <input id="ezs-zstep" type="number" min="0.01" max="0.2" step="0.01" value="${this.zStep}">
+        </div>
+        <div class="ezs-field">
+          <label for="ezs-syserr">Template Sys Err</label>
+          <input id="ezs-syserr" type="number" min="0" max="0.2" step="0.01" value="${this.sysErr}">
+        </div>
+        <label class="ezs-check" data-cursor="pointer">
+          <input id="ezs-prior" type="checkbox" data-cursor="pointer"${this.applyPrior ? ' checked' : ''}>
+          <span>Magnitude prior</span>
+        </label>
+        <button type="button" class="ezs-btn" id="ezs-run-btn" data-cursor="pointer">${this.loading ? 'Solving...' : 'Run EAZY'}</button>
       </div>
+      ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
+      <div class="ezs-kpi-grid">${kpiHtml}</div>
       <div class="ezs-plots-2col">
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>Normalized Redshift Posterior p(z)</span>
             <span class="ezs-status" id="ezs-pz-hover">Hover curve to inspect</span>
           </div>
-          <canvas class="ezs-canvas" id="ezs-pz-canvas"></canvas>
+          ${pzBodyHtml}
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>Best-Fit Broadband SED (f<sub>&nu;</sub> in &mu;Jy)</span>
             <span class="ezs-status">NNLS Template Combination</span>
           </div>
-          <canvas class="ezs-canvas" id="ezs-sed-canvas"></canvas>
+          ${sedBodyHtml}
         </div>
       </div>
     `;
@@ -945,17 +1446,21 @@ export class EazySextractorToolkitModal {
     const priorEl = this.bodyEl.querySelector('#ezs-prior') as HTMLInputElement;
     const runBtn = this.bodyEl.querySelector('#ezs-run-btn') as HTMLButtonElement;
 
+    const syncEazyInputs = (): void => {
+      this.zMax = clampNum(parseFiniteInput(zMaxEl.value, 15.0), 0.5, 15.0);
+      this.zStep = clampNum(parseFiniteInput(zStepEl.value, 0.05), 0.01, 0.25);
+      this.sysErr = clampNum(parseFiniteInput(sysErrEl.value, 0.03), 0.0, 0.5);
+      this.applyPrior = priorEl.checked;
+    };
+
     presetEl.addEventListener('change', () => {
+      syncEazyInputs();
       this.preset = presetEl.value as EazyPresetId;
+      this.uploadedBands = [];
       void this.runPipeline();
     });
     runBtn.addEventListener('click', () => {
-      const nextZMax = parseFiniteInput(zMaxEl.value, 15.0);
-      const nextZStep = parseFiniteInput(zStepEl.value, 0.05);
-      this.zMax = nextZMax > 0 ? nextZMax : 15.0;
-      this.zStep = nextZStep > 0 ? nextZStep : 0.05;
-      this.sysErr = parseFiniteInput(sysErrEl.value, 0.03);
-      this.applyPrior = priorEl.checked;
+      syncEazyInputs();
       void this.runPipeline();
     });
 
@@ -980,6 +1485,10 @@ export class EazySextractorToolkitModal {
       });
       this.pzCanvas.addEventListener('mouseleave', () => {
         this.hoveredPzIdx = null;
+        const hoverEl = this.bodyEl.querySelector('#ezs-pz-hover');
+        if (hoverEl) {
+          hoverEl.textContent = 'Hover curve to inspect';
+        }
         this.drawPzCanvas();
       });
     }
@@ -987,10 +1496,11 @@ export class EazySextractorToolkitModal {
 
   private renderSextractorTab(): void {
     const sep = this.data?.sextractor ?? null;
+    const isColdLoading = this.loading && !sep;
     const rows = (sep?.sources ?? [])
       .map(
         (s) => `
-      <tr data-src-id="${s.id}" class="${this.selectedSourceId === s.id ? 'selected' : ''}">
+      <tr data-src-id="${s.id}" data-cursor="pointer" tabindex="0" aria-selected="${this.selectedSourceId === s.id ? 'true' : 'false'}" class="${this.selectedSourceId === s.id ? 'selected' : ''}">
         <td>${s.id}</td>
         <td>${fmtNum(s.x, 1)}, ${fmtNum(s.y, 1)}</td>
         <td>${fmtNum(s.flux_auto, 1)}</td>
@@ -1003,6 +1513,53 @@ export class EazySextractorToolkitModal {
       </tr>`,
       )
       .join('');
+
+    const sepKpiHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Computing SExtractor 2D field summary',
+          className: 'ezs-kpi-skeleton',
+          cards: [{ titleWidth: 46, lineWidths: [82, 64], compact: true }],
+        })
+      : `
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Detected Sources</div>
+          <div class="ezs-kpi-val">${sep ? sep.n_detected : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Deblended</div>
+          <div class="ezs-kpi-val">${sep ? sep.n_deblended : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Global Sky Back</div>
+          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_back, 2) : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Global Sky RMS</div>
+          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_rms, 3) : '--'}</div>
+        </div>
+        <div class="ezs-kpi">
+          <div class="ezs-kpi-label">Mesh Grid</div>
+          <div class="ezs-kpi-val">${sep ? `${sep.mesh_nx}x${sep.mesh_ny}` : '--'}</div>
+        </div>
+      `;
+
+    const fieldBodyHtml = isColdLoading
+      ? renderSkeletonCardStack({
+          label: 'Extracting 2D SExtractor source field',
+          cards: [
+            { titleWidth: 44, lineWidths: [92, 84, 76] },
+            { titleWidth: 36, lineWidths: [68], compact: true },
+          ],
+        })
+      : '<canvas role="img" class="ezs-canvas-sq" id="ezs-field-canvas" data-cursor="crosshair" aria-label="Eazy Sextractor ezs field plot"></canvas>';
+
+    const catalogRowsHtml = isColdLoading
+      ? `<tr><td colspan="9">${renderSkeletonLines({
+          label: 'Loading SExtractor source catalog',
+          widths: [90, 82, 74, 66],
+          compact: true,
+        })}</td></tr>`
+      : rows || '<tr><td colspan="9" style="text-align:center">No sources</td></tr>';
 
     this.bodyEl.innerHTML = `
       <div class="ezs-controls">
@@ -1028,44 +1585,23 @@ export class EazySextractorToolkitModal {
         </div>
         <div class="ezs-field">
           <label for="ezs-view">Layer</label>
-          <select id="ezs-view">
+          <select id="ezs-view" data-cursor="pointer">
             <option value="sub"${this.sepViewMode === 'sub' ? ' selected' : ''}>Bkg-Subtracted</option>
             <option value="raw"${this.sepViewMode === 'raw' ? ' selected' : ''}>Raw Field</option>
             <option value="segmap"${this.sepViewMode === 'segmap' ? ' selected' : ''}>Segmentation Map</option>
           </select>
         </div>
-        <button type="button" class="ezs-btn" id="ezs-sep-run">${this.loading ? 'Extracting...' : 'Extract Sources'}</button>
+        <button type="button" class="ezs-btn" id="ezs-sep-run" data-cursor="pointer">${this.loading ? 'Extracting...' : 'Extract Sources'}</button>
       </div>
       ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
-      <div class="ezs-kpi-grid">
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Detected Sources</div>
-          <div class="ezs-kpi-val">${sep ? sep.n_detected : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Deblended</div>
-          <div class="ezs-kpi-val">${sep ? sep.n_deblended : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Global Sky Back</div>
-          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_back, 2) : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Global Sky RMS</div>
-          <div class="ezs-kpi-val">${sep ? fmtNum(sep.global_rms, 3) : '--'}</div>
-        </div>
-        <div class="ezs-kpi">
-          <div class="ezs-kpi-label">Mesh Grid</div>
-          <div class="ezs-kpi-val">${sep ? `${sep.mesh_nx}x${sep.mesh_ny}` : '--'}</div>
-        </div>
-      </div>
+      <div class="ezs-kpi-grid">${sepKpiHtml}</div>
       <div class="ezs-plots-2col">
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>2D Field + Kron Aperture Overlay</span>
             <span class="ezs-status">Cyan: isolated | Amber: deblended</span>
           </div>
-          <canvas class="ezs-canvas-sq" id="ezs-field-canvas"></canvas>
+          ${fieldBodyHtml}
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">
@@ -1087,7 +1623,7 @@ export class EazySextractorToolkitModal {
                   <th>Flag</th>
                 </tr>
               </thead>
-              <tbody>${rows || '<tr><td colspan="9" style="text-align:center">No sources</td></tr>'}</tbody>
+              <tbody>${catalogRowsHtml}</tbody>
             </table>
           </div>
         </div>
@@ -1107,24 +1643,27 @@ export class EazySextractorToolkitModal {
       this.drawFieldCanvas();
     });
     runBtn.addEventListener('click', () => {
-      const nextThresh = parseFiniteInput(threshEl.value, 2.5);
-      const nextMinArea = parseFiniteInput(minAreaEl.value, 5);
-      const nextBackSize = parseFiniteInput(backSizeEl.value, 24);
-      const nextKronK = parseFiniteInput(kronKEl.value, 2.5);
-      this.detectThresh = nextThresh > 0 ? nextThresh : 2.5;
-      this.minArea = nextMinArea > 0 ? nextMinArea : 5;
-      this.backSize = nextBackSize > 0 ? nextBackSize : 24;
-      this.deblendMincont = parseFiniteInput(minContEl.value, 0.005);
-      this.kronK = nextKronK > 0 ? nextKronK : 2.5;
+      this.detectThresh = clampNum(parseFiniteInput(threshEl.value, 2.5), 0.5, 25.0);
+      this.minArea = Math.round(clampNum(parseFiniteInput(minAreaEl.value, 5), 1, 200));
+      this.backSize = Math.round(clampNum(parseFiniteInput(backSizeEl.value, 24), 8, 96));
+      this.deblendMincont = clampNum(parseFiniteInput(minContEl.value, 0.005), 0.0, 1.0);
+      this.kronK = clampNum(parseFiniteInput(kronKEl.value, 2.5), 1.0, 5.0);
       void this.runPipeline();
     });
 
     this.bodyEl.querySelectorAll<HTMLTableRowElement>('tbody tr[data-src-id]').forEach((tr) => {
-      tr.addEventListener('click', () => {
+      const toggleRow = (): void => {
         const id = Number(tr.dataset.srcId);
         this.selectedSourceId = this.selectedSourceId === id ? null : id;
         this.renderSextractorTab();
         requestAnimationFrame(() => this.drawFieldCanvas());
+      };
+      tr.addEventListener('click', toggleRow);
+      tr.addEventListener('keydown', (ev: KeyboardEvent) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          toggleRow();
+        }
       });
     });
 
@@ -1166,10 +1705,11 @@ export class EazySextractorToolkitModal {
     const activeMeta = docs.find((d) => d.id === this.activeExportDoc) ?? docs[0];
     const content = exp ? exp[this.activeExportDoc] : 'Run pipeline to generate canonical configs.';
 
+    const isColdLoading = this.loading && !exp;
     const btns = docs
       .map(
         (d) =>
-          `<button type="button" class="ezs-btn ${d.id === this.activeExportDoc ? '' : 'ezs-btn-sec'}" data-doc="${d.id}">${escapeHtml(d.label)}</button>`,
+          `<button type="button" class="ezs-btn ${d.id === this.activeExportDoc ? '' : 'ezs-btn-sec'}" data-doc="${d.id}" data-cursor="pointer">${escapeHtml(d.label)}</button>`,
       )
       .join('');
 
@@ -1208,15 +1748,23 @@ export class EazySextractorToolkitModal {
       ${fallbackNoticeHtml}
       <div class="ezs-controls">
         ${btns}
-        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-copy-btn" ${disabledAttr}>Copy</button>
-        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-dl-btn" ${disabledAttr}>Download ${escapeHtml(activeMeta.filename)}</button>
+        <button type="button" class="ezs-btn ezs-btn-sec" data-cursor="pointer" id="ezs-copy-btn" ${disabledAttr}>Copy</button>
+        <button type="button" class="ezs-btn ezs-btn-sec" data-cursor="pointer" id="ezs-dl-btn" ${disabledAttr}>Download ${escapeHtml(activeMeta.filename)}</button>
       </div>
       <div class="ezs-card">
         <div class="ezs-card-head">
           <span>${escapeHtml(activeMeta.label)}</span>
           <span class="ezs-status">${escapeHtml(activeMeta.filename)}</span>
         </div>
-        <pre class="ezs-code">${escapeHtml(content)}</pre>
+        ${
+          isColdLoading
+            ? renderSkeletonLines({
+                label: 'Generating EAZY and SExtractor export configs',
+                widths: [72, 92, 84, 68],
+                includeTitle: true,
+              })
+            : `<pre class="ezs-code">${escapeHtml(content)}</pre>`
+        }
       </div>
     `;
 
@@ -1302,25 +1850,16 @@ export class EazySextractorToolkitModal {
       ctx.stroke();
     }
 
-    // 68% CI shading [z_16, z_84]
-    ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.16)' : 'rgba(56, 189, 248, 0.18)';
-    ctx.beginPath();
-    let started = false;
-    for (const pt of pts) {
-      if (pt.z >= eazy.z_16 && pt.z <= eazy.z_84) {
-        const xx = xOf(pt.z);
-        const yy = yOf(pt.p_z);
-        if (!started) {
-          ctx.moveTo(xx, padT + ph);
-          ctx.lineTo(xx, yy);
-          started = true;
-        } else {
-          ctx.lineTo(xx, yy);
-        }
+    // 68% CI shading [z_16, z_84] with interpolated endpoints
+    const ciSeg = buildPzCiSegment(pts, eazy.z_16, eazy.z_84);
+    if (ciSeg.length >= 2) {
+      ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.16)' : 'rgba(56, 189, 248, 0.18)';
+      ctx.beginPath();
+      ctx.moveTo(xOf(ciSeg[0].z), padT + ph);
+      for (const pt of ciSeg) {
+        ctx.lineTo(xOf(pt.z), yOf(pt.p_z));
       }
-    }
-    if (started) {
-      ctx.lineTo(xOf(eazy.z_84), padT + ph);
+      ctx.lineTo(xOf(ciSeg[ciSeg.length - 1].z), padT + ph);
       ctx.closePath();
       ctx.fill();
     }
@@ -1414,7 +1953,7 @@ export class EazySextractorToolkitModal {
     if (!prep) return;
     const { ctx, w, h } = prep;
     const th = getPlotTheme();
-    const bands = this.data.eazy.band_fits;
+    const bands = sortBandFitsByWavelength(this.data.eazy.band_fits);
     if (!bands.length) return;
 
     ctx.fillStyle = th.bg;

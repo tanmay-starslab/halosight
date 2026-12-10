@@ -122,8 +122,8 @@ function ensureMorphEnvStyles(): void {
     }
     .me-card {
       width: min(1340px, calc(100vw - 28px));
-      height: min(820px, calc(100vh - 28px));
-      max-height: calc(100vh - 28px);
+      height: min(820px, calc(var(--vh, 100vh) - 28px));
+      max-height: calc(var(--vh, 100vh) - 28px);
       background: rgba(14, 18, 26, 0.98);
       border: 1px solid var(--border-strong);
       border-radius: 14px;
@@ -666,13 +666,13 @@ export class MorphEnvModal {
               <button type="button" class="me-seg-btn active" data-me-view="face_on" aria-pressed="true">Face-on</button>
               <button type="button" class="me-seg-btn" data-me-view="edge_on" aria-pressed="false">Edge-on</button>
             </div>
-            <button type="button" class="me-btn" data-me-export-csv title="Export CAS, Gini-M20, Sersic profile, UVJ & T-Web CSV">
+            <button type="button" class="me-btn" data-me-export-csv data-tooltip="Export CAS, Gini-M20, Sersic profile, UVJ & T-Web CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
             </button>
-            <button type="button" class="me-btn" data-me-export-png title="Export 2x2 publication diagnostic figure PNG">
+            <button type="button" class="me-btn" data-me-export-png data-tooltip="Export 2x2 publication diagnostic figure PNG">
               <span>PNG</span>
             </button>
-            <button type="button" class="icon-btn" data-me-close aria-label="Close Optical Morphology and Cosmic Web" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-me-close aria-label="Close Optical Morphology and Cosmic Web" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -686,12 +686,12 @@ export class MorphEnvModal {
             </div>
             <div class="me-split-body">
               <div class="me-canvas-wrap">
-                <canvas class="me-canvas" data-slot="me-cutout-canvas"></canvas>
+                <canvas role="img" class="me-canvas" data-slot="me-cutout-canvas" aria-label="Morph Env me cutout plot"></canvas>
               </div>
               <div class="me-right-stack">
                 <div class="me-kpi-grid" data-slot="me-morph-kpi"></div>
                 <div class="me-canvas-wrap">
-                  <canvas class="me-canvas" data-slot="me-sersic-canvas"></canvas>
+                  <canvas role="img" class="me-canvas" data-slot="me-sersic-canvas" aria-label="Morph Env me sersic plot"></canvas>
                 </div>
               </div>
             </div>
@@ -706,7 +706,7 @@ export class MorphEnvModal {
               </div>
             </div>
             <div class="me-canvas-wrap">
-              <canvas class="me-canvas" data-slot="me-gini-canvas" style="cursor:crosshair"></canvas>
+              <canvas role="img" class="me-canvas" data-slot="me-gini-canvas" style="cursor:crosshair" aria-label="Morph Env me gini plot"></canvas>
             </div>
           </section>
 
@@ -723,7 +723,7 @@ export class MorphEnvModal {
               </div>
             </div>
             <div class="me-canvas-wrap">
-              <canvas class="me-canvas" data-slot="me-uvj-canvas" style="cursor:crosshair"></canvas>
+              <canvas role="img" class="me-canvas" data-slot="me-uvj-canvas" style="cursor:crosshair" aria-label="Morph Env me uvj plot"></canvas>
             </div>
           </section>
 
@@ -736,7 +736,7 @@ export class MorphEnvModal {
             </div>
             <div class="me-split-body">
               <div class="me-canvas-wrap">
-                <canvas class="me-canvas" data-slot="me-tweb-canvas"></canvas>
+                <canvas role="img" class="me-canvas" data-slot="me-tweb-canvas" aria-label="Morph Env me tweb plot"></canvas>
               </div>
               <div class="me-right-stack">
                 <div class="me-kpi-grid" data-slot="me-tweb-kpi"></div>
@@ -998,7 +998,7 @@ export class MorphEnvModal {
       this.twebBarsEl.innerHTML = `
         <div class="me-bar-row">
           <span class="me-bar-lbl">Vol</span>
-          <div class="me-bar-track" title="Volume filling fractions">
+          <div class="me-bar-track" data-tooltip="Volume filling fractions">
             <span style="width:${f.f_vol_node * 100}%;background:${cNode}"></span>
             <span style="width:${f.f_vol_filament * 100}%;background:${cFil}"></span>
             <span style="width:${f.f_vol_sheet * 100}%;background:${cSheet}"></span>
@@ -1007,7 +1007,7 @@ export class MorphEnvModal {
         </div>
         <div class="me-bar-row">
           <span class="me-bar-lbl">Mass</span>
-          <div class="me-bar-track" title="Mass filling fractions">
+          <div class="me-bar-track" data-tooltip="Mass filling fractions">
             <span style="width:${f.f_mass_node * 100}%;background:${cNode}"></span>
             <span style="width:${f.f_mass_filament * 100}%;background:${cFil}"></span>
             <span style="width:${f.f_mass_sheet * 100}%;background:${cSheet}"></span>
@@ -1036,7 +1036,7 @@ export class MorphEnvModal {
           <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('delta_5')}</span><span class="me-kpi-v">${d.delta_5 >= 0 ? '+' : ''}${d.delta_5.toFixed(2)}</span></div>
           <div class="me-disperse-cell"><span class="me-kpi-k">Box / Rs</span><span class="me-kpi-v">${e.box_size_mpc.toFixed(1)} / ${e.smoothing_mpc.toFixed(2)}</span></div>
         </div>
-        <div class="me-disperse-src mono" title="${escapeHtml(d.source_label)}">${escapeHtml(d.source_label)}</div>
+        <div class="me-disperse-src mono" data-tooltip="${escapeHtml(d.source_label)}">${escapeHtml(d.source_label)}</div>
       `;
     }
   }

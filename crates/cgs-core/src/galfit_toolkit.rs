@@ -524,17 +524,22 @@ pub fn build_gaussian_psf_1d(fwhm_px: f64) -> Vec<f64> {
         return vec![1.0];
     }
     let sigma = fwhm_px / (2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt());
-    let half = (3.5 * sigma).ceil().clamp(1.0, 18.0) as isize;
-    let mut k = Vec::with_capacity((2 * half + 1) as usize);
-    let mut sum = 0.0;
+    let half = (3.5 * sigma).ceil().clamp(1.0, 18.0) as usize;
+    let len = 2 * half + 1;
+    let mut k = vec![0.0_f64; len];
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    for dx in -half..=half {
-        let v = (-(dx as f64 * dx as f64) * inv_2s2).exp();
-        k.push(v);
-        sum += v;
+    k[half] = 1.0;
+    let mut sum = 1.0;
+    for dx in 1..=half {
+        let dxf = dx as f64;
+        let v = (-(dxf * dxf) * inv_2s2).exp();
+        k[half - dx] = v;
+        k[half + dx] = v;
+        sum += 2.0 * v;
     }
+    let inv_sum = 1.0 / sum;
     for v in &mut k {
-        *v /= sum;
+        *v *= inv_sum;
     }
     k
 }
@@ -1080,7 +1085,7 @@ pub fn fit_galfit_2d_lm(
     let two_comp = initial.exp_disk.is_some();
     let npar = if two_comp { 14 } else { 8 };
 
-    // Estimate per-pixel 1-sigma weight from border MAD + Poisson floor
+    // Estimate per-pixel 1-sigma weight from border MAD + Poisson floor (O(N) median via select_nth)
     let sky_est = estimate_border_sky(data, width, height);
     let border_cap = width
         .saturating_mul(6)
@@ -1108,7 +1113,9 @@ pub fn fit_galfit_2d_lm(
         1e-3
     } else {
         let mid = border_abs_dev.len() / 2;
-        *border_abs_dev.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1
+        *border_abs_dev
+            .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+            .1
     };
     let peak = data
         .iter()
@@ -1471,6 +1478,24 @@ fn sample_bilinear(image: &[f64], width: usize, height: usize, x: f64, y: f64) -
     Some(top * (1.0 - fy) + bot * fy)
 }
 
+/// Classify galaxy morphology using the Lotz+04/08 Gini–M20 boundaries (matching the UI
+/// Gini–M20 diagram: merger boundary `G > -0.14 * M20 + 0.33` or `A > 0.35`, and Early-Type
+/// E/S0 boundary `G >= 0.14 * M20 + 0.80` for `M20 <= -1.67`, or `C >= 3.5`).
+pub fn classify_lotz08_morphology(
+    concentration_c: f64,
+    gini: f64,
+    m20: f64,
+    is_merger: bool,
+) -> String {
+    if is_merger {
+        "Merger / Disturbed".to_string()
+    } else if concentration_c >= 3.5 || (m20 <= -1.67 && gini >= 0.14 * m20 + 0.80) {
+        "Early-Type (E/S0)".to_string()
+    } else {
+        "Late-Type (Disk / Spiral)".to_string()
+    }
+}
+
 /// Compute exact non-parametric `statmorph` diagnostics on a 2D image cutout
 /// (sky-subtracted internally using border median or caller-supplied `sky_level`).
 pub fn compute_statmorph_diagnostics(
@@ -1642,14 +1667,16 @@ pub fn compute_statmorph_diagnostics(
     let r80_px = r80_raw.max(r20_px * 1.01);
     let concentration_c = 5.0 * (r80_px / r20_px).log10();
 
-    // 4. Asymmetry A = min_{x_a, y_a} sum |I - I_180| / sum |I| within 1.5 r_P
+    // 4. Asymmetry A = min_{x_a, y_a} sum |I - I_180| / sum |I| within 1.5 r_P, minus sky A_bkg
+    // (Conselice+00/03; Rodriguez-Gomez+19 Eq. 10).
     // Bound loops tightly to the circular chord on each row [ax - dx_max .. ax + dx_max].
-    let eval_asym = |ax: f64, ay: f64| -> f64 {
+    let eval_asym_parts = |ax: f64, ay: f64| -> (f64, f64, usize) {
         if width == 0 || height == 0 {
-            return 0.0;
+            return (0.0, 0.0, 0);
         }
         let mut num = 0.0;
         let mut den = 0.0;
+        let mut cnt = 0usize;
         let w_max_f = (width - 1) as f64;
         let y_lo = (ay - r_ap).floor().clamp(0.0, (height - 1) as f64) as usize;
         let y_hi = (ay + r_ap).ceil().clamp(0.0, (height - 1) as f64) as usize;
@@ -1672,15 +1699,70 @@ pub fn compute_statmorph_diagnostics(
                     if let Some(f180) = sample_bilinear(&sub, width, height, rx, ry) {
                         num += (f - f180).abs();
                         den += f.abs();
+                        cnt += 1;
                     }
                 }
             }
         }
+        (num, den, cnt)
+    };
+
+    let eval_asym = |ax: f64, ay: f64| -> f64 {
+        let (num, den, _) = eval_asym_parts(ax, ay);
         if den > 1e-12 {
             num / den
         } else {
             0.0
         }
+    };
+
+    // Estimate per-pixel sky-patch asymmetry A_bkg from pixels outside 1.5 r_P (or outer 2-px border)
+    let a_bkg_per_pix = if width >= 4 && height >= 4 {
+        let mut bkg_sum = 0.0;
+        let mut bkg_cnt = 0usize;
+        for y in 0..height {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            let ry = height - 1 - y;
+            let rdy = ry as f64 - cy;
+            let rdy2 = rdy * rdy;
+            let row = y * width;
+            let rrow = ry * width;
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                if dx * dx + dy2 > r_ap2 {
+                    let rx = width - 1 - x;
+                    let rdx = rx as f64 - cx;
+                    if rdx * rdx + rdy2 > r_ap2 {
+                        bkg_sum += (sub[row + x] - sub[rrow + rx]).abs();
+                        bkg_cnt += 1;
+                    }
+                }
+            }
+        }
+        if bkg_cnt < 16 {
+            bkg_sum = 0.0;
+            bkg_cnt = 0;
+            for y in 0..height {
+                let ry = height - 1 - y;
+                let row = y * width;
+                let rrow = ry * width;
+                for x in 0..width {
+                    if x < 2 || x + 2 >= width || y < 2 || y + 2 >= height {
+                        let rx = width - 1 - x;
+                        bkg_sum += (sub[row + x] - sub[rrow + rx]).abs();
+                        bkg_cnt += 1;
+                    }
+                }
+            }
+        }
+        if bkg_cnt > 0 {
+            bkg_sum / (bkg_cnt as f64)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
     };
 
     // Coarse-to-fine 2D search around (cx, cy) for minimum asymmetry center
@@ -1711,13 +1793,22 @@ pub fn compute_statmorph_diagnostics(
             }
         }
     }
-    let asymmetry_a = if best_a < 1e-10 { 0.0 } else { best_a };
+    let (asym_num, asym_den, asym_cnt) = eval_asym_parts(best_ax, best_ay);
+    let asym_corr = if asym_den > 1e-12 {
+        ((asym_num - a_bkg_per_pix * (asym_cnt as f64)) / asym_den).max(0.0)
+    } else {
+        0.0
+    };
+    let asymmetry_a = if asym_corr < 1e-10 { 0.0 } else { asym_corr };
 
-    // 5. Smoothness / Clumpiness S = sum max(I - I_smooth, 0) / sum |I| in annulus [0.25 r_P, 1.5 r_P]
+    // 5. Smoothness / Clumpiness S = (sum max(I - I_smooth, 0) - S_bkg) / sum |I| in annulus [0.25 r_P, 1.5 r_P]
+    // (Conselice+03; Rodriguez-Gomez+19 Eq. 11).
     // Use an O(W*H) edge-clamped 2D summed-area table instead of O(W*H*B^2) nested boxcar loops.
     let box_half = ((0.25 * r_petrosian) * 0.5).round().clamp(1.0, 8.0) as usize;
     let mut smooth_num = 0.0;
     let mut smooth_den = 0.0;
+    let mut smooth_cnt = 0usize;
+    let mut s_bkg_per_pix = 0.0;
     if width > 0 && height > 0 {
         let pw = width + 2 * box_half;
         let ph = height + 2 * box_half;
@@ -1767,22 +1858,97 @@ pub fn compute_statmorph_diagnostics(
                     let f = sub[row + x];
                     smooth_num += (f - smoothed).max(0.0);
                     smooth_den += f.abs();
+                    smooth_cnt += 1;
                 }
             }
         }
+
+        // Estimate per-pixel sky smoothness S_bkg outside 1.5 r_P (or outer 2-px border)
+        let mut s_bkg_sum = 0.0;
+        let mut s_bkg_cnt = 0usize;
+        for y in 0..height {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            let y0 = y * sat_w;
+            let y1 = (y + side) * sat_w;
+            let row = y * width;
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                if dx * dx + dy2 > r_ap2 {
+                    let x0 = x;
+                    let x1 = x + side;
+                    let acc = sat[y1 + x1] - sat[y0 + x1] - sat[y1 + x0] + sat[y0 + x0];
+                    let smoothed = acc * inv_cnt;
+                    let f = sub[row + x];
+                    s_bkg_sum += (f - smoothed).max(0.0);
+                    s_bkg_cnt += 1;
+                }
+            }
+        }
+        if s_bkg_cnt < 16 && width >= 4 && height >= 4 {
+            s_bkg_sum = 0.0;
+            s_bkg_cnt = 0;
+            for y in 0..height {
+                let y0 = y * sat_w;
+                let y1 = (y + side) * sat_w;
+                let row = y * width;
+                for x in 0..width {
+                    if x < 2 || x + 2 >= width || y < 2 || y + 2 >= height {
+                        let x0 = x;
+                        let x1 = x + side;
+                        let acc = sat[y1 + x1] - sat[y0 + x1] - sat[y1 + x0] + sat[y0 + x0];
+                        let smoothed = acc * inv_cnt;
+                        let f = sub[row + x];
+                        s_bkg_sum += (f - smoothed).max(0.0);
+                        s_bkg_cnt += 1;
+                    }
+                }
+            }
+        }
+        if s_bkg_cnt > 0 {
+            s_bkg_per_pix = s_bkg_sum / (s_bkg_cnt as f64);
+        }
     }
     let smoothness_s = if smooth_den > 1e-12 {
-        (smooth_num / smooth_den).clamp(0.0, 2.0)
+        ((smooth_num - s_bkg_per_pix * (smooth_cnt as f64)) / smooth_den).clamp(0.0, 2.0)
     } else {
         0.0
     };
 
-    // 6. Gini segmentation map (pixels within 1.5 r_P above surface brightness at r_P)
-    // Query [0.85 r_P, 1.15 r_P] directly from the r^2-sorted prefix sums (zero image scan).
-    let rp_lo_idx = pix_r2_f.partition_point(|&(r2, _)| r2 < (0.85 * r_petrosian).powi(2));
-    let rp_hi_idx = pix_r2_f.partition_point(|&(r2, _)| r2 <= (1.15 * r_petrosian).powi(2));
-    let ann_rp_cnt = rp_hi_idx.saturating_sub(rp_lo_idx);
-    let ann_rp_sum = prefix_f[rp_hi_idx] - prefix_f[rp_lo_idx];
+    // 6. Gini segmentation map (Lotz+04/08: smooth with sigma = r_P / 5 to define the Petrosian
+    // surface brightness contour mu(r_P), then evaluate Gini and M_20 on the unsmoothed fluxes).
+    let seg_sigma = (r_petrosian / 5.0).max(0.5);
+    let seg_fwhm = seg_sigma * 2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt();
+    let seg_kernel = build_gaussian_psf_1d(seg_fwhm);
+    let mut seg_tmp = vec![0.0_f64; npix];
+    let mut smoothed_sub = vec![0.0_f64; npix];
+    if width > 0 && height > 0 {
+        convolve_gaussian_psf_into(&sub, width, height, &seg_kernel, &mut seg_tmp, &mut smoothed_sub);
+    }
+
+    let r_lo_rp2 = (0.85 * r_petrosian).powi(2);
+    let r_hi_rp2 = (1.15 * r_petrosian).powi(2);
+    let mut ann_rp_sum = 0.0;
+    let mut ann_rp_cnt = 0usize;
+    if width > 0 && height > 0 {
+        let y_lo = (cy - 1.15 * r_petrosian).floor().clamp(0.0, (height - 1) as f64) as usize;
+        let y_hi = (cy + 1.15 * r_petrosian).ceil().clamp(0.0, (height - 1) as f64) as usize;
+        let x_lo = (cx - 1.15 * r_petrosian).floor().clamp(0.0, (width - 1) as f64) as usize;
+        let x_hi = (cx + 1.15 * r_petrosian).ceil().clamp(0.0, (width - 1) as f64) as usize;
+        for y in y_lo..=y_hi {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            let row = y * width;
+            for x in x_lo..=x_hi {
+                let dx = x as f64 - cx;
+                let r2 = dx * dx + dy2;
+                if r2 >= r_lo_rp2 && r2 <= r_hi_rp2 {
+                    ann_rp_sum += smoothed_sub[row + x];
+                    ann_rp_cnt += 1;
+                }
+            }
+        }
+    }
     let mu_rp = if ann_rp_cnt > 0 {
         (ann_rp_sum / (ann_rp_cnt as f64)).max(0.0)
     } else {
@@ -1805,7 +1971,7 @@ pub fn compute_statmorph_diagnostics(
             for x in x_lo..=x_hi {
                 let dx = x as f64 - cx;
                 let f = sub[row + x];
-                if dx * dx + dy2 <= r_ap2 && f >= mu_rp && f > 0.0 {
+                if dx * dx + dy2 <= r_ap2 && smoothed_sub[row + x] >= mu_rp && f > 0.0 {
                     seg_pixels.push((f, x as f64, y as f64));
                 }
             }
@@ -1896,13 +2062,7 @@ pub fn compute_statmorph_diagnostics(
 
     let s_g_m20 = gini + 0.14 * m20 - 0.33;
     let is_merger = s_g_m20 > 0.0 || asymmetry_a > 0.35;
-    let morph_class = if is_merger {
-        "Merger / Disturbed".to_string()
-    } else if concentration_c >= 3.5 || (gini >= 0.54 && m20 <= -1.75) {
-        "Early-Type (E/S0)".to_string()
-    } else {
-        "Late-Type (Disk / Spiral)".to_string()
-    };
+    let morph_class = classify_lotz08_morphology(concentration_c, gini, m20, is_merger);
 
     StatmorphDiagnostics {
         centroid_x: cx,
@@ -1955,14 +2115,15 @@ pub fn compute_radial_profile(
         for x in 0..width {
             let dx = x as f64 - x0;
             let r2 = dx * dx + dy2;
-            if r2 < max_r2 {
-                let b = (r2.sqrt() * inv_dr).floor() as usize;
-                if b < bins {
-                    let idx = row + x;
-                    sum_d[b] += data[idx] - sky;
-                    sum_m[b] += model[idx] - sky;
-                    counts[b] += 1;
-                }
+            if r2 >= max_r2 {
+                continue;
+            }
+            let b = (r2.sqrt() * inv_dr) as usize;
+            if b < bins {
+                let idx = row + x;
+                sum_d[b] += data[idx] - sky;
+                sum_m[b] += model[idx] - sky;
+                counts[b] += 1;
             }
         }
     }
@@ -1970,9 +2131,9 @@ pub fn compute_radial_profile(
     let mut out = Vec::with_capacity(bins);
     for b in 0..bins {
         if counts[b] > 0 {
-            let c = counts[b] as f64;
-            let df = sum_d[b] / c;
-            let mf = sum_m[b] / c;
+            let inv_c = 1.0 / (counts[b] as f64);
+            let df = sum_d[b] * inv_c;
+            let mf = sum_m[b] * inv_c;
             out.push(RadialProfilePoint {
                 r_px: (b as f64 + 0.5) * dr,
                 data_flux: df,
@@ -2218,52 +2379,107 @@ pub struct ExternalMorphologyBridgeStatus {
     pub install_hint: String,
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
 fn has_executable_in_path(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     for dir in std::env::split_paths(&path_var) {
-        if dir.join(name).is_file() {
+        if is_executable_file(&dir.join(name)) {
             return true;
         }
     }
     false
 }
 
-/// Detect whether local `galfit` or Python `statmorph` binaries are installed on `PATH`
-/// (read-only, zero user-controlled arguments, bounded timeout, 60 s TTL cache, path-free).
-pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
-    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(std::time::Instant, ExternalMorphologyBridgeStatus)>>,
-    > = std::sync::OnceLock::new();
+fn path_free_exe_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python3")
+        .to_string()
+}
 
-    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < PROBE_CACHE_TTL {
-                return cached.clone();
+fn resolve_python_executable(python_override: Option<&str>) -> Option<(std::path::PathBuf, String)> {
+    // 1. Explicit caller override (e.g. managed `sed` uv environment from cgs-server)
+    if let Some(raw) = python_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::PathBuf::from(raw);
+        if is_executable_file(&p) {
+            return Some((p.clone(), path_free_exe_label(&p)));
+        }
+    }
+    // 2. CGS_PYTHON override
+    if let Ok(raw) = std::env::var("CGS_PYTHON") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Some((p.clone(), path_free_exe_label(&p)));
             }
         }
     }
+    // 3. Active virtual environment / conda prefix
+    for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(env_var) {
+            let root = root.trim();
+            if root.is_empty() {
+                continue;
+            }
+            for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+                let cand = std::path::Path::new(root).join(rel);
+                if is_executable_file(&cand) {
+                    return Some((cand.clone(), path_free_exe_label(&cand)));
+                }
+            }
+        }
+    }
+    // 4. Bare python3 / python on PATH
+    for name in ["python3", "python"] {
+        if has_executable_in_path(name) {
+            return Some((std::path::PathBuf::from(name), name.to_string()));
+        }
+    }
+    None
+}
+
+/// Detect whether local `galfit` (`GALFIT_EXE` or `PATH`) or Python `statmorph` binaries are
+/// installed using an optional explicit Python interpreter (e.g. managed `sed` uv env),
+/// `CGS_PYTHON`, `VIRTUAL_ENV`, `CONDA_PREFIX`, or `PATH` (read-only, zero user-controlled
+/// arguments, bounded timeout, path-free).
+pub fn detect_external_galfit_bridge_with_python(
+    python_override: Option<&str>,
+) -> ExternalMorphologyBridgeStatus {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     // Never leak raw host filesystem paths (e.g. /usr/bin/python3 or /home/<user>/...);
     // return only bare executable names matching the path-free discovery contract.
-    let galfit_available = has_executable_in_path("galfit");
-    let galfit_path = galfit_available.then(|| "galfit".to_string());
-    let python_name = if has_executable_in_path("python3") {
-        Some("python3")
-    } else if has_executable_in_path("python") {
-        Some("python")
-    } else {
-        None
-    };
-    let python_path = python_name.map(str::to_string);
+    let resolved_galfit =
+        crate::subprocess_probe::probe_external_binary(Some("GALFIT_EXE"), &["galfit"]);
+    let galfit_available = resolved_galfit.is_some();
+    let galfit_path = resolved_galfit
+        .as_deref()
+        .map(|p| crate::subprocess_probe::path_free_binary_label(p, "galfit"));
+    let resolved_py = resolve_python_executable(python_override);
+    let python_path = resolved_py.as_ref().map(|(_, label)| label.clone());
 
-    let statmorph_available = python_name
-        .map(|py| {
-            let mut cmd = std::process::Command::new(py);
+    let statmorph_available = resolved_py
+        .as_ref()
+        .map(|(py_exec, _)| {
+            let mut cmd = std::process::Command::new(py_exec);
             cmd.args([
                 "-c",
                 "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('statmorph') else 1)",
@@ -2280,7 +2496,7 @@ pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
         "native_rust".to_string()
     };
 
-    let status = ExternalMorphologyBridgeStatus {
+    ExternalMorphologyBridgeStatus {
         engine_mode,
         native_engine: "HaloSight Rust 2D Sersic LM + CAS/Gini-M20".to_string(),
         galfit_available,
@@ -2288,12 +2504,14 @@ pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
         statmorph_available,
         python_path,
         install_hint: "pip install statmorph photutils astropy  |  galfit: https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html".to_string(),
-    };
-
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((std::time::Instant::now(), status.clone()));
     }
-    status
+}
+
+/// Detect whether local `galfit` or Python `statmorph` binaries are installed
+/// (checks `CGS_PYTHON`, `VIRTUAL_ENV`, `CONDA_PREFIX`, and `PATH`; uncached so server-level
+/// caching / managed-env refreshes are never shadowed by a stale private TTL).
+pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
+    detect_external_galfit_bridge_with_python(None)
 }
 
 fn validate_sersic_guess(c: &SersicComponent) -> Result<(), String> {
@@ -2497,6 +2715,431 @@ pub fn run_galfit_toolkit(req: &GalfitToolkitRequest) -> Result<GalfitToolkitRes
         galfit_feedme,
         run_statmorph_py,
         bibtex,
+    })
+}
+
+/// Default bounded wall-clock timeout for local compiled `galfit` C binary execution.
+pub const LOCAL_GALFIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCAL_GALFIT_MAX_STDOUT_BYTES: usize = 512 * 1024;
+const LOCAL_GALFIT_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Resolve a locally installed compiled `galfit` C binary via `GALFIT_EXE` or `PATH`
+/// (rejecting directories and non-executable files).
+pub fn resolve_galfit_binary() -> Option<std::path::PathBuf> {
+    crate::subprocess_probe::probe_external_binary(Some("GALFIT_EXE"), &["galfit"])
+}
+
+/// Path-free metadata returned after executing a real compiled `galfit` binary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalfitBinaryExecutionReport {
+    pub binary_label: String,
+    pub version: Option<String>,
+    pub parsed_chi2_red: Option<f64>,
+    pub parsed_components: usize,
+}
+
+fn write_fits_card(buf: &mut Vec<u8>, card: &str) {
+    let mut fixed = [b' '; 80];
+    let bytes = card.as_bytes();
+    let n = bytes.len().min(80);
+    fixed[..n].copy_from_slice(&bytes[..n]);
+    buf.extend_from_slice(&fixed);
+}
+
+/// Write a standards-compliant 2D primary-HDU IEEE-754 float32 (`BITPIX = -32`) FITS image.
+fn write_minimal_2d_fits(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    pixels: &[f64],
+) -> Result<(), String> {
+    if width == 0 || height == 0 || pixels.len() != width * height {
+        return Err("Invalid 2D image dimensions for FITS export".to_string());
+    }
+    let mut out = Vec::with_capacity(2880 + pixels.len() * 4 + 2880);
+    write_fits_card(&mut out, "SIMPLE  =                    T / Standard FITS format");
+    write_fits_card(&mut out, "BITPIX  =                  -32 / IEEE single-precision float");
+    write_fits_card(&mut out, "NAXIS   =                    2 / Number of data axes");
+    write_fits_card(&mut out, &format!("NAXIS1  = {width:>20} / Width in pixels"));
+    write_fits_card(&mut out, &format!("NAXIS2  = {height:>20} / Height in pixels"));
+    write_fits_card(&mut out, "END");
+    let hdr_rem = out.len() % 2880;
+    if hdr_rem != 0 {
+        out.resize(out.len() + (2880 - hdr_rem), b' ');
+    }
+    for &v in pixels {
+        let f = if v.is_finite() { v as f32 } else { 0.0_f32 };
+        out.extend_from_slice(&f.to_be_bytes());
+    }
+    let data_rem = out.len() % 2880;
+    if data_rem != 0 {
+        out.resize(out.len() + (2880 - data_rem), 0u8);
+    }
+    std::fs::write(path, out).map_err(|e| format!("Failed to write FITS file: {e}"))
+}
+
+#[derive(Debug, Default)]
+struct ParsedGalfitOutput {
+    version: Option<String>,
+    chi2_red: Option<f64>,
+    sersic: Option<SersicComponent>,
+    exp_disk: Option<ExpDiskComponent>,
+    sky_level: Option<f64>,
+    parsed_components: usize,
+}
+
+fn parse_galfit_field_f64s(after_paren: &str) -> Vec<f64> {
+    let code = after_paren.split('#').next().unwrap_or("");
+    code.split_whitespace()
+        .filter_map(|tok| {
+            let cleaned = tok.trim_matches(['*', '[', ']', ',', ';']);
+            cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+        })
+        .collect()
+}
+
+fn parse_galfit_output_text(text: &str, base: &GalfitModelSpec) -> ParsedGalfitOutput {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CompKind {
+        None,
+        Sersic,
+        ExpDisk,
+        Sky,
+    }
+
+    let mut out = ParsedGalfitOutput::default();
+    let mut cur = CompKind::None;
+    let mut cur_sersic = base.sersic;
+    let mut sersic_touched = false;
+    let mut cur_disk = base.exp_disk.unwrap_or(ExpDiskComponent {
+        x0: base.sersic.x0,
+        y0: base.sersic.y0,
+        m_tot: base.sersic.m_tot + 0.5,
+        r_s: base.sersic.r_e,
+        q: base.sersic.q,
+        pa_deg: base.sersic.pa_deg,
+    });
+    let mut disk_touched = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if out.version.is_none() && lower.contains("galfit") && lower.contains("version") {
+            if let Some(idx) = lower.find("version") {
+                if let Some(tok) = trimmed[idx + 7..].split_whitespace().next() {
+                    let clean: String = tok
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                        .take(24)
+                        .collect();
+                    if !clean.is_empty() {
+                        out.version = Some(clean);
+                    }
+                }
+            }
+        }
+        if lower.contains("chi^2/nu") || lower.contains("chi2/nu") {
+            if let Some(eq_idx) = trimmed.find('=') {
+                if let Some(tok) = trimmed[eq_idx + 1..].split_whitespace().next() {
+                    if let Ok(v) = tok.trim_end_matches(',').parse::<f64>() {
+                        if v.is_finite() && v >= 0.0 {
+                            out.chi2_red = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((key_raw, rest)) = trimmed.split_once(')') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let nums = parse_galfit_field_f64s(rest);
+
+        match key {
+            "0" => {
+                let kind_tok = rest
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                cur = match kind_tok.as_str() {
+                    "sersic" => CompKind::Sersic,
+                    "expdisk" => CompKind::ExpDisk,
+                    "sky" => CompKind::Sky,
+                    _ => CompKind::None,
+                };
+            }
+            "1" => match cur {
+                CompKind::Sersic if nums.len() >= 2 => {
+                    cur_sersic.x0 = (nums[0] - 1.0).max(0.0);
+                    cur_sersic.y0 = (nums[1] - 1.0).max(0.0);
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk if nums.len() >= 2 => {
+                    cur_disk.x0 = (nums[0] - 1.0).max(0.0);
+                    cur_disk.y0 = (nums[1] - 1.0).max(0.0);
+                    disk_touched = true;
+                }
+                CompKind::Sky if !nums.is_empty() => {
+                    out.sky_level = Some(nums[0]);
+                }
+                _ => {}
+            },
+            "3" if !nums.is_empty() => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.m_tot = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.m_tot = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            "4" if !nums.is_empty() && nums[0] > 0.0 => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.r_e = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.r_s = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            "5" if !nums.is_empty() && nums[0] > 0.0 && nums[0] <= 20.0 => {
+                if cur == CompKind::Sersic {
+                    cur_sersic.n = nums[0];
+                    sersic_touched = true;
+                }
+            }
+            "9" if !nums.is_empty() && nums[0] > 0.0 && nums[0] <= 1.0 => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.q = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.q = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            "10" if !nums.is_empty() => match cur {
+                CompKind::Sersic => {
+                    cur_sersic.pa_deg = nums[0];
+                    sersic_touched = true;
+                }
+                CompKind::ExpDisk => {
+                    cur_disk.pa_deg = nums[0];
+                    disk_touched = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if sersic_touched {
+        out.sersic = Some(cur_sersic);
+        out.parsed_components += 1;
+    }
+    if disk_touched {
+        out.exp_disk = Some(cur_disk);
+        out.parsed_components += 1;
+    }
+    if out.sky_level.is_some() {
+        out.parsed_components += 1;
+    }
+    out
+}
+
+/// Parse a 2D numeric cutout grid (`.csv`, `.tsv`, `.txt`, `.dat`, `.ecsv`) into `(width, height, pixels)`.
+fn load_numeric_grid_2d(path: &std::path::Path) -> Result<(usize, usize, Vec<f64>), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read supplied numeric image grid: {e}"))?;
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let vals: Option<Vec<f64>> = trimmed
+            .split(|c: char| c == ',' || c == '\t' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|tok| tok.parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect();
+        if let Some(row) = vals {
+            if !row.is_empty() {
+                rows.push(row);
+            }
+        }
+    }
+    let height = rows.len();
+    let width = rows.first().map(|r| r.len()).unwrap_or(0);
+    if width < 4 || height < 4 || width > 512 || height > 512 {
+        return Err(format!(
+            "Supplied numeric grid dimensions ({width}x{height}) are out of supported [4..512] bounds for compiled GALFIT"
+        ));
+    }
+    if rows.iter().any(|r| r.len() != width) {
+        return Err("Supplied numeric image grid has ragged row widths".to_string());
+    }
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in rows {
+        pixels.extend(row);
+    }
+    Ok((width, height, pixels))
+}
+
+/// Execute a locally installed compiled `galfit` C binary in an isolated temp workspace
+/// on a sanitized `galfit.feedme` + 2D FITS cutout + Gaussian PSF FITS, with bounded
+/// timeout and real `galfit.01` / `fit.log` output parsing.
+pub fn execute_local_galfit_binary(
+    bin_path: &std::path::Path,
+    resp: &mut GalfitToolkitResponse,
+    confined_fits_image: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<GalfitBinaryExecutionReport, String> {
+    let bin_label = crate::subprocess_probe::path_free_binary_label(bin_path, "galfit");
+    let tmp_dir = crate::subprocess_probe::IsolatedTempDir::create("halosight_galfit_run")
+        .map_err(|e| format!("Could not create isolated temp workspace for local GALFIT ({e})"))?;
+
+    let cutout_path = tmp_dir.path().join("halosight_cutout.fits");
+    if let Some(supplied) = confined_fits_image {
+        let lower = supplied
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower.ends_with(".fits") || lower.ends_with(".fit") {
+            std::fs::copy(supplied, &cutout_path)
+                .map_err(|e| format!("Failed to stage supplied FITS image for compiled GALFIT: {e}"))?;
+        } else {
+            let (w, h, pixels) = load_numeric_grid_2d(supplied)?;
+            resp.width = w;
+            resp.height = h;
+            resp.data_image = pixels;
+            write_minimal_2d_fits(&cutout_path, resp.width, resp.height, &resp.data_image)?;
+        }
+    } else {
+        write_minimal_2d_fits(&cutout_path, resp.width, resp.height, &resp.data_image)?;
+    }
+
+    // Build 2D Gaussian PSF FITS kernel
+    let psf_1d = build_gaussian_psf_1d(resp.psf_fwhm_px.max(0.5));
+    let psf_n = psf_1d.len();
+    let mut psf_2d = Vec::with_capacity(psf_n * psf_n);
+    for &ky in &psf_1d {
+        for &kx in &psf_1d {
+            psf_2d.push(kx * ky);
+        }
+    }
+    write_minimal_2d_fits(&tmp_dir.path().join("halosight_psf.fits"), psf_n, psf_n, &psf_2d)?;
+
+    // Generate sanitized feedme referencing fixed local filenames inside the isolated temp dir
+    let feedme = generate_galfit_feedme(
+        "halosight",
+        &resp.fitted_model,
+        resp.width,
+        resp.height,
+        resp.plate_scale_arcsec,
+    )
+    .replace('\0', "");
+    std::fs::write(tmp_dir.path().join("galfit.feedme"), &feedme)
+        .map_err(|e| format!("Could not write galfit.feedme in temp workspace ({e})"))?;
+
+    let mut cmd = std::process::Command::new(bin_path);
+    cmd.arg("galfit.feedme").current_dir(tmp_dir.path());
+
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        LOCAL_GALFIT_MAX_STDOUT_BYTES,
+        LOCAL_GALFIT_MAX_STDERR_BYTES,
+    )
+    .map_err(|err| match err {
+        crate::subprocess_probe::BoundedProbeError::Timeout => {
+            format!(
+                "Local compiled GALFIT binary ('{bin_label}') timed out after {} s.",
+                timeout.as_secs()
+            )
+        }
+        crate::subprocess_probe::BoundedProbeError::Spawn(e) => {
+            format!("Failed to spawn local compiled GALFIT binary ('{bin_label}'): {e}.")
+        }
+        crate::subprocess_probe::BoundedProbeError::Io(e) => {
+            format!("I/O error reading local compiled GALFIT binary ('{bin_label}') output: {e}.")
+        }
+    })?;
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        return Err(format!(
+            "Local compiled GALFIT binary ('{bin_label}') exited with status {code}."
+        ));
+    }
+
+    let mut combined = String::new();
+    for fname in ["galfit.01", "fit.log"] {
+        if let Ok(text) = std::fs::read_to_string(tmp_dir.path().join(fname)) {
+            combined.push_str(&text);
+            combined.push('\n');
+        }
+    }
+    combined.push_str(&String::from_utf8_lossy(&output.stdout));
+
+    let parsed = parse_galfit_output_text(&combined, &resp.fitted_model);
+    if parsed.parsed_components == 0 && parsed.chi2_red.is_none() {
+        return Err(format!(
+            "Local compiled GALFIT binary ('{bin_label}') exited 0 without parseable galfit.01 or fit.log outputs."
+        ));
+    }
+
+    if let Some(s) = parsed.sersic {
+        resp.fitted_model.sersic = s;
+    }
+    if let Some(d) = parsed.exp_disk {
+        resp.fitted_model.exp_disk = Some(d);
+    }
+    if let Some(sky) = parsed.sky_level {
+        resp.fitted_model.sky_level = sky;
+    }
+    if let Some(c2) = parsed.chi2_red {
+        resp.fit_stats.reduced_chi2 = c2;
+    }
+
+    // Re-render model & residual images from the fitted compiled-GALFIT parameters
+    resp.model_image = render_galfit_model(&resp.fitted_model, resp.width, resp.height);
+    resp.residual_image = resp
+        .data_image
+        .iter()
+        .zip(resp.model_image.iter())
+        .map(|(&d, &m)| d - m)
+        .collect();
+    resp.galfit_feedme = generate_galfit_feedme(
+        &resp.object_name,
+        &resp.fitted_model,
+        resp.width,
+        resp.height,
+        resp.plate_scale_arcsec,
+    );
+
+    Ok(GalfitBinaryExecutionReport {
+        binary_label: bin_label,
+        version: parsed.version,
+        parsed_chi2_red: parsed.chi2_red,
+        parsed_components: parsed.parsed_components,
     })
 }
 
@@ -3153,12 +3796,17 @@ mod tests {
         let bh = ((0.25 * r_p) * 0.5).round().clamp(1.0, 8.0) as isize;
         let mut s_num = 0.0;
         let mut s_den = 0.0;
+        let mut s_cnt = 0usize;
+        let mut s_bkg_sum = 0.0;
+        let mut s_bkg_cnt = 0usize;
         for y in 0..48 {
             let dy = y as f64 - diag.centroid_y;
             for x in 0..48 {
                 let dx = x as f64 - diag.centroid_x;
                 let dist = (dx * dx + dy * dy).sqrt();
-                if dist >= r_in && dist <= r_ap {
+                let in_ann = dist >= r_in && dist <= r_ap;
+                let in_bkg = dist > r_ap;
+                if in_ann || in_bkg {
                     let mut acc = 0.0;
                     let mut cnt = 0usize;
                     for ky in -bh..=bh {
@@ -3170,18 +3818,165 @@ mod tests {
                         }
                     }
                     let f = sub[y * 48 + x];
-                    s_num += (f - acc / cnt as f64).max(0.0);
-                    s_den += f.abs();
+                    let pos = (f - acc / cnt as f64).max(0.0);
+                    if in_ann {
+                        s_num += pos;
+                        s_den += f.abs();
+                        s_cnt += 1;
+                    } else {
+                        s_bkg_sum += pos;
+                        s_bkg_cnt += 1;
+                    }
                 }
             }
         }
-        let s_ref = (s_num / s_den).clamp(0.0, 2.0);
+        let s_bkg_per_pix = if s_bkg_cnt > 0 {
+            s_bkg_sum / (s_bkg_cnt as f64)
+        } else {
+            0.0
+        };
+        let s_ref = ((s_num - s_bkg_per_pix * (s_cnt as f64)) / s_den).clamp(0.0, 2.0);
         assert!(
             (diag.smoothness_s - s_ref).abs() < 1e-11,
             "SAT smoothness mismatch: got={}, ref={}",
             diag.smoothness_s,
             s_ref
         );
+    }
+
+    #[test]
+    fn morph_class_matches_lotz08_gini_m20_boundary() {
+        // Point (G=0.51, M20=-2.2, C=3.2) sits above G = 0.14 * (-2.2) + 0.80 = 0.492 in E/S0
+        assert_eq!(
+            classify_lotz08_morphology(3.2, 0.51, -2.2, false),
+            "Early-Type (E/S0)"
+        );
+        // Point (G=0.45, M20=-2.2, C=3.0) sits below 0.492 -> Disk / Spiral
+        assert_eq!(
+            classify_lotz08_morphology(3.0, 0.45, -2.2, false),
+            "Late-Type (Disk / Spiral)"
+        );
+        // Point with M20 > -1.67 is not E/S0 via Gini-M20 alone (even if G >= 0.14*M20+0.80)
+        assert_eq!(
+            classify_lotz08_morphology(3.0, 0.60, -1.5, false),
+            "Late-Type (Disk / Spiral)"
+        );
+        // High concentration C >= 3.5 -> Early-Type
+        assert_eq!(
+            classify_lotz08_morphology(3.6, 0.42, -1.5, false),
+            "Early-Type (E/S0)"
+        );
+        // Merger takes precedence
+        assert_eq!(
+            classify_lotz08_morphology(4.0, 0.65, -1.0, true),
+            "Merger / Disturbed"
+        );
+    }
+
+    #[test]
+    fn asymmetry_and_smoothness_subtract_sky_background_on_noisy_disk() {
+        // Build a symmetric exponential disk with substantial Gaussian-like sky noise
+        let w = 64usize;
+        let h = 64usize;
+        let spec = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 31.5,
+                y0: 31.5,
+                m_tot: 15.2,
+                r_e: 6.0,
+                n: 1.0,
+                q: 0.8,
+                pa_deg: 25.0,
+            },
+            exp_disk: None,
+            sky_level: 10.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let clean = render_galfit_model(&spec, w, h);
+        let peak = clean.iter().copied().fold(0.0_f64, f64::max) - spec.sky_level;
+        // Add deterministic zero-mean noise (sigma ~ peak / 25 -> SNR ~ 25)
+        let sigma = peak / 25.0;
+        let mut noisy = clean.clone();
+        let mut seed: u64 = 0x51a7_c0de_1234_5678;
+        for px in &mut noisy {
+            // Box-Muller via splitmix64
+            let mut next_u = || -> f64 {
+                seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+                let mut z = seed;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                z ^= z >> 31;
+                ((z >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+            };
+            let u1 = next_u().max(1e-12);
+            let u2 = next_u();
+            let g = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+            *px += sigma * g;
+        }
+        let diag = compute_statmorph_diagnostics(&noisy, w, h, Some(spec.sky_level));
+        assert!(
+            diag.asymmetry_a.is_finite() && diag.asymmetry_a >= 0.0 && diag.asymmetry_a < 0.25,
+            "sky-subtracted A on noisy symmetric disk should stay small, got {}",
+            diag.asymmetry_a
+        );
+        assert!(
+            diag.smoothness_s.is_finite() && diag.smoothness_s >= 0.0 && diag.smoothness_s < 0.25,
+            "sky-subtracted S on noisy smooth disk should stay small, got {}",
+            diag.smoothness_s
+        );
+    }
+
+    #[test]
+    fn detect_external_galfit_bridge_honors_python_override_and_executable_bits() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galfit-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Non-executable file must NOT be treated as executable
+        let non_exec = tmp.join("fake_python_noexec");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_executable_file(&non_exec));
+        }
+
+        // 2. Executable script returning exit 0 simulates a managed `sed` env with statmorph
+        let exec_ok = tmp.join("managed_py_ok");
+        std::fs::write(&exec_ok, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(is_executable_file(&exec_ok));
+            let st = detect_external_galfit_bridge_with_python(Some(exec_ok.to_str().unwrap()));
+            assert!(st.statmorph_available);
+            assert_eq!(st.engine_mode, "dual_engine");
+            // Path-free contract: must not leak directory path
+            assert_eq!(st.python_path.as_deref(), Some("managed_py_ok"));
+            assert!(!st.python_path.as_deref().unwrap().contains('/'));
+        }
+
+        // 3. Executable script returning exit 1 simulates Python without statmorph (and no stale cache!)
+        let exec_miss = tmp.join("managed_py_miss");
+        std::fs::write(&exec_miss, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec_miss, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let st = detect_external_galfit_bridge_with_python(Some(exec_miss.to_str().unwrap()));
+            assert!(!st.statmorph_available);
+            assert_eq!(st.python_path.as_deref(), Some("managed_py_miss"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -3239,6 +4034,72 @@ mod tests {
             "Circular galaxy at q=1.0 must have finite, bounded uncertainty.q, got {}",
             unc_circ.q
         );
+    }
+
+    #[test]
+    fn perf_b53_galfit_symmetric_psf_and_culled_radial_profile_parity() {
+        // 1. Symmetric PSF kernel matches direct -half..=half formula to <= 1e-14
+        let fwhm = 2.8;
+        let k_opt = build_gaussian_psf_1d(fwhm);
+        let sigma = fwhm / (2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt());
+        let half = (3.5 * sigma).ceil().clamp(1.0, 18.0) as isize;
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        let mut k_ref = Vec::with_capacity((2 * half + 1) as usize);
+        let mut sum = 0.0;
+        for dx in -half..=half {
+            let v = (-(dx as f64 * dx as f64) * inv_2s2).exp();
+            k_ref.push(v);
+            sum += v;
+        }
+        for v in &mut k_ref {
+            *v /= sum;
+        }
+        assert_eq!(k_opt.len(), k_ref.len());
+        for (a, b) in k_opt.iter().zip(k_ref.iter()) {
+            assert!((a - b).abs() <= 1e-14 * b.abs().max(1.0));
+        }
+
+        // 2. Squared-radius culled radial profile matches naive sqrt+sky-subtract loop to <= 1e-12
+        let width = 48usize;
+        let height = 48usize;
+        let x0 = 23.5;
+        let y0 = 24.0;
+        let sky = 12.5;
+        let mut data = vec![0.0_f64; width * height];
+        let mut model = vec![0.0_f64; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x as f64 - x0).powi(2) + (y as f64 - y0).powi(2)).sqrt();
+                data[y * width + x] = sky + 80.0 * (-r / 6.0).exp();
+                model[y * width + x] = sky + 78.0 * (-r / 6.1).exp();
+            }
+        }
+        let prof = compute_radial_profile(&data, &model, width, height, x0, y0, sky, 16);
+        assert!(!prof.is_empty());
+
+        let max_r = (width.min(height) as f64) * 0.48;
+        let dr = max_r / 16.0;
+        let mut ref_d = [0.0_f64; 16];
+        let mut ref_m = [0.0_f64; 16];
+        let mut ref_c = [0usize; 16];
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x as f64 - x0).powi(2) + (y as f64 - y0).powi(2)).sqrt();
+                let b = (r / dr).floor() as usize;
+                if b < 16 {
+                    ref_d[b] += data[y * width + x] - sky;
+                    ref_m[b] += model[y * width + x] - sky;
+                    ref_c[b] += 1;
+                }
+            }
+        }
+        for pt in &prof {
+            let b = ((pt.r_px / dr) - 0.5).round() as usize;
+            let exp_d = ref_d[b] / (ref_c[b] as f64);
+            let exp_m = ref_m[b] / (ref_c[b] as f64);
+            assert!((pt.data_flux - exp_d).abs() <= 1e-12 * exp_d.abs().max(1.0));
+            assert!((pt.model_flux - exp_m).abs() <= 1e-12 * exp_m.abs().max(1.0));
+        }
     }
 
     #[test]
@@ -3358,5 +4219,141 @@ mod tests {
             }
         }
         assert_eq!(p_idx, prof.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn galfit_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("GALFIT_EXE", v),
+                    None => std::env::remove_var("GALFIT_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("GALFIT_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galfit-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_bin = tmp.join("galfit_custom");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho 'GALFIT 3.0.5'\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("GALFIT_EXE", &fake_bin);
+        let status = detect_external_galfit_bridge_with_python(Some("/nonexistent/python"));
+        assert!(status.galfit_available);
+        assert_eq!(status.galfit_path.as_deref(), Some("galfit_custom"));
+        assert!(
+            !status.galfit_path.as_deref().unwrap_or("").contains('/'),
+            "galfit_path must be path-free"
+        );
+
+        let missing = tmp.join("missing_galfit");
+        std::env::set_var("GALFIT_EXE", &missing);
+        let status_missing = detect_external_galfit_bridge_with_python(Some("/nonexistent/python"));
+        if !has_executable_in_path("galfit") {
+            assert!(!status_missing.galfit_available);
+            assert!(status_missing.galfit_path.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_local_galfit_binary_writes_valid_fits_parses_galfit01_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock_dir =
+            crate::subprocess_probe::IsolatedTempDir::create("cgs_galfit_mock_bin").unwrap();
+        let ok_bin = mock_dir.path().join("galfit");
+        std::fs::write(
+            &ok_bin,
+            r#"#!/bin/sh
+set -e
+test "$1" = "galfit.feedme"
+test -f galfit.feedme
+test -f halosight_cutout.fits
+test -f halosight_psf.fits
+head -c 9 halosight_cutout.fits | grep -q "SIMPLE  ="
+echo "GALFIT Version 3.0.5"
+cat > galfit.01 <<'EOF'
+#  Input menu file: galfit.feedme
+#  Chi^2/nu = 1.073,  Chi^2 = 4390.1,  Ndof = 4091
+0) sersic
+1) 33.2500 32.7500 1 1
+3) 14.8500 1
+4) 9.4200 1
+5) 1.3800 1
+9) 0.6200 1
+10) 41.5000 1
+0) sky
+1) 2.1500 1
+EOF
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = GalfitToolkitRequest {
+            preset: Some("exp_disk_n1".to_string()),
+            image: None,
+            width: None,
+            height: None,
+            psf_fwhm_px: None,
+            mag_zeropoint: None,
+            plate_scale_arcsec: None,
+            snr: None,
+            seed: None,
+            include_exp_disk: None,
+            initial_sersic: None,
+            initial_exp_disk: None,
+            max_iter: None,
+            object_name: None,
+        };
+        let mut resp = run_galfit_toolkit(&req).unwrap();
+        let report = execute_local_galfit_binary(
+            &ok_bin,
+            &mut resp,
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("mock compiled galfit should succeed");
+        assert_eq!(report.binary_label, "galfit");
+        assert_eq!(report.version.as_deref(), Some("3.0.5"));
+        assert_eq!(report.parsed_components, 2);
+        assert!((resp.fit_stats.reduced_chi2 - 1.073).abs() < 1e-6);
+        // 1-indexed FITS (33.25, 32.75) -> 0-indexed (32.25, 31.75)
+        assert!((resp.fitted_model.sersic.x0 - 32.25).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.y0 - 31.75).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.m_tot - 14.85).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.r_e - 9.42).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.n - 1.38).abs() < 1e-6);
+        assert!((resp.fitted_model.sersic.q - 0.62).abs() < 1e-6);
+        assert!((resp.fitted_model.sky_level - 2.15).abs() < 1e-6);
+
+        // Verify timeout enforcement
+        let hang_bin = mock_dir.path().join("galfit_hang");
+        std::fs::write(&hang_bin, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resp_hang = run_galfit_toolkit(&req).unwrap();
+        let err = execute_local_galfit_binary(
+            &hang_bin,
+            &mut resp_hang,
+            None,
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("hung galfit must time out");
+        assert!(err.contains("timed out"));
     }
 }

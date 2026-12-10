@@ -1,9 +1,11 @@
 /**
  * Lightweight browser WebSocket client syncing `/ws/live` JSON-RPC 2.0 commands
- * between external Python / Jupyter / MCP controllers and the open Cosmic Gas Studio UI.
+ * between external Python / Jupyter / MCP controllers and the open HaloSight UI.
  */
 
-import { API_BASE, getDesktopAuthToken } from './client';
+import { API_BASE, getDesktopAuthToken, getDesktopBackendError, isTauriRuntime } from './client';
+import { CATALOG_OBJECTS } from '../data/catalog';
+import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { store } from '../state/store';
 import type { FieldId, ScaleId } from '../types';
 
@@ -26,6 +28,8 @@ export interface LiveCameraState {
 export interface LiveCapabilities {
   projection_bounds_supported: boolean;
   roi_bundle_supported: boolean;
+  live_projection_stream_supported?: boolean;
+  max_live_projection_resolution?: number;
   ions_supported: number;
   auth_enabled: boolean;
   protocol: string;
@@ -72,16 +76,32 @@ type StateUpdateListener = (change: string, state: LiveSessionState) => void;
 
 const VALID_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
 const scrubbedLiveTokens = new WeakMap<object, string>();
+const MAX_CONSECUTIVE_HANDSHAKE_FAILURES = 5;
+
+function clearStaleStoredLiveTokens(): void {
+  if (typeof window === 'undefined') return;
+  scrubbedLiveTokens.delete(window);
+  try {
+    window.localStorage?.removeItem?.('cgs_live_token');
+  } catch {
+    // ignore storage access errors in restricted frames
+  }
+}
 
 export function resolveLiveWsUrl(explicitToken?: string): string {
   if (typeof window === 'undefined') {
     return 'ws://127.0.0.1:8790/ws/live';
   }
+  if (!API_BASE && isTauriRuntime()) {
+    return '';
+  }
   const base = API_BASE
     ? API_BASE.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
     : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
 
-  let token = explicitToken?.trim() || '';
+  // The desktop server's /ws/live token is the per-launch token, so it must win over URL or
+  // localStorage values: a stale stored token would otherwise fail the upgrade with 401.
+  let token = explicitToken?.trim() || getDesktopAuthToken();
   if (!token) {
     try {
       const q = new URLSearchParams(window.location.search).get('live_token');
@@ -115,9 +135,6 @@ export function resolveLiveWsUrl(explicitToken?: string): string {
       // ignore
     }
   }
-  if (!token) {
-    token = getDesktopAuthToken();
-  }
 
   return token ? `${base}/ws/live?token=${encodeURIComponent(token)}` : `${base}/ws/live`;
 }
@@ -127,7 +144,12 @@ function postTo3DStage(payload: Record<string, unknown>): void {
   const iframe = document.querySelector<HTMLIFrameElement>('iframe.local3d-iframe');
   if (iframe?.contentWindow) {
     try {
-      iframe.contentWindow.postMessage(payload, '*');
+      const hostOrigin =
+        typeof window !== 'undefined' && window.location ? window.location.origin : '';
+      const iframeSrc = iframe.getAttribute?.('src') ?? iframe.src;
+      const targetOrigin = resolveViewportExpectedOrigin(hostOrigin, iframeSrc, API_BASE);
+      const safeOrigin = targetOrigin && targetOrigin !== 'null' ? targetOrigin : '/';
+      iframe.contentWindow.postMessage(payload, safeOrigin);
     } catch {
       // ignore cross-frame posting errors during teardown
     }
@@ -141,7 +163,10 @@ export class LiveRpcClient {
   private reconnectTimer: number | null = null;
   private stopped = true;
   private token?: string;
+  private isReconnectAttempt = false;
+  private consecutiveHandshakeFailures = 0;
   private lastState: LiveSessionState | null = null;
+  private applyingRemoteStateDepth = 0;
   private listeners = new Set<StateUpdateListener>();
   private pending = new Map<
     number,
@@ -154,8 +179,18 @@ export class LiveRpcClient {
 
   connect(token?: string): void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
-    if (token !== undefined) this.token = token;
+    if (isTauriRuntime() && (getDesktopBackendError() || !API_BASE)) {
+      this.stopped = true;
+      return;
+    }
+    if (token !== undefined) {
+      const trimmed = token.trim();
+      this.token = trimmed || undefined;
+    }
     this.stopped = false;
+    this.isReconnectAttempt = false;
+    this.consecutiveHandshakeFailures = 0;
+    this.reconnectDelayMs = 1500;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -181,6 +216,10 @@ export class LiveRpcClient {
 
   isConnected(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  isApplyingRemoteState(): boolean {
+    return this.applyingRemoteStateDepth > 0;
   }
 
   getLastState(): LiveSessionState | null {
@@ -296,17 +335,35 @@ export class LiveRpcClient {
   }
 
   private openSocket(): void {
-    const url = resolveLiveWsUrl(this.token);
+    const desktopTok = getDesktopAuthToken();
+    // On reconnect, prefer the current rotated desktop launch token over a previously pinned token.
+    const effectiveToken = this.isReconnectAttempt && desktopTok ? desktopTok : this.token;
+    const url = resolveLiveWsUrl(effectiveToken);
+    if (!url) {
+      this.stopped = true;
+      return;
+    }
     let sock: WebSocket;
     try {
       sock = new WebSocket(url);
     } catch {
+      this.consecutiveHandshakeFailures += 1;
+      clearStaleStoredLiveTokens();
+      this.token = undefined;
+      if (this.consecutiveHandshakeFailures >= MAX_CONSECUTIVE_HANDSHAKE_FAILURES) {
+        this.stopped = true;
+        this.dispatchAuthFailed();
+        return;
+      }
       this.scheduleReconnect();
       return;
     }
     this.ws = sock;
+    let opened = false;
 
     sock.addEventListener('open', () => {
+      opened = true;
+      this.consecutiveHandshakeFailures = 0;
       this.reconnectDelayMs = 1500;
       const cur = store.get();
       this.pushUiState({
@@ -327,14 +384,36 @@ export class LiveRpcClient {
         this.ws = null;
       }
       this.rejectAllPending(new Error('LiveRpcClient socket closed'));
-      if (!this.stopped) {
-        this.scheduleReconnect();
+      if (this.stopped) return;
+      if (!opened) {
+        // Handshake failed before open (e.g. HTTP 401 after token rotation).
+        this.consecutiveHandshakeFailures += 1;
+        clearStaleStoredLiveTokens();
+        if (getDesktopAuthToken() || this.consecutiveHandshakeFailures >= 1) {
+          this.token = undefined;
+        }
+        if (this.consecutiveHandshakeFailures >= MAX_CONSECUTIVE_HANDSHAKE_FAILURES) {
+          this.stopped = true;
+          this.dispatchAuthFailed();
+          return;
+        }
       }
+      this.scheduleReconnect();
     });
 
     sock.addEventListener('error', () => {
       // Close event handles reconnect cleanly without noisy console errors
     });
+  }
+
+  private dispatchAuthFailed(): void {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('cgs:live-auth-failed', {
+          detail: { attempts: this.consecutiveHandshakeFailures },
+        }),
+      );
+    }
   }
 
   private scheduleReconnect(): void {
@@ -343,7 +422,10 @@ export class LiveRpcClient {
     this.reconnectDelayMs = Math.min(15000, Math.round(this.reconnectDelayMs * 1.6));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.stopped) this.openSocket();
+      if (!this.stopped) {
+        this.isReconnectAttempt = true;
+        this.openSocket();
+      }
     }, delay);
   }
 
@@ -407,7 +489,12 @@ export class LiveRpcClient {
       const change = typeof params.change === 'string' ? params.change : 'unknown';
       const nextState = params.state as LiveSessionState;
       this.lastState = nextState;
-      this.applyStateToStudio(change, nextState);
+      this.applyingRemoteStateDepth += 1;
+      try {
+        this.applyStateToStudio(change, nextState);
+      } finally {
+        this.applyingRemoteStateDepth -= 1;
+      }
       for (const listener of this.listeners) {
         try {
           listener(change, nextState);
@@ -490,8 +577,59 @@ export class LiveRpcClient {
           store.patch({ activeScale: upperScale });
         }
       }
+      const targetObjectId =
+        (typeof state.object_id === 'string' && state.object_id.trim()) ||
+        (typeof state.halo === 'string' && state.halo.trim()) ||
+        '';
+      if (targetObjectId && store.get().activeObject.id !== targetObjectId) {
+        const allObjects = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+        const matched = allObjects.find((obj) => obj.id === targetObjectId);
+        if (matched) {
+          store.selectObject(matched);
+        }
+      }
       if (typeof state.field === 'string' && state.field && store.get().activeField !== state.field) {
         store.patch({ activeField: state.field as FieldId });
+      }
+      if (state.projection === 'ortho' || state.projection === 'perspective') {
+        const projMode = state.projection === 'ortho' ? 'ortho' : 'persp';
+        const fov = state.camera?.fov;
+        postTo3DStage({ type: 'cgs:set-projection', mode: projMode, fov });
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('cgs:set-projection', {
+              detail: { mode: projMode, fov },
+            }),
+          );
+        }
+      }
+      if (
+        state.depth_bounds &&
+        typeof state.depth_bounds === 'object' &&
+        Number.isFinite(state.depth_bounds.start_dist) &&
+        Number.isFinite(state.depth_bounds.dist_max)
+      ) {
+        const near = state.depth_bounds.start_dist;
+        const far = state.depth_bounds.dist_max;
+        postTo3DStage({
+          type: 'cgs:set-depth-bounds',
+          startFrac: near,
+          endFrac: far,
+          near,
+          far,
+        });
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('cgs:set-depth-bounds', {
+              detail: { startFrac: near, endFrac: far, near, far },
+            }),
+          );
+          window.dispatchEvent(
+            new CustomEvent('cgs:live-depth-bounds', {
+              detail: { start_dist: near, dist_max: far, sequence: state.sequence },
+            }),
+          );
+        }
       }
     }
   }
@@ -504,8 +642,12 @@ export const liveRpcClient = new LiveRpcClient();
  * Returns a teardown callback.
  */
 export function initLiveRpcSync(token?: string): () => void {
+  if (isTauriRuntime() && (getDesktopBackendError() || !API_BASE)) {
+    return () => {};
+  }
   liveRpcClient.connect(token);
   const unsub = store.subscribe((state, changed) => {
+    if (liveRpcClient.isApplyingRemoteState()) return;
     if (changed.has('activeScale') || changed.has('activeObject') || changed.has('activeField')) {
       liveRpcClient.pushUiState({
         scale: state.activeScale,

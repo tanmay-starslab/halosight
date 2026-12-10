@@ -1,14 +1,25 @@
+import '../styles/palette-card-shell.css';
 import '../styles/help-modal.css';
-import { API_BASE, checkForUpdates } from '../api/client';
+import {
+  API_BASE,
+  checkForUpdates,
+  type DesktopUpdateProgress,
+  desktopUpdateCheckDetailed,
+  desktopUpdateInstall,
+  isTauriRuntime,
+  pickInstallerAsset,
+} from '../api/client';
 import { APP_VERSION } from '../data/catalog';
-import { getBrandLogoOption, settingsStore } from '../state/settings';
+import { getBrandLogoOption, getBrandLogoSrcSet, settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { HelpTabId, UpdateCheckResult } from '../types';
+import type { HelpTabId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { SHORTCUT_GROUPS, shortcutExplorerNote, shortcutScope } from './ShortcutsModal';
 const BIBTEX_ALL = `@article{Nelson2019TNG,
   author  = {{Nelson}, D. and {Springel}, V. and {Pillepich}, A. and {Rodriguez-Gomez}, V. and {Torrey}, P. and {Genel}, S. and {Vogelsberger}, M. and {Pakmor}, R. and {Marinacci}, F. and {Weinberger}, R. and {Kelley}, L. and {Lovell}, M. and {Diemer}, B. and {Hernquist}, L.},
   title   = "{The IllustrisTNG simulations: public data release}",
@@ -224,8 +235,45 @@ function extractScaleBreakdown(
   return entries;
 }
 
+export function renderHelpShortcutsHtml(): string {
+  const groupsHtml = SHORTCUT_GROUPS.map((group) => {
+    const rowsHtml = group.items
+      .map((item) => {
+        const keysHtml = item.keys
+          .map((k) => `<kbd>${escapeHtml(formatShortcutLabel(k))}</kbd>`)
+          .join(' / ');
+        const notes = [shortcutScope(group, item), shortcutExplorerNote(group, item)].filter(Boolean);
+        const notesHtml = notes.length
+          ? notes.map((n) => `<span class="help-shortcut-tag">${escapeHtml(n)}</span>`).join(' ')
+          : '<span class="help-shortcut-tag is-global">All tabs</span>';
+        return `<tr><td>${keysHtml}</td><td>${escapeHtml(item.description)}</td><td>${notesHtml}</td></tr>`;
+      })
+      .join('');
+    return `
+      <section class="help-shortcut-group" data-help-shortcuts-group="${group.id}">
+        <h4 class="help-shortcut-group-title">${escapeHtml(group.title)}${
+          group.scope ? ` <span class="shortcuts-scope">${escapeHtml(group.scope)}</span>` : ''
+        }</h4>
+        <table class="help-table">
+          <thead><tr><th>Key</th><th>Action</th><th>Scope / Mode</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </section>
+    `;
+  }).join('');
+
+  return `
+    <h3>Keyboard Shortcuts &amp; Shareable Deep-Link URLs</h3>
+    <p class="help-shortcuts-note">
+      Mirrors the <kbd>?</kbd> reference. Shortcuts marked <strong>Research mode only</strong> are blocked while Explorer mode is active.
+    </p>
+    ${groupsHtml}
+  `;
+}
+
 export class HelpModal {
   private _focusTrap: ModalFocusTrap | null = null;
+  private _updateFocusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   readonly updateEl: HTMLElement;
@@ -238,6 +286,9 @@ export class HelpModal {
   private cacheClearBtn!: HTMLButtonElement;
 
   private statsReqId = 0;
+  private updateReqId = 0;
+  private installInFlight = false;
+  private disposed = false;
   private lastStats: CacheStatsPayload | null = null;
   private clearState: 'idle' | 'confirm' | 'clearing' = 'idle';
   private clearConfirmTimer: number | null = null;
@@ -256,11 +307,20 @@ export class HelpModal {
     this.renderUpdate();
 
     this._unsubStore = store.subscribe((state, changed) => {
+      if (changed.has('helpModalOpen') && !state.helpModalOpen) {
+        this._focusTrap?.deactivate({ restoreFocus: !state.updateModalOpen });
+      }
+      if (changed.has('updateModalOpen') && !state.updateModalOpen) {
+        this._updateFocusTrap?.deactivate({ restoreFocus: !state.helpModalOpen });
+      }
       if (changed.has('helpModalOpen') || changed.has('helpTab')) {
         this.el.classList.toggle('open', state.helpModalOpen);
         this.el.setAttribute('aria-hidden', String(!state.helpModalOpen));
         if (state.helpModalOpen) {
           this.renderActiveTab(state.helpTab);
+          (this._focusTrap ??= new ModalFocusTrap(this.el, {
+            onEscape: () => this.close(),
+          })).activate();
           if (changed.has('helpModalOpen') && !this.openingFromMethod) {
             this.resetClearConfirm();
             void this.refreshCacheStats();
@@ -273,7 +333,12 @@ export class HelpModal {
         this.updateEl.classList.toggle('open', state.updateModalOpen);
         this.updateEl.setAttribute('aria-hidden', String(!state.updateModalOpen));
         if (state.updateModalOpen) {
+          (this._updateFocusTrap ??= new ModalFocusTrap(this.updateEl, {
+            onEscape: () => this.closeUpdate(),
+          })).activate();
           void this.runUpdateCheck();
+        } else if (!this.installInFlight) {
+          this.updateReqId += 1;
         }
       }
     });
@@ -283,32 +348,48 @@ export class HelpModal {
       this.el.classList.add('open');
       this.el.setAttribute('aria-hidden', 'false');
       this.renderActiveTab(initial.helpTab);
+      (this._focusTrap ??= new ModalFocusTrap(this.el, {
+        onEscape: () => this.close(),
+      })).activate();
       this.resetClearConfirm();
       void this.refreshCacheStats();
     }
     if (initial.updateModalOpen) {
       this.updateEl.classList.add('open');
       this.updateEl.setAttribute('aria-hidden', 'false');
+      (this._updateFocusTrap ??= new ModalFocusTrap(this.updateEl, {
+        onEscape: () => this.closeUpdate(),
+      })).activate();
       void this.runUpdateCheck();
     }
   }
 
   open(tab?: HelpTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openingFromMethod = true;
     try {
       store.openHelp(tab ?? store.get().helpTab);
     } finally {
       this.openingFromMethod = false;
     }
+    if (store.get().helpModalOpen) {
+      this.el.setAttribute('aria-hidden', 'false');
+      (this._focusTrap ??= new ModalFocusTrap(this.el, {
+        onEscape: () => this.close(),
+      })).activate();
+    }
     this.resetClearConfirm();
     void this.refreshCacheStats();
   }
 
-  close(): void {
-    this._focusTrap?.deactivate();
+  close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.resetClearConfirm();
     store.patch({ helpModalOpen: false });
+  }
+
+  private closeUpdate(): void {
+    this._updateFocusTrap?.deactivate();
+    store.patch({ updateModalOpen: false });
   }
 
   private renderHelp(): void {
@@ -317,14 +398,14 @@ export class HelpModal {
       <div class="help-card" role="dialog" aria-modal="true" aria-labelledby="cgs-help-title" tabindex="-1">
         <div class="help-header">
           <div class="help-brand">
-            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
+            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" srcset="${getBrandLogoSrcSet(logoOpt)}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
             <div>
               <div id="cgs-help-title" class="help-title">HaloSight <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
               <div class="help-subtitle">Multi-Scale Astrophysical Gas Visualizer &amp; Synthetic Voigt Spectrograph</div>
             </div>
           </div>
           <div class="help-header-actions">
-            <button type="button" class="mini-pill-btn" data-action="copy-share-link" title="Copy shareable workspace deep-link URL (L)">Copy Link</button>
+            <button type="button" class="mini-pill-btn" data-action="copy-share-link" data-tooltip="Copy shareable workspace deep-link URL (L)">Copy Link</button>
             <button type="button" class="icon-btn" data-action="close-help" aria-label="Close documentation">${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -348,7 +429,7 @@ export class HelpModal {
               type="button"
               class="mini-pill-btn help-cache-clear-btn"
               data-cache-clear
-              title="Clear cached simulation and spectrum assets from local SSD"
+              data-tooltip="Clear cached simulation and spectrum assets from local SSD"
             >Clear SSD Cache</button>
           </div>
         </section>
@@ -418,12 +499,12 @@ export class HelpModal {
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
         uisfx.play('popover-close');
-        store.patch({ helpModalOpen: false });
+        this.close();
       }
     });
     this.el.querySelector('[data-action="close-help"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ helpModalOpen: false });
+      this.close();
     });
   }
 
@@ -479,7 +560,8 @@ export class HelpModal {
 
       this.cacheSummaryEl.classList.remove('is-muted');
       this.cacheSummaryEl.innerHTML = `<span>${stats.cache_files} cached assets</span><span class="sep-rule" aria-hidden="true"></span><span>${formatCacheMb(stats.cache_mb)} MB on SSD</span><span class="sep-rule" aria-hidden="true"></span><span>cgs-core v${escapeHtml(stats.core_version)}</span>`;
-      this.cacheSummaryEl.title = stats.cache_dir ?? '';
+      if (stats.cache_dir) this.cacheSummaryEl.dataset.tooltip = stats.cache_dir;
+      else delete this.cacheSummaryEl.dataset.tooltip;
 
       const breakdown = extractScaleBreakdown(stats.scales);
       if (breakdown.length > 0) {
@@ -503,7 +585,7 @@ export class HelpModal {
       this.cacheScalesEl.hidden = true;
       this.cacheSummaryEl.classList.add('is-muted');
       this.cacheSummaryEl.innerHTML = `<span>Local engine offline</span><span class="sep-rule" aria-hidden="true"></span><span>SSD cache stats unavailable</span><span class="sep-rule" aria-hidden="true"></span><span>cgs-core v${escapeHtml(APP_VERSION)}</span>`;
-      this.cacheSummaryEl.title = '';
+      delete this.cacheSummaryEl.dataset.tooltip;
       return null;
     } finally {
       window.clearTimeout(timer);
@@ -680,9 +762,9 @@ export class HelpModal {
       case 'quickstart':
         return `
           <h3>Quick Start</h3>
-          <p><strong>HaloSight</strong> is a desktop &amp; browser astrophysical workstation spanning 10 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
+          <p><strong>HaloSight</strong> is a desktop &amp; browser astrophysical workstation spanning 12 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
           <ul>
-            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>[</kbd>) or press <kbd>⌘K</kbd> to fuzzy-search all <strong>901 catalog objects</strong> immediately. Pin favorite halos with the star icon (<code>★</code>) and filter them via the <strong>Saved</strong> pill.</li>
+            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>\\</kbd>) or press <kbd>${formatShortcutLabel('Mod+K')}</kbd> to fuzzy-search all <strong>901 catalog objects</strong> immediately. Pin favorite halos with the star icon (<code>★</code>) and filter them via the <strong>Saved</strong> pill.</li>
             <li><strong>Explore in 3D:</strong> Left-drag to orbit, Right-drag or Shift+Left-drag to pan, Scroll/pinch to zoom, Click inside the cube to re-aim the 3D sightline beam, Double-click to zoom into a sub-volume at higher LOD.</li>
             <li><strong>Control Everything from the Bottom Dock:</strong> Switch render modes, 15 physical fields, 12 CLOUDY c17.03 emission lines, 3D layers (Gas, Stars, Dust, R₂₀₀c shell), transfer functions, camera views, auto-orbit (<kbd>O</kbd>), and re-center (<kbd>R</kbd>).</li>
             <li><strong>Synthesize 16-Ion Spectra &amp; Voigt Zoom:</strong> Press <kbd>Space</kbd> to cast a sightline, step hosted sightlines with <kbd>←</kbd>/<kbd>→</kbd>, or click any ion panel to open the full-resolution <strong>Ion Zoom / Voigt Refit</strong> modal.</li>
@@ -759,7 +841,7 @@ export class HelpModal {
       case 'hdf5':
         return `
           <h3>Local HDF5 Directory Browser &amp; Snapshot Loading</h3>
-          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Local HDF5 Snapshot…</strong>, the left-rail <strong>HDF5</strong> button, or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
+          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Simulation / Snapshot…</strong> (<kbd>${formatShortcutLabel('Mod+O')}</kbd>) or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
           <ul>
             <li><strong>Built-In HDF5 Directory Browser:</strong> Navigate your local workstation or cluster directories directly inside the modal via the Rust server (<code>GET /api/fs/list</code>), jump with quick folder shortcut pills (<code>Home</code>, <code>Scratch</code>, parent <code>↑</code>), inspect file sizes, and click any highlighted <code>.hdf5</code> / <code>.h5</code> snapshot to open it immediately.</li>
             <li><strong>Supported Formats:</strong> <strong>IllustrisTNG / Arepo</strong>, <strong>FIRE-2 / GIZMO</strong>, <strong>EAGLE / GADGET</strong>, <strong>SIMBA</strong>, <strong>Auriga</strong>, <strong>Enzo / FOGGIE</strong>, and <strong>Athena++</strong>.</li>
@@ -768,25 +850,7 @@ export class HelpModal {
         `;
       case 'shortcuts':
         return `
-          <h3>Keyboard Shortcuts &amp; Shareable Deep-Link URLs</h3>
-          <table class="help-table">
-            <thead><tr><th>Key</th><th>Action</th></tr></thead>
-            <tbody>
-              <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (fuzzy search objects, fields, lines)</td></tr>
-              <tr><td><kbd>\</kbd> / <kbd>⌘B</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
-              <tr><td><kbd>Alt+1</kbd> / <kbd>Alt+2</kbd> / <kbd>Alt+3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
-              <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>0</kbd></td><td>3D Camera Presets: Face-on / Edge-on / Isometric / Reset</td></tr>
-              <tr><td><kbd>[</kbd> / <kbd>]</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber</td></tr>
-              <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
-              <tr><td><kbd>L</kbd></td><td>Copy shareable deep-link URL for active scale, object, layout, and theme</td></tr>
-              <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>
-              <tr><td><kbd>H</kbd></td><td>Toggle Hands-Free Webcam Head &amp; Hand Tracking</td></tr>
-              <tr><td><kbd>R</kbd></td><td>Re-center 3D Camera &amp; reset zoom</td></tr>
-              <tr><td><kbd>T</kbd></td><td>Toggle dark/light theme</td></tr>
-              <tr><td><kbd>Tab</kbd> / <kbd>⇧Tab</kbd></td><td>Keyboard navigation with focus rings (focus trapped inside open modals)</td></tr>
-              <tr><td><kbd>Esc</kbd></td><td>Close open modal, menu, or popover and restore focus to trigger</td></tr>
-            </tbody>
-          </table>
+          ${renderHelpShortcutsHtml()}
           <div class="help-deeplink-box">
             <div class="help-deeplink-row">
               <strong>Shareable Deep-Link URL &amp; State Persistence</strong>
@@ -827,7 +891,7 @@ export class HelpModal {
       <div class="palette-card" style="width:min(460px, calc(100vw - 32px));padding:18px;gap:14px;" role="dialog" aria-modal="true" aria-label="Check for Updates" aria-labelledby="cgs-update-title" tabindex="-1">
         <div style="display:flex;align-items:center;justify-content:space-between;">
           <div style="display:flex;align-items:center;gap:9px;">
-            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
+            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" srcset="${getBrandLogoSrcSet(logoOpt)}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
             <div>
               <div id="cgs-update-title" style="font-size:14px;font-weight:600;color:var(--text-primary);">Software Update</div>
               <div class="mono" style="font-size:11px;color:var(--text-muted);">HaloSight v${APP_VERSION}</div>
@@ -845,32 +909,68 @@ export class HelpModal {
     this.updateEl.addEventListener('click', (e) => {
       if (e.target === this.updateEl) {
         uisfx.play('popover-close');
-        store.patch({ updateModalOpen: false });
+        this.closeUpdate();
       }
     });
     this.updateEl.querySelector('[data-action="close-update"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ updateModalOpen: false });
+      this.closeUpdate();
     });
   }
 
   private async runUpdateCheck(): Promise<void> {
+    if (this.disposed || this.installInFlight) return;
+    const reqId = ++this.updateReqId;
     this.updateBodyEl.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking release status…</div>`;
-    const res: UpdateCheckResult = await checkForUpdates();
+    const [res, deskOutcome] = await Promise.all([checkForUpdates(), desktopUpdateCheckDetailed()]);
+    if (
+      this.disposed ||
+      reqId !== this.updateReqId ||
+      !store.get().updateModalOpen ||
+      this.installInFlight
+    ) {
+      return;
+    }
+
+    const desk = deskOutcome.status;
+    const deskError = deskOutcome.error;
+
+    // Signed in-app install only when the shell has an updater key and its manifest offers a newer build.
+    const canInstall = Boolean(desk?.enabled && desk.available);
+    if (canInstall && desk?.version) {
+      res.latest_version = desk.version;
+      res.update_available = true;
+    }
+    if (!res.notes.trim() && desk?.notes?.trim()) {
+      res.notes = desk.notes.trim();
+    }
+
+    const hasDeskError = Boolean(deskError);
+    const signedUpToDate = Boolean(desk?.enabled && !desk.available && !hasDeskError);
+    const checkUnverified =
+      !res.update_available &&
+      !signedUpToDate &&
+      (hasDeskError || res.status === 'offline' || res.status === 'releases_page');
+
     const statusLine = res.update_available
       ? `Update available: v${res.latest_version} (current: v${res.current_version})`
-      : res.status === 'offline'
-        ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
-        : `You are up to date on v${res.current_version}`;
+      : hasDeskError
+        ? `Could not verify signed update on v${res.current_version} — visit Releases to check manually`
+        : res.status === 'offline' && !signedUpToDate
+          ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
+          : checkUnverified
+            ? `Could not check GitHub Releases from v${res.current_version} — visit Releases to check manually`
+            : `You are up to date on v${res.current_version}`;
 
     const badgeClass = res.update_available
       ? 'update-dot update-dot-available'
-      : res.status === 'offline'
+      : checkUnverified
         ? 'update-dot update-dot-offline'
         : 'update-dot update-dot-ok';
 
-    const bestAsset = res.assets?.[0];
-    const primaryHref = bestAsset?.browser_download_url || res.release_url;
+    // The server reports its own OS, which is the user's machine only inside the desktop app.
+    const bestAsset = isTauriRuntime() ? pickInstallerAsset(res.assets, res.platform, res.arch) : undefined;
+    const primaryHref = bestAsset?.url || res.release_url;
     const primaryLabel = res.update_available
       ? bestAsset
         ? `Download ${bestAsset.name}`
@@ -896,28 +996,102 @@ export class HelpModal {
         <button class="mini-pill-btn" style="height:30px;padding:0 11px;" data-action="recheck-update">Re-check</button>
         <div style="display:flex;gap:8px;">
           <button class="mini-pill-btn" style="height:30px;padding:0 12px;" data-action="dismiss-update">Close</button>
-          <a class="primary-btn" style="height:30px;padding:0 14px;text-decoration:none;" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>
+          ${
+            canInstall
+              ? `<button class="primary-btn" style="height:30px;padding:0 14px;" data-action="install-update">Install and restart</button>`
+              : `<a class="primary-btn" style="height:30px;padding:0 14px;text-decoration:none;" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`
+          }
         </div>
       </div>
+      <div data-slot="update-error" class="mono" role="alert" style="font-size:11.5px;color:var(--text-secondary);margin-top:8px;" hidden></div>
     `;
 
-    this.updateBodyEl.querySelector('[data-action="recheck-update"]')?.addEventListener('click', () => {
+    const initialErrorText = deskError ? `Signed in-app update check failed: ${deskError}` : '';
+    const errEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+    if (errEl && initialErrorText) {
+      errEl.hidden = false;
+      errEl.textContent = initialErrorText;
+    }
+
+    const installBtn = this.updateBodyEl.querySelector<HTMLButtonElement>('[data-action="install-update"]');
+    const recheckBtn = this.updateBodyEl.querySelector<HTMLButtonElement>('[data-action="recheck-update"]');
+    installBtn?.addEventListener('click', () => {
+      if (this.disposed || this.installInFlight || reqId !== this.updateReqId) return;
+      uisfx.play('click');
+      this.installInFlight = true;
+      installBtn.disabled = true;
+      installBtn.textContent = 'Installing…';
+      if (recheckBtn) recheckBtn.disabled = true;
+      const preErrEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+      if (preErrEl) {
+        preErrEl.hidden = !initialErrorText;
+        preErrEl.textContent = initialErrorText;
+      }
+      void desktopUpdateInstall(desk?.version ?? undefined, (progress: DesktopUpdateProgress) => {
+        if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+        if (progress.stage === 'restarting') {
+          installBtn.textContent = 'Restarting…';
+        } else if (progress.stage === 'installing') {
+          installBtn.textContent = 'Installing…';
+        } else if (progress.total_bytes && progress.total_bytes > 0) {
+          const pct = Math.min(100, Math.round((progress.downloaded_bytes / progress.total_bytes) * 100));
+          installBtn.textContent = `Downloading… ${pct}%`;
+        } else if (progress.downloaded_bytes > 0) {
+          const mb = progress.downloaded_bytes / (1024 * 1024);
+          installBtn.textContent =
+            mb >= 0.1
+              ? `Downloading… ${mb.toFixed(1)} MB`
+              : `Downloading… ${Math.max(1, Math.round(progress.downloaded_bytes / 1024))} KB`;
+        } else {
+          installBtn.textContent = 'Downloading…';
+        }
+      })
+        .then(() => {
+          this.installInFlight = false;
+          if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+          installBtn.disabled = false;
+          installBtn.textContent = 'Install and restart';
+          if (recheckBtn && recheckBtn.isConnected) recheckBtn.disabled = false;
+        })
+        .catch((err: unknown) => {
+          this.installInFlight = false;
+          if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+          installBtn.disabled = false;
+          installBtn.textContent = 'Install and restart';
+          if (recheckBtn && recheckBtn.isConnected) recheckBtn.disabled = false;
+          const activeErrEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+          if (!activeErrEl) return;
+          activeErrEl.hidden = false;
+          activeErrEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a style="color:var(--accent-text);" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
+        });
+    });
+
+    recheckBtn?.addEventListener('click', () => {
+      if (this.disposed || this.installInFlight) return;
       uisfx.play('click');
       void this.runUpdateCheck();
     });
 
     this.updateBodyEl.querySelector('[data-action="dismiss-update"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ updateModalOpen: false });
+      this.closeUpdate();
     });
   }
 
   destroy(): void {
-    this.close();
+    this.disposed = true;
+    this.installInFlight = false;
+    this.updateReqId += 1;
+    this.statsReqId += 1;
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this._updateFocusTrap?.destroy();
+    this._updateFocusTrap = null;
+    this.resetClearConfirm();
     this._unsubStore?.();
     this._unsubStore = null;
+    store.patch({ helpModalOpen: false, updateModalOpen: false });
     this.el.remove();
+    this.updateEl.remove();
   }
 }

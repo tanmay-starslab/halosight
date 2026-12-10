@@ -11,8 +11,15 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export type SkirtTabId = 'maps' | 'sed' | 'export';
 export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
 
@@ -242,7 +249,9 @@ function ensureSkirtStyles(): void {
       background: var(--bg-input, rgba(255,255,255,0.05));
       color: inherit;
       padding: 6px 8px;
+      min-height: 24px;
     }
+    .skirt-btn { min-width: 24px; }
     [data-theme="light"] .skirt-select,
     [data-theme="light"] .skirt-btn {
       background: #ffffff;
@@ -252,6 +261,21 @@ function ensureSkirtStyles(): void {
     .skirt-btn { cursor: pointer; font-weight: 550; }
     .skirt-btn:hover { border-color: #38bdf8; }
     [data-theme="light"] .skirt-btn:hover { border-color: #0369a1; }
+    .skirt-btn:focus-visible,
+    .skirt-select:focus-visible,
+    .skirt-tab:focus-visible,
+    .skirt-sidebar input[type="range"]:focus-visible,
+    .skirt-code-pre:focus-visible {
+      outline: 2px solid #38bdf8;
+      outline-offset: 2px;
+    }
+    [data-theme="light"] .skirt-btn:focus-visible,
+    [data-theme="light"] .skirt-select:focus-visible,
+    [data-theme="light"] .skirt-tab:focus-visible,
+    [data-theme="light"] .skirt-sidebar input[type="range"]:focus-visible,
+    [data-theme="light"] .skirt-code-pre:focus-visible {
+      outline-color: #0369a1;
+    }
     .skirt-btn-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
     .skirt-main {
       display: flex;
@@ -285,6 +309,7 @@ function ensureSkirtStyles(): void {
     .skirt-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border-subtle, rgba(255,255,255,0.12)); padding-bottom: 8px; }
     .skirt-tab {
       padding: 6px 12px;
+      min-height: 24px;
       border-radius: 6px;
       border: 1px solid transparent;
       background: transparent;
@@ -369,6 +394,13 @@ function ensureSkirtStyles(): void {
       color: #0f172a;
       border-color: rgba(15, 23, 42, 0.16);
     }
+    @media (prefers-reduced-motion: reduce) {
+      .skirt-btn,
+      .skirt-tab {
+        transition: none;
+        animation: none;
+      }
+    }
   `;
   document.head.appendChild(style);
 }
@@ -410,41 +442,34 @@ export class SkirtToolkitModal {
   private numPhotons = 1_000_000;
 
   private data: SkirtToolkitResponse | null = null;
+  private upstreamExecuted = false;
+  private upstreamVersion: string | null = null;
+  private upstreamRunNote: string | null = null;
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
   private fetchTimer: number | null = null;
   private unsubscribeStore: (() => void) | null = null;
-  private onKeyDownBound: (ev: KeyboardEvent) => void;
 
   private kpiStripEl!: HTMLElement;
   private hoverReadoutEl!: HTMLElement;
   private statusEl!: HTMLElement;
+  private provenancePillEl!: HTMLElement;
   private engineStatusEl!: HTMLElement;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private codePreEl!: HTMLElement;
   private optCanvas!: HTMLCanvasElement;
   private almaCanvas!: HTMLCanvasElement;
   private tauCanvas!: HTMLCanvasElement;
   private sedCanvas!: HTMLCanvasElement;
   private incCanvas!: HTMLCanvasElement;
-  private previouslyFocused: HTMLElement | null = null;
 
   constructor(private opts: SkirtToolkitModalOptions = {}) {
     ensureSkirtStyles();
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop skirt-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
-    this.onKeyDownBound = (ev: KeyboardEvent) => {
-      if (!ev.defaultPrevented && this.openFlag && ev.key === 'Escape') {
-        consumeEscapeEvent(ev);
-        ev.preventDefault();
-        ev.stopPropagation();
-        ev.stopImmediatePropagation();
-        this.close();
-      }
-    };
     this.renderShell();
     this.bindEvents();
-    document.addEventListener('keydown', this.onKeyDownBound);
 
     this.unsubscribeStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
@@ -458,13 +483,11 @@ export class SkirtToolkitModal {
   }
 
   open(tab?: SkirtTabId): void {
-    this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     const dialog = this.el.querySelector<HTMLElement>('[role="dialog"], .skirt-card') ?? this.el;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
     const firstFocusable = dialog.querySelector<HTMLElement>(
@@ -478,13 +501,12 @@ export class SkirtToolkitModal {
     } else {
       requestAnimationFrame(() => this.redrawAll());
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
-    this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
+    this._unbindRovingTablists();
     this.openFlag = false;
     this.reqSeq += 1;
     this.abortCtrl?.abort();
@@ -495,10 +517,7 @@ export class SkirtToolkitModal {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
-    this.previouslyFocused = null;
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
@@ -506,6 +525,8 @@ export class SkirtToolkitModal {
   dispose(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.reqSeq += 1;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
@@ -513,31 +534,30 @@ export class SkirtToolkitModal {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
-    document.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
   }
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="skirt-card" role="dialog" aria-modal="true" aria-label="SKIRT and RADMC-3D 3D Dust Radiative Transfer Studio" tabindex="-1">
+      <div class="skirt-card" role="dialog" aria-modal="true" aria-label="SKIRT and RADMC-3D 3D Dust Radiative Transfer" tabindex="-1">
         <header class="skirt-header">
           <div class="skirt-title-row">
             <h2 class="skirt-title">SKIRT / RADMC-3D 3D Dust Radiative Transfer</h2>
-            <span class="skirt-badge">SKIRT 9 / RADMC-3D</span>
+            <span class="skirt-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical 3D dust RT preview; switches to Real Upstream when local RADMC-3D runs">Analytical Preview</span>
             <span class="skirt-val" data-role="status">Ready</span>
           </div>
           <div class="skirt-header-actions">
-            <button type="button" class="skirt-btn" data-action="download-ski">Export .ski</button>
-            <button type="button" class="skirt-btn" data-action="download-radmc3d">Export radmc3d.inp</button>
-            <button type="button" class="icon-btn" data-action="close" aria-label="Close SKIRT RADMC-3D studio">${iconSvg('close', 16)}</button>
+            <button type="button" class="skirt-btn" data-cursor="pointer" data-action="download-ski">Export .ski</button>
+            <button type="button" class="skirt-btn" data-cursor="pointer" data-action="download-radmc3d">Export radmc3d.inp</button>
+            <button type="button" class="icon-btn" data-cursor="pointer" data-action="close" aria-label="Close SKIRT RADMC-3D studio">${iconSvg('close', 16)}</button>
           </div>
         </header>
         <div class="skirt-body">
           <aside class="skirt-sidebar">
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-preset">Galaxy Preset</label></div>
-              <select id="skirt-preset" class="skirt-select" data-input="preset">
+              <select id="skirt-preset" class="skirt-select" data-cursor="pointer" data-input="preset">
                 <option value="mw_spiral">Milky Way Spiral (60°)</option>
                 <option value="edge_on_dust_lane">NGC 891 Edge-On Dust Lane (89°)</option>
                 <option value="starburst_ulirg">Arp 220 Starburst ULIRG</option>
@@ -551,16 +571,16 @@ export class SkirtToolkitModal {
                 <label for="skirt-inc">Inclination i</label>
                 <span class="skirt-val" data-readout="inclination_deg">60°</span>
               </div>
-              <input id="skirt-inc" type="range" min="0" max="90" step="1" value="60" data-input="inclination_deg" />
+              <input id="skirt-inc" type="range" min="0" max="90" step="1" value="60" data-cursor="pointer" data-input="inclination_deg" />
               <div class="skirt-btn-row">
-                <button type="button" class="skirt-btn" data-inc="0">0° Face</button>
-                <button type="button" class="skirt-btn" data-inc="60">60° Disk</button>
-                <button type="button" class="skirt-btn" data-inc="89">89° Edge</button>
+                <button type="button" class="skirt-btn" data-cursor="pointer" data-inc="0">0° Face</button>
+                <button type="button" class="skirt-btn" data-cursor="pointer" data-inc="60">60° Disk</button>
+                <button type="button" class="skirt-btn" data-cursor="pointer" data-inc="89">89° Edge</button>
               </div>
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-mix">Dust Grain Mix</label></div>
-              <select id="skirt-mix" class="skirt-select" data-input="dust_mix">
+              <select id="skirt-mix" class="skirt-select" data-cursor="pointer" data-input="dust_mix">
                 <option value="themis">THEMIS (Jones+17)</option>
                 <option value="zubko">Zubko+04 BARE-GR-S</option>
                 <option value="draine_li">Draine &amp; Li (2007) MW</option>
@@ -571,46 +591,60 @@ export class SkirtToolkitModal {
                 <label for="skirt-mstar">log₁₀(M<sub>★</sub> / M<sub>⊙</sub>)</label>
                 <span class="skirt-val" data-readout="log10_mstar">10.60</span>
               </div>
-              <input id="skirt-mstar" type="range" min="8.5" max="11.8" step="0.05" value="10.6" data-input="log10_mstar" />
+              <input id="skirt-mstar" type="range" min="8.5" max="11.8" step="0.05" value="10.6" data-cursor="pointer" data-input="log10_mstar" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-sfr">SFR (M<sub>⊙</sub> yr<sup>−1</sup>)</label>
                 <span class="skirt-val" data-readout="sfr">2.5</span>
               </div>
-              <input id="skirt-sfr" type="range" min="0.1" max="500" step="0.1" value="2.5" data-input="sfr" />
+              <input id="skirt-sfr" type="range" min="0.1" max="500" step="0.1" value="2.5" data-cursor="pointer" data-input="sfr" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-dtm">Dust-to-Metal Ratio</label>
                 <span class="skirt-val" data-readout="dtm">0.30</span>
               </div>
-              <input id="skirt-dtm" type="range" min="0.08" max="0.60" step="0.02" value="0.30" data-input="dtm" />
+              <input id="skirt-dtm" type="range" min="0.08" max="0.60" step="0.02" value="0.30" data-cursor="pointer" data-input="dtm" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-rd">Disk Scale Radius R<sub>d</sub> (kpc)</label>
                 <span class="skirt-val" data-readout="scale_radius_kpc">3.2</span>
               </div>
-              <input id="skirt-rd" type="range" min="0.8" max="8.0" step="0.1" value="3.2" data-input="scale_radius_kpc" />
+              <input id="skirt-rd" type="range" min="0.8" max="8.0" step="0.1" value="3.2" data-cursor="pointer" data-input="scale_radius_kpc" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-zd">Dust Scale Height z<sub>d</sub> (kpc)</label>
                 <span class="skirt-val" data-readout="dust_scale_height_kpc">0.22</span>
               </div>
-              <input id="skirt-zd" type="range" min="0.08" max="1.0" step="0.02" value="0.22" data-input="dust_scale_height_kpc" />
+              <input id="skirt-zd" type="range" min="0.08" max="1.0" step="0.02" value="0.22" data-cursor="pointer" data-input="dust_scale_height_kpc" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-zstar">Stellar Scale Height z<sub>★</sub> (kpc)</label>
+                <span class="skirt-val" data-readout="stellar_scale_height_kpc">0.55</span>
+              </div>
+              <input id="skirt-zstar" type="range" min="0.10" max="4.0" step="0.05" value="0.55" data-cursor="pointer" data-input="stellar_scale_height_kpc" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
                 <label for="skirt-beta">FIR Emissivity β</label>
                 <span class="skirt-val" data-readout="dust_beta">1.80</span>
               </div>
-              <input id="skirt-beta" type="range" min="1.2" max="2.3" step="0.05" value="1.80" data-input="dust_beta" />
+              <input id="skirt-beta" type="range" min="1.2" max="2.3" step="0.05" value="1.80" data-cursor="pointer" data-input="dust_beta" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-redshift">Redshift z</label>
+                <span class="skirt-val" data-readout="redshift">0.01</span>
+              </div>
+              <input id="skirt-redshift" type="range" min="0" max="6" step="0.01" value="0.01" data-cursor="pointer" data-input="redshift" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-alma">ALMA Sub-mm Band</label></div>
-              <select id="skirt-alma" class="skirt-select" data-input="alma_band_um">
+              <select id="skirt-alma" class="skirt-select" data-cursor="pointer" data-input="alma_band_um">
                 <option value="870">870 μm (ALMA Band 7)</option>
                 <option value="1300">1300 μm (ALMA Band 6)</option>
                 <option value="450">450 μm (ALMA Band 9)</option>
@@ -618,7 +652,7 @@ export class SkirtToolkitModal {
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row"><label for="skirt-nphot">MC Photon Packets</label></div>
-              <select id="skirt-nphot" class="skirt-select" data-input="num_photons">
+              <select id="skirt-nphot" class="skirt-select" data-cursor="pointer" data-input="num_photons">
                 <option value="200000">2 × 10⁵ (Fast)</option>
                 <option value="1000000" selected>1 × 10⁶ (Standard)</option>
                 <option value="5000000">5 × 10⁶ (Publication)</option>
@@ -628,69 +662,70 @@ export class SkirtToolkitModal {
           <section class="skirt-main">
             <div class="skirt-kpi-strip" data-role="kpi-strip"></div>
             <div class="skirt-tabs" role="tablist" aria-label="SKIRT Studio Views">
-              <button type="button" class="skirt-tab" role="tab" data-tab="maps" aria-selected="true">2D Mock Maps</button>
-              <button type="button" class="skirt-tab" role="tab" data-tab="sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
-              <button type="button" class="skirt-tab" role="tab" data-tab="export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
+              <button type="button" id="skirt-tab-maps" class="skirt-tab" role="tab" tabindex="0" data-cursor="pointer" data-tab="maps" aria-controls="skirt-panel-maps" aria-selected="true">2D Mock Maps</button>
+              <button type="button" id="skirt-tab-sed" class="skirt-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="sed" aria-controls="skirt-panel-sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
+              <button type="button" id="skirt-tab-export" class="skirt-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="export" aria-controls="skirt-panel-export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
             </div>
-            <div class="skirt-pane active" data-pane="maps">
+            <div id="skirt-panel-maps" class="skirt-pane active" data-pane="maps" role="tabpanel" aria-labelledby="skirt-tab-maps">
               <div class="skirt-map-grid">
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Optical Continuum (0.55 μm)</span>
                     <span class="skirt-val" data-role="opt-peak">--</span>
                   </div>
-                  <canvas class="skirt-canvas" data-canvas="optical"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-cursor="crosshair" data-canvas="optical" aria-label="Skirt optical plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span data-role="alma-title">ALMA Sub-mm Dust (870 μm)</span>
                     <span class="skirt-val" data-role="alma-peak">--</span>
                   </div>
-                  <canvas class="skirt-canvas" data-canvas="alma"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-cursor="crosshair" data-canvas="alma" aria-label="Skirt alma plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Optical Depth τ<sub>V</sub>(x, y)</span>
                     <span class="skirt-val" data-role="tau-peak">--</span>
                   </div>
-                  <canvas class="skirt-canvas" data-canvas="tau"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-cursor="crosshair" data-canvas="tau" aria-label="Skirt tau plot"></canvas>
                 </div>
               </div>
               <div class="skirt-hover-bar" data-role="hover-readout">Hover any 2D map to inspect spatial coordinates, surface brightness, and optical depth τ<sub>V</sub>.</div>
             </div>
-            <div class="skirt-pane" data-pane="sed">
+            <div id="skirt-panel-sed" class="skirt-pane" data-pane="sed" role="tabpanel" aria-labelledby="skirt-tab-sed">
               <div class="skirt-sed-grid">
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Emergent SED (0.1 to 1000 μm)</span>
                     <span class="skirt-val">λL<sub>λ</sub> (L<sub>⊙</sub>)</span>
                   </div>
-                  <canvas class="skirt-sed-canvas" data-canvas="sed"></canvas>
+                  <canvas role="img" class="skirt-sed-canvas" data-cursor="crosshair" data-canvas="sed" aria-label="Skirt SED plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Inclination Attenuation A<sub>V</sub>(i)</span>
                     <span class="skirt-val">mag vs deg</span>
                   </div>
-                  <canvas class="skirt-sed-canvas" data-canvas="inc"></canvas>
+                  <canvas role="img" class="skirt-sed-canvas" data-cursor="crosshair" data-canvas="inc" aria-label="Skirt inc plot"></canvas>
                 </div>
               </div>
             </div>
-            <div class="skirt-pane" data-pane="export">
-              <div class="skirt-hover-bar" data-role="engine-status">Dual-Engine: Native Rust 3D RT preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
+            <div id="skirt-panel-export" class="skirt-pane" data-pane="export" role="tabpanel" aria-labelledby="skirt-tab-export">
+              <div class="skirt-hover-bar" data-role="engine-status">Analytical Preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
               <div class="skirt-code-bar">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="skirt-btn" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
-                  <button type="button" class="skirt-btn" data-export-tab="radmc3d_inp" aria-pressed="false">radmc3d.inp</button>
-                  <button type="button" class="skirt-btn" data-export-tab="run_py" aria-pressed="false">run_radmc3d.py</button>
-                  <button type="button" class="skirt-btn" data-export-tab="bibtex" aria-pressed="false">BibTeX</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="radmc3d_inp" aria-pressed="false">radmc3d.inp</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="run_py" aria-pressed="false">run_radmc3d.py</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="bibtex" aria-pressed="false">BibTeX</button>
                 </div>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="skirt-btn" data-action="copy-code">Copy</button>
-                  <button type="button" class="skirt-btn" data-action="download-code">Download</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-action="run-upstream-radmc3d">Run Upstream RADMC-3D</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-action="copy-code">Copy</button>
+                  <button type="button" class="skirt-btn" data-cursor="pointer" data-action="download-code">Download</button>
                 </div>
               </div>
-              <pre class="skirt-code-pre" data-role="code-pre"></pre>
+              <pre class="skirt-code-pre" data-role="code-pre" tabindex="0" aria-label="Exported radiative transfer input deck preview"></pre>
             </div>
           </section>
         </div>
@@ -700,6 +735,7 @@ export class SkirtToolkitModal {
     this.kpiStripEl = this.el.querySelector('[data-role="kpi-strip"]') as HTMLElement;
     this.hoverReadoutEl = this.el.querySelector('[data-role="hover-readout"]') as HTMLElement;
     this.statusEl = this.el.querySelector('[data-role="status"]') as HTMLElement;
+    this.provenancePillEl = this.el.querySelector('[data-role="provenance-pill"]') as HTMLElement;
     this.engineStatusEl = this.el.querySelector('[data-role="engine-status"]') as HTMLElement;
     this.codePreEl = this.el.querySelector('[data-role="code-pre"]') as HTMLElement;
     this.optCanvas = this.el.querySelector('[data-canvas="optical"]') as HTMLCanvasElement;
@@ -707,6 +743,135 @@ export class SkirtToolkitModal {
     this.tauCanvas = this.el.querySelector('[data-canvas="tau"]') as HTMLCanvasElement;
     this.sedCanvas = this.el.querySelector('[data-canvas="sed"]') as HTMLCanvasElement;
     this.incCanvas = this.el.querySelector('[data-canvas="inc"]') as HTMLCanvasElement;
+
+    const card = this.el.querySelector<HTMLElement>('.skirt-card');
+    const bodyEl = this.el.querySelector<HTMLElement>('.skirt-body');
+    if (card && bodyEl) {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'skirt',
+        toolkitName: 'SKIRT / RADMC-3D 3D Dust Radiative Transfer',
+        upstreamLabel: 'SKIRT 9 / RADMC-3D',
+        envGroup: null,
+        externalInstallHint: 'External binaries: conda install -c conda-forge skirt radmc3d',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          const dp = res.detected_params;
+          let changed = false;
+          if (typeof dp.inclination_deg === 'number' && Number.isFinite(dp.inclination_deg)) {
+            this.inclinationDeg = Math.max(0, Math.min(90, dp.inclination_deg));
+            changed = true;
+          }
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.redshift = Math.max(0, Math.min(6, dp.redshift));
+            changed = true;
+          }
+          if (typeof dp.n_photons === 'number' && Number.isFinite(dp.n_photons)) {
+            this.numPhotons = Math.max(10_000, Math.min(100_000_000, Math.round(dp.n_photons)));
+            const sel = this.el.querySelector<HTMLSelectElement>('[data-input="num_photons"]');
+            if (sel) {
+              const valStr = String(this.numPhotons);
+              if (!Array.from(sel.options).some((o) => o.value === valStr)) {
+                const opt = document.createElement('option');
+                opt.value = valStr;
+                opt.textContent = `${this.numPhotons.toLocaleString()} (Uploaded)`;
+                sel.appendChild(opt);
+              }
+              sel.value = valStr;
+            }
+            changed = true;
+          }
+          if (typeof dp.scale_radius_kpc === 'number' && Number.isFinite(dp.scale_radius_kpc)) {
+            this.scaleRadiusKpc = Math.max(0.5, Math.min(15.0, dp.scale_radius_kpc));
+            changed = true;
+          }
+          if (typeof dp.dust_scale_height_kpc === 'number' && Number.isFinite(dp.dust_scale_height_kpc)) {
+            this.dustScaleHeightKpc = Math.max(0.05, Math.min(2.5, dp.dust_scale_height_kpc));
+            changed = true;
+          }
+          if (typeof dp.stellar_scale_height_kpc === 'number' && Number.isFinite(dp.stellar_scale_height_kpc)) {
+            this.stellarScaleHeightKpc = Math.max(0.10, Math.min(4.0, dp.stellar_scale_height_kpc));
+            changed = true;
+          }
+          if (typeof dp.log10_mdust_msun === 'number' && Number.isFinite(dp.log10_mdust_msun)) {
+            this.log10Mdust = Math.max(5.0, Math.min(10.5, dp.log10_mdust_msun));
+            changed = true;
+          }
+          if (typeof dp.dust_mix === 'string' && ['themis', 'zubko', 'draine_li'].includes(dp.dust_mix)) {
+            this.dustMix = dp.dust_mix;
+            changed = true;
+          }
+          if (changed) {
+            this.setCustomPreset();
+            this.syncControlsFromState();
+            this.syncReadouts();
+            this.scheduleRun();
+          }
+          if (this.data) this.renderCodePreview();
+        },
+        onUploadCleared: () => {
+          if (this.data) this.renderCodePreview();
+        },
+        onEnvReady: () => {
+          if (this.openFlag) void this.runModel();
+        },
+        onExportHandoff: () => {
+          if (!this.data) return null;
+          return {
+            toolkit: 'skirt',
+            toolkitName: 'SKIRT / RADMC-3D 3D Dust Radiative Transfer',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: null,
+            params: {
+              preset: this.preset,
+              inclination_deg: this.inclinationDeg,
+              log10_mstar_msun: this.log10Mstar,
+              log10_mdust_msun: this.log10Mdust,
+              sfr_msun_yr: this.sfr,
+              dust_to_metal_ratio: this.dustToMetal,
+              scale_radius_kpc: this.scaleRadiusKpc,
+              dust_scale_height_kpc: this.dustScaleHeightKpc,
+              stellar_scale_height_kpc: this.stellarScaleHeightKpc,
+              dust_mix: this.dustMix,
+              dust_beta: this.dustBeta,
+              redshift: this.redshift,
+              alma_band_um: this.almaBandUm,
+            },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_radmc3d.py',
+            scriptContent: augmentScriptWithUpload(
+              this.data.run_radmc3d_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.data.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.opts.onNotify?.(title, subtitle),
+      });
+      card.insertBefore(this.realBridge.element, bodyEl);
+    }
+    this.renderColdSkeletons();
+  }
+
+  private renderColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+      label: 'Loading SKIRT and RADMC-3D radiative transfer KPIs',
+      cards: [
+        { titleWidth: 42, lineWidths: [78, 60], compact: true },
+        { titleWidth: 38, lineWidths: [72, 54], compact: true },
+      ],
+    })}</div>`;
+    this.codePreEl.innerHTML = renderSkeletonLines({
+      label: 'Loading SKIRT .ski and RADMC-3D export preview',
+      widths: [58, 86, 74, 66],
+      includeTitle: true,
+      compact: true,
+    });
+  }
+
+  private clearColdSkeletons(): void {
+    this.kpiStripEl.innerHTML = '';
+    this.codePreEl.textContent = 'SKIRT / RADMC-3D preview unavailable.';
   }
 
   private bindEvents(): void {
@@ -741,6 +906,8 @@ export class SkirtToolkitModal {
       } else if (action === 'download-code' && this.data) {
         downloadTextFile(this.activeExportText(), this.activeExportFilename());
         this.opts.onNotify?.(`Downloaded ${this.activeExportFilename()}`);
+      } else if (action === 'run-upstream-radmc3d' && this.data) {
+        void this.runUpstreamRadmc3d();
       }
 
       if (target.dataset.tab) {
@@ -752,6 +919,7 @@ export class SkirtToolkitModal {
         this.inclinationDeg = Number(target.dataset.inc);
         const slider = this.el.querySelector<HTMLInputElement>('[data-input="inclination_deg"]');
         if (slider) slider.value = String(this.inclinationDeg);
+        this.setCustomPreset();
         this.syncReadouts();
         this.scheduleRun();
       }
@@ -778,21 +946,21 @@ export class SkirtToolkitModal {
       else if (key === 'log10_mstar') {
         this.log10Mstar = Number(el.value);
         this.log10Mdust = null;
-        this.setCustomPreset();
       } else if (key === 'sfr') {
         this.sfr = Number(el.value);
         this.log10Mdust = null;
-        this.setCustomPreset();
       } else if (key === 'dtm') {
         this.dustToMetal = Number(el.value);
         this.log10Mdust = null;
-        this.setCustomPreset();
       } else if (key === 'scale_radius_kpc') this.scaleRadiusKpc = Number(el.value);
       else if (key === 'dust_scale_height_kpc') this.dustScaleHeightKpc = Number(el.value);
+      else if (key === 'stellar_scale_height_kpc') this.stellarScaleHeightKpc = Number(el.value);
       else if (key === 'dust_beta') this.dustBeta = Number(el.value);
+      else if (key === 'redshift') this.redshift = Math.max(0, Math.min(6, Number(el.value)));
       else if (key === 'alma_band_um') this.almaBandUm = Number(el.value);
       else if (key === 'num_photons') this.numPhotons = Number(el.value);
 
+      this.setCustomPreset();
       this.syncReadouts();
       this.scheduleRun();
     };
@@ -846,8 +1014,11 @@ export class SkirtToolkitModal {
     setVal('dtm', this.dustToMetal);
     setVal('scale_radius_kpc', this.scaleRadiusKpc);
     setVal('dust_scale_height_kpc', this.dustScaleHeightKpc);
+    setVal('stellar_scale_height_kpc', this.stellarScaleHeightKpc);
     setVal('dust_beta', this.dustBeta);
+    setVal('redshift', this.redshift);
     setVal('alma_band_um', this.almaBandUm);
+    setVal('num_photons', this.numPhotons);
   }
 
   private syncReadouts(): void {
@@ -861,13 +1032,13 @@ export class SkirtToolkitModal {
     setText('dtm', this.dustToMetal.toFixed(2));
     setText('scale_radius_kpc', this.scaleRadiusKpc.toFixed(1));
     setText('dust_scale_height_kpc', this.dustScaleHeightKpc.toFixed(2));
+    setText('stellar_scale_height_kpc', this.stellarScaleHeightKpc.toFixed(2));
     setText('dust_beta', this.dustBeta.toFixed(2));
+    setText('redshift', this.redshift.toFixed(2));
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === this.activeTab));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
       pane.classList.toggle('active', pane.dataset.pane === this.activeTab);
     });
@@ -888,6 +1059,9 @@ export class SkirtToolkitModal {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.statusEl.textContent = 'Running...';
+    if (!this.data) {
+      this.renderColdSkeletons();
+    }
     try {
       const payload: Record<string, unknown> = {
         preset: this.preset,
@@ -918,6 +1092,9 @@ export class SkirtToolkitModal {
       const json = (await resp.json()) as SkirtToolkitResponse;
       if (seq !== this.reqSeq || !this.openFlag || ctrl.signal.aborted) return;
       this.data = json;
+      this.upstreamExecuted = false;
+      this.upstreamVersion = null;
+      this.upstreamRunNote = null;
       this.statusEl.textContent = json.dust_mix_label;
       this.renderKpis();
       this.renderCodePreview();
@@ -934,6 +1111,9 @@ export class SkirtToolkitModal {
         return;
       }
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        this.clearColdSkeletons();
+      }
       this.opts.onNotify?.('SKIRT preview failed', err instanceof Error ? err.message : String(err));
     } finally {
       if (this.abortCtrl === ctrl) {
@@ -985,7 +1165,13 @@ export class SkirtToolkitModal {
     if (!this.data) return '';
     if (this.exportSubTab === 'ski') return this.data.skirt_ski_xml;
     if (this.exportSubTab === 'radmc3d_inp') return this.data.radmc3d_inp;
-    if (this.exportSubTab === 'run_py') return this.data.run_radmc3d_py;
+    if (this.exportSubTab === 'run_py') {
+      return augmentScriptWithUpload(
+        this.data.run_radmc3d_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
+    }
     return this.data.bibtex;
   }
 
@@ -996,6 +1182,56 @@ export class SkirtToolkitModal {
     return 'skirt_radmc3d.bib';
   }
 
+  private async runUpstreamRadmc3d(): Promise<void> {
+    if (!this.openFlag || !this.data) return;
+    this.statusEl.textContent = 'Running RADMC-3D...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: 'radmc3d',
+          prefer_upstream: true,
+          deck_text: this.data.radmc3d_inp,
+          params: {
+            engine: 'radmc3d',
+            inclination_deg: this.inclinationDeg,
+            redshift: this.redshift,
+          },
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = (await resp.json()) as {
+        engine_mode?: string;
+        engine_label?: string;
+        summary?: string;
+      };
+      if (!this.openFlag) return;
+      if (json.engine_mode === 'upstream') {
+        this.upstreamExecuted = true;
+        this.upstreamVersion = json.engine_label ?? 'radmc3d';
+        this.upstreamRunNote = json.summary ?? 'Executed upstream RADMC-3D MCRT';
+        this.statusEl.textContent = `Upstream: ${this.upstreamVersion}`;
+        this.opts.onNotify?.('RADMC-3D upstream run complete', this.upstreamRunNote);
+      } else {
+        this.upstreamExecuted = false;
+        this.upstreamVersion = null;
+        this.upstreamRunNote =
+          json.summary ?? 'radmc3d / radmc3dPy unavailable; Analytical Preview active';
+        this.statusEl.textContent = this.data.dust_mix_label;
+        this.opts.onNotify?.('RADMC-3D not installed locally', this.upstreamRunNote);
+      }
+      this.renderCodePreview();
+    } catch (err) {
+      if (!this.openFlag) return;
+      this.statusEl.textContent = this.data.dust_mix_label;
+      this.opts.onNotify?.(
+        'RADMC-3D upstream run failed',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
   private renderCodePreview(): void {
     this.codePreEl.textContent = this.activeExportText();
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-tab]').forEach((btn) => {
@@ -1003,10 +1239,38 @@ export class SkirtToolkitModal {
     });
     const eng = this.data?.engine_status;
     if (eng) {
-      const skirtTag = eng.skirt_cli_detected ? 'SKIRT 9 CLI detected' : 'SKIRT 9 CLI not on PATH (export ready)';
-      const radmcTag = eng.radmc3d_cli_detected ? 'RADMC-3D CLI detected' : 'RADMC-3D CLI not on PATH (export ready)';
+      const anyCli = eng.skirt_cli_detected || eng.radmc3d_cli_detected;
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: this.upstreamExecuted ? 'RADMC-3D' : 'SKIRT 9 / RADMC-3D',
+        upstreamExecuted: this.upstreamExecuted,
+        upstreamDetected: anyCli,
+        upstreamVersion: this.upstreamVersion,
+        envGroup: null,
+      });
+      const skirtTag = eng.skirt_cli_detected
+        ? 'SKIRT 9 CLI detected (export halosight.ski)'
+        : 'SKIRT 9 export ready (skirt halosight.ski)';
+      const radmcTag = eng.radmc3d_cli_detected
+        ? 'RADMC-3D CLI detected (upstream executable)'
+        : 'RADMC-3D export ready (python3 run_radmc3d.py)';
+      const noteSuffix = this.upstreamRunNote ? ` | ${this.upstreamRunNote}` : '';
       this.engineStatusEl.textContent =
-        `Dual-Engine: Native Rust RT active | ${skirtTag} | ${radmcTag}`;
+        `${prov.modeLabel} | ${skirtTag} | ${radmcTag}${noteSuffix}`;
+      if (this.provenancePillEl) {
+        this.provenancePillEl.textContent = this.upstreamExecuted
+          ? `Real Upstream (${this.upstreamVersion ?? 'RADMC-3D'})`
+          : 'Analytical Preview';
+        this.provenancePillEl.dataset.tooltip = prov.tooltip;
+      }
+      this.realBridge?.setProvenance({
+        upstreamExecuted: this.upstreamExecuted,
+        upstreamDetected: anyCli,
+        upstreamVersion: this.upstreamVersion,
+      });
+    } else if (this.provenancePillEl) {
+      this.provenancePillEl.textContent = this.upstreamExecuted
+        ? `Real Upstream (${this.upstreamVersion ?? 'RADMC-3D'})`
+        : 'Analytical Preview';
     }
   }
 

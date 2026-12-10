@@ -81,6 +81,7 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
   let loadPromise: Promise<T> | null = null;
   let pendingOpen = false;
   let openToken = 0;
+  let cancelledByClose = false;
 
   const ensureLoaded = (): Promise<T> => {
     if (instance) return Promise.resolve(instance);
@@ -111,6 +112,7 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
   const close = (closeOpts?: { silent?: boolean }): void => {
     openToken += 1;
     pendingOpen = false;
+    cancelledByClose = true;
     if (instance) {
       if (checkOpen(instance)) {
         instance.close(closeOpts);
@@ -136,7 +138,18 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
 
   const openWith = (invoke: (inst: T) => unknown): Promise<T | null> => {
     const token = ++openToken;
+    cancelledByClose = false;
     let resolvedPromise: Promise<T | null> = Promise.resolve(null);
+
+    const cleanupFailedOpen = (err: unknown): null => {
+      if (token === openToken) {
+        // Ensure ModalManager pops `id`, closes any half-open instance, and restores trigger focus.
+        pendingOpen = true;
+        modalManager.close(id, { silent: true, restoreFocus: true });
+        opts.onError?.(err, id);
+      }
+      return null;
+    };
 
     modalManager.open(id, () => {
       if (instance) {
@@ -144,14 +157,15 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
         pendingOpen = false;
         try {
           resolvedPromise = Promise.resolve(invoke(cached))
-            .then(() => cached)
-            .catch((err) => {
-              opts.onError?.(err, id);
-              return null;
-            });
+            .then(() => {
+              if (cancelledByClose && checkOpen(cached)) {
+                cached.close({ silent: true });
+              }
+              return cached;
+            })
+            .catch(cleanupFailedOpen);
         } catch (err) {
-          opts.onError?.(err, id);
-          resolvedPromise = Promise.resolve(null);
+          resolvedPromise = Promise.resolve().then(() => cleanupFailedOpen(err));
         }
         return;
       }
@@ -165,15 +179,14 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
           pendingOpen = false;
           return Promise.resolve()
             .then(() => invoke(loaded))
-            .then(() => loaded);
+            .then(() => {
+              if (cancelledByClose && checkOpen(loaded)) {
+                loaded.close({ silent: true });
+              }
+              return loaded;
+            });
         })
-        .catch((err) => {
-          if (token === openToken) {
-            pendingOpen = false;
-          }
-          opts.onError?.(err, id);
-          return null;
-        });
+        .catch(cleanupFailedOpen);
     });
 
     return resolvedPromise;

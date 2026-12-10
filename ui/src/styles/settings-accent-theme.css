@@ -1,0 +1,78 @@
+/* Extracted from studio.css (Wave-106C lazy-loaded by SettingsModal.ts) */
+
+.settings-group-heading {
+  font-size: var(--fs-xs, 11.5px);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 10px 14px 4px;
+}
+
+.settings-accent-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.settings-accent-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 32px;
+  min-width: 24px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: var(--fs-sm, 12px);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.settings-accent-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.settings-accent-btn.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.settings-accent-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.settings-accent-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--swatch-dark);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+[data-theme='light'] .settings-accent-swatch {
+  background: var(--swatch-light);
+  border-color: rgba(17, 19, 24, 0.22);
+}
+
+.settings-accent-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 720px) {
+  .settings-accent-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

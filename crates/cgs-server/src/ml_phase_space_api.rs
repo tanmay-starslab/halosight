@@ -57,7 +57,7 @@ fn resolve_samples_for_ml(
         if let Some(active) = loaded_active {
             let snap = &active.snapshot;
             let samples = extract_samples_from_snapshot(snap, max_samples, seed);
-            let rvir = snap.meta.rvir_kpc.max(snap.meta.box_size_kpc * 0.25).max(1.0);
+            let rvir = snap.meta.rvir_kpc.max(snap.meta.view_extent_kpc() * 0.25).max(1.0);
             let label = format!("Active Snapshot ({})", active.source);
             if samples.len() >= 12 {
                 return (samples, rvir, label);
@@ -67,7 +67,7 @@ fn resolve_samples_for_ml(
             let oid = object_id.map(str::trim).unwrap_or("object");
             let snap = &cached.snapshot;
             let samples = extract_samples_from_snapshot(snap, max_samples, seed);
-            let rvir = snap.meta.rvir_kpc.max(snap.meta.box_size_kpc * 0.25).max(1.0);
+            let rvir = snap.meta.rvir_kpc.max(snap.meta.view_extent_kpc() * 0.25).max(1.0);
             let label = format!("Active Object ({oid})");
             if samples.len() >= 12 {
                 return (samples, rvir, label);

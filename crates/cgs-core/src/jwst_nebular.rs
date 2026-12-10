@@ -20,6 +20,7 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts::LN_10;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// Case B intrinsic Balmer decrement `Hα / Hβ` at `T_e = 10^4 K`, `n_e = 10^2 cm^-3`
 /// (Osterbrock & Ferland 2006).
@@ -92,7 +93,7 @@ pub enum JwstNebularPresetId {
 }
 
 /// Observed rest-frame emission-line fluxes (arbitrary consistent flux units, e.g. `10^-19 erg s^-1 cm^-2`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct NebularLineFluxes {
     /// `[O II] λ3726` flux (optional; used for `[O II]` density and `R23`/`O32`).
     #[serde(default)]
@@ -283,7 +284,7 @@ pub struct StrongLineMetallicity {
 }
 
 /// 2D curve point for plotting diagnostic demarcations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CurvePoint {
     pub x: f64,
     pub y: f64,
@@ -377,6 +378,9 @@ pub struct JwstNebularAnalysisResult {
 /// Cardelli, Clayton & Mathis (1989, ApJ 345, 245) optical/NIR `k(λ) = A(λ) / E(B-V)`
 /// for `R_V = 3.1` (wavelength in Angstroms).
 pub fn cardelli89_k_lambda(lambda_angstrom: f64) -> f64 {
+    if !lambda_angstrom.is_finite() {
+        return 0.0;
+    }
     const R_V: f64 = 3.1;
     let x = 1.0e4 / lambda_angstrom.max(1000.0); // inverse microns
     let (a, b) = if x < 1.1 {
@@ -418,19 +422,96 @@ pub fn cardelli89_k_lambda(lambda_angstrom: f64) -> f64 {
         let b = 13.670 + d * (4.257 + d * (-0.420 + 0.374 * d));
         (a, b)
     };
-    a * R_V + b
+    (a * R_V + b).max(0.0)
+}
+
+#[inline]
+const fn cardelli89_k_lambda_optical_const(lambda_angstrom: f64) -> f64 {
+    const R_V: f64 = 3.1;
+    let x = 1.0e4 / lambda_angstrom;
+    let y = x - 1.82;
+    let a = 1.0
+        + y * (0.17699
+            + y * (-0.50447
+                + y * (-0.02427
+                    + y * (0.72085 + y * (0.01979 + y * (-0.77530 + 0.32999 * y))))));
+    let b = y
+        * (1.41338
+            + y * (2.28305
+                + y * (1.07233
+                    + y * (-5.38434 + y * (-0.62251 + y * (5.30260 - 2.09002 * y))))));
+    (a * R_V + b).max(0.0)
 }
 
 /// Calzetti et al. (2000, ApJ 533, 682) starburst attenuation `k(λ)` (`R_V = 4.05`,
 /// wavelength in Angstroms).
-pub fn calzetti00_k_lambda(lambda_angstrom: f64) -> f64 {
+pub const fn calzetti00_k_lambda(lambda_angstrom: f64) -> f64 {
     const R_V: f64 = 4.05;
-    let lam_um = (lambda_angstrom * 1.0e-4).clamp(0.12, 2.20);
+    let raw = lambda_angstrom * 1.0e-4;
+    let lam_um = if raw.is_nan() || raw < 0.12 {
+        0.12
+    } else if raw > 2.20 {
+        2.20
+    } else {
+        raw
+    };
     let inv = 1.0 / lam_um;
-    if lam_um < 0.63 {
+    let k = if lam_um < 0.63 {
         2.659 * (-2.156 + inv * (1.509 + inv * (-0.198 + 0.011 * inv))) + R_V
     } else {
         2.659 * (-1.857 + 1.040 * inv) + R_V
+    };
+    if k > 0.0 { k } else { 0.0 }
+}
+
+#[derive(Clone, Copy)]
+struct LineDustK {
+    oii_3726: f64,
+    oii_3729: f64,
+    oiii_4363: f64,
+    hbeta_4861: f64,
+    oiii_4959: f64,
+    oiii_5007: f64,
+    oi_6300: f64,
+    halpha_6563: f64,
+    nii_6584: f64,
+    sii_6716: f64,
+    sii_6731: f64,
+}
+
+const CARDELLI89_LINE_K: LineDustK = LineDustK {
+    oii_3726: cardelli89_k_lambda_optical_const(WAVE_OII_3726_A),
+    oii_3729: cardelli89_k_lambda_optical_const(WAVE_OII_3729_A),
+    oiii_4363: cardelli89_k_lambda_optical_const(WAVE_OIII_4363_A),
+    hbeta_4861: cardelli89_k_lambda_optical_const(WAVE_HBETA_4861_A),
+    oiii_4959: cardelli89_k_lambda_optical_const(WAVE_OIII_4959_A),
+    oiii_5007: cardelli89_k_lambda_optical_const(WAVE_OIII_5007_A),
+    oi_6300: cardelli89_k_lambda_optical_const(WAVE_OI_6300_A),
+    halpha_6563: cardelli89_k_lambda_optical_const(WAVE_HALPHA_6563_A),
+    nii_6584: cardelli89_k_lambda_optical_const(WAVE_NII_6584_A),
+    sii_6716: cardelli89_k_lambda_optical_const(WAVE_SII_6716_A),
+    sii_6731: cardelli89_k_lambda_optical_const(WAVE_SII_6731_A),
+};
+
+const CALZETTI00_LINE_K: LineDustK = LineDustK {
+    oii_3726: calzetti00_k_lambda(WAVE_OII_3726_A),
+    oii_3729: calzetti00_k_lambda(WAVE_OII_3729_A),
+    oiii_4363: calzetti00_k_lambda(WAVE_OIII_4363_A),
+    hbeta_4861: calzetti00_k_lambda(WAVE_HBETA_4861_A),
+    oiii_4959: calzetti00_k_lambda(WAVE_OIII_4959_A),
+    oiii_5007: calzetti00_k_lambda(WAVE_OIII_5007_A),
+    oi_6300: calzetti00_k_lambda(WAVE_OI_6300_A),
+    halpha_6563: calzetti00_k_lambda(WAVE_HALPHA_6563_A),
+    nii_6584: calzetti00_k_lambda(WAVE_NII_6584_A),
+    sii_6716: calzetti00_k_lambda(WAVE_SII_6716_A),
+    sii_6731: calzetti00_k_lambda(WAVE_SII_6731_A),
+};
+
+#[inline]
+const fn line_dust_k(law: DustLaw) -> &'static LineDustK {
+    match law {
+        DustLaw::Cardelli89 => &CARDELLI89_LINE_K,
+        DustLaw::Calzetti00 => &CALZETTI00_LINE_K,
     }
 }
 
@@ -448,9 +529,8 @@ pub fn balmer_decrement_ebv(obs_ha_hb: f64, law: DustLaw) -> f64 {
     if !obs_ha_hb.is_finite() || obs_ha_hb <= BALMER_CASE_B_HA_HB {
         return 0.0;
     }
-    let k_hb = dust_k_lambda(law, WAVE_HBETA_4861_A);
-    let k_ha = dust_k_lambda(law, WAVE_HALPHA_6563_A);
-    balmer_decrement_ebv_with_k(obs_ha_hb, k_hb, k_ha)
+    let lk = line_dust_k(law);
+    balmer_decrement_ebv_with_k(obs_ha_hb, lk.hbeta_4861, lk.halpha_6563)
 }
 
 #[inline]
@@ -464,11 +544,16 @@ fn balmer_decrement_ebv_with_k(obs_ha_hb: f64, k_hb: f64, k_ha: f64) -> f64 {
 
 /// Deredden an emission-line flux at rest wavelength `lambda_angstrom` (Å) given `E(B-V)`.
 pub fn deredden_flux(flux: f64, lambda_angstrom: f64, ebv: f64, law: DustLaw) -> f64 {
-    if ebv <= 0.0 {
+    if !flux.is_finite() || flux == 0.0 {
+        return 0.0;
+    }
+    if !ebv.is_finite() || ebv <= 0.0 {
         return flux;
     }
     let k_lam = dust_k_lambda(law, lambda_angstrom);
-    flux * (0.4 * LN_10 * k_lam * ebv).exp()
+    let exponent = (0.4 * LN_10 * k_lam * ebv).min(700.0);
+    let out = flux * exponent.exp();
+    if out.is_finite() { out } else { 0.0 }
 }
 
 // ============================================================================
@@ -478,8 +563,9 @@ pub fn deredden_flux(flux: f64, lambda_angstrom: f64, ebv: f64, law: DustLaw) ->
 /// Kewley et al. (2001, ApJ 556, 121) extreme starburst demarcation for `[N II]/Hα` BPT.
 /// Valid for `x = log10([N II]/Hα) < 0.47`.
 pub fn kewley01_bpt_nii(x: f64) -> Option<f64> {
-    if x < 0.47 {
-        Some(0.61 / (x - 0.47) + 1.19)
+    if x.is_finite() && x < 0.47 {
+        let y = 0.61 / (x - 0.47) + 1.19;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -488,8 +574,9 @@ pub fn kewley01_bpt_nii(x: f64) -> Option<f64> {
 /// Kauffmann et al. (2003, MNRAS 346, 1055) pure star-forming demarcation for `[N II]/Hα` BPT.
 /// Valid for `x = log10([N II]/Hα) < 0.05`.
 pub fn kauffmann03_bpt_nii(x: f64) -> Option<f64> {
-    if x < 0.05 {
-        Some(0.61 / (x - 0.05) + 1.30)
+    if x.is_finite() && x < 0.05 {
+        let y = 0.61 / (x - 0.05) + 1.30;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -503,6 +590,9 @@ pub fn schawinski07_sy_liner_nii(x: f64) -> f64 {
 /// High-redshift (`z > 4`) JWST shifted starburst locus (Kewley et al. 2013 cosmic evolution +
 /// JWST high-z low-metallicity/high-ionization offset for `z > 4`, Cameron+23 / Scholtz+23).
 pub fn jwst_highz_bpt_shift(redshift: f64) -> (f64, f64) {
+    if !redshift.is_finite() {
+        return (0.0, 0.0);
+    }
     if redshift <= 4.0 {
         let z_clamped = redshift.clamp(0.0, 4.0);
         // Smooth cosmic evolution up to z=4 (Kewley+13)
@@ -520,10 +610,14 @@ pub fn jwst_highz_bpt_shift(redshift: f64) -> (f64, f64) {
 
 /// Redshift-shifted extreme starburst boundary for `[N II]` BPT at redshift `z`.
 pub fn jwst_highz_bpt_nii_curve(x: f64, redshift: f64) -> Option<f64> {
+    if !x.is_finite() || !redshift.is_finite() {
+        return None;
+    }
     let (dx, dy) = jwst_highz_bpt_shift(redshift);
     let x_shifted = x - dx;
     if x_shifted < 0.47 {
-        Some(0.61 / (x_shifted - 0.47) + 1.19 + dy)
+        let y = 0.61 / (x_shifted - 0.47) + 1.19 + dy;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -551,8 +645,9 @@ pub fn classify_bpt_nii(log_nii_ha: f64, log_oiii_hb: f64) -> BptNiiClass {
 
 /// Kewley et al. (2001) extreme starburst demarcation for VO87 `[S II]/Hα` (`x < 0.32`).
 pub fn kewley01_vo87_sii(x: f64) -> Option<f64> {
-    if x < 0.32 {
-        Some(0.72 / (x - 0.32) + 1.30)
+    if x.is_finite() && x < 0.32 {
+        let y = 0.72 / (x - 0.32) + 1.30;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -579,8 +674,9 @@ pub fn classify_vo87_sii(log_sii_ha: f64, log_oiii_hb: f64) -> Vo87Class {
 
 /// Kewley et al. (2001) extreme starburst demarcation for VO87 `[O I]/Hα` (`x < -0.59`).
 pub fn kewley01_vo87_oi(x: f64) -> Option<f64> {
-    if x < -0.59 {
-        Some(0.73 / (x + 0.59) + 1.33)
+    if x.is_finite() && x < -0.59 {
+        let y = 0.73 / (x + 0.59) + 1.33;
+        y.is_finite().then_some(y)
     } else {
         None
     }
@@ -637,12 +733,17 @@ pub fn doublet_electron_density(
 ) -> ElectronDensityEstimate {
     let r_low = (a * b) / c;
     let r_high = a;
-    let t_scale = (te_k.clamp(3_000.0, 40_000.0) / 1.0e4).sqrt();
+    let te_eff = if te_k.is_finite() {
+        te_k.clamp(3_000.0, 40_000.0)
+    } else {
+        1.0e4
+    };
+    let t_scale = (te_eff / 1.0e4).sqrt();
 
-    if ratio >= r_low - 1.0e-4 {
+    if !ratio.is_finite() || ratio >= r_low - 1.0e-4 {
         ElectronDensityEstimate {
             doublet: doublet.to_string(),
-            ratio,
+            ratio: if ratio.is_finite() { ratio } else { r_low },
             low_density_asymptote: r_low,
             high_density_asymptote: r_high,
             ne_cm3: 10.0 * t_scale,
@@ -672,12 +773,28 @@ pub fn doublet_electron_density(
 
 /// Forward `[S II] λ6716 / λ6731` doublet ratio as a function of `n_e` (`cm^-3`) at `10^4 K`.
 pub fn sii_ratio_from_ne(ne_cm3: f64) -> f64 {
-    SII_NE_A * (ne_cm3 + SII_NE_B) / (ne_cm3 + SII_NE_C)
+    if ne_cm3.is_infinite() && ne_cm3.is_sign_positive() {
+        return SII_NE_A;
+    }
+    let ne = if ne_cm3.is_finite() {
+        ne_cm3.max(0.0)
+    } else {
+        0.0
+    };
+    SII_NE_A * (ne + SII_NE_B) / (ne + SII_NE_C)
 }
 
 /// Forward `[O II] λ3729 / λ3726` doublet ratio as a function of `n_e` (`cm^-3`) at `10^4 K`.
 pub fn oii_ratio_from_ne(ne_cm3: f64) -> f64 {
-    OII_NE_A * (ne_cm3 + OII_NE_B) / (ne_cm3 + OII_NE_C)
+    if ne_cm3.is_infinite() && ne_cm3.is_sign_positive() {
+        return OII_NE_A;
+    }
+    let ne = if ne_cm3.is_finite() {
+        ne_cm3.max(0.0)
+    } else {
+        0.0
+    };
+    OII_NE_A * (ne + OII_NE_B) / (ne + OII_NE_C)
 }
 
 /// Compute `n_e` from `[S II] λ6716 / λ6731` (Sanders et al. 2016).
@@ -739,7 +856,15 @@ pub fn compute_direct_te_metallicity(
     f_oii_sum: Option<f64>,
     ne_cm3: f64,
 ) -> Option<DirectTeResult> {
-    if f_4363 <= 0.0 || f_5007 <= 0.0 || f_hbeta <= 0.0 {
+    if !f_4363.is_finite()
+        || !f_4959.is_finite()
+        || !f_5007.is_finite()
+        || !f_hbeta.is_finite()
+        || f_4363 <= 0.0
+        || f_4959 < 0.0
+        || f_5007 <= 0.0
+        || f_hbeta <= 0.0
+    {
         return None;
     }
     let r_o3 = (f_4959 + f_5007) / f_4363;
@@ -781,15 +906,22 @@ fn compute_direct_te_metallicity_with_te(
         - 0.014 * t3;
 
     // Izotov et al. (2006) Eq. 4: 12 + log(O+ / H+)
-    let log_o1plus_h = f_oii_sum.filter(|&v| v > 0.0).map(|oii| {
-        let x_e = 1.0e-4 * ne_cm3 / t2.sqrt();
-        (oii * inv_hb).log10()
-            + 5.961
-            + 1.676 / t2
-            - 0.40 * t2.log10()
-            - 0.034 * t2
-            + (1.0 + 1.35 * x_e).log10()
-    });
+    let ne_eff = if ne_cm3.is_finite() {
+        ne_cm3.clamp(0.0, 1.0e8)
+    } else {
+        100.0
+    };
+    let log_o1plus_h = f_oii_sum
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|oii| {
+            let x_e = 1.0e-4 * ne_eff / t2.sqrt();
+            (oii * inv_hb).log10()
+                + 5.961
+                + 1.676 / t2
+                - 0.40 * t2.log10()
+                - 0.034 * t2
+                + (1.0 + 1.35 * x_e).log10()
+        });
 
     let o2_lin = ((log_o2plus_h - 12.0) * LN_10).exp();
     let o1_lin = log_o1plus_h
@@ -820,10 +952,16 @@ pub fn compute_strong_line_metallicity(
     f_halpha: f64,
     f_oii_sum: Option<f64>,
 ) -> StrongLineMetallicity {
-    let f_ha = f_halpha.max(1.0e-30);
-    let f_hb = f_hbeta.max(1.0e-30);
-    let log_n2 = (f_nii_6584 / f_ha).max(1.0e-12).log10();
-    let log_o3 = (f_oiii_5007 / f_hb).max(1.0e-12).log10();
+    let sanitize_pos = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let f_oiii_5007 = sanitize_pos(f_oiii_5007);
+    let f_oiii_4959 = sanitize_pos(f_oiii_4959);
+    let f_hbeta = sanitize_pos(f_hbeta);
+    let f_nii_6584 = sanitize_pos(f_nii_6584);
+    let f_halpha = sanitize_pos(f_halpha);
+    let inv_ha = 1.0 / f_halpha.max(1.0e-30);
+    let inv_hb = 1.0 / f_hbeta.max(1.0e-30);
+    let log_n2 = (f_nii_6584 * inv_ha).clamp(1.0e-12, 1.0e12).log10();
+    let log_o3 = (f_oiii_5007 * inv_hb).clamp(1.0e-12, 1.0e12).log10();
     let o3n2_index = log_o3 - log_n2;
 
     // Pettini & Pagel (2004): N2 calibrated over [-2.5, -0.3]
@@ -838,10 +976,10 @@ pub fn compute_strong_line_metallicity(
     let oh_o3n2_marino13 = 8.533 - 0.214 * o3n2_m13;
 
     let (log_r23, log_o32, oh_r23_branch, oh_r23_sanders24, log_u_o32) =
-        if let Some(oii) = f_oii_sum.filter(|&v| v > 0.0) {
-            let r23 = ((oii + f_oiii_4959.max(0.0) + f_oiii_5007.max(0.0)) / f_hb).max(1.0e-12);
+        if let Some(oii) = f_oii_sum.filter(|&v| v.is_finite() && v > 0.0) {
+            let r23 = ((oii + f_oiii_4959 + f_oiii_5007) * inv_hb).clamp(1.0e-12, 1.0e12);
             let lr23 = r23.log10();
-            let lo32 = (f_oiii_5007 / oii).max(1.0e-12).log10();
+            let lo32 = (f_oiii_5007 / oii).clamp(1.0e-12, 1.0e12).log10();
 
             // Select R23 branch using N2 and O32 (turnover near 12+log(O/H) ~ 8.0, log R23 ~ 0.96)
             let lower_branch = log_n2 < -1.1 || lo32 > 0.45;
@@ -853,7 +991,7 @@ pub fn compute_strong_line_metallicity(
             // Sanders et al. (2024) / Nakajima et al. (2022) quadratic R23 inversion around turnover
             // log R23 = 0.965 - 0.62 * (x - 8.05)^2  =>  x = 8.05 ± sqrt((0.965 - log R23) / 0.62)
             let delta = (0.965 - lr23).max(0.0);
-            let offset = (delta / 0.62).sqrt();
+            let offset = (delta * (1.0 / 0.62)).sqrt();
             let oh_r23 = if lower_branch {
                 (8.05 - offset).clamp(6.8, 8.05)
             } else {
@@ -885,36 +1023,15 @@ pub fn compute_strong_line_metallicity(
 // Demarcation Curve Sampling & Curated JWST Benchmark Presets
 // ============================================================================
 
-/// Sample all BPT and VO87 demarcation curves for interactive plotting.
-pub fn sample_diagnostic_curves(redshift: f64) -> DiagnosticCurves {
-    let mut bpt_nii_ke01 = Vec::with_capacity(81);
-    let mut bpt_nii_ka03 = Vec::with_capacity(81);
-    let mut bpt_nii_highz_jwst = Vec::with_capacity(81);
-    let mut bpt_nii_schawinski07 = Vec::with_capacity(32);
-    let mut vo87_sii_ke01 = Vec::with_capacity(81);
-    let mut vo87_sii_ke06_sy_liner = Vec::with_capacity(32);
-    let mut vo87_oi_ke01 = Vec::with_capacity(81);
-    let mut vo87_oi_ke06_sy_liner = Vec::with_capacity(48);
+const STEP_BPT: f64 = 2.8 / 80.0;
+const STEP_SII: f64 = 2.4 / 80.0;
+const STEP_OI: f64 = 2.5 / 80.0;
 
-    const STEP_BPT: f64 = 2.8 / 80.0;
-    const STEP_SII: f64 = 2.4 / 80.0;
-    const STEP_OI: f64 = 2.5 / 80.0;
-
-    let z_curve = if redshift > 4.0 { redshift } else { 6.0 };
+fn sample_highz_jwst_curve(z_curve: f64) -> Vec<CurvePoint> {
     let (hz_dx, hz_dy) = jwst_highz_bpt_shift(z_curve);
-
+    let mut bpt_nii_highz_jwst = Vec::with_capacity(81);
     for i in 0..=80 {
         let x = -2.2 + (i as f64) * STEP_BPT;
-        if let Some(y) = kewley01_bpt_nii(x) {
-            if (-1.5..=1.6).contains(&y) {
-                bpt_nii_ke01.push(CurvePoint { x, y });
-            }
-        }
-        if let Some(y) = kauffmann03_bpt_nii(x) {
-            if (-1.5..=1.6).contains(&y) {
-                bpt_nii_ka03.push(CurvePoint { x, y });
-            }
-        }
         let x_shifted = x - hz_dx;
         if x_shifted < 0.47 {
             let y = 0.61 / (x_shifted - 0.47) + 1.19 + hz_dy;
@@ -922,235 +1039,312 @@ pub fn sample_diagnostic_curves(redshift: f64) -> DiagnosticCurves {
                 bpt_nii_highz_jwst.push(CurvePoint { x, y });
             }
         }
-        if (-0.18..=0.55).contains(&x) {
-            let y = schawinski07_sy_liner_nii(x);
-            if (-1.5..=1.6).contains(&y) {
-                bpt_nii_schawinski07.push(CurvePoint { x, y });
-            }
-        }
     }
+    bpt_nii_highz_jwst
+}
 
-    for i in 0..=80 {
-        let x = -1.8 + (i as f64) * STEP_SII;
-        if let Some(y) = kewley01_vo87_sii(x) {
-            if (-1.5..=1.6).contains(&y) {
-                vo87_sii_ke01.push(CurvePoint { x, y });
+fn static_diagnostic_curves_z6() -> &'static DiagnosticCurves {
+    static CURVES_Z6: OnceLock<DiagnosticCurves> = OnceLock::new();
+    CURVES_Z6.get_or_init(|| {
+        let mut bpt_nii_ke01 = Vec::with_capacity(81);
+        let mut bpt_nii_ka03 = Vec::with_capacity(81);
+        let mut bpt_nii_schawinski07 = Vec::with_capacity(32);
+        let mut vo87_sii_ke01 = Vec::with_capacity(81);
+        let mut vo87_sii_ke06_sy_liner = Vec::with_capacity(32);
+        let mut vo87_oi_ke01 = Vec::with_capacity(81);
+        let mut vo87_oi_ke06_sy_liner = Vec::with_capacity(48);
+
+        for i in 0..=80 {
+            let x = -2.2 + (i as f64) * STEP_BPT;
+            if let Some(y) = kewley01_bpt_nii(x) {
+                if (-1.5..=1.6).contains(&y) {
+                    bpt_nii_ke01.push(CurvePoint { x, y });
+                }
+            }
+            if let Some(y) = kauffmann03_bpt_nii(x) {
+                if (-1.5..=1.6).contains(&y) {
+                    bpt_nii_ka03.push(CurvePoint { x, y });
+                }
+            }
+            if (-0.18..=0.55).contains(&x) {
+                let y = schawinski07_sy_liner_nii(x);
+                if (-1.5..=1.6).contains(&y) {
+                    bpt_nii_schawinski07.push(CurvePoint { x, y });
+                }
             }
         }
-        if (-0.31..=0.55).contains(&x) {
-            let y = kewley06_sy_liner_sii(x);
-            if (-1.5..=1.6).contains(&y) {
-                vo87_sii_ke06_sy_liner.push(CurvePoint { x, y });
+
+        for i in 0..=80 {
+            let x = -1.8 + (i as f64) * STEP_SII;
+            if let Some(y) = kewley01_vo87_sii(x) {
+                if (-1.5..=1.6).contains(&y) {
+                    vo87_sii_ke01.push(CurvePoint { x, y });
+                }
+            }
+            if (-0.31..=0.55).contains(&x) {
+                let y = kewley06_sy_liner_sii(x);
+                if (-1.5..=1.6).contains(&y) {
+                    vo87_sii_ke06_sy_liner.push(CurvePoint { x, y });
+                }
             }
         }
+
+        for i in 0..=80 {
+            let x = -2.6 + (i as f64) * STEP_OI;
+            if let Some(y) = kewley01_vo87_oi(x) {
+                if (-1.5..=1.6).contains(&y) {
+                    vo87_oi_ke01.push(CurvePoint { x, y });
+                }
+            }
+            if (-1.13..=0.1).contains(&x) {
+                let y = kewley06_sy_liner_oi(x);
+                if (-1.5..=1.6).contains(&y) {
+                    vo87_oi_ke06_sy_liner.push(CurvePoint { x, y });
+                }
+            }
+        }
+
+        DiagnosticCurves {
+            bpt_nii_ke01,
+            bpt_nii_ka03,
+            bpt_nii_highz_jwst: sample_highz_jwst_curve(6.0),
+            bpt_nii_schawinski07,
+            vo87_sii_ke01,
+            vo87_sii_ke06_sy_liner,
+            vo87_oi_ke01,
+            vo87_oi_ke06_sy_liner,
+        }
+    })
+}
+
+/// Sample all BPT and VO87 demarcation curves for interactive plotting.
+pub fn sample_diagnostic_curves(redshift: f64) -> DiagnosticCurves {
+    let base = static_diagnostic_curves_z6();
+    if redshift <= 4.0 || redshift == 6.0 {
+        return base.clone();
     }
-
-    for i in 0..=80 {
-        let x = -2.6 + (i as f64) * STEP_OI;
-        if let Some(y) = kewley01_vo87_oi(x) {
-            if (-1.5..=1.6).contains(&y) {
-                vo87_oi_ke01.push(CurvePoint { x, y });
-            }
-        }
-        if (-1.13..=0.1).contains(&x) {
-            let y = kewley06_sy_liner_oi(x);
-            if (-1.5..=1.6).contains(&y) {
-                vo87_oi_ke06_sy_liner.push(CurvePoint { x, y });
-            }
-        }
-    }
-
     DiagnosticCurves {
-        bpt_nii_ke01,
-        bpt_nii_ka03,
-        bpt_nii_highz_jwst,
-        bpt_nii_schawinski07,
-        vo87_sii_ke01,
-        vo87_sii_ke06_sy_liner,
-        vo87_oi_ke01,
-        vo87_oi_ke06_sy_liner,
+        bpt_nii_ke01: base.bpt_nii_ke01.clone(),
+        bpt_nii_ka03: base.bpt_nii_ka03.clone(),
+        bpt_nii_highz_jwst: sample_highz_jwst_curve(redshift),
+        bpt_nii_schawinski07: base.bpt_nii_schawinski07.clone(),
+        vo87_sii_ke01: base.vo87_sii_ke01.clone(),
+        vo87_sii_ke06_sy_liner: base.vo87_sii_ke06_sy_liner.clone(),
+        vo87_oi_ke01: base.vo87_oi_ke01.clone(),
+        vo87_oi_ke06_sy_liner: base.vo87_oi_ke06_sy_liner.clone(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StaticPresetSpec {
+    id: JwstNebularPresetId,
+    label: &'static str,
+    survey: &'static str,
+    instrument: &'static str,
+    redshift: f64,
+    citation: &'static str,
+    summary: &'static str,
+    fluxes: NebularLineFluxes,
+}
+
+const STATIC_PRESETS: [StaticPresetSpec; 7] = [
+    StaticPresetSpec {
+        id: JwstNebularPresetId::JadesGsZ7,
+        label: "JADES-GS-z7.28 (Direct Tₑ)",
+        survey: "JADES",
+        instrument: "JWST NIRSpec MSA + MIRI",
+        redshift: 7.28,
+        citation: "Cameron et al. (2023); Laseter et al. (2024)",
+        summary: "Metal-poor z = 7.28 starburst with strong [O III] 4363 and high-z BPT offset.",
+        fluxes: NebularLineFluxes {
+            oii_3726: Some(18.0),
+            oii_3729: Some(21.0),
+            oiii_4363: Some(15.2),
+            hbeta_4861: 100.0,
+            oiii_4959: Some(225.0),
+            oiii_5007: 670.0,
+            oi_6300: Some(2.6),
+            halpha_6563: 295.0,
+            nii_6584: 9.5,
+            sii_6716: Some(9.8),
+            sii_6731: Some(9.2),
+            ew_halpha_angstrom: Some(640.0),
+        },
+    },
+    StaticPresetSpec {
+        id: JwstNebularPresetId::Ceers1019,
+        label: "CEERS-1019 (z = 8.68 AGN/SF)",
+        survey: "CEERS",
+        instrument: "JWST NIRSpec Prism + G395M",
+        redshift: 8.68,
+        citation: "Larson et al. (2023); Tang et al. (2023)",
+        summary: "Epoch-of-reionization z = 8.68 broad-line AGN host with extreme [O III]/Hβ.",
+        fluxes: NebularLineFluxes {
+            oii_3726: Some(32.0),
+            oii_3729: Some(28.0),
+            oiii_4363: Some(18.5),
+            hbeta_4861: 100.0,
+            oiii_4959: Some(252.0),
+            oiii_5007: 750.0,
+            oi_6300: Some(8.5),
+            halpha_6563: 312.0,
+            nii_6584: 48.0,
+            sii_6716: Some(15.0),
+            sii_6731: Some(17.5),
+            ew_halpha_angstrom: Some(520.0),
+        },
+    },
+    StaticPresetSpec {
+        id: JwstNebularPresetId::GlassSmacs04590,
+        label: "SMACS 0723 / GLASS s04590 (z = 8.50)",
+        survey: "GLASS / ERO",
+        instrument: "JWST NIRSpec MSA",
+        redshift: 8.50,
+        citation: "Curti et al. (2023); Trump et al. (2023)",
+        summary: "Ultra-low-metallicity z = 8.50 ERO benchmark with hot Tₑ ~ 20,000 K.",
+        fluxes: NebularLineFluxes {
+            oii_3726: Some(12.5),
+            oii_3729: Some(14.5),
+            oiii_4363: Some(14.0),
+            hbeta_4861: 100.0,
+            oiii_4959: Some(128.0),
+            oiii_5007: 382.0,
+            oi_6300: Some(1.8),
+            halpha_6563: 288.0,
+            nii_6584: 4.2,
+            sii_6716: Some(6.2),
+            sii_6731: Some(5.4),
+            ew_halpha_angstrom: Some(780.0),
+        },
+    },
+    StaticPresetSpec {
+        id: JwstNebularPresetId::Ceers1027Z5,
+        label: "CEERS-1027 (z = 5.27 Starburst)",
+        survey: "CEERS",
+        instrument: "JWST NIRSpec G235M + G395M",
+        redshift: 5.27,
+        citation: "Sanders et al. (2024)",
+        summary: "Moderate-dust z = 5.27 galaxy with resolved [S II] & [O II] doublets.",
+        fluxes: NebularLineFluxes {
+            oii_3726: Some(58.0),
+            oii_3729: Some(65.0),
+            oiii_4363: Some(8.4),
+            hbeta_4861: 100.0,
+            oiii_4959: Some(186.0),
+            oiii_5007: 555.0,
+            oi_6300: Some(5.2),
+            halpha_6563: 336.0,
+            nii_6584: 26.0,
+            sii_6716: Some(22.0),
+            sii_6731: Some(20.5),
+            ew_halpha_angstrom: Some(390.0),
+        },
+    },
+    StaticPresetSpec {
+        id: JwstNebularPresetId::LocalStarForming,
+        label: "SDSS Local H II Reference (z = 0.05)",
+        survey: "SDSS DR7",
+        instrument: "Optical Fiber Reference",
+        redshift: 0.05,
+        citation: "Kauffmann et al. (2003)",
+        summary: "Canonical local star-forming H II region below the Kauffmann+03 curve.",
+        fluxes: NebularLineFluxes {
+            oii_3726: Some(92.0),
+            oii_3729: Some(125.0),
+            oiii_4363: None,
+            hbeta_4861: 100.0,
+            oiii_4959: Some(47.0),
+            oiii_5007: 140.0,
+            oi_6300: Some(5.0),
+            halpha_6563: 315.0,
+            nii_6584: 62.0,
+            sii_6716: Some(46.0),
+            sii_6731: Some(34.0),
+            ew_halpha_angstrom: Some(48.0),
+        },
+    },
+    StaticPresetSpec {
+        id: JwstNebularPresetId::LocalSeyfert2,
+        label: "Local Seyfert 2 AGN (z = 0.08)",
+        survey: "SDSS / Kewley+06",
+        instrument: "Optical / NIRSpec Reference",
+        redshift: 0.08,
+        citation: "Kewley et al. (2006); Cid Fernandes et al. (2011)",
+        summary: "Classical narrow-line Seyfert 2 above Kewley+01 across BPT, VO87, and WHAN.",
+        fluxes: NebularLineFluxes {
+            oii_3726: Some(120.0),
+            oii_3729: Some(112.0),
+            oiii_4363: Some(16.0),
+            hbeta_4861: 100.0,
+            oiii_4959: Some(318.0),
+            oiii_5007: 950.0,
+            oi_6300: Some(68.0),
+            halpha_6563: 360.0,
+            nii_6584: 340.0,
+            sii_6716: Some(115.0),
+            sii_6731: Some(110.0),
+            ew_halpha_angstrom: Some(45.0),
+        },
+    },
+    StaticPresetSpec {
+        id: JwstNebularPresetId::LocalLinerRetired,
+        label: "Local LINER / Retired Galaxy (z = 0.04)",
+        survey: "SDSS / WHAN",
+        instrument: "Optical Reference",
+        redshift: 0.04,
+        citation: "Cid Fernandes et al. (2011)",
+        summary: "Low-EW(Hα) retired galaxy that mimics LINER ratios in BPT/VO87.",
+        fluxes: NebularLineFluxes {
+            oii_3726: Some(95.0),
+            oii_3729: Some(120.0),
+            oiii_4363: None,
+            hbeta_4861: 100.0,
+            oiii_4959: Some(50.0),
+            oiii_5007: 150.0,
+            oi_6300: Some(72.0),
+            halpha_6563: 310.0,
+            nii_6584: 390.0,
+            sii_6716: Some(145.0),
+            sii_6731: Some(118.0),
+            ew_halpha_angstrom: Some(1.8),
+        },
+    },
+];
+
+#[inline]
+const fn find_static_preset(id: JwstNebularPresetId) -> &'static StaticPresetSpec {
+    match id {
+        JwstNebularPresetId::JadesGsZ7 => &STATIC_PRESETS[0],
+        JwstNebularPresetId::Ceers1019 => &STATIC_PRESETS[1],
+        JwstNebularPresetId::GlassSmacs04590 => &STATIC_PRESETS[2],
+        JwstNebularPresetId::Ceers1027Z5 => &STATIC_PRESETS[3],
+        JwstNebularPresetId::LocalStarForming => &STATIC_PRESETS[4],
+        JwstNebularPresetId::LocalSeyfert2 => &STATIC_PRESETS[5],
+        JwstNebularPresetId::LocalLinerRetired => &STATIC_PRESETS[6],
     }
 }
 
 /// Return curated JWST CEERS / JADES / GLASS high-z and local benchmark presets.
 pub fn get_jwst_nebular_presets() -> Vec<JwstNebularPresetSpec> {
-    vec![
-        JwstNebularPresetSpec {
-            id: JwstNebularPresetId::JadesGsZ7,
-            label: "JADES-GS-z7.28 (Direct Tₑ)".to_string(),
-            survey: "JADES".to_string(),
-            instrument: "JWST NIRSpec MSA + MIRI".to_string(),
-            redshift: 7.28,
-            citation: "Cameron et al. (2023); Laseter et al. (2024)".to_string(),
-            summary: "Metal-poor z = 7.28 starburst with strong [O III] 4363 and high-z BPT offset."
-                .to_string(),
-            fluxes: NebularLineFluxes {
-                oii_3726: Some(18.0),
-                oii_3729: Some(21.0),
-                oiii_4363: Some(15.2),
-                hbeta_4861: 100.0,
-                oiii_4959: Some(225.0),
-                oiii_5007: 670.0,
-                oi_6300: Some(2.6),
-                halpha_6563: 295.0,
-                nii_6584: 9.5,
-                sii_6716: Some(9.8),
-                sii_6731: Some(9.2),
-                ew_halpha_angstrom: Some(640.0),
-            },
-        },
-        JwstNebularPresetSpec {
-            id: JwstNebularPresetId::Ceers1019,
-            label: "CEERS-1019 (z = 8.68 AGN/SF)".to_string(),
-            survey: "CEERS".to_string(),
-            instrument: "JWST NIRSpec Prism + G395M".to_string(),
-            redshift: 8.68,
-            citation: "Larson et al. (2023); Tang et al. (2023)".to_string(),
-            summary: "Epoch-of-reionization z = 8.68 broad-line AGN host with extreme [O III]/Hβ."
-                .to_string(),
-            fluxes: NebularLineFluxes {
-                oii_3726: Some(32.0),
-                oii_3729: Some(28.0),
-                oiii_4363: Some(18.5),
-                hbeta_4861: 100.0,
-                oiii_4959: Some(252.0),
-                oiii_5007: 750.0,
-                oi_6300: Some(8.5),
-                halpha_6563: 312.0,
-                nii_6584: 48.0,
-                sii_6716: Some(15.0),
-                sii_6731: Some(17.5),
-                ew_halpha_angstrom: Some(520.0),
-            },
-        },
-        JwstNebularPresetSpec {
-            id: JwstNebularPresetId::GlassSmacs04590,
-            label: "SMACS 0723 / GLASS s04590 (z = 8.50)".to_string(),
-            survey: "GLASS / ERO".to_string(),
-            instrument: "JWST NIRSpec MSA".to_string(),
-            redshift: 8.50,
-            citation: "Curti et al. (2023); Trump et al. (2023)".to_string(),
-            summary: "Ultra-low-metallicity z = 8.50 ERO benchmark with hot Tₑ ~ 20,000 K."
-                .to_string(),
-            fluxes: NebularLineFluxes {
-                oii_3726: Some(12.5),
-                oii_3729: Some(14.5),
-                oiii_4363: Some(14.0),
-                hbeta_4861: 100.0,
-                oiii_4959: Some(128.0),
-                oiii_5007: 382.0,
-                oi_6300: Some(1.8),
-                halpha_6563: 288.0,
-                nii_6584: 4.2,
-                sii_6716: Some(6.2),
-                sii_6731: Some(5.4),
-                ew_halpha_angstrom: Some(780.0),
-            },
-        },
-        JwstNebularPresetSpec {
-            id: JwstNebularPresetId::Ceers1027Z5,
-            label: "CEERS-1027 (z = 5.27 Starburst)".to_string(),
-            survey: "CEERS".to_string(),
-            instrument: "JWST NIRSpec G235M + G395M".to_string(),
-            redshift: 5.27,
-            citation: "Sanders et al. (2024)".to_string(),
-            summary: "Moderate-dust z = 5.27 galaxy with resolved [S II] & [O II] doublets."
-                .to_string(),
-            fluxes: NebularLineFluxes {
-                oii_3726: Some(58.0),
-                oii_3729: Some(65.0),
-                oiii_4363: Some(8.4),
-                hbeta_4861: 100.0,
-                oiii_4959: Some(186.0),
-                oiii_5007: 555.0,
-                oi_6300: Some(5.2),
-                halpha_6563: 336.0,
-                nii_6584: 26.0,
-                sii_6716: Some(22.0),
-                sii_6731: Some(20.5),
-                ew_halpha_angstrom: Some(390.0),
-            },
-        },
-        JwstNebularPresetSpec {
-            id: JwstNebularPresetId::LocalStarForming,
-            label: "SDSS Local H II Reference (z = 0.05)".to_string(),
-            survey: "SDSS DR7".to_string(),
-            instrument: "Optical Fiber Reference".to_string(),
-            redshift: 0.05,
-            citation: "Kauffmann et al. (2003)".to_string(),
-            summary: "Canonical local star-forming H II region below the Kauffmann+03 curve."
-                .to_string(),
-            fluxes: NebularLineFluxes {
-                oii_3726: Some(92.0),
-                oii_3729: Some(125.0),
-                oiii_4363: None,
-                hbeta_4861: 100.0,
-                oiii_4959: Some(47.0),
-                oiii_5007: 140.0,
-                oi_6300: Some(5.0),
-                halpha_6563: 315.0,
-                nii_6584: 62.0,
-                sii_6716: Some(46.0),
-                sii_6731: Some(34.0),
-                ew_halpha_angstrom: Some(48.0),
-            },
-        },
-        JwstNebularPresetSpec {
-            id: JwstNebularPresetId::LocalSeyfert2,
-            label: "Local Seyfert 2 AGN (z = 0.08)".to_string(),
-            survey: "SDSS / Kewley+06".to_string(),
-            instrument: "Optical / NIRSpec Reference".to_string(),
-            redshift: 0.08,
-            citation: "Kewley et al. (2006); Cid Fernandes et al. (2011)".to_string(),
-            summary: "Classical narrow-line Seyfert 2 above Kewley+01 across BPT, VO87, and WHAN."
-                .to_string(),
-            fluxes: NebularLineFluxes {
-                oii_3726: Some(120.0),
-                oii_3729: Some(112.0),
-                oiii_4363: Some(16.0),
-                hbeta_4861: 100.0,
-                oiii_4959: Some(318.0),
-                oiii_5007: 950.0,
-                oi_6300: Some(68.0),
-                halpha_6563: 360.0,
-                nii_6584: 340.0,
-                sii_6716: Some(115.0),
-                sii_6731: Some(110.0),
-                ew_halpha_angstrom: Some(45.0),
-            },
-        },
-        JwstNebularPresetSpec {
-            id: JwstNebularPresetId::LocalLinerRetired,
-            label: "Local LINER / Retired Galaxy (z = 0.04)".to_string(),
-            survey: "SDSS / WHAN".to_string(),
-            instrument: "Optical Reference".to_string(),
-            redshift: 0.04,
-            citation: "Cid Fernandes et al. (2011)".to_string(),
-            summary: "Low-EW(Hα) retired galaxy that mimics LINER ratios in BPT/VO87."
-                .to_string(),
-            fluxes: NebularLineFluxes {
-                oii_3726: Some(95.0),
-                oii_3729: Some(120.0),
-                oiii_4363: None,
-                hbeta_4861: 100.0,
-                oiii_4959: Some(50.0),
-                oiii_5007: 150.0,
-                oi_6300: Some(72.0),
-                halpha_6563: 310.0,
-                nii_6584: 390.0,
-                sii_6716: Some(145.0),
-                sii_6731: Some(118.0),
-                ew_halpha_angstrom: Some(1.8),
-            },
-        },
-    ]
+    let mut out = Vec::with_capacity(STATIC_PRESETS.len());
+    for p in &STATIC_PRESETS {
+        out.push(JwstNebularPresetSpec {
+            id: p.id,
+            label: p.label.to_string(),
+            survey: p.survey.to_string(),
+            instrument: p.instrument.to_string(),
+            redshift: p.redshift,
+            citation: p.citation.to_string(),
+            summary: p.summary.to_string(),
+            fluxes: p.fluxes,
+        });
+    }
+    out
 }
 
-fn find_preset(id: JwstNebularPresetId) -> JwstNebularPresetSpec {
-    get_jwst_nebular_presets()
-        .into_iter()
-        .find(|p| p.id == id)
-        .expect("all JwstNebularPresetId variants exist")
+#[cfg(test)]
+fn find_preset(id: JwstNebularPresetId) -> &'static StaticPresetSpec {
+    find_static_preset(id)
 }
 
 // ============================================================================
@@ -1159,11 +1353,11 @@ fn find_preset(id: JwstNebularPresetId) -> JwstNebularPresetSpec {
 
 /// Run the full JWST NIRSpec/MIRI emission-line diagnostic analysis.
 pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnalysisResult, String> {
-    let preset = req.preset_id.map(find_preset);
-    let fluxes = match (&req.fluxes, &preset) {
-        (Some(f), _) => f.clone(),
-        (None, Some(p)) => p.fluxes.clone(),
-        (None, None) => find_preset(JwstNebularPresetId::JadesGsZ7).fluxes,
+    let preset = req.preset_id.map(find_static_preset);
+    let fluxes = match (req.fluxes, preset) {
+        (Some(f), _) => f,
+        (None, Some(p)) => p.fluxes,
+        (None, None) => STATIC_PRESETS[0].fluxes,
     };
 
     if !fluxes.hbeta_4861.is_finite() || fluxes.hbeta_4861 <= 0.0 {
@@ -1187,7 +1381,7 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
 
     let redshift = req
         .redshift
-        .or_else(|| preset.as_ref().map(|p| p.redshift))
+        .or_else(|| preset.map(|p| p.redshift))
         .filter(|z| z.is_finite())
         .unwrap_or(7.28)
         .clamp(0.0, 20.0);
@@ -1198,25 +1392,18 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| preset.as_ref().map(|p| p.label.clone()))
+        .or_else(|| preset.map(|p| p.label.to_string()))
         .unwrap_or_else(|| format!("JWST Target (z = {redshift:.2})"));
 
-    // 1. Balmer decrement dust extinction (hoist k_hb and k_ha across ebv + dereddening)
+    // 1. Balmer decrement dust extinction using compile-time k(lambda) table across all 11 lines
     let obs_ha_hb = fluxes.halpha_6563 / fluxes.hbeta_4861;
-    let k_hb = dust_k_lambda(req.dust_law, WAVE_HBETA_4861_A);
-    let k_ha = dust_k_lambda(req.dust_law, WAVE_HALPHA_6563_A);
+    let lk = line_dust_k(req.dust_law);
+    let k_hb = lk.hbeta_4861;
+    let k_ha = lk.halpha_6563;
     let ebv = balmer_decrement_ebv_with_k(obs_ha_hb, k_hb, k_ha);
     let r_v = req.dust_law.r_v();
     let a_v_mag = r_v * ebv;
     let applied_ebv = if req.apply_dust_correction { ebv } else { 0.0 };
-    let dered_exp_scale = 0.4 * LN_10 * applied_ebv;
-    let dered_with_k = |flux: f64, k_lam: f64| -> f64 {
-        if applied_ebv <= 0.0 {
-            flux
-        } else {
-            flux * (dered_exp_scale * k_lam).exp()
-        }
-    };
 
     let dust = DustExtinctionResult {
         law: req.dust_law,
@@ -1231,42 +1418,45 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         applied: req.apply_dust_correction,
     };
 
-    let dered = NebularLineFluxes {
-        oii_3726: fluxes
-            .oii_3726
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(|v| deredden_flux(v, WAVE_OII_3726_A, applied_ebv, req.dust_law)),
-        oii_3729: fluxes
-            .oii_3729
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(|v| deredden_flux(v, WAVE_OII_3729_A, applied_ebv, req.dust_law)),
-        oiii_4363: fluxes
-            .oiii_4363
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(|v| deredden_flux(v, WAVE_OIII_4363_A, applied_ebv, req.dust_law)),
-        hbeta_4861: dered_with_k(fluxes.hbeta_4861, k_hb),
-        oiii_4959: fluxes
-            .oiii_4959
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(|v| deredden_flux(v, WAVE_OIII_4959_A, applied_ebv, req.dust_law)),
-        oiii_5007: deredden_flux(fluxes.oiii_5007, WAVE_OIII_5007_A, applied_ebv, req.dust_law),
-        oi_6300: fluxes
-            .oi_6300
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(|v| deredden_flux(v, WAVE_OI_6300_A, applied_ebv, req.dust_law)),
-        halpha_6563: dered_with_k(fluxes.halpha_6563, k_ha),
-        nii_6584: deredden_flux(fluxes.nii_6584, WAVE_NII_6584_A, applied_ebv, req.dust_law),
-        sii_6716: fluxes
-            .sii_6716
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(|v| deredden_flux(v, WAVE_SII_6716_A, applied_ebv, req.dust_law)),
-        sii_6731: fluxes
-            .sii_6731
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(|v| deredden_flux(v, WAVE_SII_6731_A, applied_ebv, req.dust_law)),
-        ew_halpha_angstrom: fluxes
-            .ew_halpha_angstrom
-            .filter(|&v| v.is_finite() && v > 0.0),
+    let dered = if applied_ebv <= 0.0 {
+        NebularLineFluxes {
+            oii_3726: fluxes.oii_3726.filter(|&v| v.is_finite() && v > 0.0),
+            oii_3729: fluxes.oii_3729.filter(|&v| v.is_finite() && v > 0.0),
+            oiii_4363: fluxes.oiii_4363.filter(|&v| v.is_finite() && v > 0.0),
+            hbeta_4861: fluxes.hbeta_4861,
+            oiii_4959: fluxes.oiii_4959.filter(|&v| v.is_finite() && v > 0.0),
+            oiii_5007: fluxes.oiii_5007,
+            oi_6300: fluxes.oi_6300.filter(|&v| v.is_finite() && v > 0.0),
+            halpha_6563: fluxes.halpha_6563,
+            nii_6584: fluxes.nii_6584,
+            sii_6716: fluxes.sii_6716.filter(|&v| v.is_finite() && v > 0.0),
+            sii_6731: fluxes.sii_6731.filter(|&v| v.is_finite() && v > 0.0),
+            ew_halpha_angstrom: fluxes
+                .ew_halpha_angstrom
+                .filter(|&v| v.is_finite() && v > 0.0),
+        }
+    } else {
+        let dered_exp_scale = 0.4 * LN_10 * applied_ebv;
+        let dered_opt = |opt: Option<f64>, k_lam: f64| -> Option<f64> {
+            opt.filter(|&v| v.is_finite() && v > 0.0)
+                .map(|v| v * (dered_exp_scale * k_lam).exp())
+        };
+        NebularLineFluxes {
+            oii_3726: dered_opt(fluxes.oii_3726, lk.oii_3726),
+            oii_3729: dered_opt(fluxes.oii_3729, lk.oii_3729),
+            oiii_4363: dered_opt(fluxes.oiii_4363, lk.oiii_4363),
+            hbeta_4861: fluxes.hbeta_4861 * (dered_exp_scale * k_hb).exp(),
+            oiii_4959: dered_opt(fluxes.oiii_4959, lk.oiii_4959),
+            oiii_5007: fluxes.oiii_5007 * (dered_exp_scale * lk.oiii_5007).exp(),
+            oi_6300: dered_opt(fluxes.oi_6300, lk.oi_6300),
+            halpha_6563: fluxes.halpha_6563 * (dered_exp_scale * k_ha).exp(),
+            nii_6584: fluxes.nii_6584 * (dered_exp_scale * lk.nii_6584).exp(),
+            sii_6716: dered_opt(fluxes.sii_6716, lk.sii_6716),
+            sii_6731: dered_opt(fluxes.sii_6731, lk.sii_6731),
+            ew_halpha_angstrom: fluxes
+                .ew_halpha_angstrom
+                .filter(|&v| v.is_finite() && v > 0.0),
+        }
     };
 
     let f_4959 = dered
@@ -1417,43 +1607,55 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
 }
 
 fn build_benchmark_plot_points() -> Vec<BenchmarkPlotPoint> {
-    get_jwst_nebular_presets()
-        .into_iter()
-        .map(|p| {
-            let f = &p.fluxes;
-            let log_nii_ha = (f.nii_6584 / f.halpha_6563).log10();
-            let log_oiii_hb = (f.oiii_5007 / f.hbeta_4861).log10();
-            let log_sii_ha = match (f.sii_6716, f.sii_6731) {
-                (Some(a), Some(b)) if a + b > 0.0 => Some(((a + b) / f.halpha_6563).log10()),
-                _ => None,
-            };
-            let log_oi_ha = f
-                .oi_6300
-                .filter(|&v| v > 0.0)
-                .map(|v| (v / f.halpha_6563).log10());
-            let log_ew_halpha = f.ew_halpha_angstrom.filter(|&v| v > 0.0).map(f64::log10);
-            let bpt_nii_class = classify_bpt_nii(log_nii_ha, log_oiii_hb);
-            BenchmarkPlotPoint {
-                id: p.id,
-                label: p.label,
-                survey: p.survey,
-                redshift: p.redshift,
-                log_nii_ha,
-                log_oiii_hb,
-                log_sii_ha,
-                log_oi_ha,
-                log_ew_halpha,
-                bpt_nii_class,
+    static BENCHMARKS: OnceLock<Vec<BenchmarkPlotPoint>> = OnceLock::new();
+    BENCHMARKS
+        .get_or_init(|| {
+            let mut out = Vec::with_capacity(STATIC_PRESETS.len());
+            for p in &STATIC_PRESETS {
+                let f = &p.fluxes;
+                let inv_ha = 1.0 / f.halpha_6563;
+                let log_nii_ha = (f.nii_6584 * inv_ha).log10();
+                let log_oiii_hb = (f.oiii_5007 / f.hbeta_4861).log10();
+                let log_sii_ha = match (f.sii_6716, f.sii_6731) {
+                    (Some(a), Some(b)) if a + b > 0.0 => Some(((a + b) * inv_ha).log10()),
+                    _ => None,
+                };
+                let log_oi_ha = f
+                    .oi_6300
+                    .filter(|&v| v > 0.0)
+                    .map(|v| (v * inv_ha).log10());
+                let log_ew_halpha = f.ew_halpha_angstrom.filter(|&v| v > 0.0).map(f64::log10);
+                let bpt_nii_class = classify_bpt_nii(log_nii_ha, log_oiii_hb);
+                out.push(BenchmarkPlotPoint {
+                    id: p.id,
+                    label: p.label.to_string(),
+                    survey: p.survey.to_string(),
+                    redshift: p.redshift,
+                    log_nii_ha,
+                    log_oiii_hb,
+                    log_sii_ha,
+                    log_oi_ha,
+                    log_ew_halpha,
+                    bpt_nii_class,
+                });
             }
+            out
         })
-        .collect()
+        .clone()
 }
 
 /// Export nebular diagnostic results as RFC 4180 CSV.
 pub fn format_jwst_nebular_csv(res: &JwstNebularAnalysisResult) -> String {
     let mut out = String::with_capacity(1024);
-    out.push_str("parameter,value,units\n");
-    let _ = writeln!(out, "target,\"{}\",", res.label.replace('"', "\"\""));
+    out.push_str("parameter,value,units\ntarget,\"");
+    for ch in res.label.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push_str("\",\n");
     let _ = writeln!(out, "redshift,{:.4},", res.redshift);
     let _ = writeln!(out, "observed_ha_hb,{:.4},", res.dust.observed_ha_hb);
     let _ = writeln!(out, "e_b_minus_v,{:.4},mag", res.dust.e_b_minus_v);
@@ -1736,7 +1938,7 @@ mod tests {
             redshift: Some(7.0),
             dust_law: DustLaw::Cardelli89,
             apply_dust_correction: true,
-            fluxes: Some(base_fluxes.clone()),
+            fluxes: Some(base_fluxes),
         })
         .expect("full doublet should succeed");
         assert!(full.ne_oii.is_some());
@@ -1752,7 +1954,7 @@ mod tests {
         );
 
         // Only lambda3726 supplied -> must NOT treat single line as full doublet
-        let mut only_3726 = base_fluxes.clone();
+        let mut only_3726 = base_fluxes;
         only_3726.oii_3729 = None;
         let res_3726 = analyze_jwst_nebular(&JwstNebularRequest {
             preset_id: None,
@@ -2027,5 +2229,72 @@ mod tests {
         }
         assert!(res.csv.contains("direct_12_plus_log_oh"));
         assert!(res.apj_latex.contains("\\begin{deluxetable}"));
+    }
+
+    #[test]
+    fn wave112b_jwst_nebular_golden_parity() {
+        // 1. Compile-time const LineDustK bit-exact parity against runtime dust_k_lambda
+        for law in [DustLaw::Cardelli89, DustLaw::Calzetti00] {
+            let lk = line_dust_k(law);
+            for (got, wave) in [
+                (lk.oii_3726, WAVE_OII_3726_A),
+                (lk.oii_3729, WAVE_OII_3729_A),
+                (lk.oiii_4363, WAVE_OIII_4363_A),
+                (lk.hbeta_4861, WAVE_HBETA_4861_A),
+                (lk.oiii_4959, WAVE_OIII_4959_A),
+                (lk.oiii_5007, WAVE_OIII_5007_A),
+                (lk.oi_6300, WAVE_OI_6300_A),
+                (lk.halpha_6563, WAVE_HALPHA_6563_A),
+                (lk.nii_6584, WAVE_NII_6584_A),
+                (lk.sii_6716, WAVE_SII_6716_A),
+                (lk.sii_6731, WAVE_SII_6731_A),
+            ] {
+                let expected = dust_k_lambda(law, wave);
+                assert_eq!(got.to_bits(), expected.to_bits(), "{law:?} @ {wave}");
+            }
+        }
+
+        // 2. Cached diagnostic curves parity across z <= 4.0, z == 6.0, and z > 4.0
+        let c_z05 = sample_diagnostic_curves(0.05);
+        let c_z40 = sample_diagnostic_curves(4.0);
+        let c_z60 = sample_diagnostic_curves(6.0);
+        let c_z85 = sample_diagnostic_curves(8.5);
+        assert_eq!(c_z05.bpt_nii_ke01, c_z85.bpt_nii_ke01);
+        assert_eq!(c_z05.bpt_nii_ka03, c_z85.bpt_nii_ka03);
+        assert_eq!(c_z05.vo87_sii_ke01, c_z85.vo87_sii_ke01);
+        assert_eq!(c_z05.vo87_oi_ke01, c_z85.vo87_oi_ke01);
+        assert_eq!(c_z05.bpt_nii_highz_jwst, c_z40.bpt_nii_highz_jwst);
+        assert_eq!(c_z05.bpt_nii_highz_jwst, c_z60.bpt_nii_highz_jwst);
+        assert_ne!(c_z05.bpt_nii_highz_jwst, c_z85.bpt_nii_highz_jwst);
+
+        // 3. Full dereddening + strong-line + CSV quote escaping parity across all presets & laws
+        for preset in get_jwst_nebular_presets() {
+            for law in [DustLaw::Cardelli89, DustLaw::Calzetti00] {
+                for apply in [true, false] {
+                    let res = analyze_jwst_nebular(&JwstNebularRequest {
+                        preset_id: Some(preset.id),
+                        label: Some(format!("Target \"{}\"", preset.label)),
+                        redshift: None,
+                        dust_law: law,
+                        apply_dust_correction: apply,
+                        fluxes: None,
+                    })
+                    .unwrap();
+                    let ebv_used = if apply { res.dust.e_b_minus_v } else { 0.0 };
+                    let expected_o3 = deredden_flux(
+                        preset.fluxes.oiii_5007,
+                        WAVE_OIII_5007_A,
+                        ebv_used,
+                        law,
+                    );
+                    assert!(
+                        (res.dereddened_fluxes.oiii_5007 - expected_o3).abs()
+                            <= 1e-12 * expected_o3.max(1.0)
+                    );
+                    assert!(res.csv.contains(&format!("target,\"Target \"\"{}\"\"\",", preset.label)));
+                    assert_eq!(res.benchmarks.len(), 7);
+                }
+            }
+        }
     }
 }

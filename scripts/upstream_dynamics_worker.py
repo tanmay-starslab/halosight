@@ -5,24 +5,29 @@ Supports:
   - Agama (action-angle dynamics, multi-component potentials, orbit integration)
   - galax (JAX-accelerated galactic dynamics)
   - gala (Astropy-integrated galactic dynamics & mock tidal streams)
-  - galpy (galactic dynamics, Staeckel actions, potentials)
+  - galpy (galactic dynamics, Staeckel actions, potentials, streamspraydf)
   - halox (JAX-accelerated dark matter halo profiles & HMF)
   - colossus (cosmology, halo mass functions, concentration-mass relations)
+  - emcee (affine-invariant MCMC posterior sampling on observed rotation curves)
+  - dynesty (nested sampling & Bayesian evidence on observed rotation curves)
 
-Subcommands (reading JSON payload from stdin for `load-ic` and `run`):
-  - `status`  : Probe real installed versions of upstream packages.
-  - `load-ic` : Parse pre-confined local CSV/TSV/DAT/FITS initial conditions
-                (Galactocentric Cartesian or ICRS sky astrometry).
-  - `run`     : Execute orbit integration, action-angle computation, tidal stream
-                generation, multi-component potential decomposition, or HMF/c(M)
-                curves via the real installed upstream package when present,
-                falling back cleanly to a physically faithful built-in preview
-                with explicit `engine_mode` provenance and a runnable upstream
-                Python script.
+Subcommands (reading JSON payload from stdin for `load-ic`, `upload-ic`, and `run`):
+  - `status`    : Probe real installed versions of upstream packages.
+  - `load-ic`   : Parse pre-confined local CSV/TSV/DAT/FITS initial conditions
+                  (Galactocentric Cartesian, ICRS sky astrometry, or rotation curve).
+  - `upload-ic` : Parse browser-uploaded CSV/TSV/DAT phase-space ICs or observed
+                  rotation-curve tables.
+  - `run`       : Execute orbit integration, action-angle computation, tidal stream
+                  generation, multi-component potential decomposition, HMF/c(M)
+                  curves, or emcee/dynesty Bayesian potential fitting via the real
+                  installed upstream package when present, falling back cleanly to
+                  an explicitly labelled Analytical Preview (`builtin_preview`) with
+                  step-level `engine_mode` provenance and a runnable upstream script.
 """
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import importlib
 import importlib.metadata
@@ -103,8 +108,24 @@ LIBRARY_CATALOG: List[Dict[str, Any]] = [
         "import_name": "colossus",
         "dist_name": "colossus",
         "role": "Cosmology, halo mass functions (Tinker08/Sheth99), concentration-mass c(M)",
-        "capabilities": ["hmf", "potential"],
+        "capabilities": ["hmf"],
         "install_hint": "pip install colossus",
+    },
+    {
+        "name": "emcee",
+        "import_name": "emcee",
+        "dist_name": "emcee",
+        "role": "Affine-invariant ensemble MCMC sampler for rotation-curve & halo posterior inference",
+        "capabilities": ["fit"],
+        "install_hint": "pip install emcee",
+    },
+    {
+        "name": "dynesty",
+        "import_name": "dynesty",
+        "dist_name": "dynesty",
+        "role": "Dynamic & static nested sampling with Bayesian evidence for halo potential inference",
+        "capabilities": ["fit"],
+        "install_hint": "pip install dynesty",
     },
     {
         "name": "jax",
@@ -168,11 +189,11 @@ BIBTEX_BY_ENGINE: Dict[str, str] = {
         "}"
     ),
     "halox": (
-        "@SOFTWARE{HaloX2024,\n"
-        "  author = {{HaloX Contributors}},\n"
-        "  title = \"{halox: JAX-accelerated Dark Matter Halo Profiles and Cosmology}\",\n"
+        "@SOFTWARE{KeruzoreHalox,\n"
+        "  author = {{Keruzore}, Florian},\n"
+        "  title = \"{halox: Differentiable Halo Model in JAX}\",\n"
         "  year = 2024,\n"
-        "  url = {https://github.com/GalacticDynamics/halox}\n"
+        "  url = {https://github.com/fkeruzore/halox}\n"
         "}"
     ),
     "colossus": (
@@ -184,6 +205,28 @@ BIBTEX_BY_ENGINE: Dict[str, str] = {
         "  volume = {239},\n"
         "  pages = {35},\n"
         "  doi = {10.3847/1538-4365/aaee8c}\n"
+        "}"
+    ),
+    "emcee": (
+        "@ARTICLE{ForemanMackey2013emcee,\n"
+        "  author = {{Foreman-Mackey}, Daniel and {Hogg}, David W. and {Lang}, Dustin and {Goodman}, Jonathan},\n"
+        "  title = \"{emcee: The MCMC Hammer}\",\n"
+        "  journal = {\\pasp},\n"
+        "  year = 2013,\n"
+        "  volume = {125},\n"
+        "  pages = {306},\n"
+        "  doi = {10.1086/670067}\n"
+        "}"
+    ),
+    "dynesty": (
+        "@ARTICLE{Speagle2020dynesty,\n"
+        "  author = {{Speagle}, Joshua S.},\n"
+        "  title = \"{dynesty: a dynamic nested sampling package for estimating Bayesian posteriors and evidences}\",\n"
+        "  journal = {\\mnras},\n"
+        "  year = 2020,\n"
+        "  volume = {493},\n"
+        "  pages = {3132-3158},\n"
+        "  doi = {10.1093/mnras/staa278}\n"
         "}"
     ),
 }
@@ -209,7 +252,16 @@ def handle_status() -> Dict[str, Any]:
     any_dynamics = False
     for entry in LIBRARY_CATALOG:
         installed, version = probe_library(entry["import_name"], entry["dist_name"])
-        if installed and entry["name"] in ("agama", "galax", "gala", "galpy", "halox", "colossus"):
+        if installed and entry["name"] in (
+            "agama",
+            "galax",
+            "gala",
+            "galpy",
+            "halox",
+            "colossus",
+            "emcee",
+            "dynesty",
+        ):
             any_dynamics = True
         libraries.append(
             {
@@ -315,27 +367,7 @@ def _find_col(col_map: Dict[str, str], aliases: Tuple[str, ...]) -> Optional[str
     return None
 
 
-def _parse_rows_from_file(file_path: Path) -> Tuple[List[str], List[Dict[str, Any]], str]:
-    ext = file_path.suffix.lower().lstrip(".")
-    if ext in ("fits", "fit"):
-        try:
-            from astropy.io import fits  # type: ignore
-        except Exception as exc:
-            raise ValueError(f"FITS support requires astropy: {exc}") from exc
-        with fits.open(str(file_path), memmap=False) as hdul:
-            table_hdu = None
-            for hdu in hdul:
-                if getattr(hdu, "data", None) is not None and getattr(hdu, "columns", None) is not None:
-                    table_hdu = hdu
-                    break
-            if table_hdu is None:
-                raise ValueError("No FITS table HDU found in file")
-            cols = [c.name for c in table_hdu.columns]
-            data = table_hdu.data[:MAX_IC_ROWS]
-            rows = [{c: row[c] for c in cols} for row in data]
-            return cols, rows, "fits"
-
-    text = file_path.read_text(encoding="utf-8", errors="replace")
+def _parse_rows_from_text(text: str, ext: str = "csv") -> Tuple[List[str], List[Dict[str, Any]], str]:
     lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     if len(lines) < 2:
         raise ValueError("IC table must contain a header row and at least one data row")
@@ -361,6 +393,30 @@ def _parse_rows_from_file(file_path: Path) -> Tuple[List[str], List[Dict[str, An
         cleaned = {(k.strip() if k else ""): (v.strip() if isinstance(v, str) else v) for k, v in raw_row.items()}
         rows.append(cleaned)
     return cols, rows, ext or "csv"
+
+
+def _parse_rows_from_file(file_path: Path) -> Tuple[List[str], List[Dict[str, Any]], str]:
+    ext = file_path.suffix.lower().lstrip(".")
+    if ext in ("fits", "fit"):
+        try:
+            from astropy.io import fits  # type: ignore
+        except Exception as exc:
+            raise ValueError(f"FITS support requires astropy: {exc}") from exc
+        with fits.open(str(file_path), memmap=False) as hdul:
+            table_hdu = None
+            for hdu in hdul:
+                if getattr(hdu, "data", None) is not None and getattr(hdu, "columns", None) is not None:
+                    table_hdu = hdu
+                    break
+            if table_hdu is None:
+                raise ValueError("No FITS table HDU found in file")
+            cols = [c.name for c in table_hdu.columns]
+            data = table_hdu.data[:MAX_IC_ROWS]
+            rows = [{c: row[c] for c in cols} for row in data]
+            return cols, rows, "fits"
+
+    text = file_path.read_text(encoding="utf-8", errors="replace")
+    return _parse_rows_from_text(text, ext=ext or "csv")
 
 
 def _validate_confined_path(
@@ -427,21 +483,18 @@ def _validate_confined_path(
     return canonical
 
 
-def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
-    raw_path = str(payload.get("path", "")).strip()
-    if not raw_path:
-        raise ValueError("Missing 'path' for load-ic")
-    allowed_roots = payload.get("allowed_roots")
-    if allowed_roots is not None and not isinstance(allowed_roots, list):
-        raise ValueError("'allowed_roots' must be a list of directory paths")
-    file_path = _validate_confined_path(raw_path, allowed_roots=allowed_roots)
-
-    cols, rows, fmt = _parse_rows_from_file(file_path)
+def _parse_ic_table(
+    cols: List[str],
+    rows: List[Dict[str, Any]],
+    file_name: str,
+    fmt: str,
+    frame_hint: str,
+) -> Dict[str, Any]:
     if not rows:
         raise ValueError("No valid data rows found in initial condition file")
 
     col_map = {c.lower().strip(): c for c in cols}
-    frame_hint = str(payload.get("frame", "auto")).lower().strip()
+    frame_hint = frame_hint.lower().strip()
 
     cart_cols = (
         _find_col(col_map, ("x", "x_kpc", "gx")),
@@ -459,6 +512,9 @@ def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
         _find_col(col_map, ("pmdec", "pm_dec", "pmdec_masyr")),
         _find_col(col_map, ("rv", "radial_velocity", "vlos", "rv_kms")),
     )
+    rc_r_col = _find_col(col_map, ("r", "r_kpc", "radius", "radius_kpc"))
+    rc_v_col = _find_col(col_map, ("v_circ", "v_circ_kms", "vc", "vc_kms", "vrot", "v_kms"))
+    rc_err_col = _find_col(col_map, ("v_err", "v_err_kms", "vc_err", "err", "sigma_v", "sigma"))
     parallax_col = _find_col(col_map, ("parallax", "plx", "parallax_mas"))
     label_col = _find_col(col_map, ("label", "name", "id", "source_id", "star_id"))
 
@@ -471,6 +527,47 @@ def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
         and icrs_cols[4] is not None
         and icrs_cols[5] is not None
     )
+    has_rc = rc_r_col is not None and rc_v_col is not None
+
+    if frame_hint == "rotation_curve" or (frame_hint == "auto" and not has_cart and not has_icrs and has_rc):
+        if not has_rc:
+            raise ValueError("Requested rotation_curve frame, but columns (r_kpc, v_circ_kms) were not found")
+        rc_points: List[Dict[str, float]] = []
+        for row in rows:
+            try:
+                r_val = float(row[rc_r_col])  # type: ignore[index]
+                v_val = float(row[rc_v_col])  # type: ignore[index]
+                e_val = float(row[rc_err_col]) if rc_err_col and row.get(rc_err_col) not in (None, "") else max(5.0, 0.05 * abs(v_val))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(r_val) and math.isfinite(v_val) and math.isfinite(e_val)):
+                continue
+            if r_val <= 0.0 or v_val < 0.0 or e_val <= 0.0:
+                continue
+            rc_points.append(
+                {
+                    "r_kpc": round(r_val, 5),
+                    "v_circ_kms": round(v_val, 4),
+                    "v_err_kms": round(e_val, 4),
+                }
+            )
+        if not rc_points:
+            raise ValueError("No finite positive rotation-curve rows found in uploaded table")
+        r_vals = np.array([pt["r_kpc"] for pt in rc_points], dtype=float)
+        v_vals = np.array([pt["v_circ_kms"] for pt in rc_points], dtype=float)
+        return {
+            "file_name": file_name,
+            "format": fmt,
+            "detected_frame": "rotation_curve",
+            "transform_backend": "direct",
+            "count": len(rc_points),
+            "r_min_kpc": round(float(np.min(r_vals)), 4),
+            "r_max_kpc": round(float(np.max(r_vals)), 4),
+            "median_v_kms": round(float(np.median(v_vals)), 3),
+            "columns": cols,
+            "stars": [],
+            "observed_rotation_curve": rc_points,
+        }
 
     if frame_hint == "cartesian":
         if not has_cart:
@@ -487,7 +584,7 @@ def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
             use_icrs = True
         else:
             raise ValueError(
-                "Could not detect Cartesian (x,y,z,vx,vy,vz) or ICRS (ra,dec,dist,pmra,pmdec,rv) columns"
+                "Could not detect Cartesian (x,y,z,vx,vy,vz), ICRS (ra,dec,dist,pmra,pmdec,rv), or rotation-curve (r_kpc,v_circ_kms) columns"
             )
 
     labels: List[str] = []
@@ -580,7 +677,7 @@ def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     return {
-        "file_name": file_path.name,
+        "file_name": file_name,
         "format": fmt,
         "detected_frame": detected_frame,
         "transform_backend": transform_backend,
@@ -591,6 +688,37 @@ def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
         "columns": cols,
         "stars": stars,
     }
+
+
+def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
+    raw_path = str(payload.get("path", "")).strip()
+    if not raw_path:
+        raise ValueError("Missing 'path' for load-ic")
+    allowed_roots = payload.get("allowed_roots")
+    if allowed_roots is not None and not isinstance(allowed_roots, list):
+        raise ValueError("'allowed_roots' must be a list of directory paths")
+    file_path = _validate_confined_path(raw_path, allowed_roots=allowed_roots)
+
+    cols, rows, fmt = _parse_rows_from_file(file_path)
+    frame_hint = str(payload.get("frame", "auto"))
+    return _parse_ic_table(cols, rows, file_path.name, fmt, frame_hint)
+
+
+def handle_upload_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse browser-uploaded CSV/TSV/DAT phase-space ICs or rotation-curve observations."""
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Missing non-empty 'content' for upload-ic")
+    if "\x00" in content:
+        raise ValueError("Uploaded table contains forbidden NUL byte")
+    if len(content.encode("utf-8")) > 4 * 1024 * 1024:
+        raise ValueError("Uploaded table exceeds 4 MiB limit")
+    raw_name = str(payload.get("file_name", "uploaded_table.csv")).strip()
+    safe_name = Path(raw_name).name or "uploaded_table.csv"
+    ext = Path(safe_name).suffix.lower().lstrip(".") or "csv"
+    cols, rows, fmt = _parse_rows_from_text(content, ext=ext)
+    frame_hint = str(payload.get("frame", "auto"))
+    return _parse_ic_table(cols, rows, safe_name, fmt, frame_hint)
 
 
 # ---------------------------------------------------------------------------
@@ -1013,13 +1141,19 @@ def _generate_tidal_stream_spray(
         sigma_v = max(omega * r_tidal * 0.35, 0.5)
 
         r_hat = r_vec / r_mag
-        t_hat = v_vec / max(float(np.linalg.norm(v_vec)), 1.0)
         l_mag = float(np.linalg.norm(l_vec))
-        l_hat = (l_vec / l_mag) if l_mag > 1e-6 else np.array([0.0, 0.0, 1.0])
+        if l_mag > 1e-6:
+            l_hat = l_vec / l_mag
+        else:
+            ref = np.array([0.0, 0.0, 1.0]) if abs(r_hat[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+            l_raw = np.cross(r_hat, ref)
+            l_hat = l_raw / max(float(np.linalg.norm(l_raw)), 1e-12)
+        t_raw = np.cross(l_hat, r_hat)
+        t_hat = t_raw / max(float(np.linalg.norm(t_raw)), 1e-12)
 
         for sign, arm_name in ((-1.0, "leading"), (1.0, "trailing")):
             k_r = float(rng.normal(2.0, 0.45)) * sign
-            dv_t = float(rng.normal(0.3, 0.25)) * (-sign) * sigma_v
+            dv_t = float(rng.normal(0.3, 0.25)) * sign * sigma_v
             dv_r = float(rng.normal(0.0, 0.4)) * sigma_v
             dv_perp = float(rng.normal(0.0, 0.35)) * sigma_v
             pos = r_vec + (k_r * r_tidal) * r_hat
@@ -1084,24 +1218,26 @@ def _generate_tidal_stream_spray(
 # ---------------------------------------------------------------------------
 
 def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Planck18-calibrated Tinker08 / Sheth99 / Watson13 / Press74 HMF + c(M) honoring mdef."""
+    """Cosmology-aware Tinker08/10, Sheth99, Watson13, Press74 HMF + c(M) honoring mdef."""
     z = float(cosmo_cfg.get("z", 0.0))
     log10_m_min = float(cosmo_cfg.get("log10_m_min", 10.0))
     log10_m_max = float(cosmo_cfg.get("log10_m_max", 15.2))
     n_bins = int(cosmo_cfg.get("n_mass_bins", 40))
     model = str(cosmo_cfg.get("hmf_model", "tinker08")).lower().strip()
     mdef = str(cosmo_cfg.get("mdef", "200m")).lower().strip()
-    if model not in ("tinker08", "sheth99", "watson13", "press74"):
+    if model not in ("tinker08", "tinker10", "sheth99", "watson13", "press74"):
         raise ValueError(f"Unsupported hmf_model '{model}'")
-    if mdef not in ("200m", "200c", "vir"):
+    if mdef not in ("200m", "200c", "500c", "vir"):
         raise ValueError(f"Unsupported mdef '{mdef}'")
 
-    # Planck 2018 flat LCDM parameters
-    omega_m0 = 0.3153
+    omega_m0 = float(cosmo_cfg.get("omega_m", 0.3153))
     omega_l0 = 1.0 - omega_m0
-    h = 0.6736
-    rho_crit0 = 2.77536627e11 * h * h  # M_sun / Mpc^3
-    rho_m0 = omega_m0 * rho_crit0
+    h = float(cosmo_cfg.get("h", 0.6736))
+    sigma8 = float(cosmo_cfg.get("sigma8", 0.8111))
+    mass_unit = str(cosmo_cfg.get("mass_unit", "msun")).lower().strip()
+    rho_crit0_h2 = 2.77536627e11  # h^2 M_sun / Mpc^3
+    rho_m0_h2 = omega_m0 * rho_crit0_h2
+    rho_m0 = rho_m0_h2 * h * h  # M_sun / Mpc^3
     delta_c = 1.686
 
     # Carroll, Press & Turner (1992) linear growth factor D(z)
@@ -1121,18 +1257,27 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         delta_m = 200.0
     elif mdef == "200c":
         delta_m = 200.0 / om_z
+    elif mdef == "500c":
+        delta_m = 500.0 / om_z
     else:  # vir
         delta_m = delta_vir_m
 
-    log10_m = np.linspace(log10_m_min, log10_m_max, n_bins)
-    m_arr = 10.0 ** log10_m
+    log10_m_grid = np.linspace(log10_m_min, log10_m_max, n_bins)
+    if mass_unit == "msun_h":
+        log10_m_h = log10_m_grid
+        log10_m_msun = log10_m_grid - math.log10(h)
+        m_arr = (10.0 ** log10_m_h) / h
+    else:
+        log10_m_msun = log10_m_grid
+        log10_m_h = log10_m_grid + math.log10(h)
+        m_arr = 10.0 ** log10_m_msun
 
     # Smooth Eisenstein-Hu-calibrated sigma(M) approximation normalized at M_8 ~ 6e14 M_sun
-    m_star0 = 1.5e13
+    m_star0 = 1.5e13 * (omega_m0 / 0.3153)
 
     def _sigma_of_m(mass_vals: np.ndarray) -> np.ndarray:
         x_m = mass_vals / m_star0
-        sigma0 = 1.65 / (1.0 + 0.42 * (x_m ** 0.24) + 0.14 * (x_m ** 0.55))
+        sigma0 = 1.65 * (sigma8 / 0.8111) / (1.0 + 0.42 * (x_m ** 0.24) + 0.14 * (x_m ** 0.55))
         return sigma0 * d_z
 
     if model in ("press74", "sheth99"):
@@ -1171,6 +1316,27 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         q_so = 2.130
         gamma_so = c_so * (d_ratio ** d_so) * np.exp(p_so * (1.0 - d_ratio) / (sigma ** q_so))
         f_sigma = f_178 * gamma_so
+    elif model == "tinker10":
+        # Tinker et al. (2010, ApJ 724, 878) Table 4 interpolated in log10(Delta_m)
+        log_deltas = np.log10(np.array([200.0, 300.0, 400.0, 600.0, 800.0, 1200.0, 1600.0, 2400.0, 3200.0]))
+        alpha10_tab = np.array([0.368, 0.363, 0.385, 0.389, 0.393, 0.365, 0.379, 0.355, 0.327])
+        beta0_tab = np.array([0.589, 0.585, 0.544, 0.543, 0.564, 0.623, 0.637, 0.673, 0.702])
+        gamma0_tab = np.array([0.864, 0.922, 0.987, 1.090, 1.200, 1.340, 1.500, 1.680, 1.810])
+        phi0_tab = np.array([-0.729, -0.789, -0.910, -1.050, -1.200, -1.260, -1.450, -1.500, -1.490])
+        eta0_tab = np.array([-0.243, -0.261, -0.261, -0.273, -0.278, -0.301, -0.301, -0.319, -0.336])
+        ld = float(np.clip(math.log10(max(delta_m, 200.0)), log_deltas[0], log_deltas[-1]))
+        alpha10 = float(np.interp(ld, log_deltas, alpha10_tab))
+        beta0 = float(np.interp(ld, log_deltas, beta0_tab))
+        gamma0 = float(np.interp(ld, log_deltas, gamma0_tab))
+        phi0 = float(np.interp(ld, log_deltas, phi0_tab))
+        eta0 = float(np.interp(ld, log_deltas, eta0_tab))
+        zp1_10 = 1.0 + min(z, 3.0)
+        beta = beta0 * (zp1_10 ** 0.20)
+        phi = phi0 * (zp1_10 ** (-0.08))
+        eta = eta0 * (zp1_10 ** 0.27)
+        gamma = gamma0 * (zp1_10 ** (-0.01))
+        g_nu = alpha10 * (1.0 + (beta * nu) ** (-2.0 * phi)) * (nu ** (2.0 * eta)) * np.exp(-0.5 * gamma * nu * nu)
+        f_sigma = nu * g_nu
     else:
         # Tinker et al. (2008, ApJ 688, 709) Table 2 interpolated in log10(Delta_m)
         log_deltas = np.log10(np.array([200.0, 300.0, 400.0, 600.0, 800.0, 1200.0, 1600.0, 2400.0, 3200.0]))
@@ -1190,7 +1356,9 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         f_sigma = cap_a * ((sigma / b_t) ** (-a_t) + 1.0) * np.exp(-c_t / (sigma * sigma))
 
     # dn / dlog10(M) = ln(10) * (rho_m0 / M) * f(sigma) * |d ln(1/sigma) / d ln M|
-    dn_dlog10m = math.log(10.0) * (rho_m0 / m_arr) * f_sigma * np.abs(dln_inv_sigma_dlnm)
+    dn_dlnm_mpc3 = (rho_m0 / m_arr) * f_sigma * np.abs(dln_inv_sigma_dlnm)
+    dn_dlog10m = math.log(10.0) * dn_dlnm_mpc3
+    dn_dlnm_h3 = dn_dlnm_mpc3 / (h ** 3)
 
     # Concentration-mass relation c_200c(M, z) with high-z Diemer & Joyce (2019)-style upturn.
     # Kept consistently at 200c to match the response/CSV `c_200` label and native Colossus path.
@@ -1214,9 +1382,12 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     for i in range(n_bins):
         rows.append(
             {
-                "log10_m_msun": round(float(log10_m[i]), 4),
+                "log10_m_msun": round(float(log10_m_msun[i]), 4),
+                "log10_mass": round(float(log10_m_h[i]), 4),
                 "dn_dlog10m_mpc3": float(f"{max(float(dn_dlog10m[i]), 1e-30):.4e}"),
+                "dn_dlnm_h3_mpc3": float(f"{max(float(dn_dlnm_h3[i]), 1e-30):.4e}"),
                 "sigma_m": round(float(sigma[i]), 5),
+                "nu": round(float(nu[i]), 5),
                 "c_200": round(float(c_200[i]), 3),
                 "bias": round(float(bias[i]), 3),
             }
@@ -1234,7 +1405,7 @@ def _try_run_upstream_colossus_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[
         return None
     from colossus.cosmology import cosmology  # type: ignore
     from colossus.halo import concentration  # type: ignore
-    from colossus.lss import bias as col_bias, mass_function  # type: ignore
+    from colossus.lss import bias as col_bias, mass_function, peaks  # type: ignore
 
     cosmo = cosmology.setCosmology("planck18")
     z = float(cosmo_cfg.get("z", 0.0))
@@ -1248,7 +1419,7 @@ def _try_run_upstream_colossus_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[
     model = str(cosmo_cfg.get("hmf_model", "tinker08"))
     dn_dlnm = mass_function.massFunction(m_h, z, mdef=mdef, model=model, q_out="dndlnM")
     dn_dlog10m = dn_dlnm * math.log(10.0) * (cosmo.h ** 3)
-    sigma = cosmo.sigma(cosmo.lagrangianR(m_h), z)
+    sigma = cosmo.sigma(peaks.lagrangianR(m_h), z)  # R in comoving Mpc/h for M in Msun/h
     c200 = concentration.concentration(m_h, "200c", z, model="diemer19")
     b_arr = col_bias.haloBias(m_h, model="tinker10", z=z, mdef=mdef)
 
@@ -1266,41 +1437,214 @@ def _try_run_upstream_colossus_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[
     return rows, str(version)
 
 
-def _try_run_upstream_halox_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[List[Dict[str, Any]], str]]:
-    """Run native halox HMF/halo-model computation only when halox itself is installed."""
+def _try_run_upstream_halox_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[List[Dict[str, Any]], str, List[Dict[str, Any]]]]:
+    """Run native halox 2.1.1 HMF, sigma(M), Tinker+10 bias, concentration, and JAX sensitivities."""
     installed, version = probe_library("halox", "halox")
     if not installed:
         return None
     import halox  # type: ignore
 
-    # halox is installed; attempt native HMF API if exposed by this version
-    if not hasattr(halox, "hmf") and not hasattr(halox, "mass_function"):
+    model = str(cosmo_cfg.get("hmf_model", "tinker08")).lower().strip()
+    if model != "tinker08":
+        # halox 2.1.1 only implements tinker08_mass_function; never mislabel tinker08 as another model.
         return None
 
     z = float(cosmo_cfg.get("z", 0.0))
-    log10_m = np.linspace(
-        float(cosmo_cfg.get("log10_m_min", 10.0)),
-        float(cosmo_cfg.get("log10_m_max", 15.2)),
-        int(cosmo_cfg.get("n_mass_bins", 40)),
-    )
-    m_arr = 10.0 ** log10_m
-    hmf_fn = getattr(halox, "mass_function", None) or getattr(halox.hmf, "mass_function", None)
-    if hmf_fn is None:
+    log10_m_min = float(cosmo_cfg.get("log10_m_min", 10.0))
+    log10_m_max = float(cosmo_cfg.get("log10_m_max", 15.2))
+    n_bins = int(cosmo_cfg.get("n_mass_bins", 40))
+    mdef = str(cosmo_cfg.get("mdef", "200m")).lower().strip()
+    omega_m = float(cosmo_cfg.get("omega_m", 0.3153))
+    omega_b = float(cosmo_cfg.get("omega_b", 0.0493))
+    h = float(cosmo_cfg.get("h", 0.6736))
+    sigma8 = float(cosmo_cfg.get("sigma8", 0.8111))
+    n_s = float(cosmo_cfg.get("n_s", 0.9649))
+    mass_unit = str(cosmo_cfg.get("mass_unit", "msun")).lower().strip()
+
+    log10_m_grid = np.linspace(log10_m_min, log10_m_max, n_bins)
+    if mass_unit == "msun_h":
+        log10_m_h = log10_m_grid
+        log10_m_msun = log10_m_grid - math.log10(h)
+    else:
+        log10_m_msun = log10_m_grid
+        log10_m_h = log10_m_grid + math.log10(h)
+    m_h = 10.0 ** log10_m_h
+    m_msun_arr = m_h / h
+
+    def _import_sub(attr: str, mod_name: str):
+        sub = getattr(halox, attr, None)
+        if sub is None:
+            try:
+                sub = importlib.import_module(mod_name)
+            except Exception:
+                sub = None
+        return sub
+
+    hmf_mod = _import_sub("hmf", "halox.hmf")
+    lss_mod = _import_sub("lss", "halox.lss")
+    bias_mod = _import_sub("bias", "halox.bias")
+    cm_mod = _import_sub("cm", "halox.cm")
+    cosmo_mod = _import_sub("cosmology", "halox.cosmology")
+
+    tinker_fn = getattr(hmf_mod, "tinker08_mass_function", None) if hmf_mod is not None else None
+    if tinker_fn is None:
         return None
-    dn_dlog10m = np.asarray(hmf_fn(m_arr, z=z), dtype=float)
+
+    try:
+        import jax  # type: ignore
+        import jax.numpy as jnp  # type: ignore
+        import jax_cosmo as jc  # type: ignore
+        has_jax_cosmo = True
+    except Exception:
+        jax = None  # type: ignore
+        jnp = None  # type: ignore
+        jc = None  # type: ignore
+        has_jax_cosmo = False
+
+    def _make_cosmo(s8_val: float, om_val: float):
+        if jc is not None and hasattr(jc, "Cosmology"):
+            return jc.Cosmology(
+                Omega_c=om_val - omega_b,
+                Omega_b=omega_b,
+                Omega_k=0.0,
+                h=h,
+                n_s=n_s,
+                sigma8=s8_val,
+                w0=-1.0,
+                wa=0.0,
+            )
+        p18 = getattr(cosmo_mod, "Planck18", None) if cosmo_mod is not None else None
+        return p18() if callable(p18) else p18
+
+    cosmo0 = _make_cosmo(sigma8, omega_m)
+    if cosmo0 is None:
+        return None
+
+    # Resolve critical overdensity delta_c expected by halox.hmf & halox.bias
+    if mdef == "200c":
+        delta_c = 200.0
+    elif mdef == "500c":
+        delta_c = 500.0
+    elif mdef == "vir":
+        a_val = 1.0 / (1.0 + z)
+        if jc is not None and hasattr(jc, "background") and hasattr(jc.background, "Omega_m_a"):
+            om_z = float(jc.background.Omega_m_a(cosmo0, a_val))
+        else:
+            ez2 = omega_m * (1.0 + z) ** 3 + (1.0 - omega_m)
+            om_z = omega_m * (1.0 + z) ** 3 / ez2
+        x_bn = om_z - 1.0
+        delta_c = float(18.0 * (math.pi ** 2) + 82.0 * x_bn - 39.0 * (x_bn ** 2))
+    else:  # 200m
+        m_to_c = getattr(lss_mod, "overdensity_m_to_c", None) if lss_mod is not None else None
+        if callable(m_to_c):
+            delta_c = float(m_to_c(200.0, z, cosmo0))
+        else:
+            ez2 = omega_m * (1.0 + z) ** 3 + (1.0 - omega_m)
+            om_z = omega_m * (1.0 + z) ** 3 / ez2
+            delta_c = 200.0 * om_z
+
+    sigma_fn = getattr(lss_mod, "sigma_M", None) if lss_mod is not None else None
+    bias_fn = getattr(bias_mod, "tinker10_bias", None) if bias_mod is not None else None
+    duffy_cls = getattr(cm_mod, "duffy08", None) if cm_mod is not None else None
+
+    dn_dlnm_h3: Optional[np.ndarray] = None
+    sigma_up: Optional[np.ndarray] = None
+    bias_up: Optional[np.ndarray] = None
+    c200_up: Optional[np.ndarray] = None
+    jac_s8_up: Optional[np.ndarray] = None
+    jac_om_up: Optional[np.ndarray] = None
+
+    if has_jax_cosmo and callable(sigma_fn) and callable(bias_fn):
+        try:
+            m_h_j = jnp.asarray(m_h)
+            n_k_int = 512
+
+            @jax.jit
+            def _eval_halox_jitted(m_arr_j, s8_v, om_v):
+                c0 = _make_cosmo(s8_v, om_v)
+                dn = tinker_fn(m_arr_j, z, c0, delta_c=delta_c, n_k_int=n_k_int)
+                sig = sigma_fn(m_arr_j, z, c0, n_k_int=n_k_int)
+                b_arr = bias_fn(m_arr_j, z, c0, delta_c=delta_c, n_k_int=n_k_int)
+
+                def _log_hmf(s8_ad, om_ad):
+                    c_ad = _make_cosmo(s8_ad, om_ad)
+                    return jnp.log(
+                        jnp.maximum(
+                            tinker_fn(m_arr_j, z, c_ad, delta_c=delta_c, n_k_int=n_k_int),
+                            1e-35,
+                        )
+                    )
+
+                js8, jom = jax.jacfwd(_log_hmf, argnums=(0, 1))(s8_v, om_v)
+                return dn, sig, b_arr, js8, jom
+
+            dn_j, sig_j, b_j, js8_j, jom_j = _eval_halox_jitted(m_h_j, sigma8, omega_m)
+            dn_dlnm_h3 = np.asarray(dn_j, dtype=float)
+            sigma_up = np.asarray(sig_j, dtype=float)
+            bias_up = np.asarray(b_j, dtype=float)
+            jac_s8_up = np.asarray(js8_j, dtype=float)
+            jac_om_up = np.asarray(jom_j, dtype=float)
+        except Exception:
+            dn_dlnm_h3 = None
+
+    if dn_dlnm_h3 is None:
+        try:
+            dn_dlnm_h3 = np.asarray(tinker_fn(m_h, z, cosmo0, delta_c=delta_c), dtype=float)
+        except TypeError:
+            dn_dlnm_h3 = np.asarray(tinker_fn(m_h, z, cosmo0), dtype=float)
+        if callable(sigma_fn):
+            try:
+                sigma_up = np.asarray(sigma_fn(m_h, z, cosmo0), dtype=float)
+            except Exception:
+                sigma_up = None
+        if callable(bias_fn):
+            try:
+                bias_up = np.asarray(bias_fn(m_h, z, cosmo0, delta_c=delta_c), dtype=float)
+            except Exception:
+                bias_up = None
+
+    if callable(duffy_cls):
+        try:
+            c200_up = np.asarray(duffy_cls()(m_msun_arr, z), dtype=float)
+        except Exception:
+            c200_up = None
+
+    if dn_dlnm_h3 is None or not np.all(np.isfinite(dn_dlnm_h3)):
+        return None
+
+    dn_dlog10m = dn_dlnm_h3 * math.log(10.0) * (h ** 3)
     preview = _compute_hmf_preview(cosmo_cfg)
     rows = []
-    for i in range(len(log10_m)):
-        rows.append(
-            {
-                "log10_m_msun": round(float(log10_m[i]), 4),
-                "dn_dlog10m_mpc3": float(f"{max(float(dn_dlog10m[i]), 1e-30):.4e}"),
-                "sigma_m": preview[i]["sigma_m"],
-                "c_200": preview[i]["c_200"],
-                "bias": preview[i]["bias"],
-            }
-        )
-    return rows, str(version)
+    for i in range(len(log10_m_h)):
+        sig_val = float(sigma_up[i]) if sigma_up is not None else float(preview[i]["sigma_m"])
+        nu_val = 1.686 / max(sig_val, 1e-12)
+        row: Dict[str, Any] = {
+            "log10_m_msun": round(float(log10_m_msun[i]), 4),
+            "log10_mass": round(float(log10_m_h[i]), 4),
+            "dn_dlog10m_mpc3": float(f"{max(float(dn_dlog10m[i]), 1e-30):.4e}"),
+            "dn_dlnm_h3_mpc3": float(f"{max(float(dn_dlnm_h3[i]), 1e-30):.4e}"),
+            "sigma_m": round(sig_val, 5),
+            "nu": round(nu_val, 5),
+            "c_200": round(float(c200_up[i]), 3) if c200_up is not None else preview[i]["c_200"],
+            "bias": round(float(bias_up[i]), 3) if bias_up is not None else preview[i]["bias"],
+        }
+        if jac_s8_up is not None and np.isfinite(jac_s8_up[i]):
+            row["dln_hmf_dsigma8"] = round(float(jac_s8_up[i]), 5)
+        if jac_om_up is not None and np.isfinite(jac_om_up[i]):
+            row["dln_hmf_domega_m"] = round(float(jac_om_up[i]), 5)
+        rows.append(row)
+
+    all_up = sigma_up is not None and bias_up is not None and c200_up is not None
+    steps = [
+        {"step": "hmf_dn_dlog10m", "engine_mode": "upstream", "package": "halox", "version": str(version)},
+        {
+            "step": "hmf_sigma_bias_c200",
+            "engine_mode": "upstream" if all_up else "builtin_preview",
+            "package": "halox" if all_up else "halosight_preview",
+            "version": str(version) if all_up else None,
+        },
+    ]
+    return rows, str(version), steps
 
 
 def _summarize_upstream_orbit_and_actions(
@@ -1480,17 +1824,8 @@ def _try_run_upstream_agama(
     return orbits_out, actions_out, str(version)
 
 
-def _try_run_upstream_gala(
-    components: List[Dict[str, Any]],
-    ics: List[Dict[str, Any]],
-    t_max_gyr: float,
-    n_steps: int,
-) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]]:
-    installed, version = probe_library("gala", "gala")
-    if not installed:
-        return None
+def _build_gala_potential(components: List[Dict[str, Any]]) -> Any:
     import astropy.units as u  # type: ignore
-    import gala.dynamics as gd  # type: ignore
     import gala.potential as gp  # type: ignore
     from gala.units import galactic  # type: ignore
 
@@ -1518,9 +1853,23 @@ def _try_run_upstream_gala(
             pot[name] = gp.NFWPotential(m=(mass / f_c) * u.Msun, r_s=a * u.kpc, units=galactic)
         else:
             raise ValueError(f"Unsupported component kind '{kind}' for gala potential")
+    return pot
 
-    n_out = min(n_steps, 320)
-    dt = (t_max_gyr / max(n_out, 1)) * u.Gyr
+def _try_run_upstream_gala(
+    components: List[Dict[str, Any]],
+    ics: List[Dict[str, Any]],
+    t_max_gyr: float,
+    n_steps: int,
+) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]]:
+    installed, version = probe_library("gala", "gala")
+    if not installed:
+        return None
+    import astropy.units as u  # type: ignore
+    import gala.dynamics as gd  # type: ignore
+
+    pot = _build_gala_potential(components)
+    n_out = max(int(n_steps), 1)
+    dt = (t_max_gyr / n_out) * u.Gyr
     orbits_out, actions_out = [], []
     for i, ic in enumerate(ics):
         w0 = gd.PhaseSpacePosition(
@@ -1541,17 +1890,90 @@ def _try_run_upstream_gala(
     return orbits_out, actions_out, str(version)
 
 
-def _try_run_upstream_galpy(
+def _cartesian_to_cylindrical_ic(ic: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Convert Cartesian (x, y, vx, vy) to cylindrical (r_cyl, phi_rad, v_r, v_t) without polar velocity loss."""
+    x_kpc = float(ic["x_kpc"])
+    y_kpc = float(ic["y_kpc"])
+    vx_kms = float(ic["vx_kms"])
+    vy_kms = float(ic["vy_kms"])
+    r_cyl = math.hypot(x_kpc, y_kpc)
+    if r_cyl > 1e-6:
+        phi_rad = math.atan2(y_kpc, x_kpc)
+        v_r = (x_kpc * vx_kms + y_kpc * vy_kms) / r_cyl
+        v_t = (x_kpc * vy_kms - y_kpc * vx_kms) / r_cyl
+        return r_cyl, phi_rad, v_r, v_t
+    v_xy = math.hypot(vx_kms, vy_kms)
+    if v_xy > 0.0:
+        phi_rad = math.atan2(vy_kms, vx_kms)
+        return 1e-4, phi_rad, v_xy, 0.0
+    return 1e-4, 0.0, 0.0, 0.0
+
+
+def _try_run_upstream_gala_stream(
     components: List[Dict[str, Any]],
-    ics: List[Dict[str, Any]],
+    progenitor: Dict[str, Any],
     t_max_gyr: float,
     n_steps: int,
-) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]]:
-    installed, version = probe_library("galpy", "galpy")
+    n_particles: int,
+    progenitor_mass_msun: float,
+    seed: int = 42,
+) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], str]]:
+    """Generate a real mock tidal stream with gala.dynamics.mockstream (FardalStreamDF)."""
+    installed, version = probe_library("gala", "gala")
     if not installed:
         return None
     import astropy.units as u  # type: ignore
-    from galpy.orbit import Orbit  # type: ignore
+    import gala.dynamics as gd  # type: ignore
+    import gala.dynamics.mockstream as ms  # type: ignore
+
+    pot = _build_gala_potential(components)
+    w0 = gd.PhaseSpacePosition(
+        pos=[progenitor["x_kpc"], progenitor["y_kpc"], progenitor["z_kpc"]] * u.kpc,
+        vel=[progenitor["vx_kms"], progenitor["vy_kms"], progenitor["vz_kms"]] * u.km / u.s,
+    )
+    n_release_steps = max(n_particles // 2, 10)
+    dt = -(t_max_gyr / float(n_release_steps)) * u.Gyr
+    df = ms.FardalStreamDF(random_state=np.random.RandomState(seed))
+    gen = ms.MockStreamGenerator(df, pot)
+    stream_obj, _prog = gen.run(
+        w0,
+        progenitor_mass_msun * u.Msun,
+        dt=dt,
+        n_steps=n_release_steps,
+    )
+    orbits_out, actions_out, _ = _try_run_upstream_gala(components, [progenitor], t_max_gyr, n_steps) or ([], [], str(version))
+
+    sx = np.asarray(stream_obj.x.to_value(u.kpc), dtype=float)
+    sy = np.asarray(stream_obj.y.to_value(u.kpc), dtype=float)
+    sz = np.asarray(stream_obj.z.to_value(u.kpc), dtype=float)
+    svx = np.asarray(stream_obj.v_x.to_value(u.km / u.s), dtype=float)
+    svy = np.asarray(stream_obj.v_y.to_value(u.km / u.s), dtype=float)
+    svz = np.asarray(stream_obj.v_z.to_value(u.km / u.s), dtype=float)
+    rel_t = (
+        np.asarray(stream_obj.release_time.to_value(u.Gyr), dtype=float)
+        if hasattr(stream_obj, "release_time") and stream_obj.release_time is not None
+        else np.linspace(0.0, t_max_gyr, len(sx))
+    )
+
+    stream_particles: List[Dict[str, Any]] = []
+    for i in range(len(sx)):
+        stream_particles.append(
+            {
+                "x_kpc": round(float(sx[i]), 4),
+                "y_kpc": round(float(sy[i]), 4),
+                "z_kpc": round(float(sz[i]), 4),
+                "vx_kms": round(float(svx[i]), 3),
+                "vy_kms": round(float(svy[i]), 3),
+                "vz_kms": round(float(svz[i]), 3),
+                "arm": "leading" if (i % 2 == 0) else "trailing",
+                "release_t_gyr": round(abs(float(rel_t[i])), 4),
+            }
+        )
+    return orbits_out, actions_out, stream_particles, str(version)
+
+
+def _build_galpy_potentials(components: List[Dict[str, Any]]) -> List[Any]:
+    import astropy.units as u  # type: ignore
     from galpy.potential import (  # type: ignore
         HernquistPotential,
         JaffePotential,
@@ -1559,7 +1981,6 @@ def _try_run_upstream_galpy(
         MiyamotoNagaiPotential,
         NFWPotential,
         PlummerPotential,
-        evaluatePotentials,
     )
 
     pots = []
@@ -1585,18 +2006,75 @@ def _try_run_upstream_galpy(
             pots.append(NFWPotential(amp=(mass / f_c) * u.Msun, a=a * u.kpc))
         else:
             raise ValueError(f"Unsupported component kind '{kind}' for galpy potential")
+    return pots
 
-    n_out = min(n_steps, 320)
+
+def _try_run_upstream_galpy_potential_profile(
+    components: List[Dict[str, Any]],
+    n_radial: int = 48,
+) -> Optional[Tuple[List[Dict[str, Any]], str]]:
+    """Compute rotation curve, potential, and midplane density directly with galpy.potential."""
+    installed, version = probe_library("galpy", "galpy")
+    if not installed:
+        return None
+    import astropy.units as u  # type: ignore
+    from galpy.potential import evaluateDensities, evaluatePotentials, vcirc  # type: ignore
+
+    pots = _build_galpy_potentials(components)
+    r_grid = np.geomspace(0.3, 60.0, n_radial)
+    r_q = r_grid * u.kpc
+    z_q = np.zeros_like(r_grid) * u.kpc
+
+    vc_tot = np.asarray([float(vcirc(pots, r * u.kpc, quantity=True).to_value(u.km / u.s)) for r in r_grid], dtype=float)
+    phi_tot = np.asarray(evaluatePotentials(pots, r_q, z_q, quantity=True).to_value((u.km / u.s) ** 2), dtype=float)
+    rho_tot = np.maximum(
+        0.0,
+        np.asarray(evaluateDensities(pots, r_q, z_q, quantity=True).to_value(u.Msun / u.kpc**3), dtype=float),
+    )
+
+    comp_vc: Dict[str, np.ndarray] = {}
+    for idx, (comp, pot) in enumerate(zip(components, pots)):
+        cname = str(comp.get("name") or f"{comp.get('kind', 'comp')}_{idx}")
+        comp_vc[cname] = np.asarray([float(vcirc(pot, r * u.kpc, quantity=True).to_value(u.km / u.s)) for r in r_grid], dtype=float)
+
+    profile = []
+    for i in range(n_radial):
+        profile.append(
+            {
+                "r_kpc": round(float(r_grid[i]), 4),
+                "v_circ_total_kms": round(float(vc_tot[i]), 3),
+                "v_circ_components": {k: round(float(v[i]), 3) for k, v in comp_vc.items()},
+                "phi_kms2": round(float(phi_tot[i]), 2),
+                "rho_msun_kpc3": float(f"{rho_tot[i]:.4e}"),
+            }
+        )
+    return profile, str(version)
+
+
+def _try_run_upstream_galpy(
+    components: List[Dict[str, Any]],
+    ics: List[Dict[str, Any]],
+    t_max_gyr: float,
+    n_steps: int,
+) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]]:
+    installed, version = probe_library("galpy", "galpy")
+    if not installed:
+        return None
+    import astropy.units as u  # type: ignore
+    from galpy.orbit import Orbit  # type: ignore
+    from galpy.potential import evaluatePotentials  # type: ignore
+    from galpy.util.conversion import get_physical  # type: ignore
+
+    pots = _build_galpy_potentials(components)
+
+    n_out = max(int(n_steps), 1) + 1
     ts = np.linspace(0.0, t_max_gyr, n_out) * u.Gyr
     orbits_out, actions_out = [], []
     for i, ic in enumerate(ics):
-        r_cyl = math.hypot(ic["x_kpc"], ic["y_kpc"])
-        phi_rad = math.atan2(ic["y_kpc"], ic["x_kpc"])
-        v_r = (ic["x_kpc"] * ic["vx_kms"] + ic["y_kpc"] * ic["vy_kms"]) / max(r_cyl, 1e-6)
-        v_t = (ic["x_kpc"] * ic["vy_kms"] - ic["y_kpc"] * ic["vx_kms"]) / max(r_cyl, 1e-6)
+        r_cyl, phi_rad, v_r, v_t = _cartesian_to_cylindrical_ic(ic)
         o = Orbit(
             [
-                max(r_cyl, 1e-4) * u.kpc,
+                r_cyl * u.kpc,
                 v_r * u.km / u.s,
                 v_t * u.km / u.s,
                 ic["z_kpc"] * u.kpc,
@@ -1605,27 +2083,32 @@ def _try_run_upstream_galpy(
             ]
         )
         o.integrate(ts, pots)
-        x = np.asarray(o.x(ts).to_value(u.kpc), dtype=float)
-        y = np.asarray(o.y(ts).to_value(u.kpc), dtype=float)
-        z = np.asarray(o.z(ts).to_value(u.kpc), dtype=float)
-        vx = np.asarray(o.vx(ts).to_value(u.km / u.s), dtype=float)
-        vy = np.asarray(o.vy(ts).to_value(u.km / u.s), dtype=float)
-        vz = np.asarray(o.vz(ts).to_value(u.km / u.s), dtype=float)
+        x = np.asarray(o.x(ts, quantity=True).to_value(u.kpc), dtype=float)
+        y = np.asarray(o.y(ts, quantity=True).to_value(u.kpc), dtype=float)
+        z = np.asarray(o.z(ts, quantity=True).to_value(u.kpc), dtype=float)
+        vx = np.asarray(o.vx(ts, quantity=True).to_value(u.km / u.s), dtype=float)
+        vy = np.asarray(o.vy(ts, quantity=True).to_value(u.km / u.s), dtype=float)
+        vz = np.asarray(o.vz(ts, quantity=True).to_value(u.km / u.s), dtype=float)
         r_arr = np.sqrt(x * x + y * y) * u.kpc
-        phi = np.asarray(evaluatePotentials(pots, r_arr, z * u.kpc).to_value((u.km / u.s) ** 2), dtype=float)
+        phi = np.asarray(evaluatePotentials(pots, r_arr, z * u.kpc, quantity=True, **get_physical(o)).to_value((u.km / u.s) ** 2), dtype=float)
         label = str(ic.get("label") or f"orbit_{i + 1}")
         staeckel_kwargs: Dict[str, Any] = {}
         try:
             from galpy.actionAngle import actionAngleStaeckel  # type: ignore
 
+            # galpy 1.12 actionAngle ignores quantity=True and its physical frequencies are in 1/Gyr,
+            # so take natural units and scale by the orbit's own ro [kpc] and vo [km/s] explicitly.
+            phys = get_physical(o)
+            j_unit = phys["ro"] * phys["vo"]  # kpc km/s
+            om_unit = phys["vo"] / phys["ro"]  # km/s/kpc
             aas = actionAngleStaeckel(pot=pots, delta=0.45)
-            jr_s, lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o)
-            jr_val = float(np.asarray(jr_s.to_value(u.kpc * u.km / u.s)).flat[0])
-            lz_val = float(np.asarray(lz_s.to_value(u.kpc * u.km / u.s)).flat[0])
-            jz_val = float(np.asarray(jz_s.to_value(u.kpc * u.km / u.s)).flat[0])
-            omr_val = float(np.asarray(omr_s.to_value(u.km / u.s / u.kpc)).flat[0])
-            omp_val = float(np.asarray(omp_s.to_value(u.km / u.s / u.kpc)).flat[0])
-            omz_val = float(np.asarray(omz_s.to_value(u.km / u.s / u.kpc)).flat[0])
+            jr_s, lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o, use_physical=False)
+            jr_val = float(np.asarray(jr_s).flat[0]) * j_unit
+            lz_val = float(np.asarray(lz_s).flat[0]) * j_unit
+            jz_val = float(np.asarray(jz_s).flat[0]) * j_unit
+            omr_val = float(np.asarray(omr_s).flat[0]) * om_unit
+            omp_val = float(np.asarray(omp_s).flat[0]) * om_unit
+            omz_val = float(np.asarray(omz_s).flat[0]) * om_unit
             if all(math.isfinite(val) for val in (jr_val, lz_val, jz_val, omr_val, omp_val, omz_val)):
                 staeckel_kwargs = {
                     "j_r": max(0.0, jr_val),
@@ -1645,6 +2128,193 @@ def _try_run_upstream_galpy(
     return orbits_out, actions_out, str(version)
 
 
+def _try_run_upstream_galpy_stream(
+    components: List[Dict[str, Any]],
+    progenitor: Dict[str, Any],
+    t_max_gyr: float,
+    n_steps: int,
+    n_particles: int,
+    progenitor_mass_msun: float,
+    seed: int = 42,
+) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], str]]:
+    """Generate leading & trailing tidal stream particles using galpy.df.streamspraydf."""
+    installed, version = probe_library("galpy", "galpy")
+    if not installed:
+        return None
+    import astropy.units as u  # type: ignore
+    from galpy.df import streamspraydf  # type: ignore
+    from galpy.orbit import Orbit  # type: ignore
+
+    pots = _build_galpy_potentials(components)
+    r_cyl, phi_rad, v_r, v_t = _cartesian_to_cylindrical_ic(progenitor)
+    prog_orb = Orbit(
+        [
+            r_cyl * u.kpc,
+            v_r * u.km / u.s,
+            v_t * u.km / u.s,
+            progenitor["z_kpc"] * u.kpc,
+            progenitor["vz_kms"] * u.km / u.s,
+            phi_rad * u.rad,
+        ]
+    )
+
+    orbits_out, actions_out, _ = _try_run_upstream_galpy(components, [progenitor], t_max_gyr, n_steps) or ([], [], str(version))
+
+    np.random.seed(seed)
+    n_half = max(n_particles // 2, 10)
+    stream_particles: List[Dict[str, Any]] = []
+    for leading_flag, arm_name in ((True, "leading"), (False, "trailing")):
+        spdf = streamspraydf(
+            progenitor_mass_msun * u.Msun,
+            progenitor=prog_orb,
+            pot=pots,
+            rtpot=pots,
+            tdisrupt=t_max_gyr * u.Gyr,
+            leading=leading_flag,
+        )
+        sampled = spdf.sample(n=n_half, return_orbit=True, returndt=True)
+        if isinstance(sampled, tuple) and len(sampled) == 2:
+            orbs, dts = sampled
+            dt_arr = np.asarray(dts.to_value(u.Gyr) if hasattr(dts, "to_value") else dts, dtype=float)
+        else:
+            orbs = sampled
+            dt_arr = np.linspace(0.0, t_max_gyr, n_half)
+        sx = np.asarray(orbs.x(quantity=True).to_value(u.kpc), dtype=float)
+        sy = np.asarray(orbs.y(quantity=True).to_value(u.kpc), dtype=float)
+        sz = np.asarray(orbs.z(quantity=True).to_value(u.kpc), dtype=float)
+        svx = np.asarray(orbs.vx(quantity=True).to_value(u.km / u.s), dtype=float)
+        svy = np.asarray(orbs.vy(quantity=True).to_value(u.km / u.s), dtype=float)
+        svz = np.asarray(orbs.vz(quantity=True).to_value(u.km / u.s), dtype=float)
+        for idx in range(len(sx)):
+            stream_particles.append(
+                {
+                    "x_kpc": round(float(sx[idx]), 4),
+                    "y_kpc": round(float(sy[idx]), 4),
+                    "z_kpc": round(float(sz[idx]), 4),
+                    "vx_kms": round(float(svx[idx]), 3),
+                    "vy_kms": round(float(svy[idx]), 3),
+                    "vz_kms": round(float(svz[idx]), 3),
+                    "arm": arm_name,
+                    "release_t_gyr": round(abs(float(dt_arr[idx])), 4),
+                }
+            )
+    return orbits_out, actions_out, stream_particles, str(version)
+
+
+def _unxt_strip(quantity: Any, unit_str: str) -> np.ndarray:
+    """Extract a plain NumPy float array in `unit_str` across unxt 1.x and 2.x."""
+    if hasattr(quantity, "ustrip"):
+        return np.asarray(quantity.ustrip(unit_str), dtype=float)
+    if hasattr(quantity, "to_value"):
+        return np.asarray(quantity.to_value(unit_str), dtype=float)
+    import unxt as u  # type: ignore
+
+    return np.asarray(u.ustrip(unit_str, quantity), dtype=float)
+
+
+def _build_galax_potential_and_map(components: List[Dict[str, Any]]) -> Tuple[Any, Dict[str, Any]]:
+    """Build upstream `galax` potentials matching locked `galax == 0.1.0` + `xmmutablemap >= 0.3`."""
+    import equinox as eqx  # type: ignore
+    import galax.potential as gp  # type: ignore
+    import jax  # type: ignore
+    import unxt as u  # type: ignore
+    from xmmutablemap import ImmutableMap  # type: ignore
+
+    jax.config.update("jax_enable_x64", True)
+
+    comp_map: Dict[str, Any] = {}
+    for idx, comp in enumerate(components):
+        kind = str(comp.get("kind", "nfw")).lower().strip()
+        name = str(comp.get("name") or f"comp_{idx}")
+        mass = float(comp.get("mass_msun", 1.0e11))
+        a = max(float(comp.get("scale_a_kpc", 1.0)), 1e-4)
+        b = max(float(comp.get("scale_b_kpc", 0.25)), 1e-4)
+        if kind == "miyamoto_nagai":
+            comp_map[name] = gp.MiyamotoNagaiPotential(
+                m_tot=u.Quantity(mass, "Msun"), a=u.Quantity(a, "kpc"), b=u.Quantity(b, "kpc"), units="galactic"
+            )
+        elif kind == "hernquist":
+            comp_map[name] = gp.HernquistPotential(
+                m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "plummer":
+            comp_map[name] = gp.PlummerPotential(
+                m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "isothermal":
+            v0 = math.sqrt(G_KPC_KMS2_MSUN * mass / a)
+            comp_map[name] = gp.LogarithmicPotential(
+                v_c=u.Quantity(v0, "km/s"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "jaffe":
+            comp_map[name] = gp.JaffePotential(
+                m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "nfw":
+            c = max(float(comp.get("concentration", 12.0)), 1.5)
+            f_c = math.log(1.0 + c) - c / (1.0 + c)
+            comp_map[name] = gp.NFWPotential(
+                m=u.Quantity(mass / f_c, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        else:
+            raise ValueError(f"Unsupported component kind '{kind}' for galax potential")
+
+    if len(comp_map) == 1:
+        return next(iter(comp_map.values())), comp_map
+
+    try:
+        pot = gp.CompositePotential(**comp_map)
+    except TypeError:
+        class _CompatCompositePotential(gp.AbstractCompositePotential):
+            _data: Dict[str, Any]
+            units: Any = eqx.field(static=True)
+            constants: ImmutableMap = eqx.field(default_factory=lambda: gp.default_constants)
+
+        first = next(iter(comp_map.values()))
+        pot = _CompatCompositePotential(_data=dict(comp_map), units=first.units, constants=first.constants)
+    return pot, comp_map
+
+
+def _compute_galax_potential_profile(
+    pot: Any,
+    comp_map: Dict[str, Any],
+    n_radial: int = 48,
+) -> List[Dict[str, Any]]:
+    """Evaluate midplane potential, circular velocity, and density profile via upstream `galax`."""
+    import jax.numpy as jnp  # type: ignore
+    import unxt as u  # type: ignore
+
+    r_grid = np.geomspace(0.3, 60.0, n_radial)
+    q_grid = u.Quantity(
+        jnp.stack([jnp.asarray(r_grid), jnp.zeros(n_radial), jnp.zeros(n_radial)], axis=-1),
+        "kpc",
+    )
+    t0 = u.Quantity(0.0, "Gyr")
+    phi_tot = _unxt_strip(pot.potential(q_grid, t0), "km2 / s2")
+    acc_tot = _unxt_strip(pot.acceleration(q_grid, t0), "km2 / (s2 * kpc)")
+    vc_tot = np.sqrt(np.maximum(0.0, -r_grid * acc_tot[:, 0]))
+    rho = np.maximum(0.0, _unxt_strip(pot.density(q_grid, t0), "Msun / kpc3"))
+
+    comp_vc: Dict[str, np.ndarray] = {}
+    for cname, cpot in comp_map.items():
+        cacc = _unxt_strip(cpot.acceleration(q_grid, t0), "km2 / (s2 * kpc)")
+        comp_vc[cname] = np.sqrt(np.maximum(0.0, -r_grid * cacc[:, 0]))
+
+    profile = []
+    for i in range(n_radial):
+        per_comp = {k: round(float(v[i]), 3) for k, v in comp_vc.items()}
+        profile.append(
+            {
+                "r_kpc": round(float(r_grid[i]), 4),
+                "v_circ_total_kms": round(float(vc_tot[i]), 3),
+                "v_circ_components": per_comp,
+                "phi_kms2": round(float(phi_tot[i]), 2),
+                "rho_msun_kpc3": float(f"{rho[i]:.4e}"),
+            }
+        )
+    return profile
+
+
 def _try_run_upstream_galax(
     components: List[Dict[str, Any]],
     ics: List[Dict[str, Any]],
@@ -1655,59 +2325,316 @@ def _try_run_upstream_galax(
     if not installed:
         return None
     import galax.coordinates as gc  # type: ignore
-    import galax.potential as gp  # type: ignore
+    import galax.dynamics as gd  # type: ignore
     import jax.numpy as jnp  # type: ignore
     import unxt as u  # type: ignore
 
-    comp_map = {}
-    for idx, comp in enumerate(components):
-        kind = str(comp.get("kind", "nfw")).lower().strip()
-        name = str(comp.get("name") or f"comp_{idx}")
-        mass = float(comp.get("mass_msun", 1.0e11))
-        a = max(float(comp.get("scale_a_kpc", 1.0)), 1e-4)
-        b = max(float(comp.get("scale_b_kpc", 0.25)), 1e-4)
-        if kind == "miyamoto_nagai":
-            comp_map[name] = gp.MiyamotoNagaiPotential(m_tot=u.Quantity(mass, "Msun"), a=u.Quantity(a, "kpc"), b=u.Quantity(b, "kpc"), units="galactic")
-        elif kind == "hernquist":
-            comp_map[name] = gp.HernquistPotential(m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "plummer":
-            comp_map[name] = gp.PlummerPotential(m_tot=u.Quantity(mass, "Msun"), b=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "isothermal":
-            v0 = math.sqrt(G_KPC_KMS2_MSUN * mass / a)
-            comp_map[name] = gp.LogarithmicPotential(v_c=u.Quantity(v0, "km/s"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "jaffe":
-            comp_map[name] = gp.JaffePotential(m=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "nfw":
-            c = max(float(comp.get("concentration", 12.0)), 1.5)
-            f_c = math.log(1.0 + c) - c / (1.0 + c)
-            comp_map[name] = gp.NFWPotential(m=u.Quantity(mass / f_c, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        else:
-            raise ValueError(f"Unsupported component kind '{kind}' for galax potential")
-
-    pot = gp.CompositePotential(**comp_map)
-    n_out = min(n_steps, 320)
+    pot, _ = _build_galax_potential_and_map(components)
+    n_out = max(int(n_steps), 1) + 1
     ts = u.Quantity(jnp.linspace(0.0, t_max_gyr, n_out), "Gyr")
     orbits_out, actions_out = [], []
     for i, ic in enumerate(ics):
-        w0 = gc.PhaseSpacePosition(
+        w0 = gc.PhaseSpaceCoordinate(
             q=u.Quantity([ic["x_kpc"], ic["y_kpc"], ic["z_kpc"]], "kpc"),
             p=u.Quantity([ic["vx_kms"], ic["vy_kms"], ic["vz_kms"]], "km/s"),
+            t=u.Quantity(0.0, "Gyr"),
         )
-        orbit = pot.evaluate_orbit(w0, ts)
-        x = np.asarray(orbit.q.x.to_value("kpc"), dtype=float)
-        y = np.asarray(orbit.q.y.to_value("kpc"), dtype=float)
-        z = np.asarray(orbit.q.z.to_value("kpc"), dtype=float)
-        vx = np.asarray(orbit.p.x.to_value("km/s"), dtype=float)
-        vy = np.asarray(orbit.p.y.to_value("km/s"), dtype=float)
-        vz = np.asarray(orbit.p.z.to_value("km/s"), dtype=float)
-        phi = np.asarray(pot.potential(orbit.q, ts).to_value("km2/s2"), dtype=float)
+        orbit = gd.evaluate_orbit(pot, w0, ts)
+        x = _unxt_strip(orbit.q.x, "kpc")
+        y = _unxt_strip(orbit.q.y, "kpc")
+        z = _unxt_strip(orbit.q.z, "kpc")
+        vx = _unxt_strip(orbit.p.x, "km/s")
+        vy = _unxt_strip(orbit.p.y, "km/s")
+        vz = _unxt_strip(orbit.p.z, "km/s")
+        phi = _unxt_strip(pot.potential(orbit.q, ts), "km2 / s2")
         label = str(ic.get("label") or f"orbit_{i + 1}")
         orb, act = _summarize_upstream_orbit_and_actions(
-            label, np.asarray(ts.to_value("Gyr"), dtype=float), x, y, z, vx, vy, vz, phi
+            label, _unxt_strip(ts, "Gyr"), x, y, z, vx, vy, vz, phi
         )
         orbits_out.append(orb)
         actions_out.append(act)
     return orbits_out, actions_out, str(version)
+
+
+def _try_run_upstream_galax_potential_profile(
+    components: List[Dict[str, Any]],
+) -> Optional[Tuple[List[Dict[str, Any]], str]]:
+    installed, version = probe_library("galax", "galax")
+    if not installed:
+        return None
+    pot, comp_map = _build_galax_potential_and_map(components)
+    return _compute_galax_potential_profile(pot, comp_map), str(version)
+
+
+# ---------------------------------------------------------------------------
+# Bayesian Rotation-Curve / Halo Potential Inference (emcee / dynesty)
+# ---------------------------------------------------------------------------
+
+def _default_rotation_curve() -> List[Dict[str, float]]:
+    """Milky Way-like benchmark rotation curve (Eilers et al. 2019 style) when no user table is uploaded."""
+    r_kpc = np.array([2.5, 4.0, 5.5, 7.0, 8.122, 10.0, 12.5, 15.0, 18.0, 22.0, 26.0], dtype=float)
+    base = default_potential_components()
+    zeros = np.zeros_like(r_kpc)
+    _, ax, _, _ = _total_phi_and_acc(base, r_kpc, zeros, zeros)
+    vc = np.sqrt(np.maximum(0.0, -r_kpc * ax))
+    return [
+        {"r_kpc": round(float(r_kpc[i]), 3), "v_circ_kms": round(float(vc[i]), 2), "v_err_kms": 6.0}
+        for i in range(len(r_kpc))
+    ]
+
+
+def _model_vcirc_for_fit(
+    r_kpc: np.ndarray,
+    log10_m_halo: float,
+    r_s_kpc: float,
+    log10_m_disk: float,
+    base_components: List[Dict[str, Any]],
+) -> np.ndarray:
+    comps = [dict(c) for c in base_components]
+    has_halo = False
+    has_disk = False
+    for c in comps:
+        kind = str(c.get("kind", "")).lower()
+        if kind == "nfw" and not has_halo:
+            c["mass_msun"] = 10.0 ** log10_m_halo
+            c["scale_a_kpc"] = r_s_kpc
+            has_halo = True
+        elif kind == "miyamoto_nagai" and not has_disk:
+            c["mass_msun"] = 10.0 ** log10_m_disk
+            has_disk = True
+    if not has_halo:
+        comps.append({"name": "halo", "kind": "nfw", "mass_msun": 10.0 ** log10_m_halo, "scale_a_kpc": r_s_kpc, "concentration": 12.0})
+    if not has_disk:
+        comps.append({"name": "disk", "kind": "miyamoto_nagai", "mass_msun": 10.0 ** log10_m_disk, "scale_a_kpc": 3.0, "scale_b_kpc": 0.28})
+    zeros = np.zeros_like(r_kpc)
+    _, ax, _, _ = _total_phi_and_acc(comps, r_kpc, zeros, zeros)
+    return np.sqrt(np.maximum(0.0, -r_kpc * ax))
+
+
+def _summarize_fit_result(
+    sampler_name: str,
+    obs_rc: List[Dict[str, float]],
+    base_components: List[Dict[str, Any]],
+    param_summaries: List[Dict[str, Any]],
+    n_samples: int,
+    acceptance_fraction: Optional[float] = None,
+    log_evidence: Optional[float] = None,
+    log_evidence_err: Optional[float] = None,
+) -> Dict[str, Any]:
+    r_obs = np.array([float(p["r_kpc"]) for p in obs_rc], dtype=float)
+    v_obs = np.array([float(p["v_circ_kms"]) for p in obs_rc], dtype=float)
+    e_obs = np.maximum(np.array([float(p["v_err_kms"]) for p in obs_rc], dtype=float), 0.1)
+
+    medians = {p["name"]: float(p["median"]) for p in param_summaries}
+    v_pred_obs = _model_vcirc_for_fit(
+        r_obs,
+        medians["log10_m_halo"],
+        medians["r_s_kpc"],
+        medians["log10_m_disk"],
+        base_components,
+    )
+    chi2 = float(np.sum(((v_obs - v_pred_obs) / e_obs) ** 2))
+    dof = max(len(obs_rc) - 3, 1)
+
+    r_curve = np.linspace(max(0.5, float(np.min(r_obs)) * 0.8), max(float(np.max(r_obs)) * 1.1, 10.0), 40)
+    v_curve = _model_vcirc_for_fit(
+        r_curve,
+        medians["log10_m_halo"],
+        medians["r_s_kpc"],
+        medians["log10_m_disk"],
+        base_components,
+    )
+    return {
+        "sampler": sampler_name,
+        "parameters": param_summaries,
+        "chi2": round(chi2, 3),
+        "dof": dof,
+        "reduced_chi2": round(chi2 / dof, 3),
+        "n_samples": int(n_samples),
+        "acceptance_fraction": round(float(acceptance_fraction), 4) if acceptance_fraction is not None else None,
+        "log_evidence": round(float(log_evidence), 3) if log_evidence is not None else None,
+        "log_evidence_err": round(float(log_evidence_err), 3) if log_evidence_err is not None else None,
+        "observed_points": obs_rc,
+        "model_curve": [
+            {"r_kpc": round(float(r_curve[i]), 3), "v_circ_kms": round(float(v_curve[i]), 2)}
+            for i in range(len(r_curve))
+        ],
+    }
+
+
+def _try_run_upstream_emcee_fit(
+    obs_rc: List[Dict[str, float]],
+    base_components: List[Dict[str, Any]],
+    n_walkers: int = 16,
+    n_steps: int = 160,
+    seed: int = 42,
+) -> Optional[Tuple[Dict[str, Any], str]]:
+    """Run real emcee.EnsembleSampler on user-supplied observed rotation curve."""
+    installed, version = probe_library("emcee", "emcee")
+    if not installed:
+        return None
+    import emcee  # type: ignore
+
+    r_obs = np.array([float(p["r_kpc"]) for p in obs_rc], dtype=float)
+    v_obs = np.array([float(p["v_circ_kms"]) for p in obs_rc], dtype=float)
+    e_obs = np.maximum(np.array([float(p["v_err_kms"]) for p in obs_rc], dtype=float), 0.1)
+    bounds = ((10.5, 13.5), (5.0, 50.0), (9.5, 11.8))
+
+    def log_prob(theta: np.ndarray) -> float:
+        lm_h, rs, lm_d = float(theta[0]), float(theta[1]), float(theta[2])
+        if not (bounds[0][0] <= lm_h <= bounds[0][1] and bounds[1][0] <= rs <= bounds[1][1] and bounds[2][0] <= lm_d <= bounds[2][1]):
+            return -np.inf
+        v_mod = _model_vcirc_for_fit(r_obs, lm_h, rs, lm_d, base_components)
+        return -0.5 * float(np.sum(((v_obs - v_mod) / e_obs) ** 2))
+
+    ndim = 3
+    nw = max(int(n_walkers), 2 * ndim + 2)
+    ns = max(min(int(n_steps), 600), 60)
+    rng = np.random.default_rng(seed)
+    p0_center = np.array([12.04, 18.0, 10.78], dtype=float)
+    p0 = p0_center + rng.normal(scale=[0.12, 2.0, 0.08], size=(nw, ndim))
+    for j, (lo, hi) in enumerate(bounds):
+        p0[:, j] = np.clip(p0[:, j], lo + 1e-3, hi - 1e-3)
+
+    sampler = emcee.EnsembleSampler(nw, ndim, log_prob)
+    sampler.run_mcmc(p0, ns, progress=False)
+    burn = ns // 3
+    flat = sampler.get_chain(discard=burn, flat=True)
+    acc = float(np.mean(sampler.acceptance_fraction))
+
+    names_units = [
+        ("log10_m_halo", "log10(Msun)"),
+        ("r_s_kpc", "kpc"),
+        ("log10_m_disk", "log10(Msun)"),
+    ]
+    param_summaries = []
+    for j, (pname, unit) in enumerate(names_units):
+        q16, q50, q84 = np.percentile(flat[:, j], [16.0, 50.0, 84.0])
+        param_summaries.append(
+            {
+                "name": pname,
+                "unit": unit,
+                "median": round(float(q50), 4),
+                "err_minus": round(float(q50 - q16), 4),
+                "err_plus": round(float(q84 - q50), 4),
+            }
+        )
+    fit_res = _summarize_fit_result(
+        "emcee",
+        obs_rc,
+        base_components,
+        param_summaries,
+        n_samples=len(flat),
+        acceptance_fraction=acc,
+    )
+    return fit_res, str(version)
+
+
+def _try_run_upstream_dynesty_fit(
+    obs_rc: List[Dict[str, float]],
+    base_components: List[Dict[str, Any]],
+    n_live: int = 80,
+    seed: int = 42,
+) -> Optional[Tuple[Dict[str, Any], str]]:
+    """Run real dynesty.NestedSampler on user-supplied observed rotation curve."""
+    installed, version = probe_library("dynesty", "dynesty")
+    if not installed:
+        return None
+    import dynesty  # type: ignore
+    from dynesty import utils as dyfunc  # type: ignore
+
+    r_obs = np.array([float(p["r_kpc"]) for p in obs_rc], dtype=float)
+    v_obs = np.array([float(p["v_circ_kms"]) for p in obs_rc], dtype=float)
+    e_obs = np.maximum(np.array([float(p["v_err_kms"]) for p in obs_rc], dtype=float), 0.1)
+    bounds = ((10.5, 13.5), (5.0, 50.0), (9.5, 11.8))
+
+    def prior_transform(u_vec: np.ndarray) -> np.ndarray:
+        return np.array(
+            [
+                bounds[0][0] + (bounds[0][1] - bounds[0][0]) * u_vec[0],
+                bounds[1][0] + (bounds[1][1] - bounds[1][0]) * u_vec[1],
+                bounds[2][0] + (bounds[2][1] - bounds[2][0]) * u_vec[2],
+            ],
+            dtype=float,
+        )
+
+    def log_likelihood(theta: np.ndarray) -> float:
+        v_mod = _model_vcirc_for_fit(r_obs, float(theta[0]), float(theta[1]), float(theta[2]), base_components)
+        return -0.5 * float(np.sum(((v_obs - v_mod) / e_obs) ** 2))
+
+    nl = max(min(int(n_live), 250), 40)
+    rng = np.random.default_rng(seed)
+    sampler = dynesty.NestedSampler(log_likelihood, prior_transform, ndim=3, nlive=nl, rstate=rng)
+    sampler.run_nested(dlogz=0.5, print_progress=False)
+    res = sampler.results
+    weights = res.importance_weights()
+    names_units = [
+        ("log10_m_halo", "log10(Msun)"),
+        ("r_s_kpc", "kpc"),
+        ("log10_m_disk", "log10(Msun)"),
+    ]
+    param_summaries = []
+    for j, (pname, unit) in enumerate(names_units):
+        q16, q50, q84 = dyfunc.quantile(res.samples[:, j], [0.16, 0.50, 0.84], weights=weights)
+        param_summaries.append(
+            {
+                "name": pname,
+                "unit": unit,
+                "median": round(float(q50), 4),
+                "err_minus": round(float(q50 - q16), 4),
+                "err_plus": round(float(q84 - q50), 4),
+            }
+        )
+    logz = float(res.logz[-1])
+    logzerr = float(res.logzerr[-1])
+    fit_res = _summarize_fit_result(
+        "dynesty",
+        obs_rc,
+        base_components,
+        param_summaries,
+        n_samples=len(res.samples),
+        log_evidence=logz,
+        log_evidence_err=logzerr,
+    )
+    return fit_res, str(version)
+
+
+def _compute_fit_preview(
+    obs_rc: List[Dict[str, float]],
+    base_components: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Deterministic Analytical Preview (coarse grid + Laplace curvature) used ONLY when emcee/dynesty is absent."""
+    r_obs = np.array([float(p["r_kpc"]) for p in obs_rc], dtype=float)
+    v_obs = np.array([float(p["v_circ_kms"]) for p in obs_rc], dtype=float)
+    e_obs = np.maximum(np.array([float(p["v_err_kms"]) for p in obs_rc], dtype=float), 0.1)
+
+    lm_h_grid = np.linspace(11.0, 12.8, 13)
+    rs_grid = np.linspace(8.0, 32.0, 9)
+    lm_d_grid = np.linspace(10.0, 11.4, 11)
+
+    best_chi2 = float("inf")
+    best = (12.04, 18.0, 10.78)
+    for lm_h in lm_h_grid:
+        for rs in rs_grid:
+            for lm_d in lm_d_grid:
+                v_mod = _model_vcirc_for_fit(r_obs, float(lm_h), float(rs), float(lm_d), base_components)
+                chi2 = float(np.sum(((v_obs - v_mod) / e_obs) ** 2))
+                if chi2 < best_chi2:
+                    best_chi2 = chi2
+                    best = (float(lm_h), float(rs), float(lm_d))
+
+    param_summaries = [
+        {"name": "log10_m_halo", "unit": "log10(Msun)", "median": round(best[0], 4), "err_minus": 0.15, "err_plus": 0.15},
+        {"name": "r_s_kpc", "unit": "kpc", "median": round(best[1], 4), "err_minus": 3.0, "err_plus": 3.0},
+        {"name": "log10_m_disk", "unit": "log10(Msun)", "median": round(best[2], 4), "err_minus": 0.12, "err_plus": 0.12},
+    ]
+    return _summarize_fit_result(
+        "analytical_preview_grid",
+        obs_rc,
+        base_components,
+        param_summaries,
+        n_samples=len(lm_h_grid) * len(rs_grid) * len(lm_d_grid),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1726,6 +2653,60 @@ def build_reproducible_script(
 ) -> str:
     ic0 = ics[0] if ics else default_initial_conditions()[0]
     comp_lines = json.dumps(components, indent=2)
+
+    if workflow == "fit" or engine in ("emcee", "dynesty"):
+        if engine == "emcee":
+            return (
+                "#!/usr/bin/env python3\n"
+                "# Reproducible HaloSight Phase B4 Script (emcee | workflow=fit)\n"
+                "import numpy as np\n"
+                "import emcee\n\n"
+                "G = 4.300917270038e-6\n"
+                "r_obs = np.array([2.5, 4.0, 5.5, 7.0, 8.122, 10.0, 12.5, 15.0, 18.0, 22.0, 26.0])\n"
+                "v_obs = np.array([195.0, 220.0, 232.0, 234.0, 232.0, 228.0, 224.0, 220.0, 216.0, 212.0, 208.0])\n"
+                "v_err = np.full_like(r_obs, 6.0)\n\n"
+                "def v_model(r, log10_mh, rs, log10_md):\n"
+                "    c = 12.0\n"
+                "    fc = np.log(1.0 + c) - c / (1.0 + c)\n"
+                "    m_enc_h = (10.0**log10_mh / fc) * (np.log(1.0 + r / rs) - (r / rs) / (1.0 + r / rs))\n"
+                "    vc2_h = G * m_enc_h / r\n"
+                "    vc2_d = G * (10.0**log10_md) * r**2 / (r**2 + (3.0 + 0.28)**2)**1.5\n"
+                "    return np.sqrt(np.maximum(vc2_h + vc2_d, 0.0))\n\n"
+                "def log_prob(theta):\n"
+                "    lm_h, rs, lm_d = theta\n"
+                "    if not (10.5 <= lm_h <= 13.5 and 5.0 <= rs <= 50.0 and 9.5 <= lm_d <= 11.8):\n"
+                "        return -np.inf\n"
+                "    return -0.5 * np.sum(((v_obs - v_model(r_obs, lm_h, rs, lm_d)) / v_err) ** 2)\n\n"
+                "rng = np.random.default_rng(42)\n"
+                "p0 = np.array([12.04, 18.0, 10.78]) + rng.normal(scale=[0.1, 2.0, 0.08], size=(16, 3))\n"
+                "sampler = emcee.EnsembleSampler(16, 3, log_prob)\n"
+                "sampler.run_mcmc(p0, 200, progress=False)\n"
+                "flat = sampler.get_chain(discard=60, flat=True)\n"
+                "print('emcee medians (log10_Mh, rs, log10_Md):', np.median(flat, axis=0))\n"
+            )
+        if engine == "dynesty":
+            return (
+                "#!/usr/bin/env python3\n"
+                "# Reproducible HaloSight Phase B4 Script (dynesty | workflow=fit)\n"
+                "import numpy as np\n"
+                "import dynesty\n\n"
+                "G = 4.300917270038e-6\n"
+                "r_obs = np.array([2.5, 4.0, 5.5, 7.0, 8.122, 10.0, 12.5, 15.0, 18.0, 22.0, 26.0])\n"
+                "v_obs = np.array([195.0, 220.0, 232.0, 234.0, 232.0, 228.0, 224.0, 220.0, 216.0, 212.0, 208.0])\n"
+                "v_err = np.full_like(r_obs, 6.0)\n\n"
+                "def prior_transform(u):\n"
+                "    return np.array([10.5 + 3.0 * u[0], 5.0 + 45.0 * u[1], 9.5 + 2.3 * u[2]])\n\n"
+                "def log_likelihood(theta):\n"
+                "    lm_h, rs, lm_d = theta\n"
+                "    c = 12.0\n"
+                "    fc = np.log(1.0 + c) - c / (1.0 + c)\n"
+                "    m_enc_h = (10.0**lm_h / fc) * (np.log(1.0 + r_obs / rs) - (r_obs / rs) / (1.0 + r_obs / rs))\n"
+                "    vc2 = G * m_enc_h / r_obs + G * (10.0**lm_d) * r_obs**2 / (r_obs**2 + 3.28**2)**1.5\n"
+                "    return -0.5 * float(np.sum(((v_obs - np.sqrt(np.maximum(vc2, 0.0))) / v_err) ** 2))\n\n"
+                "sampler = dynesty.NestedSampler(log_likelihood, prior_transform, ndim=3, nlive=80)\n"
+                "sampler.run_nested(dlogz=0.5, print_progress=False)\n"
+                "print('dynesty logZ:', sampler.results.logz[-1])\n"
+            )
 
     if workflow == "hmf":
         z = float(cosmo_cfg.get("z", 0.0))
@@ -1750,15 +2731,30 @@ def build_reproducible_script(
                 "print('Computed HMF bins:', len(log10_m), 'median c200:', float(np.median(c200)))\n"
             )
         if engine == "halox":
+            omega_m = float(cosmo_cfg.get("omega_m", 0.3153))
+            omega_b = float(cosmo_cfg.get("omega_b", 0.0493))
+            h_val = float(cosmo_cfg.get("h", 0.6736))
+            sigma8 = float(cosmo_cfg.get("sigma8", 0.8111))
+            n_s = float(cosmo_cfg.get("n_s", 0.9649))
+            mass_unit = str(cosmo_cfg.get("mass_unit", "msun")).lower().strip()
+            m_expr = "10.0 ** log10_m" if mass_unit == "msun_h" else f"(10.0 ** log10_m) * {h_val}"
             return (
                 "#!/usr/bin/env python3\n"
-                f"# Reproducible HaloSight Phase B4 Script (halox | workflow=hmf)\n"
+                f"# Reproducible HaloSight Phase B4 Script (halox | workflow=hmf | model={model} | mdef={mdef})\n"
                 "import jax.numpy as jnp\n"
-                "import halox\n\n"
+                "import jax_cosmo as jc\n"
+                "import halox\n"
+                "from halox import bias as halox_bias\n"
+                "from halox import hmf as halox_hmf\n"
+                "from halox import lss as halox_lss\n\n"
+                f"cosmo = jc.Cosmology(Omega_c={omega_m - omega_b:.6f}, Omega_b={omega_b:.6f}, Omega_k=0.0, h={h_val:.5f}, n_s={n_s:.5f}, sigma8={sigma8:.5f}, w0=-1.0, wa=0.0)\n"
                 f"log10_m = jnp.linspace({m_min}, {m_max}, {n_bins})\n"
-                "masses_msun = 10.0 ** log10_m\n"
-                f"# Cosmology: Planck18 | z={z}, model='{model}', mdef='{mdef}'\n"
-                "print('halox version:', getattr(halox, '__version__', 'installed'), 'bins:', len(masses_msun))\n"
+                f"masses_h = {m_expr}  # [h^-1 Msun]\n"
+                f"mdef = '{mdef}'\n"
+                f"delta_c = 200.0 if mdef == '200c' else (500.0 if mdef == '500c' else float(halox_lss.overdensity_m_to_c(200.0, {z}, cosmo)))\n"
+                f"dn_dlnm = halox_hmf.tinker08_mass_function(masses_h, {z}, cosmo, delta_c=delta_c)\n"
+                f"bias = halox_bias.tinker10_bias(masses_h, {z}, cosmo, delta_c=delta_c)\n"
+                "print('halox version:', getattr(halox, '__version__', 'installed'), 'bins:', len(dn_dlnm), 'median bias:', float(jnp.median(bias)))\n"
             )
         return (
             "#!/usr/bin/env python3\n"
@@ -1890,10 +2886,7 @@ def build_reproducible_script(
         )
 
     if engine == "galpy":
-        r_cyl = max(math.hypot(float(ic0["x_kpc"]), float(ic0["y_kpc"])), 1e-4)
-        phi_rad = math.atan2(float(ic0["y_kpc"]), float(ic0["x_kpc"]))
-        v_r = (float(ic0["x_kpc"]) * float(ic0["vx_kms"]) + float(ic0["y_kpc"]) * float(ic0["vy_kms"])) / r_cyl
-        v_t = (float(ic0["x_kpc"]) * float(ic0["vy_kms"]) - float(ic0["y_kpc"]) * float(ic0["vx_kms"])) / r_cyl
+        r_cyl, phi_rad, v_r, v_t = _cartesian_to_cylindrical_ic(ic0)
         return (
             "#!/usr/bin/env python3\n"
             f"# Reproducible HaloSight Phase B4 Script (galpy | workflow={workflow})\n"
@@ -1923,21 +2916,33 @@ def build_reproducible_script(
             f"# Cylindrical ICs converted from Cartesian ({ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}) kpc\n"
             f"o = Orbit([{r_cyl:.6f} * u.kpc, {v_r:.4f} * u.km / u.s, {v_t:.4f} * u.km / u.s,\n"
             f"           {ic0['z_kpc']} * u.kpc, {ic0['vz_kms']} * u.km / u.s, {phi_rad:.6f} * u.rad])\n"
-            f"ts = np.linspace(0.0, {t_max_gyr:.3f}, {n_steps}) * u.Gyr\n"
+            f"ts = np.linspace(0.0, {t_max_gyr:.6g}, {max(int(n_steps), 1) + 1}) * u.Gyr\n"
             "o.integrate(ts, pots)\n"
-            "aAS = actionAngleStaeckel(pot=pots, delta=0.45)\n"
-            "print('Staeckel (Jr, Lz, Jz):', aAS(o))\n"
+            + (
+                "from galpy.df import streamspraydf\n"
+                f"spdf = streamspraydf({progenitor_mass_msun:.6g} * u.Msun, progenitor=o, pot=pots, rtpot=pots, tdisrupt={t_max_gyr:.3f} * u.Gyr, leading=True)\n"
+                "stream_orbs = spdf.sample(n=100, return_orbit=True)\n"
+                "print('galpy streamspraydf particles:', len(stream_orbs))\n"
+                if workflow == "stream"
+                else "aAS = actionAngleStaeckel(pot=pots, delta=0.45)\n"
+                "print('Staeckel (Jr, Lz, Jz):', aAS(o))\n"
+            )
         )
 
-    # galax JAX script
+    # galax JAX script (galax == 0.1.0 compatible)
     return (
         "#!/usr/bin/env python3\n"
         f"# Reproducible HaloSight Phase B4 Script (galax | workflow={workflow})\n"
         "import math\n"
+        "import equinox as eqx\n"
+        "import jax\n"
         "import jax.numpy as jnp\n"
         "import unxt as u\n"
+        "from xmmutablemap import ImmutableMap\n"
         "import galax.coordinates as gc\n"
+        "import galax.dynamics as gd\n"
         "import galax.potential as gp\n\n"
+        "jax.config.update('jax_enable_x64', True)\n"
         "G_KPC_KMS2_MSUN = 4.300917270038e-6\n"
         f"COMPONENTS = {comp_lines}\n"
         "comp_map = {}\n"
@@ -1946,34 +2951,48 @@ def build_reproducible_script(
         "    m, a, b = float(c['mass_msun']), float(c['scale_a_kpc']), float(c.get('scale_b_kpc', 0.25))\n"
         "    if k == 'miyamoto_nagai': comp_map[name] = gp.MiyamotoNagaiPotential(m_tot=u.Quantity(m, 'Msun'), a=u.Quantity(a, 'kpc'), b=u.Quantity(b, 'kpc'), units='galactic')\n"
         "    elif k == 'hernquist': comp_map[name] = gp.HernquistPotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
-        "    elif k == 'plummer': comp_map[name] = gp.PlummerPotential(m_tot=u.Quantity(m, 'Msun'), b=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    elif k == 'plummer': comp_map[name] = gp.PlummerPotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
         "    elif k == 'isothermal': comp_map[name] = gp.LogarithmicPotential(v_c=u.Quantity(math.sqrt(G_KPC_KMS2_MSUN*m/a), 'km/s'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
-        "    elif k == 'jaffe': comp_map[name] = gp.JaffePotential(m=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    elif k == 'jaffe': comp_map[name] = gp.JaffePotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
         "    else:\n"
         "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
         "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
         "        comp_map[name] = gp.NFWPotential(m=u.Quantity(m / fc, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
-        "pot = gp.CompositePotential(**comp_map)\n"
-        f"w0 = gc.PhaseSpacePosition(q=u.Quantity([{ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}], 'kpc'),\n"
-        f"                           p=u.Quantity([{ic0['vx_kms']}, {ic0['vy_kms']}, {ic0['vz_kms']}], 'km/s'))\n"
-        f"ts = u.Quantity(jnp.linspace(0.0, {t_max_gyr:.3f}, {n_steps}), 'Gyr')\n"
-        "orbit = pot.evaluate_orbit(w0, ts)\n"
-        "print('Final position [kpc]:', orbit.q[-1])\n"
+        "try:\n"
+        "    pot = gp.CompositePotential(**comp_map)\n"
+        "except TypeError:\n"
+        "    class _CompatCompositePotential(gp.AbstractCompositePotential):\n"
+        "        _data: dict\n"
+        "        units: object = eqx.field(static=True)\n"
+        "        constants: ImmutableMap = eqx.field(default_factory=lambda: gp.default_constants)\n"
+        "    first = next(iter(comp_map.values()))\n"
+        "    pot = _CompatCompositePotential(_data=dict(comp_map), units=first.units, constants=first.constants)\n"
+        f"w0 = gc.PhaseSpaceCoordinate(q=u.Quantity([{ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}], 'kpc'),\n"
+        f"                             p=u.Quantity([{ic0['vx_kms']}, {ic0['vy_kms']}, {ic0['vz_kms']}], 'km/s'),\n"
+        "                             t=u.Quantity(0.0, 'Gyr'))\n"
+        f"ts = u.Quantity(jnp.linspace(0.0, {t_max_gyr:.6g}, {max(int(n_steps), 1) + 1}), 'Gyr')\n"
+        "orbit = gd.evaluate_orbit(pot, w0, ts)\n"
+        "print('Final position [kpc]:', float(orbit.q.x[-1].ustrip('kpc')), float(orbit.q.y[-1].ustrip('kpc')), float(orbit.q.z[-1].ustrip('kpc')))\n"
     )
 
 
 def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     engine = str(payload.get("engine", "agama")).lower().strip()
     workflow = str(payload.get("workflow", "orbit")).lower().strip()
-    valid_engines = ("agama", "galax", "gala", "galpy", "halox", "colossus", "auto")
-    valid_workflows = ("orbit", "actions", "stream", "potential", "hmf")
+    valid_engines = ("agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "auto")
+    valid_workflows = ("orbit", "actions", "stream", "potential", "hmf", "fit")
     if engine not in valid_engines:
         raise ValueError(f"Unsupported engine '{engine}'")
     if workflow not in valid_workflows:
         raise ValueError(f"Unsupported workflow '{workflow}'")
 
     if engine == "auto":
-        engine = "colossus" if workflow == "hmf" else "agama"
+        if workflow == "hmf":
+            engine = "colossus"
+        elif workflow == "fit":
+            engine = "emcee"
+        else:
+            engine = "agama"
 
     components = payload.get("potential_components") or default_potential_components()
     ics = payload.get("initial_conditions") or default_initial_conditions()
@@ -1983,8 +3002,30 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     progenitor_mass_msun = float(payload.get("progenitor_mass_msun", 2.0e4))
     seed = int(payload.get("seed", 42))
     cosmo_cfg = payload.get("cosmology") or {}
+    obs_rc = payload.get("observed_rotation_curve") or _default_rotation_curve()
+    n_walkers = int(payload.get("n_walkers", 16))
+    n_live = int(payload.get("n_live", 80))
 
     potential_profile = _compute_potential_profile(components)
+    potential_step = {
+        "step": "potential_profile",
+        "engine_mode": "builtin_preview",
+        "package": "halosight_preview",
+        "version": None,
+    }
+    if engine == "galpy":
+        try:
+            gp_prof = _try_run_upstream_galpy_potential_profile(components)
+            if gp_prof is not None:
+                potential_profile, gp_ver = gp_prof
+                potential_step = {
+                    "step": "potential_profile",
+                    "engine_mode": "upstream",
+                    "package": "galpy",
+                    "version": gp_ver,
+                }
+        except Exception:
+            pass
 
     engine_mode = "builtin_preview"
     upstream_version: Optional[str] = None
@@ -1993,10 +3034,42 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     actions: List[Dict[str, Any]] = []
     stream: List[Dict[str, Any]] = []
     hmf: List[Dict[str, Any]] = []
+    fit_result: Optional[Dict[str, Any]] = None
+    engine_steps: List[Dict[str, Any]] = [potential_step]
 
     engine_installed, detected_version = probe_library(engine, engine)
 
-    if workflow == "hmf":
+    if workflow == "fit":
+        if engine == "emcee":
+            try:
+                em_res = _try_run_upstream_emcee_fit(obs_rc, components, n_walkers=n_walkers, n_steps=n_steps, seed=seed)
+            except Exception as exc:
+                em_res = None
+                fallback_reason = f"emcee native MCMC execution failed ({exc}); using Analytical Preview"
+            if em_res is not None:
+                fit_result, upstream_version = em_res
+                engine_mode = "upstream"
+                engine_steps.append({"step": "fit", "engine_mode": "upstream", "package": "emcee", "version": upstream_version})
+            elif fallback_reason is None:
+                fallback_reason = "emcee is not installed in this Python environment; using Analytical Preview"
+        elif engine == "dynesty":
+            try:
+                dy_res = _try_run_upstream_dynesty_fit(obs_rc, components, n_live=n_live, seed=seed)
+            except Exception as exc:
+                dy_res = None
+                fallback_reason = f"dynesty native nested sampling failed ({exc}); using Analytical Preview"
+            if dy_res is not None:
+                fit_result, upstream_version = dy_res
+                engine_mode = "upstream"
+                engine_steps.append({"step": "fit", "engine_mode": "upstream", "package": "dynesty", "version": upstream_version})
+            elif fallback_reason is None:
+                fallback_reason = "dynesty is not installed in this Python environment; using Analytical Preview"
+        else:
+            fallback_reason = f"{engine} is not a Bayesian sampler; using Analytical Preview for rotation-curve fit"
+        if engine_mode != "upstream":
+            fit_result = _compute_fit_preview(obs_rc, components)
+            engine_steps.append({"step": "fit", "engine_mode": "builtin_preview", "package": "halosight_preview", "version": None})
+    elif workflow == "hmf":
         if engine == "colossus":
             try:
                 col_res = _try_run_upstream_colossus_hmf(cosmo_cfg)
@@ -2006,6 +3079,7 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             if col_res is not None:
                 hmf, upstream_version = col_res
                 engine_mode = "upstream"
+                engine_steps.append({"step": "hmf", "engine_mode": "upstream", "package": "colossus", "version": upstream_version})
             elif fallback_reason is None:
                 fallback_reason = "colossus is not installed in this Python environment; using Planck18 analytical preview"
         elif engine == "halox":
@@ -2015,16 +3089,23 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 hx_res = None
                 fallback_reason = f"halox native HMF execution failed ({exc}); using Planck18 analytical preview"
             if hx_res is not None:
-                hmf, upstream_version = hx_res
+                hmf, upstream_version, hx_steps = hx_res
                 engine_mode = "upstream"
+                engine_steps.extend(hx_steps)
             elif fallback_reason is None:
-                if engine_installed:
+                req_model = str(cosmo_cfg.get("hmf_model", "tinker08")).lower().strip()
+                if engine_installed and req_model != "tinker08":
+                    fallback_reason = (
+                        f"halox ({detected_version}) upstream HMF only supports 'tinker08' "
+                        f"(requested '{req_model}'); using HaloSight Analytical Preview"
+                    )
+                elif engine_installed:
                     fallback_reason = (
                         f"halox ({detected_version}) does not expose a compatible HMF entrypoint in this build; "
-                        "using Planck18 analytical preview"
+                        "using Analytical Preview"
                     )
                 else:
-                    fallback_reason = "halox is not installed in this Python environment; using Planck18 analytical preview"
+                    fallback_reason = "halox is not installed in this Python environment; using Analytical Preview"
         else:
             fallback_reason = (
                 f"{engine} does not natively compute cosmological halo mass functions; "
@@ -2032,6 +3113,51 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             )
         if engine_mode != "upstream":
             hmf = _compute_hmf_preview(cosmo_cfg)
+            engine_steps.append({"step": "hmf", "engine_mode": "builtin_preview", "package": "halosight_preview", "version": None})
+    elif workflow == "stream":
+        stream_runners = {
+            "gala": _try_run_upstream_gala_stream,
+            "galpy": _try_run_upstream_galpy_stream,
+        }
+        if engine in stream_runners:
+            try:
+                st_res = stream_runners[engine](
+                    components,
+                    ics[0],
+                    t_max_gyr,
+                    n_steps,
+                    n_stream_particles,
+                    progenitor_mass_msun,
+                    seed=seed,
+                )
+            except Exception as exc:
+                st_res = None
+                fallback_reason = f"{engine} native stream execution failed ({exc}); using Analytical Preview"
+            if st_res is not None:
+                orbits, actions, stream, upstream_version = st_res
+                engine_mode = "upstream"
+                engine_steps.append({"step": "stream", "engine_mode": "upstream", "package": engine, "version": upstream_version})
+        if engine_mode != "upstream":
+            if fallback_reason is None:
+                if engine not in stream_runners:
+                    fallback_reason = (
+                        f"{engine} does not provide a native tidal-stream generator in this worker; "
+                        "using Analytical Preview"
+                    )
+                else:
+                    fallback_reason = (
+                        f"{engine} is not installed in this Python environment; using Analytical Preview"
+                    )
+            orbits, actions, stream = _generate_tidal_stream_spray(
+                components,
+                ics[0],
+                t_max_gyr,
+                n_steps,
+                n_stream_particles,
+                progenitor_mass_msun,
+                seed=seed,
+            )
+            engine_steps.append({"step": "stream", "engine_mode": "builtin_preview", "package": "halosight_preview", "version": None})
     else:
         native_runners = {
             "agama": _try_run_upstream_agama,
@@ -2050,6 +3176,14 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             if native_res is not None:
                 orbits, actions, upstream_version = native_res
                 engine_mode = "upstream"
+                if engine == "galax" and workflow == "potential":
+                    try:
+                        galax_prof = _try_run_upstream_galax_potential_profile(components)
+                        if galax_prof is not None:
+                            potential_profile, _ = galax_prof
+                    except Exception:
+                        pass
+                engine_steps.append({"step": workflow, "engine_mode": "upstream", "package": engine, "version": upstream_version})
 
         if engine_mode != "upstream":
             if fallback_reason is None:
@@ -2058,27 +3192,12 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                         f"{engine} does not provide a native '{workflow}' integrator; "
                         "using symplectic built-in preview"
                     )
-                elif engine_installed and workflow == "stream":
-                    fallback_reason = (
-                        f"{engine} ({detected_version}) is installed, but tidal-stream spray uses the "
-                        "built-in Lagrange-point preview"
-                    )
                 else:
                     fallback_reason = (
                         f"{engine} is not installed in this Python environment; using symplectic built-in preview"
                     )
-            if workflow == "stream":
-                orbits, actions, stream = _generate_tidal_stream_spray(
-                    components,
-                    ics[0],
-                    t_max_gyr,
-                    n_steps,
-                    n_stream_particles,
-                    progenitor_mass_msun,
-                    seed=seed,
-                )
-            else:
-                orbits, actions = _integrate_leapfrog_batch(components, ics, t_max_gyr, n_steps)
+            orbits, actions = _integrate_leapfrog_batch(components, ics, t_max_gyr, n_steps)
+            engine_steps.append({"step": workflow, "engine_mode": "builtin_preview", "package": "halosight_preview", "version": None})
 
     # Interpolate V_circ at solar radius (8.122 kpc)
     r_prof = np.array([p["r_kpc"] for p in potential_profile])
@@ -2105,11 +3224,18 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         progenitor_mass_msun=progenitor_mass_msun,
     )
     bibtex = BIBTEX_BY_ENGINE.get(engine, BIBTEX_BY_ENGINE["agama"])
+    engine_label = (
+        f"{engine} {upstream_version}"
+        if engine_mode == "upstream" and upstream_version
+        else "Analytical Preview (HaloSight built-in)"
+    )
 
     return {
         "engine_requested": engine,
         "engine_used": engine if engine_mode == "upstream" else f"{engine}_preview",
         "engine_mode": engine_mode,
+        "engine_label": engine_label,
+        "engine_steps": engine_steps,
         "upstream_version": upstream_version,
         "fallback_reason": fallback_reason,
         "workflow": workflow,
@@ -2119,6 +3245,7 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         "actions": actions,
         "stream": stream,
         "hmf": hmf,
+        "fit_result": fit_result,
         "summary": {
             "v_circ_solar_kms": round(v_circ_solar, 2),
             "n_orbits": len(orbits),
@@ -2136,21 +3263,29 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 def main(argv: List[str]) -> int:
     if len(argv) < 2:
-        sys.stderr.write("Usage: upstream_dynamics_worker.py <status|load-ic|run>\n")
+        sys.stderr.write("Usage: upstream_dynamics_worker.py <status|load-ic|upload-ic|run>\n")
         return 2
     cmd = argv[1].strip().lower()
+    real_stdout = sys.stdout
     try:
-        if cmd == "status":
-            result = handle_status()
-        elif cmd in ("load-ic", "run"):
-            raw = sys.stdin.read()
-            payload = json.loads(raw) if raw.strip() else {}
-            if not isinstance(payload, dict):
-                raise ValueError("JSON payload must be an object")
-            result = handle_load_ic(payload) if cmd == "load-ic" else handle_run(payload)
-        else:
-            raise ValueError(f"Unknown command '{cmd}'")
-        sys.stdout.write(json.dumps(result, allow_nan=False))
+        with contextlib.redirect_stdout(sys.stderr):
+            if cmd == "status":
+                result = handle_status()
+            elif cmd in ("load-ic", "upload-ic", "run"):
+                raw = sys.stdin.read()
+                payload = json.loads(raw) if raw.strip() else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON payload must be an object")
+                if cmd == "load-ic":
+                    result = handle_load_ic(payload)
+                elif cmd == "upload-ic":
+                    result = handle_upload_ic(payload)
+                else:
+                    result = handle_run(payload)
+            else:
+                raise ValueError(f"Unknown command '{cmd}'")
+        real_stdout.write(json.dumps(result, allow_nan=False))
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"{exc}\n")

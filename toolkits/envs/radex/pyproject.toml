@@ -1,0 +1,17 @@
+# Managed environment "radex": non-LTE molecular line radiative transfer (pythonradex + LAMDA/FITS/HDF5 I/O).
+# Relock with `scripts/lock_envs.sh radex` (never edit uv.lock by hand).
+[project]
+name = "halosight-env-radex"
+version = "0"
+description = "RADEX non-LTE molecular line radiative transfer (pythonradex)"
+requires-python = "==3.12.*"
+dependencies = [
+    "pythonradex",
+    "astropy",
+    "scipy",
+    "numpy",
+    "h5py",
+]
+
+[tool.halosight]
+selftest-imports = ["pythonradex"]

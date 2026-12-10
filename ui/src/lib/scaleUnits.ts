@@ -89,9 +89,14 @@ export function formatSciValue(val: number): string {
     if (val >= 10) return val.toFixed(1);
     return val.toFixed(2);
   }
-  const exp = Math.floor(Math.log10(val));
+  let exp = Math.floor(Math.log10(val));
   const mant = val / Math.pow(10, exp);
-  return `${mant.toFixed(1)} × 10${toUnicodeSupInt(exp)}`;
+  let mantStr = mant.toFixed(1);
+  if (mantStr === '10.0') {
+    exp += 1;
+    mantStr = '1.0';
+  }
+  return `${mantStr} × 10${toUnicodeSupInt(exp)}`;
 }
 
 /** Select the natural physical display unit for a length scale in parsecs. */

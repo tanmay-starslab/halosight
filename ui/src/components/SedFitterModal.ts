@@ -10,7 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type SedFitterTabId = 'sed' | 'posteriors' | 'photometry';
 export type SedDustLawId = 'calzetti2000' | 'smc' | 'charlot_fall2000';
 
@@ -549,9 +549,9 @@ export class SedFitterModal {
 
         <nav class="sed-tabs" role="tablist">
           <div class="sed-tab-list">
-            <button type="button" class="sed-tab-btn active" role="tab" aria-selected="true" data-tab="sed">SED &amp; Residuals</button>
-            <button type="button" class="sed-tab-btn" role="tab" aria-selected="false" data-tab="posteriors">Posteriors</button>
-            <button type="button" class="sed-tab-btn" role="tab" aria-selected="false" data-tab="photometry">Photometry</button>
+            <button type="button" class="sed-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="sed">SED &amp; Residuals</button>
+            <button type="button" class="sed-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="posteriors">Posteriors</button>
+            <button type="button" class="sed-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="photometry">Photometry</button>
           </div>
           <div class="sed-status" data-el="status" role="status" aria-live="polite">Ready</div>
         </nav>
@@ -561,13 +561,13 @@ export class SedFitterModal {
 
           <div class="sed-panel active" role="tabpanel" aria-hidden="false" data-panel="sed">
             <div class="sed-canvas-wrap">
-              <canvas class="sed-canvas" data-el="sed-canvas"></canvas>
+              <canvas role="img" class="sed-canvas" data-el="sed-canvas" aria-label="Sed Fitter diagnostic plot"></canvas>
             </div>
           </div>
 
           <div class="sed-panel" role="tabpanel" aria-hidden="true" data-panel="posteriors">
             <div class="sed-canvas-wrap">
-              <canvas class="sed-corner-canvas" data-el="corner-canvas"></canvas>
+              <canvas role="img" class="sed-corner-canvas" data-el="corner-canvas" aria-label="Sed Fitter diagnostic plot"></canvas>
             </div>
             <table class="sed-table">
               <thead>
@@ -683,11 +683,7 @@ export class SedFitterModal {
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLElement>('.sed-tab-btn').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLElement>('.sed-tab-btn')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('.sed-panel').forEach((panel) => {
       const active = panel.dataset.panel === this.activeTab;
       panel.classList.toggle('active', active);

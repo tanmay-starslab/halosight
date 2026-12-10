@@ -9,6 +9,14 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import {
+  McmcSimRealToolsBar,
+  type EngineProvenanceMode,
+  type UploadedDatasetInspection,
+  type UpstreamRunResponse,
+} from '../lib/mcmcSimRealTools';
 export type EmceeDynestyPresetId =
   | 'exoplanet_rv'
   | 'galaxy_rotation'
@@ -300,6 +308,10 @@ export class EmceeDynestyToolkitModal {
   private activeTab: EmceeDynestyTabId = 'corner';
   private params: EmceeDynestyParams = { ...PRESET_DEFAULTS.exoplanet_rv };
   private lastResponse: EmceeDynestyResponse | null = null;
+  private lastBridgeStatus: EmceeDynestyBridgeStatus | null = null;
+  private uploadedDataset: UploadedDatasetInspection | null = null;
+  private uploadedPoints: DataPoint[] = [];
+  private lastUpstreamResult: UpstreamRunResponse | null = null;
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
   private runGeneration = 0;
@@ -309,6 +321,7 @@ export class EmceeDynestyToolkitModal {
   private resizeHandler: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private unbindTablist: (() => void) | null = null;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
 
   constructor(opts: EmceeDynestyToolkitModalOptions = {}) {
     this.opts = opts;
@@ -348,14 +361,16 @@ export class EmceeDynestyToolkitModal {
     (firstFocusable ?? this.dialog).focus();
 
     void this.fetchStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runInference();
   }
 
-  public close(): void {
-    this.focusTrap?.deactivate();
+  public close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.cancelPendingWork();
+    this.setColdLoading(false);
     this.detachGlobalListeners();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -376,6 +391,8 @@ export class EmceeDynestyToolkitModal {
       this.unbindTablist();
       this.unbindTablist = null;
     }
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
     this.dialog = null;
     this.isOpen = false;
@@ -453,13 +470,33 @@ export class EmceeDynestyToolkitModal {
     dialog.className = 'modal-dialog emcee-dynesty-dialog';
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
-    dialog.setAttribute('aria-label', 'emcee / dynesty Bayesian MCMC and Nested Sampling Studio');
+    dialog.setAttribute('aria-label', 'emcee / dynesty Bayesian MCMC and Nested Sampling');
     dialog.tabIndex = -1;
 
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-emcee-dynesty-responsive-styles')) {
       const style = document.createElement('style');
       style.id = 'cgs-emcee-dynesty-responsive-styles';
       style.textContent = `
+        .emcee-dynesty-dialog .btn-icon { min-width: 28px; min-height: 28px; }
+        .emcee-dynesty-dialog .btn-primary,
+        .emcee-dynesty-dialog .btn-secondary,
+        .emcee-dynesty-main .tablist-bar button[role="tab"],
+        .emcee-dynesty-sidebar .control-select,
+        .emcee-dynesty-sidebar .checkbox-row { min-height: 28px; }
+        .ed-canvas-stage { position: relative; }
+        .ed-plot-skeleton {
+          position: absolute;
+          inset: 8px;
+          z-index: 2;
+          display: flex;
+          align-items: center;
+          padding: 12px;
+          border-radius: 6px;
+          background: var(--bg-canvas, #0d1117);
+        }
+        [data-theme='light'] .ed-plot-skeleton { background: #f7f7f2; }
+        .ed-plot-skeleton[hidden],
+        .ed-kpi-skeleton[hidden] { display: none; }
         @media (max-width: 1024px) {
           .emcee-dynesty-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .emcee-dynesty-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -473,21 +510,22 @@ export class EmceeDynestyToolkitModal {
         <div class="modal-title-group">
           <span class="modal-icon">${iconSvg('scatter', 18)}</span>
           <div>
-            <h2>emcee / dynesty Bayesian Studio</h2>
+            <h2>emcee / dynesty Bayesian Sampling</h2>
             <p class="modal-subtitle">Affine-invariant ensemble MCMC and dynamic nested sampling evidence</p>
           </div>
         </div>
         <div class="emcee-dynesty-header-actions">
-          <span class="toolkit-status-pill" data-role="bridge-pill">Native Rust Ready</span>
-          <button type="button" class="btn-icon" data-action="close" aria-label="Close Bayesian Studio">&times;</button>
+          <span class="toolkit-status-pill" data-role="bridge-pill">Analytical Preview</span>
+          <button type="button" class="btn-icon" data-action="close" data-cursor="pointer" aria-label="Close Bayesian">&times;</button>
         </div>
       </div>
+      <div data-role="realtools-slot"></div>
 
       <div class="emcee-dynesty-body">
         <aside class="emcee-dynesty-sidebar" aria-label="Sampler and Model Controls">
           <div class="control-section">
             <label class="control-label" for="ed-preset-select">Astrophysics Model</label>
-            <select id="ed-preset-select" class="control-select" data-control="preset">
+            <select id="ed-preset-select" class="control-select" data-control="preset" data-cursor="pointer">
               <option value="exoplanet_rv">Exoplanet Radial Velocity (Keplerian)</option>
               <option value="galaxy_rotation">Galaxy Rotation Curve (NFW + Disk)</option>
               <option value="schechter_lf">Schechter Luminosity Function</option>
@@ -499,19 +537,19 @@ export class EmceeDynestyToolkitModal {
             <div class="control-section-title">emcee Ensemble MCMC</div>
             <label class="slider-row">
               <span>Walkers <strong data-val="nWalkers">24</strong></span>
-              <input type="range" min="12" max="48" step="2" value="24" data-param="nWalkers" />
+              <input type="range" min="12" max="48" step="2" value="24" data-param="nWalkers" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Steps <strong data-val="nSteps">360</strong></span>
-              <input type="range" min="120" max="800" step="40" value="360" data-param="nSteps" />
+              <input type="range" min="120" max="800" step="40" value="360" data-param="nSteps" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Burn-in Fraction <strong data-val="burnInFrac">0.30</strong></span>
-              <input type="range" min="0.10" max="0.55" step="0.05" value="0.30" data-param="burnInFrac" />
+              <input type="range" min="0.10" max="0.55" step="0.05" value="0.30" data-param="burnInFrac" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Stretch Scale a <strong data-val="stretchA">2.00</strong></span>
-              <input type="range" min="1.30" max="3.50" step="0.10" value="2.00" data-param="stretchA" />
+              <input type="range" min="1.30" max="3.50" step="0.10" value="2.00" data-param="stretchA" data-cursor="pointer" />
             </label>
           </div>
 
@@ -519,14 +557,14 @@ export class EmceeDynestyToolkitModal {
             <div class="control-section-title">dynesty Nested Sampling</div>
             <label class="slider-row">
               <span>Live Points <strong data-val="nLive">60</strong></span>
-              <input type="range" min="24" max="140" step="4" value="60" data-param="nLive" />
+              <input type="range" min="24" max="140" step="4" value="60" data-param="nLive" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>dln(Z) Tolerance <strong data-val="dlogzTol">0.10</strong></span>
-              <input type="range" min="0.02" max="0.50" step="0.02" value="0.10" data-param="dlogzTol" />
+              <input type="range" min="0.02" max="0.50" step="0.02" value="0.10" data-param="dlogzTol" data-cursor="pointer" />
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" checked data-param="dynamicNested" />
+            <label class="checkbox-row" data-cursor="pointer">
+              <input type="checkbox" checked data-param="dynamicNested" data-cursor="pointer" />
               <span>Dynamic Nested Refinement</span>
             </label>
           </div>
@@ -535,21 +573,22 @@ export class EmceeDynestyToolkitModal {
             <div class="control-section-title">Mock Observations</div>
             <label class="slider-row">
               <span>Noise Scale <strong data-val="noiseScale">1.00</strong></span>
-              <input type="range" min="0.40" max="2.20" step="0.10" value="1.00" data-param="noiseScale" />
+              <input type="range" min="0.40" max="2.20" step="0.10" value="1.00" data-param="noiseScale" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Data Points <strong data-val="nData">24</strong></span>
-              <input type="range" min="12" max="48" step="2" value="24" data-param="nData" />
+              <input type="range" min="12" max="48" step="2" value="24" data-param="nData" data-cursor="pointer" />
             </label>
           </div>
 
           <div class="control-actions">
-            <button type="button" class="btn-primary" data-action="run">Run Inference</button>
-            <button type="button" class="btn-secondary" data-action="reseed">New Seed</button>
+            <button type="button" class="btn-primary" data-action="run" data-cursor="pointer">Run Inference</button>
+            <button type="button" class="btn-secondary" data-action="reseed" data-cursor="pointer">New Seed</button>
           </div>
         </aside>
 
         <section class="emcee-dynesty-main">
+          <div class="ed-kpi-skeleton" data-role="kpi-skeleton" hidden></div>
           <div class="kpi-strip" data-role="kpi-strip" aria-live="polite">
             <div class="kpi-card">
               <span class="kpi-label">Evidence ln(Z)</span>
@@ -578,29 +617,38 @@ export class EmceeDynestyToolkitModal {
           </div>
 
           <div class="tablist-bar" role="tablist" aria-label="Bayesian Studio Views" data-role="tablist">
-            <button type="button" role="tab" id="ed-tab-corner" aria-selected="true" aria-controls="ed-panel-corner" data-tab="corner" tabindex="0">Corner Posteriors</button>
-            <button type="button" role="tab" id="ed-tab-fit" aria-selected="false" aria-controls="ed-panel-fit" data-tab="fit" tabindex="-1">Model Fit</button>
-            <button type="button" role="tab" id="ed-tab-diagnostics" aria-selected="false" aria-controls="ed-panel-diagnostics" data-tab="diagnostics" tabindex="-1">Chains & Evidence</button>
-            <button type="button" role="tab" id="ed-tab-export" aria-selected="false" aria-controls="ed-panel-export" data-tab="export" tabindex="-1">Python & BibTeX</button>
+            <button type="button" role="tab" id="ed-tab-corner" aria-selected="true" aria-controls="ed-panel-corner" data-tab="corner" data-cursor="pointer" tabindex="0">Corner Posteriors</button>
+            <button type="button" role="tab" id="ed-tab-fit" aria-selected="false" aria-controls="ed-panel-fit" data-tab="fit" data-cursor="pointer" tabindex="-1">Model Fit</button>
+            <button type="button" role="tab" id="ed-tab-diagnostics" aria-selected="false" aria-controls="ed-panel-diagnostics" data-tab="diagnostics" data-cursor="pointer" tabindex="-1">Chains & Evidence</button>
+            <button type="button" role="tab" id="ed-tab-export" aria-selected="false" aria-controls="ed-panel-export" data-tab="export" data-cursor="pointer" tabindex="-1">Python & BibTeX</button>
           </div>
 
           <div class="emcee-dynesty-panels">
             <div id="ed-panel-corner" role="tabpanel" aria-labelledby="ed-tab-corner" data-panel="corner">
-              <canvas class="studio-canvas" data-canvas="corner" width="680" height="440"></canvas>
+              <div class="ed-canvas-stage">
+                <div class="ed-plot-skeleton" data-role="corner-skeleton" hidden></div>
+                <canvas role="img" class="studio-canvas" data-canvas="corner" data-cursor="crosshair" width="680" height="440" aria-label="Emcee Dynesty corner posterior plot"></canvas>
+              </div>
               <div class="param-table-wrap" data-role="param-table"></div>
             </div>
             <div id="ed-panel-fit" role="tabpanel" aria-labelledby="ed-tab-fit" data-panel="fit" hidden>
-              <canvas class="studio-canvas" data-canvas="fit" width="680" height="440"></canvas>
+              <div class="ed-canvas-stage">
+                <div class="ed-plot-skeleton" data-role="fit-skeleton" hidden></div>
+                <canvas role="img" class="studio-canvas" data-canvas="fit" data-cursor="crosshair" width="680" height="440" aria-label="Emcee Dynesty fit plot"></canvas>
+              </div>
               <div class="evidence-banner" data-role="evidence-banner"></div>
             </div>
             <div id="ed-panel-diagnostics" role="tabpanel" aria-labelledby="ed-tab-diagnostics" data-panel="diagnostics" hidden>
-              <canvas class="studio-canvas" data-canvas="diagnostics" width="680" height="440"></canvas>
+              <div class="ed-canvas-stage">
+                <div class="ed-plot-skeleton" data-role="diagnostics-skeleton" hidden></div>
+                <canvas role="img" class="studio-canvas" data-canvas="diagnostics" data-cursor="crosshair" width="680" height="440" aria-label="Emcee Dynesty diagnostics plot"></canvas>
+              </div>
             </div>
             <div id="ed-panel-export" role="tabpanel" aria-labelledby="ed-tab-export" data-panel="export" hidden>
               <div class="export-toolbar">
-                <button type="button" class="btn-secondary" data-action="copy-script">Copy run_emcee_dynesty.py</button>
-                <button type="button" class="btn-secondary" data-action="download-script">Download Script</button>
-                <button type="button" class="btn-secondary" data-action="copy-bibtex">Copy BibTeX</button>
+                <button type="button" class="btn-secondary" data-action="copy-script" data-cursor="pointer">Copy run_emcee_dynesty.py</button>
+                <button type="button" class="btn-secondary" data-action="download-script" data-cursor="pointer">Download Script</button>
+                <button type="button" class="btn-secondary" data-action="copy-bibtex" data-cursor="pointer">Copy BibTeX</button>
               </div>
               <pre class="code-preview" data-role="script-preview"></pre>
               <pre class="code-preview" data-role="bibtex-preview"></pre>
@@ -615,6 +663,136 @@ export class EmceeDynestyToolkitModal {
       document.body.appendChild(this.el);
     }
     this.dialog = dialog;
+    const rtSlot = dialog.querySelector<HTMLElement>('[data-role="realtools-slot"]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'emcee-dynesty',
+        envGroup: 'cgm',
+        upstreamLabel: 'emcee + dynesty',
+        acceptExtensions: ['.csv', '.tsv', '.txt', '.dat', '.ecsv', '.fits', '.fit', '.hdf5', '.h5'],
+        uploadHint: 'CSV / FITS / HDF5',
+        getParams: () => ({
+          preset: this.params.preset,
+          model: this.params.model,
+          n_walkers: this.params.nWalkers,
+          n_steps: this.params.nSteps,
+          burn_in_frac: this.params.burnInFrac,
+          stretch_a: this.params.stretchA,
+          n_live: this.params.nLive,
+          dlogz_tol: this.params.dlogzTol,
+          dynamic_nested: this.params.dynamicNested,
+          seed: this.params.seed,
+        }),
+        getScriptExport: (upload, upstreamResult) => {
+          const activeUpstream = upstreamResult ?? this.lastUpstreamResult;
+          if ((activeUpstream?.engine_mode === 'upstream' && activeUpstream.result) || upload) {
+            return {
+              filename: 'run_emcee_dynesty.py',
+              content: this.buildUpstreamPythonScript(upload, activeUpstream),
+            };
+          }
+          return this.lastResponse
+            ? { filename: 'run_emcee_dynesty.py', content: this.lastResponse.python_script }
+            : null;
+        },
+        getJsonExport: () =>
+          this.lastResponse || this.lastUpstreamResult
+            ? { filename: `emcee_dynesty_${this.params.model}.json`, data: this.lastResponse }
+            : null,
+        getCsvExport: (_upload, upstreamResult) => {
+          const activeUpstream = upstreamResult ?? this.lastUpstreamResult;
+          if (activeUpstream?.engine_mode === 'upstream' && activeUpstream.result) {
+            const parsed = this.extractUpstreamRows(activeUpstream.result);
+            if (parsed.length > 0) {
+              const modelName =
+                typeof activeUpstream.result.model === 'string'
+                  ? activeUpstream.result.model
+                  : this.params.model;
+              return {
+                filename: `emcee_dynesty_${modelName}_upstream_posteriors.csv`,
+                headers: [
+                  'parameter',
+                  'symbol',
+                  'unit',
+                  'emcee_q16',
+                  'emcee_median',
+                  'emcee_q84',
+                  'dynesty_q16',
+                  'dynesty_median',
+                  'dynesty_q84',
+                ],
+                rows: parsed.map((r) => [
+                  r.name,
+                  r.symbol,
+                  r.unit,
+                  r.emceeQ16,
+                  r.emceeQ50,
+                  r.emceeQ84,
+                  r.dynestyQ16,
+                  r.dynestyQ50,
+                  r.dynestyQ84,
+                ]),
+              };
+            }
+          }
+          if (!this.lastResponse) return null;
+          return {
+            filename: `emcee_dynesty_${this.params.model}_posteriors.csv`,
+            headers: ['parameter', 'symbol', 'unit', 'truth', 'mcmc_median', 'mcmc_err_minus', 'mcmc_err_plus', 'nested_median', 'r_hat', 'ess'],
+            rows: this.lastResponse.parameters.map((p) => [
+              p.name,
+              p.symbol,
+              p.unit,
+              p.truth,
+              p.mcmc_median,
+              p.mcmc_err_minus,
+              p.mcmc_err_plus,
+              p.nested_median,
+              p.r_hat,
+              p.ess,
+            ]),
+          };
+        },
+        onUploadChanged: (upload) => {
+          this.uploadedDataset = upload;
+          this.uploadedPoints = this.extractUploadPreviewPoints(upload);
+          if (!upload) {
+            this.lastUpstreamResult = null;
+            this.applyBridgePill('analytical_preview');
+            if (this.lastResponse) {
+              this.renderResults(this.lastResponse);
+            }
+            return;
+          }
+          const scriptPreview = this.dialog?.querySelector<HTMLElement>('[data-role="script-preview"]');
+          if (scriptPreview) {
+            scriptPreview.textContent = this.buildUpstreamPythonScript(upload, this.lastUpstreamResult);
+          }
+          const banner = this.dialog?.querySelector<HTMLElement>('[data-role="evidence-banner"]');
+          if (banner && !this.lastUpstreamResult) {
+            banner.textContent = `Uploaded ${upload.filename} (${upload.row_count} rows); click Run Upstream to fit with emcee + dynesty.`;
+          }
+          this.renderActiveCanvas();
+        },
+        onUpstreamResult: (res) => {
+          if (res.engine_mode === 'upstream' && res.result) {
+            this.lastUpstreamResult = res;
+            this.renderUpstreamResults(res);
+          } else {
+            this.lastUpstreamResult = null;
+            this.applyBridgePill('analytical_preview');
+            if (this.lastResponse) {
+              this.renderResults(this.lastResponse);
+            }
+          }
+        },
+        onStatusChanged: (mode, label) => {
+          this.applyBridgePill(mode, label);
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     this.bindEvents();
   }
@@ -686,8 +864,9 @@ export class EmceeDynestyToolkitModal {
     }
 
     this.dialog.querySelector('[data-action="copy-script"]')?.addEventListener('click', () => {
-      if (!this.lastResponse) return;
-      const write = navigator.clipboard?.writeText(this.lastResponse.python_script);
+      const scriptText = this.getActiveScriptText();
+      if (!scriptText) return;
+      const write = navigator.clipboard?.writeText(scriptText);
       if (write) {
         void write
           .then(() => {
@@ -702,8 +881,9 @@ export class EmceeDynestyToolkitModal {
     });
 
     this.dialog.querySelector('[data-action="download-script"]')?.addEventListener('click', () => {
-      if (!this.lastResponse) return;
-      const blob = new Blob([this.lastResponse.python_script], { type: 'text/x-python' });
+      const scriptText = this.getActiveScriptText();
+      if (!scriptText) return;
+      const blob = new Blob([scriptText], { type: 'text/x-python' });
       triggerBlobDownload(blob, 'run_emcee_dynesty.py');
     });
 
@@ -800,22 +980,340 @@ export class EmceeDynestyToolkitModal {
       if (!this.isOpen || this.statusAbort !== controller || statusGen !== this.statusGeneration || !res.ok) return;
       const data = (await res.json()) as EmceeDynestyBridgeStatus;
       if (!this.isOpen || this.statusAbort !== controller || statusGen !== this.statusGeneration) return;
-      const pill = this.dialog?.querySelector<HTMLElement>('[data-role="bridge-pill"]');
-      if (pill) {
-        if (data.emcee_available && data.dynesty_available) {
-          pill.textContent = `Dual Engine (emcee ${data.emcee_version ?? ''} + dynesty ${data.dynesty_version ?? ''})`.trim();
-        } else if (data.emcee_available) {
-          pill.textContent = `Native Rust + emcee ${data.emcee_version ?? ''}`.trim();
-        } else if (data.dynesty_available) {
-          pill.textContent = `Native Rust + dynesty ${data.dynesty_version ?? ''}`.trim();
-        } else {
-          pill.textContent = 'Native Rust Dual-Engine';
-        }
-        pill.dataset.tooltip = data.message;
-      }
+      this.lastBridgeStatus = data;
+      const activeMode: EngineProvenanceMode =
+        this.lastUpstreamResult?.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
+      this.applyBridgePill(activeMode);
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
     }
+  }
+
+  private applyBridgePill(mode: EngineProvenanceMode, label?: string): void {
+    const pill = this.dialog?.querySelector<HTMLElement>('[data-role="bridge-pill"]');
+    if (!pill) return;
+    if (mode === 'upstream' && this.lastUpstreamResult?.engine_mode === 'upstream') {
+      pill.textContent = label ?? 'Upstream (emcee + dynesty)';
+      pill.removeAttribute('data-engine-detected');
+      pill.dataset.tooltip = 'Real upstream Python emcee/dynesty results active';
+      return;
+    }
+    pill.textContent = 'Analytical Preview';
+    pill.removeAttribute('data-engine-detected');
+    const status = this.lastBridgeStatus;
+    if (status) {
+      pill.dataset.tooltip = status.message;
+      const parts: string[] = [];
+      if (status.emcee_available) parts.push(`emcee ${status.emcee_version ?? ''}`.trim());
+      if (status.dynesty_available) parts.push(`dynesty ${status.dynesty_version ?? ''}`.trim());
+      if (parts.length > 0) {
+        setDetectedOnlyBadge(pill, parts.join(', '));
+        pill.textContent = `Analytical Preview (${parts.join(', ')} detected)`;
+      }
+    }
+  }
+
+  private getActiveScriptText(): string | null {
+    if (
+      (this.lastUpstreamResult?.engine_mode === 'upstream' && this.lastUpstreamResult.result) ||
+      this.uploadedDataset
+    ) {
+      return this.buildUpstreamPythonScript(this.uploadedDataset, this.lastUpstreamResult);
+    }
+    return this.lastResponse?.python_script ?? null;
+  }
+
+  private extractUploadPreviewPoints(upload: UploadedDatasetInspection | null): DataPoint[] {
+    if (!upload || !Array.isArray(upload.preview_rows) || upload.preview_rows.length === 0) {
+      return [];
+    }
+    const cols = upload.columns.length > 0 ? upload.columns : Object.keys(upload.preview_rows[0] ?? {});
+    if (cols.length < 2) return [];
+    const lower = cols.map((c) => c.toLowerCase().trim());
+    const tokens = lower.map((c) => c.split(/[^a-z0-9]+/).filter(Boolean));
+    const used = new Set<number>();
+
+    const pick = (candidates: string[], fallbackIdx: number | null): string | null => {
+      for (const cand of candidates) {
+        const idx = lower.findIndex((n, i) => !used.has(i) && n === cand);
+        if (idx >= 0) {
+          used.add(idx);
+          return cols[idx];
+        }
+      }
+      for (const cand of candidates) {
+        const idx = tokens.findIndex((toks, i) => !used.has(i) && toks.includes(cand));
+        if (idx >= 0) {
+          used.add(idx);
+          return cols[idx];
+        }
+      }
+      for (const cand of candidates) {
+        if (cand.length < 3) continue;
+        const idx = lower.findIndex((n, i) => !used.has(i) && n.includes(cand));
+        if (idx >= 0) {
+          used.add(idx);
+          return cols[idx];
+        }
+      }
+      if (fallbackIdx !== null && fallbackIdx < cols.length && !used.has(fallbackIdx)) {
+        used.add(fallbackIdx);
+        return cols[fallbackIdx];
+      }
+      return null;
+    };
+
+    const xCol = pick(['x', 'time', 't', 'phase', 'radius', 'r', 'kpc', 'wavelength', 'wave', 'mag', 'logm'], 0);
+    const yCol = pick(['y', 'rv', 'v_circ', 'vcirc', 'vel', 'v', 'flux', 'phi', 'val'], 1);
+    const eCol = pick(['yerr', 'y_err', 'err', 'sigma', 'unc', 'e_y'], cols.length >= 3 ? 2 : null);
+    if (!xCol || !yCol) return [];
+
+    const pts: DataPoint[] = [];
+    for (const row of upload.preview_rows) {
+      const x = Number(row[xCol]);
+      const y = Number(row[yCol]);
+      const eRaw = eCol ? Number(row[eCol]) : Number.NaN;
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        const yErr = Number.isFinite(eRaw) && Math.abs(eRaw) > 0 ? Math.abs(eRaw) : Math.max(0.05 * Math.abs(y), 1e-3);
+        pts.push({ x, y_obs: y, y_err: yErr, y_true: y });
+      }
+    }
+    return pts;
+  }
+
+  private extractUpstreamRows(result: Record<string, unknown>): Array<{
+    name: string;
+    symbol: string;
+    unit: string;
+    emceeQ16: number;
+    emceeQ50: number;
+    emceeQ84: number;
+    dynestyQ16: number;
+    dynestyQ50: number;
+    dynestyQ84: number;
+  }> {
+    const names = Array.isArray(result.param_names) ? result.param_names.map(String) : [];
+    const symbols = Array.isArray(result.param_symbols) ? result.param_symbols.map(String) : names;
+    const units = Array.isArray(result.param_units) ? result.param_units.map(String) : names.map(() => '');
+    const emceeObj = (result.emcee && typeof result.emcee === 'object' ? result.emcee : null) as
+      | { quantiles?: Record<string, number[]> }
+      | null;
+    const dynestyObj = (result.dynesty && typeof result.dynesty === 'object' ? result.dynesty : null) as
+      | { quantiles?: Record<string, number[]> }
+      | null;
+
+    return names.map((name, i) => {
+      const eq = emceeObj?.quantiles?.[name];
+      const dq = dynestyObj?.quantiles?.[name];
+      return {
+        name,
+        symbol: symbols[i] ?? name,
+        unit: units[i] ?? '',
+        emceeQ16: Array.isArray(eq) ? Number(eq[0]) : Number.NaN,
+        emceeQ50: Array.isArray(eq) ? Number(eq[1]) : Number.NaN,
+        emceeQ84: Array.isArray(eq) ? Number(eq[2]) : Number.NaN,
+        dynestyQ16: Array.isArray(dq) ? Number(dq[0]) : Number.NaN,
+        dynestyQ50: Array.isArray(dq) ? Number(dq[1]) : Number.NaN,
+        dynestyQ84: Array.isArray(dq) ? Number(dq[2]) : Number.NaN,
+      };
+    });
+  }
+
+  private buildUpstreamPythonScript(
+    upload: UploadedDatasetInspection | null,
+    upstream: UpstreamRunResponse | null,
+  ): string {
+    const res = upstream?.engine_mode === 'upstream' ? upstream.result : null;
+    const modelName = typeof res?.model === 'string' ? res.model : this.params.model;
+    const dataSource = upload?.filename ?? (typeof res?.data_source === 'string' ? res.data_source : `preset:${modelName}`);
+    const ndim = Array.isArray(res?.param_names) && res.param_names.length > 0 ? res.param_names.length : 3;
+    const samplerCall = this.params.dynamicNested
+      ? [
+          `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=${ndim})`,
+          `dsampler.run_nested(nlive_init=${this.params.nLive}, dlogz_init=${this.params.dlogzTol}, print_progress=False)`,
+        ]
+      : [
+          `dsampler = dynesty.NestedSampler(log_likelihood, prior_transform, ndim=${ndim}, nlive=${this.params.nLive})`,
+          `dsampler.run_nested(dlogz=${this.params.dlogzTol}, print_progress=False)`,
+        ];
+    return [
+      `# Reproducible Upstream emcee + dynesty script`,
+      `# Data source: ${dataSource}`,
+      `# Model: ${modelName}`,
+      `import numpy as np`,
+      `import emcee`,
+      `import dynesty`,
+      ``,
+      `N_WALKERS = ${this.params.nWalkers}`,
+      `N_STEPS = ${this.params.nSteps}`,
+      `STRETCH_A = ${this.params.stretchA}`,
+      `SEED = ${this.params.seed}`,
+      upload ? `INPUT_FILE = ${JSON.stringify(upload.filename)}` : `PRESET_MODEL = ${JSON.stringify(modelName)}`,
+      ``,
+      `# Ensemble MCMC with Goodman-Weare stretch move`,
+      `sampler = emcee.EnsembleSampler(N_WALKERS, ${ndim}, log_prob, moves=emcee.moves.StretchMove(a=STRETCH_A))`,
+      `sampler.run_mcmc(p0, N_STEPS, progress=False)`,
+      ``,
+      `# Nested sampling with Gaussian log-normalization`,
+      ...samplerCall,
+    ].join('\n');
+  }
+
+  private setColdLoading(active: boolean): void {
+    if (!this.dialog) return;
+    const plotConfigs: ReadonlyArray<{ role: string; label: string }> = [
+      { role: 'corner-skeleton', label: 'Running emcee MCMC and dynesty posterior sampling' },
+      { role: 'fit-skeleton', label: 'Computing Bayesian predictive model fit' },
+      { role: 'diagnostics-skeleton', label: 'Computing walker trace and nested evidence diagnostics' },
+    ];
+    for (const cfg of plotConfigs) {
+      const slot = this.dialog.querySelector<HTMLElement>(`[data-role="${cfg.role}"]`);
+      if (!slot) continue;
+      if (active) {
+        slot.hidden = false;
+        slot.innerHTML = renderSkeletonCardStack({
+          label: cfg.label,
+          cards: [
+            { titleWidth: 44, lineWidths: [90, 82, 74] },
+            { titleWidth: 36, lineWidths: [70], compact: true },
+          ],
+        });
+      } else {
+        slot.hidden = true;
+        slot.innerHTML = '';
+      }
+    }
+
+    const kpiSkel = this.dialog.querySelector<HTMLElement>('[data-role="kpi-skeleton"]');
+    const kpiStrip = this.dialog.querySelector<HTMLElement>('[data-role="kpi-strip"]');
+    if (kpiSkel) {
+      if (active) {
+        kpiSkel.hidden = false;
+        kpiSkel.innerHTML = renderSkeletonCardStack({
+          label: 'Computing Bayesian evidence and convergence summary',
+          cards: [{ titleWidth: 46, lineWidths: [84, 68], compact: true }],
+        });
+      } else {
+        kpiSkel.hidden = true;
+        kpiSkel.innerHTML = '';
+      }
+    }
+    if (kpiStrip) {
+      kpiStrip.hidden = active;
+    }
+
+    const tableWrap = this.dialog.querySelector<HTMLElement>('[data-role="param-table"]');
+    if (tableWrap) {
+      if (active) {
+        tableWrap.innerHTML = renderSkeletonLines({
+          label: 'Loading Bayesian parameter posterior table',
+          widths: [88, 76, 68, 60],
+          compact: true,
+        });
+      } else if (tableWrap.innerHTML.includes('cgs-skeleton-stack')) {
+        tableWrap.innerHTML = '';
+      }
+    }
+
+    const banner = this.dialog.querySelector<HTMLElement>('[data-role="evidence-banner"]');
+    if (banner) {
+      if (active) {
+        banner.innerHTML = renderSkeletonLines({
+          label: 'Computing Bayes factor model comparison',
+          widths: [78, 56],
+          compact: true,
+        });
+      } else if (banner.innerHTML.includes('cgs-skeleton-stack')) {
+        banner.innerHTML = '';
+      }
+    }
+  }
+
+  private renderUpstreamResults(res: UpstreamRunResponse): void {
+    if (!this.dialog || !res.result) return;
+    this.setColdLoading(false);
+    const r = res.result;
+    const setKpi = (key: string, text: string) => {
+      const el = this.dialog?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
+      if (el) el.textContent = text;
+    };
+
+    const dynObj = (r.dynesty && typeof r.dynesty === 'object' ? r.dynesty : null) as
+      | { logz?: number; logzerr?: number; n_iter?: number; dynamic_nested?: boolean }
+      | null;
+    const emceeObj = (r.emcee && typeof r.emcee === 'object' ? r.emcee : null) as
+      | { mean_acceptance_fraction?: number; n_samples?: number }
+      | null;
+
+    if (dynObj && typeof dynObj.logz === 'number') {
+      const errTxt = typeof dynObj.logzerr === 'number' ? ` \u00b1 ${fmtFinite(dynObj.logzerr, 2)}` : '';
+      setKpi('logZ', `${fmtFinite(dynObj.logz, 2)}${errTxt}`);
+    } else {
+      setKpi('logZ', '--');
+    }
+    setKpi('deltaLogZ', '--');
+    setKpi('rHat', '--');
+    setKpi('tauInt', '--');
+    if (emceeObj && typeof emceeObj.mean_acceptance_fraction === 'number') {
+      setKpi('acceptance', `${fmtFinite(emceeObj.mean_acceptance_fraction * 100, 1)}%`);
+    } else {
+      setKpi('acceptance', '--');
+    }
+    setKpi('chi2', typeof r.reduced_chi2 === 'number' ? fmtFinite(r.reduced_chi2, 2) : '--');
+
+    const rows = this.extractUpstreamRows(r);
+    const tableWrap = this.dialog.querySelector<HTMLElement>('[data-role="param-table"]');
+    if (tableWrap && rows.length > 0) {
+      const trHtml = rows
+        .map((p) => {
+          const emErrPlus = Number.isFinite(p.emceeQ84) && Number.isFinite(p.emceeQ50) ? p.emceeQ84 - p.emceeQ50 : Number.NaN;
+          const emErrMinus = Number.isFinite(p.emceeQ50) && Number.isFinite(p.emceeQ16) ? p.emceeQ50 - p.emceeQ16 : Number.NaN;
+          const dyErrPlus = Number.isFinite(p.dynestyQ84) && Number.isFinite(p.dynestyQ50) ? p.dynestyQ84 - p.dynestyQ50 : Number.NaN;
+          const dyErrMinus = Number.isFinite(p.dynestyQ50) && Number.isFinite(p.dynestyQ16) ? p.dynestyQ50 - p.dynestyQ16 : Number.NaN;
+          return `
+          <tr>
+            <td>${escapeHtml(formatEmceeSymbol(p.symbol))}${p.unit ? ` (${escapeHtml(p.unit)})` : ''}</td>
+            <td>--</td>
+            <td>${fmtFinite(p.emceeQ50, 3)} (+${fmtFinite(emErrPlus, 3)} / -${fmtFinite(emErrMinus, 3)})</td>
+            <td>${fmtFinite(p.dynestyQ50, 3)} (+${fmtFinite(dyErrPlus, 3)} / -${fmtFinite(dyErrMinus, 3)})</td>
+            <td>--</td>
+            <td>--</td>
+            <td>${emceeObj?.n_samples ?? '--'}</td>
+          </tr>`;
+        })
+        .join('');
+      tableWrap.innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Parameter</th>
+              <th>Truth</th>
+              <th>emcee Median (Upstream)</th>
+              <th>dynesty Median (Upstream)</th>
+              <th>R-hat</th>
+              <th>&tau;<sub>int</sub></th>
+              <th>Samples</th>
+            </tr>
+          </thead>
+          <tbody>${trHtml}</tbody>
+        </table>
+      `;
+    }
+
+    const banner = this.dialog.querySelector<HTMLElement>('[data-role="evidence-banner"]');
+    if (banner) {
+      const srcLabel = typeof r.data_source === 'string' ? r.data_source : 'upstream';
+      const modelLabel = typeof r.model === 'string' ? r.model : this.params.model;
+      banner.textContent = `Upstream emcee + dynesty (${modelLabel}) on ${srcLabel} | n_points=${String(r.n_points ?? '--')}`;
+    }
+
+    const scriptPreview = this.dialog.querySelector<HTMLElement>('[data-role="script-preview"]');
+    if (scriptPreview) {
+      scriptPreview.textContent = this.buildUpstreamPythonScript(this.uploadedDataset, res);
+    }
+
+    this.applyBridgePill('upstream');
+    this.renderActiveCanvas();
   }
 
   private async runInference(): Promise<void> {
@@ -823,6 +1321,9 @@ export class EmceeDynestyToolkitModal {
     const controller = new AbortController();
     this.runAbort = controller;
     const gen = ++this.runGeneration;
+    if (!this.lastResponse && !this.lastUpstreamResult) {
+      this.setColdLoading(true);
+    }
 
     try {
       const payload = {
@@ -849,6 +1350,7 @@ export class EmceeDynestyToolkitModal {
       if (!res.ok) {
         const errObj = (await res.json().catch(() => ({}))) as { error?: string };
         if (!this.isOpen || gen !== this.runGeneration) return;
+        this.setColdLoading(false);
         this.opts.onNotify?.(
           'Bayesian inference error',
           errObj.error ?? `emcee/dynesty request failed (HTTP ${res.status})`,
@@ -857,17 +1359,22 @@ export class EmceeDynestyToolkitModal {
       }
       const data = (await res.json()) as EmceeDynestyResponse;
       if (!this.isOpen || gen !== this.runGeneration) return;
+      this.lastUpstreamResult = null;
+      this.realToolsBar?.setAnalyticalPreviewMode();
+      this.applyBridgePill('analytical_preview');
       this.lastResponse = data;
       this.renderResults(data);
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
       if (!this.isOpen || gen !== this.runGeneration) return;
+      this.setColdLoading(false);
       this.opts.onNotify?.('Bayesian inference error', 'Could not complete emcee/dynesty run');
     }
   }
 
   private renderResults(resp: EmceeDynestyResponse): void {
     if (!this.dialog) return;
+    this.setColdLoading(false);
     const s = resp.summary;
     const setKpi = (key: string, text: string) => {
       const el = this.dialog?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
@@ -1100,13 +1607,47 @@ export class EmceeDynestyToolkitModal {
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
-    const xs = resp.predictive.map((p) => p.x).filter(Number.isFinite);
+    const upstreamRes = this.lastUpstreamResult?.engine_mode === 'upstream' ? this.lastUpstreamResult.result : null;
+    const upstreamData =
+      upstreamRes && Array.isArray(upstreamRes.data)
+        ? (upstreamRes.data as Array<{ x: number; y_obs: number; y_err: number }>).map((d) => ({
+            x: Number(d.x),
+            y_obs: Number(d.y_obs),
+            y_err: Number(d.y_err),
+            y_true: Number(d.y_obs),
+          }))
+        : null;
+    const upstreamPred =
+      upstreamRes && Array.isArray(upstreamRes.predictive)
+        ? (upstreamRes.predictive as Array<{ x: number; y_median: number }>).map((p) => ({
+            x: Number(p.x),
+            y_median: Number(p.y_median),
+            y_lo68: Number(p.y_median),
+            y_hi68: Number(p.y_median),
+            y_lo95: Number(p.y_median),
+            y_hi95: Number(p.y_median),
+            y_null: Number(p.y_median),
+          }))
+        : null;
+
+    const plotData =
+      upstreamData && upstreamData.length > 0
+        ? upstreamData
+        : Array.isArray(this.uploadedPoints) && this.uploadedPoints.length >= 2
+          ? this.uploadedPoints
+          : resp.data;
+    const plotPred = upstreamPred && upstreamPred.length > 0 ? upstreamPred : resp.predictive;
+
+    const xs = [
+      ...plotPred.map((p) => p.x),
+      ...plotData.map((d) => d.x),
+    ].filter(Number.isFinite);
     const ys = [
-      ...resp.predictive.map((p) => p.y_lo95),
-      ...resp.predictive.map((p) => p.y_hi95),
-      ...resp.predictive.map((p) => p.y_null),
-      ...resp.data.map((d) => d.y_obs - d.y_err),
-      ...resp.data.map((d) => d.y_obs + d.y_err),
+      ...plotPred.map((p) => p.y_lo95),
+      ...plotPred.map((p) => p.y_hi95),
+      ...plotPred.map((p) => p.y_null),
+      ...plotData.map((d) => d.y_obs - d.y_err),
+      ...plotData.map((d) => d.y_obs + d.y_err),
     ].filter(Number.isFinite);
 
     if (xs.length === 0 || ys.length === 0) {
@@ -1131,14 +1672,14 @@ export class EmceeDynestyToolkitModal {
     // 95% credible band
     ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
     ctx.beginPath();
-    resp.predictive.forEach((p, idx) => {
+    plotPred.forEach((p, idx) => {
       const px = mapX(p.x);
       const py = mapY(p.y_hi95);
       if (idx === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     });
-    for (let i = resp.predictive.length - 1; i >= 0; i--) {
-      ctx.lineTo(mapX(resp.predictive[i].x), mapY(resp.predictive[i].y_lo95));
+    for (let i = plotPred.length - 1; i >= 0; i--) {
+      ctx.lineTo(mapX(plotPred[i].x), mapY(plotPred[i].y_lo95));
     }
     ctx.closePath();
     ctx.fill();
@@ -1146,14 +1687,14 @@ export class EmceeDynestyToolkitModal {
     // 68% credible band
     ctx.fillStyle = 'rgba(56, 189, 248, 0.30)';
     ctx.beginPath();
-    resp.predictive.forEach((p, idx) => {
+    plotPred.forEach((p, idx) => {
       const px = mapX(p.x);
       const py = mapY(p.y_hi68);
       if (idx === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     });
-    for (let i = resp.predictive.length - 1; i >= 0; i--) {
-      ctx.lineTo(mapX(resp.predictive[i].x), mapY(resp.predictive[i].y_lo68));
+    for (let i = plotPred.length - 1; i >= 0; i--) {
+      ctx.lineTo(mapX(plotPred[i].x), mapY(plotPred[i].y_lo68));
     }
     ctx.closePath();
     ctx.fill();
@@ -1163,7 +1704,7 @@ export class EmceeDynestyToolkitModal {
     ctx.setLineDash([5, 4]);
     ctx.lineWidth = 1.4;
     ctx.beginPath();
-    resp.predictive.forEach((p, idx) => {
+    plotPred.forEach((p, idx) => {
       const px = mapX(p.x);
       const py = mapY(p.y_null);
       if (idx === 0) ctx.moveTo(px, py);
@@ -1176,7 +1717,7 @@ export class EmceeDynestyToolkitModal {
     ctx.strokeStyle = '#38bdf8';
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    resp.predictive.forEach((p, idx) => {
+    plotPred.forEach((p, idx) => {
       const px = mapX(p.x);
       const py = mapY(p.y_median);
       if (idx === 0) ctx.moveTo(px, py);
@@ -1188,7 +1729,7 @@ export class EmceeDynestyToolkitModal {
     ctx.strokeStyle = '#f8fafc';
     ctx.fillStyle = '#f59e0b';
     ctx.lineWidth = 1.2;
-    for (const d of resp.data) {
+    for (const d of plotData) {
       const px = mapX(d.x);
       const py = mapY(d.y_obs);
       ctx.beginPath();

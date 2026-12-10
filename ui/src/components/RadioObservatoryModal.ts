@@ -421,14 +421,14 @@ export class RadioObservatoryModal {
               class="ro-toggle-btn active"
               data-ro-toggle-vectors
               aria-pressed="true"
-              title="Toggle sky-plane magnetic field EVPA quiver vectors"
+              data-tooltip="Toggle sky-plane magnetic field EVPA quiver vectors"
             >B-Vectors</button>
 
             <button
               type="button"
               class="ro-action-btn"
               data-ro-download-fits
-              title="Download active 2D radio Stokes map as FITS with WCS headers"
+              data-tooltip="Download active 2D radio Stokes map as FITS with WCS headers"
             >
               ${iconSvg('download', 13)}
               <span>Download FITS</span>
@@ -438,7 +438,7 @@ export class RadioObservatoryModal {
               type="button"
               class="ro-action-btn ro-action-secondary"
               data-ro-export-csv
-              title="Export HI 21 cm global spectrum and BTFR summary as CSV"
+              data-tooltip="Export HI 21 cm global spectrum and BTFR summary as CSV"
             >
               <span>Export CSV</span>
             </button>
@@ -448,7 +448,7 @@ export class RadioObservatoryModal {
               class="icon-btn"
               data-ro-close
               aria-label="Close Radio and HI 21 cm Observatory"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -460,7 +460,7 @@ export class RadioObservatoryModal {
               <span class="ro-panel-readout mono" data-slot="ro-map-readout">Hover map to inspect I, P, f_pol, α</span>
             </div>
             <div class="ro-map-wrap">
-              <canvas class="ro-map-canvas" data-slot="ro-map-canvas"></canvas>
+              <canvas role="img" class="ro-map-canvas" data-slot="ro-map-canvas" aria-label="Radio Observatory ro 2D spatial map plot"></canvas>
             </div>
             <div class="ro-kpi-strip" data-slot="ro-radio-kpi"></div>
           </section>
@@ -485,7 +485,7 @@ export class RadioObservatoryModal {
                 </label>
               </div>
               <div class="ro-chart-wrap">
-                <canvas class="ro-chart-canvas" data-slot="ro-hi-canvas"></canvas>
+                <canvas role="img" class="ro-chart-canvas" data-slot="ro-hi-canvas" aria-label="Radio Observatory ro hi plot"></canvas>
               </div>
               <div class="ro-hi-kpi mono" data-slot="ro-hi-kpi"></div>
             </div>
@@ -496,7 +496,7 @@ export class RadioObservatoryModal {
                 <span class="ro-btfr-badge mono" data-slot="ro-btfr-badge">Δ_BTFR --</span>
               </div>
               <div class="ro-chart-wrap">
-                <canvas class="ro-chart-canvas" data-slot="ro-btfr-canvas"></canvas>
+                <canvas role="img" class="ro-chart-canvas" data-slot="ro-btfr-canvas" aria-label="Radio Observatory ro btfr plot"></canvas>
               </div>
             </div>
           </section>

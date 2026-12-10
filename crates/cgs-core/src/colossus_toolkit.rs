@@ -22,9 +22,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Critical density at z = 0 in (h^-1 Msun) / (h^-1 Mpc)^3 = h^2 Msun Mpc^-3.
 pub const RHO_CRIT_0: f64 = 2.775_366_27e11;
@@ -41,13 +39,6 @@ const K_INT_STEPS: usize = 320;
 const SIGMA_LUT_STEPS: usize = 128;
 const SIGMA_LUT_R_MIN: f64 = 0.01;
 const SIGMA_LUT_R_MAX: f64 = 200.0;
-
-/// Probe cache TTL and timeout.
-const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
-const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, ColossusExternalBridgeStatus)>>> =
-    OnceLock::new();
 
 /// Overdensity definition supported by COLOSSUS HMF and halo profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -166,8 +157,8 @@ impl Default for ColossusToolkitRequest {
             omega_m: crate::cosmology::PLANCK18_OMEGA_M,
             omega_b: 0.0493,
             h: crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0,
-            sigma8: 0.8102,
-            n_s: 0.9665,
+            sigma8: 0.8111,
+            n_s: 0.9649,
             redshift: 0.0,
             log10_halo_mass: 14.0,
             gamma_accretion: 2.0,
@@ -240,24 +231,21 @@ pub struct ProfilePoint {
     pub slope_dk14: f64,
 }
 
-/// Local Python `colossus` bridge availability report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ColossusExternalBridgeStatus {
-    pub native_engine: String,
-    pub native_available: bool,
-    pub python_version: Option<String>,
-    pub colossus_available: bool,
-    pub colossus_version: Option<String>,
-    pub numpy_available: bool,
-    pub scipy_available: bool,
-    pub external_bridge_ready: bool,
-    pub engine_mode: String,
-    pub install_command: String,
+fn default_colossus_engine_mode() -> String {
+    "analytical_preview".to_string()
+}
+
+fn default_colossus_engine_used() -> String {
+    "cgs-core::colossus_toolkit (Rust Analytical Preview)".to_string()
 }
 
 /// Full response payload for `POST /api/toolkits/colossus/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColossusToolkitResponse {
+    #[serde(default = "default_colossus_engine_mode")]
+    pub engine_mode: String,
+    #[serde(default = "default_colossus_engine_used")]
+    pub engine_used: String,
     pub cosmology_name: String,
     pub omega_m: f64,
     pub omega_b: f64,
@@ -309,14 +297,20 @@ struct Eh98Params {
     f_c: f64,
     theta_27_sq: f64,
     // No-wiggle constants
-    s_nw: f64,
+    om_h: f64,
+    c0_43_s_nw: f64,
     alpha_gamma: f64,
+    one_minus_alpha_gamma: f64,
     // Full BAO constants
     inv_13_41_k_eq: f64,
     s_bao: f64,
     inv_k_silk: f64,
+    #[cfg(test)]
     alpha_c: f64,
+    c14_2_over_alpha_c: f64,
+    #[cfg(test)]
     beta_c: f64,
+    c1_8_beta_c: f64,
     alpha_b: f64,
     beta_node: f64,
     beta_b: f64,
@@ -372,13 +366,19 @@ impl Eh98Params {
             f_b,
             f_c,
             theta_27_sq,
-            s_nw,
+            om_h: omega_m * h,
+            c0_43_s_nw: 0.43 * s_nw,
             alpha_gamma,
+            one_minus_alpha_gamma: 1.0 - alpha_gamma,
             inv_13_41_k_eq: 1.0 / (13.41 * k_eq),
             s_bao,
             inv_k_silk: 1.0 / k_silk,
+            #[cfg(test)]
             alpha_c,
+            c14_2_over_alpha_c: 14.2 / alpha_c,
+            #[cfg(test)]
             beta_c,
+            c1_8_beta_c: 1.8 * beta_c,
             alpha_b,
             beta_node,
             beta_b,
@@ -434,8 +434,8 @@ fn validate_and_sanitize(req: &ColossusToolkitRequest) -> Result<ColossusToolkit
     let max_ob = (omega_m * 0.45).max(0.01);
     let omega_b = finite_clamp(req.omega_b, 0.005, max_ob, 0.0493_f64.min(max_ob));
     let h = finite_clamp(req.h, 0.45, 0.95, crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0);
-    let sigma8 = finite_clamp(req.sigma8, 0.40, 1.30, 0.8102);
-    let n_s = finite_clamp(req.n_s, 0.80, 1.15, 0.9665);
+    let sigma8 = finite_clamp(req.sigma8, 0.40, 1.30, 0.8111);
+    let n_s = finite_clamp(req.n_s, 0.80, 1.15, 0.9649);
     let redshift = finite_clamp(req.redshift, 0.0, 10.0, 0.0);
     let log10_halo_mass = finite_clamp(req.log10_halo_mass, 9.0, 15.8, 14.0);
     let gamma_accretion = finite_clamp(req.gamma_accretion, 0.1, 6.0, 2.0);
@@ -497,14 +497,23 @@ impl Cosmo {
         let ln_k_min = K_INT_MIN.ln();
         let ln_k_max = K_INT_MAX.ln();
         let dlnk = (ln_k_max - ln_k_min) / (K_INT_STEPS as f64);
+        let k_step = dlnk.exp();
+        let k_ns_step = (dlnk * c.n_s).exp();
+        let mut k = K_INT_MIN;
+        let mut k_ns = K_INT_MIN.powf(c.n_s);
 
         for i in 0..=K_INT_STEPS {
-            let lnk = ln_k_min + (i as f64) * dlnk;
-            let k = lnk.exp();
-            let pk_raw = c.pk_z0(k, c.include_bao);
+            let tk = if c.include_bao {
+                c.transfer_eh98_bao(k)
+            } else {
+                c.transfer_eh98_no_wiggle(k)
+            };
+            let pk_raw = k_ns * tk * tk;
             let weight = if i == 0 || i == K_INT_STEPS { 0.5 } else { 1.0 };
             c.k_grid[i] = k;
             c.k3_pk_w[i] = weight * (k * k * k * pk_raw) * dlnk;
+            k *= k_step;
+            k_ns *= k_ns_step;
         }
 
         let raw_s8 = c.sigma_r_z0_exact(8.0);
@@ -515,15 +524,16 @@ impl Cosmo {
             }
         }
 
-        // Precompute 129-point ln(sigma(R, z=0)) LUT in parallel
-        let lut_vals: Vec<f64> = (0..=SIGMA_LUT_STEPS)
-            .into_par_iter()
-            .map(|i| {
+        // Precompute 129-point ln(sigma(R, z=0)) LUT in-place in parallel (zero extra heap alloc)
+        let k_grid_ref = &c.k_grid;
+        let k3_pk_w_ref = &c.k3_pk_w;
+        c.ln_sigma_lut
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| {
                 let r = (ln_r_min + (i as f64) * dlnr_lut).exp();
-                c.sigma_r_z0_exact(r).ln()
-            })
-            .collect();
-        c.ln_sigma_lut.copy_from_slice(&lut_vals);
+                *slot = Self::sigma_r_z0_from_grid(k_grid_ref, k3_pk_w_ref, r).ln();
+            });
 
         // Compute Hermite slopes (derivatives w.r.t. grid index u = (ln R - ln_r_min) / dlnr_lut)
         c.dln_sigma_lut[0] =
@@ -568,14 +578,15 @@ impl Cosmo {
         let n = 128usize;
         let da = a / (n as f64);
         let mut sum = 0.0;
-        for i in 1..=n {
-            let ap = (i as f64 - 0.5) * da;
-            // a' * E(a') = sqrt(Omega_m / a' + Omega_Lambda * a'^2)
-            let ap_ez = (self.omega_m / ap + self.omega_lambda * ap * ap).sqrt();
-            let denom = ap_ez * ap_ez * ap_ez;
+        let mut ap = 0.5 * da;
+        for _ in 0..n {
+            // (a' * E(a'))^2 = Omega_m / a' + Omega_Lambda * a'^2
+            let ap_ez_sq = self.omega_m / ap + self.omega_lambda * ap * ap;
+            let denom = ap_ez_sq * ap_ez_sq.sqrt();
             if denom > 0.0 && denom.is_finite() {
                 sum += 1.0 / denom;
             }
+            ap += da;
         }
         let ez_a = (self.omega_m / (a * a * a) + self.omega_lambda).sqrt();
         2.5 * self.omega_m * ez_a * (sum * da)
@@ -606,12 +617,12 @@ impl Cosmo {
     }
 
     /// Eisenstein & Hu (1998) no-wiggle transfer function T_nw(k), k in h Mpc^-1.
+    #[inline]
     fn transfer_eh98_no_wiggle(&self, k_h_mpc: f64) -> f64 {
         let p = &self.eh98;
-        let k_mpc = k_h_mpc * self.h;
-        let gamma_eff = self.omega_m
-            * self.h
-            * (p.alpha_gamma + (1.0 - p.alpha_gamma) / (1.0 + (0.43 * k_mpc * p.s_nw).powi(4)));
+        let x = p.c0_43_s_nw * (k_h_mpc * self.h);
+        let x2 = x * x;
+        let gamma_eff = p.om_h * (p.alpha_gamma + p.one_minus_alpha_gamma / (1.0 + x2 * x2));
         let q = k_h_mpc * p.theta_27_sq / gamma_eff.max(1e-6);
         let l0 = (2.0 * std::f64::consts::E + 1.8 * q).ln();
         let c0 = 14.2 + 731.0 / (1.0 + 62.5 * q);
@@ -619,6 +630,7 @@ impl Cosmo {
     }
 
     /// Eisenstein & Hu (1998) full BAO-wiggle transfer function T(k), k in h Mpc^-1.
+    #[inline]
     fn transfer_eh98_bao(&self, k_h_mpc: f64) -> f64 {
         let p = &self.eh98;
         let k_mpc = k_h_mpc * self.h;
@@ -627,9 +639,9 @@ impl Cosmo {
         // Share q^2, q^1.08 term, and ln(e + 1.8 * beta_c * q) across all three T0_tilde evaluations.
         let q2 = q * q;
         let c_common = 386.0 / (1.0 + 69.9 * q.powf(1.08));
-        let l_bc = (std::f64::consts::E + 1.8 * p.beta_c * q).ln();
+        let l_bc = (std::f64::consts::E + p.c1_8_beta_c * q).ln();
         let t0_1_bc = l_bc / (l_bc + (14.2 + c_common) * q2);
-        let t0_ac_bc = l_bc / (l_bc + (14.2 / p.alpha_c + c_common) * q2);
+        let t0_ac_bc = l_bc / (l_bc + (p.c14_2_over_alpha_c + c_common) * q2);
         let l_1 = (std::f64::consts::E + 1.8 * q).ln();
         let t0_1_1 = l_1 / (l_1 + (14.2 + c_common) * q2);
 
@@ -659,6 +671,7 @@ impl Cosmo {
     }
 
     /// Linear matter power spectrum P(k, z=0) in (h^-1 Mpc)^3.
+    #[cfg(test)]
     fn pk_z0(&self, k_h_mpc: f64, with_bao: bool) -> f64 {
         let tk = if with_bao {
             self.transfer_eh98_bao(k_h_mpc)
@@ -680,15 +693,26 @@ impl Cosmo {
         }
     }
 
+    /// Direct 321-point quadrature for sigma(R, z=0) given precomputed `(k_grid, k3_pk_w)`.
+    #[inline]
+    fn sigma_r_z0_from_grid(
+        k_grid: &[f64; K_INT_STEPS + 1],
+        k3_pk_w: &[f64; K_INT_STEPS + 1],
+        r_mpc_h: f64,
+    ) -> f64 {
+        const INV_2PI2: f64 = 1.0 / (2.0 * PI * PI);
+        let mut integral = 0.0;
+        for i in 0..=K_INT_STEPS {
+            let w = Self::tophat_window(k_grid[i] * r_mpc_h);
+            integral += k3_pk_w[i] * w * w;
+        }
+        (integral * INV_2PI2).max(1e-30).sqrt()
+    }
+
     /// Direct 321-point quadrature for sigma(R, z=0) used to populate the log-R LUT
     /// and for out-of-range fallback queries.
     fn sigma_r_z0_exact(&self, r_mpc_h: f64) -> f64 {
-        let mut integral = 0.0;
-        for i in 0..=K_INT_STEPS {
-            let w = Self::tophat_window(self.k_grid[i] * r_mpc_h);
-            integral += self.k3_pk_w[i] * w * w;
-        }
-        (integral / (2.0 * PI * PI)).max(1e-30).sqrt()
+        Self::sigma_r_z0_from_grid(&self.k_grid, &self.k3_pk_w, r_mpc_h)
     }
 
     /// Evaluate `(ln sigma(R, 0), d ln sigma / d ln R)` via O(1) cubic Hermite interpolation
@@ -878,8 +902,7 @@ impl Despali16Precomp {
 }
 
 /// Despali et al. (2016) universal ellipsoidal-collapse multiplicity function f(sigma, z).
-#[cfg(test)]
-fn f_sigma_despali16(sigma: f64, delta_c: f64, delta_m: f64, delta_vir_m: f64) -> f64 {
+pub fn f_sigma_despali16(sigma: f64, delta_c: f64, delta_m: f64, delta_vir_m: f64) -> f64 {
     Despali16Precomp::new(delta_m, delta_vir_m).eval(sigma, delta_c)
 }
 
@@ -991,7 +1014,7 @@ fn invert_dj19_g(target: f64, n_eff: f64) -> f64 {
 }
 
 /// Diemer & Joyce (2019) median c_200c(M, z) (Table 2, Planck18/median fit).
-fn c200c_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
+pub fn c200c_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
     const A0: f64 = 2.45;
     const A1: f64 = 1.82;
     const B0: f64 = 3.20;
@@ -1009,7 +1032,7 @@ fn c200c_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
 }
 
 /// Ishiyama et al. (2021) Uchuu median c_200c(M, z) using the DJ19 functional form.
-fn c200c_ishiyama21(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
+pub fn c200c_ishiyama21(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
     const A0: f64 = 2.30;
     const A1: f64 = 1.64;
     const B0: f64 = 1.72;
@@ -1066,15 +1089,37 @@ fn convert_nfw_overdensity(c_from: f64, delta_c_from: f64, delta_c_to: f64) -> (
     while f_nfw(hi) > target && hi < 2000.0 {
         hi *= 1.5;
     }
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        if f_nfw(mid) > target {
-            lo = mid;
+    // Safeguarded Newton-Raphson on strictly decreasing f(c) = g(c) / c^3 = target
+    // with exact derivative f'(c) = (c^2 / (1 + c)^2 - 3 g(c)) / c^4.
+    let mut c = (c_in * ratio.powf(-0.33)).clamp(lo + 1e-9, hi - 1e-9);
+    for _ in 0..24 {
+        let gc = g_nfw(c);
+        let c2 = c * c;
+        let c3 = c2 * c;
+        let fc = gc / c3;
+        let err = fc - target;
+        if err > 0.0 {
+            lo = c;
         } else {
-            hi = mid;
+            hi = c;
         }
+        if err.abs() <= 1e-14 * target.max(1e-30) || (hi - lo) <= 1e-13 * (1.0 + c) {
+            break;
+        }
+        let cp1 = 1.0 + c;
+        let dfc = (c2 / (cp1 * cp1) - 3.0 * gc) / (c3 * c);
+        let cand = if dfc < -1e-30 && dfc.is_finite() {
+            c - err / dfc
+        } else {
+            0.5 * (lo + hi)
+        };
+        c = if cand > lo && cand < hi && cand.is_finite() {
+            cand
+        } else {
+            0.5 * (lo + hi)
+        };
     }
-    let c_to = 0.5 * (lo + hi);
+    let c_to = c;
     let r_ratio = c_to / c_in;
     let m_ratio = g_nfw(c_to) / g_nfw(c_in).max(1e-12);
     (c_to, r_ratio, m_ratio)
@@ -1360,15 +1405,24 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     // 1. Linear Matter Power Spectrum P(k, z) over log10(k) in [-3.0, 1.5]
     let inv_n_minus_1 = 1.0 / (n_pts.saturating_sub(1).max(1) as f64);
     let d_z_sq = d_z * d_z;
+    let pk_norm_dz2 = cosmo.pk_norm * d_z_sq;
     let inv_2pi2 = 1.0 / (2.0 * PI * PI);
+    let dln_k_ps = 4.5 * inv_n_minus_1 * std::f64::consts::LN_10;
+    let k_ps_step = dln_k_ps.exp();
+    let k_ps_ns_step = (dln_k_ps * cosmo.n_s).exp();
+    let mut k_ps = 1.0e-3_f64;
+    let mut k_ps_ns = k_ps.powf(cosmo.n_s);
     let mut power_spectrum = Vec::with_capacity(n_pts);
     for i in 0..n_pts {
         let frac = i as f64 * inv_n_minus_1;
         let log10_k = -3.0 + 4.5 * frac;
-        let k = (log10_k * std::f64::consts::LN_10).exp();
-        let pk_nw_z = (cosmo.pk_z0(k, false) * d_z_sq).max(1e-30);
+        let k = k_ps;
+        let pref = pk_norm_dz2 * k_ps_ns;
+        let tk_nw = cosmo.transfer_eh98_no_wiggle(k);
+        let pk_nw_z = (pref * tk_nw * tk_nw).max(1e-30);
         let pk_z = if cfg.include_bao {
-            (cosmo.pk_z0(k, true) * d_z_sq).max(1e-30)
+            let tk_bao = cosmo.transfer_eh98_bao(k);
+            (pref * tk_bao * tk_bao).max(1e-30)
         } else {
             pk_nw_z
         };
@@ -1381,6 +1435,8 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
             pk_no_wiggle_z: pk_nw_z,
             delta2_k,
         });
+        k_ps *= k_ps_step;
+        k_ps_ns *= k_ps_ns_step;
     }
 
     // 2. Halo Mass Function dn/dlnM & Concentration-Mass c(M, z) over log10(M) in [10.0, 15.5]
@@ -1395,14 +1451,17 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let dut_a_z = 0.520 + (0.905 - 0.520) * (-0.617 * z_dut.powf(1.21)).exp();
     let dut_b_z = (-0.101 + 0.026 * z_dut).min(0.0);
     let hmf_model = cfg.hmf_model;
+    let r_l_prefactor = (3.0 / (4.0 * PI * rho_m0)).cbrt();
+    let ln10_over_3 = std::f64::consts::LN_10 * (1.0 / 3.0);
 
     let (mut hmf_curve, concentration_curve): (Vec<HmfPoint>, Vec<ConcentrationPoint>) = (0..n_pts)
         .into_par_iter()
         .map(|i| {
             let frac = i as f64 * inv_n_minus_1;
             let log10_m = logm_min + (logm_max - logm_min) * frac;
-            let mass = 10.0_f64.powf(log10_m);
-            let r_l = cosmo.lagrangian_radius(mass);
+            let m_cbrt = (log10_m * ln10_over_3).exp();
+            let mass = m_cbrt * m_cbrt * m_cbrt;
+            let r_l = r_l_prefactor * m_cbrt;
             let (sigma_0, dlns_dlnr) = if let Some((ln_s, slope)) = cosmo.ln_sigma_and_slope(r_l) {
                 (ln_s.exp(), slope)
             } else {
@@ -1412,7 +1471,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
             let nu = (delta_c / sigma_m).clamp(0.1, 20.0);
 
             // |d ln sigma^-1 / d ln M| = (1/3) * |d ln sigma / d ln R|
-            let abs_dlnsinv_dlnm = (dlns_dlnr.abs() / 3.0).max(1e-6);
+            let abs_dlnsinv_dlnm = (dlns_dlnr.abs() * (1.0 / 3.0)).max(1e-6);
 
             let f_tinker = tinker_precomp.eval(sigma_m);
             let f_despali = despali_precomp.eval(sigma_m, delta_c);
@@ -1438,7 +1497,9 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
             // DJ19 evaluates n_eff at R_kappa = kappa * R_L (kappa = 0.41)
             let n_eff = cosmo.n_eff_at_r(0.41 * r_l);
             let c_dj19 = c200c_diemer19(nu, n_eff, f_z);
-            let c_dut14 = 10.0_f64.powf(dut_a_z + dut_b_z * (log10_m - 12.0)).clamp(1.2, 60.0);
+            let c_dut14 = ((dut_a_z + dut_b_z * (log10_m - 12.0)) * std::f64::consts::LN_10)
+                .exp()
+                .clamp(1.2, 60.0);
             let c_ish21 = c200c_ishiyama21(nu, cosmo.n_eff_at_r(1.10 * r_l), f_z);
 
             let conc_pt = ConcentrationPoint {
@@ -1454,8 +1515,37 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         })
         .unzip();
 
-    // Cumulative halo abundance n(>M) integrated downward via trapezoidal rule
+    // Integrate high-mass tail above log10(M) = 15.5 up to 17.0 so n(>M) does not plunge artificially to 1e-30
+    let tail_steps = 24usize;
+    let tail_logm_max = 17.0_f64;
+    let tail_dlnm = ((tail_logm_max - logm_max) / (tail_steps as f64)) * std::f64::consts::LN_10;
+    let eval_primary_dn = |log10_m: f64| -> f64 {
+        let m_cbrt = (log10_m * ln10_over_3).exp();
+        let mass = m_cbrt * m_cbrt * m_cbrt;
+        let r_l = r_l_prefactor * m_cbrt;
+        let (sigma_0, dlns_dlnr) = if let Some((ln_s, slope)) = cosmo.ln_sigma_and_slope(r_l) {
+            (ln_s.exp(), slope)
+        } else {
+            (cosmo.sigma_r_z0_exact(r_l), cosmo.dlnsigma_dlnr(r_l))
+        };
+        let sigma_m = (sigma_0 * d_z).max(1e-6);
+        let abs_dlnsinv_dlnm = (dlns_dlnr.abs() * (1.0 / 3.0)).max(1e-6);
+        let f_val = match cfg.hmf_model {
+            HmfModel::Tinker08 => tinker_precomp.eval(sigma_m),
+            HmfModel::Despali16 => despali_precomp.eval(sigma_m, delta_c),
+        };
+        (f_val * (rho_m0 / mass) * abs_dlnsinv_dlnm).max(1e-30)
+    };
     let mut cum = 0.0;
+    let mut prev_tail = eval_primary_dn(tail_logm_max);
+    for t in (0..tail_steps).rev() {
+        let lm = logm_max + (tail_logm_max - logm_max) * (t as f64 / tail_steps as f64);
+        let cur_tail = eval_primary_dn(lm);
+        cum += 0.5 * (cur_tail + prev_tail) * tail_dlnm;
+        prev_tail = cur_tail;
+    }
+
+    // Cumulative halo abundance n(>M) integrated downward via trapezoidal rule
     for i in (0..hmf_curve.len()).rev() {
         let cur = match cfg.hmf_model {
             HmfModel::Tinker08 => hmf_curve[i].dn_dlnm_tinker08,
@@ -1539,10 +1629,6 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let einasto_alpha = (0.155 + 0.0095 * target_nu * target_nu).clamp(0.10, 0.40);
     let inv_rs = 1.0 / rs_kpc_h;
     let neg_2_over_alpha = -2.0 / einasto_alpha;
-    let ein_raw = |r_kpc: f64| -> f64 {
-        let x = (r_kpc * inv_rs).max(1e-6);
-        (neg_2_over_alpha * (x.powf(einasto_alpha) - 1.0)).exp()
-    };
     // Normalize Einasto so M_Ein(<R200c) == target_m200c (matching NFW)
     let ein_int_steps = 160usize;
     let mut ein_m_int = 0.0;
@@ -1590,29 +1676,34 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
 
     // Sample profile over r / R200m in [0.02, 4.0]
     let mut profile_curve = Vec::with_capacity(n_pts);
-    let log_r_min = 0.02_f64.log10();
-    let log_r_max = 4.0_f64.log10();
+    let dln_r_prof = (4.0_f64 / 0.02_f64).ln() * inv_n_minus_1;
+    let r_ratio_step = dln_r_prof.exp();
+    let x_alpha_prof_step = (dln_r_prof * einasto_alpha).exp();
     let eps: f64 = 0.015;
     let plus_eps = 1.0 + eps;
     let minus_eps = 1.0 - eps;
+    let plus_eps_alpha = plus_eps.powf(einasto_alpha);
+    let minus_eps_alpha = minus_eps.powf(einasto_alpha);
     let inv_dl = 1.0 / (plus_eps / minus_eps).ln();
     let mut min_dk14_slope = 0.0_f64;
     let mut r_steep_over_r200m = r_sp_over_r200m;
 
-    for i in 0..n_pts {
-        let frac = i as f64 * inv_n_minus_1;
-        let r_ratio = ((log_r_min + (log_r_max - log_r_min) * frac) * std::f64::consts::LN_10).exp();
+    let mut r_ratio = 0.02_f64;
+    let mut x_alpha = (r_ratio * r200m_kpc_h * inv_rs).powf(einasto_alpha);
+    for _ in 0..n_pts {
         let r_kpc = r_ratio * r200m_kpc_h;
         let r_hi = r_kpc * plus_eps;
         let r_lo = r_kpc * minus_eps;
 
         let rn = rho_nfw_fn(r_kpc);
-        let re_raw = rho_s_einasto * ein_raw(r_kpc);
+        let re_raw = rho_s_einasto * (neg_2_over_alpha * (x_alpha.max(x_min_alpha) - 1.0)).exp();
         let re = re_raw.max(1e-30);
         let rd = rho_dk14_from_ein(r_kpc, re_raw);
 
-        let re_hi_raw = rho_s_einasto * ein_raw(r_hi);
-        let re_lo_raw = rho_s_einasto * ein_raw(r_lo);
+        let re_hi_raw = rho_s_einasto
+            * (neg_2_over_alpha * ((x_alpha * plus_eps_alpha).max(x_min_alpha) - 1.0)).exp();
+        let re_lo_raw = rho_s_einasto
+            * (neg_2_over_alpha * ((x_alpha * minus_eps_alpha).max(x_min_alpha) - 1.0)).exp();
         let slope_nfw = (rho_nfw_fn(r_hi) / rho_nfw_fn(r_lo)).ln() * inv_dl;
         let slope_einasto = (re_hi_raw.max(1e-30) / re_lo_raw.max(1e-30)).ln() * inv_dl;
         let slope_dk14 =
@@ -1636,6 +1727,8 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
             slope_einasto,
             slope_dk14,
         });
+        r_ratio *= r_ratio_step;
+        x_alpha *= x_alpha_prof_step;
     }
 
     let run_colossus_py = generate_colossus_python_script(&cfg, target_c200c);
@@ -1643,6 +1736,8 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let presets = colossus_presets();
 
     Ok(ColossusToolkitResponse {
+        engine_mode: default_colossus_engine_mode(),
+        engine_used: default_colossus_engine_used(),
         cosmology_name: cfg.cosmology_name,
         omega_m: cfg.omega_m,
         omega_b: cfg.omega_b,
@@ -1683,103 +1778,6 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         presets,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
-}
-
-#[derive(Debug, Deserialize)]
-struct PyColossusProbe {
-    python_version: Option<String>,
-    colossus: Option<String>,
-    numpy: bool,
-    scipy: bool,
-}
-
-fn fallback_native_bridge_status() -> ColossusExternalBridgeStatus {
-    ColossusExternalBridgeStatus {
-        native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
-        native_available: true,
-        python_version: None,
-        colossus_available: false,
-        colossus_version: None,
-        numpy_available: false,
-        scipy_available: false,
-        external_bridge_ready: false,
-        engine_mode: "native_rust".to_string(),
-        install_command: "pip install colossus numpy scipy".to_string(),
-    }
-}
-
-/// Run a fixed, read-only Python probe with bounded wall-clock timeout (<= 3s)
-/// and zero user-controlled shell interpolation.
-pub fn probe_colossus_python_bounded(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<ColossusExternalBridgeStatus> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    let output = crate::subprocess_probe::run_bounded_command_timeout(
-        &mut cmd,
-        timeout,
-        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
-        0,
-    )
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let parsed: PyColossusProbe = serde_json::from_slice(&output.stdout).ok()?;
-    let colossus_available = parsed.colossus.is_some();
-    Some(ColossusExternalBridgeStatus {
-        native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
-        native_available: true,
-        python_version: parsed.python_version,
-        colossus_available,
-        colossus_version: parsed.colossus,
-        numpy_available: parsed.numpy,
-        scipy_available: parsed.scipy,
-        external_bridge_ready: colossus_available,
-        engine_mode: if colossus_available {
-            "dual_engine".to_string()
-        } else {
-            "native_rust".to_string()
-        },
-        install_command: "pip install colossus numpy scipy".to_string(),
-    })
-}
-
-/// Safe, cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 3s`) read-only detector
-/// for a local Python `colossus` installation.
-pub fn detect_local_colossus_bridge() -> ColossusExternalBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref status)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return status.clone();
-            }
-        }
-    }
-
-    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, platform
-def pkg_ver(name):
-    if iu.find_spec(name) is None:
-        return None
-    try:
-        return md.version(name)
-    except Exception:
-        return "installed"
-print(json.dumps({"python_version": platform.python_version(), "colossus": pkg_ver("colossus"), "numpy": iu.find_spec("numpy") is not None, "scipy": iu.find_spec("scipy") is not None}))"#;
-
-    let status = probe_colossus_python_bounded(
-        "python3",
-        &["-I", "-c", PROBE_CODE],
-        BRIDGE_PROBE_TIMEOUT,
-    )
-    .unwrap_or_else(fallback_native_bridge_status);
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
-    }
-    status
 }
 
 #[cfg(test)]
@@ -2014,31 +2012,22 @@ mod tests {
     }
 
     #[test]
-    fn bridge_status_never_exposes_host_filesystem_path() {
-        let status = detect_local_colossus_bridge();
-        let json = serde_json::to_value(&status).expect("serialize status");
+    fn cumulative_hmf_integrates_high_mass_tail_without_boundary_cliff() {
+        let res = run_colossus_toolkit(&ColossusToolkitRequest::default()).expect("default run");
+        let last = res.hmf_curve.last().expect("non-empty hmf_curve");
         assert!(
-            json.get("python_executable").is_none(),
-            "python_executable must not be exposed in API payload"
+            last.n_gt_m_primary > 1.0e-30,
+            "n(>10^15.5) must include high-mass tail rather than plunging to 1e-30, got {}",
+            last.n_gt_m_primary
         );
-        if let Some(ver) = status.python_version.as_deref() {
+        for pair in res.hmf_curve.windows(2) {
             assert!(
-                !ver.contains('/') && !ver.contains('\\'),
-                "python_version must be a version string, not a path: {ver}"
+                pair[0].n_gt_m_primary >= pair[1].n_gt_m_primary,
+                "n(>M) must decrease monotonically: {} < {}",
+                pair[0].n_gt_m_primary,
+                pair[1].n_gt_m_primary
             );
         }
-    }
-
-    #[test]
-    fn bounded_probe_times_out_promptly() {
-        let start = Instant::now();
-        let res = probe_colossus_python_bounded(
-            "python3",
-            &["-I", "-c", "import time; time.sleep(10)"],
-            Duration::from_millis(120),
-        );
-        assert!(res.is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -2224,6 +2213,161 @@ mod tests {
         let res_nw = run_colossus_toolkit(&req_nw).expect("colossus no-bao run");
         for pt in &res_nw.power_spectrum {
             assert_eq!(pt.pk_z, pt.pk_no_wiggle_z);
+        }
+    }
+
+    #[test]
+    fn test_wave108e_colossus_batch64_golden_parity() {
+        let req = ColossusToolkitRequest {
+            redshift: 0.5,
+            log10_halo_mass: 14.2,
+            gamma_accretion: 2.3,
+            grid_points: 48,
+            ..ColossusToolkitRequest::default()
+        };
+        let cosmo = Cosmo::new(&req);
+        let res = run_colossus_toolkit(&req).expect("colossus batch64 run");
+
+        // 1. Verify Newton-Raphson convert_nfw_overdensity vs 60-step bisection reference
+        let g_nfw = crate::profiles::nfw_mass_fn;
+        let f_nfw = |c: f64| g_nfw(c) / (c * c * c);
+        for &(c_in, d_from, d_to) in &[
+            (4.5, 200.0, 200.0 * 0.315),
+            (8.2, 200.0, 102.0),
+            (3.1, 200.0 * 0.315, 200.0),
+        ] {
+            let (c_opt, r_opt, m_opt) = convert_nfw_overdensity(c_in, d_from, d_to);
+            let target = (d_to / d_from) * f_nfw(c_in);
+            let mut lo = 0.05_f64;
+            let mut hi = (c_in * 5.0).max(20.0);
+            while f_nfw(lo) < target && lo > 1e-4 {
+                lo *= 0.5;
+            }
+            while f_nfw(hi) > target && hi < 2000.0 {
+                hi *= 1.5;
+            }
+            for _ in 0..64 {
+                let mid = 0.5 * (lo + hi);
+                if f_nfw(mid) > target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let c_ref = 0.5 * (lo + hi);
+            let r_ref = c_ref / c_in;
+            let m_ref = g_nfw(c_ref) / g_nfw(c_in).max(1e-12);
+            assert!((c_opt - c_ref).abs() / c_ref <= 1e-12, "c_to parity drift");
+            assert!((r_opt - r_ref).abs() / r_ref <= 1e-12, "r_ratio parity drift");
+            assert!((m_opt - m_ref).abs() / m_ref <= 1e-12, "m_ratio parity drift");
+        }
+
+        // 2. Verify power spectrum shared-k^n_s path against pk_z0(k, bao/no-wiggle)
+        let d_z_sq = res.growth_factor_d * res.growth_factor_d;
+        for pt in &res.power_spectrum {
+            let ref_nw = (cosmo.pk_z0(pt.k_h_mpc, false) * d_z_sq).max(1e-30);
+            let ref_bao = (cosmo.pk_z0(pt.k_h_mpc, true) * d_z_sq).max(1e-30);
+            assert!(
+                (pt.pk_no_wiggle_z - ref_nw).abs() / ref_nw <= 1e-12,
+                "pk_no_wiggle_z parity drift at k={}",
+                pt.k_h_mpc
+            );
+            assert!(
+                (pt.pk_z - ref_bao).abs() / ref_bao <= 1e-12,
+                "pk_z parity drift at k={}",
+                pt.k_h_mpc
+            );
+        }
+
+        // 3. Verify Einasto finite-difference slope with hoisted plus/minus_eps_alpha
+        let inv_rs = 1.0 / res.target_rs_kpc_h;
+        let alpha = res.einasto_alpha;
+        let neg_2_over_alpha = -2.0 / alpha;
+        let ein_raw = |r_kpc: f64| -> f64 {
+            let x = (r_kpc * inv_rs).max(1e-6);
+            (neg_2_over_alpha * (x.powf(alpha) - 1.0)).exp()
+        };
+        let eps = 0.015_f64;
+        let inv_dl = 1.0 / ((1.0 + eps) / (1.0 - eps)).ln();
+        for pt in &res.profile_curve {
+            let ref_slope = (ein_raw(pt.r_kpc_h * (1.0 + eps)) / ein_raw(pt.r_kpc_h * (1.0 - eps)))
+                .ln()
+                * inv_dl;
+            let rel = (pt.slope_einasto - ref_slope).abs() / ref_slope.abs().max(1.0);
+            assert!(rel <= 1e-12, "slope_einasto parity drift: rel={rel}");
+        }
+    }
+
+    #[test]
+    fn test_wave108g_colossus_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        let req = ColossusToolkitRequest {
+            redshift: 0.35,
+            log10_halo_mass: 13.8,
+            gamma_accretion: 2.2,
+            include_bao: true,
+            grid_points: 64,
+            ..ColossusToolkitRequest::default()
+        };
+        let cosmo = Cosmo::new(&req);
+        let res = run_colossus_toolkit(&req).expect("colossus run");
+
+        // 1. Power spectrum multiplicative k / k^n_s stepping parity against direct pk_z0
+        let d_z_sq = res.growth_factor_d * res.growth_factor_d;
+        for (i, pt) in res.power_spectrum.iter().enumerate() {
+            let log10_k = -3.0 + 4.5 * (i as f64 / 63.0);
+            let k_ref = 10.0_f64.powf(log10_k);
+            let pk_bao_ref = (cosmo.pk_z0(k_ref, true) * d_z_sq).max(1e-30);
+            let pk_nw_ref = (cosmo.pk_z0(k_ref, false) * d_z_sq).max(1e-30);
+            assert!(rel(pt.k_h_mpc, k_ref) <= 1e-12, "k parity at i={i}");
+            assert!(rel(pt.pk_z, pk_bao_ref) <= 1e-12, "pk_z parity at i={i}");
+            assert!(
+                rel(pt.pk_no_wiggle_z, pk_nw_ref) <= 1e-12,
+                "pk_no_wiggle_z parity at i={i}"
+            );
+        }
+
+        // 2. HMF Lagrangian radius & Dutton14 concentration parity
+        for (hmf, conc) in res.hmf_curve.iter().zip(res.concentration_curve.iter()) {
+            let mass_ref = 10.0_f64.powf(hmf.log10_mass);
+            let rl_ref = cosmo.lagrangian_radius(mass_ref);
+            let dut_ref = c200c_dutton14(mass_ref, req.redshift);
+            assert!(
+                rel(hmf.r_lagrangian_mpc_h, rl_ref) <= 1e-12,
+                "r_l parity at logM={}",
+                hmf.log10_mass
+            );
+            assert!(
+                rel(conc.c_dutton14, dut_ref) <= 1e-12,
+                "c_dutton14 parity at logM={}",
+                conc.log10_mass
+            );
+        }
+
+        // 3. Einasto profile & logarithmic slope multiplicative x^alpha parity
+        let alpha = res.einasto_alpha;
+        let inv_rs = 1.0 / res.target_rs_kpc_h;
+        let eps = 0.015_f64;
+        let inv_dl = 1.0 / ((1.0 + eps) / (1.0 - eps)).ln();
+        for (i, pt) in res.profile_curve.iter().enumerate() {
+            let frac = i as f64 / 63.0;
+            let r_ratio_ref = 0.02_f64 * (4.0_f64 / 0.02_f64).powf(frac);
+            assert!(
+                rel(pt.r_over_r200m, r_ratio_ref) <= 1e-12,
+                "r_over_r200m parity at i={i}"
+            );
+            let x_hi = (pt.r_kpc_h * (1.0 + eps) * inv_rs).max(1e-6);
+            let x_lo = (pt.r_kpc_h * (1.0 - eps) * inv_rs).max(1e-6);
+            let slope_ein_ref =
+                ((-2.0 / alpha) * (x_hi.powf(alpha) - x_lo.powf(alpha))) * inv_dl;
+            if pt.rho_einasto > 1e-28 {
+                assert!(
+                    rel(pt.slope_einasto, slope_ein_ref) <= 1e-12,
+                    "slope_einasto parity at i={i}: got={} ref={}",
+                    pt.slope_einasto,
+                    slope_ein_ref
+                );
+            }
         }
     }
 }

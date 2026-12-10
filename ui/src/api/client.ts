@@ -157,6 +157,17 @@ function linearSortedQuantileLocal(sorted: number[], q: number): number {
   return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
 }
 
+function censoredSortedQuantileLocal(sorted: number[], q: number): number | null {
+  if (sorted.length === 0) return null;
+  const pos = Math.max(0, Math.min(1, q)) * (sorted.length - 1);
+  const lo = sorted[Math.floor(pos)];
+  return Number.isFinite(lo) ? linearSortedQuantileLocal(sorted, q) : null;
+}
+
+function cmpNumAscLocal(a: number, b: number): number {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
 function mannWhitneyMinorVsMajorLocal(
   minor: number[],
   major: number[],
@@ -168,14 +179,19 @@ function mannWhitneyMinorVsMajorLocal(
   const combined: Array<{ v: number; isMinor: boolean }> = [];
   for (const v of minor) combined.push({ v, isMinor: true });
   for (const v of major) combined.push({ v, isMinor: false });
-  combined.sort((a, b) => a.v - b.v);
+  combined.sort((a, b) => cmpNumAscLocal(a.v, b.v));
 
   let rankSumMinor = 0;
   let tieTerm = 0;
   let i = 0;
   while (i < nTotal) {
     let j = i + 1;
-    while (j < nTotal && Math.abs(combined[j].v - combined[i].v) <= 1e-12) j++;
+    while (
+      j < nTotal &&
+      (combined[j].v === combined[i].v || Math.abs(combined[j].v - combined[i].v) <= 1e-12)
+    ) {
+      j++;
+    }
     const avgRank = 0.5 * (i + 1 + j);
     const runLen = j - i;
     if (runLen > 1) tieTerm += runLen * runLen * runLen - runLen;
@@ -213,7 +229,8 @@ export function computeAzimuthalProfileLocal(
   for (let i = 0; i < nPairs; i++) {
     const az = azDeg[i];
     const ln = logN[i];
-    if (Number.isFinite(az) && Number.isFinite(ln)) {
+    // Retain zero-column sightlines encoded as -Infinity as non-detections
+    if (Number.isFinite(az) && (Number.isFinite(ln) || ln === -Infinity)) {
       folded.push([foldAzimuthDeg(az), ln]);
     }
   }
@@ -236,16 +253,16 @@ export function computeAzimuthalProfileLocal(
     }
     const nRays = vals.length;
     if (nRays > 0) {
-      vals.sort((a, bVal) => a - bVal);
+      vals.sort(cmpNumAscLocal);
       const [lo, hi] = wilsonCi68Local(nDet, nRays);
       bins.push({
         phi_lo: phiLo,
         phi_hi: phiHi,
         n_rays: nRays,
         n_detected: nDet,
-        median_log_n: linearSortedQuantileLocal(vals, 0.5),
-        p25_log_n: linearSortedQuantileLocal(vals, 0.25),
-        p75_log_n: linearSortedQuantileLocal(vals, 0.75),
+        median_log_n: censoredSortedQuantileLocal(vals, 0.5),
+        p25_log_n: censoredSortedQuantileLocal(vals, 0.25),
+        p75_log_n: censoredSortedQuantileLocal(vals, 0.75),
         fc: nDet / nRays,
         fc_lo68: lo,
         fc_hi68: hi,
@@ -285,8 +302,8 @@ export function computeAzimuthalProfileLocal(
   let majorLo = 0;
   let majorHi = 0;
   if (majorVals.length > 0) {
-    const s = [...majorVals].sort((a, b) => a - b);
-    majorMedian = linearSortedQuantileLocal(s, 0.5);
+    const s = [...majorVals].sort(cmpNumAscLocal);
+    majorMedian = censoredSortedQuantileLocal(s, 0.5);
     majorFc = majorDet / majorVals.length;
     [majorLo, majorHi] = wilsonCi68Local(majorDet, majorVals.length);
   }
@@ -296,8 +313,8 @@ export function computeAzimuthalProfileLocal(
   let minorLo = 0;
   let minorHi = 0;
   if (minorVals.length > 0) {
-    const s = [...minorVals].sort((a, b) => a - b);
-    minorMedian = linearSortedQuantileLocal(s, 0.5);
+    const s = [...minorVals].sort(cmpNumAscLocal);
+    minorMedian = censoredSortedQuantileLocal(s, 0.5);
     minorFc = minorDet / minorVals.length;
     [minorLo, minorHi] = wilsonCi68Local(minorDet, minorVals.length);
   }
@@ -389,12 +406,20 @@ export interface ColumnStatsResponse {
 export async function fetchColumnStats(params: {
   ion: string;
   thresholds: number[];
+  model?: string;
   signal?: AbortSignal;
 }): Promise<ColumnStatsResponse> {
+  const payload: { ion: string; thresholds: number[]; model?: string } = {
+    ion: params.ion,
+    thresholds: params.thresholds,
+  };
+  if (params.model) {
+    payload.model = params.model;
+  }
   const res = await fetch(`${API_BASE}/api/projections/column-stats`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ion: params.ion, thresholds: params.thresholds }),
+    body: JSON.stringify(payload),
     signal: params.signal,
   });
   if (!res.ok) throw new Error(`column-stats HTTP ${res.status}`);
@@ -429,6 +454,7 @@ export interface JoinedCatalogSummary {
   id_column: string;
   row_count: number;
   matched_rows: number;
+  duplicate_id_count?: number;
   column_count: number;
 }
 
@@ -741,6 +767,7 @@ export interface TngSubhaloMeta {
   has_bhs?: boolean | null;
   has_dm?: boolean | null;
   sha256_short?: string | null;
+  cutout_query?: string | null;
 }
 
 export interface CachedTngCutout {
@@ -2034,4 +2061,63 @@ export async function runObsCrossmatch(
     throw new Error(msg);
   }
   return (await res.json()) as ObsCrossmatchResult;
+}
+
+/** Instrument preset from `GET /api/science/synthetic-ifu/instruments` (values cite the preset `reference`). */
+export interface SyntheticIfuInstrument {
+  id: string;
+  display_name: string;
+  resolving_power: number;
+  spaxel_arcsec: number;
+  psf_fwhm_arcsec: number;
+  fov_arcsec: number;
+  default_line_name: string;
+  reference: string;
+}
+
+/** Request body shared by `/api/ifu/load` (`synthetic`) and `/api/science/synthetic-ifu/fits`. */
+export interface SyntheticIfuCubeRequest {
+  instrument: string;
+  nx: number;
+  ny: number;
+  exposure_time_s: number;
+}
+
+/** Simulation PPV emission cube, shared by `/api/ifu/load` (`ppv`) and `/api/science/ppv/fits`. */
+export interface PpvCubeRequest {
+  line: string;
+  instrument?: string;
+  n_pix?: number;
+  n_chan?: number;
+  dv_kms?: number;
+}
+
+/** Build the PPV cube of the active snapshot server-side and return it as FITS with WCS. */
+export async function fetchPpvFits(req: PpvCubeRequest, signal?: AbortSignal): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/api/science/ppv/fits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return res.blob();
+}
+
+export async function fetchSyntheticIfuInstruments(signal?: AbortSignal): Promise<SyntheticIfuInstrument[]> {
+  const res = await fetch(`${API_BASE}/api/science/synthetic-ifu/instruments`, { signal });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return ((await res.json()) as { instruments: SyntheticIfuInstrument[] }).instruments;
+}
+
+/** Synthesize the cube server-side and return it as a FITS file with WCS. */
+export async function fetchSyntheticIfuFits(req: SyntheticIfuCubeRequest, signal?: AbortSignal): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/api/science/synthetic-ifu/fits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return res.blob();
 }

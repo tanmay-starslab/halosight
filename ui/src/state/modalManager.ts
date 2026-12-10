@@ -1,5 +1,5 @@
 /**
- * Centralized ModalManager for Cosmic Gas Studio (Wave 42B).
+ * Centralized ModalManager for HaloSight (Wave 42B).
  *
  * Guarantees across every studio modal, lab dialog, command palette, and drawer:
  * 1. Automatic mutual exclusion (opening any exclusive modal closes all other open exclusive modals).
@@ -7,6 +7,41 @@
  * 3. Unified global keyboard shortcut suppression (`?`, `R`, `F`, `Space`, etc.) while any dialog is open.
  * 4. WCAG 2.1 focus restoration to the invoking outside trigger element when the last modal closes.
  */
+
+import { isElementFocusable, resolveModalOpenerElement } from '../lib/modalFocusTrap';
+
+let labModalScrollabilityCssLoaded = false;
+function ensureLabModalScrollabilityStyles(): void {
+  if (labModalScrollabilityCssLoaded) return;
+  labModalScrollabilityCssLoaded = true;
+  void import('../styles/lab-modal-scrollability.css').catch(() => {
+    labModalScrollabilityCssLoaded = false;
+  });
+}
+
+let modalBackdropShellCssLoaded = false;
+function ensureModalBackdropShellStyles(): void {
+  if (modalBackdropShellCssLoaded) return;
+  modalBackdropShellCssLoaded = true;
+  void import('../styles/modal-backdrop-shell.css').catch(() => {
+    modalBackdropShellCssLoaded = false;
+  });
+}
+
+let modalTableScrollMarginsCssLoaded = false;
+function ensureModalTableScrollMarginsStyles(): void {
+  if (modalTableScrollMarginsCssLoaded) return;
+  modalTableScrollMarginsCssLoaded = true;
+  void import('../styles/modal-table-scroll-margins.css').catch(() => {
+    modalTableScrollMarginsCssLoaded = false;
+  });
+}
+
+function ensureSharedModalStyles(): void {
+  ensureLabModalScrollabilityStyles();
+  ensureModalBackdropShellStyles();
+  ensureModalTableScrollMarginsStyles();
+}
 
 export interface ManagedModal {
   /** Stable unique modal identifier (e.g. `'multiMessenger'`, `'radioObservatory'`, `'settings'`). */
@@ -38,18 +73,13 @@ function captureOutsideFocus(openModals: Iterable<ManagedModal>): HTMLElement | 
       return null;
     }
   }
-  const menuWrap = active.closest<HTMLElement>('.menu-item-wrap');
-  if (menuWrap && active.closest('.menu-dropdown')) {
-    const trigger = menuWrap.querySelector<HTMLElement>('.menu-trigger');
-    if (trigger && trigger.isConnected) return trigger;
-  }
-  return active;
+  return resolveModalOpenerElement(active);
 }
 
 function restoreElementFocus(target: HTMLElement | null): void {
   if (!target || typeof document === 'undefined' || !target.isConnected) return;
   const apply = () => {
-    if (!target.isConnected || target.hidden) return;
+    if (!target.isConnected || !isElementFocusable(target)) return;
     try {
       target.focus({ preventScroll: true });
     } catch {
@@ -71,6 +101,7 @@ export class ModalManager {
   register(modal: ManagedModal): () => void {
     this.registry.set(modal.id, modal);
     if (modal.isOpen()) {
+      ensureSharedModalStyles();
       this.pushToStackTop(modal.id);
     }
     return () => {
@@ -107,6 +138,7 @@ export class ModalManager {
     // 2. Append any registered modals that became open outside `manager.open()`
     for (const modal of this.registry.values()) {
       if (modal.isOpen() && !this.openStack.includes(modal.id)) {
+        ensureSharedModalStyles();
         this.openStack.push(modal.id);
       }
     }
@@ -124,6 +156,7 @@ export class ModalManager {
   noteOpened(id: string, opts?: { closeOthers?: boolean }): void {
     const modal = this.registry.get(id);
     if (!modal) return;
+    ensureSharedModalStyles();
     if (!this.returnFocusTargets.has(id)) {
       this.returnFocusTargets.set(id, captureOutsideFocus(this.registry.values()));
     }
@@ -131,6 +164,7 @@ export class ModalManager {
       this.closeAll({ except: id, silent: true });
     }
     this.pushToStackTop(id);
+    this.notifyModalOpened(id);
   }
 
   /**
@@ -138,6 +172,7 @@ export class ModalManager {
    * and trigger focus capture for WCAG 2.1 focus restoration on close.
    */
   open(id: string, openAction: () => void, opts?: { closeOthers?: boolean }): void {
+    ensureSharedModalStyles();
     const modal = this.registry.get(id);
     const triggerFocus = captureOutsideFocus(this.registry.values());
     const shouldCloseOthers = opts?.closeOthers !== false && !(modal?.nonExclusive ?? false);
@@ -147,8 +182,15 @@ export class ModalManager {
     if (triggerFocus || !this.returnFocusTargets.has(id)) {
       this.returnFocusTargets.set(id, triggerFocus);
     }
-    openAction();
     this.pushToStackTop(id);
+    openAction();
+    this.notifyModalOpened(id);
+  }
+
+  private notifyModalOpened(id: string): void {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('cgs:modal-opened', { detail: { id } }));
+    }
   }
 
   /**

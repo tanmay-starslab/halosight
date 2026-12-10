@@ -1,5 +1,7 @@
+import '../styles/palette-card-shell.css';
 import '../styles/hdf5-modal.css';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import '../styles/local-survey-control.css';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   API_BASE,
   clearSupplementaryCatalogs,
@@ -8,6 +10,7 @@ import {
   loadSupplementaryCatalogs,
   openNativeSnapshot,
   subscribeCatalogOverview,
+  unitToKpcFactor,
   type CatalogColumnsOverview,
   type CatalogInspectResponse,
   type StreamingLoadStats,
@@ -24,7 +27,9 @@ import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
+import { formatSimCodeLabel, resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 interface FsEntry {
   name: string;
   path: string;
@@ -184,10 +189,11 @@ function classifyFsEntry(entry: FsEntry): {
 
   if (entry.is_hdf5 || rawKind === 'hdf5' || /\.(hdf5|h5|cgs-snap)$/.test(lower)) {
     const isChunk = /\.\d+\.(hdf5|h5)$/.test(lower);
+    const isCgs1 = lower.endsWith('.cgs-snap');
     return {
       kind: 'hdf5',
       isLoadable: true,
-      badgeText: shardCount > 1 ? `${shardCount} shards` : isChunk ? 'Shard' : 'HDF5',
+      badgeText: shardCount > 1 ? `${shardCount} shards` : isCgs1 ? 'CGS1' : isChunk ? 'Shard' : 'HDF5',
       shardCount: Math.max(1, shardCount),
       displayBytes,
     };
@@ -306,38 +312,7 @@ function extractPartTypeCounts(raw: Record<string, unknown>): {
   return { gas, dm, stars, bh, extra, fieldsFromParts };
 }
 
-const SIM_CODE_LABELS: Record<string, string> = {
-  arepotng: 'AREPO / TNG',
-  arepo_tng: 'AREPO / TNG',
-  gizmofire: 'GIZMO / FIRE-2',
-  gizmo_fire: 'GIZMO / FIRE-2',
-  simba: 'SIMBA',
-  gadget4: 'Gadget-4',
-  eagle: 'EAGLE',
-  swift: 'SWIFT',
-  athenagrid: 'Athena++ Grid',
-  athena_grid: 'Athena++ Grid',
-  enzogrid: 'Enzo AMR Grid',
-  enzo_grid: 'Enzo AMR Grid',
-  fitscube: 'FITS 3D Cube',
-  fits_cube: 'FITS 3D Cube',
-  numpynpz: 'NPZ Volume',
-  numpy_npz: 'NPZ Volume',
-  generichdf5: 'HDF5 Simulation',
-  generic_hdf5: 'HDF5 Simulation',
-};
-
-function formatSimCodeLabel(rawCode: string, isFitsCube: boolean, lowerPath: string): string {
-  const trimmed = rawCode.trim();
-  if (trimmed) {
-    const mapped = SIM_CODE_LABELS[trimmed.toLowerCase()];
-    if (mapped) return mapped;
-    return trimmed;
-  }
-  if (isFitsCube) return 'FITS 3D Cube';
-  if (/\.(npz|npy)$/.test(lowerPath)) return 'NPZ Volume';
-  return 'HDF5 Simulation';
-}
+// SIM_CODE_LABELS & formatSimCodeLabel live in ../utils/simCodeLabels.ts.
 
 function normalizeInspectionResponse(
   requestedPath: string,
@@ -526,7 +501,7 @@ function ensureBrowserStyles(): void {
   style.textContent = `
     .sim-modal-card {
       width: min(680px, calc(100vw - 32px));
-      max-height: calc(100vh - 10vh);
+      max-height: calc(var(--vh, 100vh) - 10vh);
       overflow-y: auto;
       padding: 16px;
       gap: 10px;
@@ -988,7 +963,6 @@ export class Hdf5Modal {
   private activeTab: 'local' | 'tng' | 'catalogs' = 'local';
 
   // Wave 29A Supplementary Catalog tab elements
-  private catTabBadgeEl!: HTMLElement;
   private catalogsPaneEl!: HTMLElement;
   private catPathInput!: HTMLInputElement;
   private catSnapInput!: HTMLInputElement;
@@ -1006,12 +980,14 @@ export class Hdf5Modal {
   private selectedPath: string | null = null;
   private lastInspection: NormalizedInspection | null = null;
   private lastStreamingSummary: string | null = null;
+  private lastLoadWarnings: string[] = [];
   private budgetMode: 'auto' | '250k' | '1m' | '4m' | 'unlimited' = 'auto';
   private browseReqId = 0;
   private inspectReqId = 0;
   private openReqId = 0;
   private openAbortCtrl: AbortController | null = null;
   private openerEl: HTMLElement | null = null;
+  private restoreFocusOnClose = true;
 
   constructor(opts: Hdf5ModalOptions = {}) {
     this.opts = opts;
@@ -1032,7 +1008,11 @@ export class Hdf5Modal {
       this.el.setAttribute('aria-hidden', open ? 'false' : 'true');
       if (open) {
         this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
+        this.restoreFocusOnClose = true;
+        (this._focusTrap ??= new ModalFocusTrap(this.el, {
+          onEscape: () => this.close(),
+        })).activate({ focusFirst: false });
+        this.renderLoadFeedback();
         this.feedbackEl.classList.remove('is-error');
         void this.browseDir(this.currentDir ?? undefined);
         void this.refreshAttachedCatalogs();
@@ -1047,13 +1027,16 @@ export class Hdf5Modal {
           }
         });
       } else {
+        this._focusTrap?.deactivate({ restoreFocus: false });
         this.openAbortCtrl?.abort();
         this.openAbortCtrl = null;
         this.openReqId++;
         this.tngTab.stopArchivePolling();
+        const shouldRestore = this.restoreFocusOnClose;
+        this.restoreFocusOnClose = true;
         const opener = this.openerEl;
         this.openerEl = null;
-        if (opener && document.contains(opener)) {
+        if (shouldRestore && opener && document.contains(opener)) {
           opener.focus();
         }
       }
@@ -1071,13 +1054,13 @@ export class Hdf5Modal {
   }
 
   open(tab?: 'local' | 'tng' | 'catalogs'): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.setActiveTab(tab);
     store.patch({ hdf5ModalOpen: true });
   }
 
   close(opts?: { silent?: boolean }): void {
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.restoreFocusOnClose = !opts?.silent;
+    this._focusTrap?.deactivate({ restoreFocus: false });
     if (!store.get().hdf5ModalOpen) return;
     if (!opts?.silent) uisfx.play('popover-close');
     store.patch({ hdf5ModalOpen: false });
@@ -1092,10 +1075,9 @@ export class Hdf5Modal {
     this.localPanelEl.hidden = tab !== 'local';
     this.tngTab.el.hidden = tab !== 'tng';
     this.catalogsPaneEl.hidden = tab !== 'catalogs';
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]')), (btn) => btn.dataset.simTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
-      const active = btn.dataset.simTab === tab;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', String(active));
+      btn.classList.toggle('is-active', ((btn) => btn.dataset.simTab === tab)(btn));
     });
     if (tab === 'catalogs') {
       void this.refreshAttachedCatalogs();
@@ -1147,8 +1129,11 @@ export class Hdf5Modal {
           <button
             type="button"
             class="sim-modal-tab is-active"
+            id="sim-tab-local"
             role="tab"
+            tabindex="0"
             aria-selected="true"
+            aria-controls="sim-panel-local"
             data-sim-tab="local"
           >
             ${renderShellGlassIcon('status-fits', 15)}
@@ -1157,8 +1142,11 @@ export class Hdf5Modal {
           <button
             type="button"
             class="sim-modal-tab"
+            id="sim-tab-tng"
             role="tab"
+            tabindex="-1"
             aria-selected="false"
+            aria-controls="sim-panel-tng"
             data-sim-tab="tng"
           >
             ${renderShellGlassIcon('status-sync', 15)}
@@ -1167,17 +1155,19 @@ export class Hdf5Modal {
           <button
             type="button"
             class="sim-modal-tab"
+            id="sim-tab-catalogs"
             role="tab"
+            tabindex="-1"
             aria-selected="false"
+            aria-controls="sim-panel-catalogs"
             data-sim-tab="catalogs"
           >
             ${renderShellGlassIcon('rail-layers', 15)}
             <span>Supplementary Catalogs</span>
-            <span class="sim-tab-badge mono" data-slot="cat-tab-badge" hidden>0</span>
           </button>
         </div>
 
-        <div class="sim-local-panel" data-sim-panel="local">
+        <div class="sim-local-panel" id="sim-panel-local" role="tabpanel" aria-labelledby="sim-tab-local" data-sim-panel="local">
         <div class="hdf5-dropzone" style="padding:11px 14px;" data-slot="dropzone">
           <div style="font-size:13px;font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop a simulation file or snapdir (.hdf5, .h5, .fits, .fit, .npz)</div>
           <div style="font-size:12px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, SIMBA, EAGLE, SWIFT, Auriga, Enzo/FOGGIE, Athena++, and FITS 3D cubes</div>
@@ -1192,7 +1182,7 @@ export class Hdf5Modal {
             aria-label="Simulation file or snapshot directory path"
             placeholder="/scratch/.../snapdir_600 or cutout.hdf5 or cube.fits"
           />
-          <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="inspect-path" title="Inspect simulation header, shards, and particle counts">Inspect</button>
+          <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="inspect-path" data-tooltip="Inspect simulation header, shards, and particle counts">Inspect</button>
           <button type="button" class="primary-btn" style="height:32px;padding:0 14px;flex-shrink:0;" data-action="submit-path">Open Simulation</button>
         </div>
 
@@ -1211,10 +1201,10 @@ export class Hdf5Modal {
             <div class="sim-region-section">
               <span class="sim-region-label">Region Preset</span>
               <div class="sim-region-pills" role="group" aria-label="Region crop presets" data-slot="region-presets">
-                <button type="button" class="sim-region-pill is-active" data-region-preset="full" data-radius="">Full Cutout</button>
-                <button type="button" class="sim-region-pill" data-region-preset="halo-250" data-radius="250">250 kpc Halo</button>
-                <button type="button" class="sim-region-pill" data-region-preset="cgm-500" data-radius="500">500 kpc CGM</button>
-                <button type="button" class="sim-region-pill" data-region-preset="cluster-2000" data-radius="2000">2 Mpc Cluster</button>
+                <button type="button" class="sim-region-pill is-active" data-region-preset="full" data-radius="" aria-pressed="true">Full Cutout</button>
+                <button type="button" class="sim-region-pill" data-region-preset="halo-250" data-radius="250" aria-pressed="false">250 kpc Halo</button>
+                <button type="button" class="sim-region-pill" data-region-preset="cgm-500" data-radius="500" aria-pressed="false">500 kpc CGM</button>
+                <button type="button" class="sim-region-pill" data-region-preset="cluster-2000" data-radius="2000" aria-pressed="false">2 Mpc Cluster</button>
               </div>
             </div>
             <div class="sim-region-inputs-row">
@@ -1242,11 +1232,11 @@ export class Hdf5Modal {
             <div class="sim-region-section">
               <span class="sim-region-label">Cell Budget</span>
               <div class="sim-region-pills" role="group" aria-label="Cell memory budget" data-slot="budget-presets">
-                <button type="button" class="sim-region-pill is-active" data-budget-preset="auto">Auto</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="250k">250k</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="1m">1M</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="4m">4M</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="unlimited">Unlimited</button>
+                <button type="button" class="sim-region-pill is-active" data-budget-preset="auto" aria-pressed="true">Auto</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="250k" aria-pressed="false">250k</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="1m" aria-pressed="false">1M</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="4m" aria-pressed="false">4M</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="unlimited" aria-pressed="false">Unlimited</button>
               </div>
             </div>
           </div>
@@ -1256,7 +1246,7 @@ export class Hdf5Modal {
           <div class="hdf5-fs-header">
             <div class="hdf5-fs-title-wrap">
               <span class="hdf5-fs-title">Browse Local Simulations</span>
-              <span class="mono hdf5-fs-count" data-slot="fs-count">Loading…</span>
+              <span class="mono hdf5-fs-count" data-slot="fs-count">Scanning…</span>
             </div>
             <div class="hdf5-fs-toolbar">
               <span class="hdf5-fs-toolbar" data-slot="fs-shortcuts"></span>
@@ -1264,23 +1254,30 @@ export class Hdf5Modal {
                 type="button"
                 class="hdf5-fs-pill"
                 data-action="fs-up"
-                title="Go to parent directory"
+                data-tooltip="Go to parent directory"
                 disabled
               >↑ Up</button>
               <button
                 type="button"
                 class="hdf5-fs-pill"
                 data-action="fs-refresh"
-                title="Refresh directory listing"
+                data-tooltip="Refresh directory listing"
                 aria-label="Refresh directory listing"
               >${iconSvg('refresh', 13)}</button>
             </div>
           </div>
           <div class="hdf5-fs-pathbar">
-            <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir" title="">…</span>
+            <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir">…</span>
           </div>
           <div class="hdf5-fs-list" data-slot="fs-entries" role="list" aria-label="Local directories, snapdirs, HDF5, FITS, and NPZ files">
-            <div class="hdf5-fs-empty">Scanning local filesystem…</div>
+            ${renderSkeletonCardStack({
+              label: 'Scanning local simulations',
+              cards: [
+                { titleWidth: 46, lineWidths: [74], compact: true },
+                { titleWidth: 38, lineWidths: [66], compact: true },
+                { titleWidth: 54, lineWidths: [60], compact: true },
+              ],
+            })}
           </div>
         </div>
 
@@ -1293,7 +1290,7 @@ export class Hdf5Modal {
 
         <div data-slot="tng-tab-host"></div>
 
-        <div class="sim-pane" data-sim-pane="catalogs" hidden>
+        <div class="sim-pane" id="sim-panel-catalogs" role="tabpanel" aria-labelledby="sim-tab-catalogs" data-sim-pane="catalogs" hidden>
           <div class="cat-intro-note">
             Auto-detect &amp; hash-join IllustrisTNG supplementary HDF5 catalogs (stellar_circs, hih2_galaxy, stellar_assembly, sfr_catalog, disperse, fof_subhalo_tab_*), CAESAR/SIMBA, FIRE-2, EAGLE, or CSV/TSV tables by SubfindID / GroupID.
           </div>
@@ -1307,7 +1304,7 @@ export class Hdf5Modal {
               aria-label="Supplementary catalog HDF5, CSV, or folder path"
               placeholder="/path/to/stellar_circs.hdf5 or /folder/of/tng_catalogs or simba.csv"
             />
-            <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="cat-inspect" title="Inspect HDF5/CSV catalog family, snapshots, and columns">Inspect</button>
+            <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="cat-inspect" data-tooltip="Inspect HDF5/CSV catalog family, snapshots, and columns">Inspect</button>
             <button type="button" class="primary-btn" style="height:32px;padding:0 13px;flex-shrink:0;" data-action="cat-attach">Attach &amp; Join</button>
           </div>
 
@@ -1330,7 +1327,7 @@ export class Hdf5Modal {
                 <button type="button" class="cat-join-pill" data-cat-join-mode="inner" aria-pressed="false">Inner Join</button>
               </div>
             </div>
-            <button type="button" class="cat-demo-btn" data-action="cat-load-demo" title="Load 500-subhalo TNG50-1 Snap 99 joined supplementary bundle (stellar_circs + hih2_galaxy + stellar_assembly + disperse)">
+            <button type="button" class="cat-demo-btn" data-action="cat-load-demo" data-tooltip="Load 500-subhalo TNG50-1 Snap 99 joined supplementary bundle (stellar_circs + hih2_galaxy + stellar_assembly + disperse)">
               ${iconSvg('scatter', 13)}
               <span>Load Demo TNG50 Supplementary Bundle</span>
             </button>
@@ -1368,6 +1365,9 @@ export class Hdf5Modal {
         }
       },
     });
+    this.tngTab.el.id = 'sim-panel-tng';
+    this.tngTab.el.setAttribute('role', 'tabpanel');
+    this.tngTab.el.setAttribute('aria-labelledby', 'sim-tab-tng');
     const tngHost = this.el.querySelector('[data-slot="tng-tab-host"]');
     tngHost?.replaceWith(this.tngTab.el);
 
@@ -1388,7 +1388,6 @@ export class Hdf5Modal {
     this.fsCurrentDirEl = this.el.querySelector('[data-slot="fs-current-dir"]')!;
     this.fsEntriesEl = this.el.querySelector('[data-slot="fs-entries"]')!;
 
-    this.catTabBadgeEl = this.el.querySelector('[data-slot="cat-tab-badge"]')!;
     this.catalogsPaneEl = this.el.querySelector('[data-sim-pane="catalogs"]')!;
     this.catPathInput = this.el.querySelector('[data-slot="cat-path-input"]')!;
     this.catSnapInput = this.el.querySelector('[data-slot="cat-snapshot-input"]')!;
@@ -1444,9 +1443,8 @@ export class Hdf5Modal {
         uisfx.play('select');
         void this.attachCatalogPath(this.catPathInput.value.trim());
       } else if (e.key === 'Escape') {
-      consumeEscapeEvent(e);
-        uisfx.play('popover-close');
-        store.patch({ hdf5ModalOpen: false });
+        consumeEscapeEvent(e);
+        this.close();
       }
     });
 
@@ -1462,7 +1460,7 @@ export class Hdf5Modal {
 
     this.catOpenExplorerBtn.addEventListener('click', () => {
       uisfx.play('select');
-      store.patch({ hdf5ModalOpen: false });
+      this.close({ silent: true });
       this.opts.onOpenScalingExplorer?.('supplementary');
     });
 
@@ -1496,7 +1494,9 @@ export class Hdf5Modal {
           | 'unlimited';
         this.budgetMode = mode;
         this.el.querySelectorAll<HTMLButtonElement>('[data-budget-preset]').forEach((b) => {
-          b.classList.toggle('is-active', b.dataset.budgetPreset === mode);
+          const active = b.dataset.budgetPreset === mode;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', String(active));
         });
         this.updateRegionSummaryBadge();
       });
@@ -1504,14 +1504,12 @@ export class Hdf5Modal {
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
-        uisfx.play('popover-close');
-        store.patch({ hdf5ModalOpen: false });
+        this.close();
       }
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      uisfx.play('popover-close');
-      store.patch({ hdf5ModalOpen: false });
+      this.close();
     });
 
     this.el.querySelector('[data-action="inspect-path"]')?.addEventListener('click', () => {
@@ -1546,9 +1544,8 @@ export class Hdf5Modal {
         uisfx.play('select');
         void this.openPath(this.pathInput.value.trim());
       } else if (e.key === 'Escape') {
-      consumeEscapeEvent(e);
-        uisfx.play('popover-close');
-        store.patch({ hdf5ModalOpen: false });
+        consumeEscapeEvent(e);
+        this.close();
       }
     });
 
@@ -1564,6 +1561,7 @@ export class Hdf5Modal {
 
     this.dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropzone.classList.add('dragover');
     });
     this.dropzone.addEventListener('dragleave', () => {
@@ -1571,6 +1569,7 @@ export class Hdf5Modal {
     });
     this.dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropzone.classList.remove('dragover');
       const file = e.dataTransfer?.files?.[0];
       if (!file) return;
@@ -1581,7 +1580,7 @@ export class Hdf5Modal {
           : file.name;
       uisfx.play('select');
       this.pathInput.value = target;
-      if (!SUPPORTED_EXT_RE.test(target) && !target.includes('/')) {
+      if (!SUPPORTED_EXT_RE.test(target) && !target.includes('/') && !target.includes('\\')) {
         this.feedbackEl.classList.add('is-error');
         this.feedbackEl.textContent = 'Unsupported format. Drop .hdf5, .h5, .fits, .fit, or .npz.';
         return;
@@ -1598,6 +1597,16 @@ export class Hdf5Modal {
   private async browseDir(dir?: string): Promise<void> {
     const reqId = ++this.browseReqId;
     this.fsCountEl.textContent = 'Scanning…';
+    if (!this.fsEntriesEl.querySelector('.hdf5-fs-row') || (dir && dir !== this.currentDir)) {
+      this.fsEntriesEl.innerHTML = renderSkeletonCardStack({
+        label: 'Scanning local simulations',
+        cards: [
+          { titleWidth: 46, lineWidths: [74], compact: true },
+          { titleWidth: 38, lineWidths: [66], compact: true },
+          { titleWidth: 54, lineWidths: [60], compact: true },
+        ],
+      });
+    }
     const query = dir ? `?dir=${encodeURIComponent(dir)}` : '';
 
     try {
@@ -1626,7 +1635,7 @@ export class Hdf5Modal {
       this.currentDir = data.current_dir;
       this.parentDir = data.parent_dir ?? null;
       this.fsCurrentDirEl.textContent = data.current_dir;
-      this.fsCurrentDirEl.title = data.current_dir;
+      this.fsCurrentDirEl.dataset.tooltip = data.current_dir;
       this.fsUpBtn.disabled = !this.parentDir;
 
       this.renderShortcuts(data);
@@ -1656,7 +1665,7 @@ export class Hdf5Modal {
       btn.dataset.action = 'fs-shortcut';
       btn.dataset.fsShortcutPath = sc.path;
       btn.textContent = sc.label;
-      btn.title = `Jump to ${sc.path}`;
+      btn.dataset.tooltip = `Jump to ${sc.path}`;
       btn.addEventListener('click', () => {
         uisfx.play('click');
         void this.browseDir(sc.path);
@@ -1709,7 +1718,7 @@ export class Hdf5Modal {
       rowMain.type = 'button';
       rowMain.className = 'hdf5-fs-row-main';
       rowMain.setAttribute('aria-pressed', String(isSelected));
-      rowMain.title = entry.path;
+      rowMain.dataset.tooltip = entry.path;
 
       const left = document.createElement('span');
       left.className = 'hdf5-fs-row-left';
@@ -1760,7 +1769,7 @@ export class Hdf5Modal {
         browseBtn.type = 'button';
         browseBtn.className = 'hdf5-fs-inline-btn';
         browseBtn.dataset.action = 'browse-snapdir';
-        browseBtn.title = 'Open folder to view individual shards';
+        browseBtn.dataset.tooltip = 'Open folder to view individual shards';
         browseBtn.setAttribute('aria-label', `Browse shards in ${entry.name}`);
         browseBtn.textContent = 'Shards ›';
         browseBtn.addEventListener('click', (ev) => {
@@ -1787,7 +1796,7 @@ export class Hdf5Modal {
         openTag.className = 'hdf5-fs-inline-btn';
         openTag.style.color = 'var(--accent-text)';
         openTag.textContent = 'Open';
-        openTag.title = 'Load immediately';
+        openTag.dataset.tooltip = 'Load immediately';
         openTag.setAttribute('aria-label', `Open ${entry.name}`);
         openTag.addEventListener('click', (ev) => {
           ev.stopPropagation();
@@ -1853,6 +1862,11 @@ export class Hdf5Modal {
         <span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span>
         <span class="sim-meta-pill mono">POST /api/simulation/inspect</span>
       </div>
+      ${renderSkeletonLines({
+        label: `Inspecting ${basenameOf(path)}`,
+        widths: [56, 82, 68],
+        compact: true,
+      })}
     `;
 
     try {
@@ -1949,7 +1963,7 @@ export class Hdf5Modal {
     const tilesHtml = tiles
       .map(
         (t) => `
-        <div class="sim-stat-tile" title="${escapeHtml(`${t.detail}: ${Math.round(t.count).toLocaleString('en-US')}`)}">
+        <div class="sim-stat-tile" data-tooltip="${escapeHtml(`${t.detail}: ${Math.round(t.count).toLocaleString('en-US')}`)}">
           <span class="sim-stat-label">${escapeHtml(t.label)}</span>
           <span class="sim-stat-val mono${t.count <= 0 ? ' is-zero' : ''}">${escapeHtml(formatCompactCount(t.count))}</span>
         </div>`,
@@ -1988,7 +2002,7 @@ export class Hdf5Modal {
       <div class="sim-inspect-top">
         <div class="sim-inspect-id">
           <span class="sim-code-badge" data-sim-code>${escapeHtml(info.code)}</span>
-          <span class="sim-inspect-name mono" title="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.name)}</span>
+          <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.name)}</span>
         </div>
         <div class="sim-inspect-pills">
           <span class="sim-meta-pill mono" data-sim-shards>${escapeHtml(shardText)}</span>
@@ -2011,7 +2025,7 @@ export class Hdf5Modal {
 
       ${warningsHtml}
 
-      <div class="sim-inspect-path mono" title="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.resolvedPath)}</div>
+      <div class="sim-inspect-path mono" data-tooltip="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.resolvedPath)}</div>
     `;
   }
 
@@ -2019,6 +2033,7 @@ export class Hdf5Modal {
     path: string,
     data: Record<string, unknown>,
     elapsedMs: number,
+    scaleOverride?: ScaleId,
   ): { object: CosmicObject; latencyMs: number } {
     const meta = (data.meta && typeof data.meta === 'object' ? data.meta : {}) as Record<string, unknown>;
     const inspect =
@@ -2029,26 +2044,38 @@ export class Hdf5Modal {
 
     const scaleRaw = String(data.scale ?? meta.scale ?? '').toUpperCase();
     const scale: ScaleId =
-      scaleRaw === 'ISM' || scaleRaw === 'CGM' || scaleRaw === 'ICM' || scaleRaw === 'IGM'
+      scaleOverride ??
+      (scaleRaw === 'ISM' || scaleRaw === 'CGM' || scaleRaw === 'ICM' || scaleRaw === 'IGM'
         ? (scaleRaw as ScaleId)
-        : inferScaleFromPath(path, inspect);
+        : inferScaleFromPath(path, inspect));
 
     const unitRaw = String(data.unit ?? meta.unit ?? '');
-    const unit: CosmicObject['unit'] =
-      unitRaw === 'AU' || unitRaw === 'pc' || unitRaw === 'kpc' || unitRaw === 'Mpc'
-        ? unitRaw
-        : scale === 'ICM' || scale === 'IGM'
-          ? 'Mpc'
-          : scale === 'ISM'
-            ? 'pc'
-            : 'kpc';
+    const hasExplicitUnit =
+      unitRaw === 'AU' || unitRaw === 'pc' || unitRaw === 'kpc' || unitRaw === 'Mpc';
+    const unit: CosmicObject['unit'] = hasExplicitUnit
+      ? (unitRaw as CosmicObject['unit'])
+      : scale === 'ICM' || scale === 'IGM'
+        ? 'Mpc'
+        : scale === 'ISM'
+          ? 'pc'
+          : 'kpc';
 
+    const kpcToUnit = 1 / unitToKpcFactor(unit);
     const rvirKpc = asNumber(meta.rvir_kpc);
-    const boxSize =
+    const boxSizeKpc =
       (rvirKpc !== null && rvirKpc > 0 ? rvirKpc * 2 : null) ??
-      asNumber(data.box_size_kpc ?? data.box_size ?? meta.box_size_kpc ?? meta.box_size) ??
+      asNumber(data.box_size_kpc ?? meta.box_size_kpc) ??
+      (hasExplicitUnit ? null : asNumber(data.box_size ?? meta.box_size)) ??
       inspect?.boxSizeKpc ??
-      (scale === 'ICM' ? 8 : scale === 'IGM' ? 20 : scale === 'ISM' ? 50 : 320);
+      null;
+    const explicitUnitBoxSize = hasExplicitUnit
+      ? asNumber(data.box_size ?? meta.box_size)
+      : null;
+    const boxSize =
+      boxSizeKpc !== null
+        ? boxSizeKpc * kpcToUnit
+        : explicitUnitBoxSize ??
+          (scale === 'ICM' ? 8 : scale === 'IGM' ? 20 : scale === 'ISM' ? 50 : 320);
 
     const cells = Math.max(
       1,
@@ -2065,13 +2092,22 @@ export class Hdf5Modal {
       1,
       Math.round(asNumber(data.shard_count ?? meta.shard_count) ?? inspect?.shardCount ?? 1),
     );
-    const suite = String(
+    const rawStats =
+      data.streaming_stats && typeof data.streaming_stats === 'object'
+        ? (data.streaming_stats as StreamingLoadStats)
+        : undefined;
+    const reader =
+      typeof rawStats?.reader === 'string' && rawStats.reader.trim()
+        ? rawStats.reader.trim()
+        : undefined;
+    const rawSuite = String(
       data.code ??
         data.simulation_code ??
         meta.format ??
         inspect?.code ??
-        inferFormatLabel(path),
+        '',
     );
+    const suite = resolveSnapshotSuiteLabel(rawSuite, reader, inferFormatLabel(path));
     const name = String(meta.name ?? data.name ?? inspect?.name ?? basenameOf(path));
     const massLabel = String(
       data.mass_label ??
@@ -2093,6 +2129,7 @@ export class Hdf5Modal {
       unit,
       cells,
       hdf5Path: path,
+      ...(reader ? { reader } : {}),
     };
 
     return { object, latencyMs };
@@ -2108,6 +2145,7 @@ export class Hdf5Modal {
           ? raw === ''
           : num !== null && Number.isFinite(num) && Math.abs(num - Number(target)) < 1e-6;
       btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
     });
   }
 
@@ -2181,6 +2219,20 @@ export class Hdf5Modal {
     return filter;
   }
 
+  /** Last load summary, plus the bridge's unit/placeholder warnings behind one hover target. */
+  private renderLoadFeedback(): void {
+    this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
+    const n = this.lastLoadWarnings.length;
+    if (n === 0) return;
+    const warn = document.createElement('span');
+    warn.className = 'hdf5-load-warn';
+    warn.tabIndex = 0;
+    warn.textContent = `${n} import ${n === 1 ? 'warning' : 'warnings'}`;
+    warn.setAttribute('data-tip-title', 'Not read from the file');
+    warn.setAttribute('data-tip', this.lastLoadWarnings.join('\n'));
+    this.feedbackEl.append(' ', warn);
+  }
+
   private formatStreamingTelemetry(
     stats: StreamingLoadStats | undefined,
     filter: SubvolumeFilterOptions,
@@ -2202,6 +2254,9 @@ export class Hdf5Modal {
     }
     if (stats.strided_by_budget) {
       details.push('strided');
+    }
+    if (stats.reader && stats.reader.trim()) {
+      details.push(stats.reader.trim());
     }
     const detailSuffix = details.length > 0 ? ` (${details.join(', ')})` : '';
     const ms = Math.max(1, Math.round(stats.elapsed_ms || elapsedMs));
@@ -2289,6 +2344,7 @@ export class Hdf5Modal {
           path,
           primary.data,
           elapsed,
+          objectOverride?.scale,
         );
         const merged = objectOverride ? { ...object, ...objectOverride } : object;
         const stats = primary.data.streaming_stats as StreamingLoadStats | undefined;
@@ -2306,6 +2362,7 @@ export class Hdf5Modal {
             path,
             hdf5Fallback.data,
             elapsed,
+            objectOverride?.scale,
           );
           const merged = objectOverride ? { ...object, ...objectOverride } : object;
           const stats = hdf5Fallback.data.streaming_stats as StreamingLoadStats | undefined;
@@ -2349,8 +2406,9 @@ export class Hdf5Modal {
       wallMs ?? latencyMs,
     );
     this.lastStreamingSummary = summary;
+    this.lastLoadWarnings = streamingStats?.unit_warnings ?? [];
     this.feedbackEl.classList.remove('is-error');
-    this.feedbackEl.textContent = summary;
+    this.renderLoadFeedback();
     if (streamingStats) {
       this.feedbackEl.dataset.streamingStats = JSON.stringify(streamingStats);
     }
@@ -2381,8 +2439,6 @@ export class Hdf5Modal {
   private renderAttachedCatalogs(): void {
     const ov = this.catOverview;
     const count = ov?.loaded_count ?? 0;
-    this.catTabBadgeEl.hidden = count === 0;
-    this.catTabBadgeEl.textContent = String(count);
     this.catClearBtn.disabled = count === 0;
     this.catOpenExplorerBtn.disabled = count === 0;
 
@@ -2403,7 +2459,7 @@ export class Hdf5Modal {
           <div class="cat-attached-chip" data-cat-family="${escapeHtml(cat.family)}">
             <div class="cat-chip-left">
               <span class="cat-chip-family">${escapeHtml(cat.family_label)}</span>
-              <span class="cat-chip-name mono" title="${escapeHtml(cat.path)}">${escapeHtml(cat.name)}</span>
+              <span class="cat-chip-name mono" data-tooltip="${escapeHtml(cat.path)}">${escapeHtml(cat.name)}</span>
             </div>
             <div class="cat-chip-right mono">
               <span>${escapeHtml(snapTag)}</span>
@@ -2422,7 +2478,14 @@ export class Hdf5Modal {
     this.catInspectCardEl.hidden = false;
     this.catInspectCardEl.classList.remove('is-error');
     this.catInspectCardEl.classList.add('is-loading');
-    this.catInspectCardEl.innerHTML = `<div class="sim-inspect-top"><span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span></div>`;
+    this.catInspectCardEl.innerHTML = `
+      <div class="sim-inspect-top"><span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span></div>
+      ${renderSkeletonLines({
+        label: `Inspecting catalog ${basenameOf(path)}`,
+        widths: [52, 78],
+        compact: true,
+      })}
+    `;
     try {
       const info = await inspectCatalogPath(path);
       this.renderCatalogInspectCard(info);
@@ -2477,7 +2540,7 @@ export class Hdf5Modal {
       <div class="sim-inspect-top">
         <div class="sim-inspect-id">
           <span class="sim-code-badge">${escapeHtml(info.family_label ?? info.family ?? 'Tabular Catalog')}</span>
-          <span class="sim-inspect-name mono" title="${escapeHtml(info.path)}">${escapeHtml(info.name)}</span>
+          <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(info.path)}">${escapeHtml(info.name)}</span>
         </div>
         <div class="sim-inspect-pills">
           <span class="sim-meta-pill mono">${(info.row_count ?? 0).toLocaleString('en-US')} rows</span>

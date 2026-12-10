@@ -20,7 +20,9 @@
 //!   path-free local bridge detector for `enzo`, `pygrackle`, and `yt`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::{LN_10, LOG10_E, PI};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -571,6 +573,7 @@ struct GrackleEnvCache {
     inv_cmb_scale: f64,
     compton_z_pref: f64,
     uv_z_peak: f64,
+    b5_scale: f64,
 }
 
 impl GrackleEnvCache {
@@ -601,6 +604,90 @@ impl GrackleEnvCache {
             inv_cmb_scale: 1.0 / (0.25 * t_cmb).max(5.0),
             compton_z_pref: 5.65e-36 * zp1_2 * zp1_2,
             uv_z_peak,
+            b5_scale: (K_B_CGS / M_P_CGS).sqrt() * 1.0e-5,
+        }
+    }
+}
+
+/// Shared temperature-dependent scalars hoisted between chemistry and cooling evaluation.
+#[derive(Debug, Clone, Copy)]
+struct ThermalCache {
+    t: f64,
+    inv_t: f64,
+    sqrt_t: f64,
+    ln_t: f64,
+    log_t: f64,
+}
+
+impl ThermalCache {
+    #[inline]
+    fn new(t_k: f64) -> Self {
+        let t = if t_k.is_finite() { t_k } else { 1.0e4 }.clamp(10.0, 1.0e8);
+        let ln_t = t.ln();
+        Self {
+            t,
+            inv_t: 1.0 / t,
+            sqrt_t: t.sqrt(),
+            ln_t,
+            log_t: ln_t * LOG10_E,
+        }
+    }
+
+    #[inline]
+    fn from_log10_t(log10_t: f64) -> Self {
+        let ln_t = log10_t * LN_10;
+        let t = ln_t.exp().clamp(10.0, 1.0e8);
+        Self {
+            t,
+            inv_t: 1.0 / t,
+            sqrt_t: t.sqrt(),
+            ln_t,
+            log_t: log10_t,
+        }
+    }
+}
+
+/// Density-dependent chemistry and cooling scalars hoisted across constant-density temperature sweeps.
+#[derive(Debug, Clone, Copy)]
+struct DensityCache {
+    nh: f64,
+    inv_nh: f64,
+    f_uv: f64,
+    x_e_freeze: f64,
+    t_ff_s: f64,
+    uv_gamma_pref: f64,
+    fine_struct_nh: f64,
+    inv_nh_pe: f64,
+}
+
+impl DensityCache {
+    #[inline]
+    fn new(nh_cm3: f64, env: &GrackleEnvCache) -> Self {
+        const T_FF_PREF_SQ: f64 = (3.0 * PI * X_H_PRIMORDIAL) / (32.0 * G_CGS * M_P_CGS);
+        let nh = if nh_cm3.is_finite() { nh_cm3 } else { 1.0 }.clamp(1.0e-8, 1.0e12);
+        let f_uv = if env.uv_active {
+            let r = nh * 100.0;
+            env.z_att_uv / (1.0 + r * r.sqrt())
+        } else {
+            0.0
+        };
+        let x_e_freeze =
+            (env.x_e_freeze_z_pref / (1.0 + (nh * 1.0e-3).powf(0.45))).clamp(1.0e-9, 5.0e-4);
+        let uv_gamma_pref = if env.uv_active {
+            let self_shield = 1.0 / (1.0 + (nh * 100.0).powf(1.4));
+            2.5e-24 * env.uv_z_peak * self_shield / nh.max(1.0e-4)
+        } else {
+            0.0
+        };
+        Self {
+            nh,
+            inv_nh: 1.0 / nh,
+            f_uv,
+            x_e_freeze,
+            t_ff_s: (T_FF_PREF_SQ / nh).sqrt(),
+            uv_gamma_pref,
+            fine_struct_nh: 1.0 / (1.0 + nh * (1.0 / 3.0e3)),
+            inv_nh_pe: 1.0 / nh.max(1.0e-2),
         }
     }
 }
@@ -619,38 +706,31 @@ pub fn solve_primordial_9species(
     primordial_chemistry: u8,
 ) -> PrimordialSpeciesFractions {
     let env = GrackleEnvCache::new(redshift, uv_background);
-    solve_primordial_9species_cached(t_k, nh_cm3, &env, j21_lw, primordial_chemistry)
+    let th = ThermalCache::new(t_k);
+    let dens = DensityCache::new(nh_cm3, &env);
+    solve_primordial_9species_precomputed(&th, &dens, &env, j21_lw, primordial_chemistry)
 }
 
-fn solve_primordial_9species_cached(
-    t_k: f64,
-    nh_cm3: f64,
+fn solve_primordial_9species_precomputed(
+    th: &ThermalCache,
+    dens: &DensityCache,
     env: &GrackleEnvCache,
     j21_lw: f64,
     primordial_chemistry: u8,
 ) -> PrimordialSpeciesFractions {
-    let t = if t_k.is_finite() { t_k } else { 1.0e4 }.clamp(10.0, 1.0e8);
-    let nh = if nh_cm3.is_finite() { nh_cm3 } else { 1.0 }.clamp(1.0e-8, 1.0e12);
+    let t = th.t;
+    let nh = dens.nh;
     let j21 = if j21_lw.is_finite() { j21_lw } else { 0.0 }.clamp(0.0, 1.0e8);
-    let ln_t = t.ln();
-    let log_t = ln_t * LOG10_E;
+    let ln_t = th.ln_t;
+    let log_t = th.log_t;
 
     // Collisional ionization balance for H and He (Sutherland & Dopita / Abel+97 steep Boltzmann cliffs)
     let f_h_coll = sigmoid((log_t - 4.18) * (1.0 / 0.045));
     let f_he1_coll = sigmoid((log_t - 4.48) * (1.0 / 0.06));
     let f_he2_coll = sigmoid((log_t - 4.92) * (1.0 / 0.07));
 
-    // Optional HM12 metagalactic UV photoionization at low density (n_H < 0.01 cm^-3)
-    let f_uv = if env.uv_active {
-        let r = nh * 100.0;
-        let n_self_shield = 1.0 / (1.0 + r * r.sqrt());
-        env.z_att_uv * n_self_shield
-    } else {
-        0.0
-    };
-
-    // Residual freeze-out electron fraction from recombination (Peebles / Galli & Palla 1998)
-    let x_e_freeze = (env.x_e_freeze_z_pref / (1.0 + (nh * 1.0e-3).powf(0.45))).clamp(1.0e-9, 5.0e-4);
+    let f_uv = dens.f_uv;
+    let x_e_freeze = dens.x_e_freeze;
 
     let x_hii = (f_h_coll + f_uv * (1.0 - f_h_coll)).clamp(x_e_freeze, 0.999_999);
     let x_heiii = (Y_HE_NUMBER_RATIO * f_he2_coll).clamp(0.0, Y_HE_NUMBER_RATIO);
@@ -665,13 +745,11 @@ fn solve_primordial_9species_cached(
     let (x_h2, x_hm, x_h2p) = if primordial_chemistry >= 2 && x_h_neutral_pool > 1.0e-9 {
         const LN_300: f64 = 5.703_782_474_656_201;
         const INV_16200: f64 = 1.0 / 16200.0;
-        const T_FF_PREF_SQ: f64 = (3.0 * PI * X_H_PRIMORDIAL) / (32.0 * G_CGS * M_P_CGS);
         const LAMBDA_J_PREF_SQ: f64 =
             (15.0 * K_B_CGS * X_H_PRIMORDIAL) / (4.0 * PI * G_CGS * 1.22 * M_P_CGS * M_P_CGS);
-        const B5_PREF: f64 = 1.0e-5; // * sqrt(K_B_CGS / M_P_CGS)
 
-        let inv_t = 1.0 / t;
-        let sqrt_t = t.sqrt();
+        let inv_t = th.inv_t;
+        let sqrt_t = th.sqrt_t;
         // H- associative detachment formation rate (Abel+97): k_Hm ~ 1.4e-18 T^0.928 exp(-T/16200)
         let k_hm = 1.4e-18 * (0.928 * ln_t - t * INV_16200).exp();
         // H- branching ratio: associative detachment (1.3e-9 n_H) vs Pop II/III photodetachment (Shang+10)
@@ -688,7 +766,7 @@ fn solve_primordial_9species_cached(
         let k_coll_diss = 1.0e-8 * (-52_000.0 / t.max(50.0)).exp();
 
         // Formation via H- channel + 3-body channel over free-fall timescale
-        let t_ff_s = (T_FF_PREF_SQ / nh).sqrt();
+        let t_ff_s = dens.t_ff_s;
         let x_e_approx = (x_hii + x_heii + 2.0 * x_heiii).max(x_e_freeze);
         let form_rate_hm = k_hm * nh * x_e_approx * x_h_neutral_pool * (r_ad / k_det_eff);
         let x_neut3 = x_h_neutral_pool * x_h_neutral_pool * x_h_neutral_pool;
@@ -709,14 +787,14 @@ fn solve_primordial_9species_cached(
             .clamp(1.0e-9, 0.499 * x_h_neutral_pool);
 
             // Wolcott-Green+11 Lyman-Werner self-shielding factor f_shield(N_H2)
-            let lambda_j_approx_cm = (LAMBDA_J_PREF_SQ * t / nh).sqrt().max(1.0e14);
+            let lambda_j_approx_cm = (LAMBDA_J_PREF_SQ * t * dens.inv_nh).sqrt().max(1.0e14);
             let n_h2_col_est = (x_h2_est * nh * lambda_j_approx_cm).max(1.0e10);
             let x_col = n_h2_col_est * (1.0 / 5.0e14);
-            let b5 = (K_B_CGS / M_P_CGS).sqrt() * sqrt_t * B5_PREF;
+            let b5 = env.b5_scale * sqrt_t;
             let sqrt_1px = (1.0 + x_col).sqrt();
             let f_shield = 0.965 / (1.0 + x_col / b5.max(0.5)).powf(1.1)
                 + (0.035 / sqrt_1px) * (-8.5e-4 * sqrt_1px).exp();
-            let k_lw = 1.38e-12 * j21 * f_shield.clamp(1.0e-6, 1.0);
+            let k_lw = k_lw_unshielded * f_shield.clamp(1.0e-6, 1.0);
             coll_dest + k_lw
         } else {
             coll_dest
@@ -785,12 +863,14 @@ pub fn evaluate_grackle_rates(
     species: &PrimordialSpeciesFractions,
 ) -> (f64, f64, f64, f64, f64) {
     let env = GrackleEnvCache::new(redshift, uv_background);
-    evaluate_grackle_rates_cached(t_k, nh_cm3, z_solar, &env, metal_cooling, species)
+    let th = ThermalCache::new(t_k);
+    let dens = DensityCache::new(nh_cm3, &env);
+    evaluate_grackle_rates_precomputed(&th, &dens, z_solar, &env, metal_cooling, species)
 }
 
-fn evaluate_grackle_rates_cached(
-    t_k: f64,
-    nh_cm3: f64,
+fn evaluate_grackle_rates_precomputed(
+    th: &ThermalCache,
+    dens: &DensityCache,
     z_solar: f64,
     env: &GrackleEnvCache,
     metal_cooling: bool,
@@ -799,37 +879,47 @@ fn evaluate_grackle_rates_cached(
     const INV_SQRT_1E5: f64 = 0.003_162_277_660_168_379_5; // 1 / sqrt(1e5)
     const LN_1E3: f64 = 3.0 * LN_10;
     const LN_1E6: f64 = 6.0 * LN_10;
+    const LN_2E4: f64 = 9.903_487_552_536_127; // ln(20000.0)
 
-    let t = t_k.clamp(10.0, 1.0e8);
-    let nh = nh_cm3.clamp(1.0e-8, 1.0e12);
-    let inv_t = 1.0 / t;
-    let sqrt_t = t.sqrt();
-    let ln_t = t.ln();
-    let log_t = ln_t * LOG10_E;
+    let t = th.t;
+    let inv_t = th.inv_t;
+    let sqrt_t = th.sqrt_t;
+    let ln_t = th.ln_t;
+    let log_t = th.log_t;
+
+    let clean_frac = |x: f64| -> f64 { if x.is_finite() { x.clamp(0.0, 2.0) } else { 0.0 } };
+    let x_hi = clean_frac(species.x_hi);
+    let x_hii = clean_frac(species.x_hii);
+    let x_heii = clean_frac(species.x_heii);
+    let x_heiii = clean_frac(species.x_heiii);
+    let x_e = clean_frac(species.x_e);
+    let x_h2 = clean_frac(species.x_h2);
+    let z_sol = if z_solar.is_finite() {
+        z_solar.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
 
     // 1. Primordial H / He atomic collisional excitation + ionization + recombination + bremsstrahlung
     // Cen (1992) / Black (1981) / Bryan+14 calibrated expressions
     let inv_1p_t5 = 1.0 / (1.0 + sqrt_t * INV_SQRT_1E5);
-    let hi_xe = species.x_hi * species.x_e;
+    let hi_xe = x_hi * x_e;
     let hi_exc = 7.50e-19 * inv_1p_t5 * (-118_348.0 * inv_t).exp() * hi_xe;
     let heii_exc = 5.54e-17
         * (-0.397 * ln_t - 473_638.0 * inv_t).exp()
         * inv_1p_t5
-        * species.x_heii
-        * species.x_e;
+        * x_heii
+        * x_e;
     let hi_ion = 1.27e-21 * sqrt_t * inv_1p_t5 * (-157_809.1 * inv_t).exp() * hi_xe;
     let recomb = 8.70e-27 * sqrt_t * (-0.2 * (ln_t - LN_1E3)).exp()
         / (1.0 + (0.7 * (ln_t - LN_1E6)).exp())
-        * species.x_hii
-        * species.x_e;
-    let bremss = (1.42e-27 * 1.3)
-        * sqrt_t
-        * (species.x_hii + species.x_heii + 4.0 * species.x_heiii)
-        * species.x_e;
+        * x_hii
+        * x_e;
+    let bremss = (1.42e-27 * 1.3) * sqrt_t * (x_hii + x_heii + 4.0 * x_heiii) * x_e;
     let lambda_h_he_atomic = (hi_exc + heii_exc + hi_ion + recomb + bremss).max(0.0);
 
     // 2. H2 rovibrational cooling (Galli & Palla 1998 / Glover & Abel 2008 LTE/low-density blend)
-    let lambda_h2 = if species.x_h2 > 1.0e-12 && t > 20.0 {
+    let lambda_h2 = if x_h2 > 1.0e-12 && t > 20.0 {
         let lt3 = (log_t - 3.0).clamp(-1.7, 2.0);
         // Low-density limit Lambda_{H2,0}(T) via Horner's method
         let log_l0 = -103.0 + log_t * (97.59 + log_t * (-48.05 + log_t * (10.80 - 0.9032 * log_t)));
@@ -843,28 +933,28 @@ fn evaluate_grackle_rates_cached(
             * (-(r_rot * r_rot * r_rot)).exp()
             + 3.0e-24 * (-0.51 * inv_t3).exp();
         let l_vib = 6.7e-19 * (-5.86 * inv_t3).exp() + 1.6e-18 * (-11.7 * inv_t3).exp();
-        let l_lte_per_nh = (l_rot + l_vib) / nh.max(1.0e-8);
+        let l_lte_per_nh = (l_rot + l_vib) * dens.inv_nh;
 
         // Harmonic blend: 1 / Lambda_eff = 1 / Lambda_0 + 1 / Lambda_LTE
         let l_eff = (l0 * l_lte_per_nh) / (l0 + l_lte_per_nh).max(1.0e-45);
         // Smooth thermal cutoff above H2 dissociation temperature
         let high_t_cut = sigmoid((1.0 - lt3) * 4.0);
-        (l_eff * species.x_h2 * high_t_cut).max(0.0)
+        (l_eff * x_h2 * high_t_cut).max(0.0)
     } else {
         0.0
     };
 
     // 3. CMB inverse Compton cooling (cooling when T > T_CMB, heating when T < T_CMB)
-    let compton_raw = env.compton_z_pref * (t - env.t_cmb) * species.x_e / nh;
+    let compton_raw = env.compton_z_pref * (t - env.t_cmb) * x_e * dens.inv_nh;
     let lambda_compton = compton_raw.max(0.0);
     let gamma_compton = (-compton_raw).max(0.0);
 
     // 4. Cloudy-tabulated metal-line cooling (Smith+17, Wiersma+09)
-    let lambda_metals = if metal_cooling && z_solar > 1.0e-5 {
+    let lambda_metals = if metal_cooling && z_sol > 1.0e-5 {
         // Fine-structure [C II] 158um & [O I] 63um cooling at T ~ 30 - 8000 K
         let fine_struct = 2.8e-24
             * (-91.2 * inv_t).exp()
-            * (1.0 / (1.0 + nh * (1.0 / 3.0e3)))
+            * dens.fine_struct_nh
             * sigmoid((4.1 - log_t) * 4.0);
         // C/N/O/Ne resonance lines peak near log T ~ 5.25 (Wiersma+09 / Smith+17 CIE)
         let d_cno = (log_t - 5.25) * (1.0 / 0.42);
@@ -876,21 +966,19 @@ fn evaluate_grackle_rates_cached(
         let high_t_metal = 6.0e-24 * (t * 1.0e-7).sqrt().sqrt() * sigmoid((log_t - 6.6) * (1.0 / 0.35));
         // CMB floor suppression
         let cmb_factor = sigmoid((t - env.t_cmb) * env.inv_cmb_scale);
-        z_solar * (fine_struct + cno_peak + fe_peak + high_t_metal) * cmb_factor
+        z_sol * (fine_struct + cno_peak + fe_peak + high_t_metal) * cmb_factor
     } else {
         0.0
     };
 
     // 5. Heating: HM12 UV background photoheating + dust photoelectric heating + CMB Compton heating
     let gamma_uv = if env.uv_active {
-        let self_shield = 1.0 / (1.0 + (nh * 100.0).powf(1.4));
-        // Photoheating per n_H^2 scales as ~1/n_H * x_HI
-        2.5e-24 * env.uv_z_peak * self_shield * (species.x_hi + 0.02) / nh.max(1.0e-4)
+        dens.uv_gamma_pref * (x_hi + 0.02)
     } else {
         0.0
     };
-    let gamma_pe = if metal_cooling && z_solar > 1.0e-4 && env.uv_background {
-        3.0e-26 * z_solar / (1.0 + (t * (1.0 / 2.0e4)).powf(0.8)) / nh.max(1.0e-2)
+    let gamma_pe = if metal_cooling && z_sol > 1.0e-4 && env.uv_background {
+        3.0e-26 * z_sol * dens.inv_nh_pe / (1.0 + (0.8 * (ln_t - LN_2E4)).exp())
     } else {
         0.0
     };
@@ -921,17 +1009,46 @@ pub fn jeans_mass_and_length(t_k: f64, nh_cm3: f64, mu: f64) -> (f64, f64) {
 
 /// Free-fall timescale in Myr: `t_ff = sqrt(3 pi / (32 G rho))`.
 pub fn free_fall_time_myr(nh_cm3: f64) -> f64 {
-    let rho = nh_cm3.clamp(1.0e-8, 1.0e14) * M_P_CGS / X_H_PRIMORDIAL;
+    let nh = if nh_cm3.is_finite() {
+        nh_cm3.clamp(1.0e-8, 1.0e14)
+    } else {
+        1.0
+    };
+    let rho = nh * M_P_CGS / X_H_PRIMORDIAL;
     (3.0 * PI / (32.0 * G_CGS * rho)).sqrt() / MYR_S
 }
 
 /// Cooling timescale in Myr: `t_cool = (3/2) n_tot k_B T / (n_H^2 |Lambda_net|)`.
+#[inline]
 fn cooling_time_myr(t_k: f64, nh_cm3: f64, mu: f64, lambda_net_abs: f64) -> f64 {
-    let rho = nh_cm3.clamp(1.0e-8, 1.0e14) * M_P_CGS / X_H_PRIMORDIAL;
-    let n_tot = rho / (mu * M_P_CGS);
-    let e_th = 1.5 * n_tot * K_B_CGS * t_k;
-    let rate = nh_cm3 * nh_cm3 * lambda_net_abs.max(1.0e-45);
-    (e_th / rate / MYR_S).clamp(1.0e-9, 1.0e9)
+    // M_P_CGS cancels between rho = n_H * m_p / X_H and n_tot = rho / (mu * m_p)
+    const COOL_PREF: f64 = 1.5 * K_B_CGS / (X_H_PRIMORDIAL * MYR_S);
+    let nh_clamped = if nh_cm3.is_finite() {
+        nh_cm3.clamp(1.0e-8, 1.0e14)
+    } else {
+        1.0
+    };
+    let t_safe = if t_k.is_finite() {
+        t_k.clamp(2.7, 1.0e9)
+    } else {
+        1.0e4
+    };
+    let mu_safe = if mu.is_finite() {
+        mu.clamp(0.1, 10.0)
+    } else {
+        1.22
+    };
+    let lam_safe = if lambda_net_abs.is_finite() {
+        lambda_net_abs.abs().max(1.0e-45)
+    } else {
+        1.0e-45
+    };
+    let val = (COOL_PREF * t_safe) / (mu_safe * nh_clamped * lam_safe);
+    if val.is_finite() {
+        val.clamp(1.0e-9, 1.0e9)
+    } else {
+        1.0e9
+    }
 }
 
 /// Integrate the one-zone Pop III / enriched minihalo Jeans collapse track (`T` vs `n_H`)
@@ -964,17 +1081,20 @@ fn integrate_collapse_track(req: &EnzoGrackleRequest, env: &GrackleEnvCache) -> 
 
     for i in 0..COLLAPSE_GRID_N {
         let log10_nh = i as f64 * D_LOG_N;
-        let nh = (log10_nh * LN_10).exp();
-        let sp = solve_primordial_9species_cached(
-            t_curr,
-            nh,
+        let ln_nh = log10_nh * LN_10;
+        let nh = ln_nh.exp();
+        let th = ThermalCache::new(t_curr);
+        let dens = DensityCache::new(nh, env);
+        let sp = solve_primordial_9species_precomputed(
+            &th,
+            &dens,
             env,
             req.j21_lw,
             req.primordial_chemistry,
         );
-        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_cached(
-            t_curr,
-            nh,
+        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_precomputed(
+            &th,
+            &dens,
             z_solar,
             env,
             req.metal_cooling,
@@ -1017,20 +1137,23 @@ fn integrate_collapse_track(req: &EnzoGrackleRequest, env: &GrackleEnvCache) -> 
         // Reuse the already-computed (sp, l_net, t_ff, t_cool) at substep 0.
         if i + 1 < COLLAPSE_GRID_N {
             let mut n_sub = nh;
+            let mut ln_n_sub = ln_nh;
             for sub in 0..SUBSTEPS {
                 let (gamma_eff_s, l_net_s, t_ff_s, t_cool_s) = if sub == 0 {
                     (sp.gamma_eff, l_net, t_ff, t_cool)
                 } else {
-                    let sp_s = solve_primordial_9species_cached(
-                        t_curr,
-                        n_sub,
+                    let th_s = ThermalCache::new(t_curr);
+                    let dens_s = DensityCache::new(n_sub, env);
+                    let sp_s = solve_primordial_9species_precomputed(
+                        &th_s,
+                        &dens_s,
                         env,
                         req.j21_lw,
                         req.primordial_chemistry,
                     );
-                    let (lh_s, l2_s, lc_s, lm_s, gh_s) = evaluate_grackle_rates_cached(
-                        t_curr,
-                        n_sub,
+                    let (lh_s, l2_s, lc_s, lm_s, gh_s) = evaluate_grackle_rates_precomputed(
+                        &th_s,
+                        &dens_s,
                         z_solar,
                         env,
                         req.metal_cooling,
@@ -1049,13 +1172,14 @@ fn integrate_collapse_track(req: &EnzoGrackleRequest, env: &GrackleEnvCache) -> 
                 };
                 // 3-body H2 chemical formation heating at n_H > 1e7 cm^-3 (4.48 eV per H2)
                 let chem_heat = if chem_heat_enabled && n_sub > 3.0e6 {
-                    0.18 * sigmoid((n_sub.log10() - 7.3) * (1.0 / 0.45))
+                    0.18 * sigmoid((ln_n_sub * LOG10_E - 7.3) * (1.0 / 0.45))
                 } else {
                     0.0
                 };
                 let d_ln_t = ((gamma_eff_s - 1.0) + chem_heat - cool_term).clamp(-1.6, 0.9) * H_STEP;
                 t_curr = (t_curr * d_ln_t.exp()).clamp(t_floor, 1.0e5);
                 n_sub *= n_sub_mul;
+                ln_n_sub += H_STEP;
             }
         }
     }
@@ -1205,7 +1329,7 @@ UVbackground                           = {uvb}
 grackle_data_file                      = CloudyData_UVB=HM2012.h5
 SolarMetalFractionByMass               = 0.01295
 CosmologySimulationInitialMetallicity  = {z_mass_frac:.4e}
-LW_background_J21                      = {j21:.3}
+LWbackground_intensity                 = {j21:.3}
 H2_self_shielding                      = 1
 
 # --- Output ---
@@ -1265,7 +1389,7 @@ def build_chemistry():
     chem.UVbackground = {uvb}
     chem.grackle_data_file = "CloudyData_UVB=HM2012.h5"
     chem.LWbackground_intensity = {j21:.4}
-    chem.H2_self_shielding = 1
+    chem.H2_self_shielding = 3
 
     # Cosmological CGS unit system at redshift z = {z:.3}
     chem.comoving_coordinates = 0
@@ -1322,19 +1446,21 @@ pub fn run_enzo_grackle_toolkit(req: &EnzoGrackleRequest) -> Result<EnzoGrackleR
     };
     let nh_ref = 10.0_f64.powf(clean.log10_nh_cm3);
     let env = GrackleEnvCache::new(clean.redshift, clean.uv_background);
+    let dens_ref = DensityCache::new(nh_ref, &env);
     let t_cmb = env.t_cmb;
 
     // 1. Reference point 9-species chemistry & cooling
-    let species_at_ref = solve_primordial_9species_cached(
-        clean.temperature_k,
-        nh_ref,
+    let th_ref = ThermalCache::new(clean.temperature_k);
+    let species_at_ref = solve_primordial_9species_precomputed(
+        &th_ref,
+        &dens_ref,
         &env,
         clean.j21_lw,
         clean.primordial_chemistry,
     );
-    let (l_hh_ref, l_h2_ref, l_comp_ref, l_met_ref, g_heat_ref) = evaluate_grackle_rates_cached(
-        clean.temperature_k,
-        nh_ref,
+    let (l_hh_ref, l_h2_ref, l_comp_ref, l_met_ref, g_heat_ref) = evaluate_grackle_rates_precomputed(
+        &th_ref,
+        &dens_ref,
         z_solar,
         &env,
         clean.metal_cooling,
@@ -1346,22 +1472,23 @@ pub fn run_enzo_grackle_toolkit(req: &EnzoGrackleRequest) -> Result<EnzoGrackleR
     let t_ff_ref = free_fall_time_myr(nh_ref);
     let (m_j_ref, l_j_ref) = jeans_mass_and_length(clean.temperature_k, nh_ref, species_at_ref.mu);
 
-    // 2. Cooling / heating curve across T = 10 K .. 1e8 K
+    // 2. Cooling / heating curve across T = 10 K .. 1e8 K (reusing hoisted DensityCache)
     let mut cooling_curve = Vec::with_capacity(COOLING_GRID_N);
     const COOL_D_LOG_T: f64 = 7.0 / (COOLING_GRID_N as f64 - 1.0);
     for i in 0..COOLING_GRID_N {
         let log10_t = 1.0 + (i as f64) * COOL_D_LOG_T;
-        let t_k = (log10_t * LN_10).exp();
-        let sp = solve_primordial_9species_cached(
-            t_k,
-            nh_ref,
+        let th = ThermalCache::from_log10_t(log10_t);
+        let t_k = th.t;
+        let sp = solve_primordial_9species_precomputed(
+            &th,
+            &dens_ref,
             &env,
             clean.j21_lw,
             clean.primordial_chemistry,
         );
-        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_cached(
-            t_k,
-            nh_ref,
+        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_precomputed(
+            &th,
+            &dens_ref,
             z_solar,
             &env,
             clean.metal_cooling,
@@ -1465,13 +1592,25 @@ pub fn run_enzo_grackle_toolkit(req: &EnzoGrackleRequest) -> Result<EnzoGrackleR
 
 /// Run a single read-only command bounded by a shared deadline; kills and reaps the child
 /// immediately if the deadline expires.
-fn run_bounded_probe_command(
+fn run_bounded_probe_command_with_isolation(
     program: &str,
     args: &[&str],
+    isolate_managed: bool,
     deadline: Instant,
 ) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output = crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 4096, 0)
         .ok()?;
     if !output.status.success() {
@@ -1480,6 +1619,36 @@ fn run_bounded_probe_command(
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn run_bounded_probe_command(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+) -> Option<String> {
+    run_bounded_probe_command_with_isolation(program, args, false, deadline)
+}
+
+fn push_env_root_python(candidates: &mut Vec<String>, env_root: Option<&str>) {
+    let Some(trimmed) = env_root.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let base = Path::new(trimmed);
+    let resolved = if base.is_file() {
+        Some(base.to_string_lossy().into_owned())
+    } else {
+        ["bin/python3", "bin/python", "Scripts/python.exe"]
+            .into_iter()
+            .map(|rel| base.join(rel))
+            .find(|cand| cand.is_file())
+            .map(|cand| cand.to_string_lossy().into_owned())
+    };
+    if let Some(py) = resolved {
+        if !candidates.iter().any(|c| c == &py) {
+            candidates.push(py);
+        }
+    }
+}
+
+#[cfg(test)]
 fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(py) = cgs_python {
@@ -1496,34 +1665,88 @@ fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
     candidates
 }
 
+pub fn python_probe_candidates_from_envs(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(py.to_string());
+    }
+    push_env_root_python(&mut candidates, cgs_python_env);
+    push_env_root_python(&mut candidates, virtual_env);
+    push_env_root_python(&mut candidates, conda_prefix);
+    for fallback in ["python3", "python"] {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push(fallback.to_string());
+        }
+    }
+    candidates
+}
+
 fn python_probe_candidates() -> Vec<String> {
     let env_py = std::env::var("CGS_PYTHON").ok();
-    python_probe_candidates_from_env(env_py.as_deref())
+    let env_root = std::env::var("CGS_PYTHON_ENV").ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    let conda = std::env::var("CONDA_PREFIX").ok();
+    python_probe_candidates_from_envs(
+        env_py.as_deref(),
+        env_root.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
+}
+
+type StatusCacheKey = (Vec<(String, bool)>, Option<String>, Option<String>);
+static STATUS_CACHE: OnceLock<Mutex<HashMap<StatusCacheKey, (Instant, EnzoGrackleEngineStatus)>>> =
+    OnceLock::new();
+
+/// Clear the cached Enzo/Grackle status probe entries (used by tests or env installs).
+pub fn clear_enzo_grackle_status_cache() {
+    if let Some(cache) = STATUS_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
 }
 
 /// Perform an uncached, shared-deadline (`<= 2.5s`), path-free local bridge probe for
-/// `enzo`, `pygrackle`, and `yt`. Never exposes `sys.executable` or raw filesystem paths.
-fn detect_local_enzo_grackle_uncached() -> EnzoGrackleEngineStatus {
+/// `enzo`, `pygrackle`/`gracklepy`, and `yt`. Never exposes `sys.executable` or raw filesystem paths.
+fn detect_local_enzo_grackle_uncached_candidates(
+    candidates: &[(&str, bool)],
+) -> EnzoGrackleEngineStatus {
     let deadline = Instant::now() + PROBE_SHARED_DEADLINE;
 
-    // 1. Probe `enzo` CLI binary (version string sanitized, path never exposed)
-    let enzo_out = run_bounded_probe_command("enzo", &["-V"], deadline);
-    let enzo_available = enzo_out.is_some();
-    let enzo_version = enzo_out
-        .as_deref()
-        .and_then(sanitize_version_string)
-        .or_else(|| enzo_available.then(|| "installed".to_string()));
+    // 1. Probe `enzo` CLI binary via ENZO_EXE override or PATH (version string sanitized, path never exposed)
+    let mut enzo_available = false;
+    let mut enzo_version: Option<String> = None;
+    if let Some(enzo_bin) =
+        crate::subprocess_probe::probe_external_binary(Some("ENZO_EXE"), &["enzo"])
+    {
+        enzo_available = true;
+        if Instant::now() < deadline {
+            let enzo_out = run_bounded_probe_command(&enzo_bin.to_string_lossy(), &["-V"], deadline);
+            enzo_version = enzo_out.as_deref().and_then(sanitize_version_string);
+        }
+        if enzo_version.is_none() {
+            enzo_version = Some("installed".to_string());
+        }
+    }
 
-    // 2. Probe `pygrackle` and `yt` via CGS_PYTHON / python3 / python (NEVER reading sys.executable)
+    // 2. Probe `pygrackle` (`gracklepy` / `pygrackle` dist metadata) and `yt`
     const PY_PROBE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
-def check(name):
+def check(name, dists=()):
     if iu.find_spec(name) is None:
         return None
-    try:
-        return md.version(name)
-    except Exception:
-        return "installed"
-print(json.dumps({"pygrackle": check("pygrackle"), "yt": check("yt")}))"#;
+    for d in (*dists, name):
+        try:
+            return md.version(d)
+        except Exception:
+            continue
+    return "installed"
+print(json.dumps({"pygrackle": check("pygrackle", ("gracklepy", "pygrackle")), "yt": check("yt")}))"#;
 
     let mut pygrackle_available = false;
     let mut pygrackle_version = None;
@@ -1536,11 +1759,13 @@ print(json.dumps({"pygrackle": check("pygrackle"), "yt": check("yt")}))"#;
         yt: Option<String>,
     }
 
-    for py_bin in python_probe_candidates() {
+    for &(py_bin, isolate_managed) in candidates {
         if Instant::now() >= deadline {
             break;
         }
-        if let Some(raw_json) = run_bounded_probe_command(&py_bin, &["-c", PY_PROBE], deadline) {
+        if let Some(raw_json) =
+            run_bounded_probe_command_with_isolation(py_bin, &["-c", PY_PROBE], isolate_managed, deadline)
+        {
             if let Ok(parsed) = serde_json::from_str::<PyProbeOut>(raw_json.trim()) {
                 if !pygrackle_available {
                     if let Some(ver) = parsed.pygrackle {
@@ -1581,28 +1806,48 @@ print(json.dumps({"pygrackle": check("pygrackle"), "yt": check("yt")}))"#;
         yt_available,
         yt_version,
         external_bridge_ready,
-        install_command: "conda install -c conda-forge grackle yt && pip install yt".to_string(),
+        install_command: "pip install gracklepy yt".to_string(),
         mode,
     }
 }
 
-/// Cached (`OnceLock` + 60s TTL), shared-deadline (`<= 2.5s`), path-free local bridge probe.
-pub fn detect_local_enzo_grackle_status() -> EnzoGrackleEngineStatus {
-    static STATUS_CACHE: OnceLock<Mutex<Option<(Instant, EnzoGrackleEngineStatus)>>> =
-        OnceLock::new();
-    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((captured_at, ref status)) = *guard {
-            if captured_at.elapsed() < PROBE_CACHE_TTL {
-                return status.clone();
+/// Interpreter-keyed cached (`OnceLock` + 60s TTL), shared-deadline (`<= 2.5s`), path-free local
+/// bridge probe supporting optional cache bypass (`force_refresh`).
+pub fn probe_enzo_grackle_status_with_candidates(
+    candidates: &[(&str, bool)],
+    force_refresh: bool,
+) -> EnzoGrackleEngineStatus {
+    let cand_key: Vec<(String, bool)> = candidates
+        .iter()
+        .map(|(p, iso)| ((*p).to_string(), *iso))
+        .collect();
+    let cache_key: StatusCacheKey = (
+        cand_key,
+        std::env::var("ENZO_EXE").ok(),
+        std::env::var("PATH").ok(),
+    );
+    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((captured_at, ref status)) = guard.get(&cache_key) {
+                if captured_at.elapsed() < PROBE_CACHE_TTL {
+                    return status.clone();
+                }
             }
         }
     }
-    let fresh = detect_local_enzo_grackle_uncached();
+    let fresh = detect_local_enzo_grackle_uncached_candidates(candidates);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        guard.insert(cache_key, (Instant::now(), fresh.clone()));
     }
     fresh
+}
+
+/// Cached (`OnceLock` + 60s TTL), shared-deadline (`<= 2.5s`), path-free local bridge probe.
+pub fn detect_local_enzo_grackle_status() -> EnzoGrackleEngineStatus {
+    let owned = python_probe_candidates();
+    let refs: Vec<(&str, bool)> = owned.iter().map(|p| (p.as_str(), false)).collect();
+    probe_enzo_grackle_status_with_candidates(&refs, false)
 }
 
 #[cfg(test)]
@@ -1890,10 +2135,12 @@ mod tests {
     fn bounded_probe_kills_hung_subprocess_within_deadline() {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(120);
-        let res = run_bounded_probe_command("python3", &["-c", "import time; time.sleep(10)"], deadline);
+        let res = run_bounded_probe_command("python3", &["-c", "import time; time.sleep(60)"], deadline);
         assert!(res.is_none());
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_secs(30),
             "Hung probe subprocess must be killed and reaped promptly"
         );
     }
@@ -2011,5 +2258,236 @@ mod tests {
                 lvl.level
             );
         }
+    }
+
+    #[test]
+    fn wave106a_enzo_grackle_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        for preset in [
+            EnzoGracklePreset::Pop3Minihalo,
+            EnzoGracklePreset::DcbhLwHalo,
+            EnzoGracklePreset::FirstGalaxyEnriched,
+            EnzoGracklePreset::CgmMilkyWayAmr,
+            EnzoGracklePreset::ClusterCoolCore,
+        ] {
+            let req = preset.default_request();
+            let res = run_enzo_grackle_toolkit(&req).expect("preset run should succeed");
+            let nh_ref = 10.0_f64.powf(req.log10_nh_cm3);
+            let z_solar = if req.metal_cooling && req.log10_z_solar > -5.9 {
+                10.0_f64.powf(req.log10_z_solar)
+            } else {
+                0.0
+            };
+
+            // Verify every 8th cooling-curve point matches uncached public APIs to <= 1e-12
+            for pt in res.cooling_curve.iter().step_by(8) {
+                let sp_ref = solve_primordial_9species(
+                    pt.temperature_k,
+                    nh_ref,
+                    req.redshift,
+                    req.j21_lw,
+                    req.uv_background,
+                    req.primordial_chemistry,
+                );
+                let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates(
+                    pt.temperature_k,
+                    nh_ref,
+                    z_solar,
+                    req.redshift,
+                    req.uv_background,
+                    req.metal_cooling,
+                    &sp_ref,
+                );
+                assert!(rel(pt.lambda_h_he_atomic, l_hh) <= 1.0e-12, "l_hh mismatch");
+                assert!(rel(pt.lambda_h2, l_h2) <= 1.0e-12, "l_h2 mismatch");
+                assert!(rel(pt.lambda_compton, l_comp) <= 1.0e-12, "l_comp mismatch");
+                assert!(rel(pt.lambda_metals, l_met) <= 1.0e-12, "l_met mismatch");
+                assert!(rel(pt.gamma_heating, g_heat) <= 1.0e-12, "g_heat mismatch");
+                assert!(rel(pt.mu, sp_ref.mu) <= 1.0e-12, "mu mismatch");
+                // Verify simplified cooling_time_myr against full rho/n_tot derivation
+                let rho = nh_ref.clamp(1.0e-8, 1.0e14) * M_P_CGS / X_H_PRIMORDIAL;
+                let n_tot = rho / (sp_ref.mu * M_P_CGS);
+                let t_cool_ref = (1.5 * n_tot * K_B_CGS * pt.temperature_k
+                    / (nh_ref * nh_ref * pt.lambda_net.abs().max(1.0e-45))
+                    / MYR_S)
+                    .clamp(1.0e-9, 1.0e9);
+                assert!(rel(pt.t_cool_myr, t_cool_ref) <= 1.0e-12, "t_cool mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn enzo_param_uses_lwbackground_intensity_and_run_grackle_py_passes_ast_parse() {
+        for preset in [
+            EnzoGracklePreset::Pop3Minihalo,
+            EnzoGracklePreset::DcbhLwHalo,
+            EnzoGracklePreset::FirstGalaxyEnriched,
+            EnzoGracklePreset::CgmMilkyWayAmr,
+            EnzoGracklePreset::ClusterCoolCore,
+        ] {
+            let req = preset.default_request();
+            let res = run_enzo_grackle_toolkit(&req).expect("preset run should succeed");
+            assert!(
+                res.enzo_param.contains("LWbackground_intensity"),
+                "enzo.param must emit canonical Enzo key LWbackground_intensity"
+            );
+            assert!(
+                !res.enzo_param.contains("LW_background_J21"),
+                "enzo.param must not emit invalid LW_background_J21 key"
+            );
+            assert!(
+                res.run_grackle_py.contains("chem.H2_self_shielding = 3"),
+                "run_grackle.py 1D fluid container must use Jeans-length H2_self_shielding = 3"
+            );
+
+            // Validate generated Python script parses cleanly with Python's ast module
+            let mut child = Command::new("python3")
+                .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("python3 must spawn for ast.parse validation");
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin
+                    .write_all(res.run_grackle_py.as_bytes())
+                    .expect("write script to stdin");
+            }
+            let output = child.wait_with_output().expect("wait python3 ast.parse");
+            assert!(
+                output.status.success(),
+                "run_grackle.py failed ast.parse for {}: {}",
+                preset.id(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn python_probe_candidates_from_envs_resolves_cgs_python_env_virtual_env_and_conda() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-env-cand-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let env_dir = tmp.join("cgs_env");
+        let venv_dir = tmp.join("venv");
+        let conda_dir = tmp.join("conda");
+        for d in [&env_dir, &venv_dir, &conda_dir] {
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin/python3"), "#!/bin/sh\n").unwrap();
+        }
+        let cands = python_probe_candidates_from_envs(
+            None,
+            Some(env_dir.to_str().unwrap()),
+            Some(venv_dir.to_str().unwrap()),
+            Some(conda_dir.to_str().unwrap()),
+        );
+        assert_eq!(cands[0], env_dir.join("bin/python3").to_string_lossy());
+        assert_eq!(cands[1], venv_dir.join("bin/python3").to_string_lossy());
+        assert_eq!(cands[2], conda_dir.join("bin/python3").to_string_lossy());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn status_probe_with_candidates_detects_gracklepy_and_bypasses_cache_on_refresh() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-probe-cache-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake_python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"pygrackle\":null,\"yt\":\"4.4.4\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py_str = fake_py.to_string_lossy().into_owned();
+        clear_enzo_grackle_status_cache();
+        let s1 = probe_enzo_grackle_status_with_candidates(&[(&py_str, true)], false);
+        assert!(!s1.pygrackle_available);
+        assert!(s1.yt_available);
+        assert_eq!(s1.yt_version.as_deref(), Some("4.4.4"));
+
+        // Update script output without refresh -> cached result still has pygrackle_available == false
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"pygrackle\":\"3.2.1\",\"yt\":\"4.4.4\"}'\n",
+        )
+        .unwrap();
+        let s_cached = probe_enzo_grackle_status_with_candidates(&[(&py_str, true)], false);
+        assert!(!s_cached.pygrackle_available);
+
+        // force_refresh == true -> immediately picks up new pygrackle version
+        let s_fresh = probe_enzo_grackle_status_with_candidates(&[(&py_str, true)], true);
+        assert!(s_fresh.pygrackle_available);
+        assert_eq!(s_fresh.pygrackle_version.as_deref(), Some("3.2.1"));
+        assert!(s_fresh.external_bridge_ready);
+        assert_eq!(s_fresh.mode, "dual_engine_ready");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enzo_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("ENZO_EXE", v),
+                    None => std::env::remove_var("ENZO_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("ENZO_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_enzo = tmp.join("enzo");
+        std::fs::write(&fake_enzo, "#!/bin/sh\necho '2.6.1'\n").unwrap();
+        std::fs::set_permissions(&fake_enzo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("ENZO_EXE", &fake_enzo);
+        let st_ok =
+            probe_enzo_grackle_status_with_candidates(&[("/nonexistent/python", true)], true);
+        assert!(st_ok.enzo_available);
+        assert_eq!(st_ok.enzo_version.as_deref(), Some("2.6.1"));
+        assert!(st_ok.external_bridge_ready);
+
+        let missing = tmp.join("missing_enzo");
+        std::env::set_var("ENZO_EXE", &missing);
+        let st_missing =
+            probe_enzo_grackle_status_with_candidates(&[("/nonexistent/python", true)], false);
+        if crate::subprocess_probe::probe_external_binary(None, &["enzo"]).is_none() {
+            assert!(!st_missing.enzo_available);
+            assert!(st_missing.enzo_version.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

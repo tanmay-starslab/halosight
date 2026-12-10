@@ -1,10 +1,26 @@
 import '../styles/observatory-2d-inspector.css';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
-import { formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
+import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
+import { setElementCursor, type CursorToken } from '../lib/cursorState';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { renderSkeletonLines } from '../lib/skeletonMarkup';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
+import { isTerminalShortcutTarget } from '../lib/shortcutKeys';
+import {
+  ApertureHistory,
+  cloneRegion,
+  cloneRegions,
+  hitTestApertureRegions,
+  matchApertureShortcut,
+  resizeRegion,
+  translateRegion,
+  type ApertureHitMode,
+  type ApertureSnapshot,
+  type Region2D,
+  type Region2DMeta,
+} from '../lib/apertureHistory';
 import {
   FrameBlinkController,
   MAX_DS9_INPUT_CHARS,
@@ -17,13 +33,18 @@ import {
 import {
   buildTangentWcs,
   computeAperturePhotometry,
+  computeLocalSkyJacobian,
+  computeWcsCompassVectors,
   computeWcsGridLines,
   computeZScale,
   exportDs9Regions,
   formatDecSexagesimal,
   formatRaSexagesimal,
+  invert2x2,
   pixelToSky,
   skyToPixel,
+  transformBox2x2,
+  transformEllipse2x2,
   wcsPixelScaleArcsec,
   type AperturePhotometryResult,
   type Ds9CoordFrame,
@@ -43,6 +64,8 @@ import {
 } from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { gateControl } from '../lib/controlGate';
+import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
 
 export type ContourAutoMode = 'sigma' | 'linear' | 'log';
 
@@ -70,6 +93,7 @@ export type InspectorStretchMode =
   | 'log'
   | 'sqrt'
   | 'asinh'
+  | 'symlog'
   | 'zscale'
   | 'hist_eq';
 
@@ -81,19 +105,7 @@ export type InspectorToolMode =
   | 'polygon'
   | 'slit';
 
-export interface Region2DMeta {
-  label?: string;
-  color?: string;
-  exclude?: boolean;
-}
-
-export type Region2D =
-  | ({ kind: 'circle'; cx: number; cy: number; r: number } & Region2DMeta)
-  | ({ kind: 'annulus'; cx: number; cy: number; r_inner: number; r_outer: number } & Region2DMeta)
-  | ({ kind: 'box'; cx: number; cy: number; width: number; height: number; angle_deg: number } & Region2DMeta)
-  | ({ kind: 'ellipse'; cx: number; cy: number; rx: number; ry: number; angle_deg: number } & Region2DMeta)
-  | ({ kind: 'polygon'; vertices: Array<[number, number]> } & Region2DMeta)
-  | ({ kind: 'slit'; x0: number; y0: number; x1: number; y1: number; width_px: number } & Region2DMeta);
+export type { Region2D, Region2DMeta } from '../lib/apertureHistory';
 
 export interface RadialProfilePoint {
   r_px: number;
@@ -171,8 +183,20 @@ export interface Map2DDescriptor {
   sliceIndex?: number;
   /** Optional honest provenance label (e.g. `Volume 256^3 Projection`, `Volume 256^3 Slice`). */
   volumeProvenance?: string;
-  /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), or 'none' (2D FITS without velocity axis). */
-  pvSource?: 'ifu' | 'snapshot' | 'none';
+  /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), 'hosted-cube' (hosted viz pack), or 'none' (no velocity data). */
+  pvSource?: 'ifu' | 'snapshot' | 'hosted-cube' | 'none';
+  /** Shown instead of the FITS message when `pvSource === 'none'`. */
+  pvNoneReason?: string;
+  /** Optional client-side PV extractor for hosted viz packs carrying `rho`, `v_los`, and `sigma_v` cubes. */
+  computeHostedPv?: (
+    slit: { x0: number; y0: number; x1: number; y1: number; width_px: number },
+    signal: AbortSignal,
+  ) => Promise<{
+    cube_name: string;
+    flux_unit: string;
+    pv: PvSlicePayload;
+    elapsed_ms: number;
+  }>;
   /** Optional backend query metadata for snapshot-derived PV extraction parity with /api/maps/render. */
   pvSnapshot?: {
     view: 'xy' | 'xz' | 'yz';
@@ -192,6 +216,8 @@ export interface StretchContext {
   contrast: number;
   bias: number;
   histCdf: Float64Array | null;
+  /** True when explicit `[lo, hi]` bounds were locked by user `vmin`/`vmax` or DS9 frame match. */
+  customLimits?: boolean;
 }
 
 export interface Observatory2DInspectorOptions {
@@ -305,10 +331,20 @@ export function prepareStretchContext(
   highDynamicRange: boolean,
   contrast: number,
   bias: number,
+  lockedLimits?: readonly [number, number] | null,
 ): StretchContext {
   let lo = baseLo;
   let hi = baseHi;
-  if (mode === 'zscale' && !diverging) {
+  const locked =
+    lockedLimits != null &&
+    Number.isFinite(lockedLimits[0]) &&
+    Number.isFinite(lockedLimits[1]) &&
+    lockedLimits[1] > lockedLimits[0];
+  if (locked) {
+    // DS9 Frame > Match > Scale and Limits: reuse the reference frame's limits verbatim.
+    lo = lockedLimits[0];
+    hi = lockedLimits[1];
+  } else if (mode === 'zscale' && !diverging) {
     const [z1, z2] = computeClientZScale(values, baseLo, baseHi);
     lo = z1;
     hi = z2;
@@ -354,6 +390,7 @@ export function prepareStretchContext(
     contrast,
     bias,
     histCdf,
+    customLimits: locked,
   };
 }
 
@@ -367,9 +404,25 @@ export function evalStretchValue(ctx: StretchContext, val: number): number {
     const u = Math.max(0, Math.min(1, (val - ctx.lo) / span));
     const b = Math.min(ctx.histCdf.length - 1, Math.floor(u * ctx.histCdf.length));
     base = ctx.histCdf[b];
+  } else if (ctx.mode === 'symlog') {
+    const lo = ctx.diverging && !ctx.customLimits ? -Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38) : ctx.lo;
+    const hi = ctx.diverging && !ctx.customLimits ? Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38) : ctx.hi;
+    const scale = Math.max(Math.abs(lo), Math.abs(hi), 1e-38);
+    const linthresh = scale * 0.03;
+    const symlogFn = (x: number): number => Math.sign(x) * Math.log10(1 + Math.abs(x) / linthresh);
+    const clamped = Math.max(lo, Math.min(hi, val));
+    const fLo = symlogFn(lo);
+    const fHi = symlogFn(hi);
+    base = (symlogFn(clamped) - fLo) / Math.max(1e-12, fHi - fLo);
   } else if (ctx.diverging) {
-    const vmax = Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38);
-    const u = Math.max(-1, Math.min(1, val / vmax));
+    let u: number;
+    if (ctx.customLimits) {
+      const span = Math.max(ctx.hi - ctx.lo, 1e-38);
+      u = Math.max(-1, Math.min(1, ((val - ctx.lo) / span) * 2 - 1));
+    } else {
+      const vmax = Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38);
+      u = Math.max(-1, Math.min(1, val / vmax));
+    }
     if (ctx.mode === 'asinh') {
       const s = 0.14;
       base = 0.5 + 0.5 * (Math.asinh(u / s) / Math.asinh(1 / s));
@@ -439,12 +492,21 @@ export class Observatory2DInspector {
   private contourMapShape: [number, number] = [0, 0];
   private contourReqSeq = 0;
   private contourAbort: AbortController | null = null;
-  private drawerCollapsed = false;
+  // Drawer stays hidden until it has data (a region or a frozen cut); null = no explicit user choice.
+  private drawerCollapsed = true;
+  private drawerUserOpen: boolean | null = null;
+  private moreMenuEl!: HTMLElement;
+  private moreTriggerEl!: HTMLButtonElement;
+  private moreOutsideHandler: ((e: PointerEvent) => void) | null = null;
 
   private regions: Region2D[] = [];
   private activeRegionIdx = -1;
   private draftRegion: Region2D | null = null;
   private polyDraftVerts: Array<[number, number]> = [];
+  private apertureHistory = new ApertureHistory();
+  private interactingWithRegion = false;
+  private attachedCanvasEl: HTMLCanvasElement | null = null;
+  private cancelActivePointerEdit: (() => void) | null = null;
 
   private hoverPix: { ix: number; iy: number; nx: number; ny: number } | null = null;
   private frozen = false;
@@ -462,6 +524,11 @@ export class Observatory2DInspector {
   private pvReqSeq = 0;
   private statsAbort: AbortController | null = null;
   private pvAbort: AbortController | null = null;
+  private exportFitsAbort: AbortController | null = null;
+  private drawerRafId: number | null = null;
+  private pvRafId: number | null = null;
+  private destroyed = false;
+  private ruleReasons: Record<string, string | null> = {};
 
   private stretchSelectEl!: HTMLSelectElement;
   private contrastInputEl!: HTMLInputElement;
@@ -475,6 +542,12 @@ export class Observatory2DInspector {
   private freezeBtnEl!: HTMLButtonElement;
   private blinkBtnEl!: HTMLButtonElement;
   private blinkRateSelectEl!: HTMLSelectElement;
+  private blinkMatchBtnEl!: HTMLButtonElement;
+  private undoBtnEl?: HTMLButtonElement;
+  private redoBtnEl?: HTMLButtonElement;
+  private clearBtnEl?: HTMLButtonElement;
+  private clearCountEl?: HTMLElement;
+  private matchFrameScale = true;
   private ds9FileInputEl!: HTMLInputElement;
   private profMetaEl!: HTMLElement;
   private xSparkCanvas!: HTMLCanvasElement;
@@ -484,6 +557,7 @@ export class Observatory2DInspector {
   private histCanvas!: HTMLCanvasElement;
   private pvCanvas!: HTMLCanvasElement;
   private pvMetaEl!: HTMLElement;
+  private pvSkeletonEl?: HTMLElement;
   private ds9Textarea!: HTMLTextAreaElement;
   private ds9StatusEl!: HTMLElement;
   private ds9FrameSelectEl!: HTMLSelectElement;
@@ -498,6 +572,7 @@ export class Observatory2DInspector {
   private yProfBuf: number[] = [];
   private pvRasterBuf: ReusableRasterBuffer | null = null;
   private pvRasterValuesRef: readonly number[] | Float32Array | null = null;
+  private pvRasterVelRef: readonly number[] | null = null;
   private pvRasterCmapRef: string | null = null;
   private readonly pvCmapLutCache = new WeakMap<object, Map<number, Uint8ClampedArray>>();
   private readonly pvCmapKeyMap = new Map<string, object>();
@@ -535,6 +610,7 @@ export class Observatory2DInspector {
 
     this.bindToolbarEvents();
     this.syncBlinkUi();
+    this.syncRegionHistoryUi();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver((entries) => {
@@ -580,7 +656,8 @@ export class Observatory2DInspector {
             target.tagName === 'TEXTAREA' ||
             target.tagName === 'SELECT' ||
             target.isContentEditable)) ||
-        isEditableKeyTarget(target)
+        isEditableKeyTarget(target) ||
+        isTerminalShortcutTarget(target)
       ) {
         return;
       }
@@ -591,6 +668,26 @@ export class Observatory2DInspector {
         Boolean(targetDialog && targetDialog !== hostDialog)
       ) {
         return;
+      }
+      const apertureAction = matchApertureShortcut(e);
+      if (apertureAction === 'undo') {
+        if (this.canUndoRegions()) {
+          e.preventDefault();
+          this.undoRegion();
+          return;
+        }
+      } else if (apertureAction === 'redo') {
+        if (this.canRedoRegions()) {
+          e.preventDefault();
+          this.redoRegion();
+          return;
+        }
+      } else if (apertureAction === 'delete') {
+        if (this.isCanvasFocusedForShortcut(target) && this.activeRegionIdx >= 0 && this.regions[this.activeRegionIdx]) {
+          e.preventDefault();
+          this.deleteActiveRegion();
+          return;
+        }
       }
       if (e.key === 'f' || e.key === 'F') {
         if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -710,6 +807,7 @@ export class Observatory2DInspector {
 
   toggleBlink(): boolean {
     if (!this.blinkCtrl) return false;
+    if (this.ruleReasons.blink && !this.blinkCtrl.isActive()) return false;
     const next = !this.blinkCtrl.isActive();
     uisfx.play(next ? 'toggle-on' : 'toggle-off');
     this.setBlink(next);
@@ -737,6 +835,24 @@ export class Observatory2DInspector {
     if (this.blinkRateSelectEl) {
       this.blinkRateSelectEl.style.display = hasBlinkSource && active ? '' : 'none';
     }
+    if (this.blinkMatchBtnEl) {
+      this.blinkMatchBtnEl.style.display = hasBlinkSource && active ? '' : 'none';
+      this.blinkMatchBtnEl.setAttribute('aria-pressed', String(this.matchFrameScale));
+      this.blinkMatchBtnEl.classList.toggle('active', this.matchFrameScale);
+    }
+  }
+
+  /** DS9 Frame Match: whether blink frames share frame A's scale limits. */
+  isFrameScaleMatched(): boolean {
+    return this.matchFrameScale;
+  }
+
+  setFrameScaleMatched(enabled: boolean, silent = false): void {
+    const next = Boolean(enabled);
+    if (next === this.matchFrameScale) return;
+    this.matchFrameScale = next;
+    this.syncBlinkUi();
+    if (!silent) this.opts.onRedraw();
   }
 
   getRegions(): readonly Region2D[] {
@@ -757,8 +873,44 @@ export class Observatory2DInspector {
     if (!silent) this.opts.onRedraw();
   }
 
+  /** Reset stretch mode, contrast (1.0), and bias (0.5) to defaults. */
+  resetStretchControls(mode: InspectorStretchMode = this.opts.initialStretch ?? 'asinh', silent = false): void {
+    this.stretch = mode;
+    this.contrast = 1.0;
+    this.bias = 0.5;
+    if (this.stretchSelectEl) this.stretchSelectEl.value = mode;
+    if (this.contrastInputEl) this.contrastInputEl.value = '1.0';
+    if (this.contrastValEl) this.contrastValEl.textContent = '1.00';
+    if (this.biasInputEl) this.biasInputEl.value = '0.50';
+    if (this.biasValEl) this.biasValEl.textContent = '0.50';
+    if (!silent) this.opts.onRedraw();
+  }
+
+  /**
+   * Gate tools from the 2D Maps rule table (lib/mapSpectraRules.ts): region tools, PV slit, contours, Blink and
+   * FITS export need a real map. An active tool that no longer applies falls back to the cursor.
+   */
+  applyControlRules(rules: Record<string, string | null>): void {
+    this.ruleReasons = rules;
+    this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-obs2d-tool]').forEach((btn) => {
+      const tool = btn.dataset.obs2dTool;
+      if (tool !== 'cursor') gateControl(btn, tool === 'slit' ? rules.pvSlit : rules.regionTools);
+    });
+    gateControl(this.contoursBtnEl, rules.regionTools);
+    gateControl(this.freezeBtnEl, rules.regionTools);
+    gateControl(this.blinkBtnEl, rules.blink);
+    gateControl(this.toolbarEl.querySelector<HTMLElement>('[data-obs2d-export-fits]'), rules.export);
+    if (this.toolReason(this.tool)) this.setTool('cursor');
+    if (rules.blink && this.blinkCtrl?.isActive()) this.setBlink(false);
+  }
+
+  private toolReason(tool: InspectorToolMode): string | null {
+    if (tool === 'cursor') return null;
+    return (tool === 'slit' ? this.ruleReasons.pvSlit : this.ruleReasons.regionTools) ?? null;
+  }
+
   setTool(next: InspectorToolMode): void {
-    if (this.tool === next) return;
+    if (this.tool === next || this.toolReason(next)) return;
     this.tool = next;
     this.draftRegion = null;
     this.polyDraftVerts = [];
@@ -809,13 +961,13 @@ export class Observatory2DInspector {
     });
   }
 
-  private clearRegionStats(metaText?: string): void {
+  private clearRegionStats(metaText?: string | string[]): void {
     this.statsReqSeq++;
     this.statsAbort?.abort();
     this.statsAbort = null;
     this.lastStats = null;
     if (metaText !== undefined && this.statsMetaEl) {
-      this.statsMetaEl.textContent = metaText;
+      setInlineParts(this.statsMetaEl, typeof metaText === 'string' ? [metaText] : metaText);
     }
   }
 
@@ -855,7 +1007,8 @@ export class Observatory2DInspector {
       this.frozenYProfile = null;
       uisfx.play('toggle-off');
     } else {
-      const map = this.opts.getActiveMap();
+      // The F shortcut must refuse what the disabled Freeze button refuses (no real map).
+      const map = this.ruleReasons.regionTools ? null : this.opts.getActiveMap();
       if (map) {
         const target = this.hoverPix ?? {
           ix: Math.floor(map.width * 0.5),
@@ -872,20 +1025,163 @@ export class Observatory2DInspector {
       uisfx.play('toggle-on');
     }
     this.syncToolbarButtons();
+    this.syncDrawerAuto();
     this.redrawProfiler();
     this.opts.onRedraw();
+  }
+
+  private ensureHistory(): ApertureHistory {
+    if (!this.apertureHistory) {
+      this.apertureHistory = new ApertureHistory();
+    }
+    return this.apertureHistory;
+  }
+
+  private isCanvasFocusedForShortcut(target: HTMLElement | null): boolean {
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (this.attachedCanvasEl) {
+      if (target === this.attachedCanvasEl || activeEl === this.attachedCanvasEl) {
+        return true;
+      }
+      const stage = this.attachedCanvasEl.closest<HTMLElement>('.cgs-fits-workspace, [data-slot="canvas-stage"]');
+      if (stage && ((target && stage.contains(target)) || (activeEl && stage.contains(activeEl)))) {
+        return true;
+      }
+    }
+    if (this.toolbarEl && ((target && this.toolbarEl.contains(target)) || (activeEl && this.toolbarEl.contains(activeEl)))) {
+      return true;
+    }
+    return false;
+  }
+
+  private syncRegionHistoryUi(): void {
+    const hist = this.ensureHistory();
+    const canUndo = hist.canUndo;
+    const canRedo = hist.canRedo;
+    const count = this.regions.length;
+    if (this.undoBtnEl) {
+      this.undoBtnEl.disabled = !canUndo;
+      this.undoBtnEl.setAttribute('aria-disabled', String(!canUndo));
+      setElementCursor(this.undoBtnEl, canUndo ? 'pointer' : 'not-allowed');
+    }
+    if (this.redoBtnEl) {
+      this.redoBtnEl.disabled = !canRedo;
+      this.redoBtnEl.setAttribute('aria-disabled', String(!canRedo));
+      setElementCursor(this.redoBtnEl, canRedo ? 'pointer' : 'not-allowed');
+    }
+    if (this.clearBtnEl) {
+      this.clearBtnEl.disabled = count === 0;
+      this.clearBtnEl.setAttribute('aria-disabled', String(count === 0));
+      setElementCursor(this.clearBtnEl, count > 0 ? 'pointer' : 'not-allowed');
+      this.clearBtnEl.setAttribute('aria-label', count > 0 ? `Clear ${count} drawn 2D regions` : 'Clear drawn 2D regions');
+    }
+    if (this.clearCountEl) {
+      this.clearCountEl.textContent = count > 0 ? `(${count})` : '';
+    }
+    this.syncDrawerAuto();
+  }
+
+  private applyHistorySnapshot(snap: ApertureSnapshot): void {
+    this.cancelActivePointerEdit?.();
+    this.regions = cloneRegions(snap.regions);
+    this.activeRegionIdx = snap.activeIndex;
+    this.draftRegion = null;
+    this.polyDraftVerts = [];
+    const activeMap = this.opts.getActiveMap();
+    const active = this.activeRegionIdx >= 0 ? this.regions[this.activeRegionIdx] ?? null : null;
+    if (active) {
+      this.lastPhotometry = this.computeActivePhotometry(activeMap, active);
+      if (active.kind === 'ellipse') {
+        this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
+      } else {
+        this.clearRegionStats();
+      }
+      this.renderStatsPanel();
+      if (active.kind !== 'ellipse') {
+        void this.fetchRegionStats(active);
+      }
+      if (active.kind === 'slit' && this.opts.enablePvSlit) {
+        void this.fetchPvSlice(active);
+      } else if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
+      }
+    } else {
+      this.clearRegionStats('Select Circle / Box / Annulus / Poly');
+      this.lastPhotometry = null;
+      if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
+      }
+      this.renderStatsPanel();
+    }
+    this.syncRegionHistoryUi();
+    this.opts.onRedraw();
+  }
+
+  getActiveRegionIndex(): number {
+    return this.activeRegionIdx;
+  }
+
+  setActiveRegionIndex(idx: number): void {
+    const nextIdx = idx >= 0 && idx < this.regions.length ? idx : -1;
+    if (nextIdx === this.activeRegionIdx) return;
+    this.activeRegionIdx = nextIdx;
+    const active = nextIdx >= 0 ? this.regions[nextIdx] : null;
+    this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), active);
+    this.renderStatsPanel();
+    this.opts.onRedraw();
+  }
+
+  canUndoRegions(): boolean {
+    return this.ensureHistory().canUndo;
+  }
+
+  canRedoRegions(): boolean {
+    return this.ensureHistory().canRedo;
+  }
+
+  isInteractingWithRegion(): boolean {
+    return this.interactingWithRegion;
+  }
+
+  undoRegion(): boolean {
+    const snap = this.ensureHistory().undo();
+    if (!snap) return false;
+    uisfx.play('click');
+    this.applyHistorySnapshot(snap);
+    return true;
+  }
+
+  redoRegion(): boolean {
+    const snap = this.ensureHistory().redo();
+    if (!snap) return false;
+    uisfx.play('click');
+    this.applyHistorySnapshot(snap);
+    return true;
+  }
+
+  deleteActiveRegion(): boolean {
+    if (this.activeRegionIdx < 0 || this.activeRegionIdx >= this.regions.length) {
+      return false;
+    }
+    const snap = this.ensureHistory().deleteAt(this.activeRegionIdx);
+    if (!snap) return false;
+    uisfx.play('click');
+    this.applyHistorySnapshot(snap);
+    return true;
   }
 
   /** Programmatically add a region (useful for DS9 import, demos, or QA automation). */
   addRegion(region: Region2D): void {
     this.regions.push(region);
     this.activeRegionIdx = this.regions.length - 1;
+    this.ensureHistory().commit(this.regions, this.activeRegionIdx);
     this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), region);
     if (region.kind === 'ellipse') {
-      this.clearRegionStats('ELLIPSE | Region stats unavailable');
+      this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
     } else {
       this.clearRegionStats();
     }
+    this.syncRegionHistoryUi();
     this.renderStatsPanel();
     this.opts.onRedraw();
     if (region.kind !== 'ellipse') {
@@ -896,16 +1192,67 @@ export class Observatory2DInspector {
     }
   }
 
+  private clearPvCanvas(): void {
+    const canvas = this.pvCanvas;
+    if (canvas && typeof canvas.getContext === 'function') {
+      const ctx = canvas.getContext('2d');
+      if (ctx && typeof ctx.clearRect === 'function') {
+        ctx.setTransform?.(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width || 0, canvas.height || 0);
+      }
+    }
+    if (this.pvRasterBuf) {
+      this.pvRasterBuf.cacheKey = '';
+    }
+    this.pvRasterValuesRef = null;
+    this.pvRasterVelRef = null;
+  }
+
+  private hasActiveOrPendingPv(): boolean {
+    return Boolean(
+      this.lastPv !== null ||
+        this.pvAbort !== null ||
+        this.pvRafId != null ||
+        this.pvPanelEl?.classList?.contains('visible'),
+    );
+  }
+
+  private clearPvState(opts?: { hidePanel?: boolean; metaText?: string }): void {
+    this.pvReqSeq = (this.pvReqSeq ?? 0) + 1;
+    this.pvAbort?.abort();
+    this.pvAbort = null;
+    if (this.pvRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pvRafId);
+    }
+    this.pvRafId = null;
+    this.lastPv = null;
+    this.lastPvCubeName = '';
+    this.lastPvUnit = '';
+    this.setPvSkeletonVisible(false);
+    this.clearPvCanvas();
+    if (opts?.hidePanel !== false) {
+      this.pvPanelEl?.classList?.remove('visible');
+    }
+    if (opts?.metaText !== undefined && this.pvMetaEl) {
+      this.pvMetaEl.textContent = opts.metaText;
+    }
+    this.opts?.onPvChange?.(null);
+  }
+
   clearRegions(): void {
+    this.cancelActivePointerEdit?.();
+    const hadRegions = this.regions.length > 0;
     this.regions = [];
     this.activeRegionIdx = -1;
     this.draftRegion = null;
     this.polyDraftVerts = [];
+    if (hadRegions) {
+      this.ensureHistory().commit([], -1);
+    }
     this.clearRegionStats('Select Circle / Box / Annulus / Poly');
     this.lastPhotometry = null;
-    this.lastPv = null;
-    this.pvPanelEl.classList.remove('visible');
-    this.opts.onPvChange?.(null);
+    this.clearPvState({ hidePanel: true });
+    this.syncRegionHistoryUi();
     this.renderStatsPanel();
     this.opts.onRedraw();
   }
@@ -929,7 +1276,7 @@ export class Observatory2DInspector {
       const active = this.regions[this.activeRegionIdx];
       this.lastPhotometry = this.computeActivePhotometry(activeMap, active);
       if (active.kind === 'ellipse') {
-        this.clearRegionStats('ELLIPSE | Region stats unavailable');
+        this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
       } else {
         this.clearRegionStats();
       }
@@ -939,10 +1286,15 @@ export class Observatory2DInspector {
       }
       if (active.kind === 'slit' && this.opts.enablePvSlit) {
         void this.fetchPvSlice(active);
+      } else if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
       }
     } else {
       this.clearRegionStats('Select Circle / Box / Annulus / Poly');
       this.lastPhotometry = null;
+      if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
+      }
       this.renderStatsPanel();
     }
   }
@@ -980,27 +1332,73 @@ export class Observatory2DInspector {
     getMapRect: (cssW: number, cssH: number) => MapRect,
     onCursorClick?: (norm: { nx: number; ny: number }) => void,
     onCanvasFocus?: () => void,
+    getViewMapRect?: (cssW: number, cssH: number) => MapRect,
   ): () => void {
     let dragging = false;
     let startPix: [number, number] | null = null;
+    let editDrag: {
+      index: number;
+      mode: ApertureHitMode;
+      startPix: [number, number];
+      originRegion: Region2D;
+      moved: boolean;
+    } | null = null;
+    this.attachedCanvasEl = canvas;
+    let inspectorCursorOverride: CursorToken | null = null;
+    let hostCursorBeforeOverride: CursorToken | null = null;
+    const applyInspectorCursor = (token: CursorToken) => {
+      if (inspectorCursorOverride === null) {
+        hostCursorBeforeOverride = (canvas.dataset.cursor as CursorToken | undefined) ?? null;
+      }
+      inspectorCursorOverride = token;
+      setElementCursor(canvas, token);
+    };
+    const clearInspectorCursor = () => {
+      if (inspectorCursorOverride === null) return;
+      if (canvas.dataset.cursor === inspectorCursorOverride) {
+        setElementCursor(canvas, hostCursorBeforeOverride);
+      }
+      inspectorCursorOverride = null;
+      hostCursorBeforeOverride = null;
+    };
+    if (!canvas.dataset.cursor) {
+      setElementCursor(canvas, 'crosshair');
+    }
 
     const toNormAndPix = (
       ev: MouseEvent,
       clampToBounds = false,
-    ): { nx: number; ny: number; px: number; py: number } | null => {
+    ): { nx: number; ny: number; px: number; py: number; hitTolPx: number } | null => {
       const map = this.opts.getActiveMap();
       if (!map) return null;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
       const mx = ev.clientX - rect.left;
       const my = ev.clientY - rect.top;
-      const m = getMapRect(rect.width, rect.height);
-      if (!clampToBounds && (mx < m.x || mx > m.x + m.w || my < m.y || my > m.y + m.h)) return null;
-      const nx = Math.max(0, Math.min(1, (mx - m.x) / m.w));
-      const ny = Math.max(0, Math.min(1, (my - m.y) / m.h));
+      const clip = getMapRect(rect.width, rect.height);
+      if (!clampToBounds && (mx < clip.x || mx > clip.x + clip.w || my < clip.y || my > clip.y + clip.h)) return null;
+      const view = getViewMapRect ? getViewMapRect(rect.width, rect.height) : clip;
+      const nx = Math.max(0, Math.min(1, (mx - view.x) / Math.max(1e-9, view.w)));
+      const ny = Math.max(0, Math.min(1, (my - view.y) / Math.max(1e-9, view.h)));
       const px = nx * map.width;
       const py = map.yUp ? (1 - ny) * map.height : ny * map.height;
-      return { nx, ny, px, py };
+      const hitTolPx = Math.max(2.0, (8 / Math.max(1e-6, view.w)) * map.width);
+      return { nx, ny, px, py, hitTolPx };
+    };
+
+    const applyEditDragPosition = (
+      drag: NonNullable<typeof editDrag>,
+      px: number,
+      py: number,
+      map: Map2DDescriptor,
+    ): Region2D => {
+      const bounds = { width: map.width, height: map.height };
+      const next =
+        drag.mode === 'move'
+          ? translateRegion(drag.originRegion, px - drag.startPix[0], py - drag.startPix[1], bounds)
+          : resizeRegion(drag.originRegion, drag.mode, px, py, bounds);
+      this.regions[drag.index] = next;
+      return next;
     };
 
     const onPointerDown = (ev: PointerEvent) => {
@@ -1010,6 +1408,25 @@ export class Observatory2DInspector {
       if (!pt) return;
 
       if (this.tool === 'cursor') {
+        const hit = hitTestApertureRegions(this.regions, pt.px, pt.py, pt.hitTolPx, this.activeRegionIdx);
+        if (hit && this.regions[hit.index]) {
+          ev.preventDefault();
+          this.activeRegionIdx = hit.index;
+          editDrag = {
+            index: hit.index,
+            mode: hit.mode,
+            startPix: [pt.px, pt.py],
+            originRegion: cloneRegion(this.regions[hit.index]),
+            moved: false,
+          };
+          this.interactingWithRegion = true;
+          canvas.setPointerCapture?.(ev.pointerId);
+          applyInspectorCursor(hit.mode === 'move' ? 'grabbing' : 'ew-resize');
+          const map = this.opts.getActiveMap();
+          this.lastPhotometry = this.computeActivePhotometry(map, this.regions[hit.index]);
+          this.opts.onRedraw();
+          return;
+        }
         onCursorClick?.({ nx: pt.nx, ny: pt.ny });
         return;
       }
@@ -1031,6 +1448,7 @@ export class Observatory2DInspector {
       }
 
       dragging = true;
+      this.interactingWithRegion = true;
       startPix = [pt.px, pt.py];
       canvas.setPointerCapture?.(ev.pointerId);
       this.draftRegion = this.buildDragRegion(startPix, [pt.px, pt.py]);
@@ -1042,16 +1460,35 @@ export class Observatory2DInspector {
       const ev = pendingMoveEv;
       pendingMoveEv = null;
       if (!ev) return;
-      const pt = toNormAndPix(ev, dragging);
+      const pt = toNormAndPix(ev, dragging || editDrag !== null);
       if (pt) {
         this.setHoverNorm({ nx: pt.nx, ny: pt.ny });
       }
-      if (dragging && startPix && pt) {
+      if (editDrag && pt) {
+        const map = this.opts.getActiveMap();
+        if (map) {
+          const updated = applyEditDragPosition(editDrag, pt.px, pt.py, map);
+          editDrag.moved = true;
+          this.lastPhotometry = this.computeActivePhotometry(map, updated);
+          this.opts.onRedraw();
+        }
+      } else if (dragging && startPix && pt) {
         this.draftRegion = this.buildDragRegion(startPix, [pt.px, pt.py]);
         this.opts.onRedraw();
       } else if (this.tool === 'polygon' && this.polyDraftVerts.length > 0 && pt) {
         this.draftRegion = { kind: 'polygon', vertices: [...this.polyDraftVerts, [pt.px, pt.py]] };
         this.opts.onRedraw();
+      } else if (this.tool === 'cursor' && pt && this.regions.length > 0) {
+        const hoverHit = hitTestApertureRegions(this.regions, pt.px, pt.py, pt.hitTolPx, this.activeRegionIdx);
+        if (hoverHit) {
+          applyInspectorCursor(hoverHit.mode === 'move' ? 'grab' : 'ew-resize');
+        } else {
+          clearInspectorCursor();
+        }
+      } else if (this.tool !== 'cursor' && pt) {
+        applyInspectorCursor('crosshair');
+      } else {
+        clearInspectorCursor();
       }
     });
 
@@ -1060,11 +1497,64 @@ export class Observatory2DInspector {
       moveScheduler.schedule();
     };
 
+    const cancelEditSession = () => {
+      moveScheduler.cancel();
+      pendingMoveEv = null;
+      editDrag = null;
+      dragging = false;
+      startPix = null;
+      this.interactingWithRegion = false;
+      clearInspectorCursor();
+    };
+    this.cancelActivePointerEdit = cancelEditSession;
+
     const finishDrag = (ev: PointerEvent) => {
       moveScheduler.cancel();
       pendingMoveEv = null;
+      if (editDrag) {
+        const drag = editDrag;
+        editDrag = null;
+        this.interactingWithRegion = false;
+        clearInspectorCursor();
+        const map = this.opts.getActiveMap();
+        const pt = toNormAndPix(ev, true);
+        if (ev.type === 'pointerup' && pt && map) {
+          const pointerDelta = Math.hypot(pt.px - drag.startPix[0], pt.py - drag.startPix[1]);
+          if (drag.moved || pointerDelta >= 0.5) {
+            applyEditDragPosition(drag, pt.px, pt.py, map);
+          }
+        } else if (ev.type === 'pointercancel') {
+          this.regions[drag.index] = drag.originRegion;
+        }
+        const active = this.regions[drag.index] ?? null;
+        if (ev.type === 'pointerup') {
+          const committed = this.ensureHistory().commit(this.regions, this.activeRegionIdx);
+          if (committed) {
+            uisfx.play('select');
+          }
+        }
+        this.lastPhotometry = this.computeActivePhotometry(map, active);
+        if (active && active.kind === 'ellipse') {
+          this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
+        } else {
+          this.clearRegionStats();
+        }
+        this.syncRegionHistoryUi();
+        this.renderStatsPanel();
+        this.opts.onRedraw();
+        if (active && active.kind !== 'ellipse') {
+          void this.fetchRegionStats(active);
+        }
+        if (active && active.kind === 'slit' && this.opts.enablePvSlit) {
+          void this.fetchPvSlice(active);
+        } else if (this.hasActiveOrPendingPv()) {
+          this.clearPvState({ hidePanel: true });
+        }
+        return;
+      }
       if (!dragging || !startPix) return;
       dragging = false;
+      this.interactingWithRegion = false;
       const pt = toNormAndPix(ev, true);
       const endPix: [number, number] = pt ? [pt.px, pt.py] : startPix;
       const dist = Math.hypot(endPix[0] - startPix[0], endPix[1] - startPix[1]);
@@ -1083,7 +1573,7 @@ export class Observatory2DInspector {
     const onPointerLeave = () => {
       moveScheduler.cancel();
       pendingMoveEv = null;
-      if (!dragging) {
+      if (!dragging && !editDrag) {
         this.hoverPix = null;
         this.redrawProfiler();
       }
@@ -1104,8 +1594,13 @@ export class Observatory2DInspector {
     canvas.addEventListener('dblclick', onDblClick);
 
     return () => {
-      moveScheduler.cancel();
-      pendingMoveEv = null;
+      cancelEditSession();
+      if (this.cancelActivePointerEdit === cancelEditSession) {
+        this.cancelActivePointerEdit = null;
+      }
+      if (this.attachedCanvasEl === canvas) {
+        this.attachedCanvasEl = null;
+      }
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', finishDrag);
@@ -1120,13 +1615,15 @@ export class Observatory2DInspector {
     ctx: CanvasRenderingContext2D,
     mapRect: MapRect,
     map: Map2DDescriptor,
+    clipRect?: MapRect,
   ): void {
     const { x, y, w, h } = mapRect;
+    const clip = clipRect ?? mapRect;
     const isLight = store.get().theme === 'light';
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(x, y, w, h);
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
     ctx.clip();
 
     const isBlinking = this.blinkCtrl?.isActive() ?? false;
@@ -1149,10 +1646,10 @@ export class Observatory2DInspector {
       ctx.setLineDash([4, 3]);
       ctx.lineWidth = 1.25;
       ctx.beginPath();
-      ctx.moveTo(x, fy);
-      ctx.lineTo(x + w, fy);
-      ctx.moveTo(fx, y);
-      ctx.lineTo(fx, y + h);
+      ctx.moveTo(clip.x, fy);
+      ctx.lineTo(clip.x + clip.w, fy);
+      ctx.moveTo(fx, clip.y);
+      ctx.lineTo(fx, clip.y + clip.h);
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#f5b841';
@@ -1181,7 +1678,7 @@ export class Observatory2DInspector {
       if (isActive && (reg.kind === 'circle' || reg.kind === 'annulus')) {
         const phot = this.lastPhotometry ?? this.computeActivePhotometry(map, reg);
         if (phot) {
-          this.drawAperturePhotometryOverlay(ctx, mapRect, reg, phot, toCanvas, scaleX, scaleY, isLight);
+          this.drawAperturePhotometryOverlay(ctx, clip, reg, phot, toCanvas, scaleX, scaleY, isLight);
         }
       }
     });
@@ -1197,8 +1694,8 @@ export class Observatory2DInspector {
       const tw = ctx.measureText(badgeLabel).width;
       const bw = tw + 12;
       const bh = 16;
-      const bx = x + w - bw - 8;
-      const by = y + (this.showWcsGrid ? 20 : 8);
+      const bx = clip.x + clip.w - bw - 8;
+      const by = clip.y + (this.showWcsGrid ? 20 : 8);
       ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
       ctx.beginPath();
       ctx.roundRect(bx, by, bw, bh, 4);
@@ -1244,7 +1741,7 @@ export class Observatory2DInspector {
     }
 
     const snrStr = Number.isFinite(phot.snr) ? `${phot.snr.toFixed(1)}σ` : '∞';
-    const label = `Net ${fmtCompact(phot.netFlux, 2)} | Sky ${fmtCompact(phot.skyMedian, 2)} | SNR ${snrStr}`;
+    const label = joinInlineParts([`Net ${fmtCompact(phot.netFlux, 2)}`, `Sky ${fmtCompact(phot.skyMedian, 2)}`, `SNR ${snrStr}`]);
     ctx.font = `600 8.5px ${UI_MONO}`;
     const tw = ctx.measureText(label).width;
     const padX = 5;
@@ -1359,34 +1856,41 @@ export class Observatory2DInspector {
       lastDecY = b.y;
     }
 
-    // Crisp N / E astronomical compass in top-right corner
-    const compX = x + w - 16;
-    const compY = y + 30;
+    // Crisp N / E astronomical compass derived from full WCS Jacobian in top-right corner
     const arm = 12;
+    const compX = x + w - arm - 14;
+    const compY = y + arm + 16;
+    const compass = computeWcsCompassVectors(
+      wcs,
+      (map.width - 1) * 0.5,
+      (map.height - 1) * 0.5,
+      map.yUp,
+    );
+    const [nxU, nyU] = compass.north;
+    const [exU, eyU] = compass.east;
+
     ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.86)';
     ctx.beginPath();
-    ctx.roundRect(compX - arm - 10, compY - arm - 10, arm + 18, arm + 18, 4);
+    ctx.roundRect(compX - arm - 10, compY - arm - 10, 2 * arm + 20, 2 * arm + 20, 4);
     ctx.fill();
 
     ctx.strokeStyle = isLight ? '#171717' : '#ececec';
     ctx.lineWidth = 1.3;
     ctx.beginPath();
-    // North (up)
+    // North vector from WCS Jacobian
     ctx.moveTo(compX, compY);
-    ctx.lineTo(compX, compY - arm);
-    // East (left, IAU standard)
+    ctx.lineTo(compX + nxU * arm, compY + nyU * arm);
+    // East vector from WCS Jacobian
     ctx.moveTo(compX, compY);
-    ctx.lineTo(compX - arm, compY);
+    ctx.lineTo(compX + exU * arm, compY + eyU * arm);
     ctx.stroke();
 
     ctx.fillStyle = isLight ? '#855505' : '#f2cf80';
     ctx.font = `700 8.5px ${UI_MONO}`;
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('N', compX, compY - arm - 1);
-    ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText('E', compX - arm - 2, compY);
+    ctx.fillText('N', compX + nxU * (arm + 5.5), compY + nyU * (arm + 5.5));
+    ctx.fillText('E', compX + exU * (arm + 5.5), compY + eyU * (arm + 5.5));
 
     // Dual physical + angular Planck18 scalebar in bottom-right corner (never collides with bottom-left kpc scalebar)
     const fovKpc = 2 * halfKpc;
@@ -1397,7 +1901,7 @@ export class Observatory2DInspector {
     const maxWcsBoxW = Math.max(64, Math.floor(w * 0.42));
     const barPx = Math.max(24, Math.min(maxWcsBoxW - 12, (niceStep / fovKpc) * w));
     const barArcsec = niceStep / Math.max(1e-6, kpcPerArcsec);
-    const label = `${niceStep >= 1 ? niceStep.toFixed(0) : niceStep.toFixed(1)} kpc | ${formatAngularSpan(barArcsec)}`;
+    const label = joinInlineParts([`${niceStep >= 1 ? niceStep.toFixed(0) : niceStep.toFixed(1)} kpc`, formatAngularSpan(barArcsec)]);
     const zTag = map.redshift > 1e-4 ? `z=${map.redshift.toFixed(2)}` : `D=${(map.distanceMpc ?? 20).toFixed(0)}Mpc`;
 
     ctx.font = `600 8.5px ${UI_MONO}`;
@@ -1733,64 +2237,75 @@ export class Observatory2DInspector {
     bar.className = 'obs2d-toolbar';
     bar.dataset.obs2dToolbar = s;
     bar.innerHTML = `
-      <div class="obs2d-group">
+      <div class="obs2d-group" data-obs2d-main>
         <div class="obs2d-seg" role="group" aria-label="2D region drawing tool">
-          <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" aria-pressed="true">Cursor</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="circle" aria-pressed="false">Circle</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="annulus" aria-pressed="false">Annulus</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="box" aria-pressed="false">Box</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="polygon" aria-pressed="false">Polygon</button>
-          <button type="button" class="obs2d-btn" data-obs2d-tool="slit" aria-pressed="false">${slitLabel}</button>
+          <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" data-cursor="pointer" data-tip-title="Cursor" data-tip="Inspect pixels and pick regions without drawing." aria-pressed="true">Cursor</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="circle" data-cursor="pointer" data-tip-title="Circle Region" data-tip="Drag to draw a circular aperture." aria-pressed="false">Circle</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="annulus" data-cursor="pointer" data-tip-title="Annulus Region" data-tip="Drag to draw an annular aperture." aria-pressed="false">Annulus</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="box" data-cursor="pointer" data-tip-title="Box Region" data-tip="Drag to draw a rectangular aperture." aria-pressed="false">Box</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="polygon" data-cursor="pointer" data-tip-title="Polygon Region" data-tip="Click to add vertices, double-click to close the aperture." aria-pressed="false">Polygon</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="slit" data-cursor="pointer" data-tip-title="${slitLabel}" data-tip="Drag a slit for a position-velocity cut." aria-pressed="false">${slitLabel}</button>
         </div>
 
-        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" data-tip-title="WCS Grid" data-tip="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass.">WCS Grid</button>
-        <select class="obs2d-select" data-obs2d-wcs-proj aria-label="WCS sky projection" style="display:none">
-          <option value="TAN">TAN</option>
-          <option value="SIN">SIN</option>
-          <option value="CAR">CAR</option>
-        </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-contours aria-pressed="false" data-tip-title="Iso-Contours" data-tip="Toggle Marching-Squares iso-contour overlay.">Contours</button>
-        <select class="obs2d-select" data-obs2d-contour-mode aria-label="Iso-contour level preset" style="display:none">
-          <option value="sigma">3/5/10σ</option>
-          <option value="linear">Linear</option>
-          <option value="log">Log</option>
-        </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-blink aria-pressed="false" data-tooltip="Toggle DS9 frame blink between current and reference frames">Blink</button>
-        <select class="obs2d-select" data-obs2d-blink-rate aria-label="DS9 frame blink cadence" data-tooltip="DS9 frame blink interval" style="display:none">
-          <option value="500">500 ms</option>
-          <option value="800" selected>800 ms</option>
-          <option value="1500">1.5 s</option>
-          <option value="2500">2.5 s</option>
-        </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
-        ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
-        <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-tip-title="Clear Regions" data-tip="Clear all drawn 2D regions.">Clear</button>
-      </div>
-
-      <div class="obs2d-group">
-        <select class="obs2d-select" data-obs2d-stretch aria-label="2D intensity stretch transfer curve">
+        <button type="button" class="obs2d-chip-btn" data-obs2d-undo data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Undo Aperture" data-tip="Undo the last aperture or region edit." data-tip-shortcut="Mod+Z">Undo</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-redo data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Redo Aperture" data-tip="Redo the last undone aperture or region edit." data-tip-shortcut="Mod+Shift+Z">Redo</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-cursor="not-allowed" disabled aria-disabled="true" data-tip-title="Clear Regions" data-tip="Clear all drawn 2D apertures and regions."><span data-obs2d-clear-label>Clear</span><span class="obs2d-clear-count" data-obs2d-clear-count aria-hidden="true"></span></button>
+        <select class="obs2d-select" data-obs2d-stretch data-cursor="pointer" aria-label="2D intensity stretch transfer curve">
           <option value="linear">Linear</option>
           <option value="log">Log</option>
           <option value="sqrt">Sqrt</option>
           <option value="asinh">Asinh</option>
+          <option value="symlog">Symlog</option>
           <option value="zscale">ZScale</option>
           <option value="hist_eq">Hist-Eq</option>
         </select>
-
-        <label class="obs2d-slider-wrap" data-tip-title="DS9 Contrast" data-tip="Transfer slope (double-click to reset).">
-          <span>Contrast</span>
-          <input type="range" class="obs2d-slider" data-obs2d-contrast min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
-          <span class="mono" data-obs2d-contrast-val>1.00</span>
-        </label>
-
-        <label class="obs2d-slider-wrap" data-tip-title="DS9 Bias" data-tip="Midpoint shift (double-click to reset).">
-          <span>Bias</span>
-          <input type="range" class="obs2d-slider" data-obs2d-bias min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
-          <span class="mono" data-obs2d-bias-val>0.50</span>
-        </label>
-
-        <button type="button" class="obs2d-chip-btn active" data-obs2d-toggle-drawer aria-pressed="true" data-tip-title="Cursor Profiler" data-tip="Show or hide CARTA X/Y cursor profiler and region stats drawer.">Profiler</button>
+        <div class="obs2d-more" data-obs2d-more>
+          <button type="button" class="obs2d-chip-btn" data-obs2d-more-trigger data-cursor="pointer" aria-haspopup="true" aria-expanded="false" data-tooltip="Overlays, blink, DS9 regions, export, stretch and profiler">More</button>
+          <div class="obs2d-more-menu" data-obs2d-more-menu role="group" aria-label="More 2D map tools" hidden>
+            <div class="obs2d-more-row">
+            <button type="button" class="obs2d-chip-btn" data-obs2d-wcs data-cursor="pointer" aria-pressed="false" data-tip-title="WCS Grid" data-tip="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass.">WCS Grid</button>
+            <select class="obs2d-select" data-obs2d-wcs-proj data-cursor="pointer" aria-label="WCS sky projection" style="display:none">
+              <option value="TAN">TAN</option>
+              <option value="SIN">SIN</option>
+              <option value="CAR">CAR</option>
+            </select>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-contours data-cursor="pointer" aria-pressed="false" data-tip-title="Iso-Contours" data-tip="Toggle Marching-Squares iso-contour overlay.">Contours</button>
+            <select class="obs2d-select" data-obs2d-contour-mode data-cursor="pointer" aria-label="Iso-contour level preset" style="display:none">
+              <option value="sigma">3/5/10σ</option>
+              <option value="linear">Linear</option>
+              <option value="log">Log</option>
+            </select>
+            </div>
+            <div class="obs2d-more-row">
+            <button type="button" class="obs2d-chip-btn" data-obs2d-freeze data-cursor="pointer" aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-blink data-cursor="pointer" aria-pressed="false" data-tooltip="Toggle DS9 frame blink between current and reference frames">Blink</button>
+            <select class="obs2d-select" data-obs2d-blink-rate data-cursor="pointer" aria-label="DS9 frame blink cadence" data-tooltip="DS9 frame blink interval" style="display:none">
+              <option value="500">500 ms</option>
+              <option value="800" selected>800 ms</option>
+              <option value="1500">1.5 s</option>
+              <option value="2500">2.5 s</option>
+            </select>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-blink-match data-cursor="pointer" aria-pressed="true" aria-label="Match scale limits across blink frames" data-tooltip="DS9 frame match: show every blink frame with frame A scale limits" style="display:none">Match</button>
+            </div>
+            <div class="obs2d-more-row">
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-cursor="pointer" data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
+            ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-cursor="pointer" data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
+            <button type="button" class="obs2d-chip-btn" data-obs2d-toggle-drawer data-cursor="pointer" aria-pressed="false" data-tip-title="Cursor Profiler" data-tip="Show or hide CARTA X/Y cursor profiler and region stats drawer.">Profiler</button>
+            </div>
+            <div class="obs2d-more-row">
+            <label class="obs2d-slider-wrap" data-tip-title="DS9 Contrast" data-tip="Transfer slope (double-click to reset).">
+              <span>Contrast</span>
+              <input type="range" class="obs2d-slider" data-obs2d-contrast data-cursor="pointer" min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
+              <span class="mono" data-obs2d-contrast-val>1.00</span>
+            </label>
+            <label class="obs2d-slider-wrap" data-tip-title="DS9 Bias" data-tip="Midpoint shift (double-click to reset).">
+              <span>Bias</span>
+              <input type="range" class="obs2d-slider" data-obs2d-bias data-cursor="pointer" min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
+              <span class="mono" data-obs2d-bias-val>0.50</span>
+            </label>
+            </div>
+          </div>
+        </div>
       </div>
     `;
 
@@ -1809,27 +2324,34 @@ export class Observatory2DInspector {
     this.freezeBtnEl = bar.querySelector('[data-obs2d-freeze]')!;
     this.blinkBtnEl = bar.querySelector('[data-obs2d-blink]')!;
     this.blinkRateSelectEl = bar.querySelector('[data-obs2d-blink-rate]')!;
+    this.blinkMatchBtnEl = bar.querySelector('[data-obs2d-blink-match]')!;
+    this.undoBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-undo]') ?? undefined;
+    this.redoBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-redo]') ?? undefined;
+    this.clearBtnEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-clear]') ?? undefined;
+    this.clearCountEl = bar.querySelector<HTMLElement>('[data-obs2d-clear-count]') ?? undefined;
+    this.moreMenuEl = bar.querySelector<HTMLElement>('[data-obs2d-more-menu]')!;
+    this.moreTriggerEl = bar.querySelector<HTMLButtonElement>('[data-obs2d-more-trigger]')!;
     return bar;
   }
 
   private buildDrawer(): HTMLElement {
     const s = this.opts.scopeId;
     const drawer = document.createElement('div');
-    drawer.className = 'obs2d-drawer';
+    drawer.className = 'obs2d-drawer collapsed';
     drawer.dataset.obs2dDrawer = s;
     drawer.innerHTML = `
       <div class="obs2d-card">
         <div class="obs2d-card-head">
           <span class="obs2d-card-title">CARTA X/Y Cursor Profiler</span>
-          <span class="obs2d-card-meta" data-obs2d-prof-meta>Hover map | Press F to freeze</span>
+          <span class="obs2d-card-meta cgs-parts" data-obs2d-prof-meta><span>Hover map</span><span>Press F to freeze</span></span>
         </div>
         <div class="obs2d-profiler-body">
-          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark aria-label="Horizontal X cross-section intensity profile"></canvas>
-          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark aria-label="Vertical Y cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark data-cursor="crosshair" aria-label="Horizontal X cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark data-cursor="crosshair" aria-label="Vertical Y cross-section intensity profile"></canvas>
         </div>
       </div>
 
-      <div class="obs2d-card">
+      <div class="obs2d-card" data-obs2d-stats-card hidden>
         <div class="obs2d-card-head">
           <span class="obs2d-card-title">Region Stats &amp; 64-Bin Histogram</span>
           <span class="obs2d-card-meta" data-obs2d-stats-meta>Select Circle / Box / Annulus / Poly</span>
@@ -1843,7 +2365,7 @@ export class Observatory2DInspector {
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">MAD RMS</span><span class="obs2d-kpi-val">--</span></div>
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Peak / SNR</span><span class="obs2d-kpi-val">--</span></div>
           </div>
-          <canvas class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist aria-label="Region 64-bin intensity histogram"></canvas>
+          <canvas role="img" class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist data-cursor="crosshair" aria-label="Region 64-bin intensity histogram"></canvas>
         </div>
       </div>
     `;
@@ -1866,19 +2388,19 @@ export class Observatory2DInspector {
         <span class="obs2d-card-title">Position-Velocity (PV) Diagram</span>
         <div style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
           <span class="obs2d-card-meta" data-obs2d-pv-meta>Draw PV Slit across rotating disk</span>
-          <button type="button" class="obs2d-btn" data-obs2d-pv-close data-tip-title="Close PV Diagram" data-tip="Hide the position-velocity diagram panel.">Close</button>
+          <button type="button" class="obs2d-btn" data-obs2d-pv-close data-cursor="pointer" data-tip-title="Close PV Diagram" data-tip="Hide the position-velocity diagram panel.">Close</button>
         </div>
       </div>
-      <div class="obs2d-pv-canvas-wrap">
-        <canvas class="obs2d-pv-canvas" data-obs2d-pv-canvas aria-label="Position-Velocity slit diagram"></canvas>
+      <div class="obs2d-pv-canvas-wrap" style="position:relative;">
+        <canvas role="img" class="obs2d-pv-canvas" data-obs2d-pv-canvas data-cursor="crosshair" aria-label="Position-Velocity slit diagram"></canvas>
+        <div class="obs2d-pv-skeleton" data-obs2d-pv-skeleton hidden style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;padding:8px;background:var(--canvas-bg,var(--bg-chrome));z-index:2;"></div>
       </div>
     `;
     this.pvCanvas = panel.querySelector('[data-obs2d-pv-canvas]')!;
     this.pvMetaEl = panel.querySelector('[data-obs2d-pv-meta]')!;
+    this.pvSkeletonEl = panel.querySelector<HTMLElement>('[data-obs2d-pv-skeleton]') ?? undefined;
     panel.querySelector('[data-obs2d-pv-close]')?.addEventListener('click', () => {
-      this.lastPv = null;
-      panel.classList.remove('visible');
-      this.opts.onPvChange?.(null);
+      this.clearPvState({ hidePanel: true });
     });
     return panel;
   }
@@ -1891,12 +2413,12 @@ export class Observatory2DInspector {
       <div class="obs2d-ds9-dialog" role="dialog" aria-modal="true" aria-label="DS9 Region File Import and Export">
         <div class="obs2d-card-head" style="padding:8px 12px;">
           <span class="obs2d-card-title" style="font-size:12px;">DS9 v4.1 Region File (.reg) Import / Export</span>
-          <button type="button" class="obs2d-btn" data-obs2d-ds9-close>Close</button>
+          <button type="button" class="obs2d-btn" data-obs2d-ds9-close data-cursor="pointer">Close</button>
         </div>
         <textarea class="obs2d-ds9-textarea" data-obs2d-ds9-text spellcheck="false" aria-label="DS9 region file text"></textarea>
         <div class="obs2d-ds9-footer">
           <div class="obs2d-group">
-            <select class="obs2d-select" data-obs2d-ds9-frame aria-label="DS9 coordinate frame">
+            <select class="obs2d-select" data-obs2d-ds9-frame data-cursor="pointer" aria-label="DS9 coordinate frame">
               <option value="image">image</option>
               <option value="physical">physical</option>
               <option value="fk5">fk5</option>
@@ -1906,10 +2428,10 @@ export class Observatory2DInspector {
           </div>
           <div class="obs2d-group">
             <input type="file" accept=".reg,.txt,text/plain" data-obs2d-ds9-file style="display:none" aria-label="Load DS9 region file from disk" />
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-upload data-tooltip="Load a DS9 .reg file from disk">Load .reg</button>
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy data-tooltip="Copy DS9 .reg text to clipboard">Copy</button>
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download data-tooltip="Download DS9 v4.1 .reg file">Download .reg</button>
-            <button type="button" class="obs2d-chip-btn active" data-obs2d-ds9-import data-tooltip="Parse and apply DS9 .reg regions onto the 2D map">Import .reg</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-upload data-cursor="pointer" data-tooltip="Load a DS9 .reg file from disk">Load .reg</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy data-cursor="pointer" data-tooltip="Copy DS9 .reg text to clipboard">Copy</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download data-cursor="pointer" data-tooltip="Download DS9 v4.1 .reg file">Download .reg</button>
+            <button type="button" class="obs2d-chip-btn active" data-obs2d-ds9-import data-cursor="pointer" data-tooltip="Parse and apply DS9 .reg regions onto the 2D map">Import .reg</button>
           </div>
         </div>
       </div>
@@ -2028,6 +2550,11 @@ export class Observatory2DInspector {
       this.toggleBlink();
     });
 
+    this.blinkMatchBtnEl.addEventListener('click', () => {
+      this.setFrameScaleMatched(!this.matchFrameScale);
+      uisfx.play(this.matchFrameScale ? 'toggle-on' : 'toggle-off');
+    });
+
     this.blinkRateSelectEl.addEventListener('change', () => {
       const nextMs = Number(this.blinkRateSelectEl.value);
       if (Number.isFinite(nextMs)) {
@@ -2047,7 +2574,16 @@ export class Observatory2DInspector {
       void this.exportActiveMapFits(exportFitsBtn);
     });
 
+    this.undoBtnEl?.addEventListener('click', () => {
+      this.undoRegion();
+    });
+
+    this.redoBtnEl?.addEventListener('click', () => {
+      this.redoRegion();
+    });
+
     this.toolbarEl.querySelector('[data-obs2d-clear]')?.addEventListener('click', () => {
+      if (this.regions.length === 0) return;
       uisfx.play('click');
       this.clearRegions();
     });
@@ -2087,16 +2623,82 @@ export class Observatory2DInspector {
 
     const drawerToggle = this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-toggle-drawer]');
     drawerToggle?.addEventListener('click', () => {
-      this.drawerCollapsed = !this.drawerCollapsed;
-      this.drawerEl.classList.toggle('collapsed', this.drawerCollapsed);
-      drawerToggle.classList.toggle('active', !this.drawerCollapsed);
-      drawerToggle.setAttribute('aria-pressed', String(!this.drawerCollapsed));
+      // An explicit Profiler choice always wins over the data-driven default.
+      this.drawerUserOpen = this.drawerCollapsed;
       uisfx.play('click');
-      this.opts.onRedraw();
-      if (!this.drawerCollapsed) {
-        requestAnimationFrame(() => this.redrawInspectorCanvases());
-      }
+      this.setDrawerCollapsed(!this.drawerUserOpen, true);
     });
+
+    this.moreTriggerEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setMoreMenuOpen(this.moreMenuEl.hidden);
+    });
+    // Escape closes from the trigger or from inside the menu.
+    this.moreTriggerEl.parentElement?.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || this.moreMenuEl.hidden) return;
+      e.stopPropagation();
+      this.setMoreMenuOpen(false);
+      this.moreTriggerEl.focus();
+    });
+  }
+
+  /** Overflow menu for rarely used controls; hosts may append their own rare controls. */
+  get overflowMenuEl(): HTMLElement {
+    return this.moreMenuEl;
+  }
+
+  /** The always-visible toolbar row; hosts may append frequently used controls. */
+  get toolbarMainEl(): HTMLElement {
+    return this.toolbarEl.querySelector<HTMLElement>('[data-obs2d-main]')!;
+  }
+
+  private setMoreMenuOpen(open: boolean): void {
+    if (!this.moreMenuEl || open === !this.moreMenuEl.hidden) return;
+    this.moreMenuEl.hidden = !open;
+    this.moreTriggerEl.setAttribute('aria-expanded', String(open));
+    this.moreTriggerEl.classList.toggle('active', open);
+    if (this.moreOutsideHandler) {
+      document.removeEventListener('pointerdown', this.moreOutsideHandler, true);
+      this.moreOutsideHandler = null;
+    }
+    if (open) {
+      this.moreOutsideHandler = (e: PointerEvent) => {
+        const t = e.target as Node | null;
+        if (t && (this.moreMenuEl.contains(t) || this.moreTriggerEl.contains(t))) return;
+        this.setMoreMenuOpen(false);
+      };
+      document.addEventListener('pointerdown', this.moreOutsideHandler, true);
+    }
+  }
+
+  /** redraw: true for the explicit toggle; data-driven callers already redraw after their change. */
+  private setDrawerCollapsed(collapsed: boolean, redraw = false): void {
+    const statsCard = this.drawerEl?.querySelector<HTMLElement>('[data-obs2d-stats-card]');
+    if (statsCard) statsCard.hidden = this.regions.length === 0;
+    if (collapsed === this.drawerCollapsed) return;
+    this.drawerCollapsed = collapsed;
+    this.drawerEl?.classList.toggle('collapsed', collapsed);
+    const drawerToggle = this.toolbarEl?.querySelector<HTMLButtonElement>('[data-obs2d-toggle-drawer]');
+    drawerToggle?.classList.toggle('active', !collapsed);
+    drawerToggle?.setAttribute('aria-pressed', String(!collapsed));
+    if (redraw) this.opts.onRedraw();
+    if (!collapsed && !this.destroyed) {
+      if (this.drawerRafId !== null) {
+        cancelAnimationFrame(this.drawerRafId);
+        this.drawerRafId = null;
+      }
+      this.drawerRafId = requestAnimationFrame(() => {
+        this.drawerRafId = null;
+        if (this.destroyed) return;
+        this.redrawInspectorCanvases();
+      });
+    }
+  }
+
+  /** Show the drawer once it has data (a drawn region or a frozen cut), unless the user chose. */
+  private syncDrawerAuto(): void {
+    const hasData = this.regions.length > 0 || this.frozen;
+    this.setDrawerCollapsed(this.drawerUserOpen === null ? !hasData : !this.drawerUserOpen);
   }
 
   private syncToolbarButtons(): void {
@@ -2144,7 +2746,12 @@ export class Observatory2DInspector {
   private redrawProfiler(): void {
     if (this.drawerCollapsed) return;
     const map = this.opts.getActiveMap();
-    if (!map) return;
+    if (!map) {
+      // No map for this object/field: never leave the previous map's cuts on screen.
+      this.profMetaEl.textContent = '';
+      for (const c of [this.xSparkCanvas, this.ySparkCanvas]) c.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+      return;
+    }
 
     const target = this.hoverPix ?? this.frozenPix ?? {
       ix: Math.floor(map.width * 0.5),
@@ -2157,11 +2764,8 @@ export class Observatory2DInspector {
     const valStr = curVal !== null && Number.isFinite(curVal) ? fmtCompact(curVal, 2) : 'masked';
     const wcs = this.resolveMapWcs(map);
     const sky = pixelToSky(wcs, target.ix, target.iy);
-    const skyStr = sky
-      ? `RA ${formatRaSexagesimal(sky.raDeg, 2)} Dec ${formatDecSexagesimal(sky.decDeg, 1)} | `
-      : '';
-    const freezeTag = this.frozen ? ' | Frozen' : '';
-    this.profMetaEl.textContent = `${skyStr}(${target.ix}, ${target.iy}) = ${valStr}${freezeTag}`;
+    const skyStr = sky ? `RA ${formatRaSexagesimal(sky.raDeg, 2)} Dec ${formatDecSexagesimal(sky.decDeg, 1)}` : '';
+    setInlineParts(this.profMetaEl, [skyStr, `(${target.ix}, ${target.iy}) = ${valStr}`, this.frozen && 'Frozen']);
 
     this.drawSparkline(this.xSparkCanvas, xProf, this.frozen ? this.frozenXProfile : null, target.ix, 'X Cut');
     this.drawSparkline(this.ySparkCanvas, yProf, this.frozen ? this.frozenYProfile : null, target.iy, 'Y Cut');
@@ -2314,7 +2918,15 @@ export class Observatory2DInspector {
     const controller = new AbortController();
     this.statsAbort = controller;
 
-    this.statsMetaEl.textContent = `Computing ${region.kind} stats...`;
+    this.statsMetaEl.textContent = `Computing ${region.kind} stats…`;
+    if (!this.lastPhotometry && this.statsKpiEl) {
+      this.statsKpiEl.innerHTML = `<div style="grid-column:1 / -1;">${renderSkeletonLines({
+        label: `Computing ${region.kind} region statistics`,
+        widths: [46, 84, 66],
+        includeTitle: true,
+        compact: true,
+      })}</div>`;
+    }
     try {
       const payloadData = new Array<number | null>(map.values.length);
       for (let i = 0; i < map.values.length; i++) {
@@ -2338,12 +2950,13 @@ export class Observatory2DInspector {
       const json = (await res.json()) as { stats: RegionStatsPayload; elapsed_ms: number };
       if (seq !== this.statsReqSeq) return;
       this.lastStats = json.stats;
-      this.statsMetaEl.textContent = `${region.kind.toUpperCase()} | ${json.stats.finite_count} px | ${json.elapsed_ms.toFixed(1)} ms`;
+      setInlineParts(this.statsMetaEl, [region.kind.toUpperCase(), `${json.stats.finite_count} px`, `${json.elapsed_ms.toFixed(1)} ms`]);
       this.renderStatsPanel();
     } catch (err) {
       if (controller.signal.aborted || seq !== this.statsReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statsMetaEl.textContent = `Stats error: ${msg}`;
+      this.renderStatsPanel();
     }
   }
 
@@ -2352,7 +2965,7 @@ export class Observatory2DInspector {
     const phot = this.lastPhotometry;
     if (phot) {
       const snrStr = Number.isFinite(phot.snr) ? `${phot.snr.toFixed(1)}σ` : '∞';
-      this.statsMetaEl.textContent = `PHOTOMETRY | Ap ${phot.aperturePixels} px | Sky ${phot.skyPixels} px`;
+      setInlineParts(this.statsMetaEl, ['PHOTOMETRY', `Ap ${phot.aperturePixels} px`, `Sky ${phot.skyPixels} px`]);
       this.statsKpiEl.innerHTML = `
         <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Net Flux</span><span class="obs2d-kpi-val">${fmtCompact(phot.netFlux, 2)}</span></div>
         <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Raw Sum</span><span class="obs2d-kpi-val">${fmtCompact(phot.rawFlux, 2)}</span></div>
@@ -2446,29 +3059,58 @@ export class Observatory2DInspector {
     ctx.fillText(`${fmtCompact(st.hist_edges[0], 1)}..${fmtCompact(st.hist_edges[1], 1)}`, w - 4, 2);
   }
 
+  private setPvSkeletonVisible(visible: boolean, label = 'Extracting Position-Velocity slit'): void {
+    if (!this.pvSkeletonEl) return;
+    if (visible) {
+      this.pvSkeletonEl.innerHTML = renderSkeletonLines({
+        label,
+        widths: [44, 86, 68],
+        includeTitle: true,
+        compact: true,
+      });
+      this.pvSkeletonEl.hidden = false;
+      this.pvSkeletonEl.style.display = 'flex';
+    } else {
+      this.pvSkeletonEl.hidden = true;
+      this.pvSkeletonEl.style.display = 'none';
+      this.pvSkeletonEl.innerHTML = '';
+    }
+  }
+
   private async fetchPvSlice(slit: Extract<Region2D, { kind: 'slit' }>): Promise<void> {
     const map = this.opts.getActiveMap();
+    if (!map) {
+      this.clearPvState({ hidePanel: true, metaText: 'Draw PV Slit across rotating disk' });
+      return;
+    }
+
+    if (map?.pvSource === 'none') {
+      this.clearPvState({
+        hidePanel: false,
+        metaText:
+          map.pvNoneReason ??
+          'PV diagram unavailable: 2D FITS image has no velocity axis (switch to 3D Sync or IFU Cube)',
+      });
+      this.pvPanelEl?.classList?.add('visible');
+      return;
+    }
+
     const seq = ++this.pvReqSeq;
     this.pvAbort?.abort();
     const controller = new AbortController();
     this.pvAbort = controller;
 
-    if (map?.pvSource === 'none') {
-      this.lastPv = null;
-      this.lastPvCubeName = '';
-      this.lastPvUnit = '';
-      this.pvPanelEl.classList.add('visible');
-      this.pvMetaEl.textContent =
-        'PV diagram unavailable: 2D FITS image has no velocity axis (switch to 3D Sync or IFU Cube)';
-      this.opts.onPvChange?.(null);
-      return;
+    this.pvPanelEl?.classList?.add('visible');
+    if (this.pvMetaEl) {
+      this.pvMetaEl.textContent = 'Extracting Position-Velocity slit…';
+    }
+    if (!this.lastPv) {
+      this.setPvSkeletonVisible(true, 'Extracting Position-Velocity slit');
     }
 
-    this.pvPanelEl.classList.add('visible');
-    this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
-
-    const isSnapshot = map?.pvSource === 'snapshot' && Boolean(map.pvSnapshot);
-    const payload = isSnapshot && map?.pvSnapshot
+    const isHostedCube = map.pvSource === 'hosted-cube' && typeof map.computeHostedPv === 'function';
+    const isSnapshot = map.pvSource === 'snapshot' && Boolean(map.pvSnapshot);
+    const payload = isSnapshot && map.pvSnapshot
       ? {
           slit: {
             x0: slit.x0,
@@ -2486,6 +3128,7 @@ export class Observatory2DInspector {
           demo_scale: map.pvSnapshot.demoScale,
           use_demo_if_unloaded: false,
           redshift: map.redshift ?? 0.05,
+          distance_mpc: map.distanceMpc,
         }
       : {
           slit: {
@@ -2495,39 +3138,87 @@ export class Observatory2DInspector {
             y1: slit.y1,
             width_px: slit.width_px,
           },
-          map_width: map?.width,
-          map_height: map?.height,
+          map_width: map.width,
+          map_height: map.height,
           use_demo_if_unloaded: true,
-          redshift: map?.redshift ?? 0.05,
-          ch_min: map?.chMin,
-          ch_max: map?.chMax,
+          redshift: map.redshift ?? 0.05,
+          distance_mpc: map.distanceMpc,
+          ch_min: map.chMin,
+          ch_max: map.chMax,
         };
 
     try {
-      const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as {
+      let json: {
         cube_name: string;
         flux_unit: string;
         pv: PvSlicePayload;
         elapsed_ms: number;
       };
-      if (seq !== this.pvReqSeq) return;
+      if (isHostedCube && map.computeHostedPv) {
+        json = await map.computeHostedPv(
+          {
+            x0: slit.x0,
+            y0: slit.y0,
+            x1: slit.x1,
+            y1: slit.y1,
+            width_px: slit.width_px,
+          },
+          controller.signal,
+        );
+      } else {
+        const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        json = (await res.json()) as {
+          cube_name: string;
+          flux_unit: string;
+          pv: PvSlicePayload;
+          elapsed_ms: number;
+        };
+      }
+      if (this.destroyed || seq !== this.pvReqSeq) return;
+      // A snapshot-mode cut must come from the object's own snapshot, never the server's built-in demo.
+      if (isSnapshot && json.cube_name.startsWith('demo-')) throw new Error('PV needs a loaded snapshot or IFU cube');
       this.lastPv = json.pv;
       this.lastPvCubeName = json.cube_name;
       this.lastPvUnit = json.flux_unit;
-      this.pvMetaEl.textContent = `L = ${json.pv.slit_length_kpc.toFixed(1)} kpc | PA ${json.pv.slit_pa_deg.toFixed(0)}° | w = ${json.pv.width_px.toFixed(0)} px | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.setPvSkeletonVisible(false);
+      const wStr = Number.isInteger(json.pv.width_px) ? json.pv.width_px.toFixed(0) : json.pv.width_px.toFixed(2);
+      if (this.pvMetaEl) {
+        setInlineParts(this.pvMetaEl, [`L = ${json.pv.slit_length_kpc.toFixed(1)} kpc`, `PA ${json.pv.slit_pa_deg.toFixed(0)}°`, `w = ${wStr} px`, `${json.elapsed_ms.toFixed(1)} ms`]);
+      }
       this.opts.onPvChange?.(json.pv, json.cube_name, json.flux_unit);
-      requestAnimationFrame(() => this.drawPvDiagram());
+      if (this.pvRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.pvRafId);
+        this.pvRafId = null;
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        this.pvRafId = requestAnimationFrame(() => {
+          this.pvRafId = null;
+          if (this.destroyed || seq !== this.pvReqSeq) return;
+          this.drawPvDiagram();
+        });
+      }
     } catch (err) {
       if (controller.signal.aborted || seq !== this.pvReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.pvMetaEl.textContent = `PV error: ${msg}`;
+      this.lastPv = null;
+      this.lastPvCubeName = '';
+      this.lastPvUnit = '';
+      this.setPvSkeletonVisible(false);
+      if (this.pvRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.pvRafId);
+      }
+      this.pvRafId = null;
+      this.clearPvCanvas();
+      if (this.pvMetaEl) {
+        this.pvMetaEl.textContent = `PV error: ${msg}`;
+      }
+      this.opts.onPvChange?.(null);
     }
   }
 
@@ -2564,24 +3255,74 @@ export class Observatory2DInspector {
     const plotW = Math.max(30, W - padL - padR);
     const plotH = Math.max(30, H - padT - padB);
 
-    // Rasterize PV 2D array to reusable cached offscreen canvas + ImageData with 256-entry RGB LUT
     if (!isValidImageDataDimensions(pv.n_pos, pv.n_vel)) return;
-    const pvCacheKey = `${pv.n_pos}x${pv.n_vel}|${pv.vmin}|${pv.vmax}|${this.stretch}|${this.contrast}|${this.bias}|${cmapName}`;
+    const nPos = pv.n_pos;
+    const nVel = pv.n_vel;
+
+    // Sort finite velocity channels ascending and determine whether velocity spacing is uniform
+    const velAxis = pv.velocity_kms;
+    const finiteOrder: number[] = [];
+    for (let iv = 0; iv < nVel; iv++) {
+      if (Number.isFinite(velAxis[iv])) {
+        finiteOrder.push(iv);
+      }
+    }
+    if (finiteOrder.length === 0) return;
+    finiteOrder.sort((a, b) => velAxis[a] - velAxis[b]);
+    const vMin = velAxis[finiteOrder[0]];
+    const vMax = velAxis[finiteOrder[finiteOrder.length - 1]];
+    const vSpan = Math.max(vMax - vMin, 1e-6);
+
+    let isUniform = finiteOrder.length === nVel;
+    if (isUniform && nVel > 2) {
+      const avgStep = (vMax - vMin) / (nVel - 1);
+      const tol = Math.max(1e-6, Math.abs(avgStep) * 1e-3);
+      for (let k = 1; k < nVel; k++) {
+        const dv = velAxis[finiteOrder[k]] - velAxis[finiteOrder[k - 1]];
+        if (Math.abs(dv - avgStep) > tol) {
+          isUniform = false;
+          break;
+        }
+      }
+    }
+
+    const desiredNonUniformH = Math.max(nVel, Math.min(512, Math.max(nVel * 4, Math.round(plotH))));
+    const rasterH =
+      nVel === 1
+        ? 1
+        : isUniform
+          ? nVel
+          : typeof document === 'undefined' &&
+              this.pvRasterBuf &&
+              this.pvRasterBuf.width === nPos &&
+              this.pvRasterBuf.height === nVel
+            ? nVel
+            : desiredNonUniformH;
+
+    // Rasterize PV 2D array in physical velocity space onto uniform ascending rows
+    if (!isValidImageDataDimensions(nPos, rasterH)) return;
+    const pvCacheKey = `${nPos}x${rasterH}|${pv.vmin}|${pv.vmax}|${vMin}|${vMax}|${this.stretch}|${this.contrast}|${this.bias}|${cmapName}`;
     const pvCacheHit =
       this.pvRasterBuf !== null &&
       this.pvRasterValuesRef === pv.values &&
+      this.pvRasterVelRef === pv.velocity_kms &&
       this.pvRasterCmapRef === cmapName &&
       this.pvRasterBuf.cacheKey === pvCacheKey;
 
     if (!pvCacheHit) {
-      this.pvRasterBuf = ensureRasterBuffer(this.pvRasterBuf, pv.n_pos, pv.n_vel);
+      this.pvRasterBuf = ensureRasterBuffer(this.pvRasterBuf, nPos, rasterH);
       if (this.pvRasterBuf) {
         const img = this.pvRasterBuf.imageData;
         const data = img.data;
+        const pvLo = Number.isFinite(pv.vmin) ? pv.vmin : 0;
+        const pvHi =
+          Number.isFinite(pv.vmax) && pv.vmax > pvLo
+            ? pv.vmax
+            : pvLo + Math.max(1e-38, Math.abs(pvLo) * 1e-6);
         const sctx = prepareStretchContext(
           pv.values,
-          Math.max(0, pv.vmin),
-          Math.max(pv.vmax, pv.vmin + 1e-6),
+          pvLo,
+          pvHi,
           this.stretch,
           false,
           false,
@@ -2598,14 +3339,36 @@ export class Observatory2DInspector {
           const idx = Math.max(0, Math.min(255, Math.round(t * 255))) * 4;
           return [rgbaTable[idx], rgbaTable[idx + 1], rgbaTable[idx + 2]];
         }, 1);
-        const nPos = pv.n_pos;
-        const nVel = pv.n_vel;
-        for (let iv = 0; iv < nVel; iv++) {
-          // Higher velocity at top of PV diagram
-          const drawRowOff = (nVel - 1 - iv) * nPos;
-          const valRowOff = iv * nPos;
+        const lastIdx = finiteOrder.length - 1;
+        let hiCursor = lastIdx;
+        for (let r = 0; r < rasterH; r++) {
+          // Higher velocity at top of PV diagram (r = 0 -> vMax, r = rasterH - 1 -> vMin)
+          const vTarget = rasterH === 1 ? vMax : vMax - (r / (rasterH - 1)) * vSpan;
+          while (hiCursor > 0 && velAxis[finiteOrder[hiCursor - 1]] >= vTarget) {
+            hiCursor--;
+          }
+          let c0 = finiteOrder[0];
+          let c1 = c0;
+          let alpha = 0;
+          if (vTarget >= velAxis[finiteOrder[lastIdx]]) {
+            c0 = finiteOrder[lastIdx];
+            c1 = c0;
+          } else if (vTarget > velAxis[finiteOrder[0]]) {
+            const loIdx = Math.max(0, hiCursor - 1);
+            c0 = finiteOrder[loIdx];
+            c1 = finiteOrder[hiCursor];
+            const v0 = velAxis[c0];
+            const v1 = velAxis[c1];
+            alpha = v1 > v0 ? Math.max(0, Math.min(1, (vTarget - v0) / (v1 - v0))) : 0;
+          }
+          const drawRowOff = r * nPos;
+          const rowOff0 = c0 * nPos;
+          const rowOff1 = c1 * nPos;
+          const direct = c0 === c1 || alpha === 0;
           for (let ip = 0; ip < nPos; ip++) {
-            const val = pv.values[valRowOff + ip];
+            const val = direct
+              ? pv.values[rowOff0 + ip]
+              : pv.values[rowOff0 + ip] * (1 - alpha) + pv.values[rowOff1 + ip] * alpha;
             const t = evalStretchValue(sctx, val);
             const lutIdx = t <= 0 ? 0 : t >= 1 ? 255 : (t * 255 + 0.5) | 0;
             const l = lutIdx * 3;
@@ -2619,6 +3382,7 @@ export class Observatory2DInspector {
         this.pvRasterBuf.ctx.putImageData(img, 0, 0);
         this.pvRasterBuf.cacheKey = pvCacheKey;
         this.pvRasterValuesRef = pv.values;
+        this.pvRasterVelRef = pv.velocity_kms;
         this.pvRasterCmapRef = cmapName;
       }
     }
@@ -2631,9 +3395,6 @@ export class Observatory2DInspector {
     const xMin = pv.offset_kpc[0] ?? -1;
     const xMax = pv.offset_kpc[pv.offset_kpc.length - 1] ?? 1;
     const xSpan = Math.max(xMax - xMin, 1e-6);
-    const vMin = Math.min(...pv.velocity_kms);
-    const vMax = Math.max(...pv.velocity_kms);
-    const vSpan = Math.max(vMax - vMin, 1e-6);
 
     const xOf = (kpc: number) => padL + ((kpc - xMin) / xSpan) * plotW;
     const yOf = (vel: number) => padT + (1 - (vel - vMin) / vSpan) * plotH;
@@ -2728,46 +3489,63 @@ export class Observatory2DInspector {
 
   async exportActiveMapFits(btn?: HTMLButtonElement | null): Promise<void> {
     const map = this.opts.getActiveMap();
-    if (!map || map.width <= 0 || map.height <= 0) {
+    if (!map || map.width <= 0 || map.height <= 0 || this.ruleReasons.export) {
       this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting FITS');
       return;
     }
 
-    const prevLabel = btn?.textContent || 'Export FITS (WCS)';
+    // Busy state through disabled + aria-busy, so the button keeps its icon and label.
     if (btn) {
       btn.disabled = true;
-      btn.textContent = 'Exporting FITS...';
+      btn.setAttribute('aria-busy', 'true');
     }
 
+    if (this.destroyed) return;
+    this.exportFitsAbort?.abort();
+    const exportCtrl = new AbortController();
+    this.exportFitsAbort = exportCtrl;
     try {
       const payloadVals = new Array<number | null>(map.width * map.height);
-      for (let i = 0; i < payloadVals.length; i++) {
-        const v = map.values[i];
-        payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+      for (let iy = 0; iy < map.height; iy++) {
+        const srcRow = map.yUp ? iy : map.height - 1 - iy;
+        const dstBase = iy * map.width;
+        const srcBase = srcRow * map.width;
+        for (let ix = 0; ix < map.width; ix++) {
+          const v = map.values[srcBase + ix];
+          payloadVals[dstBase + ix] =
+            v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+        }
       }
 
-      const exportCelestial =
-        !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg);
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: exportCtrl.signal,
         body: JSON.stringify({
           field: map.label || this.opts.scopeId,
           object_label: map.label || `CGS-${this.opts.scopeId}`,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
-          ra_deg: exportCelestial ? map.raDeg : undefined,
-          dec_deg: exportCelestial ? map.decDeg : undefined,
+          ...directFitsSkyFields(map),
           nx: map.width,
           ny: map.height,
-          half_extent_kpc: map.halfExtentKpc,
-          redshift: map.redshift,
+          half_extent_kpc: Number.isFinite(map.halfExtentKpc) ? map.halfExtentKpc : undefined,
+          redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
+          distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,
           values: payloadVals,
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (this.destroyed || exportCtrl.signal.aborted) return;
+      if (!res.ok) {
+        const detail = await res
+          .json()
+          .then((j: { error?: unknown }) => (typeof j?.error === 'string' ? j.error : ''))
+          .catch(() => '');
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
 
       const blob = await res.blob();
+      if (this.destroyed || exportCtrl.signal.aborted) return;
       const slug = (map.label || this.opts.scopeId)
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
@@ -2786,34 +3564,43 @@ export class Observatory2DInspector {
       const shape = res.headers.get('x-cgs-fits-shape') || `${map.width}x${map.height}`;
       this.opts.onNotify?.('Exported 2D FITS (WCS)', `${filename} (${shape})`);
     } catch (err) {
+      if (this.destroyed || exportCtrl.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.('FITS export failed', msg);
     } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = prevLabel;
+      if (this.exportFitsAbort === exportCtrl) {
+        this.exportFitsAbort = null;
+      }
+      if (btn && !this.destroyed) {
+        btn.disabled = Boolean(this.ruleReasons.export);
+        btn.removeAttribute('aria-busy');
       }
     }
   }
 
   private toDs9Regions(): Ds9Region[] {
     return this.regions.map((r): Ds9Region => {
+      const meta = {
+        ...(r.label ? { label: r.label } : {}),
+        ...(r.color ? { color: r.color } : {}),
+        ...(r.exclude ? { exclude: true } : {}),
+      };
       if (r.kind === 'circle') {
-        return { kind: 'circle', cx: r.cx - 0.5, cy: r.cy - 0.5, r: r.r };
+        return { kind: 'circle', cx: r.cx - 0.5, cy: r.cy - 0.5, r: r.r, ...meta };
       }
       if (r.kind === 'annulus') {
-        return { kind: 'annulus', cx: r.cx - 0.5, cy: r.cy - 0.5, r_inner: r.r_inner, r_outer: r.r_outer };
+        return { kind: 'annulus', cx: r.cx - 0.5, cy: r.cy - 0.5, r_inner: r.r_inner, r_outer: r.r_outer, ...meta };
       }
       if (r.kind === 'box') {
-        return { kind: 'box', cx: r.cx - 0.5, cy: r.cy - 0.5, width: r.width, height: r.height, angle_deg: r.angle_deg };
+        return { kind: 'box', cx: r.cx - 0.5, cy: r.cy - 0.5, width: r.width, height: r.height, angle_deg: r.angle_deg, ...meta };
       }
       if (r.kind === 'ellipse') {
-        return { kind: 'ellipse', cx: r.cx - 0.5, cy: r.cy - 0.5, rx: r.rx, ry: r.ry, angle_deg: r.angle_deg };
+        return { kind: 'ellipse', cx: r.cx - 0.5, cy: r.cy - 0.5, rx: r.rx, ry: r.ry, angle_deg: r.angle_deg, ...meta };
       }
       if (r.kind === 'polygon') {
-        return { kind: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx - 0.5, vy - 0.5]) };
+        return { kind: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx - 0.5, vy - 0.5]), ...meta };
       }
-      return { kind: 'slit', x0: r.x0 - 0.5, y0: r.y0 - 0.5, x1: r.x1 - 0.5, y1: r.y1 - 0.5, width_px: r.width_px };
+      return { kind: 'slit', x0: r.x0 - 0.5, y0: r.y0 - 0.5, x1: r.x1 - 0.5, y1: r.y1 - 0.5, width_px: r.width_px, ...meta };
     });
   }
 
@@ -2899,8 +3686,19 @@ export class Observatory2DInspector {
     return arcsec / arcsecPerPx;
   }
 
+  private ds9ItemLengthToArcsec(
+    value: number,
+    unit: Ds9LengthUnit | undefined,
+    frame: Ds9RegionFrame,
+  ): number | null {
+    const resolvedUnit = unit ?? (frame === 'fk5' || frame === 'icrs' ? 'deg' : 'px');
+    if (resolvedUnit === 'px') return null;
+    return resolvedUnit === 'arcsec' ? value : resolvedUnit === 'arcmin' ? value * 60 : value * 3600;
+  }
+
   private fromDs9RegionItem(item: Ds9RegionItem, wcs?: WcsParams): Region2D | null {
     const frame: Ds9RegionFrame = item.frame ?? 'image';
+    const isSky = frame === 'fk5' || frame === 'icrs';
     const meta: Region2DMeta = {
       ...(item.text ? { label: item.text } : {}),
       ...(item.color ? { color: item.color } : {}),
@@ -2909,8 +3707,29 @@ export class Observatory2DInspector {
 
     if (item.shape === 'circle') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const rArcsec = this.ds9ItemLengthToArcsec(item.radius, item.unit, frame);
+      if (isSky && wcs && rArcsec !== null) {
+        if (rArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformEllipse2x2(inv, rArcsec, rArcsec, 0);
+        if (t.isCircular) {
+          return { kind: 'circle', cx: pt[0], cy: pt[1], r: 0.5 * (t.rx + t.ry), ...meta };
+        }
+        return {
+          kind: 'ellipse',
+          cx: pt[0],
+          cy: pt[1],
+          rx: t.rx,
+          ry: t.ry,
+          angle_deg: t.angleDeg,
+          ...meta,
+        };
+      }
       const r = this.ds9ItemLengthToPx(item.radius, item.unit, frame, wcs);
-      if (!pt || r === null || r <= 0) return null;
+      if (r === null || r <= 0) return null;
       return { kind: 'circle', cx: pt[0], cy: pt[1], r, ...meta };
     }
     if (item.shape === 'annulus') {
@@ -2922,16 +3741,68 @@ export class Observatory2DInspector {
     }
     if (item.shape === 'box') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const wArcsec = this.ds9ItemLengthToArcsec(item.width, item.unit, frame);
+      const hArcsec = this.ds9ItemLengthToArcsec(item.height, item.unit, frame);
+      if (isSky && wcs && wArcsec !== null && hArcsec !== null) {
+        if (wArcsec <= 0 || hArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformBox2x2(inv, wArcsec, hArcsec, item.angleDeg);
+        if (t.isBox) {
+          return {
+            kind: 'box',
+            cx: pt[0],
+            cy: pt[1],
+            width: t.width,
+            height: t.height,
+            angle_deg: t.angleDeg,
+            ...meta,
+          };
+        }
+        const [ux, uy] = t.u;
+        const [vx, vy] = t.v;
+        return {
+          kind: 'polygon',
+          vertices: [
+            [pt[0] - ux - vx, pt[1] - uy - vy],
+            [pt[0] + ux - vx, pt[1] + uy - vy],
+            [pt[0] + ux + vx, pt[1] + uy + vy],
+            [pt[0] - ux + vx, pt[1] - uy + vy],
+          ],
+          ...meta,
+        };
+      }
       const w = this.ds9ItemLengthToPx(item.width, item.unit, frame, wcs);
       const h = this.ds9ItemLengthToPx(item.height, item.unit, frame, wcs);
-      if (!pt || w === null || h === null || w <= 0 || h <= 0) return null;
+      if (w === null || h === null || w <= 0 || h <= 0) return null;
       return { kind: 'box', cx: pt[0], cy: pt[1], width: w, height: h, angle_deg: item.angleDeg, ...meta };
     }
     if (item.shape === 'ellipse') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const rxArcsec = this.ds9ItemLengthToArcsec(item.rx, item.unit, frame);
+      const ryArcsec = this.ds9ItemLengthToArcsec(item.ry, item.unit, frame);
+      if (isSky && wcs && rxArcsec !== null && ryArcsec !== null) {
+        if (rxArcsec <= 0 || ryArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformEllipse2x2(inv, rxArcsec, ryArcsec, item.angleDeg);
+        return {
+          kind: 'ellipse',
+          cx: pt[0],
+          cy: pt[1],
+          rx: t.rx,
+          ry: t.ry,
+          angle_deg: t.angleDeg,
+          ...meta,
+        };
+      }
       const rx = this.ds9ItemLengthToPx(item.rx, item.unit, frame, wcs);
       const ry = this.ds9ItemLengthToPx(item.ry, item.unit, frame, wcs);
-      if (!pt || rx === null || ry === null || rx <= 0 || ry <= 0) return null;
+      if (rx === null || ry === null || rx <= 0 || ry <= 0) return null;
       return { kind: 'ellipse', cx: pt[0], cy: pt[1], rx, ry, angle_deg: item.angleDeg, ...meta };
     }
     if (item.shape === 'polygon') {
@@ -3046,10 +3917,12 @@ export class Observatory2DInspector {
     this.ds9FrameSelectEl.value = resolvedFrame;
     this.regions = imported;
     this.activeRegionIdx = imported.length - 1;
+    this.ensureHistory().commit(this.regions, this.activeRegionIdx);
+    this.syncRegionHistoryUi();
     const active = this.regions[this.activeRegionIdx];
     this.lastPhotometry = this.computeActivePhotometry(map, active);
     if (active && active.kind === 'ellipse') {
-      this.clearRegionStats('ELLIPSE | Region stats unavailable');
+      this.clearRegionStats(['ELLIPSE', 'Region stats unavailable']);
     } else {
       this.clearRegionStats();
     }
@@ -3061,6 +3934,8 @@ export class Observatory2DInspector {
     }
     if (active && active.kind === 'slit' && this.opts.enablePvSlit) {
       void this.fetchPvSlice(active);
+    } else if (this.hasActiveOrPendingPv()) {
+      this.clearPvState({ hidePanel: true });
     }
     if (opts?.notify !== false) {
       this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s) (${resolvedFrame})`);
@@ -3119,15 +3994,30 @@ export class Observatory2DInspector {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.setMoreMenuOpen(false);
     this.blinkPausedByDeactivation = false;
     this.blinkCtrl?.dispose();
     this.redrawScheduler.cancel();
+    if (this.drawerRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawerRafId);
+      this.drawerRafId = null;
+    }
+    if (this.pvRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pvRafId);
+      this.pvRafId = null;
+    }
     window.removeEventListener('keydown', this.keydownHandler);
     this.unsubStore?.();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.statsAbort?.abort();
+    this.statsAbort = null;
     this.pvAbort?.abort();
+    this.pvAbort = null;
     this.contourAbort?.abort();
+    this.contourAbort = null;
+    this.exportFitsAbort?.abort();
+    this.exportFitsAbort = null;
   }
 }

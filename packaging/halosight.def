@@ -8,7 +8,7 @@
 #   apptainer run --bind /scratch:/scratch halosight.sif --port 8790
 
 Bootstrap: docker
-From: node:20-bookworm-slim
+From: node:22-bookworm-slim
 Stage: ui-builder
 
 %files
@@ -21,17 +21,19 @@ Stage: ui-builder
 
 # ---------------------------------------------------------------------------
 Bootstrap: docker
-From: rust:1-bookworm
+From: rust:1.100.1-bookworm
 Stage: rust-builder
 
 %files
     Cargo.toml /build/Cargo.toml
+    Cargo.lock /build/Cargo.lock
+    .cargo /build/.cargo
     crates /build/crates
     scripts/cgs_backends_probe.py /build/scripts/cgs_backends_probe.py
 
 %post
     cd /build
-    cargo build --release --bin cgs-server --bin cgs
+    cargo build --locked --release --bin cgs-server --bin cgs
 
 # ---------------------------------------------------------------------------
 Bootstrap: docker
@@ -41,7 +43,7 @@ Stage: final
 %labels
     Author Tanmay Singh <tsingh65@asu.edu>
     Application HaloSight
-    Version 0.8.0
+    Version 0.9.0
     License MIT
     Source https://github.com/tanmay-starslab/halosight
     HPC_Targets ASU Sol, NERSC Perlmutter, TACC Frontera
@@ -54,17 +56,18 @@ Stage: final
       apptainer run halosight.sif [OPTIONS]
 
     Options:
-      --bind <HOST[:PORT]>    Bind host or host:port (default: 127.0.0.1)
+      --bind <HOST[:PORT]>    Bind host or host:port; IPv6 as ::1 or [::1]:PORT (default: 127.0.0.1)
       --port <PORT>           TCP port to listen on (default: 8790)
       --snapshot <SPEC>       Optional preset name or snapshot path (CGS_SNAPSHOT)
       --cache-dir <DIR>       Writable SSD/tmp cache directory (default: $TMPDIR/halosight-cache-$USER)
       -h, --help              Show this help message and exit
 
     Environment variables:
-      CGS_BIND                Full bind address (overrides --bind/--port if no flags given)
+      CGS_BIND                Full bind address (used only when neither --bind nor --port is given)
       CGS_SNAPSHOT            Optional preset or snapshot path
       CGS_CACHE_DIR           Writable cache directory
-      CGS_AUTH_TOKEN          Optional bearer token for authenticated remote sessions
+      CGS_AUTH_TOKEN          Bearer token; generated and written to a 0600 URL file when binding off loopback without one
+      CGS_URL_FILE            Optional 0600 file path for the off-loopback access URL (with token)
       RUST_LOG                Tracing filter (default: info)
 
 %files from ui-builder
@@ -77,22 +80,35 @@ Stage: final
 %files
     portals /opt/halosight/portals
     scripts /opt/halosight/scripts
+    docs-site /opt/halosight/docs-site
+    toolkits /opt/halosight/toolkits
+    LICENSE /opt/halosight/LICENSE
+    THIRD_PARTY_LICENSES.md /opt/halosight/THIRD_PARTY_LICENSES.md
+    USEOFDATA.md /opt/halosight/USEOFDATA.md
 
 %post
     apt-get update \
-        && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-numpy python3-h5py \
+        && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv \
         && rm -rf /var/lib/apt/lists/*
+    # scipy gives the exact stellar 16-NN smoothing lengths; yt opens RAMSES, Enzo, Athena++ and other non-HDF5 formats.
+    python3 -m venv /opt/halosight/venv
+    /opt/halosight/venv/bin/pip install --no-cache-dir numpy==2.4.6 h5py==3.16.0 scipy==1.17.1 yt==4.4.4
+    # Pinned, sha256-checked uv on PATH for the one-button toolkit environments.
+    /opt/halosight/scripts/fetch_uv.sh --install /usr/local/bin
     chmod 755 /usr/local/bin/cgs-server /usr/local/bin/cgs
     chmod -R a+rX /opt/halosight
 
 %environment
+    export PATH="/opt/halosight/venv/bin:${PATH}"
     export CGS_UI_DIR="/opt/halosight/ui/dist"
     export CGS_PORTALS_DIR="/opt/halosight/portals"
     export CGS_SCRIPTS_DIR="/opt/halosight/scripts"
+    export CGS_DOCS_DIR="/opt/halosight/docs-site"
+    export CGS_TOOLKITS_DIR="/opt/halosight/toolkits"
     export CGS_HDF5_BRIDGE="/opt/halosight/scripts/hdf5_mmap_bridge.py"
     export CGS_CATALOG_BRIDGE="/opt/halosight/scripts/tng_catalog_bridge.py"
     export CGS_TNG_SPECTRA_BRIDGE="/opt/halosight/scripts/tng_spectra_bridge.py"
-    export CGS_PYTHON="${CGS_PYTHON:-/usr/bin/python3}"
+    export CGS_PYTHON="${CGS_PYTHON:-/opt/halosight/venv/bin/python}"
     export RUST_LOG="${RUST_LOG:-info}"
 
 %runscript
@@ -142,18 +158,56 @@ EOF
         esac
     done
 
-    if [ -n "$EXPLICIT_BIND" ]; then
-        case "$EXPLICIT_BIND" in
-            *:*) CGS_BIND="$EXPLICIT_BIND" ;;
-            *)   CGS_BIND="${EXPLICIT_BIND}:${BIND_PORT}" ;;
-        esac
-    elif [ "$EXPLICIT_PORT" -eq 1 ]; then
-        CGS_BIND="${BIND_HOST}:${BIND_PORT}"
-    elif [ -n "${CGS_BIND:-}" ]; then
-        CGS_BIND="${CGS_BIND}"
-    else
-        CGS_BIND="${BIND_HOST}:${BIND_PORT}"
+    # Flags win over an inherited CGS_BIND; a port inside --bind wins over --port.
+    SPEC="$EXPLICIT_BIND"
+    if [ -z "$SPEC" ] && [ "$EXPLICIT_PORT" -eq 0 ]; then
+        SPEC="${CGS_BIND:-}"
     fi
+    case "$SPEC" in
+        "") ;;
+        \[*\]:*) BIND_HOST="${SPEC%:*}"; BIND_PORT="${SPEC##*:}" ;;
+        \[*\]) BIND_HOST="$SPEC" ;;
+        *:*:*) BIND_HOST="[$SPEC]" ;;
+        *:*) BIND_HOST="${SPEC%:*}"; BIND_PORT="${SPEC##*:}" ;;
+        *) BIND_HOST="$SPEC" ;;
+    esac
+    case "$BIND_PORT" in
+        ''|*[!0-9]*) echo "Error: port must be a number from 1 to 65535 (got '${BIND_PORT}')" >&2; exit 2 ;;
+    esac
+    if [ "$BIND_PORT" = "0" ] && [ -n "${CGS_PORT_FILE:-}" ]; then
+        :
+    elif [ "${#BIND_PORT}" -gt 5 ] || [ "$BIND_PORT" -lt 1 ] || [ "$BIND_PORT" -gt 65535 ]; then
+        echo "Error: port must be a number from 1 to 65535 (got '${BIND_PORT}')" >&2
+        exit 2
+    fi
+    CGS_BIND="${BIND_HOST}:${BIND_PORT}"
+
+    # Off loopback, other users on the node can reach the server, so it needs a bearer token.
+    # Write the tokenized URL to a 0600 file instead of stdout/stderr so Slurm logs stay clean.
+    case "$BIND_HOST" in
+        127.*|localhost|\[::1\]) ;;
+        *)
+            if [ -z "${CGS_AUTH_TOKEN:-}" ]; then
+                CGS_AUTH_TOKEN="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+                URL_FILE="${CGS_URL_FILE:-}"
+                if [ -z "$URL_FILE" ]; then
+                    if [ -n "${HOME:-}" ] && (umask 077 && mkdir -p "${HOME}/.halosight" 2>/dev/null) && [ -w "${HOME}/.halosight" ]; then
+                        URL_FILE="${HOME}/.halosight/session-${SLURM_JOB_ID:-$$}.url"
+                    else
+                        (umask 077 && mkdir -p "$CACHE_DIR")
+                        URL_FILE="${CACHE_DIR}/session-${SLURM_JOB_ID:-$$}.url"
+                    fi
+                else
+                    (umask 077 && mkdir -p "$(dirname "$URL_FILE")")
+                fi
+                (umask 077 && printf 'http://127.0.0.1:%s/?token=%s\n' "$BIND_PORT" "$CGS_AUTH_TOKEN" > "$URL_FILE")
+                chmod 600 "$URL_FILE"
+                echo "HaloSight listens on ${CGS_BIND}; access URL (mode 0600) written to ${URL_FILE}" >&2
+            fi
+            export CGS_AUTH_TOKEN
+            export CGS_CORS_ALLOW_LOCALHOST="${CGS_CORS_ALLOW_LOCALHOST:-1}"
+            ;;
+    esac
 
     mkdir -p "$CACHE_DIR"
 
@@ -161,10 +215,12 @@ EOF
     export CGS_UI_DIR="${CGS_UI_DIR:-/opt/halosight/ui/dist}"
     export CGS_PORTALS_DIR="${CGS_PORTALS_DIR:-/opt/halosight/portals}"
     export CGS_SCRIPTS_DIR="${CGS_SCRIPTS_DIR:-/opt/halosight/scripts}"
+    export CGS_DOCS_DIR="${CGS_DOCS_DIR:-/opt/halosight/docs-site}"
+    export CGS_TOOLKITS_DIR="${CGS_TOOLKITS_DIR:-/opt/halosight/toolkits}"
     export CGS_HDF5_BRIDGE="${CGS_HDF5_BRIDGE:-/opt/halosight/scripts/hdf5_mmap_bridge.py}"
     export CGS_CATALOG_BRIDGE="${CGS_CATALOG_BRIDGE:-/opt/halosight/scripts/tng_catalog_bridge.py}"
     export CGS_TNG_SPECTRA_BRIDGE="${CGS_TNG_SPECTRA_BRIDGE:-/opt/halosight/scripts/tng_spectra_bridge.py}"
-    export CGS_PYTHON="${CGS_PYTHON:-/usr/bin/python3}"
+    export CGS_PYTHON="${CGS_PYTHON:-/opt/halosight/venv/bin/python}"
     export CGS_CACHE_DIR="$CACHE_DIR"
     if [ -n "$SNAPSHOT" ]; then
         export CGS_SNAPSHOT="$SNAPSHOT"
@@ -178,7 +234,9 @@ EOF
     test -f /opt/halosight/ui/dist/index.html
     test -d /opt/halosight/portals
     test -d /opt/halosight/scripts
+    test -f /opt/halosight/docs-site/index.html
     test -f /opt/halosight/scripts/hdf5_mmap_bridge.py
     test -f /opt/halosight/scripts/tng_catalog_bridge.py
     test -f /opt/halosight/scripts/tng_spectra_bridge.py
-    python3 -c "import numpy, h5py"
+    /opt/halosight/venv/bin/python -c "import numpy, h5py, scipy.spatial, yt"
+    /usr/local/bin/uv --version

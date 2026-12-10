@@ -44,6 +44,9 @@ const EMOJI_RE = /\p{Extended_Pictographic}/u;
 
 describe('Wave 85C: Calm Graphite Home / Overview & Left-Rail Declutter', () => {
   const calmCss = readSrc('styles/home-calm-graphite.css');
+  const studioWorkspaceCss = readSrc('styles/studio-workspace.css');
+  const labsHubTactileCalmCss = readSrc('styles/labs-hub-tactile-calm.css');
+  const combinedCalmCss = `${calmCss}\n${studioWorkspaceCss}\n${labsHubTactileCalmCss}`;
   const studioSrc = readSrc('components/StudioWorkspace.ts');
   const scaleRailSrc = readSrc('components/ScaleRail.ts');
   const labsHubSrc = readSrc('components/LabsHubModal.ts');
@@ -51,6 +54,7 @@ describe('Wave 85C: Calm Graphite Home / Overview & Left-Rail Declutter', () => 
 
   it('wires home-calm-graphite.css into StudioWorkspace and ScaleRail with 1px hairline tokens', () => {
     assert.match(studioSrc, /import '\.\.\/styles\/home-calm-graphite\.css';/);
+    assert.match(studioSrc, /import '\.\.\/styles\/studio-workspace\.css';/);
     assert.match(scaleRailSrc, /import '\.\.\/styles\/home-calm-graphite\.css';/);
 
     const darkBlock = extractThemeBlock(calmCss, ":root,\n[data-theme='dark']");
@@ -92,16 +96,16 @@ describe('Wave 85C: Calm Graphite Home / Overview & Left-Rail Declutter', () => 
       '.labs-hub-window .labs-hub-close-btn',
     ]) {
       const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const ruleMatch = calmCss.match(new RegExp(`(?:^|\\n)${escaped}(?:\\s*,[^{]*)?\\s*\\{([^}]*)\\}`, 'm'));
-      assert.ok(ruleMatch, `Expected Calm Graphite rule for ${selector}`);
-      const body = ruleMatch[1];
+      const matches = [...combinedCalmCss.matchAll(new RegExp(`(?:^|\\n)${escaped}(?:\\s*,[^{]*)?\\s*\\{([^}]*)\\}`, 'gm'))];
+      assert.ok(matches.length > 0, `Expected Calm Graphite rule for ${selector}`);
+      const body = matches[matches.length - 1][1];
       assert.match(body, /border:\s*1px solid transparent;/, `${selector} should be borderless at rest`);
       assert.match(body, /background:\s*transparent;/, `${selector} should use ghost transparent background`);
       assert.match(body, /box-shadow:\s*none;/, `${selector} should have no drop shadow`);
     }
 
     assert.match(
-      calmCss,
+      combinedCalmCss,
       /\.cgs-studio-workspace \.cgs-studio-card-shell\s*\{[^}]*border:\s*1px solid var\(--calm-hairline\);[^}]*box-shadow:\s*none;/s,
       'Studio cards must use flat 1px hairline border without heavy shadows',
     );
@@ -111,16 +115,18 @@ describe('Wave 85C: Calm Graphite Home / Overview & Left-Rail Declutter', () => 
       'Left-rail active card must use flat 1px hairline border without heavy shadows',
     );
     assert.match(
-      calmCss,
+      combinedCalmCss,
       /\.labs-hub-window \.labs-hub-mission-card[\s\S]*?\{[^}]*border-radius:\s*10px\s*!important;[^}]*border:\s*1px solid var\(--calm-hairline\)\s*!important;[^}]*background:\s*var\(--calm-surface\)\s*!important;[^}]*box-shadow:\s*none\s*!important;[^}]*transition:[^;]*!important;/s,
       'Labs Hub mission and toolkit cards must override tactile-workspaces !important chrome declarations',
     );
     assert.match(
-      calmCss,
+      combinedCalmCss,
       /\.labs-hub-window \.labs-hub-mission-card:hover[\s\S]*?\{[^}]*transform:\s*none\s*!important;[^}]*border-color:\s*var\(--calm-hairline-hover\)\s*!important;[^}]*box-shadow:\s*none\s*!important;/s,
       'Labs Hub mission and toolkit card hover rules must override tactile-workspaces !important hover chrome',
     );
     assert.match(calmCss, /@media \(prefers-reduced-motion: reduce\)/);
+    assert.match(studioWorkspaceCss, /@media \(prefers-reduced-motion: reduce\)/);
+    assert.match(labsHubTactileCalmCss, /@media \(prefers-reduced-motion: reduce\)/);
   });
 
   it('enforces single tooltip (zero raw title=), zero dot separators, and zero emojis', () => {
@@ -130,6 +136,8 @@ describe('Wave 85C: Calm Graphite Home / Overview & Left-Rail Declutter', () => 
       ['LabsHubModal.ts', labsHubSrc],
       ['WorkflowStepper.ts', stepperSrc],
       ['home-calm-graphite.css', calmCss],
+      ['studio-workspace.css', studioWorkspaceCss],
+      ['labs-hub-tactile-calm.css', labsHubTactileCalmCss],
     ] as const) {
       assert.equal(
         /(?<![A-Za-z0-9_-])title\s*=\s*"/.test(content),

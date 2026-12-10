@@ -6,14 +6,17 @@
 //!   (Worseck+14 + CDDF-integrated), radial CGM covering fraction `f_c(R/R_vir)`, and canonical
 //!   `run_pyigm.py` + BibTeX exports.
 
+use crate::cosmo_igm_upstream::{probe_managed_packages, run_upstream_cosmo_igm_worker_value};
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::pyigm_toolkit::{
-    detect_local_pyigm_bridge, pyigm_preset_request, run_pyigm_toolkit, PyigmToolkitRequest,
-    PyigmToolkitResult,
+    pyigm_preset_request, run_pyigm_toolkit, CddfPoint, CgmCoveringPoint, IncidenceZPoint,
+    PyigmSummary, PyigmToolkitRequest, PyigmToolkitResult,
 };
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
@@ -54,20 +57,53 @@ fn resolve_pyigm_request(raw: serde_json::Value) -> Result<PyigmToolkitRequest, 
 }
 
 /// `GET /api/toolkits/pyigm/status`
-pub async fn pyigm_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_pyigm_bridge).await;
-    match res {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("pyigm bridge probe failed: {e}") })),
+pub async fn pyigm_status_handler(State(state): State<AppState>) -> Response {
+    let probe = probe_managed_packages(&state, "pyigm", &["pyigm", "astropy"]).await;
+    let pyigm_version = probe.packages.get("pyigm").cloned().flatten();
+    let astropy_version = probe.packages.get("astropy").cloned().flatten();
+    let python_bridge_available = pyigm_version.is_some();
+    let status_summary = if python_bridge_available {
+        format!(
+            "Upstream pyigm ({}) ready in managed env",
+            pyigm_version.as_deref().unwrap_or("installed")
         )
-            .into_response(),
-    }
+    } else {
+        "Analytical Preview active (pyigm not installed in managed env)".to_string()
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "toolkit_id": "pyigm",
+            "native_available": true,
+            "native_engine": "cgs-core::pyigm_toolkit (Rust Analytical Preview)",
+            "python_bridge_available": python_bridge_available,
+            "pyigm_version": pyigm_version,
+            "astropy_version": astropy_version,
+            "python_version": probe.python_version,
+            "env_group": probe.env_group,
+            "engine_mode": if python_bridge_available { "upstream_ready" } else { "analytical_preview" },
+            "install_command": "pip install git+https://github.com/pyigm/pyigm.git linetools astropy",
+            "status_summary": status_summary,
+        })),
+    )
+        .into_response()
 }
 
 /// `POST /api/toolkits/pyigm/run`
-pub async fn pyigm_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+pub async fn pyigm_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let prefer_upstream = raw
+        .get("prefer_upstream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || raw
+            .get("engine_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("upstream"));
+    let uploaded_rows = raw.get("uploaded_rows").cloned();
+
     let req = match resolve_pyigm_request(raw) {
         Ok(req) => req,
         Err(msg) => {
@@ -78,24 +114,82 @@ pub async fn pyigm_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
                 .into_response();
         }
     };
+
+    let req_clone = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<PyigmToolkitResult, String> {
-        run_pyigm_toolkit(&req)
+        run_pyigm_toolkit(&req_clone)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("pyigm worker failed: {e}") })),
-        )
-            .into_response(),
+    let mut payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("pyigm worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        if let Ok(mut upstream_req) = serde_json::to_value(&req) {
+            if let (Some(obj), Some(rows)) = (upstream_req.as_object_mut(), uploaded_rows) {
+                obj.insert("uploaded_rows".to_string(), rows);
+            }
+            let (status, val) =
+                run_upstream_cosmo_igm_worker_value(&state, "pyigm", upstream_req).await;
+            if status == StatusCode::OK
+                && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+            {
+                let ver = val
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("installed");
+                if let Some(s) = val
+                    .get("summary")
+                    .and_then(|v| serde_json::from_value::<PyigmSummary>(v.clone()).ok())
+                {
+                    payload.summary = s;
+                }
+                if let Some(c) = val
+                    .get("cddf_curve")
+                    .and_then(|v| serde_json::from_value::<Vec<CddfPoint>>(v.clone()).ok())
+                {
+                    if !c.is_empty() {
+                        payload.cddf_curve = c;
+                    }
+                }
+                if let Some(inc) = val
+                    .get("incidence_curve")
+                    .and_then(|v| serde_json::from_value::<Vec<IncidenceZPoint>>(v.clone()).ok())
+                {
+                    if !inc.is_empty() {
+                        payload.incidence_curve = inc;
+                    }
+                }
+                if let Some(cgm) = val
+                    .get("cgm_profile")
+                    .and_then(|v| serde_json::from_value::<Vec<CgmCoveringPoint>>(v.clone()).ok())
+                {
+                    if !cgm.is_empty() {
+                        payload.cgm_profile = cgm;
+                    }
+                }
+                payload.engine_used = format!("upstream_pyigm ({ver})");
+            }
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 #[cfg(test)]

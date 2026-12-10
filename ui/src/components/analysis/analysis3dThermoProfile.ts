@@ -1,4 +1,4 @@
-import { getPhysicalRayBounds, type HostedCatalog } from '../../api/client';
+import { defaultRayLengthKpc, getPhysicalRayBounds, type HostedCatalog } from '../../api/client';
 import type { PhaseParcelPoint } from '../../types';
 import { normalizeLosProfileSamples } from './analysisStats';
 import type {
@@ -42,6 +42,8 @@ export interface RayCastRequestPayload {
     run_voigt_fit: boolean;
   };
   include_samples: true;
+  include_flux_true: false;
+  include_flux_lsf: false;
 }
 
 export interface ParsedRustRayThermodynamics {
@@ -112,7 +114,7 @@ export function computeRayCastGeometry(input: RayCastGeometryInput): RayCastGeom
   const bounds = getPhysicalRayBounds(obj);
   const halfBoxKpc = bounds.halfBox * bounds.toKpc;
   const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
-  const halfLenKpc = halfBoxKpc * 1.1;
+  const halfLenKpc = 0.5 * defaultRayLengthKpc(obj);
   let originKpc: [number, number, number] = [
     px * bKpc - dx * halfLenKpc,
     py * bKpc - dy * halfLenKpc,
@@ -173,6 +175,8 @@ export function buildRayCastRequestPayload(
       run_voigt_fit: false,
     },
     include_samples: true,
+    include_flux_true: false,
+    include_flux_lsf: false,
   };
 }
 

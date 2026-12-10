@@ -11,6 +11,7 @@ import {
   type BroadcastChannelLike,
   type WorkspaceSyncPayload,
 } from '../../state/workspaceRouter';
+import { normalizeToolkitId as normalizeKnownToolkitId } from '../toolkitIds';
 import {
   EXTENDED_TOOLKIT_SPECS,
   FLAGSHIP_TOOLKIT_SPECS,
@@ -79,7 +80,7 @@ afterEach(() => {
 
 describe('ExternalToolkitSpec registry', () => {
   it('pre-populates all flagship toolkits and extended built-in toolkits with complete metadata and citations', () => {
-    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'yt-workbench', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
+    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident-yt', 'yt-workbench', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 48);
@@ -217,7 +218,7 @@ describe('ExternalToolkitSpec registry', () => {
         summary: `Extensible dual-engine toolkit slot ${i}.`,
         citation: `Author et al. (2025), ApJ, ${100 + i}, 1`,
         bibtex: `@article{Author2025Tk${i}, title={Toolkit ${i}}}`,
-        nativeEngineLabel: `Instant Rust Engine ${i}`,
+        nativeEngineLabel: `Rust Engine ${i}`,
         externalCodeName: `ExternalCode ${i}`,
         upstreamPackage: `astro-toolkit-${i}`,
         upstreamImportProbe: `astro_toolkit_${i}`,
@@ -237,6 +238,20 @@ describe('ExternalToolkitSpec registry', () => {
 
     assert.equal(unregisterToolkitSpec(lastSlotId), true);
     assert.equal(getToolkitById(lastSlotId), null);
+
+    // resetToolkitRegistry() must also clear dynamically registered IDs from toolkitIds.ts
+    registerToolkitSpec({
+      ...FLAGSHIP_TOOLKIT_SPECS[0],
+      id: 'custom-temp-toolkit',
+      name: 'Custom Temp Toolkit',
+    });
+    assert.equal(normalizeToolkitId('custom-temp-toolkit'), 'custom-temp-toolkit');
+    assert.equal(normalizeKnownToolkitId('custom-temp-toolkit'), 'custom-temp-toolkit');
+    resetToolkitRegistry();
+    assert.equal(getToolkitById('custom-temp-toolkit'), null);
+    assert.equal(normalizeToolkitId('custom-temp-toolkit'), null);
+    assert.equal(normalizeKnownToolkitId('custom-temp-toolkit'), null);
+    assert.equal(normalizeKnownToolkitId('cloudy'), 'cloudy');
 
     assert.throws(() => {
       registerToolkitSpec({
@@ -296,7 +311,7 @@ describe('?toolkit=<id> pop-out routing and BroadcastChannel sync', () => {
 
     const url = buildToolkitUrl('trident', 'http://127.0.0.1:19160/?workspace=cgm&theme=light#obj=tng50_0');
     const parsed = new URL(url);
-    assert.equal(parsed.searchParams.get('toolkit'), 'trident');
+    assert.equal(parsed.searchParams.get('toolkit'), 'trident-yt');
     assert.equal(parsed.searchParams.get('workspace'), null);
     assert.equal(parsed.searchParams.get('theme'), 'light');
     assert.equal(parsed.hash, '#obj=tng50_0');

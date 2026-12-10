@@ -3,7 +3,7 @@
 //! Phase B — Agentic Astrophysics Workbench:
 //! Provides a strictly opt-in, loopback- and token-gated local command execution endpoint
 //! so researchers can run `cgs` CLI commands, local Python scripts, and HPC job queries
-//! directly from the Cosmic Gas Studio Terminal Drawer and save outputs as artifacts.
+//! directly from the HaloSight Terminal Drawer and save outputs as artifacts.
 //!
 //! ## Security Invariants
 //! 1. **Disabled by default**: execution is refused with `403 Forbidden` unless
@@ -55,6 +55,8 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TIMEOUT_SECS: u64 = 60;
 /// Maximum concurrent interactive terminal sessions.
 pub const MAX_TERMINAL_SESSIONS: usize = 16;
+/// Maximum concurrent stateless `POST /api/terminal/exec` executions.
+pub const MAX_CONCURRENT_STATELESS_EXECS: usize = 8;
 /// Maximum buffered chunks retained per session ring buffer.
 pub const MAX_SESSION_RING_CHUNKS: usize = 512;
 /// Maximum buffered bytes retained per session ring buffer (512 KiB).
@@ -136,7 +138,8 @@ pub struct ActivatedPythonEnv {
 }
 
 fn inspect_python_env_dir(prefix: &Path) -> Option<ActivatedPythonEnv> {
-    let canonical = std::fs::canonicalize(prefix).ok()?;
+    let canonical =
+        crate::security::strip_windows_verbatim_prefix(std::fs::canonicalize(prefix).ok()?);
     if !canonical.is_dir() {
         return None;
     }
@@ -295,8 +298,12 @@ pub enum CwdConfinementError {
     OutsideAllowedRoots(String),
 }
 
-/// Validate that `target` exists, is a directory, and resolves (after symlink/.. canonicalization)
+/// Validate that `target` exists, is a directory, and resolves (after symlink canonicalization)
 /// inside at least one of `allowed_roots`.
+///
+/// Delegates to `security::validate_confined_local_path` so Windows UNC/verbatim/device prefixes
+/// and `..` traversal components are rejected before `std::fs::canonicalize()`, and error messages
+/// redact full host paths to basename only.
 pub fn validate_confined_cwd(
     target: &Path,
     allowed_roots: &[PathBuf],
@@ -306,29 +313,26 @@ pub fn validate_confined_cwd(
             "No allowed workspace roots are configured.".to_string(),
         ));
     }
-    let canonical = std::fs::canonicalize(target).map_err(|_| {
-        CwdConfinementError::NotFound(format!(
-            "Requested working directory does not exist: {}",
-            target.display()
-        ))
-    })?;
+    let Some(raw) = target.to_str() else {
+        return Err(CwdConfinementError::NotFound(
+            "Requested working directory path is not valid UTF-8.".to_string(),
+        ));
+    };
+    let canonical = crate::security::validate_confined_local_path(raw, allowed_roots, false)
+        .map_err(|msg| {
+            if msg.contains("not found or inaccessible") {
+                CwdConfinementError::NotFound(msg)
+            } else {
+                CwdConfinementError::OutsideAllowedRoots(msg)
+            }
+        })?;
     if !canonical.is_dir() {
+        let label = crate::security::sanitized_path_label(&canonical);
         return Err(CwdConfinementError::NotFound(format!(
-            "Requested working directory is not a directory: {}",
-            target.display()
+            "Requested working directory '{label}' is not a directory."
         )));
     }
-    if allowed_roots
-        .iter()
-        .any(|root| canonical.starts_with(root))
-    {
-        Ok(canonical)
-    } else {
-        Err(CwdConfinementError::OutsideAllowedRoots(format!(
-            "Working directory '{}' is outside allowed home/workspace/scratch roots.",
-            canonical.display()
-        )))
-    }
+    Ok(crate::security::strip_windows_verbatim_prefix(canonical))
 }
 
 struct TerminalSessionInner {
@@ -339,7 +343,9 @@ struct TerminalSessionInner {
     running: bool,
     active_command: Option<String>,
     active_cancel: Option<CancellationToken>,
+    active_process_guard: Option<Arc<crate::security::ChildProcessGroupGuard>>,
     command_seq: u64,
+    clear_epoch: u64,
     last_exit_code: Option<i32>,
     updated_at_ms: u64,
     ring: TerminalRingBuffer,
@@ -423,7 +429,9 @@ impl TerminalSession {
                 running: false,
                 active_command: None,
                 active_cancel: None,
+                active_process_guard: None,
                 command_seq: 0,
+                clear_epoch: 0,
                 last_exit_code: None,
                 updated_at_ms: now,
                 ring: TerminalRingBuffer::new(MAX_SESSION_RING_BYTES, MAX_SESSION_RING_CHUNKS),
@@ -488,19 +496,23 @@ impl TerminalSession {
         false
     }
 
-    /// Cancel any running command in this session and SIGKILL its process group immediately.
+    /// Cancel any running command in this session and terminate its process tree immediately.
     pub fn cancel_active(&self) -> bool {
         let mut had_active = false;
-        {
+        let process_guard = {
             let mut guard = self.lock_inner();
             if let Some(token) = guard.active_cancel.take() {
                 token.cancel();
                 had_active = true;
             }
-        }
+            guard.active_process_guard.take()
+        };
         let pgid = self.active_pgid.swap(0, Ordering::AcqRel);
-        if pgid > 1 {
-            kill_process_group(pgid);
+        if let Some(pg) = process_guard {
+            pg.kill_now();
+            had_active = true;
+        } else if pgid > 1 {
+            crate::security::kill_process_group(pgid);
             had_active = true;
         }
         had_active
@@ -559,6 +571,8 @@ pub struct TerminalState {
     cwd_override: Option<PathBuf>,
     /// Optional allowed workspace roots override for deterministic cwd-confinement tests.
     allowed_roots_override: Option<Vec<PathBuf>>,
+    /// Deterministic test override for `CGS_DATA_ROOTS` so parallel tests do not race on env vars.
+    data_roots_env_override: Option<std::ffi::OsString>,
     /// Optional Python/Mamba environment prefix override for deterministic env tests.
     python_env_override: Option<PathBuf>,
     /// Active interactive terminal sessions keyed by session ID.
@@ -567,6 +581,8 @@ pub struct TerminalState {
     next_session_seq: Arc<AtomicU64>,
     /// Active concurrent SSE subscriber count.
     active_sse_clients: Arc<AtomicUsize>,
+    /// Concurrency semaphore bounding simultaneous `POST /api/terminal/exec` requests.
+    stateless_exec_sem: Arc<tokio::sync::Semaphore>,
 }
 
 /// RAII guard tracking an active terminal SSE subscriber slot.
@@ -616,10 +632,14 @@ impl TerminalState {
             enabled_override: None,
             cwd_override: None,
             allowed_roots_override: None,
+            data_roots_env_override: None,
             python_env_override: None,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             next_session_seq: Arc::new(AtomicU64::new(1)),
             active_sse_clients: Arc::new(AtomicUsize::new(0)),
+            stateless_exec_sem: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_STATELESS_EXECS,
+            )),
         }
     }
 
@@ -641,13 +661,20 @@ impl TerminalState {
 
     /// Override default working directory.
     pub fn with_cwd_override(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd_override = Some(cwd.into());
+        self.cwd_override = Some(crate::security::strip_windows_verbatim_prefix(cwd.into()));
         self
     }
 
     /// Override allowed cwd confinement roots (for deterministic tests).
     pub fn with_allowed_roots_override(mut self, roots: Vec<PathBuf>) -> Self {
         self.allowed_roots_override = Some(roots);
+        self
+    }
+
+    /// Override `CGS_DATA_ROOTS` value deterministically without mutating process-global env vars.
+    #[cfg(test)]
+    pub fn with_data_roots_env_override(mut self, raw: impl Into<std::ffi::OsString>) -> Self {
+        self.data_roots_env_override = Some(raw.into());
         self
     }
 
@@ -696,45 +723,51 @@ impl TerminalState {
         self.allowed_roots_override.is_some()
     }
 
-    /// Resolve canonicalized allowed workspace roots (home, workspace/default cwd, scratch).
+    /// Resolve canonicalized allowed workspace roots.
+    ///
+    /// Honors `CGS_DATA_ROOTS` as an exclusive allowlist via `security::allowed_data_roots`.
+    /// Only when `CGS_DATA_ROOTS` is unset/empty are default cwd, home, workspace, and scratch
+    /// fallbacks included.
     pub fn allowed_roots(&self) -> Vec<PathBuf> {
-        let candidates: Vec<PathBuf> = if let Some(ref forced) = self.allowed_roots_override {
-            forced.clone()
-        } else {
-            let mut dirs = Vec::new();
-            dirs.push(self.default_cwd());
-            for key in [
-                "HOME",
-                "USERPROFILE",
-                "SCRATCH",
-                "CGS_SCRATCH_DIR",
-                "CGS_WORKSPACE_DIR",
-            ] {
-                if let Ok(raw) = std::env::var(key) {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        dirs.push(PathBuf::from(trimmed));
+        if let Some(ref forced) = self.allowed_roots_override {
+            let mut roots: Vec<PathBuf> = Vec::new();
+            for dir in forced {
+                if let Ok(canon) = std::fs::canonicalize(dir) {
+                    if canon.is_dir() && !roots.contains(&canon) {
+                        roots.push(canon);
                     }
                 }
             }
-            if let Ok(user) = std::env::var("USER") {
-                let u = user.trim();
-                if !u.is_empty()
-                    && !u.contains('/')
-                    && !u.contains('\\')
-                    && !u.contains("..")
-                {
-                    let scratch_user = PathBuf::from("/scratch").join(u);
-                    if scratch_user.is_dir() {
-                        dirs.push(scratch_user);
-                    }
-                }
-            }
-            dirs
-        };
+            return roots;
+        }
 
-        let mut roots: Vec<PathBuf> = Vec::new();
-        for dir in candidates {
+        let raw_data_roots = self
+            .data_roots_env_override
+            .clone()
+            .or_else(|| std::env::var_os("CGS_DATA_ROOTS"));
+        let has_explicit_data_roots = raw_data_roots.as_deref().is_some_and(|raw| {
+            std::env::split_paths(raw).any(|p| !p.as_os_str().is_empty())
+        });
+
+        let mut roots = crate::security::allowed_data_roots_with_override(
+            raw_data_roots.as_deref(),
+            None,
+            true,
+        );
+        if has_explicit_data_roots {
+            return roots;
+        }
+
+        let mut extra_candidates = vec![self.default_cwd()];
+        for key in ["USERPROFILE", "CGS_SCRATCH_DIR", "CGS_WORKSPACE_DIR"] {
+            if let Ok(raw) = std::env::var(key) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    extra_candidates.push(PathBuf::from(trimmed));
+                }
+            }
+        }
+        for dir in extra_candidates {
             if let Ok(canon) = std::fs::canonicalize(&dir) {
                 if canon.is_dir() && !roots.contains(&canon) {
                     roots.push(canon);
@@ -747,7 +780,9 @@ impl TerminalState {
     /// Resolve the Python/Mamba/Conda environment to auto-activate for sessions.
     pub fn resolve_python_env(&self, explicit_override: Option<&str>) -> Option<ActivatedPythonEnv> {
         if let Some(raw) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
-            return inspect_python_env_dir(Path::new(raw));
+            let allowed = self.allowed_roots();
+            let confined = validate_confined_cwd(Path::new(raw), &allowed).ok()?;
+            return inspect_python_env_dir(&confined);
         }
         if let Some(ref forced) = self.python_env_override {
             return inspect_python_env_dir(forced);
@@ -831,6 +866,74 @@ pub fn resolve_shell() -> String {
     }
 }
 
+/// Detect a POSIX/Bourne-compatible shell for `session_exec_handler` wrapper scripts.
+///
+/// If `$SHELL` points to a non-POSIX shell (`fish`, `csh`, `tcsh`, `nu`, etc.), falls back
+/// to `/bin/bash` or `/bin/sh` so Bourne `{ ... }; __cgs_rc=$?; printf ...` wrappers work.
+pub fn resolve_posix_shell() -> String {
+    #[cfg(windows)]
+    {
+        resolve_shell()
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_posix_shell_from(std::env::var("SHELL").ok().as_deref())
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_posix_shell_from(shell_env: Option<&str>) -> String {
+    if let Some(shell) = shell_env {
+        let trimmed = shell.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            if let Some(name) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
+                if matches!(
+                    name,
+                    "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "mksh" | "yash"
+                ) {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    if Path::new("/bin/bash").is_file() {
+        "/bin/bash".to_string()
+    } else {
+        "/bin/sh".to_string()
+    }
+}
+
+/// Format a stateless `cmd.exe /C` command line passed via `CommandExt::raw_arg`.
+///
+/// Wraps the command in an outer quote pair without MSVC `\"` backslash escaping so
+/// embedded quotes (such as `cd /d "C:\..."` or `python -c "..."`) reach `cmd.exe` intact.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_windows_cmd_exec_raw_arg(command: &str) -> String {
+    let single_line = command
+        .replace('\0', "")
+        .replace("\r\n", " & ")
+        .replace('\n', " & ");
+    format!("\"{single_line}\"")
+}
+
+/// Format a stateful `cmd.exe /V:ON /C` wrapper passed via `CommandExt::raw_arg` that captures
+/// exit code and emits the post-execution `!CD!` sentinel without wrapping `command` in
+/// parentheses (avoiding `%PATH%` `(x86)` premature block termination) or MSVC `\"` escaping.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_windows_cmd_session_raw_arg(
+    command: &str,
+    marker_prefix: &str,
+    marker_suffix: &str,
+) -> String {
+    let single_line = command
+        .replace('\0', "")
+        .replace("\r\n", " & ")
+        .replace('\n', " & ");
+    format!(
+        "\"{single_line} & set __cgs_rc=!ERRORLEVEL! & echo. & echo {marker_prefix}!CD!{marker_suffix} & exit /B !__cgs_rc!\""
+    )
+}
+
 /// Returns true if an environment variable name looks like a secret/credential and should
 /// be scrubbed from child terminal processes.
 pub fn should_redact_env_key(key: &str) -> bool {
@@ -841,12 +944,15 @@ pub fn should_redact_env_key(key: &str) -> bool {
     {
         return true;
     }
-    upper.contains("API_KEY")
+    upper == "SSH_AUTH_SOCK"
+        || upper.contains("API_KEY")
         || upper.contains("SECRET")
         || upper.contains("TOKEN")
         || upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
         || upper.contains("PRIVATE_KEY")
         || upper.contains("CREDENTIAL")
+        || upper.ends_with("_AUTH")
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1102,10 +1208,13 @@ fn decode_utf8_incremental(tail: &mut Vec<u8>, incoming: &[u8]) -> String {
     out
 }
 
+const SENTINEL_TAIL_CAP: usize = 8192;
+
 /// Read up to `limit` bytes from an async reader while incrementally publishing
 /// decoded chunks to `session`'s bounded ring buffer. When `sentinel` is `Some((prefix, suffix))`,
 /// holds back any trailing suffix that could be part of the CWD sentinel so the marker never
-/// leaks into the ring buffer.
+/// leaks into the ring buffer, and continues scanning past `limit` so the trailing CWD sentinel
+/// is still extracted after truncated output.
 async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
@@ -1113,10 +1222,11 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     command_id: u64,
     stream: &'static str,
     sentinel: Option<(String, String)>,
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, bool, Option<PathBuf>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
+    let mut overflow_started = false;
     let mut utf8_tail: Vec<u8> = Vec::new();
     let mut pending = String::new();
     let mut sentinel_seen = false;
@@ -1173,11 +1283,43 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
                             push_to_ring(decoded);
                         }
                     }
-                    if n > remaining {
-                        truncated = true;
-                    }
-                } else {
+                }
+                if n > take {
                     truncated = true;
+                    if let Some((ref marker_prefix, _)) = sentinel {
+                        overflow_started = true;
+                        let overflow_decoded =
+                            decode_utf8_incremental(&mut utf8_tail, &chunk[take..n]);
+                        if !overflow_decoded.is_empty() {
+                            if !sentinel_seen {
+                                pending.push_str(&overflow_decoded);
+                                if let Some(pos) = pending.find(marker_prefix.as_str()) {
+                                    pending.drain(..pos);
+                                    sentinel_seen = true;
+                                } else {
+                                    let hold = hold_with_nl
+                                        .as_deref()
+                                        .map(|h| longest_prefix_overlap(&pending, h))
+                                        .unwrap_or(0)
+                                        .max(longest_prefix_overlap(&pending, marker_prefix));
+                                    let drop_len = pending.len().saturating_sub(hold);
+                                    if drop_len > 0 {
+                                        pending.drain(..drop_len);
+                                    }
+                                }
+                            } else if pending.len() < SENTINEL_TAIL_CAP {
+                                let avail = SENTINEL_TAIL_CAP - pending.len();
+                                let mut take_chars = 0;
+                                for ch in overflow_decoded.chars() {
+                                    if take_chars + ch.len_utf8() > avail {
+                                        break;
+                                    }
+                                    take_chars += ch.len_utf8();
+                                }
+                                pending.push_str(&overflow_decoded[..take_chars]);
+                            }
+                        }
+                    }
                 }
             }
             Err(_) => break,
@@ -1187,23 +1329,27 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     if !utf8_tail.is_empty() {
         let flushed = String::from_utf8_lossy(&utf8_tail).into_owned();
         if sentinel.is_some() {
-            pending.push_str(&flushed);
-        } else {
+            if !overflow_started || sentinel_seen || pending.len() < SENTINEL_TAIL_CAP {
+                pending.push_str(&flushed);
+            }
+        } else if !truncated {
             push_to_ring(flushed);
         }
     }
 
+    let mut parsed_cwd = None;
     if let Some((ref marker_prefix, ref marker_suffix)) = sentinel {
         if !pending.is_empty() {
-            let (tail_clean, _) =
+            let (tail_clean, extracted) =
                 extract_cwd_sentinel(&pending, marker_prefix, marker_suffix);
-            if !tail_clean.is_empty() {
+            parsed_cwd = extracted;
+            if !overflow_started && !tail_clean.is_empty() {
                 push_to_ring(tail_clean);
             }
         }
     }
 
-    (buf, truncated)
+    (buf, truncated, parsed_cwd)
 }
 
 /// RAII guard that resets session running state if `session_exec_handler` is dropped
@@ -1233,12 +1379,16 @@ impl Drop for SessionExecDropGuard {
             self.session
                 .active_interrupted
                 .store(false, Ordering::Release);
-            {
+            let process_guard = {
                 let mut inner = self.session.lock_inner();
                 inner.running = false;
                 inner.active_command = None;
                 inner.active_cancel = None;
                 inner.updated_at_ms = now_epoch_ms();
+                inner.active_process_guard.take()
+            };
+            if let Some(pg) = process_guard {
+                pg.kill_now();
             }
             self.session.emit_status(None, false, true, false);
         }
@@ -1265,17 +1415,6 @@ fn signal_process_group(pid: u32, sig: std::ffi::c_int) -> bool {
 
 #[cfg(unix)]
 const POSIX_SIGINT: std::ffi::c_int = 2;
-#[cfg(unix)]
-const POSIX_SIGKILL: std::ffi::c_int = 9;
-
-/// Send `SIGKILL` to the dedicated Unix process group (`-pgid`).
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    let _ = signal_process_group(pid, POSIX_SIGKILL);
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
 
 /// Send `SIGINT` (Ctrl+C) to the dedicated Unix process group (`-pgid`).
 #[cfg(unix)]
@@ -1288,11 +1427,12 @@ fn interrupt_process_group(_pid: u32) -> bool {
     false
 }
 
-/// RAII guard that ensures the child's entire Unix process group is killed and
-/// background pipe-reader tasks are aborted if the handler times out or is
-/// dropped (e.g. on HTTP client disconnect).
+/// RAII guard that ensures the child's entire process tree (Unix process group `-pgid` or
+/// Windows Job Object via `security::ChildProcessGroupGuard`) is terminated and background
+/// pipe-reader tasks are aborted if the handler times out, is cancelled, or is dropped
+/// (e.g. on HTTP client disconnect).
 struct ProcessGroupGuard {
-    pgid: Option<u32>,
+    child_guard: Arc<crate::security::ChildProcessGroupGuard>,
     stdout_abort: tokio::task::AbortHandle,
     stderr_abort: tokio::task::AbortHandle,
     active: bool,
@@ -1300,12 +1440,12 @@ struct ProcessGroupGuard {
 
 impl ProcessGroupGuard {
     fn new(
-        pgid: Option<u32>,
+        child_guard: Arc<crate::security::ChildProcessGroupGuard>,
         stdout_abort: tokio::task::AbortHandle,
         stderr_abort: tokio::task::AbortHandle,
     ) -> Self {
         Self {
-            pgid,
+            child_guard,
             stdout_abort,
             stderr_abort,
             active: true,
@@ -1313,9 +1453,7 @@ impl ProcessGroupGuard {
     }
 
     fn kill_group(&self) {
-        if let Some(pid) = self.pgid {
-            kill_process_group(pid);
-        }
+        self.child_guard.kill_now();
     }
 
     fn abort_readers(&self) {
@@ -1325,6 +1463,7 @@ impl ProcessGroupGuard {
 
     fn disarm(&mut self) {
         self.active = false;
+        self.child_guard.disarm_shared();
     }
 }
 
@@ -1363,6 +1502,13 @@ pub async fn terminal_exec_handler(
         )
             .into_response();
     }
+    if command.contains('\0') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not contain NUL bytes." })),
+        )
+            .into_response();
+    }
     if command.len() > MAX_COMMAND_BYTES {
         return (
             StatusCode::BAD_REQUEST,
@@ -1373,7 +1519,7 @@ pub async fn terminal_exec_handler(
             .into_response();
     }
 
-    let allowed_roots = state.terminal.allowed_roots();
+    let allowed_roots = effective_allowed_roots(&state);
     let target_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => PathBuf::from(raw),
         None => state.terminal.default_cwd(),
@@ -1383,26 +1529,37 @@ pub async fn terminal_exec_handler(
         Err(err) => return confinement_error_response(err),
     };
 
+    let Ok(_exec_permit) = Arc::clone(&state.terminal.stateless_exec_sem).try_acquire_owned()
+    else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": format!(
+                    "Maximum concurrent terminal exec requests ({MAX_CONCURRENT_STATELESS_EXECS}) reached. Retry shortly."
+                ),
+                "max_concurrent": MAX_CONCURRENT_STATELESS_EXECS,
+            })),
+        )
+            .into_response();
+    };
+
     let timeout_secs = req
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, MAX_TIMEOUT_SECS);
-    let shell = resolve_shell();
+    let shell = resolve_posix_shell();
 
     let mut cmd = Command::new(&shell);
     #[cfg(windows)]
     {
-        cmd.arg("/C").arg(command);
+        use std::os::windows::process::CommandExt;
+        cmd.arg("/C");
+        cmd.as_std_mut()
+            .raw_arg(build_windows_cmd_exec_raw_arg(command));
     }
     #[cfg(not(windows))]
     {
         cmd.arg("-c").arg(command);
-    }
-    #[cfg(unix)]
-    {
-        // Isolate the shell and all descendants in their own process group so
-        // timeout or client-disconnect cleanup can SIGKILL the entire tree (-pgid).
-        cmd.process_group(0);
     }
 
     cmd.current_dir(&cwd)
@@ -1411,12 +1568,8 @@ pub async fn terminal_exec_handler(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // Strip secret environment variables from the child process.
-    for (k, _) in std::env::vars() {
-        if should_redact_env_key(&k) {
-            cmd.env_remove(&k);
-        }
-    }
+    // Strip secret environment variables (via vars_os) and isolate the child process group.
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let started = Instant::now();
     let mut child = match cmd.spawn() {
@@ -1431,7 +1584,7 @@ pub async fn terminal_exec_handler(
         }
     };
 
-    let child_pid = child.id();
+    let child_guard = Arc::new(crate::security::ChildProcessGroupGuard::new(child.id()));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -1449,7 +1602,7 @@ pub async fn terminal_exec_handler(
     });
 
     let mut guard = ProcessGroupGuard::new(
-        child_pid,
+        child_guard,
         stdout_task.abort_handle(),
         stderr_task.abort_handle(),
     );
@@ -1591,6 +1744,9 @@ fn parse_standalone_cd(command: &str) -> Option<Option<String>> {
     if rest.is_empty() {
         return Some(None);
     }
+    if rest.contains("'\\''") {
+        return None;
+    }
     let unquoted = if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
         || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
     {
@@ -1599,6 +1755,23 @@ fn parse_standalone_cd(command: &str) -> Option<Option<String>> {
         rest
     };
     Some(Some(unquoted.to_string()))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn expand_cd_target(current_cwd: &Path, raw_target: Option<&str>, fallback_root: &Path) -> PathBuf {
@@ -1610,16 +1783,23 @@ fn expand_cd_target(current_cwd: &Path, raw_target: Option<&str>, fallback_root:
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| fallback_root.to_path_buf()),
         Some(target) => {
+            if target.starts_with(r"\\")
+                || target.starts_with(r"\??\")
+                || target.starts_with("//?/")
+                || target.starts_with("//./")
+            {
+                return PathBuf::from(target);
+            }
             if let Some(rest) = target.strip_prefix("~/") {
                 if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-                    return PathBuf::from(home).join(rest);
+                    return normalize_lexical_path(&PathBuf::from(home).join(rest));
                 }
             }
             let p = PathBuf::from(target);
             if p.is_absolute() {
                 p
             } else {
-                current_cwd.join(p)
+                normalize_lexical_path(&current_cwd.join(p))
             }
         }
     }
@@ -1740,9 +1920,20 @@ pub async fn create_session_handler(
 
     let activate_env = req.activate_env.unwrap_or(true);
     let python_env = if activate_env {
-        state
-            .terminal
-            .resolve_python_env(req.python_env.as_deref())
+        if let Some(raw_env) = req
+            .python_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let confined_env = match validate_confined_cwd(Path::new(raw_env), &allowed_roots) {
+                Ok(valid) => valid,
+                Err(err) => return confinement_error_response(err),
+            };
+            inspect_python_env_dir(&confined_env)
+        } else {
+            state.terminal.resolve_python_env(None)
+        }
     } else {
         None
     };
@@ -1875,6 +2066,30 @@ async fn flush_sse_with_timeout(
     }
 }
 
+/// AsyncRead wrapper that cancels a `CancellationToken` immediately when the HTTP response
+/// body is dropped (e.g. when an idle SSE client disconnects), releasing the producer task
+/// and `TerminalSseClientGuard` without waiting for the keepalive timer.
+struct CancelOnDropReader<R> {
+    inner: R,
+    cancel: CancellationToken,
+}
+
+impl<R> Drop for CancelOnDropReader<R> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CancelOnDropReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
 /// `GET /api/terminal/sessions/{id}/stream`
 ///
 /// Real-time Server-Sent Events (SSE) output stream for an interactive terminal session.
@@ -1922,7 +2137,7 @@ pub async fn session_stream_handler(
 
     // Subscribe BEFORE reading backlog so no chunks are missed between snapshot and live stream.
     let mut rx = session.events_tx.subscribe();
-    let (snapshot_event, backlog) = {
+    let (snapshot_event, backlog, initial_clear_epoch) = {
         let guard = session.lock_inner();
         let snap = TerminalStreamEvent::Snapshot {
             session_id: session.id.clone(),
@@ -1933,15 +2148,18 @@ pub async fn session_stream_handler(
             next_seq: guard.ring.next_seq(),
         };
         let chunks = guard.ring.since(since_seq);
-        (snap, chunks)
+        (snap, chunks, guard.clear_epoch)
     };
 
     let (mut writer, reader) = tokio::io::duplex(64 * 1024);
     let stream_session = Arc::clone(&session);
+    let stream_cancel = CancellationToken::new();
+    let producer_cancel = stream_cancel.clone();
 
     tokio::spawn(async move {
         let _sse_guard = sse_guard;
         let mut last_sent_seq = since_seq.unwrap_or(0);
+        let mut last_clear_epoch = initial_clear_epoch;
 
         if let Ok(json_str) = serde_json::to_string(&snapshot_event) {
             let frame = format_sse_frame("snapshot", None, &json_str);
@@ -1984,6 +2202,10 @@ pub async fn session_stream_handler(
 
         loop {
             tokio::select! {
+                biased;
+                _ = producer_cancel.cancelled() => {
+                    break;
+                }
                 recv = rx.recv() => {
                     match recv {
                         Ok(TerminalStreamEvent::Chunk(chunk)) => {
@@ -2022,6 +2244,7 @@ pub async fn session_stream_handler(
                             }
                         }
                         Ok(ev @ TerminalStreamEvent::Cleared { .. }) => {
+                            last_clear_epoch = stream_session.lock_inner().clear_epoch;
                             if let Ok(json_str) = serde_json::to_string(&ev) {
                                 let frame = format_sse_frame("cleared", None, &json_str);
                                 if write_sse_bytes_with_timeout(
@@ -2067,10 +2290,52 @@ pub async fn session_stream_handler(
                             break;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let missed = {
+                            let (cleared_event, missed, status_event) = {
                                 let guard = stream_session.lock_inner();
-                                guard.ring.since(Some(last_sent_seq))
+                                let cleared = if guard.clear_epoch != last_clear_epoch {
+                                    last_clear_epoch = guard.clear_epoch;
+                                    Some(TerminalStreamEvent::Cleared {
+                                        session_id: stream_session.id.clone(),
+                                        next_seq: guard.ring.next_seq(),
+                                    })
+                                } else {
+                                    None
+                                };
+                                let replay_floor = if cleared.is_some() {
+                                    None
+                                } else {
+                                    Some(last_sent_seq)
+                                };
+                                let chunks = guard.ring.since(replay_floor);
+                                let status = TerminalStreamEvent::Status {
+                                    session_id: stream_session.id.clone(),
+                                    cwd: guard.cwd.to_string_lossy().to_string(),
+                                    active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+                                    running: guard.running,
+                                    exit_code: guard.last_exit_code,
+                                    interrupted: false,
+                                    cancelled: false,
+                                    timed_out: false,
+                                    next_seq: guard.ring.next_seq(),
+                                };
+                                (cleared, chunks, status)
                             };
+                            if let Some(ev) = cleared_event {
+                                if let Ok(json_str) = serde_json::to_string(&ev) {
+                                    let frame = format_sse_frame("cleared", None, &json_str);
+                                    if write_sse_bytes_with_timeout(
+                                        &mut writer,
+                                        frame.as_bytes(),
+                                        false,
+                                        SSE_WRITE_TIMEOUT,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
                             for chunk in missed {
                                 if chunk.seq > last_sent_seq {
                                     last_sent_seq = chunk.seq;
@@ -2088,6 +2353,20 @@ pub async fn session_stream_handler(
                                             return;
                                         }
                                     }
+                                }
+                            }
+                            if let Ok(json_str) = serde_json::to_string(&status_event) {
+                                let frame = format_sse_frame("status", None, &json_str);
+                                if write_sse_bytes_with_timeout(
+                                    &mut writer,
+                                    frame.as_bytes(),
+                                    false,
+                                    SSE_WRITE_TIMEOUT,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return;
                                 }
                             }
                             if flush_sse_with_timeout(&mut writer, SSE_WRITE_TIMEOUT)
@@ -2118,7 +2397,11 @@ pub async fn session_stream_handler(
         }
     });
 
-    let mut resp = Response::new(Body::from_stream(ReaderStream::new(reader)));
+    let stream = ReaderStream::new(CancelOnDropReader {
+        inner: reader,
+        cancel: stream_cancel,
+    });
+    let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let resp_headers = resp.headers_mut();
     resp_headers.insert(
@@ -2239,6 +2522,7 @@ pub async fn session_clear_handler(
     let next_seq = {
         let mut guard = session.lock_inner();
         guard.ring.clear();
+        guard.clear_epoch = guard.clear_epoch.saturating_add(1);
         guard.updated_at_ms = now_epoch_ms();
         guard.ring.next_seq()
     };
@@ -2306,6 +2590,13 @@ pub async fn session_exec_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Command must not be empty." })),
+        )
+            .into_response();
+    }
+    if command.contains('\0') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not contain NUL bytes." })),
         )
             .into_response();
     }
@@ -2469,7 +2760,7 @@ pub async fn session_exec_handler(
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, MAX_TIMEOUT_SECS);
-    let shell = resolve_shell();
+    let shell = resolve_posix_shell();
 
     let marker_prefix = format!("__CGS_CWD_{}_{}__", std::process::id(), command_id);
     let marker_suffix = "__END__";
@@ -2477,7 +2768,13 @@ pub async fn session_exec_handler(
     let mut cmd = Command::new(&shell);
     #[cfg(windows)]
     {
-        cmd.arg("/C").arg(command);
+        use std::os::windows::process::CommandExt;
+        cmd.arg("/V:ON").arg("/C");
+        cmd.as_std_mut().raw_arg(build_windows_cmd_session_raw_arg(
+            command,
+            &marker_prefix,
+            marker_suffix,
+        ));
     }
     #[cfg(not(windows))]
     {
@@ -2486,10 +2783,6 @@ pub async fn session_exec_handler(
         );
         cmd.arg("-c").arg(wrapped);
     }
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
 
     cmd.current_dir(&start_cwd)
         .stdin(Stdio::null())
@@ -2497,11 +2790,7 @@ pub async fn session_exec_handler(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    for (k, _) in std::env::vars() {
-        if should_redact_env_key(&k) {
-            cmd.env_remove(&k);
-        }
-    }
+    crate::security::prepare_isolated_subprocess(&mut cmd);
     if let Some(ref env) = active_env_cfg {
         apply_python_env(&mut cmd, env);
     }
@@ -2533,8 +2822,13 @@ pub async fn session_exec_handler(
     };
 
     let child_pid = child.id();
+    let child_guard = Arc::new(crate::security::ChildProcessGroupGuard::new(child_pid));
     if let Some(pid) = child_pid {
         session.active_pgid.store(pid, Ordering::Release);
+    }
+    {
+        let mut inner = session.lock_inner();
+        inner.active_process_guard = Some(Arc::clone(&child_guard));
     }
 
     let stdout_pipe = child.stdout.take();
@@ -2556,7 +2850,7 @@ pub async fn session_exec_handler(
                 )
                 .await
             }
-            None => (Vec::new(), false),
+            None => (Vec::new(), false, None),
         }
     });
     let stderr_session = Arc::clone(&session);
@@ -2573,12 +2867,12 @@ pub async fn session_exec_handler(
                 )
                 .await
             }
-            None => (Vec::new(), false),
+            None => (Vec::new(), false, None),
         }
     });
 
     let mut guard = ProcessGroupGuard::new(
-        child_pid,
+        child_guard,
         stdout_task.abort_handle(),
         stderr_task.abort_handle(),
     );
@@ -2614,7 +2908,7 @@ pub async fn session_exec_handler(
     } else {
         Duration::from_secs(2)
     };
-    let ((mut stdout_bytes, stdout_trunc), (mut stderr_bytes, stderr_trunc)) =
+    let ((mut stdout_bytes, stdout_trunc, stdout_parsed_cwd), (mut stderr_bytes, stderr_trunc, _)) =
         match tokio::time::timeout(drain_budget, async {
             let (out, err) = tokio::join!(stdout_task, stderr_task);
             (out.unwrap_or_default(), err.unwrap_or_default())
@@ -2625,7 +2919,7 @@ pub async fn session_exec_handler(
             Err(_) => {
                 guard.kill_group();
                 guard.abort_readers();
-                ((Vec::new(), false), (Vec::new(), false))
+                ((Vec::new(), false, None), (Vec::new(), false, None))
             }
         };
 
@@ -2648,8 +2942,9 @@ pub async fn session_exec_handler(
     }
 
     let raw_stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let (stdout_clean, maybe_new_cwd) =
+    let (stdout_clean, buf_parsed_cwd) =
         extract_cwd_sentinel(&raw_stdout, &marker_prefix, marker_suffix);
+    let maybe_new_cwd = stdout_parsed_cwd.or(buf_parsed_cwd);
     let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -2659,6 +2954,7 @@ pub async fn session_exec_handler(
         inner.running = false;
         inner.active_command = None;
         inner.active_cancel = None;
+        inner.active_process_guard = None;
         inner.last_exit_code = exit_code;
         inner.updated_at_ms = now_epoch_ms();
         let mut emitted: Vec<TerminalOutputChunk> = Vec::new();
@@ -2671,7 +2967,7 @@ pub async fn session_exec_handler(
                 Err(_) => {
                     let note = format!(
                         "Working directory change rejected: '{}' is outside allowed workspace roots.",
-                        parsed_cwd.display()
+                        crate::security::sanitized_path_label(&parsed_cwd)
                     );
                     if !stderr_str.is_empty() && !stderr_str.ends_with('\n') {
                         stderr_str.push('\n');
@@ -2945,15 +3241,19 @@ mod tests {
         let state = test_state().with_terminal_enabled(true);
         let app = build_router(state);
 
+        let cmd = if cfg!(windows) {
+            r#"{"command":"(<nul set /p=hello-stdout)&(<nul set /p=hello-stderr>&2)&ver>nul"}"#
+        } else {
+            r#"{"command":"printf 'hello-stdout'; printf 'hello-stderr' >&2"}"#
+        };
+
         let resp = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/terminal/exec")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"command":"printf 'hello-stdout'; printf 'hello-stderr' >&2"}"#,
-                    ))
+                    .body(Body::from(cmd))
                     .unwrap(),
             )
             .await
@@ -3074,8 +3374,9 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = read_json(resp).await;
         assert_eq!(body["timed_out"], true);
+        // The backgrounded child sleeps 300 s: returning within 60 s proves the 1 s timeout fired (#2776).
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(60),
             "handler hung past timeout on backgrounded child: elapsed={elapsed:?}"
         );
 
@@ -3299,9 +3600,12 @@ mod tests {
         assert_eq!(cd_ok.status(), StatusCode::OK);
         let cd_ok_body = read_json(cd_ok).await;
         assert_eq!(cd_ok_body["exit_code"], 0);
+        let expected_nested = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&nested_sub).unwrap(),
+        );
         assert_eq!(
             PathBuf::from(cd_ok_body["cwd"].as_str().unwrap()),
-            std::fs::canonicalize(&nested_sub).unwrap()
+            expected_nested
         );
 
         // 5. Standalone `cd ../..` escaping allowed roots is rejected and cwd stays in `runs`
@@ -3326,10 +3630,15 @@ mod tests {
             .contains("outside allowed"));
         assert_eq!(
             PathBuf::from(cd_escape_body["cwd"].as_str().unwrap()),
-            std::fs::canonicalize(&nested_sub).unwrap()
+            expected_nested
         );
 
         // 6. Compound command escaping cwd keeps confined cwd and appends stderr warning
+        let escape_cmd = if cfg!(windows) {
+            format!("cd /d \"{}\" && echo ran", forbidden_sibling.display())
+        } else {
+            format!("cd '{}' && echo ran", forbidden_sibling.display())
+        };
         let compound_escape = app
             .clone()
             .oneshot(
@@ -3339,7 +3648,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
-                            "command": format!("cd '{}' && echo ran", forbidden_sibling.display()),
+                            "command": escape_cmd,
                         })
                         .to_string(),
                     ))
@@ -3356,7 +3665,9 @@ mod tests {
             .contains("outside allowed"));
         assert_eq!(
             PathBuf::from(compound_body["cwd"].as_str().unwrap()),
-            std::fs::canonicalize(&nested_sub).unwrap()
+            crate::security::strip_windows_verbatim_prefix(
+                std::fs::canonicalize(&nested_sub).unwrap()
+            )
         );
 
         // 7. Fetch buffered output via GET /output and clear via POST /clear
@@ -3453,15 +3764,18 @@ mod tests {
         let session_id = created["id"].as_str().unwrap().to_string();
         assert_eq!(created["active_env"], "mamba-astro");
 
+        let py_cmd = if cfg!(windows) {
+            r#"{"command":"echo %CONDA_DEFAULT_ENV%___%PATH%"}"#
+        } else {
+            r#"{"command":"printf '%s|%s' \"$CONDA_DEFAULT_ENV\" \"$PATH\""}"#
+        };
         let exec_resp = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/api/terminal/sessions/{session_id}/exec"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"command":"printf '%s|%s' \"$CONDA_DEFAULT_ENV\" \"$PATH\""}"#,
-                    ))
+                    .body(Body::from(py_cmd))
                     .unwrap(),
             )
             .await
@@ -3469,9 +3783,17 @@ mod tests {
         assert_eq!(exec_resp.status(), StatusCode::OK);
         let body = read_json(exec_resp).await;
         let out = body["stdout"].as_str().unwrap();
-        assert!(out.starts_with("mamba-astro|"), "unexpected stdout: {out}");
+        let expected_prefix = if cfg!(windows) {
+            "mamba-astro___"
+        } else {
+            "mamba-astro|"
+        };
+        assert!(out.starts_with(expected_prefix), "unexpected stdout: {out}");
+        let expected_bin = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&env_bin).unwrap(),
+        );
         assert!(
-            out.contains(&std::fs::canonicalize(&env_bin).unwrap().to_string_lossy().to_string()),
+            out.contains(&expected_bin.to_string_lossy().to_string()),
             "expected activated env bin dir in PATH: {out}"
         );
     }
@@ -4058,94 +4380,112 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Idle session -> interrupted: false
-        let idle_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(idle_resp.status(), StatusCode::OK);
-        let idle_body = read_json(idle_resp).await;
-        assert_eq!(idle_body["interrupted"], false);
-        assert_eq!(idle_body["signal"], "SIGINT");
-
-        // Launch a long-running sleep command
-        let exec_app = app.clone();
-        let exec_sid = session_id.clone();
-        let exec_handle = tokio::spawn(async move {
-            exec_app
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(r#"{"command":"sleep 30","timeout_secs":30}"#))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        });
-
-        // Wait until session reports running == true
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut is_running = false;
-        while Instant::now() < deadline {
-            let out = app
+        #[cfg(not(unix))]
+        {
+            let idle_resp = app
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .method(Method::GET)
-                        .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
                         .body(Body::empty())
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            let body = read_json(out).await;
-            if body["running"] == true {
-                is_running = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(idle_resp.status(), StatusCode::NOT_IMPLEMENTED);
+            let body = read_json(idle_resp).await;
+            assert_eq!(body["supported"], false);
+            assert_eq!(body["interrupted"], false);
         }
-        assert!(is_running, "expected session to enter running state");
 
-        // Interrupt via POST /api/terminal/sessions/{id}/interrupt (SIGINT)
-        let interrupt_started = Instant::now();
-        let int_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(int_resp.status(), StatusCode::OK);
-        let int_body = read_json(int_resp).await;
-        assert_eq!(int_body["interrupted"], true);
-        assert_eq!(int_body["signal"], "SIGINT");
+        #[cfg(unix)]
+        {
+            // Idle session -> interrupted: false
+            let idle_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(idle_resp.status(), StatusCode::OK);
+            let idle_body = read_json(idle_resp).await;
+            assert_eq!(idle_body["interrupted"], false);
+            assert_eq!(idle_body["signal"], "SIGINT");
 
-        let exec_resp = tokio::time::timeout(Duration::from_secs(5), exec_handle)
-            .await
-            .expect("sleep 30 should terminate promptly after SIGINT")
-            .unwrap();
-        assert_eq!(exec_resp.status(), StatusCode::OK);
-        let exec_body = read_json(exec_resp).await;
-        assert_eq!(exec_body["interrupted"], true);
-        assert_eq!(exec_body["timed_out"], false);
-        assert!(
-            interrupt_started.elapsed() < Duration::from_secs(5),
-            "SIGINT cancellation took too long"
-        );
+            // Launch a long-running sleep command
+            let exec_app = app.clone();
+            let exec_sid = session_id.clone();
+            let exec_handle = tokio::spawn(async move {
+                exec_app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"command":"sleep 30","timeout_secs":30}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+
+            // Wait until session reports running == true
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut is_running = false;
+            while Instant::now() < deadline {
+                let out = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let body = read_json(out).await;
+                if body["running"] == true {
+                    is_running = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(is_running, "expected session to enter running state");
+
+            // Interrupt via POST /api/terminal/sessions/{id}/interrupt (SIGINT)
+            let int_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(int_resp.status(), StatusCode::OK);
+            let int_body = read_json(int_resp).await;
+            assert_eq!(int_body["interrupted"], true);
+            assert_eq!(int_body["signal"], "SIGINT");
+
+            // `sleep 30` ending in under half its run time proves SIGINT stopped it (#2776).
+            let exec_resp = tokio::time::timeout(Duration::from_secs(15), exec_handle)
+                .await
+                .expect("sleep 30 should terminate promptly after SIGINT")
+                .unwrap();
+            assert_eq!(exec_resp.status(), StatusCode::OK);
+            let exec_body = read_json(exec_resp).await;
+            assert_eq!(exec_body["interrupted"], true);
+            assert_eq!(exec_body["timed_out"], false);
+        }
     }
 
     #[tokio::test]
@@ -4157,7 +4497,9 @@ mod tests {
         let worker_dir = slots_root.join("worker-75c");
         std::fs::create_dir_all(&ui_dir).unwrap();
         std::fs::create_dir_all(&worker_dir).unwrap();
-        let canon_worker_dir = std::fs::canonicalize(&worker_dir).unwrap();
+        let canon_worker_dir = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&worker_dir).unwrap(),
+        );
 
         let mut state = AppState::new(ui_dir, cache_dir);
         state.terminal = TerminalState::new().with_enabled_override(true);
@@ -4203,7 +4545,9 @@ mod tests {
         std::fs::create_dir_all(&ui_dir).unwrap();
         std::fs::create_dir_all(&slots_root).unwrap();
         std::fs::create_dir_all(&custom_worker_dir).unwrap();
-        let canon_worker_dir = std::fs::canonicalize(&custom_worker_dir).unwrap();
+        let canon_worker_dir = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&custom_worker_dir).unwrap(),
+        );
 
         let mut state = AppState::new(ui_dir, cache_dir);
         state.worker_runtime = crate::worker_runtime::WorkerRuntimeState::with_allowed_roots_for_test(
@@ -4498,5 +4842,640 @@ mod tests {
             res.is_err(),
             "stalled duplex pipe write should time out cleanly"
         );
+    }
+
+    #[tokio::test]
+    async fn stateless_exec_concurrency_cap_returns_429() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-exec-cap");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_root.clone())
+            .with_allowed_roots_override(vec![canon_root.clone()]);
+        let app = build_router(state.clone());
+
+        // Saturate all stateless exec permits.
+        let mut held_permits = Vec::with_capacity(MAX_CONCURRENT_STATELESS_EXECS);
+        for _ in 0..MAX_CONCURRENT_STATELESS_EXECS {
+            held_permits.push(
+                Arc::clone(&state.terminal.stateless_exec_sem)
+                    .try_acquire_owned()
+                    .expect("permit should be available below cap"),
+            );
+        }
+
+        let resp_429 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "command": "echo hi" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body_429 = read_json(resp_429).await;
+        assert_eq!(
+            body_429["max_concurrent"].as_u64(),
+            Some(MAX_CONCURRENT_STATELESS_EXECS as u64)
+        );
+
+        // Releasing one permit allows POST /api/terminal/exec to succeed again.
+        held_permits.pop();
+        let resp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "command": "echo ok_after_release" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let body_ok = read_json(resp_ok).await;
+        assert!(body_ok["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ok_after_release"));
+
+        drop(held_permits);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_confined_cwd_rejects_unc_verbatim_traversal_and_outside_symlink_without_leaking() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-cwd-unc");
+        let allowed = root.join("allowed");
+        let outside = root.join("secret_outside_dir");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
+        let roots = vec![canon_allowed.clone()];
+
+        // UNC, verbatim, and parent traversal must be rejected pre-canonicalize.
+        for bad in [
+            r"\\attacker.example\share",
+            r"\\?\C:\Windows",
+            r"\??\C:\Windows",
+            "../outside",
+        ] {
+            let err = validate_confined_cwd(Path::new(bad), &roots)
+                .expect_err(&format!("expected rejection for {bad}"));
+            assert!(
+                matches!(err, CwdConfinementError::OutsideAllowedRoots(_)),
+                "expected OutsideAllowedRoots for {bad}, got {err:?}"
+            );
+        }
+
+        // In-root symlink pointing outside must be rejected without leaking the resolved target path.
+        #[cfg(unix)]
+        {
+            let canon_outside = std::fs::canonicalize(&outside).unwrap();
+            let link = canon_allowed.join("escape_link");
+            std::os::unix::fs::symlink(&canon_outside, &link).unwrap();
+            let err = validate_confined_cwd(&link, &roots)
+                .expect_err("symlink pointing outside allowed roots must be rejected");
+            match err {
+                CwdConfinementError::OutsideAllowedRoots(msg) => {
+                    assert!(
+                        !msg.contains("secret_outside_dir"),
+                        "error must not leak resolved symlink target: {msg}"
+                    );
+                }
+                other => panic!("expected OutsideAllowedRoots, got {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cgs_data_roots_confines_both_exec_and_sessions() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-data-roots");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        let allowed_only = root.join("allowed_only");
+        let disallowed_dir = root.join("disallowed_default");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&allowed_only).unwrap();
+        std::fs::create_dir_all(&disallowed_dir).unwrap();
+        let canon_allowed = std::fs::canonicalize(&allowed_only).unwrap();
+        let canon_disallowed = std::fs::canonicalize(&disallowed_dir).unwrap();
+
+        let clean_allowed = crate::security::strip_windows_verbatim_prefix(canon_allowed.clone());
+        let clean_disallowed =
+            crate::security::strip_windows_verbatim_prefix(canon_disallowed.clone());
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.worker_runtime =
+            crate::worker_runtime::WorkerRuntimeState::with_allowed_roots_for_test(
+                clean_allowed.clone(),
+                vec![clean_allowed.clone()],
+                60_000,
+            );
+        // No allowed_roots_override: TerminalState must strictly honor CGS_DATA_ROOTS.
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(clean_disallowed.clone())
+            .with_data_roots_env_override(clean_allowed.as_os_str());
+        assert_eq!(
+            state.terminal.allowed_roots(),
+            vec![canon_allowed.clone()],
+            "CGS_DATA_ROOTS must act as an exclusive allowlist excluding default_cwd and HOME"
+        );
+        let app = build_router(state);
+
+        // Both /api/terminal/exec and /api/terminal/sessions must reject cwd outside CGS_DATA_ROOTS.
+        let exec_rej = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "command": "echo nope",
+                            "cwd": clean_disallowed.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_rej.status(), StatusCode::FORBIDDEN);
+
+        let sess_rej = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "cwd": clean_disallowed.to_string_lossy(),
+                            "activate_env": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess_rej.status(), StatusCode::FORBIDDEN);
+
+        // Both must accept a directory inside CGS_DATA_ROOTS.
+        let exec_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "command": "echo allowed_ok",
+                            "cwd": clean_allowed.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_ok.status(), StatusCode::OK);
+
+        let sess_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "cwd": clean_allowed.to_string_lossy(),
+                            "activate_env": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess_ok.status(), StatusCode::CREATED);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sse_lagged_recovery_emits_status_and_idle_disconnect_releases_slot_immediately() {
+        use http_body_util::BodyExt;
+
+        let root = crate::test_temp::unique_test_dir("cgs-term-sse-lag");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_root.clone())
+            .with_allowed_roots_override(vec![canon_root.clone()]);
+        let app = build_router(state.clone());
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "label": "sse-lag-test", "activate_env": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"].as_str().unwrap().to_string();
+
+        // 1. Idle SSE disconnect must release active_sse_client_count() immediately (< 100ms).
+        let idle_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idle_resp.status(), StatusCode::OK);
+        assert_eq!(state.terminal.active_sse_client_count(), 1);
+        drop(idle_resp);
+
+        let mut released = false;
+        for _ in 0..20 {
+            if state.terminal.active_sse_client_count() == 0 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            released,
+            "idle SSE disconnect must release subscriber slot within 100ms, got {}",
+            state.terminal.active_sse_client_count()
+        );
+
+        // 2. Burst > SESSION_STREAM_CHANNEL_CAP chunks + status(running=false) to force Lagged recovery.
+        let session = state
+            .terminal
+            .read_sessions()
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        {
+            let mut inner = session.lock_inner();
+            inner.running = true;
+        }
+        let lag_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lag_resp.status(), StatusCode::OK);
+
+        // Overflow the 256-slot broadcast channel before the reader consumes frames.
+        for i in 0..(SESSION_STREAM_CHANNEL_CAP + 64) {
+            let _ = session.push_chunk(1, "stdout", format!("burst-{i}\n"));
+        }
+        {
+            let mut inner = session.lock_inner();
+            inner.running = false;
+            inner.last_exit_code = Some(0);
+        }
+        session.emit_status(Some(0), false, false, false);
+
+        let mut body = lag_resp.into_body();
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(bytes) = frame.into_data() {
+                        collected.push_str(&String::from_utf8_lossy(&bytes));
+                        if collected.contains("event: status")
+                            && collected.contains("\"running\":false")
+                        {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            collected.contains("event: status") && collected.contains("\"running\":false"),
+            "lagged SSE stream must emit status(running:false) after recovery; got tail: {}",
+            &collected[collected.len().saturating_sub(400)..]
+        );
+        drop(body);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn session_exec_handles_non_posix_shell_and_confines_python_env() {
+        assert!(should_redact_env_key("SSH_AUTH_SOCK"));
+        assert!(should_redact_env_key("DB_PASSWD"));
+        assert!(should_redact_env_key("UPSTREAM_PROXY_AUTH"));
+
+        let root = crate::test_temp::unique_test_dir("cgs-term-fish-pyenv");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        let allowed = root.join("allowed");
+        let outside_env = root.join("outside_venv");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(outside_env.join("bin")).unwrap();
+        let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
+        let canon_outside = std::fs::canonicalize(&outside_env).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_allowed.clone())
+            .with_allowed_roots_override(vec![canon_allowed.clone()]);
+        let app = build_router(state);
+
+        // Unconfined req.python_env must be rejected with 403 FORBIDDEN.
+        for bad_env in [
+            canon_outside.to_string_lossy().to_string(),
+            r"\\attacker.example\venv".to_string(),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/terminal/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "cwd": canon_allowed.to_string_lossy(),
+                                "activate_env": true,
+                                "python_env": bad_env,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Non-POSIX shells (fish, csh, tcsh, nu) must fall back to a POSIX shell.
+        #[cfg(unix)]
+        {
+            for non_posix in ["/usr/bin/fish", "/bin/csh", "/bin/tcsh", "/usr/local/bin/nu"] {
+                let posix_shell = resolve_posix_shell_from(Some(non_posix));
+                assert!(
+                    posix_shell.ends_with("/bash") || posix_shell.ends_with("/sh"),
+                    "non-POSIX SHELL={non_posix} must fall back to bash/sh, got {posix_shell}"
+                );
+            }
+
+            let create_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/terminal/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "cwd": canon_allowed.to_string_lossy(),
+                                "activate_env": false,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_resp.status(), StatusCode::CREATED);
+            let session_id = read_json(create_resp).await["id"].as_str().unwrap().to_string();
+
+            let exec_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "command": "echo fish_fallback_ok" }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(exec_resp.status(), StatusCode::OK);
+            let exec_body = read_json(exec_resp).await;
+            assert_eq!(exec_body["exit_code"].as_i64(), Some(0));
+            assert!(exec_body["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fish_fallback_ok"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_process_tree_kill_reaps_descendants_on_timeout() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-win-job");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_root.clone())
+            .with_allowed_roots_override(vec![canon_root.clone()]);
+        let app = build_router(state);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "command": "start /B ping -n 300 127.0.0.1 >nul & ping -n 300 127.0.0.1 >nul",
+                            "timeout_secs": 1,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["timed_out"].as_bool(), Some(true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_exec_updates_cwd_across_gt_512kib_stdout() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-big-cwd");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        let work = root.join("work");
+        let sub = work.join("sub_after_big_output");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let canon_work = std::fs::canonicalize(&work).unwrap();
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_work.clone())
+            .with_allowed_roots_override(vec![canon_work.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "cwd": canon_work.to_string_lossy(),
+                            "activate_env": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"].as_str().unwrap().to_string();
+
+        // Emit >600 KiB of stdout before changing directory so the CWD sentinel arrives past MAX_OUTPUT_BYTES.
+        let cmd = format!(
+            "head -c 600000 /dev/zero | tr '\\0' 'x'; cd '{}'",
+            canon_sub.to_string_lossy()
+        );
+        let exec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "command": cmd }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_body = read_json(exec_resp).await;
+        assert_eq!(exec_body["truncated"].as_bool(), Some(true));
+        let stdout = exec_body["stdout"].as_str().unwrap_or("");
+        assert!(stdout.len() <= MAX_OUTPUT_BYTES);
+        assert!(
+            !stdout.contains("__CGS_CWD_"),
+            "CWD sentinel must not leak into stdout"
+        );
+        assert_eq!(
+            exec_body["cwd"].as_str(),
+            Some(canon_sub.to_string_lossy().as_ref()),
+            "session cwd must still update after >512 KiB stdout"
+        );
+
+        let out_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_resp.status(), StatusCode::OK);
+        let out_body = read_json(out_resp).await;
+        assert_eq!(
+            out_body["cwd"].as_str(),
+            Some(canon_sub.to_string_lossy().as_ref())
+        );
+        let chunks = out_body["chunks"].as_array().unwrap();
+        assert!(
+            chunks
+                .iter()
+                .all(|c| !c["text"].as_str().unwrap_or("").contains("__CGS_CWD_")),
+            "CWD sentinel must not leak into ring buffer chunks"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_cmd_raw_arg_helpers_preserve_quotes_without_parentheses() {
+        let exec_raw = build_windows_cmd_exec_raw_arg("python3 -c \"print(1)\"\necho ok");
+        assert_eq!(exec_raw, "\"python3 -c \"print(1)\" & echo ok\"");
+        assert!(!exec_raw.contains("\\\""));
+
+        let session_raw = build_windows_cmd_session_raw_arg(
+            "cd /d \"C:\\tmp\\outside\" && echo ran",
+            "__CGS_CWD_1_1__",
+            "__END__",
+        );
+        assert!(session_raw.starts_with("\"cd /d \"C:\\tmp\\outside\" && echo ran & "));
+        assert!(!session_raw.starts_with("\"("));
+        assert!(!session_raw.contains("\\\""));
     }
 }

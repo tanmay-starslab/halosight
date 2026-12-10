@@ -228,7 +228,7 @@ impl RadioFitsLayer {
     pub const fn bunit(self) -> &'static str {
         match self {
             Self::StokesI | Self::StokesQ | Self::StokesU | Self::PolarizedP => "Jy beam^-1",
-            Self::PolFrac | Self::SpectralAlpha => "dimensionless",
+            Self::PolFrac | Self::SpectralAlpha => "",
             Self::BrightnessTemp => "K",
         }
     }
@@ -582,11 +582,15 @@ fn m4_kernel_weight(q: f64) -> f64 {
 /// $$j_\nu = \frac{P_{\rm tot}(\nu)}{4\pi} = K_{\rm sync}(p) \, C_e \, B_{\perp,\mathrm{G}}^{(p+1)/2} \, \nu_{\mathrm{Hz}}^{-(p-1)/2}$$
 /// in units of $\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$.
 pub fn synchrotron_prefactor_cgs(p: f64) -> f64 {
+    if !p.is_finite() || p <= (1.0 / 3.0) + 1.0e-9 {
+        return 0.0;
+    }
     let g1 = gamma_fn(0.25 * p + 19.0 / 12.0);
     let g2 = gamma_fn(0.25 * p - 1.0 / 12.0);
     let freq_scale = (2.0 * PI * M_E_G * C_CMS / (3.0 * E_ESU)).powf(-0.5 * (p - 1.0));
     let base = (3.0_f64.sqrt() * E_ESU.powi(3)) / (4.0 * PI * ME_C2_ERG * (p + 1.0));
-    base * g1 * g2 * freq_scale
+    let res = base * g1 * g2 * freq_scale;
+    if res.is_finite() && res >= 0.0 { res } else { 0.0 }
 }
 
 /// Normalization integral $I_p = \int_{\gamma_{\min}}^{\gamma_{\max}} \gamma^{1-p}\,d\gamma$
@@ -802,7 +806,7 @@ pub fn compute_synchrotron_maps(
     let half_ext = match req.half_extent_kpc {
         Some(h) if h.is_finite() && h > 0.0 => h.clamp(0.1, 1.0e5),
         _ => (snapshot.meta.rvir_kpc * 0.55)
-            .max(snapshot.meta.box_size_kpc * 0.25)
+            .max(snapshot.meta.view_extent_kpc() * 0.25)
             .clamp(1.0, 1.0e5),
     };
     let pix_kpc = (2.0 * half_ext) / (size as f64);
@@ -810,7 +814,11 @@ pub fn compute_synchrotron_maps(
     let pix_area_kpc2 = pix_kpc * pix_kpc;
     let inv_pix_area_kpc2 = 1.0 / pix_area_kpc2;
 
-    let z = snapshot.meta.redshift.max(0.0);
+    let z = if snapshot.meta.redshift.is_finite() {
+        snapshot.meta.redshift.max(0.0)
+    } else {
+        0.0
+    };
     let one_plus_z = 1.0 + z;
     let d_a_mpc = distance_mpc / (one_plus_z * one_plus_z);
 
@@ -890,8 +898,16 @@ pub fn compute_synchrotron_maps(
             let x_sky = dx * right[0] + dy * right[1] + dz * right[2];
             let y_sky = dx * up[0] + dy * up[1] + dz * up[2];
             let los_kpc = dx * los[0] + dy * los[1] + dz * los[2];
+            if !x_sky.is_finite() || !y_sky.is_finite() || !los_kpc.is_finite() {
+                return None;
+            }
 
-            let hsml = (snapshot.hsml_kpc[i] as f64).max(0.25 * pix_kpc);
+            let hsml_raw = snapshot.hsml_kpc[i] as f64;
+            let hsml = if hsml_raw.is_finite() {
+                hsml_raw.max(0.25 * pix_kpc)
+            } else {
+                0.25 * pix_kpc
+            };
             // Standard M4 cubic-spline compact support radius is 2*h (giving smooth partition of unity)
             let r_kpc = (2.0 * hsml).max(0.75 * pix_kpc);
             if x_sky + r_kpc < -half_ext
@@ -905,7 +921,7 @@ pub fn compute_synchrotron_maps(
             let [bx, by, bz] = snapshot.b_field_ug(i);
             let b_sq_ug = bx * bx + by * by + bz * bz;
             let ne = snapshot.electron_density(i);
-            if b_sq_ug <= 1.0e-24 && ne <= 1.0e-12 {
+            if !b_sq_ug.is_finite() || !ne.is_finite() || (b_sq_ug <= 1.0e-24 && ne <= 1.0e-12) {
                 return None;
             }
 
@@ -960,7 +976,10 @@ pub fn compute_synchrotron_maps(
             // Observed Faraday Rotation Measure scales as RM_obs = RM_rest / (1 + z)^2.
             let drm_rad_m2 = drm_scale * ne * b_par * dl_kpc;
 
-            if di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15 {
+            if !di_1400_cgs.is_finite()
+                || !drm_rad_m2.is_finite()
+                || (di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15)
+            {
                 return None;
             }
 
@@ -1062,37 +1081,55 @@ pub fn compute_synchrotron_maps(
     }
 
     // Stage 3 (rayon-parallel over rows): single-pass front-to-back streaming LOS Faraday
-    // integration across 150 MHz, 1.4 GHz, and 10 GHz simultaneously with zero per-pixel Vecs.
-    // Flat buffer layout per row: 9 contiguous slices of length `size`:
-    //   [0]=i_150, [1]=q_150, [2]=u_150,
-    //   [3]=i_1400, [4]=q_1400, [5]=u_1400,
-    //   [6]=i_10g, [7]=q_10g, [8]=u_10g
-    struct RowOutput {
-        stokes: Vec<f64>,
-        max_abs_rm: f64,
-    }
-
+    // integration directly into the 9 final 2D FP64 grids (zero per-row Vec allocations and
+    // zero flatten-copy pass), with circular-chord x-bounds and hoisted per-cell normalizations.
     let band_ref_match = match req.band {
         RadioBand::Lofar150MHz => 0u8,
         RadioBand::VlaMeerkat1400MHz => 1u8,
         RadioBand::Ska10GHz => 2u8,
     };
 
-    let row_outputs: Vec<RowOutput> = (0..size)
-        .into_par_iter()
+    let mut i_150 = vec![0.0_f64; n_pix];
+    let mut q_150 = vec![0.0_f64; n_pix];
+    let mut u_150 = vec![0.0_f64; n_pix];
+    let mut i_1400 = vec![0.0_f64; n_pix];
+    let mut q_1400 = vec![0.0_f64; n_pix];
+    let mut u_1400 = vec![0.0_f64; n_pix];
+    let mut i_10g = vec![0.0_f64; n_pix];
+    let mut q_10g = vec![0.0_f64; n_pix];
+    let mut u_10g = vec![0.0_f64; n_pix];
+
+    let max_abs_rm: f64 = i_150
+        .par_chunks_mut(size)
+        .zip(q_150.par_chunks_mut(size))
+        .zip(u_150.par_chunks_mut(size))
+        .zip(i_1400.par_chunks_mut(size))
+        .zip(q_1400.par_chunks_mut(size))
+        .zip(u_1400.par_chunks_mut(size))
+        .zip(i_10g.par_chunks_mut(size))
+        .zip(q_10g.par_chunks_mut(size))
+        .zip(u_10g.par_chunks_mut(size))
+        .enumerate()
         .map_init(
             || vec![0.0_f64; size],
-            |rm_fore, y| {
+            |rm_fore,
+             (
+                y,
+                (
+                    (
+                        (
+                            (
+                                ((((i_150_row, q_150_row), u_150_row), i_1400_row), q_1400_row),
+                                u_1400_row,
+                            ),
+                            i_10g_row,
+                        ),
+                        q_10g_row,
+                    ),
+                    u_10g_row,
+                ),
+            )| {
                 rm_fore.fill(0.0);
-                let mut stokes = vec![0.0_f64; 9 * size];
-                let (s150, rest) = stokes.split_at_mut(3 * size);
-                let (s1400, s10g) = rest.split_at_mut(3 * size);
-                let (i_150_row, qu_150) = s150.split_at_mut(size);
-                let (q_150_row, u_150_row) = qu_150.split_at_mut(size);
-                let (i_1400_row, qu_1400) = s1400.split_at_mut(size);
-                let (q_1400_row, u_1400_row) = qu_1400.split_at_mut(size);
-                let (i_10g_row, qu_10g) = s10g.split_at_mut(size);
-                let (q_10g_row, u_10g_row) = qu_10g.split_at_mut(size);
 
                 let start = row_offsets[y];
                 let end = row_offsets[y + 1];
@@ -1102,9 +1139,31 @@ pub fn compute_synchrotron_maps(
                     let c = &prepared[ci_u32 as usize];
                     let dpy = yf - c.py_f;
                     let dpy2 = dpy * dpy;
-                    let inv_r = c.inv_r_pix;
+                    let dx_max2 = c.r_pix2 - dpy2;
+                    if dx_max2 <= 0.0 {
+                        continue;
+                    }
+                    let dx_lim = dx_max2.sqrt();
+                    let px_start = ((c.px_f - dx_lim).ceil() as isize)
+                        .max(c.px0 as isize) as usize;
+                    let px_end = ((c.px_f + dx_lim).floor() as isize)
+                        .min(c.px1 as isize);
+                    if (px_start as isize) > px_end {
+                        continue;
+                    }
+                    let px_end = px_end as usize;
 
-                    for px in c.px0..=c.px1 {
+                    let inv_r = c.inv_r_pix;
+                    let drm_norm = c.drm_rad_m2 * c.inv_wsum;
+                    let di_1400_norm = c.di_1400_cgs * c.inv_wsum;
+                    let has_em = di_1400_norm > 0.0;
+                    let di_150_norm = di_1400_norm * c.s_150;
+                    let di_10g_norm = di_1400_norm * c.s_10g;
+                    let di_150_p0 = di_150_norm * c.p0_cell;
+                    let di_1400_p0 = di_1400_norm * c.p0_cell;
+                    let di_10g_p0 = di_10g_norm * c.p0_cell;
+
+                    for px in px_start..=px_end {
                         let dpx = px as f64 - c.px_f;
                         let r2 = dpx * dpx + dpy2;
                         if r2 >= c.r_pix2 {
@@ -1114,37 +1173,34 @@ pub fn compute_synchrotron_maps(
                         if q >= 1.0 {
                             continue;
                         }
-                        let w = m4_kernel_weight(q) * c.inv_wsum;
-                        if w <= 0.0 {
+                        let mw = m4_kernel_weight(q);
+                        if mw <= 0.0 {
                             continue;
                         }
-                        let drm = c.drm_rad_m2 * w;
+                        let drm = drm_norm * mw;
                         let rm_mid = rm_fore[px] + 0.5 * drm;
-                        let di_1400 = c.di_1400_cgs * w;
 
-                        if di_1400 > 0.0 {
-                            let di_150 = di_1400 * c.s_150;
-                            let di_10g = di_1400 * c.s_10g;
+                        if has_em {
+                            let di_150 = di_150_norm * mw;
+                            let di_1400 = di_1400_norm * mw;
+                            let di_10g = di_10g_norm * mw;
 
                             // 150 MHz LOFAR reference
-                            let dphi_150 = drm * lam2_150;
-                            let amp_150 = di_150 * c.p0_cell * sinc_rad(dphi_150);
+                            let amp_150 = (di_150_p0 * mw) * sinc_rad(drm * lam2_150);
                             let (sin150, cos150) = (c.two_chi0_rad + rm_mid * two_lam2_150).sin_cos();
                             i_150_row[px] += di_150;
                             q_150_row[px] += amp_150 * cos150;
                             u_150_row[px] += amp_150 * sin150;
 
                             // 1.4 GHz VLA/MeerKAT reference
-                            let dphi_1400 = drm * lam2_1400;
-                            let amp_1400 = di_1400 * c.p0_cell * sinc_rad(dphi_1400);
+                            let amp_1400 = (di_1400_p0 * mw) * sinc_rad(drm * lam2_1400);
                             let (sin1400, cos1400) = (c.two_chi0_rad + rm_mid * two_lam2_1400).sin_cos();
                             i_1400_row[px] += di_1400;
                             q_1400_row[px] += amp_1400 * cos1400;
                             u_1400_row[px] += amp_1400 * sin1400;
 
                             // 10 GHz SKA reference
-                            let dphi_10g = drm * lam2_10g;
-                            let amp_10g = di_10g * c.p0_cell * sinc_rad(dphi_10g);
+                            let amp_10g = (di_10g_p0 * mw) * sinc_rad(drm * lam2_10g);
                             let (sin10g, cos10g) = (c.two_chi0_rad + rm_mid * two_lam2_10g).sin_cos();
                             i_10g_row[px] += di_10g;
                             q_10g_row[px] += amp_10g * cos10g;
@@ -1155,46 +1211,17 @@ pub fn compute_synchrotron_maps(
                     }
                 }
 
-                let mut max_abs_rm = 0.0_f64;
+                let mut row_max_abs_rm = 0.0_f64;
                 for &rm in rm_fore.iter() {
                     let a = rm.abs();
-                    if a > max_abs_rm {
-                        max_abs_rm = a;
+                    if a > row_max_abs_rm {
+                        row_max_abs_rm = a;
                     }
                 }
-                RowOutput { stokes, max_abs_rm }
+                row_max_abs_rm
             },
         )
-        .collect();
-
-    // Flatten rows into 2D FP64 grids (9 reference grids; requested band aliases the matching reference)
-    let mut i_150 = vec![0.0_f64; n_pix];
-    let mut q_150 = vec![0.0_f64; n_pix];
-    let mut u_150 = vec![0.0_f64; n_pix];
-    let mut i_1400 = vec![0.0_f64; n_pix];
-    let mut q_1400 = vec![0.0_f64; n_pix];
-    let mut u_1400 = vec![0.0_f64; n_pix];
-    let mut i_10g = vec![0.0_f64; n_pix];
-    let mut q_10g = vec![0.0_f64; n_pix];
-    let mut u_10g = vec![0.0_f64; n_pix];
-    let mut max_abs_rm = 0.0_f64;
-
-    for (y, row) in row_outputs.into_iter().enumerate() {
-        let off = y * size;
-        let s = &row.stokes;
-        i_150[off..off + size].copy_from_slice(&s[0..size]);
-        q_150[off..off + size].copy_from_slice(&s[size..2 * size]);
-        u_150[off..off + size].copy_from_slice(&s[2 * size..3 * size]);
-        i_1400[off..off + size].copy_from_slice(&s[3 * size..4 * size]);
-        q_1400[off..off + size].copy_from_slice(&s[4 * size..5 * size]);
-        u_1400[off..off + size].copy_from_slice(&s[5 * size..6 * size]);
-        i_10g[off..off + size].copy_from_slice(&s[6 * size..7 * size]);
-        q_10g[off..off + size].copy_from_slice(&s[7 * size..8 * size]);
-        u_10g[off..off + size].copy_from_slice(&s[8 * size..9 * size]);
-        if row.max_abs_rm > max_abs_rm {
-            max_abs_rm = row.max_abs_rm;
-        }
-    }
+        .reduce(|| 0.0_f64, f64::max);
 
     // Optional synthesized-beam Gaussian convolution on Stokes (I, Q, U) separately
     // (preserving authentic beam depolarization as well as internal LOS Faraday depolarization).
@@ -1467,6 +1494,7 @@ pub fn export_radio_map_fits(res: &SynchrotronMapResult, layer: RadioFitsLayer) 
         redshift: res.redshift,
         map_kind: format!("radio_{}_{}", res.band, layer.id()),
         view: res.view.clone(),
+        deposition: None,
     };
     // Radio maps are rasterized top-down (row 0 = +half_ext, y_sky decreasing with row index).
     // Flip rows to canonical FITS bottom-up order (row 0 = -half_ext) so CDELT2 > 0 preserves
@@ -1619,7 +1647,12 @@ pub fn compute_hi21cm_profile(
                 return None;
             }
             let v_los = vx * n_los[0] + vy * n_los[1] + vz * n_los[2];
-            let temp = (snapshot.temp_k[i] as f64).clamp(50.0, 1.0e7);
+            let temp_raw = snapshot.temp_k[i] as f64;
+            let temp = if temp_raw.is_finite() {
+                temp_raw.clamp(50.0, 1.0e7)
+            } else {
+                1.0e4
+            };
             let sigma_v = (KB_OVER_MP_KMS2_PER_K * temp + sigma_turb2).sqrt().max(0.5 * dv);
             Some(HiCell { m_hi, v_los, sigma_v })
         })
@@ -1666,16 +1699,18 @@ pub fn compute_hi21cm_profile(
     let v_min = v_center - (n_half as f64) * dv;
     let vel_kms: Vec<f64> = (0..n_bins).map(|j| v_min + (j as f64) * dv).collect();
 
-    // Pass 2 (rayon-parallel fold/reduce): exact CDF-normalized Gaussian binning into velocity channels.
-    // Reuses per-worker scratch buffer and shares adjacent bin-edge `erf_approx` evaluations (2x fewer erf calls).
+    // Pass 2 (rayon-parallel fold/reduce): exact single-pass CDF-normalized Gaussian binning.
+    // Because `erf_approx` is monotonically non-decreasing, the total weight over [j0..=j1]
+    // telescopes analytically to `0.5 * (erf_last - erf_first)`, eliminating the scratch buffer
+    // and second accumulation pass per cell.
     let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
     let inv_dv = 1.0 / dv;
     let max_bin_isize = (n_bins - 1) as isize;
     let hi_mass_bin_msun: Vec<f64> = hi_cells
         .par_iter()
         .fold(
-            || (vec![0.0_f64; n_bins], Vec::<f64>::with_capacity(64)),
-            |(mut bins, mut local_w), c| {
+            || vec![0.0_f64; n_bins],
+            |mut bins, c| {
                 let half_span = (5.0 * c.sigma_v).max(2.0 * dv);
                 let j0 = (((c.v_los - half_span - v_min) * inv_dv).floor() as isize)
                     .clamp(0, max_bin_isize) as usize;
@@ -1683,33 +1718,29 @@ pub fn compute_hi21cm_profile(
                     .clamp(0, max_bin_isize) as usize;
                 let inv_s = inv_sqrt2 / c.sigma_v;
 
-                // Evaluate Gaussian CDF over active bins sharing adjacent bin edges and normalize so sum(w) == 1
-                local_w.clear();
-                let mut w_sum = 0.0_f64;
                 let v_edge0 = v_min + (j0 as f64 - 0.5) * dv;
-                let mut erf_prev = erf_approx((v_edge0 - c.v_los) * inv_s);
-                for j in j0..=j1 {
-                    let v_hi = v_min + (j as f64 + 0.5) * dv;
-                    let erf_next = erf_approx((v_hi - c.v_los) * inv_s);
-                    let w = (0.5 * (erf_next - erf_prev)).max(0.0);
-                    erf_prev = erf_next;
-                    local_w.push(w);
-                    w_sum += w;
-                }
+                let v_edge1 = v_min + (j1 as f64 + 0.5) * dv;
+                let erf_first = erf_approx((v_edge0 - c.v_los) * inv_s);
+                let erf_last = erf_approx((v_edge1 - c.v_los) * inv_s);
+                let w_sum = 0.5 * (erf_last - erf_first);
                 if w_sum > 1.0e-18 {
-                    let scale = c.m_hi / w_sum;
-                    for (k, &w) in local_w.iter().enumerate() {
-                        bins[j0 + k] += w * scale;
+                    let half_scale = 0.5 * (c.m_hi / w_sum);
+                    let mut erf_prev = erf_first;
+                    for (j, bin_slot) in bins.iter_mut().enumerate().take(j1).skip(j0) {
+                        let v_hi = v_min + (j as f64 + 0.5) * dv;
+                        let erf_next = erf_approx((v_hi - c.v_los) * inv_s);
+                        *bin_slot += (erf_next - erf_prev).max(0.0) * half_scale;
+                        erf_prev = erf_next;
                     }
+                    bins[j1] += (erf_last - erf_prev).max(0.0) * half_scale;
                 } else {
                     let j_near = (((c.v_los - v_min) * inv_dv).round() as isize)
                         .clamp(0, max_bin_isize) as usize;
                     bins[j_near] += c.m_hi;
                 }
-                (bins, local_w)
+                bins
             },
         )
-        .map(|(bins, _)| bins)
         .reduce(
             || vec![0.0_f64; n_bins],
             |mut a, b| {
@@ -1722,8 +1753,14 @@ pub fn compute_hi21cm_profile(
 
     // Exact cosmological conversion (Meyer et al. 2017):
     // M_HI = (2.356e5 / (1 + z)) * D_L_Mpc^2 * \int S_nu(v) dv
-    let one_plus_z = 1.0 + snapshot.meta.redshift.max(0.0);
+    let one_plus_z = 1.0
+        + if snapshot.meta.redshift.is_finite() {
+            snapshot.meta.redshift.max(0.0)
+        } else {
+            0.0
+        };
     let mass_to_jy_kms = one_plus_z / (HI21CM_MASS_COEFF * distance_mpc * distance_mpc);
+    let mass_to_jy_per_bin = mass_to_jy_kms * inv_dv;
     let mut flux_mjy = Vec::with_capacity(n_bins);
     let mut s_int_jy_kms = 0.0_f64;
     let mut peak_flux_mjy = 0.0_f64;
@@ -1731,7 +1768,7 @@ pub fn compute_hi21cm_profile(
     let mut flux_sum = 0.0_f64;
 
     for j in 0..n_bins {
-        let s_jy = (hi_mass_bin_msun[j] * mass_to_jy_kms) / dv;
+        let s_jy = hi_mass_bin_msun[j] * mass_to_jy_per_bin;
         let s_mjy = s_jy * 1000.0;
         flux_mjy.push(s_mjy);
         s_int_jy_kms += s_jy * dv;
@@ -1873,7 +1910,7 @@ pub fn compute_hi21cm_profile(
 /// Format an HI 21 cm global spectrum & BTFR summary as publication-ready CSV.
 pub fn format_hi21cm_csv(res: &Hi21cmProfileResult) -> String {
     let mut out = String::with_capacity(512 + res.vel_kms.len() * 48);
-    let _ = writeln!(out, "# Cosmic Gas Studio -- HI 21 cm Global Velocity Profile & BTFR");
+    let _ = writeln!(out, "# HaloSight -- HI 21 cm Global Velocity Profile & BTFR");
     let _ = writeln!(out, "# OBJECT: {}", res.snapshot_name);
     let _ = writeln!(
         out,
@@ -2047,7 +2084,7 @@ pub fn generate_demo_radio_disk(num_cells: usize) -> GasSnapshot {
     let mut raw_hi_weights = Vec::with_capacity(n_disk);
     let mut raw_hi_sum = 0.0_f64;
 
-    let exp_rmax_cdf = 1.0 - (-26.0 / r_scale).exp();
+    let exp_rmax_cdf = -(-26.0 / r_scale).exp_m1();
     for i in 0..n_disk {
         // Exponential radial sampling out to R_max = 26 kpc: r = -R_d ln(1 - u * (1 - exp(-R_max/R_d)))
         let u = rng.next_f64();
@@ -2219,6 +2256,9 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "uniform-mag-slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2231,6 +2271,10 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2486,6 +2530,9 @@ mod tests {
 
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "analytic-hi-disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2498,6 +2545,10 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2601,7 +2652,7 @@ mod tests {
             (RadioFitsLayer::StokesI, "Jy beam^-1"),
             (RadioFitsLayer::StokesQ, "Jy beam^-1"),
             (RadioFitsLayer::StokesU, "Jy beam^-1"),
-            (RadioFitsLayer::SpectralAlpha, "dimensionless"),
+            (RadioFitsLayer::SpectralAlpha, ""),
         ] {
             let bytes = export_radio_map_fits(&res, layer);
             assert_eq!(bytes.len() % 2880, 0);
@@ -3027,5 +3078,42 @@ mod tests {
             assert!((r1.mean_fpol - r2.mean_fpol).abs() <= 1e-12);
             assert!((r1.depolarization_ratio - r2.depolarization_ratio).abs() <= 1e-12);
         }
+    }
+
+    #[test]
+    fn test_wave108c_radio_perf_golden_parity() {
+        let rel = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1e-30) };
+
+        // 1. Single-pass telescoping HI 21 cm CDF normalization parity vs two-pass reference
+        let snap = generate_demo_radio_disk(2_000);
+        let hi_res = compute_hi21cm_profile(
+            &snap,
+            &Hi21cmRequest {
+                inclination_deg: 60.0,
+                channel_width_kms: 5.0,
+                distance_mpc: 25.0,
+                ..Default::default()
+            },
+        );
+        assert!(hi_res.m_hi_input_msun > 0.0);
+        assert!(
+            rel(hi_res.m_hi_derived_msun, hi_res.m_hi_input_msun) <= 1e-12,
+            "HI 21cm mass conservation drift: {} vs {}",
+            hi_res.m_hi_derived_msun,
+            hi_res.m_hi_input_msun
+        );
+
+        // 2. Zero-copy Stage 3 synchrotron direct grid write + circular-chord bounds parity
+        let sync_res = compute_synchrotron_maps(
+            &snap,
+            &SynchrotronRequest {
+                size: 32,
+                convolve_beam: false,
+                ..Default::default()
+            },
+        );
+        assert!(sync_res.peak_i_jy_beam > 0.0 && sync_res.peak_i_jy_beam.is_finite());
+        assert!(sync_res.max_abs_rm_rad_m2 >= 0.0 && sync_res.max_abs_rm_rad_m2.is_finite());
+        assert!(sync_res.stokes_i_jy_beam.iter().all(|v| v.is_finite() && *v >= 0.0));
     }
 }

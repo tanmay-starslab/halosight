@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Real upstream BAGPIPES & Prospector worker for HaloSight.
+
+Supports:
+  - `POST /api/toolkits/bagpipes/run` (with `prefer_upstream=true`, `engine_mode="upstream"`,
+    or backend mode `Upstream`) and `POST /api/toolkits/bagpipes/upstream`
+  - `POST /api/toolkits/prospector/run` (with `prefer_upstream=true`, `engine_mode="upstream"`,
+    or backend mode `Upstream`) and `POST /api/toolkits/prospector/upstream`
+
+Reads a JSON payload from stdin, executes real upstream `bagpipes` (BC03 + Cloudy SPS via
+`bagpipes.model_galaxy`) or `astro-prospector` (`prospect.models.SpecModel` +
+`TemplateLibrary` + `transforms` + `sedpy` + optional FSPS `CSPSpecBasis`), and writes a
+single JSON object to stdout with honest provenance (`engine_mode: "upstream"` or
+`"analytical_preview"`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.metadata
+import io
+import json
+import math
+import os
+import sys
+import tempfile
+from typing import Any
+
+# Standard broadband filter grid (band_id, lambda_eff_um, fwhm_um, sedpy_name)
+_STANDARD_FILTERS: tuple[tuple[str, float, float, str], ...] = (
+    ("galex_FUV", 0.153, 0.025, "galex_FUV"),
+    ("galex_NUV", 0.231, 0.075, "galex_NUV"),
+    ("sdss_u0", 0.355, 0.056, "sdss_u0"),
+    ("sdss_g0", 0.477, 0.138, "sdss_g0"),
+    ("sdss_r0", 0.623, 0.137, "sdss_r0"),
+    ("sdss_i0", 0.762, 0.153, "sdss_i0"),
+    ("sdss_z0", 0.913, 0.137, "sdss_z0"),
+    ("twomass_J", 1.235, 0.162, "twomass_J"),
+    ("twomass_H", 1.662, 0.251, "twomass_H"),
+    ("twomass_Ks", 2.159, 0.262, "twomass_Ks"),
+    ("jwst_f090w", 0.902, 0.194, "jwst_f090w"),
+    ("jwst_f150w", 1.501, 0.318, "jwst_f150w"),
+    ("jwst_f200w", 1.989, 0.457, "jwst_f200w"),
+    ("jwst_f277w", 2.762, 0.683, "jwst_f277w"),
+    ("jwst_f356w", 3.568, 0.781, "jwst_f356w"),
+    ("jwst_f444w", 4.421, 1.029, "jwst_f444w"),
+)
+
+_C_ANGSTROM_PER_S = 2.99792458e18
+_MAGGIES_TO_UJY = 3.631e9
+
+
+def _clamp(val: Any, lo: float, hi: float, default: float) -> float:
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(x):
+        return default
+    return max(lo, min(hi, x))
+
+
+def _dist_version(dist_name: str, module: Any) -> str:
+    try:
+        return str(importlib.metadata.version(dist_name))
+    except Exception:
+        return str(getattr(module, "__version__", "installed"))
+
+
+def _planck18_age_gyr(z: float) -> float:
+    """Flat LCDM cosmic age t(z) in Gyr (Planck18: H0=67.4, Om=0.315) for safe age clamping."""
+    om = 0.315
+    ol = 1.0 - om
+    h0_inv_gyr = 977.79222168 / 67.4
+    n = 128
+    a_max = 1.0 / (1.0 + max(0.0, z))
+    da = a_max / n
+    total = 0.0
+    for i in range(n):
+        a = (i + 0.5) * da
+        ez = math.sqrt(om / (a**3) + ol)
+        total += da / (a * ez)
+    return max(0.05, h0_inv_gyr * total)
+
+
+def _write_tophat_filter_curves(tmpdir: str) -> tuple[list[str], list[tuple[str, float]]]:
+    """Write simple top-hat filter transmission curves (Angstrom) for BAGPIPES model_galaxy."""
+    paths: list[str] = []
+    meta: list[tuple[str, float]] = []
+    for band_id, lam_um, fwhm_um, _ in _STANDARD_FILTERS:
+        lam_a = lam_um * 1e4
+        half_w = 0.5 * fwhm_um * 1e4
+        lo = max(100.0, lam_a - half_w)
+        hi = lam_a + half_w
+        margin = max(25.0, 0.05 * half_w)
+        path = os.path.join(tmpdir, f"{band_id}.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"{max(50.0, lo - margin):.2f} 0.0\n")
+            fh.write(f"{lo:.2f} 1.0\n")
+            fh.write(f"{lam_a:.2f} 1.0\n")
+            fh.write(f"{hi:.2f} 1.0\n")
+            fh.write(f"{hi + margin:.2f} 0.0\n")
+        paths.append(path)
+        meta.append((band_id, lam_um))
+    return paths, meta
+
+
+def run_upstream_bagpipes(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute real upstream BAGPIPES (`bagpipes.model_galaxy` BC03 + Cloudy SPS)."""
+    quiet = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            import bagpipes as pipes  # type: ignore[import-not-found]
+            import numpy as np
+    except Exception as exc:
+        return {
+            "ok": False,
+            "toolkit": "bagpipes",
+            "engine_mode": "analytical_preview",
+            "error": f"Upstream bagpipes is not installed: {exc}",
+        }
+
+    ver = _dist_version("bagpipes", pipes)
+
+    redshift = _clamp(payload.get("redshift", 1.0), 0.005, 14.0, 1.0)
+    t_univ = _planck18_age_gyr(redshift)
+    log10_mass_formed = _clamp(payload.get("log10_mass_formed", 10.8), 6.0, 13.0, 10.8)
+    metallicity_zsun = _clamp(payload.get("metallicity_zsun", 1.0), 0.01, 2.5, 1.0)
+    sfh_raw = str(payload.get("sfh_kind", "dblplaw")).strip().lower()
+    sfh_key = "delayed" if sfh_raw in ("delayed", "delayed_tau", "delayedtau") else "dblplaw"
+
+    tau_gyr = _clamp(payload.get("tau_gyr", 2.5), 0.05, max(0.1, t_univ * 0.95), min(2.5, t_univ * 0.5))
+    alpha = _clamp(payload.get("alpha", 3.0), 0.1, 100.0, 3.0)
+    beta = _clamp(payload.get("beta", 2.0), 0.1, 100.0, 2.0)
+    age_gyr = _clamp(payload.get("age_gyr", 3.5), 0.05, max(0.1, t_univ * 0.95), min(3.5, t_univ * 0.5))
+
+    include_nebular = bool(payload.get("include_nebular", True))
+    log_u = _clamp(payload.get("log_u", -2.5), -4.0, -1.0, -2.5)
+
+    dust_raw = str(payload.get("dust_law", "Salim")).strip().lower()
+    dust_type = "Calzetti" if dust_raw == "calzetti" else "Salim"
+    av_mag = _clamp(payload.get("av_mag", 0.4), 0.0, 6.0, 0.4)
+    salim_delta = _clamp(payload.get("salim_delta", -0.1), -1.0, 0.5, -0.1)
+    salim_bump = _clamp(payload.get("salim_bump", 1.0), 0.0, 5.0, 1.0)
+    dust_eta = _clamp(payload.get("dust_eta", 2.0), 1.0, 5.0, 2.0)
+    veldisp = _clamp(payload.get("velocity_dispersion_kms", 200.0), 0.0, 1000.0, 200.0)
+
+    model_components: dict[str, Any] = {
+        "redshift": redshift,
+    }
+    if veldisp > 0.0:
+        model_components["veldisp"] = veldisp
+
+    if sfh_key == "delayed":
+        model_components["delayed"] = {
+            "age": age_gyr,
+            "tau": tau_gyr,
+            "massformed": log10_mass_formed,
+            "metallicity": metallicity_zsun,
+        }
+    else:
+        model_components["dblplaw"] = {
+            "tau": tau_gyr,
+            "alpha": alpha,
+            "beta": beta,
+            "massformed": log10_mass_formed,
+            "metallicity": metallicity_zsun,
+        }
+
+    dust_dict: dict[str, Any] = {
+        "type": dust_type,
+        "Av": av_mag,
+        "eta": dust_eta,
+    }
+    if dust_type == "Salim":
+        dust_dict["delta"] = salim_delta
+        dust_dict["B"] = salim_bump
+    model_components["dust"] = dust_dict
+
+    if include_nebular:
+        model_components["nebular"] = {"logU": log_u}
+
+    # Log-spaced observed-frame wavelength grid (rest 1200 A .. 40000 A)
+    rest_wavs_a = np.geomspace(1200.0, 40000.0, 180)
+    spec_wavs_a = rest_wavs_a * (1.0 + redshift)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="cgs-bagpipes-up-") as tmp:
+            filt_list, filt_meta = _write_tophat_filter_curves(tmp)
+            with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                mod = pipes.model_galaxy(
+                    model_components,
+                    filt_list=filt_list,
+                    spec_wavs=spec_wavs_a,
+                    phot_units="mujy",
+                )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "toolkit": "bagpipes",
+            "engine_mode": "analytical_preview",
+            "error": f"Upstream bagpipes.model_galaxy failed: {exc}",
+        }
+
+    sfh_obj = getattr(mod, "sfh", None)
+    stellar_mass = float(getattr(sfh_obj, "stellar_mass", log10_mass_formed))
+    formed_mass = float(getattr(sfh_obj, "formed_mass", log10_mass_formed))
+    sfr = float(getattr(sfh_obj, "sfr", 0.0))
+    mw_age = float(getattr(sfh_obj, "mass_weighted_age", age_gyr))
+
+    phot_arr = np.asarray(getattr(mod, "photometry", []), dtype=float).ravel()
+    photometry = []
+    for (band_id, lam_um), f_ujy in zip(filt_meta, phot_arr):
+        f_val = float(f_ujy) if math.isfinite(float(f_ujy)) else 0.0
+        ab_mag = round(-2.5 * math.log10(f_val) + 23.9, 4) if f_val > 1e-12 else None
+        photometry.append(
+            {
+                "band": band_id,
+                "lambda_eff_um": round(lam_um, 4),
+                "flux_ujy": round(f_val, 6),
+                "ab_mag": ab_mag,
+            }
+        )
+
+    spec_arr = np.asarray(getattr(mod, "spectrum", []), dtype=float)
+    spectrum = []
+    if spec_arr.ndim == 2 and spec_arr.shape[1] >= 2:
+        for row in spec_arr:
+            w_a = float(row[0])
+            flam = float(row[1])
+            if not (math.isfinite(w_a) and math.isfinite(flam)):
+                continue
+            # F_nu [erg/s/cm^2/Hz] = F_lambda * lambda^2 / c; 1 uJy = 1e-29 erg/s/cm^2/Hz
+            f_ujy = max(0.0, flam * (w_a**2) / _C_ANGSTROM_PER_S * 1e29)
+            spectrum.append(
+                {
+                    "wave_obs_a": round(w_a, 2),
+                    "wave_obs_um": round(w_a * 1e-4, 5),
+                    "flux_ujy": round(f_ujy, 6),
+                }
+            )
+
+    return {
+        "ok": True,
+        "toolkit": "bagpipes",
+        "engine_mode": "upstream",
+        "engine_used": f"upstream_bagpipes ({ver})",
+        "version": ver,
+        "summary": {
+            "redshift": redshift,
+            "sfh_kind": sfh_key,
+            "dust_law": dust_type,
+            "log10_mstar_msun": round(stellar_mass, 5) if math.isfinite(stellar_mass) else log10_mass_formed,
+            "log10_mass_formed_msun": round(formed_mass, 5) if math.isfinite(formed_mass) else log10_mass_formed,
+            "sfr_msun_yr": round(max(0.0, sfr), 6) if math.isfinite(sfr) else 0.0,
+            "mass_weighted_age_gyr": round(max(0.0, mw_age), 5) if math.isfinite(mw_age) else age_gyr,
+        },
+        "photometry": photometry,
+        "spectrum": spectrum,
+        "provenance_note": (
+            f"Executed real upstream bagpipes {ver} "
+            f"(bagpipes.model_galaxy BC03+Cloudy SPS, SFH={sfh_key}, dust={dust_type})"
+        ),
+    }
+
+
+def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute real upstream astro-prospector (`prospect.models.SpecModel` + `sedpy` + optional FSPS)."""
+    quiet = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            import numpy as np
+            import prospect  # type: ignore[import-not-found]
+            from prospect.models import SpecModel  # type: ignore[import-not-found]
+            from prospect.models import transforms as ptransforms  # type: ignore[import-not-found]
+            from prospect.models.templates import TemplateLibrary  # type: ignore[import-not-found]
+    except Exception as exc:
+        return {
+            "ok": False,
+            "toolkit": "prospector",
+            "engine_mode": "analytical_preview",
+            "error": f"Upstream astro-prospector (prospect) is not installed: {exc}",
+        }
+
+    ver = _dist_version("astro-prospector", prospect)
+
+    redshift = _clamp(payload.get("redshift", 0.7), 0.005, 14.0, 0.7)
+    t_univ = _planck18_age_gyr(redshift)
+    log_mass = _clamp(payload.get("log_mass", 10.5), 6.0, 13.0, 10.5)
+    logzsol = _clamp(payload.get("logzsol", -0.2), -2.0, 0.3, -0.2)
+    sfh_raw = str(payload.get("sfh_model", "continuity_nonparametric")).strip().lower()
+    is_continuity = sfh_raw in ("continuity_nonparametric", "continuity", "nonparametric")
+    tage_gyr = _clamp(payload.get("tage_gyr", 5.0), 0.05, t_univ, min(5.0, t_univ * 0.6))
+    tau_gyr = _clamp(payload.get("tau_gyr", 1.5), 0.05, 20.0, 1.5)
+    dust2 = _clamp(payload.get("dust2", 0.4), 0.0, 4.0, 0.4)
+    add_neb = bool(payload.get("add_neb_emission", True))
+    gas_logu = _clamp(payload.get("gas_logu", -2.5), -4.0, -1.0, -2.5)
+    gas_logz = _clamp(payload.get("gas_logz", logzsol), -2.0, 0.5, logzsol)
+
+    raw_ratios = payload.get("logsfr_ratios")
+    if isinstance(raw_ratios, list) and len(raw_ratios) >= 1:
+        logsfr_ratios = [_clamp(x, -2.5, 2.5, 0.0) for x in raw_ratios[:6]]
+    else:
+        logsfr_ratios = [0.0, 0.0, 0.0, 0.0, 0.0]
+
+    try:
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            template_key = "continuity_sfh" if is_continuity else "parametric_sfh"
+            model_params = TemplateLibrary[template_key]
+            if add_neb and "nebular" in TemplateLibrary:
+                model_params.update(TemplateLibrary["nebular"])
+                if "gas_logu" in model_params:
+                    model_params["gas_logu"]["init"] = gas_logu
+                if "gas_logz" in model_params:
+                    model_params["gas_logz"]["init"] = gas_logz
+
+            if "zred" in model_params:
+                model_params["zred"]["init"] = redshift
+            if "logmass" in model_params:
+                model_params["logmass"]["init"] = log_mass
+            if "mass" in model_params:
+                model_params["mass"]["init"] = 10.0**log_mass
+            if "logzsol" in model_params:
+                model_params["logzsol"]["init"] = logzsol
+            if "dust2" in model_params:
+                model_params["dust2"]["init"] = dust2
+            if not is_continuity:
+                if "tage" in model_params:
+                    model_params["tage"]["init"] = tage_gyr
+                if "tau" in model_params:
+                    model_params["tau"]["init"] = tau_gyr
+            elif "logsfr_ratios" in model_params:
+                n_ratios = int(model_params["logsfr_ratios"].get("N", len(logsfr_ratios)))
+                padded = (logsfr_ratios + [0.0] * n_ratios)[:n_ratios]
+                model_params["logsfr_ratios"]["init"] = np.asarray(padded, dtype=float)
+
+            model = SpecModel(model_params)
+            free_params = list(model.free_params)
+            theta = [float(x) for x in np.asarray(model.theta, dtype=float).ravel()]
+            ln_prior = float(model.prior_product(model.theta))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "toolkit": "prospector",
+            "engine_mode": "analytical_preview",
+            "error": f"Upstream prospect.models.SpecModel failed: {exc}",
+        }
+
+    # Evaluate Prospector continuity SFH bin masses when using continuity_sfh
+    bin_masses_msun: list[float] = []
+    if is_continuity and hasattr(ptransforms, "logsfr_ratios_to_masses"):
+        try:
+            agebins = model.params.get("agebins")
+            ratios = model.params.get("logsfr_ratios")
+            if agebins is not None and ratios is not None:
+                masses = ptransforms.logsfr_ratios_to_masses(
+                    logmass=log_mass,
+                    logsfr_ratios=np.asarray(ratios, dtype=float),
+                    agebins=np.asarray(agebins, dtype=float),
+                )
+                bin_masses_msun = [round(float(m), 2) for m in np.asarray(masses, dtype=float).ravel()]
+        except Exception:
+            bin_masses_msun = []
+
+    # Load real sedpy filters if available
+    sedpy_filters: list[Any] = []
+    sedpy_loaded_names: list[str] = []
+    try:
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            import sedpy.observate as sedpy_obs  # type: ignore[import-not-found]
+
+            for band_id, lam_um, fwhm_um, sedpy_name in _STANDARD_FILTERS:
+                flt = None
+                try:
+                    flt = sedpy_obs.load_filters([sedpy_name])[0]
+                except Exception:
+                    lam_a = lam_um * 1e4
+                    half_w = 0.5 * fwhm_um * 1e4
+                    w_grid = np.linspace(max(100.0, lam_a - half_w), lam_a + half_w, 32)
+                    tr = np.ones_like(w_grid)
+                    flt = sedpy_obs.Filter(data=(w_grid, tr), nick=band_id)
+                sedpy_filters.append(flt)
+                sedpy_loaded_names.append(band_id)
+    except Exception:
+        sedpy_filters = []
+        sedpy_loaded_names = []
+
+    # Optionally run full FSPS CSPSpecBasis + model.predict when SPS_HOME data files are present
+    fsps_sps_executed = False
+    fsps_note: str | None = None
+    photometry: list[dict[str, Any]] = []
+    mfrac: float | None = None
+    try:
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            from prospect.sources import CSPSpecBasis  # type: ignore[import-not-found]
+
+            sps = CSPSpecBasis(zcontinuous=1)
+            obs = {
+                "filters": sedpy_filters if sedpy_filters else None,
+                "wavelength": None,
+                "maggies": np.ones(len(sedpy_filters)) if sedpy_filters else None,
+                "maggies_unc": np.ones(len(sedpy_filters)) * 0.1 if sedpy_filters else None,
+                "phot_mask": np.ones(len(sedpy_filters), dtype=bool) if sedpy_filters else None,
+            }
+            _, phot_maggies, mfrac_val = model.predict(model.theta, obs=obs, sps=sps)
+            fsps_sps_executed = True
+            if mfrac_val is not None and math.isfinite(float(mfrac_val)):
+                mfrac = round(float(mfrac_val), 6)
+            if phot_maggies is not None and sedpy_filters:
+                for (band_id, lam_um, _, _), maggie in zip(_STANDARD_FILTERS, np.asarray(phot_maggies, dtype=float).ravel()):
+                    f_ujy = float(maggie) * _MAGGIES_TO_UJY
+                    if not math.isfinite(f_ujy):
+                        f_ujy = 0.0
+                    ab_mag = round(-2.5 * math.log10(f_ujy) + 23.9, 4) if f_ujy > 1e-12 else None
+                    photometry.append(
+                        {
+                            "band": band_id,
+                            "lambda_eff_um": round(lam_um, 4),
+                            "flux_ujy": round(f_ujy, 6),
+                            "ab_mag": ab_mag,
+                        }
+                    )
+    except Exception as exc:
+        fsps_sps_executed = False
+        fsps_note = str(exc).splitlines()[-1][:200] if str(exc) else "FSPS SPS_HOME data unavailable"
+
+    if fsps_sps_executed:
+        provenance_note = (
+            f"Executed real upstream astro-prospector {ver} "
+            f"(SpecModel + TemplateLibrary[{template_key}] + CSPSpecBasis FSPS + sedpy)"
+        )
+    else:
+        provenance_note = (
+            f"Executed real upstream astro-prospector {ver} "
+            f"(SpecModel + TemplateLibrary[{template_key}] + transforms + sedpy; "
+            f"FSPS CSPSpecBasis skipped: {fsps_note})"
+        )
+
+    return {
+        "ok": True,
+        "toolkit": "prospector",
+        "engine_mode": "upstream",
+        "engine_used": f"upstream_prospector ({ver})",
+        "version": ver,
+        "template": template_key,
+        "free_params": free_params,
+        "theta": [round(x, 6) for x in theta],
+        "ln_prior": round(ln_prior, 6) if math.isfinite(ln_prior) else None,
+        "fsps_sps_executed": fsps_sps_executed,
+        "fsps_note": fsps_note,
+        "mfrac": mfrac,
+        "bin_masses_msun": bin_masses_msun,
+        "sedpy_filters_loaded": len(sedpy_loaded_names),
+        "photometry": photometry,
+        "provenance_note": provenance_note,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="HaloSight upstream BAGPIPES & Prospector worker")
+    parser.add_argument("--toolkit", choices=("bagpipes", "prospector"), default=None)
+    args = parser.parse_args(argv)
+
+    raw = sys.stdin.read().strip()
+    try:
+        payload = json.loads(raw) if raw else {}
+    except json.JSONDecodeError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "toolkit": args.toolkit or "bagpipes",
+                    "engine_mode": "analytical_preview",
+                    "error": f"Invalid JSON payload: {exc}",
+                }
+            )
+        )
+        return 0
+
+    if not isinstance(payload, dict):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "toolkit": args.toolkit or "bagpipes",
+                    "engine_mode": "analytical_preview",
+                    "error": "Upstream request body must be a JSON object",
+                }
+            )
+        )
+        return 0
+
+    toolkit = (args.toolkit or str(payload.get("toolkit", "bagpipes"))).strip().lower()
+    if toolkit == "bagpipes":
+        out = run_upstream_bagpipes(payload)
+    elif toolkit == "prospector":
+        out = run_upstream_prospector(payload)
+    else:
+        out = {
+            "ok": False,
+            "toolkit": toolkit,
+            "engine_mode": "analytical_preview",
+            "error": f"Unsupported toolkit '{toolkit}'; expected 'bagpipes' or 'prospector'",
+        }
+
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

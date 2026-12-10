@@ -9,6 +9,8 @@ const MODAL_BACKDROP_OPEN_SELECTOR =
 const MODAL_BACKDROP_ANY_SELECTOR =
   '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay';
 const MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
+const MENU_DROPDOWN_OPEN_SELECTOR = '.menu-dropdown.open';
+const NON_MODAL_DRAWER_SELECTOR = '[role="dialog"][aria-modal="false"]';
 
 const INTERACTIVE_SPACE_SELECTOR = [
   'button',
@@ -21,6 +23,7 @@ const INTERACTIVE_SPACE_SELECTOR = [
   '[role="checkbox"]',
   '[role="radio"]',
   '[role="menuitem"]',
+  '[role="menuitemcheckbox"]',
   '[role="option"]',
   '[role="combobox"]',
   '[role="slider"]',
@@ -65,6 +68,50 @@ export function hasOpenModalOverlay(excludeEl?: HTMLElement | null): boolean {
     if (isExcluded(dialog)) continue;
     const backdrop = dialog.closest<HTMLElement>(MODAL_BACKDROP_ANY_SELECTOR);
     if (backdrop && !backdrop.classList.contains('open')) continue;
+    if (isOverlayVisible(dialog)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Returns true if any application menu dropdown (`[role="menu"].open`) or expanded menu trigger is visible.
+ */
+export function hasOpenMenuOverlay(): boolean {
+  if (typeof document === 'undefined') return false;
+  for (const el of document.querySelectorAll<HTMLElement>(
+    '[role="menu"].open, .menu-trigger[aria-expanded="true"], [data-menu][aria-expanded="true"]',
+  )) {
+    if (isOverlayVisible(el)) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if any open header menu dropdown (`.menu-dropdown.open`) or
+ * non-modal drawer (`[role="dialog"][aria-modal="false"]`, excluding floating windows)
+ * is currently visible so lower-precedence Escape listeners yield cleanly.
+ */
+export function hasOpenMenuOrNonModalDrawer(excludeEl?: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false;
+
+  const isExcluded = (el: HTMLElement): boolean =>
+    Boolean(excludeEl && (el === excludeEl || excludeEl.contains(el)));
+
+  for (const menu of document.querySelectorAll<HTMLElement>(MENU_DROPDOWN_OPEN_SELECTOR)) {
+    if (isExcluded(menu)) continue;
+    if (isOverlayVisible(menu)) return true;
+  }
+
+  for (const dialog of document.querySelectorAll<HTMLElement>(NON_MODAL_DRAWER_SELECTOR)) {
+    if (isExcluded(dialog)) continue;
+    if (
+      dialog.classList?.contains('cgs-fw-window') ||
+      dialog.className?.split(/\s+/).includes('cgs-fw-window') ||
+      Boolean(dialog.dataset?.floatingWindowId)
+    ) {
+      continue;
+    }
     if (isOverlayVisible(dialog)) return true;
   }
 

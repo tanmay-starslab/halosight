@@ -1,8 +1,10 @@
 import '../styles/home-calm-graphite.css';
+import '../styles/workspace-card-pills-stars.css';
+import '../styles/studio-workspace.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { renderControlGlassIcon } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import {
   favoriteKeyForLab,
   getLabFavorites,
@@ -250,6 +252,41 @@ function ensureStudioWorkspaceStyles(): void {
       line-height: 1.38;
       color: var(--text-secondary);
     }
+    .cgs-studio-empty {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--text-secondary);
+    }
+    .cgs-studio-empty-msg {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+    .cgs-studio-empty-btn {
+      min-height: 28px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid #1d5fa3;
+      background: #1d5fa3;
+      color: #ffffff;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .cgs-studio-empty-btn:hover {
+      background: #174d85;
+    }
+    .cgs-studio-empty-btn:focus-visible {
+      outline: 2px solid var(--accent, #38bdf8);
+      outline-offset: 2px;
+    }
   
     @media (prefers-reduced-motion: reduce) {
       .cgs-studio-card {
@@ -271,7 +308,6 @@ export class StudioWorkspace {
   private gridEl!: HTMLElement;
   private catsEl!: HTMLElement;
   private starredBtnEl!: HTMLButtonElement;
-  private starredCountEl!: HTMLElement;
   private searchEl!: HTMLInputElement;
   private unsubFavorites: (() => void) | null = null;
 
@@ -352,11 +388,10 @@ export class StudioWorkspace {
             class="cgs-starred-filter-pill"
             data-action="toggle-starred-filter"
             aria-pressed="false"
-            data-tooltip="Show only your starred and pinned labs"
+            data-tooltip="Show only your starred labs (standalone toolkits are starred in Labs Hub)"
           >
             ${renderShellGlassIcon('star-filled', 14)}
-            <span>Starred</span>
-            <span class="cgs-starred-count" data-slot="studio-starred-count">0</span>
+            <span>Starred Labs</span>
           </button>
           <div class="cgs-studio-cats cgs-swipe-pills" role="group" aria-label="Lab categories" data-slot="studio-cats">
             ${catsHtml}
@@ -376,7 +411,6 @@ export class StudioWorkspace {
     this.gridEl = this.el.querySelector('[data-slot="studio-grid"]')!;
     this.catsEl = this.el.querySelector('[data-slot="studio-cats"]')!;
     this.starredBtnEl = this.el.querySelector('[data-action="toggle-starred-filter"]')!;
-    this.starredCountEl = this.el.querySelector('[data-slot="studio-starred-count"]')!;
     this.searchEl = this.el.querySelector('[data-slot="studio-search"]')!;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-studio-action]').forEach((btn) => {
@@ -411,6 +445,19 @@ export class StudioWorkspace {
 
     this.gridEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+      const clearBtn = target.closest<HTMLButtonElement>('[data-action="clear-studio-filter"]');
+      if (clearBtn) {
+        this.starredOnly = false;
+        this.category = 'all';
+        this.query = '';
+        this.searchEl.value = '';
+        this.syncCategoryPills();
+        this.syncStarredPill();
+        uisfx.play('select');
+        this.renderCards();
+        this.searchEl.focus();
+        return;
+      }
       const starBtn = target.closest<HTMLButtonElement>('[data-action="toggle-star"]');
       if (starBtn) {
         e.stopPropagation();
@@ -449,7 +496,7 @@ export class StudioWorkspace {
   private syncStarredPill(): void {
     const favorites = getLabFavorites();
     const starredCount = LABS_HUB_CATALOG.filter((e) => favorites.has(favoriteKeyForLab(e.id))).length;
-    this.starredCountEl.textContent = String(starredCount);
+    this.starredBtnEl.dataset.tooltip = `Show only your starred labs (${starredCount} starred; standalone toolkits are starred in Labs Hub)`;
     this.starredBtnEl.setAttribute('aria-pressed', String(this.starredOnly));
   }
 
@@ -478,7 +525,12 @@ export class StudioWorkspace {
       const msg = this.starredOnly
         ? 'No starred labs yet. Click the star on any lab card to pin it here.'
         : 'No matching labs found.';
-      this.gridEl.innerHTML = `<div class="cgs-studio-card-desc">${msg}</div>`;
+      this.gridEl.innerHTML = `
+        <div class="cgs-studio-empty" data-slot="studio-empty" role="status" aria-live="polite">
+          <p class="cgs-studio-empty-msg">${msg}</p>
+          <button type="button" class="cgs-studio-empty-btn" data-action="clear-studio-filter">Show all labs</button>
+        </div>
+      `;
       return;
     }
 
@@ -535,6 +587,7 @@ export class StudioWorkspace {
   destroy(): void {
     this.unsubFavorites?.();
     this.unsubFavorites = null;
+    disconnectSwipePillIndicator(this.catsEl);
     this.el.remove();
   }
 }

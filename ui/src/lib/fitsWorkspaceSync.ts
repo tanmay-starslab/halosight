@@ -176,6 +176,31 @@ export function isMap2DFieldId(raw: string): raw is Map2DFieldId {
   return Object.prototype.hasOwnProperty.call(MAP_2D_FIELD_BY_ID, raw);
 }
 
+const ION_2D_FIELD_RE = /^([A-Z][a-z]?)([IVX]+)$/;
+
+/** Return true when a 2D map field identifier is a CLOUDY-dependent ion density/column field. */
+export function isIon2DField(field: string): boolean {
+  return ION_2D_FIELD_RE.test(field);
+}
+
+/** Format an honest ionization-grid / H I provenance tag for 2D ion maps and hosted cubes. */
+export function formatIon2DProvenanceTag(
+  field: string,
+  model?: string,
+  hiSource?: string,
+  hostedCube = false,
+): string {
+  if (!isIon2DField(field)) return '';
+  if (!hostedCube && field === 'HI' && hiSource === 'snapshot_x_HI') {
+    return 'snapshot x(H I)';
+  }
+  if (hostedCube) {
+    return model === 'c23-fg20' ? 'Hosted c23.01 FG20' : 'Hosted c17.03 FG11';
+  }
+  if (model === 'c23-fg20') return 'CLOUDY c23.01 FG20';
+  return model === 'c17-fg11' ? 'CLOUDY c17.03 FG11' : '';
+}
+
 /** Build a `POST /api/maps/render` request body for the live 2D Maps workspace. */
 export function buildLive2DMapRequest(
   fieldId: Map2DFieldId,
@@ -185,6 +210,7 @@ export function buildLive2DMapRequest(
   widthRvir = 2.0,
   isLocalSnapshot = false,
   ytMode?: Volume2DDisplayMode,
+  model?: string,
 ): MapRenderBody {
   const meta = MAP_2D_FIELD_BY_ID[fieldId] ?? MAP_2D_FIELD_BY_ID.nH;
   const demoScale = !isLocalSnapshot && scale ? (scale === 'ICM' ? 'icm' : 'cgm') : undefined;
@@ -207,6 +233,7 @@ export function buildLive2DMapRequest(
     n_pix: Math.min(512, Math.max(32, Math.round(nPix))),
     ...(scale ? { scale } : {}),
     ...(demoScale ? { demo_scale: demoScale } : {}),
+    ...(model ? { model } : {}),
   };
 }
 
@@ -364,6 +391,7 @@ export interface Live2DSyncSnapshot {
   field: Map2DFieldId;
   loadedFitsPath: string | null;
   dataSource: Map2DDataSource;
+  unsyncedStoreField: FieldId | null;
 }
 
 /**
@@ -376,9 +404,12 @@ export class Live2DSyncController {
   private field: Map2DFieldId;
   private loadedFitsPath: string | null = null;
   private dataSource: Map2DDataSource = 'procedural-fallback';
+  /** 3D field with no 2D map while synced: the 2D field is kept and the sync pill says so. */
+  private unsyncedStoreField: FieldId | null = null;
 
   constructor(initialField: FieldId = 'OVI', initialAxis: Map2DAxisId = 'xy') {
-    this.field = mapStoreFieldTo2DField(initialField);
+    this.field = mapStoreFieldTo2DField(initialField) ?? 'OVI';
+    this.unsyncedStoreField = mapStoreFieldTo2DField(initialField) ? null : initialField;
     this.axis = initialAxis;
   }
 
@@ -389,6 +420,7 @@ export class Live2DSyncController {
       field: this.field,
       loadedFitsPath: this.loadedFitsPath,
       dataSource: this.dataSource,
+      unsyncedStoreField: this.unsyncedStoreField,
     };
   }
 
@@ -444,9 +476,7 @@ export class Live2DSyncController {
     if (this.loadedFitsPath !== null) {
       this.loadedFitsPath = null;
       this.syncWith3D = true;
-      if (currentStoreField) {
-        this.field = mapStoreFieldTo2DField(currentStoreField);
-      }
+      if (currentStoreField) this.adoptStoreField(currentStoreField);
       return {
         syncWith3D: true,
         returnedFromFits: true,
@@ -455,9 +485,7 @@ export class Live2DSyncController {
     }
 
     this.syncWith3D = !this.syncWith3D;
-    if (this.syncWith3D && currentStoreField) {
-      this.field = mapStoreFieldTo2DField(currentStoreField);
-    }
+    if (this.syncWith3D && currentStoreField) this.adoptStoreField(currentStoreField);
     return {
       syncWith3D: this.syncWith3D,
       returnedFromFits: false,
@@ -469,11 +497,140 @@ export class Live2DSyncController {
     if (!this.isLiveSynced()) {
       return { changed: false, shouldFetch: false };
     }
-    const mapped = mapStoreFieldTo2DField(nextStoreField);
-    if (mapped === this.field) {
+    const prev = this.field;
+    this.adoptStoreField(nextStoreField);
+    if (this.field === prev) {
       return { changed: false, shouldFetch: false };
     }
-    this.field = mapped;
     return { changed: true, shouldFetch: true };
   }
+
+  private adoptStoreField(storeField: FieldId): void {
+    const mapped = mapStoreFieldTo2DField(storeField);
+    this.unsyncedStoreField = mapped ? null : storeField;
+    if (mapped) this.field = mapped;
+  }
+}
+
+/** Map fields that decide the sky WCS of a direct `POST /api/export/fits-2d`. */
+export interface DirectFitsSkyInput {
+  projectionAxis?: string;
+  raDeg?: number;
+  decDeg?: number;
+  halfExtentKpc?: number;
+  redshift?: number;
+  distanceMpc?: number;
+  wcs?: {
+    projection?: string;
+    crpix1?: number;
+    crpix2?: number;
+    cdelt1?: number;
+    cdelt2?: number;
+    cd1_1?: number;
+    cd1_2?: number;
+    cd2_1?: number;
+    cd2_2?: number;
+    pc1_1?: number;
+    pc1_2?: number;
+    pc2_1?: number;
+    pc2_2?: number;
+    crota2?: number;
+  };
+}
+
+function resolveSourceCdMatrix(
+  wcs: DirectFitsSkyInput['wcs'],
+): [number, number, number, number] | undefined {
+  if (!wcs) return undefined;
+  const fin = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
+  const hasCd =
+    fin(wcs.cd1_1) || fin(wcs.cd1_2) || fin(wcs.cd2_1) || fin(wcs.cd2_2);
+  let cd: [number, number, number, number];
+  if (hasCd) {
+    cd = [wcs.cd1_1 ?? 0, wcs.cd1_2 ?? 0, wcs.cd2_1 ?? 0, wcs.cd2_2 ?? 0];
+  } else if (fin(wcs.cdelt1) && fin(wcs.cdelt2) && wcs.cdelt1 !== 0 && wcs.cdelt2 !== 0) {
+    const hasPc =
+      fin(wcs.pc1_1) || fin(wcs.pc1_2) || fin(wcs.pc2_1) || fin(wcs.pc2_2);
+    if (hasPc) {
+      cd = [
+        wcs.cdelt1 * (wcs.pc1_1 ?? 1),
+        wcs.cdelt1 * (wcs.pc1_2 ?? 0),
+        wcs.cdelt2 * (wcs.pc2_1 ?? 0),
+        wcs.cdelt2 * (wcs.pc2_2 ?? 1),
+      ];
+    } else if (fin(wcs.crota2) && wcs.crota2 !== 0) {
+      const rho = (wcs.crota2 * Math.PI) / 180;
+      const c = Math.cos(rho);
+      const s = Math.sin(rho);
+      cd = [wcs.cdelt1 * c, -wcs.cdelt2 * s, wcs.cdelt1 * s, wcs.cdelt2 * c];
+    } else {
+      cd = [wcs.cdelt1, 0, 0, wcs.cdelt2];
+    }
+  } else {
+    return undefined;
+  }
+  if (!cd.every((v) => Number.isFinite(v))) return undefined;
+  const det = cd[0] * cd[3] - cd[1] * cd[2];
+  if (!Number.isFinite(det) || det === 0) return undefined;
+  return cd;
+}
+
+/**
+ * RA/Dec go out only with a stated angular scale (the server refuses a sky WCS without one):
+ * the loaded image's own CD/PC/CROTA2/CDELT linear transform (plus CRPIX), else an extent plus
+ * z > 1e-4 or a fallback distance. Otherwise nothing is sent and the export keeps the kpc WCS.
+ */
+export function directFitsSkyFields(map: DirectFitsSkyInput): {
+  ra_deg?: number;
+  dec_deg?: number;
+  crpix?: [number, number];
+  cd_deg?: [number, number, number, number];
+  cdelt_deg?: [number, number];
+  wcs_projection?: string;
+  ra_increases_with_x: boolean;
+} {
+  const pos = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  const srcCd = resolveSourceCdMatrix(map.wcs);
+  const rotated = srcCd !== undefined && (srcCd[1] !== 0 || srcCd[2] !== 0);
+  const srcScale =
+    srcCd !== undefined && !rotated ? ([srcCd[0], srcCd[3]] as [number, number]) : undefined;
+  const statedScale =
+    srcCd !== undefined ||
+    (pos(map.halfExtentKpc) && (pos(map.distanceMpc) || (pos(map.redshift) && map.redshift > 1e-4)));
+  const sky =
+    !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg) && statedScale;
+  if (!sky) return { ra_increases_with_x: true };
+  const crpix =
+    typeof map.wcs?.crpix1 === 'number' &&
+    typeof map.wcs?.crpix2 === 'number' &&
+    Number.isFinite(map.wcs.crpix1) &&
+    Number.isFinite(map.wcs.crpix2)
+      ? ([map.wcs.crpix1, map.wcs.crpix2] as [number, number])
+      : undefined;
+  // Source images carry their own parity via cd_deg / cdelt_deg; simulated 2D maps without a
+  // source WCS use the +los receding (observer at -los) right-handed camera convention (CDELT1 > 0).
+  const raIncreasesWithX =
+    srcCd !== undefined ? srcCd[0] * srcCd[3] - srcCd[1] * srcCd[2] > 0 : true;
+  const out: {
+    ra_deg?: number;
+    dec_deg?: number;
+    crpix?: [number, number];
+    cd_deg?: [number, number, number, number];
+    cdelt_deg?: [number, number];
+    wcs_projection?: string;
+    ra_increases_with_x: boolean;
+  } = {
+    ra_deg: map.raDeg,
+    dec_deg: map.decDeg,
+    ra_increases_with_x: raIncreasesWithX,
+  };
+  if (crpix !== undefined) out.crpix = crpix;
+  if (rotated && srcCd !== undefined) {
+    out.cd_deg = srcCd;
+  } else if (srcScale !== undefined) {
+    out.cdelt_deg = srcScale;
+  }
+  const proj = map.wcs?.projection?.trim().toUpperCase();
+  if (proj) out.wcs_projection = proj;
+  return out;
 }

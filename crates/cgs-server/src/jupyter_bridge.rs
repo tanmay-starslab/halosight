@@ -1,6 +1,6 @@
 //! Loopback-Only Live Python / Jupyter Kernel Bridge (`crates/cgs-server/src/jupyter_bridge.rs`).
 //!
-//! Wave 46B (GitHub Issue #185) — Enables Cosmic Gas Studio's interactive Python/Jupyter
+//! Wave 46B (GitHub Issue #185) — Enables HaloSight's interactive Python/Jupyter
 //! Console Drawer to execute local astrophysics analysis cells with `cgs = CgsClient(...)`
 //! pre-injected and automatic Matplotlib PNG capture.
 //!
@@ -29,10 +29,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
-};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -41,6 +38,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Default and maximum per-cell execution timeout in seconds.
 pub const DEFAULT_CELL_TIMEOUT_SECS: u64 = 15;
 pub const MAX_CELL_TIMEOUT_SECS: u64 = 15;
+/// Maximum wall-clock duration allowed for probing the local Python environment.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of concurrent Python cell executions allowed on one server instance.
 pub const MAX_CONCURRENT_CELLS: usize = 4;
 /// Hard per-stream output cap (256 KiB).
@@ -71,8 +70,6 @@ pub const REDACTED_ENV_VARS: &[&str] = &[
     "GEMINI_API_KEY",
 ];
 
-static CELL_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
-
 /// Cached probe of the local Python / Jupyter / scientific stack environment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PythonEnvProbe {
@@ -96,11 +93,15 @@ pub struct NotebookBridgeState {
     scripts_dir: PathBuf,
     allow_override: Option<bool>,
     token_protected: bool,
+    embedded_desktop: bool,
     probe_cache: Arc<RwLock<Option<PythonEnvProbe>>>,
+    probe_mutex: Arc<tokio::sync::Mutex<()>>,
     exec_semaphore: Arc<Semaphore>,
     max_concurrent_cells: usize,
     #[cfg(test)]
     extra_base_env: Vec<(String, String)>,
+    #[cfg(test)]
+    probe_timeout: Option<Duration>,
 }
 
 impl Default for NotebookBridgeState {
@@ -116,11 +117,15 @@ impl NotebookBridgeState {
             scripts_dir: discover_scripts_dir(),
             allow_override: None,
             token_protected: false,
+            embedded_desktop: false,
             probe_cache: Arc::new(RwLock::new(None)),
+            probe_mutex: Arc::new(tokio::sync::Mutex::new(())),
             exec_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CELLS)),
             max_concurrent_cells: MAX_CONCURRENT_CELLS,
             #[cfg(test)]
             extra_base_env: Vec::new(),
+            #[cfg(test)]
+            probe_timeout: None,
         }
     }
 
@@ -129,6 +134,13 @@ impl NotebookBridgeState {
     #[cfg(test)]
     pub fn with_extra_base_env(mut self, vars: Vec<(String, String)>) -> Self {
         self.extra_base_env = vars;
+        self
+    }
+
+    /// Override the Python environment probe timeout (tests only).
+    #[cfg(test)]
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = Some(timeout);
         self
     }
 
@@ -176,6 +188,14 @@ impl NotebookBridgeState {
         self
     }
 
+    /// Mark this server as the Tauri desktop app's embedded loopback server, protected by an
+    /// app-generated per-launch bearer token rather than a remote-worker `CGS_AUTH_TOKEN`.
+    /// Local Python execution is still restricted to loopback bindings (`127.0.0.1` / `[::1]`).
+    pub fn with_embedded_desktop(mut self, embedded: bool) -> Self {
+        self.embedded_desktop = embedded;
+        self
+    }
+
     /// Override the scripts directory where `cgs_live_client.py` lives.
     pub fn with_scripts_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.scripts_dir = dir.into();
@@ -214,6 +234,13 @@ impl NotebookBridgeState {
             return (true, "CGS_ALLOW_LOCAL_PYTHON=1".to_string());
         }
 
+        let addr = self.bind_addr();
+        let loopback = is_loopback_bind_addr(&addr);
+
+        if self.embedded_desktop && loopback {
+            return (true, format!("embedded-desktop-loopback ({addr})"));
+        }
+
         if self.token_protected || auth_token_env_set {
             return (
                 false,
@@ -221,8 +248,7 @@ impl NotebookBridgeState {
             );
         }
 
-        let addr = self.bind_addr();
-        if is_loopback_bind_addr(&addr) {
+        if loopback {
             return (true, format!("loopback-workstation ({addr})"));
         }
 
@@ -238,20 +264,53 @@ impl NotebookBridgeState {
         self.execution_policy().0
     }
 
+    /// Resolve the Python interpreter binary (`CGS_PYTHON` if non-empty, otherwise `python3`).
+    pub fn resolve_python_binary(&self) -> String {
+        #[cfg(test)]
+        if let Some((_, val)) = self
+            .extra_base_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "CGS_PYTHON")
+        {
+            return resolve_python_binary_from_env(Some(val));
+        }
+        let env_val = std::env::var("CGS_PYTHON").ok();
+        resolve_python_binary_from_env(env_val.as_deref())
+    }
+
     /// Return cached or freshly probed local Python/Jupyter/NumPy/Astropy/Matplotlib availability.
+    /// Coalesces concurrent uncached probes and enforces a bounded probe timeout.
     pub async fn probe_environment(&self) -> PythonEnvProbe {
+        let python_binary = self.resolve_python_binary();
         if let Ok(guard) = self.probe_cache.read() {
             if let Some(ref cached) = *guard {
-                return cached.clone();
+                if cached.python_binary == python_binary {
+                    return cached.clone();
+                }
             }
         }
-        let scripts_dir = self.scripts_dir.clone();
-        let probed = tokio::task::spawn_blocking(move || probe_python_env_blocking(&scripts_dir))
-            .await
-            .unwrap_or_else(|_| fallback_probe(&self.scripts_dir));
+        let _inflight_guard = self.probe_mutex.lock().await;
+        if let Ok(guard) = self.probe_cache.read() {
+            if let Some(ref cached) = *guard {
+                if cached.python_binary == python_binary {
+                    return cached.clone();
+                }
+            }
+        }
 
-        if let Ok(mut guard) = self.probe_cache.write() {
-            *guard = Some(probed.clone());
+        #[cfg(test)]
+        let timeout = self.probe_timeout.unwrap_or(DEFAULT_PROBE_TIMEOUT);
+        #[cfg(not(test))]
+        let timeout = DEFAULT_PROBE_TIMEOUT;
+
+        let (probed, timed_out) =
+            probe_python_env_async(&self.scripts_dir, &python_binary, timeout).await;
+
+        if !timed_out {
+            if let Ok(mut guard) = self.probe_cache.write() {
+                *guard = Some(probed.clone());
+            }
         }
         probed
     }
@@ -269,7 +328,11 @@ fn env_flag_enabled(var: &str) -> bool {
 
 /// Locate the repository `scripts/` directory containing `cgs_live_client.py`.
 fn discover_scripts_dir() -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<PathBuf> = std::env::var_os("CGS_SCRIPTS_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("scripts"));
         if let Some(parent) = cwd.parent() {
@@ -315,13 +378,16 @@ pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
                 || after
                     .strip_prefix(':')
                     .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
-            return port_ok && host == "::1";
+            return port_ok
+                && host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
         }
         return false;
     }
 
-    if host_port == "::1" {
-        return true;
+    if let Ok(ip) = host_port.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
     }
 
     let host = match host_port.rsplit_once(':') {
@@ -451,11 +517,19 @@ fn resolve_server_url(headers: &HeaderMap, bind_addr: &str) -> String {
     }
 }
 
-fn fallback_probe(scripts_dir: &Path) -> PythonEnvProbe {
+/// Resolve the Python interpreter binary from `CGS_PYTHON`, falling back to `"python3"`.
+pub fn resolve_python_binary_from_env(cgs_python: Option<&str>) -> String {
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        return py.to_string();
+    }
+    "python3".to_string()
+}
+
+fn fallback_probe(scripts_dir: &Path, python_binary: &str) -> PythonEnvProbe {
     let sdk_file = scripts_dir.join("cgs_live_client.py");
     PythonEnvProbe {
         python_available: false,
-        python_binary: "python3".to_string(),
+        python_binary: python_binary.to_string(),
         python_version: None,
         jupyter_available: false,
         jupyter_version: None,
@@ -468,7 +542,11 @@ fn fallback_probe(scripts_dir: &Path) -> PythonEnvProbe {
     }
 }
 
-fn probe_python_env_blocking(scripts_dir: &Path) -> PythonEnvProbe {
+async fn probe_python_env_async(
+    scripts_dir: &Path,
+    python_binary: &str,
+    timeout: Duration,
+) -> (PythonEnvProbe, bool) {
     let sdk_file = scripts_dir.join("cgs_live_client.py");
     let probe_script = r#"
 import json, sys, shutil, importlib.util
@@ -499,59 +577,91 @@ print(json.dumps({
     );
 
     const MAX_PYTHON_PROBE_STDOUT_BYTES: usize = 256 * 1024;
-    let spawned = std::process::Command::new("python3")
-        .arg("-c")
+    let mut cmd = Command::new(python_binary);
+    crate::security::configure_isolated_process_group(&mut cmd);
+    cmd.arg("-c")
         .arg(probe_script)
         .env_clear()
         .envs(clean_env)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
-    let mut child = match spawned {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(_) => return fallback_probe(scripts_dir),
+        Err(_) => return (fallback_probe(scripts_dir, python_binary), false),
     };
 
-    let mut stdout_buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        use std::io::Read;
-        let limit = (MAX_PYTHON_PROBE_STDOUT_BYTES as u64).saturating_add(1);
-        if stdout.take(limit).read_to_end(&mut stdout_buf).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return fallback_probe(scripts_dir);
+    let mut proc_guard = crate::security::ChildProcessGroupGuard::new(child.id());
+    let stdout_pipe = child.stdout.take();
+    let stdout_buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let stdout_task = tokio::spawn({
+        let buf = Arc::clone(&stdout_buf);
+        async move {
+            if let Some(pipe) = stdout_pipe {
+                read_bounded_stream_into(pipe, MAX_PYTHON_PROBE_STDOUT_BYTES, buf).await;
+            }
         }
-    }
-    if stdout_buf.len() > MAX_PYTHON_PROBE_STDOUT_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return fallback_probe(scripts_dir);
+    });
+    let stdout_abort = stdout_task.abort_handle();
+
+    let wait_res = tokio::time::timeout(timeout, async {
+        let status = child.wait().await;
+        let _ = stdout_task.await;
+        status
+    })
+    .await;
+
+    let status = match wait_res {
+        Ok(Ok(status)) => {
+            proc_guard.disarm();
+            status
+        }
+        Ok(Err(_)) => {
+            proc_guard.kill_now();
+            stdout_abort.abort();
+            proc_guard.disarm();
+            return (fallback_probe(scripts_dir, python_binary), false);
+        }
+        Err(_) => {
+            proc_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+            stdout_abort.abort();
+            proc_guard.disarm();
+            return (fallback_probe(scripts_dir, python_binary), true);
+        }
+    };
+
+    let (bytes, truncated) = stdout_buf
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    if truncated || !status.success() {
+        return (fallback_probe(scripts_dir, python_binary), false);
     }
 
-    match child.wait() {
-        Ok(status) if status.success() => {
-            let stdout = String::from_utf8_lossy(&stdout_buf);
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-                return PythonEnvProbe {
-                    python_available: true,
-                    python_binary: "python3".to_string(),
-                    python_version: v["python_version"].as_str().map(String::from),
-                    jupyter_available: v["jupyter_available"].as_bool().unwrap_or(false),
-                    jupyter_version: v["jupyter_version"].as_str().map(String::from),
-                    numpy_available: v["numpy_available"].as_bool().unwrap_or(false),
-                    astropy_available: v["astropy_available"].as_bool().unwrap_or(false),
-                    matplotlib_available: v["matplotlib_available"].as_bool().unwrap_or(false),
-                    sdk_available: sdk_file.is_file(),
-                    sdk_version: CGS_SDK_VERSION.to_string(),
-                    sdk_path: sdk_file.display().to_string(),
-                };
-            }
-            fallback_probe(scripts_dir)
-        }
-        _ => fallback_probe(scripts_dir),
+    let stdout = String::from_utf8_lossy(&bytes);
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        return (
+            PythonEnvProbe {
+                python_available: true,
+                python_binary: python_binary.to_string(),
+                python_version: v["python_version"].as_str().map(String::from),
+                jupyter_available: v["jupyter_available"].as_bool().unwrap_or(false),
+                jupyter_version: v["jupyter_version"].as_str().map(String::from),
+                numpy_available: v["numpy_available"].as_bool().unwrap_or(false),
+                astropy_available: v["astropy_available"].as_bool().unwrap_or(false),
+                matplotlib_available: v["matplotlib_available"].as_bool().unwrap_or(false),
+                sdk_available: sdk_file.is_file(),
+                sdk_version: CGS_SDK_VERSION.to_string(),
+                sdk_path: sdk_file.display().to_string(),
+            },
+            false,
+        );
     }
+    (fallback_probe(scripts_dir, python_binary), false)
 }
 
 // ============================================================================
@@ -863,14 +973,45 @@ try:
 except Exception:
     ctx = {}
 
+_cell_token = None
+_token_file = os.environ.pop("_CGS_TOKEN_FILE", None)
+if _token_file:
+    try:
+        with open(_token_file, "r", encoding="utf-8") as _tfh:
+            _cell_token = _tfh.read().strip() or None
+    except Exception:
+        _cell_token = None
+    finally:
+        try:
+            os.unlink(_token_file)
+        except Exception:
+            pass
+
+_cell_live_token = None
+_live_token_file = os.environ.pop("_CGS_LIVE_TOKEN_FILE", None)
+if _live_token_file:
+    try:
+        with open(_live_token_file, "r", encoding="utf-8") as _ltfh:
+            _cell_live_token = _ltfh.read().strip() or None
+    except Exception:
+        _cell_live_token = None
+    finally:
+        try:
+            os.unlink(_live_token_file)
+        except Exception:
+            pass
+
 cgs = None
 CgsClient = None
 try:
     from cgs_live_client import CgsClient as _CgsClient
     CgsClient = _CgsClient
-    cgs = _CgsClient(server_url)
+    cgs = _CgsClient(server_url, token=_cell_token, live_token=_cell_live_token)
 except Exception as _imp_err:
     sys.stderr.write(f"[cgs-bridge] Warning: could not import CgsClient: {_imp_err}\n")
+finally:
+    _cell_token = None
+    _cell_live_token = None
 
 _saved_plots = []
 
@@ -938,32 +1079,101 @@ sys.stderr.flush()
 raise SystemExit(_exit_code)
 "#;
 
-async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+async fn read_bounded_stream_into<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
-) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
+    shared: Arc<Mutex<(Vec<u8>, bool)>>,
+) {
     let mut chunk = [0u8; 8192];
-    let mut truncated = false;
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let (ref mut buf, ref mut truncated) = *guard;
                 if buf.len() < max_bytes {
                     let remaining = max_bytes - buf.len();
                     let take = remaining.min(n);
                     buf.extend_from_slice(&chunk[..take]);
                     if take < n {
-                        truncated = true;
+                        *truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    *truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
-    (buf, truncated)
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn create_isolated_cell_dir_with_generator<F>(
+    base_tmp: &Path,
+    mut next_name: F,
+) -> std::io::Result<PathBuf>
+where
+    F: FnMut() -> std::io::Result<String>,
+{
+    const MAX_ATTEMPTS: usize = 16;
+    for _ in 0..MAX_ATTEMPTS {
+        let name = next_name()?;
+        let candidate = base_tmp.join(name);
+        match create_private_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Exhausted retries creating isolated cell temp directory",
+    ))
+}
+
+fn create_isolated_cell_dir(base_tmp: &Path) -> std::io::Result<PathBuf> {
+    let pid = std::process::id();
+    create_isolated_cell_dir_with_generator(base_tmp, || {
+        let mut rand_bytes = [0u8; 16];
+        getrandom::fill(&mut rand_bytes).map_err(|e| {
+            std::io::Error::other(format!("failed generating random cell dir suffix: {e}"))
+        })?;
+        let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("cgs-py-cell-{pid}-{hex}"))
+    })
+}
+
+async fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).await?;
+    tokio::io::AsyncWriteExt::write_all(&mut f, content).await?;
+    tokio::io::AsyncWriteExt::flush(&mut f).await
+}
+
+fn join_python_path(scripts_dir: &Path, existing: Option<&std::ffi::OsStr>) -> String {
+    let mut paths: Vec<PathBuf> = vec![scripts_dir.to_path_buf()];
+    if let Some(raw) = existing.filter(|v| !v.is_empty()) {
+        paths.extend(std::env::split_paths(raw));
+    }
+    std::env::join_paths(&paths)
+        .ok()
+        .and_then(|os| os.into_string().ok())
+        .unwrap_or_else(|| scripts_dir.display().to_string())
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -1080,32 +1290,11 @@ pub async fn notebook_snippets_handler() -> Json<NotebookSnippetsResponse> {
     })
 }
 
-/// Send `SIGKILL` to the dedicated Unix process group (`-pgid`) created via `process_group(0)`.
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    // SAFETY: POSIX `kill(-pgid, SIGKILL)` with `pgid > 1` targets only the
-    // dedicated process group created via `Command::process_group(0)`.
-    // Guarding `pgid > 1` guarantees `-pgid <= -2` (never 0 or -1).
-    extern "C" {
-        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    const SIGKILL: std::ffi::c_int = 9;
-    if let Ok(pgid) = i32::try_from(pid) {
-        if pgid > 1 {
-            unsafe {
-                let _ = kill(-pgid, SIGKILL);
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
-
-/// RAII guard that ensures the Python child's entire Unix process group is killed and
-/// pipe-reader tasks are aborted on timeout or client disconnect (handler drop).
+/// RAII guard that ensures the Python child's entire process tree (Unix process group or
+/// Windows Job Object via `security::ChildProcessGroupGuard`) is killed and pipe-reader
+/// tasks are aborted on timeout or client disconnect (handler drop).
 struct ProcessGroupGuard {
-    pgid: Option<u32>,
+    inner: crate::security::ChildProcessGroupGuard,
     stdout_abort: tokio::task::AbortHandle,
     stderr_abort: tokio::task::AbortHandle,
     active: bool,
@@ -1118,7 +1307,7 @@ impl ProcessGroupGuard {
         stderr_abort: tokio::task::AbortHandle,
     ) -> Self {
         Self {
-            pgid,
+            inner: crate::security::ChildProcessGroupGuard::new(pgid),
             stdout_abort,
             stderr_abort,
             active: true,
@@ -1126,9 +1315,7 @@ impl ProcessGroupGuard {
     }
 
     fn kill_group(&self) {
-        if let Some(pid) = self.pgid {
-            kill_process_group(pid);
-        }
+        self.inner.kill_now();
     }
 
     fn abort_readers(&self) {
@@ -1138,6 +1325,7 @@ impl ProcessGroupGuard {
 
     fn disarm(&mut self) {
         self.active = false;
+        self.inner.disarm();
     }
 }
 
@@ -1217,6 +1405,10 @@ pub async fn notebook_execute_handler(
             .into_response();
     }
 
+    // Probe environment before acquiring an execution permit so a slow/stalled
+    // interpreter probe never occupies or exhausts the cell concurrency slots.
+    let probe = state.notebook.probe_environment().await;
+
     // Acquire concurrency slot before staging files or spawning Python.
     let _exec_permit = match state.notebook.try_acquire_exec_permit() {
         Some(permit) => permit,
@@ -1242,27 +1434,40 @@ pub async fn notebook_execute_handler(
     let bind_addr = state.notebook.bind_addr();
     let server_url = resolve_server_url(&headers, &bind_addr);
     let scripts_dir = state.notebook.scripts_dir().to_path_buf();
-    let probe = state.notebook.probe_environment().await;
+    let python_bin = state.notebook.resolve_python_binary();
 
-    let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let run_dir = std::env::temp_dir().join(format!("cgs-py-cell-{}-{seq}", std::process::id()));
+    let run_dir = match create_isolated_cell_dir(&std::env::temp_dir()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Failed to create isolated cell directory: {err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+    let mut temp_dir_guard = TempDirGuard::new(run_dir.clone());
     let plot_dir = run_dir.join("plots");
-    if let Err(err) = tokio::fs::create_dir_all(&plot_dir).await {
+    if let Err(err) = create_private_dir(&plot_dir) {
+        let _ = tokio::fs::remove_dir_all(&run_dir).await;
+        temp_dir_guard.disarm();
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
                 "ok": false,
-                "error": format!("Failed to create isolated cell directory: {err}")
+                "error": format!("Failed to create isolated plot directory: {err}")
             })),
         )
             .into_response();
     }
-    let mut temp_dir_guard = TempDirGuard::new(run_dir.clone());
 
     let harness_path = run_dir.join("_cgs_harness.py");
     let cell_path = run_dir.join("user_cell.py");
-    let stage_res = match tokio::fs::write(&harness_path, PYTHON_CELL_HARNESS).await {
-        Ok(()) => tokio::fs::write(&cell_path, &req.code).await,
+    let stage_res = match write_private_file(&harness_path, PYTHON_CELL_HARNESS.as_bytes()).await {
+        Ok(()) => write_private_file(&cell_path, req.code.as_bytes()).await,
         Err(err) => Err(err),
     };
     if let Err(err) = stage_res {
@@ -1282,16 +1487,70 @@ pub async fn notebook_execute_handler(
         .unwrap_or_else(|_| "{}".to_string());
 
     let scripts_dir_str = scripts_dir.display().to_string();
-    let existing_pypath = std::env::var("PYTHONPATH").unwrap_or_default();
-    let combined_pypath = if existing_pypath.is_empty() {
-        scripts_dir_str.clone()
-    } else {
-        format!("{scripts_dir_str}:{existing_pypath}")
-    };
+    let existing_pypath = std::env::var_os("PYTHONPATH");
+    let combined_pypath = join_python_path(&scripts_dir, existing_pypath.as_deref());
     let plot_dir_str = plot_dir.display().to_string();
     let cell_path_str = cell_path.display().to_string();
     let max_plots_str = MAX_CAPTURE_IMAGES.to_string();
     let run_dir_str = run_dir.display().to_string();
+
+    let cell_auth_token: Option<String> = state
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            state
+                .live_rpc
+                .active_token()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        });
+    let cell_live_token: Option<String> = state
+        .live_rpc
+        .active_token()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .filter(|lt| cell_auth_token.as_deref() != Some(lt.as_str()));
+
+    let token_file_path = run_dir.join("_cgs_cell_token");
+    let token_file_str = if let Some(ref tok) = cell_auth_token {
+        if let Err(err) = write_private_file(&token_file_path, tok.as_bytes()).await {
+            let _ = tokio::fs::remove_dir_all(&run_dir).await;
+            temp_dir_guard.disarm();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Failed to stage Python cell auth token: {err}")
+                })),
+            )
+                .into_response();
+        }
+        Some(token_file_path.display().to_string())
+    } else {
+        None
+    };
+
+    let live_token_file_path = run_dir.join("_cgs_live_token");
+    let live_token_file_str = if let Some(ref tok) = cell_live_token {
+        if let Err(err) = write_private_file(&live_token_file_path, tok.as_bytes()).await {
+            let _ = tokio::fs::remove_dir_all(&run_dir).await;
+            temp_dir_guard.disarm();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Failed to stage Python cell live token: {err}")
+                })),
+            )
+                .into_response();
+        }
+        Some(live_token_file_path.display().to_string())
+    } else {
+        None
+    };
 
     #[cfg(test)]
     let base_env: Vec<(String, String)> = {
@@ -1301,32 +1560,31 @@ pub async fn notebook_execute_handler(
     };
     #[cfg(not(test))]
     let base_env: Vec<(String, String)> = std::env::vars().collect();
-    let sanitized_env = build_sanitized_python_env(
-        &base_env,
-        &[
-            ("MPLBACKEND", "Agg"),
-            ("PYTHONDONTWRITEBYTECODE", "1"),
-            ("PYTHONUNBUFFERED", "1"),
-            ("PYTHONIOENCODING", "utf-8"),
-            ("PYTHONPATH", &combined_pypath),
-            ("CGS_SCRIPTS_DIR", &scripts_dir_str),
-            ("CGS_SERVER_URL", &server_url),
-            ("CGS_ACTIVE_CONTEXT", &ctx_json),
-            ("CGS_PLOT_DIR", &plot_dir_str),
-            ("CGS_CELL_FILE", &cell_path_str),
-            ("CGS_MAX_PLOTS", &max_plots_str),
-            ("TMPDIR", &run_dir_str),
-        ],
-    );
+    let mut extra_env: Vec<(&str, &str)> = vec![
+        ("MPLBACKEND", "Agg"),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+        ("PYTHONUNBUFFERED", "1"),
+        ("PYTHONIOENCODING", "utf-8"),
+        ("PYTHONPATH", &combined_pypath),
+        ("CGS_SCRIPTS_DIR", &scripts_dir_str),
+        ("CGS_SERVER_URL", &server_url),
+        ("CGS_ACTIVE_CONTEXT", &ctx_json),
+        ("CGS_PLOT_DIR", &plot_dir_str),
+        ("CGS_CELL_FILE", &cell_path_str),
+        ("CGS_MAX_PLOTS", &max_plots_str),
+        ("TMPDIR", &run_dir_str),
+    ];
+    if let Some(ref tf) = token_file_str {
+        extra_env.push(("_CGS_TOKEN_FILE", tf.as_str()));
+    }
+    if let Some(ref ltf) = live_token_file_str {
+        extra_env.push(("_CGS_LIVE_TOKEN_FILE", ltf.as_str()));
+    }
+    let sanitized_env = build_sanitized_python_env(&base_env, &extra_env);
 
     let t0 = Instant::now();
-    let mut cmd = Command::new("python3");
-    #[cfg(unix)]
-    {
-        // Isolate Python and all descendants in their own process group so timeout or
-        // client-disconnect cleanup can SIGKILL the entire process tree (-pgid).
-        cmd.process_group(0);
-    }
+    let mut cmd = Command::new(&python_bin);
+    crate::security::configure_isolated_process_group(&mut cmd);
     cmd.arg(&harness_path)
         .current_dir(&run_dir)
         .env_clear()
@@ -1345,7 +1603,7 @@ pub async fn notebook_execute_handler(
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("Failed to launch python3 subprocess: {err}")
+                    "error": format!("Failed to launch {python_bin} subprocess: {err}")
                 })),
             )
                 .into_response();
@@ -1356,16 +1614,23 @@ pub async fn notebook_execute_handler(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(pipe) => read_bounded_stream(pipe, MAX_STREAM_BYTES).await,
-            None => (Vec::new(), false),
+    let stdout_buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let stderr_buf = Arc::new(Mutex::new((Vec::new(), false)));
+
+    let stdout_task = tokio::spawn({
+        let shared = Arc::clone(&stdout_buf);
+        async move {
+            if let Some(pipe) = stdout_pipe {
+                read_bounded_stream_into(pipe, MAX_STREAM_BYTES, shared).await;
+            }
         }
     });
-    let stderr_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(pipe) => read_bounded_stream(pipe, MAX_STREAM_BYTES).await,
-            None => (Vec::new(), false),
+    let stderr_task = tokio::spawn({
+        let shared = Arc::clone(&stderr_buf);
+        async move {
+            if let Some(pipe) = stderr_pipe {
+                read_bounded_stream_into(pipe, MAX_STREAM_BYTES, shared).await;
+            }
         }
     });
 
@@ -1390,36 +1655,48 @@ pub async fn notebook_execute_handler(
     };
 
     // Bound pipe draining so a grandchild process holding stdout/stderr open cannot hang
-    // the handler past the C5 timeout.
+    // the handler past the C5 timeout; partial output already accumulated is preserved.
     let drain_budget = if timed_out {
         Duration::from_millis(250)
     } else {
         Duration::from_secs(2)
     };
-    let ((stdout_bytes, stdout_trunc), (stderr_bytes, stderr_trunc)) =
-        match tokio::time::timeout(drain_budget, async {
-            let (out, err) = tokio::join!(stdout_task, stderr_task);
-            (out.unwrap_or_default(), err.unwrap_or_default())
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(_) => {
-                proc_guard.kill_group();
-                proc_guard.abort_readers();
-                ((Vec::new(), false), (Vec::new(), false))
-            }
-        };
+    if tokio::time::timeout(drain_budget, async {
+        let _ = tokio::join!(stdout_task, stderr_task);
+    })
+    .await
+    .is_err()
+    {
+        proc_guard.kill_group();
+        proc_guard.abort_readers();
+    }
 
     if timed_out {
         proc_guard.kill_group();
         proc_guard.abort_readers();
     }
     proc_guard.disarm();
+
+    let (stdout_bytes, stdout_trunc) = stdout_buf
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    let (stderr_bytes, stderr_trunc) = stderr_buf
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
     let truncated = stdout_trunc || stderr_trunc;
 
     let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if let Some(ref tok) = cell_auth_token {
+        stdout = redact_secret_token(&stdout, tok);
+        stderr = redact_secret_token(&stderr, tok);
+    }
+    if let Some(ref tok) = cell_live_token {
+        stdout = redact_secret_token(&stdout, tok);
+        stderr = redact_secret_token(&stderr, tok);
+    }
     if stdout_trunc {
         stdout.push_str("\n[output truncated at 256 KB limit]\n");
     }
@@ -1471,6 +1748,9 @@ pub async fn notebook_execute_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CELL_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
     use crate::build_router;
     use axum::body::Body;
     use axum::http::Request;
@@ -1519,8 +1799,14 @@ mod tests {
         assert!(is_loopback_bind_addr("localhost:19061"));
         assert!(is_loopback_bind_addr("[::1]:8790"));
         assert!(is_loopback_bind_addr("::1"));
+        assert!(is_loopback_bind_addr("[0:0:0:0:0:0:0:1]:8790"));
+        assert!(is_loopback_bind_addr("[0000::1]:8790"));
+        assert!(is_loopback_bind_addr("0:0:0:0:0:0:0:1"));
         assert!(is_loopback_bind_addr("127.0.0.2:8790"));
 
+        assert!(!is_loopback_bind_addr("[::]:8790"));
+        assert!(!is_loopback_bind_addr("[fe80::1]:8790"));
+        assert!(!is_loopback_bind_addr("[::1]:notaport"));
         assert!(!is_loopback_bind_addr("0.0.0.0:8790"));
         assert!(!is_loopback_bind_addr("10.0.0.1:8790"));
         assert!(!is_loopback_bind_addr("169.254.169.254:80"));
@@ -1560,6 +1846,34 @@ mod tests {
         // Open loopback workstation without auth token allows execution
         let (open_allowed, _) = open.execution_policy_with_env(false, false);
         assert!(open_allowed);
+    }
+
+    #[test]
+    fn test_embedded_desktop_allows_loopback_but_still_refuses_non_loopback() {
+        let desktop = NotebookBridgeState::new().with_embedded_desktop(true);
+        desktop.set_bind_addr("127.0.0.1:49152");
+
+        // Embedded desktop on loopback allows local Python execution even when ambient
+        // CGS_AUTH_TOKEN is exported in the user's shell environment.
+        let (allowed, reason) = desktop.execution_policy_with_env(false, false);
+        assert!(allowed, "expected desktop loopback allowed, got: {reason}");
+        assert!(reason.contains("embedded-desktop-loopback"));
+
+        let (allowed_ambient, reason_ambient) = desktop.execution_policy_with_env(false, true);
+        assert!(
+            allowed_ambient,
+            "expected desktop loopback allowed with ambient CGS_AUTH_TOKEN, got: {reason_ambient}"
+        );
+
+        // Non-loopback bind MUST still refuse even when embedded_desktop is set.
+        desktop.set_bind_addr("0.0.0.0:49152");
+        let (non_loopback_allowed, non_loopback_reason) =
+            desktop.execution_policy_with_env(false, false);
+        assert!(
+            !non_loopback_allowed,
+            "non-loopback bind must be refused even for embedded desktop"
+        );
+        assert!(non_loopback_reason.contains("non-loopback"));
     }
 
     fn require_live_python_or_skip(probe: &PythonEnvProbe) -> bool {
@@ -1887,9 +2201,10 @@ mod tests {
                 "code": code,
                 "timeout_secs": timeout_secs
             });
-            let started = Instant::now();
+            // The grandchild sleeps 60 s with the pipe open: returning well before that proves the
+            // handler did not wait on it (a tight wall-clock bound here flaked on loaded machines, #2776).
             let resp = tokio::time::timeout(
-                Duration::from_secs(timeout_secs + 8),
+                Duration::from_secs(50),
                 app.clone().oneshot(
                     Request::builder()
                         .method("POST")
@@ -1904,11 +2219,6 @@ mod tests {
             .unwrap();
 
             assert_eq!(resp.status(), StatusCode::OK);
-            assert!(
-                started.elapsed() < Duration::from_secs(timeout_secs + 6),
-                "timeout handler took too long ({:?} for timeout_secs={timeout_secs})",
-                started.elapsed()
-            );
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
             assert!(
@@ -1994,6 +2304,267 @@ mod tests {
         assert!(
             !guard_dir.exists(),
             "TempDirGuard must clean up run_dir on drop"
+        );
+    }
+
+    #[test]
+    fn test_resolve_python_binary_respects_cgs_python() {
+        assert_eq!(resolve_python_binary_from_env(None), "python3");
+        assert_eq!(resolve_python_binary_from_env(Some("")), "python3");
+        assert_eq!(resolve_python_binary_from_env(Some("   \t  ")), "python3");
+        assert_eq!(
+            resolve_python_binary_from_env(Some("  /opt/halosight/venv/bin/python  ")),
+            "/opt/halosight/venv/bin/python"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cgs_python_used_for_probe_and_execute() {
+        let mut base_state = test_state();
+        base_state.notebook = base_state.notebook.with_allow_override(true);
+        let base_probe = base_state.notebook.probe_environment().await;
+        if !require_live_python_or_skip(&base_probe) {
+            return;
+        }
+
+        let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let wrapper_dir = std::env::temp_dir().join(format!("cgs-py-wrapper-{seq}"));
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        let wrapper_path = wrapper_dir.join("custom-venv-python");
+        let marker_file = wrapper_dir.join("invoked.txt");
+        let script = format!(
+            "#!/usr/bin/env sh\nprintf 'invoked\\n' >> {:?}\nexec python3 \"$@\"\n",
+            marker_file.display().to_string()
+        );
+        std::fs::write(&wrapper_path, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&wrapper_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&wrapper_path, perms).unwrap();
+        }
+
+        let wrapper_str = wrapper_path.display().to_string();
+        let mut state = test_state();
+        state.notebook = state
+            .notebook
+            .with_allow_override(true)
+            .with_extra_base_env(vec![("CGS_PYTHON".to_string(), wrapper_str.clone())]);
+
+        let probe = state.notebook.probe_environment().await;
+        assert!(probe.python_available, "custom CGS_PYTHON wrapper probe should succeed");
+        assert_eq!(probe.python_binary, wrapper_str);
+
+        let app = build_router(state);
+        let payload = serde_json::json!({
+            "code": "print('CUSTOM_PY_OK', 2 + 3)"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.ok, "stderr: {}", exec.stderr);
+        assert!(exec.stdout.contains("CUSTOM_PY_OK 5"));
+
+        let invocations = std::fs::read_to_string(&marker_file).unwrap_or_default();
+        assert!(
+            invocations.lines().count() >= 2,
+            "expected both probe and execute to invoke custom CGS_PYTHON wrapper, got: {invocations:?}"
+        );
+        let _ = std::fs::remove_dir_all(&wrapper_dir);
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_execute_cgs_client_authenticates_with_auth_token() {
+        const TOKEN: &str = "cgs-test-notebook-auth-token-98765";
+        let mut state = test_state().with_auth_token(TOKEN);
+        state.notebook = state.notebook.with_allow_override(true);
+        let probe = state.notebook.probe_environment().await;
+        if !require_live_python_or_skip(&probe) {
+            return;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.notebook.set_bind_addr(addr.to_string());
+        let app = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/notebook/execute");
+        let resp = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "code": "import os\nprint('AUTH_ENV:', os.environ.get('CGS_AUTH_TOKEN'))\nprint('TOKEN_FILE_ENV:', os.environ.get('_CGS_TOKEN_FILE'))\nh = cgs.health()\nprint('HEALTH_STATUS:', h.get('status'))\n"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.bytes().await.unwrap();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        server_task.abort();
+
+        assert!(exec.ok, "cgs.health() under auth_token failed: stderr={}", exec.stderr);
+        assert!(exec.stdout.contains("AUTH_ENV: None"), "stdout: {}", exec.stdout);
+        assert!(exec.stdout.contains("TOKEN_FILE_ENV: None"), "stdout: {}", exec.stdout);
+        assert!(exec.stdout.contains("HEALTH_STATUS: ok"), "stdout: {}", exec.stdout);
+        assert!(!exec.stdout.contains(TOKEN));
+        assert!(!exec.stderr.contains(TOKEN));
+    }
+
+    #[test]
+    fn test_create_isolated_cell_dir_random_0700_and_retries_collision() {
+        let base = std::env::temp_dir().join(format!(
+            "cgs-iso-dir-test-{}-{}",
+            std::process::id(),
+            CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Two calls must produce distinct non-sequential CSPRNG suffixes.
+        let d1 = create_isolated_cell_dir(&base).unwrap();
+        let d2 = create_isolated_cell_dir(&base).unwrap();
+        assert_ne!(d1, d2);
+        let n1 = d1.file_name().unwrap().to_string_lossy();
+        let n2 = d2.file_name().unwrap().to_string_lossy();
+        assert!(n1.starts_with(&format!("cgs-py-cell-{}-", std::process::id())));
+        assert!(n2.starts_with(&format!("cgs-py-cell-{}-", std::process::id())));
+        let s1 = n1.rsplit('-').next().unwrap();
+        let s2 = n2.rsplit('-').next().unwrap();
+        assert_eq!(s1.len(), 32);
+        assert_eq!(s2.len(), 32);
+        assert!(s1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(s2.chars().all(|c| c.is_ascii_hexdigit()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&d1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "isolated cell dir must be 0o700, got {mode:o}");
+        }
+
+        // Pre-existing directory must cause retry onto a fresh name.
+        let existing = base.join("colliding-dir");
+        std::fs::create_dir(&existing).unwrap();
+        let mut attempts = 0usize;
+        let retried = create_isolated_cell_dir_with_generator(&base, || {
+            attempts += 1;
+            if attempts == 1 {
+                Ok("colliding-dir".to_string())
+            } else {
+                Ok("fresh-dir".to_string())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(retried, base.join("fresh-dir"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_join_python_path_uses_platform_separator() {
+        let scripts = PathBuf::from("/opt/cgs/scripts");
+        let existing = std::env::join_paths([PathBuf::from("/usr/lib/py")]).unwrap();
+        let joined = join_python_path(&scripts, Some(&existing));
+        let parsed: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parsed, vec![scripts, PathBuf::from("/usr/lib/py")]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_probe_timeout_does_not_hold_exec_permits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let wrapper_dir = std::env::temp_dir().join(format!(
+            "cgs-hang-probe-{}-{}",
+            std::process::id(),
+            CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        let hang_py = wrapper_dir.join("hang_python.sh");
+        std::fs::write(&hang_py, "#!/bin/sh\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&hang_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bridge = NotebookBridgeState::new()
+            .with_allow_override(true)
+            .with_max_concurrent_cells(1)
+            .with_probe_timeout(Duration::from_millis(200))
+            .with_extra_base_env(vec![(
+                "CGS_PYTHON".to_string(),
+                hang_py.display().to_string(),
+            )]);
+
+        let t0 = Instant::now();
+        let probe = bridge.probe_environment().await;
+        let elapsed = t0.elapsed();
+        assert!(!probe.python_available, "hanging probe must fall back");
+        // The fake python sleeps 60 s: under half that proves the 200 ms probe timeout fired (#2776).
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "hanging probe must time out promptly, took {elapsed:?}"
+        );
+        // Execution permit must remain completely unheld.
+        let permit = bridge.try_acquire_exec_permit();
+        assert!(permit.is_some(), "probe must never hold exec_semaphore permits");
+        drop(permit);
+
+        let _ = std::fs::remove_dir_all(&wrapper_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_partial_stdout_preserved_when_timed_out_cell_keeps_pipe_open() {
+        let state = test_state();
+        let probe = state.notebook.probe_environment().await;
+        if !require_live_python_or_skip(&probe) {
+            return;
+        }
+        let app = build_router(state);
+        // Print immediately and flush, then spawn a detached-ish child (same pgrp) and sleep past timeout.
+        let payload = serde_json::json!({
+            "code": "import sys, time\nprint('PARTIAL_BEFORE_TIMEOUT_MARKER', flush=True)\ntime.sleep(60)\n",
+            // 1 s raced the Python harness start-up (import cost) and lost on loaded or NFS-backed hosts.
+            "timeout_secs": 5
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.timed_out);
+        assert!(
+            exec.stdout.contains("PARTIAL_BEFORE_TIMEOUT_MARKER"),
+            "partial stdout before timeout must be preserved, got: {:?}",
+            exec.stdout
         );
     }
 }

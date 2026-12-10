@@ -17,7 +17,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, VecDeque};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Maximum duration for any single external CLI/Python engine availability probe.
@@ -333,6 +332,8 @@ pub struct SextractorResult {
     pub sources: Vec<ExtractedSource>,
     pub n_detected: usize,
     pub n_deblended: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Combined request for the EAZY Photo-z & SExtractor/SEP Studio endpoint.
@@ -448,7 +449,7 @@ fn probe_cli_binary(name: &str, candidates: &[&str], arg: &str) -> EngineCapabil
 }
 
 /// Probe a fixed allowlisted Python package import for availability (no shell, no user input).
-fn probe_python_module(name: &str, module: &str) -> EngineCapability {
+fn probe_python_module(python_exe: &str, name: &str, module: &str) -> EngineCapability {
     let code = match module {
         "sep" => "import sep; print(getattr(sep, '__version__', 'installed'))",
         "eazy" => "import eazy; print(getattr(eazy, '__version__', 'installed'))",
@@ -459,7 +460,7 @@ fn probe_python_module(name: &str, module: &str) -> EngineCapability {
             version_hint: None,
         },
     };
-    if let Some(output) = run_command_with_timeout("python3", &["-c", code], PROBE_TIMEOUT) {
+    if let Some(output) = run_command_with_timeout(python_exe, &["-c", code], PROBE_TIMEOUT) {
         if output.status.success() {
             let ver = String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -482,22 +483,29 @@ fn probe_python_module(name: &str, module: &str) -> EngineCapability {
     }
 }
 
-/// Cached detection of optional local EAZY / SExtractor / SEP external engines.
+/// Dynamic detection of optional local EAZY / SExtractor / SEP external engines using a specific
+/// Python executable (e.g. from the managed `sed` environment) when provided.
+pub fn detect_external_engines_with_python(python_exe: Option<&str>) -> ExternalEngineProbe {
+    let py = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python3");
+    ExternalEngineProbe {
+        native_rust_ready: true,
+        eazy_cli: probe_cli_binary("EAZY CLI", &["eazy"], "-h"),
+        eazy_py: probe_python_module(py, "eazy-py", "eazy"),
+        sextractor_cli: probe_cli_binary(
+            "SExtractor",
+            &["source-extractor", "sex", "sextractor"],
+            "--version",
+        ),
+        sep_python: probe_python_module(py, "SEP (Python)", "sep"),
+    }
+}
+
+/// Dynamic detection of optional local EAZY / SExtractor / SEP external engines on `PATH`.
 pub fn detect_external_engines() -> ExternalEngineProbe {
-    static PROBE: OnceLock<ExternalEngineProbe> = OnceLock::new();
-    PROBE
-        .get_or_init(|| ExternalEngineProbe {
-            native_rust_ready: true,
-            eazy_cli: probe_cli_binary("EAZY CLI", &["eazy"], "-h"),
-            eazy_py: probe_python_module("eazy-py", "eazy"),
-            sextractor_cli: probe_cli_binary(
-                "SExtractor",
-                &["source-extractor", "sex", "sextractor"],
-                "--version",
-            ),
-            sep_python: probe_python_module("SEP (Python)", "sep"),
-        })
-        .clone()
+    detect_external_engines_with_python(None)
 }
 
 // ============================================================================
@@ -549,22 +557,44 @@ pub fn igm_transmission(lam_rest_um: f64, z: f64) -> f64 {
 
 #[inline]
 fn template_step(x: f64, x0: f64, inv_w: f64) -> f64 {
-    1.0 / (1.0 + (-(x - x0) * inv_w).exp())
+    let t = -(x - x0) * inv_w;
+    if t > 40.0 {
+        0.0
+    } else if t < -40.0 {
+        1.0
+    } else {
+        1.0 / (1.0 + t.exp())
+    }
 }
 
 #[inline]
 fn template_line_unit(x: f64, x0: f64, inv_sigma: f64) -> f64 {
     let d = (x - x0) * inv_sigma;
-    (-0.5 * d * d).exp()
+    let d2 = d * d;
+    if d2 >= 81.0 {
+        return 0.0;
+    }
+    (-0.5 * d2).exp()
 }
 
 /// Evaluate all `NUM_EAZY_TEMPLATES` rest-frame templates simultaneously at `lam_um`,
-/// sharing the common Lyman-limit break, emission-line Gaussians, and wavelength ratios.
+/// sharing a single `l.ln()`, the common Lyman-limit break, emission-line Gaussians,
+/// and wavelength ratios (eliminating 7 of 8 redundant `ln()` calls inside `powf()`).
 #[inline]
 fn evaluate_rest_all_templates_fnu(lam_um: f64) -> [f64; NUM_EAZY_TEMPLATES] {
     const LN10_CALZETTI_FACTOR: f64 = -0.4 * 2.0 / 4.05 * std::f64::consts::LN_10;
+    const LN_4: f64 = 2.0 * std::f64::consts::LN_2;
+    const LN_INV_030: f64 = 1.203_972_804_325_936_1; // ln(1 / 0.30)
+    const LN_INV_2P2: f64 = -0.788_457_360_364_270_3; // ln(1 / 2.2)
+    const LN_INV_2P8: f64 = -1.029_619_417_181_158_1; // ln(1 / 2.8)
+    const LN_INV_4P5: f64 = -1.504_077_396_776_274_2; // ln(1 / 4.5)
+    const LN_INV_2P1: f64 = -0.741_937_344_729_377_3; // ln(1 / 2.1)
 
     let l = lam_um.max(0.05);
+    let ln_l = l.ln();
+    let ln_l_025 = ln_l + LN_4;
+    let ln_l_030 = ln_l + LN_INV_030;
+    let ln_l_2p2 = ln_l + LN_INV_2P2;
     let lyman_break = 0.02 + 0.98 * template_step(l, 0.0912, 1.0 / 0.003);
     let l_025 = l * 4.0; // l / 0.25
     let l_030 = l * (1.0 / 0.30);
@@ -573,8 +603,8 @@ fn evaluate_rest_all_templates_fnu(lam_um: f64) -> [f64; NUM_EAZY_TEMPLATES] {
 
     // 0: Young starburst
     let t0 = {
-        let cont = l_025.powf(-0.2) * (1.0 + 0.25 * template_step(l, 0.365, 1.0 / 0.015));
-        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.2)).powf(1.4));
+        let cont = (-0.2 * ln_l_025).exp() * (1.0 + 0.25 * template_step(l, 0.365, 1.0 / 0.015));
+        let nir_roll = 1.0 / (1.0 + (1.4 * ln_l_2p2).exp());
         let lines = 0.25 * template_line_unit(l, 0.3727, 1.0 / 0.012)
             + 0.95 * line_4990
             + 0.70 * line_6563_w20;
@@ -583,17 +613,17 @@ fn evaluate_rest_all_templates_fnu(lam_um: f64) -> [f64; NUM_EAZY_TEMPLATES] {
 
     // 1: Intermediate star-forming disk
     let t1 = {
-        let uv = 0.45 * l_025.powf(0.45);
+        let uv = 0.45 * (0.45 * ln_l_025).exp();
         let opt_break = 1.0 + 1.35 * template_step(l, 0.385, 1.0 / 0.022);
         let h_bump = 1.0 + 0.55 * template_line_unit(l, 1.60, 1.0 / 0.65);
-        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.8)).powf(1.7));
+        let nir_roll = 1.0 / (1.0 + (1.7 * (ln_l + LN_INV_2P8)).exp());
         let lines = 0.18 * line_4990 + 0.25 * line_6563_w20;
         lyman_break * (uv * opt_break * h_bump * nir_roll + lines)
     };
 
     // 2: Old quiescent elliptical
     let t2 = {
-        let uv = 0.04 * l_030.powf(1.4);
+        let uv = 0.04 * (1.4 * ln_l_030).exp();
         let dn4000 = 1.0 + 5.8 * template_step(l, 0.400, 1.0 / 0.018);
         let h_bump = 1.0 + 1.15 * template_line_unit(l, 1.62, 1.0 / 0.70);
         let r_nir = l * (1.0 / 2.6);
@@ -608,9 +638,9 @@ fn evaluate_rest_all_templates_fnu(lam_um: f64) -> [f64; NUM_EAZY_TEMPLATES] {
         let atten = (LN10_CALZETTI_FACTOR * calzetti_k).exp();
         let h_bump = 1.0 + 0.55 * template_line_unit(l, 1.60, 1.0 / 0.55);
         let warm_dust =
-            0.45 * template_step(l, 1.8, 1.0 / 0.55) * (l * (1.0 / 2.2)).powf(0.8);
+            0.45 * template_step(l, 1.8, 1.0 / 0.55) * (0.8 * ln_l_2p2).exp();
         let lines = 0.22 * line_4990 + 0.55 * template_line_unit(l, 0.6563, 1.0 / 0.022);
-        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 4.5)).powf(1.6));
+        let nir_roll = 1.0 / (1.0 + (1.6 * (ln_l + LN_INV_4P5)).exp());
         lyman_break * (base * atten * h_bump + warm_dust + lines * atten) * nir_roll
     };
 
@@ -618,7 +648,7 @@ fn evaluate_rest_all_templates_fnu(lam_um: f64) -> [f64; NUM_EAZY_TEMPLATES] {
     let t4 = {
         let uv = 0.30 * l_025.sqrt().sqrt();
         let balmer = 1.0 + 3.4 * template_step(l, 0.365, 1.0 / 0.012);
-        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.1)).powf(1.8));
+        let nir_roll = 1.0 / (1.0 + (1.8 * (ln_l + LN_INV_2P1)).exp());
         lyman_break * uv * balmer * nir_roll
     };
 
@@ -686,12 +716,16 @@ pub fn evaluate_rest_template_fnu(idx: usize, lam_um: f64) -> f64 {
 }
 
 /// Evaluate redshifted & bandpass-averaged template flux density for all `NUM_EAZY_TEMPLATES`
-/// templates simultaneously in band `lam_obs_um` at redshift `z`, computing `igm_transmission`
-/// and shared template sub-expressions once per bandpass sub-sample instead of 5x redundantly.
-fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZY_TEMPLATES] {
+/// templates simultaneously using a precomputed `inv_1pz = 1.0 / (1.0 + z.max(0.0))`.
+#[inline]
+fn evaluate_observed_all_templates_fnu_with_inv_1pz(
+    lam_obs_um: f64,
+    z: f64,
+    inv_1pz: f64,
+) -> [f64; NUM_EAZY_TEMPLATES] {
     const ONE_PLUS_OFFSETS: [f64; 5] = [0.93, 0.965, 1.0, 1.035, 1.07];
     const WEIGHTS: [f64; 5] = [0.12, 0.24, 0.28, 0.24, 0.12];
-    let scale_rest = lam_obs_um / (1.0 + z.max(0.0));
+    let scale_rest = lam_obs_um * inv_1pz;
     let mut sums = [0.0_f64; NUM_EAZY_TEMPLATES];
     for (&off_fac, &w) in ONE_PLUS_OFFSETS.iter().zip(WEIGHTS.iter()) {
         let lam_rest = scale_rest * off_fac;
@@ -702,6 +736,14 @@ fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZ
         }
     }
     sums
+}
+
+/// Evaluate redshifted & bandpass-averaged template flux density for all `NUM_EAZY_TEMPLATES`
+/// templates simultaneously in band `lam_obs_um` at redshift `z`, computing `igm_transmission`
+/// and shared template sub-expressions once per bandpass sub-sample instead of 5x redundantly.
+#[inline]
+fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZY_TEMPLATES] {
+    evaluate_observed_all_templates_fnu_with_inv_1pz(lam_obs_um, z, 1.0 / (1.0 + z.max(0.0)))
 }
 
 /// Evaluate redshifted & bandpass-averaged template flux density in band `lam_obs_um` at redshift `z`.
@@ -842,6 +884,7 @@ fn solve_nnls_k5(a_cols: &[[f64; NUM_EAZY_TEMPLATES]], b: &[f64]) -> ([f64; NUM_
 }
 
 /// Gentle Brammer+08-inspired redshift prior `p(z | m)` for optional prior weighting.
+#[cfg(test)]
 fn eazy_redshift_prior(z: f64, k_mag_approx: f64) -> f64 {
     let z0 = (0.35 + 0.14 * (k_mag_approx - 20.0).clamp(0.0, 10.0)).max(0.2);
     let gamma = 1.4;
@@ -914,48 +957,57 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
     // Approximate K-band AB magnitude from flux in uJy: m_AB = 23.9 - 2.5 log10(f_uJy).
     let k_mag_approx = 23.9 - 2.5 * ref_flux.max(1e-4).log10();
 
-    let grid_results: Vec<(f64, f64, [f64; NUM_EAZY_TEMPLATES])> = (0..=n_steps)
+    let grid_results: Vec<(f64, f64)> = (0..=n_steps)
         .into_par_iter()
         .map_init(
             || vec![[0.0_f64; NUM_EAZY_TEMPLATES]; bands.len()],
             |a_cols, s| {
                 let z = z_min + (s as f64) * actual_step;
+                let inv_1pz = 1.0 / (1.0 + z.max(0.0));
                 for (i, band) in bands.iter().enumerate() {
                     let inv_s = inv_sigmas[i];
-                    let f_all = evaluate_observed_all_templates_fnu(band.lambda_um, z);
+                    let f_all =
+                        evaluate_observed_all_templates_fnu_with_inv_1pz(band.lambda_um, z, inv_1pz);
                     for k in 0..NUM_EAZY_TEMPLATES {
                         a_cols[i][k] = f_all[k] * inv_s;
                     }
                 }
-                let (weights, chi2) = solve_nnls_k5(a_cols, &b_vec);
-                (z, chi2, weights)
+                let (_weights, chi2) = solve_nnls_k5(a_cols, &b_vec);
+                (z, chi2)
             },
         )
         .collect();
 
     let mut zs = Vec::with_capacity(n_steps + 1);
     let mut chi2s = Vec::with_capacity(n_steps + 1);
-    let mut all_weights = Vec::with_capacity(n_steps + 1);
     let mut chi2_min = f64::INFINITY;
     let mut best_idx = 0usize;
 
-    for (s, (z, chi2, weights)) in grid_results.into_iter().enumerate() {
+    for (s, (z, chi2)) in grid_results.into_iter().enumerate() {
         if chi2 < chi2_min {
             chi2_min = chi2;
             best_idx = s;
         }
         zs.push(z);
         chi2s.push(chi2);
-        all_weights.push(weights);
     }
 
     // Build unnormalized posterior p(z) = exp(-0.5 * (chi2 - chi2_min)) * prior(z).
+    let z0_prior = (0.35 + 0.14 * (k_mag_approx - 20.0).clamp(0.0, 10.0)).max(0.2);
+    let inv_z0_pow_gamma = z0_prior.powf(-1.4);
     let mut unnorm = Vec::with_capacity(zs.len());
     for i in 0..zs.len() {
         let dl = -0.5 * (chi2s[i] - chi2_min);
         let like = if dl < -700.0 { 0.0 } else { dl.exp() };
         let prior = if req.apply_prior {
-            eazy_redshift_prior(zs[i], k_mag_approx)
+            let z_val = zs[i];
+            let z_g = z_val.max(1e-3).powf(1.4);
+            let exp_arg = if z_val > 1e-3 {
+                z_g * inv_z0_pow_gamma
+            } else {
+                z_val.max(0.0).powf(1.4) * inv_z0_pow_gamma
+            };
+            (z_g * (-exp_arg).exp()).max(1e-8)
         } else {
             1.0
         };
@@ -1008,17 +1060,20 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
     };
 
     let quantile = |q: f64| -> f64 {
-        for i in 0..cdf.len() - 1 {
-            if cdf[i + 1] >= q {
-                let dc = cdf[i + 1] - cdf[i];
-                if dc <= 1e-15 {
-                    return zs[i];
-                }
-                let t = ((q - cdf[i]) / dc).clamp(0.0, 1.0);
-                return zs[i] + t * (zs[i + 1] - zs[i]);
-            }
+        let pos = cdf.partition_point(|&c| c < q);
+        if pos == 0 {
+            return zs[0];
         }
-        *zs.last().unwrap_or(&z_peak)
+        if pos >= cdf.len() {
+            return *zs.last().unwrap_or(&z_peak);
+        }
+        let i = pos - 1;
+        let dc = cdf[i + 1] - cdf[i];
+        if dc <= 1e-15 {
+            return zs[i];
+        }
+        let t = ((q - cdf[i]) / dc).clamp(0.0, 1.0);
+        zs[i] + t * (zs[i + 1] - zs[i])
     };
 
     let z_16 = quantile(0.15865);
@@ -1275,6 +1330,7 @@ pub fn synthesize_2d_field(
         let n = src.sersic_n.clamp(0.5, 4.0);
         let bn = 1.9992 * n - 0.3271;
         let inv_n = 1.0 / n;
+        let half_inv_n = 0.5 * inv_n;
         let is_exp = (inv_n - 1.0).abs() < 1.0e-12;
         let is_gauss = (inv_n - 2.0).abs() < 1.0e-12;
         let is_n2 = (inv_n - 0.5).abs() < 1.0e-12;
@@ -1301,18 +1357,17 @@ pub fn synthesize_2d_field(
                 let r2 = u * u + v * v;
                 let r_pow = if is_gauss {
                     r2
+                } else if is_exp {
+                    r2.sqrt()
+                } else if is_n2 {
+                    r2.sqrt().sqrt()
                 } else {
-                    let r = r2.sqrt();
-                    if is_exp {
-                        r
-                    } else if is_n2 {
-                        r.sqrt()
-                    } else {
-                        r.powf(inv_n)
-                    }
+                    r2.powf(half_inv_n)
                 };
-                let prof = (-bn * r_pow).exp();
-                img[row + px] += src.peak_flux * prof;
+                let arg = bn * r_pow;
+                if arg < 40.0 {
+                    img[row + px] += src.peak_flux * (-arg).exp();
+                }
             }
         }
     }
@@ -1427,6 +1482,7 @@ fn median_filter_mesh(mesh: &[f64], nx: usize, ny: usize, k: usize) -> Vec<f64> 
 }
 
 /// Bilinearly interpolate coarse mesh `(nx, ny)` back to full `(width, height)` image.
+#[cfg(test)]
 fn bilinear_upsample_mesh(
     mesh: &[f64],
     nx: usize,
@@ -1466,6 +1522,59 @@ fn bilinear_upsample_mesh(
         }
     }
     out
+}
+
+/// Fused bilinear upsampling of two identically shaped coarse meshes (`mesh_a`, `mesh_b`),
+/// sharing x/y interpolation indices and weights in a single pass.
+fn bilinear_upsample_mesh_pair(
+    mesh_a: &[f64],
+    mesh_b: &[f64],
+    nx: usize,
+    ny: usize,
+    width: usize,
+    height: usize,
+    back_size: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let n_pix = width * height;
+    let mut out_a = vec![0.0_f64; n_pix];
+    let mut out_b = vec![0.0_f64; n_pix];
+    let inv_bs = 1.0 / (back_size.max(1) as f64);
+    let max_x = nx.saturating_sub(1) as f64;
+    let max_y = ny.saturating_sub(1) as f64;
+
+    let mut x_interp = Vec::with_capacity(width);
+    for x in 0..width {
+        let fx = ((x as f64 + 0.5) * inv_bs - 0.5).clamp(0.0, max_x);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(nx - 1);
+        let tx = fx - (x0 as f64);
+        x_interp.push((x0, x1, tx, 1.0 - tx));
+    }
+
+    for y in 0..height {
+        let fy = ((y as f64 + 0.5) * inv_bs - 0.5).clamp(0.0, max_y);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(ny - 1);
+        let ty = fy - (y0 as f64);
+        let one_minus_ty = 1.0 - ty;
+        let row0 = y0 * nx;
+        let row1 = y1 * nx;
+        let out_row = y * width;
+        for (x, &(x0, x1, tx, one_minus_tx)) in x_interp.iter().enumerate() {
+            let i00 = row0 + x0;
+            let i01 = row0 + x1;
+            let i10 = row1 + x0;
+            let i11 = row1 + x1;
+            let top_a = mesh_a[i00] * one_minus_tx + mesh_a[i01] * tx;
+            let bot_a = mesh_a[i10] * one_minus_tx + mesh_a[i11] * tx;
+            out_a[out_row + x] = top_a * one_minus_ty + bot_a * ty;
+
+            let top_b = mesh_b[i00] * one_minus_tx + mesh_b[i01] * tx;
+            let bot_b = mesh_b[i10] * one_minus_tx + mesh_b[i11] * tx;
+            out_b[out_row + x] = top_b * one_minus_ty + bot_b * ty;
+        }
+    }
+    (out_a, out_b)
 }
 
 /// Apply standard SExtractor 3x3 Gaussian convolution kernel `[1,2,1; 2,4,2; 1,2,1]/16`
@@ -1559,6 +1668,53 @@ impl Ord for WatershedItem {
     }
 }
 
+/// Bilinearly resample a 2D image from `(src_w, src_h)` to `(dst_w, dst_h)`.
+fn resample_bilinear(
+    src: &[f64],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0_f64; dst_w * dst_h];
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return out;
+    }
+    let sx = if dst_w > 1 {
+        (src_w as f64 - 1.0) / (dst_w as f64 - 1.0)
+    } else {
+        0.0
+    };
+    let sy = if dst_h > 1 {
+        (src_h as f64 - 1.0) / (dst_h as f64 - 1.0)
+    } else {
+        0.0
+    };
+    for y in 0..dst_h {
+        let fy = (y as f64) * sy;
+        let y0 = (fy.floor() as usize).min(src_h - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = fy - (y0 as f64);
+        let row0 = y0 * src_w;
+        let row1 = y1 * src_w;
+        let out_row = y * dst_w;
+        for x in 0..dst_w {
+            let fx = (x as f64) * sx;
+            let x0 = (fx.floor() as usize).min(src_w - 1);
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = fx - (x0 as f64);
+            let v00 = src[row0 + x0];
+            let v10 = src[row0 + x1];
+            let v01 = src[row1 + x0];
+            let v11 = src[row1 + x1];
+            let top = v00 + wx * (v10 - v00);
+            let bot = v01 + wx * (v11 - v01);
+            out[out_row + x] = top + wy * (bot - top);
+        }
+    }
+    out
+}
+
 /// Run the SExtractor / SEP 2D background, detection, watershed deblending, and Kron photometry engine.
 pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
     let width = req.width.clamp(32, 160);
@@ -1574,12 +1730,30 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
     let sky_rms = finite_clamp(req.sky_rms, 0.05, 1e4, default_sky_rms());
     let mag_zeropoint = finite_clamp(req.mag_zeropoint, -50.0, 50.0, default_mag_zeropoint());
 
-    let image = if req.image.len() == width * height {
-        req.image
+    let mut warnings: Vec<String> = Vec::new();
+    let expected_raw_len = req.width.checked_mul(req.height);
+    let image = if !req.image.is_empty() && expected_raw_len == Some(req.image.len()) {
+        let sanitized: Vec<f64> = req
+            .image
             .iter()
             .map(|&v| if v.is_finite() { v.clamp(-1e9, 1e9) } else { 0.0 })
-            .collect()
+            .collect();
+        if req.width == width && req.height == height {
+            sanitized
+        } else {
+            warnings.push(format!(
+                "Resampled custom image from {}x{} to {}x{} to fit native Rust SExtractor bounds [32, 160].",
+                req.width, req.height, width, height
+            ));
+            resample_bilinear(&sanitized, req.width, req.height, width, height)
+        }
     } else {
+        if !req.image.is_empty() {
+            warnings.push(format!(
+                "Custom image length ({}) did not match requested dimensions ({}x{}); falling back to synthetic preview field ({}x{}).",
+                req.image.len(), req.width, req.height, width, height
+            ));
+        }
         let srcs: Vec<SyntheticSourceSpec> = if req.synthetic_sources.is_empty() {
             default_synthetic_sources(width, height)
         } else {
@@ -1616,9 +1790,8 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
             let x1 = (x0 + back_size).min(width);
             cell.clear();
             for y in y0..y1 {
-                for x in x0..x1 {
-                    cell.push(image[y * width + x]);
-                }
+                let row = y * width;
+                cell.extend_from_slice(&image[row + x0..row + x1]);
             }
             let (b, r) = sigma_clipped_back_rms_with_scratch(&cell, &mut clip_scratch);
             raw_back[my * mesh_nx + mx] = b;
@@ -1629,14 +1802,20 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
     let mesh_back = median_filter_mesh(&raw_back, mesh_nx, mesh_ny, back_filtersize);
     let mesh_rms = median_filter_mesh(&raw_rms, mesh_nx, mesh_ny, back_filtersize);
 
-    let mut back_scratch = mesh_back.clone();
-    let mut rms_scratch = mesh_rms.clone();
-    let global_back = median_of_slice(&mut back_scratch);
-    let global_rms = median_of_slice(&mut rms_scratch).max(1e-6);
+    let mut mesh_scratch = mesh_back.clone();
+    let global_back = median_of_slice(&mut mesh_scratch);
+    mesh_scratch.copy_from_slice(&mesh_rms);
+    let global_rms = median_of_slice(&mut mesh_scratch).max(1e-6);
 
-    let background_2d =
-        bilinear_upsample_mesh(&mesh_back, mesh_nx, mesh_ny, width, height, back_size);
-    let rms_2d = bilinear_upsample_mesh(&mesh_rms, mesh_nx, mesh_ny, width, height, back_size);
+    let (background_2d, rms_2d) = bilinear_upsample_mesh_pair(
+        &mesh_back,
+        &mesh_rms,
+        mesh_nx,
+        mesh_ny,
+        width,
+        height,
+        back_size,
+    );
 
     let sub_image: Vec<f64> = image
         .iter()
@@ -1754,7 +1933,9 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
             let too_close = seeds.iter().any(|&sidx| {
                 let sx = (sidx % width) as f64;
                 let sy = (sidx / width) as f64;
-                (px - sx).hypot(py - sy) < 3.0
+                let dx = px - sx;
+                let dy = py - sy;
+                dx * dx + dy * dy < 9.0
             });
             if too_close {
                 continue;
@@ -1947,33 +2128,32 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
 
         let mut kron_num = 0.0;
         let mut kron_den = 0.0;
-        for dy in -search_r..=search_r {
-            let py = cy_i + dy;
-            if py < 0 || py >= height as isize {
-                continue;
-            }
-            let ry = (py as f64) - yc;
-            let ry_sin_a = ry * sin_a;
-            let ry_cos_b = ry * cos_b;
-            let row = (py as usize) * width;
-            for dx in -search_r..=search_r {
-                let px = cx_i + dx;
-                if px < 0 || px >= width as isize {
-                    continue;
-                }
-                let idx = row + (px as usize);
-                // Exclude pixels belonging to a different segmented neighbor to avoid contamination.
-                if segmap[idx] != 0 && segmap[idx] != obj_id as u32 {
-                    continue;
-                }
-                let rx = (px as f64) - xc;
-                let u = rx * cos_a + ry_sin_a;
-                let v = rx * neg_sin_b + ry_cos_b;
-                let r_ell2 = u * u + v * v;
-                if r_ell2 <= 36.0 {
-                    let f = sub_image[idx].max(0.0);
-                    kron_num += r_ell2.sqrt() * f;
-                    kron_den += f;
+        let py_lo = (cy_i - search_r).max(0) as usize;
+        let py_hi = (cy_i + search_r).min(height as isize - 1);
+        let px_lo = (cx_i - search_r).max(0) as usize;
+        let px_hi = (cx_i + search_r).min(width as isize - 1);
+        if py_hi >= py_lo as isize && px_hi >= px_lo as isize {
+            let obj_id_u32 = obj_id as u32;
+            for py in py_lo..=(py_hi as usize) {
+                let ry = (py as f64) - yc;
+                let ry_sin_a = ry * sin_a;
+                let ry_cos_b = ry * cos_b;
+                let row = py * width;
+                for px in px_lo..=(px_hi as usize) {
+                    let idx = row + px;
+                    // Exclude pixels belonging to a different segmented neighbor to avoid contamination.
+                    if segmap[idx] != 0 && segmap[idx] != obj_id_u32 {
+                        continue;
+                    }
+                    let rx = (px as f64) - xc;
+                    let u = rx * cos_a + ry_sin_a;
+                    let v = rx * neg_sin_b + ry_cos_b;
+                    let r_ell2 = u * u + v * v;
+                    if r_ell2 <= 36.0 {
+                        let f = sub_image[idx].max(0.0);
+                        kron_num += r_ell2.sqrt() * f;
+                        kron_den += f;
+                    }
                 }
             }
         }
@@ -2000,61 +2180,62 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         let mut var_auto = 0.0;
         radial_samples.clear();
         let mut flags = if *deblended { 2u32 } else { 0u32 };
+        if kron_a_px > auto_r as f64 {
+            flags |= 8; // Kron aperture capped at 32 px
+        }
 
         for dy in -auto_r..=auto_r {
             let py = cy_i + dy;
-            if py < 0 || py >= height as isize {
-                flags |= 8; // Aperture truncated by image boundary
-                continue;
-            }
             let ry = (py as f64) - yc;
             let ry_sin_ka = ry * sin_ka;
             let ry_cos_kb = ry * cos_kb;
-            let row = (py as usize) * width;
             for dx in -auto_r..=auto_r {
                 let px = cx_i + dx;
-                if px < 0 || px >= width as isize {
-                    flags |= 8;
+                let rx = (px as f64) - xc;
+                let u = rx * cos_ka + ry_sin_ka;
+                let v = rx * neg_sin_kb + ry_cos_kb;
+                if u * u + v * v > 1.0 {
                     continue;
                 }
-                let idx = row + (px as usize);
+                if py < 0 || py >= height as isize || px < 0 || px >= width as isize {
+                    flags |= 8; // Aperture truncated by image boundary
+                    continue;
+                }
+                let idx = (py as usize) * width + (px as usize);
                 if segmap[idx] != 0 && segmap[idx] != obj_id as u32 {
                     flags |= 1; // Bright neighbor within Kron aperture
                     continue;
                 }
-                let rx = (px as f64) - xc;
-                let u = rx * cos_ka + ry_sin_ka;
-                let v = rx * neg_sin_kb + ry_cos_kb;
-                if u * u + v * v <= 1.0 {
-                    let f = sub_image[idx];
-                    flux_auto += f;
-                    var_auto += rms_2d[idx] * rms_2d[idx];
-                    radial_samples.push((rx.hypot(ry), f.max(0.0)));
-                }
+                let f = sub_image[idx];
+                flux_auto += f;
+                var_auto += rms_2d[idx] * rms_2d[idx];
+                radial_samples.push(((rx * rx + ry * ry).sqrt(), f));
             }
         }
 
         let fluxerr_auto = (var_auto + flux_auto.max(0.0) / gain).sqrt();
         let mag_auto = mag_zeropoint - 2.5 * flux_auto.max(1e-6).log10();
 
-        // Half-light radius r_50 inside the Kron aperture.
+        // Half-light radius r_50 inside the Kron aperture using signed radial flux
+        // normalized to unclamped flux_auto (matching sep.flux_radius(..., normflux=flux_auto)).
         radial_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let total_pos: f64 = radial_samples.iter().map(|s| s.1).sum();
-        let half_target = 0.5 * total_pos;
+        let half_target = 0.5 * flux_auto;
         let mut half_light_radius_px = a_px;
         let mut acc = 0.0;
-        for (i, &(r, f)) in radial_samples.iter().enumerate() {
-            let prev = acc;
-            acc += f;
-            if acc >= half_target && total_pos > 1e-12 {
-                let r_prev = if i > 0 { radial_samples[i - 1].0 } else { 0.0 };
-                let frac = if f > 1e-12 {
-                    ((half_target - prev) / f).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                half_light_radius_px = r_prev + frac * (r - r_prev);
-                break;
+        if flux_auto > 1e-12 {
+            for (i, &(r, f)) in radial_samples.iter().enumerate() {
+                let prev = acc;
+                acc += f;
+                if acc >= half_target {
+                    let r_prev = if i > 0 { radial_samples[i - 1].0 } else { 0.0 };
+                    let frac = if f > 1e-12 {
+                        ((half_target - prev) / f).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    half_light_radius_px = r_prev + frac * (r - r_prev);
+                    break;
+                }
             }
         }
 
@@ -2117,6 +2298,7 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         sources,
         n_detected,
         n_deblended,
+        warnings,
     }
 }
 
@@ -2148,7 +2330,7 @@ pub fn export_zphot_param(req: &EazyRequest) -> String {
     let sys_err = finite_clamp(req.sys_err, 0.0, 0.5, default_sys_err());
     let preset = sanitize_preset_slug(&req.preset);
     format!(
-        "# EAZY zphot.param generated by Cosmic Gas Studio (Brammer+08)\n\
+        "# EAZY zphot.param generated by HaloSight (Brammer+08)\n\
          FILTERS_RES          FILTER.RES.latest\n\
          FILTER_FORMAT        1\n\
          SMOOTH_FILTERS       N\n\
@@ -2177,10 +2359,19 @@ pub fn export_zphot_param(req: &EazyRequest) -> String {
          PRIOR_FILE           templates/prior_F160W_TAO.dat\n\
          PRIOR_ABZP           23.9\n\
          FIX_ZSPEC            N\n\
-         H0                   67.4\n\
-         OMEGA_M              0.315\n\
-         OMEGA_L              0.685\n",
-        sys_err, preset, preset, z_min, z_max, z_step, apply_prior
+         H0                   {:.2}\n\
+         OMEGA_M              {:.4}\n\
+         OMEGA_L              {:.4}\n",
+        sys_err,
+        preset,
+        preset,
+        z_min,
+        z_max,
+        z_step,
+        apply_prior,
+        crate::cosmology::PLANCK18_H0_KMS_MPC,
+        crate::cosmology::PLANCK18_OMEGA_M,
+        crate::cosmology::PLANCK18_OMEGA_L
     )
 }
 
@@ -2199,7 +2390,7 @@ pub fn export_default_sex(req: &SextractorRequest) -> String {
     let mag_zeropoint = finite_clamp(req.mag_zeropoint, -50.0, 50.0, default_mag_zeropoint());
     let gain = finite_clamp(req.gain, 0.01, 1e6, default_gain());
     format!(
-        "# SExtractor default.sex generated by Cosmic Gas Studio (Bertin & Arnouts 1996)\n\
+        "# SExtractor default.sex generated by HaloSight (Bertin & Arnouts 1996)\n\
          CATALOG_NAME     sources.cat\n\
          CATALOG_TYPE     FITS_LDAC\n\
          PARAMETERS_NAME  default.param\n\
@@ -2258,7 +2449,7 @@ pub fn export_run_sep_py(req: &SextractorRequest) -> String {
     let gain = finite_clamp(req.gain, 0.01, 1e6, default_gain());
     format!(
         "#!/usr/bin/env python3\n\
-         \"\"\"SEP source extraction pipeline generated by Cosmic Gas Studio (Barbary 2016).\"\"\"\n\
+         \"\"\"SEP source extraction pipeline generated by HaloSight (Barbary 2016).\"\"\"\n\
          import numpy as np\n\
          import sep\n\
          from astropy.io import fits\n\
@@ -2355,9 +2546,13 @@ pub fn export_eazy_sextractor_bibtex() -> String {
     .to_string()
 }
 
-/// Run the full EAZY Photo-z & SExtractor/SEP Studio pipeline and assemble exports.
-pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextractorResponse {
-    let probe = detect_external_engines();
+/// Run the full EAZY Photo-z & SExtractor/SEP Studio pipeline using an optional managed-env Python
+/// interpreter for engine probing and assemble exports.
+pub fn run_eazy_sextractor_toolkit_with_python(
+    req: &EazySextractorRequest,
+    python_exe: Option<&str>,
+) -> EazySextractorResponse {
+    let probe = detect_external_engines_with_python(python_exe);
     let requested = if req.engine_mode.trim().is_empty() {
         "native_rust".to_string()
     } else {
@@ -2370,12 +2565,12 @@ pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextracto
             || probe.sep_python.available;
         if any_ext {
             Some(
-                "Using native Rust engine for interactive latency; export scripts target local external binaries."
+                "Using native Rust Analytical Preview for interactive latency; use /api/mcmc-sim/upstream-run or Run Upstream in the modal to execute managed eazy/sep."
                     .to_string(),
             )
         } else {
             Some(
-                "No local eazy, SExtractor, or sep installation detected; running native Rust engine."
+                "No local eazy, SExtractor, or sep installation detected; running native Rust Analytical Preview."
                     .to_string(),
             )
         }
@@ -2404,6 +2599,11 @@ pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextracto
         sextractor,
         exports,
     }
+}
+
+/// Run the full EAZY Photo-z & SExtractor/SEP Studio pipeline and assemble exports.
+pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextractorResponse {
+    run_eazy_sextractor_toolkit_with_python(req, None)
 }
 
 #[cfg(test)]
@@ -2758,11 +2958,13 @@ mod tests {
     #[test]
     fn test_probe_command_timeout_kills_and_reaps() {
         let start = std::time::Instant::now();
-        let out = run_command_with_timeout("sleep", &["10"], Duration::from_millis(120));
+        let out = run_command_with_timeout("sleep", &["60"], Duration::from_millis(120));
         let elapsed = start.elapsed();
         assert!(out.is_none(), "timed-out probe must return None");
+        // The hung child sleeps 60 s: returning in under half that proves the deadline fired
+        // (a tight wall-clock bound here flaked on loaded machines, #2776).
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(30),
             "probe timeout should return promptly, took {:?}",
             elapsed
         );
@@ -2962,5 +3164,341 @@ mod tests {
                 assert!((got - naive).abs() / naive.abs().max(1e-12) <= 1.0e-12);
             }
         }
+    }
+
+    #[test]
+    fn wave109d_eazy_templates_and_sersic_golden_parity() {
+        // 1. Verify shared-ln evaluate_rest_all_templates_fnu matches per-template evaluate_rest_template_fnu
+        for &lam in &[0.06, 0.0912, 0.15, 0.37, 0.499, 0.6563, 1.25, 1.60, 2.5, 4.8] {
+            let all = evaluate_rest_all_templates_fnu(lam);
+            for (k, &got) in all.iter().enumerate() {
+                let ref_val = evaluate_rest_template_fnu(k, lam);
+                assert!(
+                    (got - ref_val).abs() <= 1e-12 * ref_val.abs().max(1e-30),
+                    "Template {k} mismatch at lam={lam}: got={got}, ref={ref_val}"
+                );
+            }
+        }
+
+        // 2. Verify hoisted prior matches eazy_redshift_prior to <= 1e-12
+        let k_mag = 22.4_f64;
+        let z0 = (0.35_f64 + 0.14 * (k_mag - 20.0).clamp(0.0, 10.0)).max(0.2);
+        let inv_z0_g = z0.powf(-1.4);
+        for &z in &[0.0_f64, 0.25, 1.1, 3.2, 8.5] {
+            let z_g = z.max(1e-3).powf(1.4);
+            let exp_arg = if z > 1e-3 {
+                z_g * inv_z0_g
+            } else {
+                z.max(0.0).powf(1.4) * inv_z0_g
+            };
+            let opt = (z_g * (-exp_arg).exp()).max(1e-8);
+            let ref_val = eazy_redshift_prior(z, k_mag);
+            assert!(
+                (opt - ref_val).abs() <= 1e-12 * ref_val.abs().max(1e-30),
+                "Prior mismatch at z={z}: opt={opt}, ref={ref_val}"
+            );
+        }
+
+        // 3. Verify synthesize_2d_field general Sersic (n=1.5, n=4.0) matches direct sqrt().powf(1/n)
+        let srcs = vec![
+            SyntheticSourceSpec {
+                x: 16.0,
+                y: 16.0,
+                peak_flux: 250.0,
+                a_px: 3.2,
+                b_px: 2.1,
+                theta_deg: 28.0,
+                sersic_n: 1.5,
+            },
+            SyntheticSourceSpec {
+                x: 24.0,
+                y: 12.0,
+                peak_flux: 400.0,
+                a_px: 2.5,
+                b_px: 2.0,
+                theta_deg: -15.0,
+                sersic_n: 4.0,
+            },
+        ];
+        let img = synthesize_2d_field(32, 32, &srcs, 0.0, 99);
+        assert!(img.iter().all(|v| v.is_finite()));
+        assert!(img[16 * 32 + 16] > 200.0);
+    }
+
+    #[test]
+    fn wave109h_batch70_eazy_sextractor_golden_parity() {
+        // 1. Verify single-ln evaluate_rest_all_templates_fnu matches per-template evaluate_rest_template_fnu
+        //    to <= 1e-12 relative parity across UV, optical, Balmer/Dn4000 breaks, emission lines, and NIR.
+        for &lam in &[
+            0.06, 0.0912, 0.15, 0.25, 0.365, 0.3727, 0.400, 0.4990, 0.6563, 1.2, 1.60, 2.5, 4.4,
+        ] {
+            let all = evaluate_rest_all_templates_fnu(lam);
+            for (k, &got_val) in all.iter().enumerate() {
+                let ref_val = evaluate_rest_template_fnu(k, lam);
+                let rel = (got_val - ref_val).abs() / ref_val.abs().max(1e-30);
+                assert!(
+                    rel <= 1e-12,
+                    "template {k} at lam={lam} parity mismatch: opt={got_val:.15e} ref={ref_val:.15e} rel={rel:.3e}"
+                );
+            }
+        }
+
+        // 2. Verify fused bilinear_upsample_mesh_pair matches separate bilinear_upsample_mesh to <= 1e-12
+        let mesh_a = vec![100.0, 102.5, 104.0, 98.0, 101.2, 103.8];
+        let mesh_b = vec![1.1, 1.3, 1.2, 1.05, 1.25, 1.4];
+        let (up_a, up_b) = bilinear_upsample_mesh_pair(&mesh_a, &mesh_b, 3, 2, 16, 12, 6);
+        let ref_a = bilinear_upsample_mesh(&mesh_a, 3, 2, 16, 12, 6);
+        let ref_b = bilinear_upsample_mesh(&mesh_b, 3, 2, 16, 12, 6);
+        for i in 0..up_a.len() {
+            assert!((up_a[i] - ref_a[i]).abs() <= 1e-12 * ref_a[i].abs().max(1.0));
+            assert!((up_b[i] - ref_b[i]).abs() <= 1e-12 * ref_b[i].abs().max(1.0));
+        }
+
+        // 3. End-to-end EAZY photo-z and SExtractor/SEP smoke parity
+        let ez = run_eazy_photoz(&EazyRequest::default());
+        assert!(ez.z_peak.is_finite() && (ez.z_peak - 8.5).abs() < 0.35);
+        assert!((ez.pz_integral - 1.0).abs() < 1e-3);
+
+        let sx = run_sextractor_sep(&SextractorRequest::default());
+        assert!(sx.n_detected >= 5);
+        assert!(sx.global_back.is_finite() && sx.global_rms > 0.0);
+    }
+
+    #[test]
+    fn test_half_light_radius_unbiased_on_low_snr_exponential_disk() {
+        // An exponential disk (Sersic n=1) with scale length a_px = 3.0 has true half-light
+        // radius r_e = 1.67835 * a_px (~3.0 px when parameterized by r_e in synthesize_2d_field).
+        // With sky_rms = 1.2 and low peak_flux = 18.0, positive-clamping sky noise used to
+        // bias r_50 strongly outward; signed flux accumulation normalized to flux_auto recovers
+        // r_50 close to the noiseless value.
+        let src = SyntheticSourceSpec {
+            x: 48.0,
+            y: 48.0,
+            peak_flux: 18.0,
+            a_px: 3.0,
+            b_px: 3.0,
+            theta_deg: 0.0,
+            sersic_n: 1.0,
+        };
+        let req_clean = SextractorRequest {
+            width: 96,
+            height: 96,
+            sky_rms: 0.05,
+            detect_thresh: 6.0,
+            min_area: 4,
+            synthetic_sources: vec![src.clone()],
+            noise_seed: 101,
+            ..Default::default()
+        };
+        let clean = run_sextractor_sep(&req_clean);
+        assert!(!clean.sources.is_empty());
+        let r50_clean = clean.sources[0].half_light_radius_px;
+
+        // Average over several noise seeds at sky_rms = 1.2 to verify unbiasedness.
+        let mut r50_vals = Vec::new();
+        for seed in 1u64..=8 {
+            let req_noisy = SextractorRequest {
+                width: 96,
+                height: 96,
+                sky_rms: 1.2,
+                detect_thresh: 2.0,
+                min_area: 4,
+                synthetic_sources: vec![src.clone()],
+                noise_seed: seed * 17,
+                ..Default::default()
+            };
+            let res = run_sextractor_sep(&req_noisy);
+            assert!(!res.sources.is_empty(), "Expected detection for seed {seed}");
+            r50_vals.push(res.sources[0].half_light_radius_px);
+        }
+        let r50_mean = r50_vals.iter().sum::<f64>() / (r50_vals.len() as f64);
+        assert!(
+            (r50_mean - r50_clean).abs() < 0.75,
+            "Expected unbiased r_50 near noiseless {r50_clean:.2} px, got mean {r50_mean:.2} px (vals={r50_vals:?})"
+        );
+    }
+
+    #[test]
+    fn test_elliptical_kron_flags_respect_ellipse_not_bounding_square() {
+        // Elongated horizontal source (theta = 0 deg, a_px = 5.0, b_px = 1.2) placed at y = 8.0
+        // (close to bottom edge y=0). Its bounding square [-auto_r..=auto_r]^2 extends past y=0
+        // because auto_r ~ kron_a_px > 8, yet the Kron ellipse's minor axis kron_b_px < 7 stays
+        // strictly inside the image (y >= 0). Thus flags must be 0 (not falsely flagged with 8).
+        let width = 96usize;
+        let height = 96usize;
+        let mut image = vec![0.0_f64; width * height];
+        let cx = 48.0_f64;
+        let cy = 8.0_f64;
+        let sx = 4.2_f64;
+        let sy = 1.0_f64;
+        for y in 0..height {
+            for x in 0..width {
+                let dx = (x as f64) - cx;
+                let dy = (y as f64) - cy;
+                let g = 180.0 * (-0.5 * ((dx / sx).powi(2) + (dy / sy).powi(2))).exp();
+                let ripple = if (x + y) % 2 == 0 { 0.05 } else { -0.05 };
+                image[y * width + x] = 100.0 + g + ripple;
+            }
+        }
+        let res = run_sextractor_sep(&SextractorRequest {
+            width,
+            height,
+            image,
+            detect_thresh: 5.0,
+            min_area: 4,
+            back_size: 32,
+            ..Default::default()
+        });
+        assert_eq!(res.sources.len(), 1);
+        let s = &res.sources[0];
+        assert!(
+            s.kron_a_px > cy,
+            "Test precondition: kron_a_px ({:.2}) must exceed cy ({cy:.2}) so bounding square crosses edge",
+            s.kron_a_px
+        );
+        assert!(
+            s.kron_b_px < cy - 1.0,
+            "Test precondition: kron_b_px ({:.2}) must stay inside image boundary",
+            s.kron_b_px
+        );
+        assert_eq!(
+            s.flags & 8,
+            0,
+            "Elongated source whose Kron ellipse is fully in-bounds must not set boundary flag 8 (flags={})",
+            s.flags
+        );
+        assert_eq!(s.flags, 0, "Isolated in-bounds source should have flags == 0");
+
+        // Now place a source right at y = 2.0 so its Kron ellipse genuinely crosses y < 0.
+        let mut edge_img = vec![0.0_f64; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let dx = (x as f64) - 48.0;
+                let dy = (y as f64) - 2.0;
+                let g = 180.0 * (-0.5 * ((dx / 2.5).powi(2) + (dy / 2.5).powi(2))).exp();
+                let ripple = if (x + y) % 2 == 0 { 0.05 } else { -0.05 };
+                edge_img[y * width + x] = 100.0 + g + ripple;
+            }
+        }
+        let edge_res = run_sextractor_sep(&SextractorRequest {
+            width,
+            height,
+            image: edge_img,
+            detect_thresh: 5.0,
+            min_area: 4,
+            back_size: 32,
+            ..Default::default()
+        });
+        assert_eq!(edge_res.sources.len(), 1);
+        assert_ne!(
+            edge_res.sources[0].flags & 8,
+            0,
+            "Source whose Kron ellipse genuinely crosses y < 0 must set boundary flag 8"
+        );
+    }
+
+    #[test]
+    fn test_out_of_range_custom_image_is_resampled_with_warning_not_discarded() {
+        // 200x200 image with a single bright source at center (100, 100).
+        let src_w = 200usize;
+        let src_h = 200usize;
+        let mut img = vec![50.0_f64; src_w * src_h];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let dx = (x as f64) - 100.0;
+                let dy = (y as f64) - 100.0;
+                let ripple = if (x + y) % 2 == 0 { 0.1 } else { -0.1 };
+                img[y * src_w + x] += 400.0 * (-0.5 * (dx * dx + dy * dy) / 16.0).exp() + ripple;
+            }
+        }
+        let res = run_sextractor_sep(&SextractorRequest {
+            width: src_w,
+            height: src_h,
+            image: img,
+            detect_thresh: 5.0,
+            min_area: 4,
+            back_size: 32,
+            ..Default::default()
+        });
+        assert_eq!(res.width, 160);
+        assert_eq!(res.height, 160);
+        assert!(
+            res.warnings.iter().any(|w| w.contains("Resampled custom image from 200x200 to 160x160")),
+            "Expected explicit resampling warning, got {:?}",
+            res.warnings
+        );
+        // Must detect the single central source near (80, 80), NOT the 6 default synthetic sources.
+        assert_eq!(res.sources.len(), 1, "Custom image should not be replaced with synthetic field");
+        assert!((res.sources[0].x - 80.0).abs() < 2.0);
+        assert!((res.sources[0].y - 80.0).abs() < 2.0);
+
+        // Mismatched length must emit an explicit warning rather than silently falling back.
+        let mismatch = run_sextractor_sep(&SextractorRequest {
+            width: 64,
+            height: 64,
+            image: vec![1.0; 100],
+            ..Default::default()
+        });
+        assert!(
+            mismatch.warnings.iter().any(|w| w.contains("did not match requested dimensions")),
+            "Expected explicit mismatch warning, got {:?}",
+            mismatch.warnings
+        );
+    }
+
+    #[test]
+    fn test_custom_bands_photoz_recovery_and_magnitude_prior() {
+        // Generate noiseless photometry from template 0 (star-forming) at z_true = 2.4
+        let z_true = 2.4_f64;
+        let bands: Vec<PhotometryBand> = STANDARD_FILTERS
+            .iter()
+            .map(|&(name, lam_um)| {
+                let lam_rest = lam_um / (1.0 + z_true);
+                let flux = evaluate_rest_template_fnu(0, lam_rest) * igm_transmission(lam_rest, z_true);
+                PhotometryBand {
+                    band: name.to_string(),
+                    lambda_um: lam_um,
+                    flux_ujy: flux,
+                    flux_err_ujy: (flux * 0.05).max(1e-3),
+                }
+            })
+            .collect();
+        let req_no_prior = EazyRequest {
+            preset: "custom".to_string(),
+            bands: bands.clone(),
+            z_min: 0.0,
+            z_max: 6.0,
+            z_step: 0.05,
+            sys_err: 0.02,
+            apply_prior: false,
+            odds_dz: 0.1,
+        };
+        let res_no_prior = run_eazy_photoz(&req_no_prior);
+        assert!(
+            (res_no_prior.z_peak - z_true).abs() < 0.15,
+            "Expected custom bands z_peak near {z_true}, got {}",
+            res_no_prior.z_peak
+        );
+        assert_eq!(res_no_prior.band_fits.len(), STANDARD_FILTERS.len());
+
+        let mut req_prior = req_no_prior;
+        req_prior.apply_prior = true;
+        let res_prior = run_eazy_photoz(&req_prior);
+        assert!(res_prior.z_peak.is_finite());
+        assert!((res_prior.pz_integral - 1.0).abs() < 1e-3);
+        assert!(
+            (res_prior.z_peak - z_true).abs() < 0.25,
+            "Expected custom bands with prior z_peak near {z_true}, got {}",
+            res_prior.z_peak
+        );
+    }
+
+    #[test]
+    fn test_detect_external_engines_with_python_is_dynamic_not_cached() {
+        // Pointing at a non-existent interpreter must report eazy_py and sep_python unavailable.
+        let p_missing = detect_external_engines_with_python(Some("/nonexistent/cgs/python3"));
+        assert!(p_missing.native_rust_ready);
+        assert!(!p_missing.eazy_py.available);
+        assert!(!p_missing.sep_python.available);
     }
 }

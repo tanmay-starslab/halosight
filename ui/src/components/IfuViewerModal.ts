@@ -1,4 +1,12 @@
-import { API_BASE } from '../api/client';
+import {
+  API_BASE,
+  fetchPpvFits,
+  fetchSyntheticIfuFits,
+  fetchSyntheticIfuInstruments,
+  type PpvCubeRequest,
+  type SyntheticIfuCubeRequest,
+  type SyntheticIfuInstrument,
+} from '../api/client';
 import type { WcsParams, WcsProjection } from '../lib/fitsObservatoryMath';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { decimateMinMaxPairs } from '../lib/spectralDecimation';
@@ -8,6 +16,7 @@ import {
   getCachedRgbLut256,
   type ReusableRasterBuffer,
 } from '../utils/canvasPerf';
+import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import {
@@ -252,10 +261,11 @@ interface RestLineMarker {
   color: string;
 }
 
-const REST_LINE_MARKERS: readonly RestLineMarker[] = [
-  { id: 'ha', label: 'Hα 6563', wavelengthA: 6562.801, color: '#f59e0b' },
-  { id: 'oiii', label: '[O III] 5007', wavelengthA: 5006.843, color: '#38bdf8' },
-  { id: 'nii', label: '[N II] 6583', wavelengthA: 6583.45, color: '#fb7185' },
+// Vacuum rest wavelengths (NIST ASD): the viewer axis is vacuum because AWAV cubes are converted on load.
+export const REST_LINE_MARKERS: readonly RestLineMarker[] = [
+  { id: 'ha', label: 'Hα 6563', wavelengthA: 6564.614, color: '#f59e0b' },
+  { id: 'oiii', label: '[O III] 5007', wavelengthA: 5008.24, color: '#38bdf8' },
+  { id: 'nii', label: '[N II] 6583', wavelengthA: 6585.27, color: '#fb7185' },
   { id: 'lya', label: 'Lyα 1216', wavelengthA: 1215.6701, color: '#a78bfa' },
 ];
 
@@ -316,6 +326,23 @@ function samplePalette(stops: readonly RgbStop[], tRaw: number): [number, number
   ];
 }
 
+/** Single-transition CLOUDY lines with an exact PPV profile (summed doublets are refused server-side). */
+export const PPV_LINES: ReadonlyArray<readonly [string, string]> = [
+  ['Ha_6563', 'Hα 6563'],
+  ['Lya_1216', 'Lyα 1216'],
+  ['OIII_5007', '[O III] 5007'],
+  ['NII_6583', '[N II] 6583'],
+  ['CIII_977', 'C III 977'],
+  ['OVII_21.6', 'O VII 21.6'],
+  ['FeXXV_1.85', 'Fe XXV 1.85'],
+];
+
+/** Native field of view in spaxels per side, clamped to the synthesizer's 4..64 grid. */
+export function syntheticIfuFovSpaxels(fovArcsec: number, spaxelArcsec: number): number {
+  const n = Math.round(fovArcsec / spaxelArcsec);
+  return Number.isFinite(n) ? Math.min(64, Math.max(4, n)) : 16;
+}
+
 function fmtNum(val: number, digits = 1): string {
   if (!Number.isFinite(val)) return '—';
   const abs = Math.abs(val);
@@ -357,8 +384,8 @@ function ensureIfuStyles(): void {
     }
     .ifu-card {
       width: min(1340px, calc(100vw - 32px));
-      height: min(840px, calc(100vh - 32px));
-      max-height: calc(100vh - 32px);
+      height: min(840px, calc(var(--vh, 100vh) - 32px));
+      max-height: calc(var(--vh, 100vh) - 32px);
       background: rgba(13, 17, 25, 0.97);
       border: 1px solid var(--border-strong);
       border-radius: 14px;
@@ -492,6 +519,13 @@ function ensureIfuStyles(): void {
     .ifu-status-line {
       font-size: 11px;
       color: var(--text-muted);
+      /* Shrink with an ellipsis instead of wrapping, so status text never shifts the layout. */
+      flex: 1 1 0;
+      min-width: 0;
+      text-align: right;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .ifu-status-line.error {
       color: #f87171;
@@ -699,6 +733,14 @@ export class IfuViewerModal {
   private readonly opts: IfuViewerModalOptions;
   private cardEl!: HTMLElement;
   private pathInput!: HTMLInputElement;
+  private instSelect!: HTMLSelectElement;
+  private fovSelect!: HTMLSelectElement;
+  private expSelect!: HTMLSelectElement;
+  private fitsBtn!: HTMLButtonElement;
+  private instruments: SyntheticIfuInstrument[] = [];
+  private synthReq: SyntheticIfuCubeRequest | null = null;
+  private ppvReq: PpvCubeRequest | null = null;
+  private sourceSelect!: HTMLSelectElement;
   private subtitleEl!: HTMLElement;
   private statusEl!: HTMLElement;
 
@@ -887,7 +929,7 @@ export class IfuViewerModal {
             <button type="button" class="mini-pill-btn" style="height:29px;padding:0 10px;font-size:12px;" data-ifu-load-demo>Demo MUSE Hα Disk</button>
             <button type="button" class="mini-pill-btn" style="height:29px;padding:0 10px;font-size:12px;" data-ifu-export-csv>Export CSV</button>
             <button type="button" class="mini-pill-btn" style="height:29px;padding:0 10px;font-size:12px;" data-ifu-export-png>PNG</button>
-            <button type="button" class="icon-btn" data-ifu-close aria-label="Close IFU Viewer" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-ifu-close aria-label="Close IFU Viewer" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -897,6 +939,24 @@ export class IfuViewerModal {
           <div class="ifu-marker-group">
             <span class="ifu-toolbar-label">Rest Lines</span>
             ${markerChips}
+          </div>
+          <div class="ifu-marker-group">
+            <span class="ifu-toolbar-label">Instrument</span>
+            <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-source aria-label="Cube source" data-tooltip="Analytic disk, or a CLOUDY emission line from the loaded simulation's cells">
+              <option value="disk">Analytic disk</option>
+              ${PPV_LINES.map(([id, label]) => `<option value="${id}">${label}</option>`).join('')}
+            </select>
+            <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-instrument aria-label="IFU instrument" disabled></select>
+            <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-fov aria-label="Field of view" data-tooltip="Field of view (at most 64 spaxels per side)"></select>
+            <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-exposure aria-label="Exposure time" data-tooltip="Exposure time">
+              <option value="600">10 min</option>
+              <option value="3600" selected>1 h</option>
+              <option value="14400">4 h</option>
+              <option value="36000">10 h</option>
+              <option value="100000">100 ks</option>
+            </select>
+            <button type="button" class="mini-pill-btn" style="height:26px;padding:0 10px;font-size:11px;" data-ifu-observe data-tooltip="Synthesize the cube with this instrument's PSF, LSF, sampling and noise">Observe</button>
+            <button type="button" class="mini-pill-btn" style="height:26px;padding:0 10px;font-size:11px;" data-ifu-export-fits data-tooltip="Download the synthesized cube as FITS with WCS" disabled>Cube FITS</button>
           </div>
           <div class="ifu-status-line mono" data-ifu-status role="status" aria-live="polite">Ready</div>
         </div>
@@ -909,7 +969,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono" data-ifu-m0-unit>flux km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m0" aria-label="Moment 0 integrated flux map"></canvas>
+                <canvas role="img" class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m0" aria-label="Moment 0 integrated flux map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m0-min>0.0</span>
@@ -924,7 +984,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono">km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m1" aria-label="Moment 1 velocity field map"></canvas>
+                <canvas role="img" class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m1" aria-label="Moment 1 velocity field map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m1-min>-180</span>
@@ -939,7 +999,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono">km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m2" aria-label="Moment 2 velocity dispersion map"></canvas>
+                <canvas role="img" class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m2" aria-label="Moment 2 velocity dispersion map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m2-min>0</span>
@@ -997,7 +1057,7 @@ export class IfuViewerModal {
                 </div>
 
                 <div class="ifu-slice-mini-wrap">
-                  <canvas class="ifu-slice-canvas" width="68" height="68" data-ifu-canvas="slice" aria-label="Live channel slice preview"></canvas>
+                  <canvas role="img" class="ifu-slice-canvas" width="68" height="68" data-ifu-canvas="slice" aria-label="Live channel slice preview"></canvas>
                   <div class="ifu-slice-meta mono" data-ifu-slice-meta>
                     Click any spaxel on M0 / M1 / M2 to inspect its 1D emission spectrum.
                   </div>
@@ -1013,7 +1073,7 @@ export class IfuViewerModal {
                 </div>
               </div>
               <div class="ifu-spec-canvas-wrap">
-                <canvas class="ifu-spec-canvas" data-ifu-canvas="spectrum" aria-label="1D extracted spaxel spectrum"></canvas>
+                <canvas role="img" class="ifu-spec-canvas" data-ifu-canvas="spectrum" aria-label="1D extracted spaxel spectrum"></canvas>
               </div>
             </div>
           </div>
@@ -1023,6 +1083,11 @@ export class IfuViewerModal {
 
     this.cardEl = this.el.querySelector('.ifu-card')!;
     this.pathInput = this.el.querySelector('[data-ifu-path]')!;
+    this.instSelect = this.el.querySelector('[data-ifu-instrument]')!;
+    this.sourceSelect = this.el.querySelector('[data-ifu-source]')!;
+    this.fovSelect = this.el.querySelector('[data-ifu-fov]')!;
+    this.expSelect = this.el.querySelector('[data-ifu-exposure]')!;
+    this.fitsBtn = this.el.querySelector('[data-ifu-export-fits]')!;
     this.subtitleEl = this.el.querySelector('[data-ifu-subtitle]')!;
     this.statusEl = this.el.querySelector('[data-ifu-status]')!;
 
@@ -1060,6 +1125,27 @@ export class IfuViewerModal {
     });
     this.el.querySelector('[data-ifu-close]')?.addEventListener('click', () => this.close());
 
+    this.instSelect.addEventListener('change', () => this.syncInstrumentControls());
+    this.sourceSelect.addEventListener('change', () => {
+      // The simulation cube applies the instrument LSF only: field and exposure do not apply.
+      const sim = this.sourceSelect.value !== 'disk';
+      this.fovSelect.style.display = sim ? 'none' : '';
+      this.expSelect.style.display = sim ? 'none' : '';
+    });
+    this.el.querySelector('[data-ifu-observe]')?.addEventListener('click', () => {
+      const inst = this.instruments.find((i) => i.id === this.instSelect.value);
+      if (!inst) return;
+      const n = Number(this.fovSelect.value);
+      uisfx.play('select');
+      if (this.sourceSelect.value !== 'disk') {
+        void this.loadCube({ ppv: { line: this.sourceSelect.value, instrument: inst.id } });
+        return;
+      }
+      void this.loadCube({
+        synthetic: { instrument: inst.id, nx: n, ny: n, exposure_time_s: Number(this.expSelect.value) },
+      });
+    });
+    this.fitsBtn.addEventListener('click', () => void this.exportSyntheticFits());
     this.el.querySelector('[data-ifu-load-demo]')?.addEventListener('click', () => {
       uisfx.play('select');
       void this.loadCube({ demo: 'muse_halpha' });
@@ -1211,6 +1297,7 @@ export class IfuViewerModal {
     }
     this.focusTrap.activate();
     uisfx.play('popover-open');
+    if (this.instruments.length === 0) void this.loadInstruments();
 
     if (initialPath && initialPath.trim().length > 0) {
       this.pathInput.value = initialPath.trim();
@@ -1283,12 +1370,25 @@ export class IfuViewerModal {
     }, delayMs);
   }
 
-  async loadCube(req: { path?: string; demo?: string }): Promise<void> {
+  async loadCube(req: {
+    path?: string;
+    demo?: string;
+    synthetic?: SyntheticIfuCubeRequest;
+    ppv?: PpvCubeRequest;
+  }): Promise<void> {
     this.abortPendingRequests();
     const controller = new AbortController();
     this.loadAbort = controller;
     const seq = ++this.loadSeq;
-    this.setStatus(req.path ? `Loading FITS cube ${req.path}…` : 'Synthesizing MUSE Hα rotating disk…');
+    this.setStatus(
+      req.ppv
+        ? `Building ${this.sourceSelect.selectedOptions[0]?.textContent ?? req.ppv.line} cube from the simulation…`
+        : req.synthetic
+        ? `Observing with ${this.instSelect.selectedOptions[0]?.textContent ?? req.synthetic.instrument}…`
+        : req.path
+          ? `Loading FITS cube ${req.path}…`
+          : 'Synthesizing MUSE Hα rotating disk…',
+    );
 
     try {
       const resp = await fetch(`${API_BASE}/api/ifu/load`, {
@@ -1298,6 +1398,8 @@ export class IfuViewerModal {
         body: JSON.stringify({
           path: req.path,
           demo: req.demo,
+          synthetic: req.synthetic,
+          ppv: req.ppv,
           sigma_clip: this.sigmaClip,
         }),
       });
@@ -1307,6 +1409,9 @@ export class IfuViewerModal {
         throw new Error(data.error ?? `HTTP ${resp.status}`);
       }
 
+      this.synthReq = req.synthetic ?? null;
+      this.ppvReq = req.ppv ?? null;
+      this.fitsBtn.disabled = !this.synthReq && !this.ppvReq;
       this.meta = data.metadata;
       this.moments = data.moments;
       this.spaxel = data.center_spaxel;
@@ -1897,6 +2002,62 @@ export class IfuViewerModal {
     }
 
     ctx.restore();
+  }
+
+  private async loadInstruments(): Promise<void> {
+    try {
+      this.instruments = await fetchSyntheticIfuInstruments();
+    } catch (err) {
+      this.setStatus(`Instrument list unavailable: ${err instanceof Error ? err.message : String(err)}`, true);
+      return;
+    }
+    this.instSelect.innerHTML = this.instruments
+      .map((i) => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.display_name)}</option>`)
+      .join('');
+    this.instSelect.disabled = this.instruments.length === 0;
+    this.syncInstrumentControls();
+  }
+
+  /** Field-of-view choices follow the selected instrument's native field and spaxel scale. */
+  private syncInstrumentControls(): void {
+    const inst = this.instruments.find((i) => i.id === this.instSelect.value);
+    if (!inst) return;
+    this.instSelect.dataset.tooltip =
+      `R ${inst.resolving_power}, ${inst.spaxel_arcsec}″ spaxels, PSF ${inst.psf_fwhm_arcsec}″ FWHM, ` +
+      `${inst.default_line_name}. ${inst.reference}`;
+    const nativeN = syntheticIfuFovSpaxels(inst.fov_arcsec, inst.spaxel_arcsec);
+    const choices = [...new Set([nativeN, Math.max(4, Math.round(nativeN / 2))])];
+    this.fovSelect.innerHTML = choices
+      .map((n) => `<option value="${n}">${fmtNum(n * inst.spaxel_arcsec, 1)}″</option>`)
+      .join('');
+  }
+
+  private async exportSyntheticFits(): Promise<void> {
+    const ppv = this.ppvReq;
+    if (ppv) {
+      this.setStatus('Writing FITS cube…');
+      try {
+        const filename = `halosight-ppv-${ppv.line.replace('.', 'p')}${ppv.instrument ? `-${ppv.instrument}` : ''}.fits`;
+        triggerDownload(await fetchPpvFits(ppv), filename);
+        this.setStatus(`Saved ${filename}`);
+        this.opts.onNotify?.('Exported PPV cube FITS', filename);
+      } catch (err) {
+        this.setStatus(`FITS export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+      }
+      return;
+    }
+    const req = this.synthReq;
+    if (!req) return;
+    this.setStatus('Writing FITS cube…');
+    try {
+      const blob = await fetchSyntheticIfuFits(req);
+      const filename = `halosight-ifu-${req.instrument}-${req.nx}x${req.ny}.fits`;
+      triggerDownload(blob, filename);
+      this.setStatus(`Saved ${filename}`);
+      this.opts.onNotify?.('Exported IFU cube FITS', filename);
+    } catch (err) {
+      this.setStatus(`FITS export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
   }
 
   private exportSpaxelCsv(): void {

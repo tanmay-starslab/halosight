@@ -1,10 +1,15 @@
+import '../styles/workspace-card-pills-stars.css';
+import '../styles/labs-hub-tactile-calm.css';
 import '../styles/labs-hub-modal.css';
+import '../styles/physical-intuition-strip.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import {
   fetchBackendsStatus,
   getCachedBackendsStatus,
+  isBackendsStatusReachable,
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
+  type BackendProvenanceSummary,
 } from '../lib/backendProvenance';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
@@ -20,7 +25,7 @@ import {
   toggleShowExplanationsPreference,
   writeExplainerCollapsed,
 } from '../lib/scienceExplainer';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { filterToolkitSpecs, getToolkitById, getToolkitRegistry } from '../lib/toolkitRegistry';
 import {
   favoriteKeyForLab,
@@ -65,23 +70,12 @@ import {
   LABS_HUB_PANEL_ID,
   filterLabsHubEntries,
   labsHubTabId,
-  resolveFocusTrapTarget,
   type LabHubActionKey,
   type LabHubScienceCategory,
   type LabsHubActions,
   type LabsHubCategoryId,
   type LabsHubModalOptions,
 } from '../data/labsHubCatalog';
-
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
 
 export interface FocusRestoreCandidate {
   isConnected: boolean;
@@ -112,36 +106,52 @@ export function resolveLabsHubRestoreFocusTarget<T extends FocusRestoreCandidate
   return null;
 }
 
-const LABS_HUB_SHORT_CATEGORY_LABELS: Record<LabHubScienceCategory, string> = {
-  'cgm-spectroscopy': 'CGM & Spec',
-  'galaxy-ism': 'Galaxy & ISM',
-  'high-energy': 'High-Energy',
-  'cosmology-exoplanets': 'Cosmo & Exo',
-  'data-compute': 'Data & HPC',
-};
+/** Hub engine labels: one neutral label per toolkit (owner rule: no coloured pills). */
+export function labsHubEngineLabel(kind: BackendProvenanceSummary['kind']): 'Real upstream' | 'Preview' {
+  return kind === 'native' ? 'Real upstream' : 'Preview';
+}
+
+function renderEngineLabel(
+  spec: { id: string; name: string; nativeEngineLabel: string; externalCodeName: string },
+  prov: BackendProvenanceSummary,
+): string {
+  const label = labsHubEngineLabel(prov.kind);
+  const tip = `${prov.tooltip} Engines: ${spec.externalCodeName} (upstream), ${spec.nativeEngineLabel} (preview).`;
+  return `<button
+    type="button"
+    class="labs-hub-provenance-pill is-${prov.kind}"
+    data-action="open-backend-settings"
+    data-toolkit-id="${escapeHtml(spec.id)}"
+    data-provenance="${prov.kind}"
+    aria-label="${escapeHtml(spec.name)} engine: ${label}. Open Settings Scientific Backends"
+    data-tooltip="${escapeHtml(tip)}"
+  >${label}</button>`;
+}
 
 const FLOAT_WINDOW_ICON_SVG =
   '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 6.2h11" stroke="currentColor" stroke-width="1.25"/><rect x="8.2" y="8" width="4" height="3.2" rx="0.7" fill="currentColor"/></svg>';
 
 export class LabsHubModal {
   private _unsubStore: (() => void) | null = null;
+  private _unsubExplainer: (() => void) | null = null;
   private _unsubFavorites: (() => void) | null = null;
   private _unsubBackends: (() => void) | null = null;
   private _unsubSettings: (() => void) | null = null;
+  private toolkitCategoryMap: Map<string, LabHubScienceCategory> | null = null;
+  private openRafId: number | null = null;
   readonly el: HTMLElement;
-  private windowEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
   private tabsWrap!: HTMLElement;
   private bodyEl!: HTMLElement;
   private gridEl!: HTMLElement;
-  private countBadgeEl!: HTMLElement;
+  private countEl!: HTMLElement;
   private emptyEl!: HTMLElement;
+  private backendBannerEl!: HTMLElement;
   private missionsEl!: HTMLElement;
   private toolkitsEl!: HTMLElement;
   private toolkitsGridEl!: HTMLElement;
   private toolkitsFilterBtn!: HTMLButtonElement;
   private starredFilterBtn!: HTMLButtonElement;
-  private starredCountEl!: HTMLElement;
   private intuitionStripEl!: HTMLElement;
   private intuitionBodyEl!: HTMLElement;
   private intuitionToggleBtn!: HTMLButtonElement;
@@ -164,26 +174,39 @@ export class LabsHubModal {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop labs-hub-backdrop';
     this.el.dataset.labsHubModal = 'true';
+    this.el.setAttribute('aria-hidden', 'true');
     this.keydownHandler = (e: KeyboardEvent) => this.handleKeydown(e);
     this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
     this.renderShell();
     this._unsubStore = store.subscribe((state, changed) => {
-      if (changed.has('uiMode')) {
+      if (changed.has('uiMode') && this.openState) {
         this.syncPhysicalIntuition(state.uiMode);
       }
     });
-    subscribeShowExplanations(() => {
-      this.syncPhysicalIntuition(store.get().uiMode);
+    this._unsubExplainer = subscribeShowExplanations(() => {
+      if (this.openState) {
+        this.syncPhysicalIntuition(store.get().uiMode);
+      }
     });
     this._unsubFavorites = subscribeLabFavorites(() => {
       this.syncStarredFilterBtn();
-      this.renderGrid();
+      if (this.openState) {
+        this.renderGrid();
+      }
     });
     this._unsubBackends = subscribeBackendsStatus(() => {
-      this.renderGrid();
+      if (this.backendBannerEl) {
+        const reachable = isBackendsStatusReachable();
+        if (reachable !== null) {
+          this.backendBannerEl.hidden = reachable;
+        }
+      }
+      if (this.openState) {
+        this.renderGrid();
+      }
     });
     this._unsubSettings = settingsStore.subscribe((_next, changed) => {
-      if (changed.has('backendModeByToolkit')) {
+      if (changed.has('backendModeByToolkit') && this.openState) {
         this.renderGrid();
       }
     });
@@ -195,19 +218,12 @@ export class LabsHubModal {
 
   private openBackendSettings(toolkitId?: string): void {
     uisfx.play('popover-open');
-    this.close({ silent: true });
+    this.close({ silent: true, restoreFocus: false });
     this.actions.onOpenBackendSettings?.(toolkitId);
   }
 
   private renderShell(): void {
-    const categoryCounts = new Map<LabsHubCategoryId, number>();
-    categoryCounts.set('all', LABS_HUB_CATALOG.length);
-    for (const entry of LABS_HUB_CATALOG) {
-      categoryCounts.set(entry.category, (categoryCounts.get(entry.category) ?? 0) + 1);
-    }
-
     const tabsHtml = LABS_HUB_CATEGORIES.map((cat) => {
-      const count = categoryCounts.get(cat.id) ?? 0;
       const isSelected = cat.id === this.activeCategory;
       return `
         <button
@@ -221,7 +237,6 @@ export class LabsHubModal {
           data-category="${cat.id}"
         >
           <span>${escapeHtml(cat.label)}</span>
-          <span class="labs-hub-tab-count">${count}</span>
         </button>
       `;
     }).join('');
@@ -286,7 +301,7 @@ export class LabsHubModal {
         <div class="labs-hub-header">
           <div class="labs-hub-title-group">
             <h2 id="labs-hub-title" class="labs-hub-title">Labs &amp; Tools</h2>
-            <span class="labs-hub-count" data-slot="count" aria-live="polite" aria-atomic="true">${LABS_HUB_CATALOG.length} tools</span>
+            <span class="labs-hub-count" data-slot="count" aria-live="polite" aria-atomic="true"></span>
           </div>
           <div class="labs-hub-controls">
             <div class="labs-hub-search-wrap">
@@ -310,15 +325,14 @@ export class LabsHubModal {
             >
               ${renderShellGlassIcon('star-filled', 14)}
               <span>Starred</span>
-              <span class="cgs-starred-count" data-slot="starred-count">0</span>
             </button>
             <button
               type="button"
               class="labs-hub-explainer-toggle labs-hub-toolkits-toggle"
               data-action="toggle-toolkits-filter"
               aria-pressed="false"
-              data-tooltip="Filter to Dual-Engine Pop-Out Astronomy Toolkits"
-            >Toolkits (${getToolkitRegistry().length})</button>
+              data-tooltip="Show only toolkits"
+            >Toolkits</button>
             <button
               type="button"
               class="labs-hub-explainer-toggle"
@@ -350,11 +364,6 @@ export class LabsHubModal {
           aria-labelledby="${labsHubTabId(this.activeCategory)}"
           data-slot="body"
         >
-          <div class="beginner-callout labs-beginner-callout" data-beginner-callout="labs-intuition" role="note" aria-label="Beginner scientific intuition">
-            <span class="beginner-callout-badge">Guide</span>
-            <span class="beginner-callout-text">Start with Spectrum Explainer or Voigt Line Lab to build intuition for how halo gas temperature, density, and velocity shape absorption lines.</span>
-          </div>
-
           <section
             class="physical-intuition-strip"
             data-slot="physical-intuition-strip"
@@ -374,6 +383,7 @@ export class LabsHubModal {
               <span class="physical-intuition-chevron" aria-hidden="true"></span>
             </button>
             <div id="labs-hub-intuition-body" class="physical-intuition-body" data-slot="intuition-body">
+              <p class="physical-intuition-text physical-intuition-lead" data-slot="intuition-lead">Start with Spectrum Explainer or Voigt Line Lab to build intuition for how halo gas temperature, density, and velocity shape absorption lines.</p>
               <p class="physical-intuition-text" data-slot="intuition-text"></p>
               <div class="physical-intuition-pills" data-slot="intuition-pills" role="group" aria-label="Core observables">
                 ${intuitionPillsHtml}
@@ -384,11 +394,10 @@ export class LabsHubModal {
           <section
             class="labs-hub-missions"
             data-slot="starter-missions"
-            aria-label="First 60 Seconds starter missions"
+            aria-label="Get started"
           >
             <div class="labs-hub-missions-head">
-              <h3 class="labs-hub-missions-title">First 60 Seconds</h3>
-              <span class="labs-hub-missions-sub">Guided interactive starter missions</span>
+              <h3 class="labs-hub-missions-title">Get started</h3>
             </div>
             <div class="labs-hub-missions-grid">
               ${missionsHtml}
@@ -397,20 +406,32 @@ export class LabsHubModal {
           <section
             class="labs-hub-toolkits"
             data-slot="dual-engine-toolkits"
-            aria-label="Dual-Engine Astronomy Toolkits"
+            aria-label="Toolkits"
           >
             <div class="labs-hub-missions-head labs-hub-toolkits-head">
               <div class="labs-hub-toolkits-head-copy">
-                <h3 class="labs-hub-missions-title">Dual-Engine Toolkits</h3>
-                <span class="labs-hub-missions-sub">Instant Rust engine paired with external code bridge</span>
+                <h3 class="labs-hub-missions-title">Toolkits</h3>
               </div>
               <button
                 type="button"
                 class="labs-hub-backends-shortcut"
                 data-action="open-backend-settings"
                 aria-label="Open Settings Scientific Backends"
-                data-tooltip="Configure Native Upstream Python packages and execution modes in Settings"
+                data-tooltip="Configure upstream Python packages and execution modes in Settings"
               >Scientific Backends</button>
+            </div>
+            <div
+              class="labs-hub-backend-banner"
+              data-slot="labs-backend-banner"
+              role="status"
+              aria-live="polite"
+              hidden
+            >
+              <span class="labs-hub-backend-banner-msg">Local scientific backend offline. Built-in Rust/WASM previews remain available.</span>
+              <div class="labs-hub-backend-banner-actions">
+                <button type="button" class="labs-hub-backend-banner-btn" data-action="retry-backends">Retry</button>
+                <button type="button" class="labs-hub-backend-banner-btn is-primary" data-action="open-backend-settings">Install Managed Env</button>
+              </div>
             </div>
             <div class="labs-hub-toolkits-grid" data-slot="toolkits-grid"></div>
           </section>
@@ -424,19 +445,18 @@ export class LabsHubModal {
       </div>
     `;
 
-    this.windowEl = this.el.querySelector<HTMLElement>('.labs-hub-window')!;
     this.searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
     this.tabsWrap = this.el.querySelector<HTMLElement>('[data-slot="tabs"]')!;
     this.bodyEl = this.el.querySelector<HTMLElement>('[data-slot="body"]')!;
     this.gridEl = this.el.querySelector<HTMLElement>('[data-slot="grid"]')!;
-    this.countBadgeEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
+    this.countEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
     this.emptyEl = this.el.querySelector<HTMLElement>('[data-slot="empty"]')!;
+    this.backendBannerEl = this.el.querySelector<HTMLElement>('[data-slot="labs-backend-banner"]')!;
     this.missionsEl = this.el.querySelector<HTMLElement>('[data-slot="starter-missions"]')!;
     this.toolkitsEl = this.el.querySelector<HTMLElement>('[data-slot="dual-engine-toolkits"]')!;
     this.toolkitsGridEl = this.el.querySelector<HTMLElement>('[data-slot="toolkits-grid"]')!;
     this.toolkitsFilterBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-toolkits-filter"]')!;
     this.starredFilterBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-starred-filter"]')!;
-    this.starredCountEl = this.el.querySelector<HTMLElement>('[data-slot="starred-count"]')!;
     this.intuitionStripEl = this.el.querySelector<HTMLElement>('[data-slot="physical-intuition-strip"]')!;
     this.intuitionBodyEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-body"]')!;
     this.intuitionToggleBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-intuition-collapse"]')!;
@@ -496,6 +516,13 @@ export class LabsHubModal {
 
     this.toolkitsEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+      const retryBtn = target.closest<HTMLButtonElement>('[data-action="retry-backends"]');
+      if (retryBtn) {
+        e.stopPropagation();
+        uisfx.play('select');
+        void this.probeBackendsStatus(true);
+        return;
+      }
       const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
       if (backendBtn) {
         e.stopPropagation();
@@ -533,7 +560,7 @@ export class LabsHubModal {
         const tkId = floatBtn.dataset.toolkitId;
         if (!tkId) return;
         uisfx.play('popover-open');
-        this.close({ silent: true });
+        this.close({ silent: true, restoreFocus: false });
         if (this.actions.onFloatToolkit) {
           this.actions.onFloatToolkit(tkId);
         } else {
@@ -561,7 +588,7 @@ export class LabsHubModal {
         const tkId = openBtn.dataset.toolkitId;
         if (!tkId) return;
         uisfx.play('popover-open');
-        this.close({ silent: true, restoreFocus: true });
+        this.close({ silent: true, restoreFocus: false });
         if (this.actions.onOpenToolkit) {
           this.actions.onOpenToolkit(tkId);
         } else {
@@ -578,10 +605,12 @@ export class LabsHubModal {
     this.searchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === 'ArrowDown') {
         const firstTarget =
+          (!this.toolkitsEl.hidden
+            ? this.toolkitsGridEl.querySelector<HTMLButtonElement>('[data-action="open-toolkit"]')
+            : null) ??
           (!this.toolkitsOnly
             ? this.gridEl.querySelector<HTMLButtonElement>('.labs-hub-card')
-            : null) ??
-          this.toolkitsGridEl.querySelector<HTMLButtonElement>('[data-action="open-toolkit"]');
+            : null);
         if (firstTarget) {
           e.preventDefault();
           if (e.key === 'Enter') {
@@ -625,7 +654,7 @@ export class LabsHubModal {
         const tkId = floatBtn.dataset.toolkitId;
         if (!tkId) return;
         uisfx.play('popover-open');
-        this.close({ silent: true });
+        this.close({ silent: true, restoreFocus: false });
         if (this.actions.onFloatToolkit) {
           this.actions.onFloatToolkit(tkId);
         } else {
@@ -657,7 +686,7 @@ export class LabsHubModal {
       if (!actionKey) return;
       const handler = this.actions[actionKey];
       uisfx.play('popover-open');
-      this.close({ silent: true, restoreFocus: true });
+      this.close({ silent: true, restoreFocus: false });
       handler?.();
     });
 
@@ -669,14 +698,14 @@ export class LabsHubModal {
       const handler = (actionKey ? this.actions[actionKey] : undefined) ??
         (fallbackKey ? this.actions[fallbackKey] : undefined);
       uisfx.play('popover-open');
-      this.close({ silent: true, restoreFocus: true });
+      this.close({ silent: true, restoreFocus: false });
       handler?.();
     });
 
     this.showExplanationsBtn.addEventListener('click', () => {
       uisfx.play('select');
       const uiMode = store.get().uiMode;
-      toggleShowExplanationsPreference(uiMode);
+      toggleShowExplanationsPreference(uiMode, store.get().experienceMode);
       this.syncPhysicalIntuition(uiMode);
     });
 
@@ -703,7 +732,7 @@ export class LabsHubModal {
 
   private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
     const showOverride = readShowExplanationsOverride();
-    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
+    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride, store.get().experienceMode);
     this.intuitionStripEl.hidden = !visible;
     this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
     this.intuitionBodyEl.hidden = this.intuitionCollapsed;
@@ -727,6 +756,7 @@ export class LabsHubModal {
   }
 
   private syncTabs(): void {
+    if (this.destroyed) return;
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     syncRovingTablistState(
       tabButtons,
@@ -746,9 +776,16 @@ export class LabsHubModal {
 
   private syncStarredFilterBtn(): void {
     const favorites = getLabFavorites();
-    const labCount = LABS_HUB_CATALOG.filter((e) => favorites.has(favoriteKeyForLab(e.id))).length;
-    const tkCount = getToolkitRegistry().filter((t) => favorites.has(favoriteKeyForToolkit(t.id))).length;
-    this.starredCountEl.textContent = String(labCount + tkCount);
+    const starredKeys = new Set<string>();
+    for (const e of LABS_HUB_CATALOG) {
+      const k = favoriteKeyForLab(e.id);
+      if (favorites.has(k)) starredKeys.add(k);
+    }
+    for (const t of getToolkitRegistry()) {
+      const k = favoriteKeyForToolkit(t.id);
+      if (favorites.has(k)) starredKeys.add(k);
+    }
+    this.starredFilterBtn.dataset.tooltip = `Show only your starred labs and toolkits (${starredKeys.size} starred)`;
     this.starredFilterBtn.setAttribute('aria-pressed', String(this.starredOnly));
   }
 
@@ -756,24 +793,40 @@ export class LabsHubModal {
     const total = getToolkitRegistry().length;
     this.toolkitsFilterBtn.setAttribute('aria-pressed', String(this.toolkitsOnly));
     this.toolkitsFilterBtn.classList.toggle('active', this.toolkitsOnly);
-    this.toolkitsFilterBtn.textContent = `Toolkits (${total})`;
+    this.toolkitsFilterBtn.dataset.tooltip = `Show only toolkits (${total})`;
   }
 
-  private renderToolkitsSection(): number {
+  private getToolkitCategoryMap(): Map<string, LabHubScienceCategory> {
+    if (!this.toolkitCategoryMap) {
+      const map = new Map<string, LabHubScienceCategory>();
+      for (const entry of LABS_HUB_CATALOG) {
+        const tk = getToolkitById(entry.id);
+        if (tk && !map.has(tk.id)) {
+          map.set(tk.id, entry.category);
+        }
+      }
+      this.toolkitCategoryMap = map;
+    }
+    return this.toolkitCategoryMap;
+  }
+
+  private renderToolkitsSection(): { count: number; favoriteKeys: string[] } {
     const favorites = getLabFavorites();
     const allToolkits = getToolkitRegistry();
-    const matchedToolkits = filterToolkitSpecs(this.searchQuery, 'all', allToolkits);
+    const catMap = this.getToolkitCategoryMap();
+    const searchMatched = filterToolkitSpecs(this.searchQuery, 'all', allToolkits);
+    const categoryMatched =
+      !this.toolkitsOnly && !this.starredOnly && this.activeCategory !== 'all'
+        ? searchMatched.filter((spec) => catMap.get(spec.id) === this.activeCategory)
+        : searchMatched;
     const visibleToolkits = this.starredOnly
-      ? matchedToolkits.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
-      : sortWithFavoritesFirst(matchedToolkits, (spec) => favoriteKeyForToolkit(spec.id), favorites);
-    const showSection =
-      this.toolkitsOnly ||
-      (this.starredOnly && visibleToolkits.length > 0) ||
-      (this.activeCategory === 'all' && visibleToolkits.length > 0);
+      ? categoryMatched.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
+      : sortWithFavoritesFirst(categoryMatched, (spec) => favoriteKeyForToolkit(spec.id), favorites);
+    const showSection = this.toolkitsOnly || visibleToolkits.length > 0;
     this.toolkitsEl.hidden = !showSection;
     if (!showSection) {
       this.toolkitsGridEl.innerHTML = '';
-      return 0;
+      return { count: 0, favoriteKeys: [] };
     }
 
     const backendsPayload = getCachedBackendsStatus();
@@ -784,7 +837,6 @@ export class LabsHubModal {
         const favKey = favoriteKeyForToolkit(spec.id);
         const starred = favorites.has(favKey);
         const prov = resolveToolkitBackendProvenance(spec.id, backendsPayload, localModes);
-        const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
         return `
           <div class="labs-hub-toolkit-card${starred ? ' is-starred' : ''}" data-toolkit-id="${escapeHtml(spec.id)}">
             <div class="labs-hub-toolkit-top">
@@ -840,28 +892,21 @@ export class LabsHubModal {
             </div>
             <p class="labs-hub-toolkit-summary">${escapeHtml(spec.summary)}</p>
             <div class="labs-hub-toolkit-badges">
-              <button
-                type="button"
-                class="labs-hub-provenance-pill ${provClass}"
-                data-action="open-backend-settings"
-                data-toolkit-id="${escapeHtml(spec.id)}"
-                data-provenance="${prov.kind}"
-                aria-label="${escapeHtml(spec.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
-                data-tooltip="${escapeHtml(prov.tooltip)}"
-              ><span class="labs-hub-provenance-indicator" aria-hidden="true"></span><span>${escapeHtml(prov.label)}</span></button>
-              <span class="labs-hub-toolkit-badge is-rust">${escapeHtml(spec.nativeEngineLabel)}</span>
-              <span class="labs-hub-toolkit-badge is-bridge">${escapeHtml(spec.externalCodeName)}</span>
+              ${renderEngineLabel(spec, prov)}
             </div>
           </div>
         `;
       })
       .join('');
-    return visibleToolkits.length;
+    return {
+      count: visibleToolkits.length,
+      favoriteKeys: visibleToolkits.map((spec) => favoriteKeyForToolkit(spec.id)),
+    };
   }
 
   private renderGrid(): void {
     const favorites = getLabFavorites();
-    const visibleToolkitCount = this.renderToolkitsSection();
+    const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys } = this.renderToolkitsSection();
     this.syncStarredFilterBtn();
     this.syncToolkitsFilterBtn();
 
@@ -870,11 +915,17 @@ export class LabsHubModal {
       this.missionsEl.hidden = true;
       this.gridEl.hidden = true;
       this.gridEl.innerHTML = '';
-      this.countBadgeEl.textContent =
-        visibleToolkitCount === totalToolkits
-          ? `${totalToolkits} toolkits`
-          : `${visibleToolkitCount} of ${totalToolkits} toolkits`;
-      this.emptyEl.hidden = visibleToolkitCount > 0;
+      this.countEl.textContent =
+        visibleToolkitCount === totalToolkits ? '' : `${visibleToolkitCount} of ${totalToolkits} toolkits`;
+      if (visibleToolkitCount === 0) {
+        const msgEl = this.emptyEl.querySelector<HTMLElement>('.labs-hub-empty-msg');
+        if (msgEl) {
+          msgEl.textContent = 'No toolkits match your filter.';
+        }
+        this.emptyEl.hidden = false;
+      } else {
+        this.emptyEl.hidden = true;
+      }
       return;
     }
 
@@ -890,17 +941,18 @@ export class LabsHubModal {
     const hasSearch = this.searchQuery.trim().length > 0;
     this.missionsEl.hidden = this.starredOnly || this.activeCategory !== 'all' || hasSearch;
     if (this.starredOnly) {
-      const totalStarred = visible.length + visibleToolkitCount;
-      this.countBadgeEl.textContent = `${totalStarred} starred`;
+      const visibleKeys = new Set<string>(visible.map((entry) => favoriteKeyForLab(entry.id)));
+      for (const key of visibleToolkitKeys) {
+        visibleKeys.add(key);
+      }
+      this.countEl.textContent = `${visibleKeys.size} starred`;
     } else if (visible.length === 0 && visibleToolkitCount > 0) {
-      this.countBadgeEl.textContent = `${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+      this.countEl.textContent = `${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
     } else if (hasSearch && visibleToolkitCount > 0) {
-      this.countBadgeEl.textContent = `${visible.length} of ${LABS_HUB_CATALOG.length} tools, ${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+      this.countEl.textContent = `${visible.length} of ${LABS_HUB_CATALOG.length} tools, ${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
     } else {
-      this.countBadgeEl.textContent =
-        visible.length === LABS_HUB_CATALOG.length
-          ? `${LABS_HUB_CATALOG.length} tools`
-          : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
+      this.countEl.textContent =
+        visible.length === LABS_HUB_CATALOG.length ? '' : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
     }
 
     if (visible.length === 0 && visibleToolkitCount === 0) {
@@ -931,7 +983,6 @@ export class LabsHubModal {
           : `labs-hub-card-icon${labGlassIcon ? ' is-glass' : ''}`;
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
-        const catLabel = LABS_HUB_SHORT_CATEGORY_LABELS[entry.category] ?? entry.category;
         const linkedToolkit = getToolkitById(entry.id);
         const toolkitBarHtml = linkedToolkit
           ? (() => {
@@ -940,18 +991,9 @@ export class LabsHubModal {
                 backendsPayload,
                 localModes,
               );
-              const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
               return `
                 <div class="labs-hub-card-toolkit-bar">
-                  <button
-                    type="button"
-                    class="labs-hub-provenance-pill ${provClass}"
-                    data-action="open-backend-settings"
-                    data-toolkit-id="${escapeHtml(linkedToolkit.id)}"
-                    data-provenance="${prov.kind}"
-                    aria-label="${escapeHtml(linkedToolkit.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
-                    data-tooltip="${escapeHtml(prov.tooltip)}"
-                  ><span class="labs-hub-provenance-indicator" aria-hidden="true"></span><span>${escapeHtml(prov.label)}</span></button>
+                  ${renderEngineLabel(linkedToolkit, prov)}
                   <button
                     type="button"
                     class="labs-hub-toolkit-float is-compact"
@@ -976,9 +1018,6 @@ export class LabsHubModal {
               <span class="labs-hub-card-text">
                 <span class="labs-hub-card-title">${escapeHtml(entry.title)}</span>
                 <span class="labs-hub-card-desc">${escapeHtml(entry.description)}</span>
-                <span class="labs-hub-card-meta-row">
-                  <span class="cgs-cat-pill" data-cat-tone="${escapeHtml(entry.category)}">${escapeHtml(catLabel)}</span>
-                </span>
               </span>
             </button>
             <button
@@ -1002,41 +1041,24 @@ export class LabsHubModal {
     if (e.key === 'Escape' && !e.defaultPrevented) {
       consumeEscapeEvent(e);
       this.close();
-      return;
     }
-
-    if (e.key === 'Tab') {
-      const focusables = this.getFocusableElements();
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const target = resolveFocusTrapTarget(
-        focusables,
-        active,
-        active !== null && this.windowEl.contains(active),
-        e.shiftKey,
-      );
-      if (target === 'container') {
-        e.preventDefault();
-        this.windowEl.focus({ preventScroll: true });
-      } else if (target !== null) {
-        e.preventDefault();
-        target.focus();
-      }
-    }
-  }
-
-  private getFocusableElements(): HTMLElement[] {
-    return Array.from(this.windowEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-      (el) => {
-        if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
-        const style = window.getComputedStyle(el);
-        return style.display !== 'none' && style.visibility !== 'hidden' && el.tabIndex >= 0;
-      },
-    );
   }
 
   private focusTrap: ModalFocusTrap | null = null;
+  private destroyed = false;
+
+  private async probeBackendsStatus(force: boolean): Promise<void> {
+    const payload = await fetchBackendsStatus({ force });
+    if (this.destroyed || !this.backendBannerEl) return;
+    const reachable = isBackendsStatusReachable();
+    this.backendBannerEl.hidden = reachable !== false;
+    if (payload && this.openState) {
+      this.renderGrid();
+    }
+  }
 
   open(): void {
+    if (this.destroyed) return;
     if (this.openState) {
       this.searchInput.focus();
       return;
@@ -1052,41 +1074,57 @@ export class LabsHubModal {
     this.syncTabs();
     this.renderGrid();
     this.syncPhysicalIntuition(store.get().uiMode);
-    void fetchBackendsStatus();
+    void this.probeBackendsStatus(false);
 
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     document.addEventListener('keydown', this.keydownHandler, true);
     uisfx.play('popover-open');
-    requestAnimationFrame(() => {
+    if (this.openRafId !== null) {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    this.openRafId = requestAnimationFrame(() => {
+      this.openRafId = null;
+      if (this.destroyed || !this.openState) return;
       this.syncTabs();
       this.searchInput.focus();
     });
   }
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
+    if (this.openRafId !== null) {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    disconnectSwipePillIndicator(this.tabsWrap);
     if (!this.openState) return;
-    this.focusTrap?.deactivate();
+    const shouldRestoreFocus = opts?.restoreFocus !== false && !opts?.silent;
+    const fallback = shouldRestoreFocus
+      ? document.querySelector<HTMLElement>('.menu-trigger[data-cmd="open-labs-hub"]')
+      : null;
+    const target = shouldRestoreFocus
+      ? resolveLabsHubRestoreFocusTarget(
+          this.previouslyFocused,
+          fallback,
+          (el) => this.el.contains(el),
+          (el) => {
+            const style = window.getComputedStyle(el);
+            return style.display !== 'none' && style.visibility !== 'hidden';
+          },
+        )
+      : null;
+    this.focusTrap?.deactivate({ restoreFocus: shouldRestoreFocus && !target });
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.keydownHandler, true);
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
-    if (opts?.restoreFocus !== false) {
-      const fallback = document.querySelector<HTMLElement>('[data-shortcut="labs-hub"]');
-      const target = resolveLabsHubRestoreFocusTarget(
-        this.previouslyFocused,
-        fallback,
-        (el) => this.el.contains(el),
-        (el) => {
-          const style = window.getComputedStyle(el);
-          return style.display !== 'none' && style.visibility !== 'hidden';
-        },
-      );
-      target?.focus();
-    }
+    target?.focus();
     this.previouslyFocused = null;
   }
 
@@ -1095,10 +1133,18 @@ export class LabsHubModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.openRafId !== null) {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
     this.focusTrap?.destroy();
-    this.close({ silent: true });
+    this.close({ silent: true, restoreFocus: false });
+    disconnectSwipePillIndicator(this.tabsWrap);
     this._unsubStore?.();
     this._unsubStore = null;
+    this._unsubExplainer?.();
+    this._unsubExplainer = null;
     this._unsubFavorites?.();
     this._unsubFavorites = null;
     this._unsubBackends?.();

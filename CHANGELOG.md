@@ -7,24 +7,192 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.8.0] - 2026-12-03
+## [0.9.0] - 2026-12-09
 
-See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full narrative release notes, benchmark summaries, and PR index covering all 80 pull requests merged since `v0.7.0`.
+One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-notes.md](docs/releases/0.9.0-detailed-notes.md).
 
 ### Added
-- **Calm Graphite Workbench UX & Zero-CDN `/docs` Portal:** Introduced Calm Graphite surfaces, quiet chrome, and surface-integrated default icons (#1117), predictable workspace navigation with an explicit Split View toggle (#1121), modal/floating-window cohesion (#1119), Home/Overview and left-rail declutter (#1139), remaining view polish (#1161), global Guided/Advanced experience mode with a dynamic status bar (#1155), desktop Hands-Free head/hand tracking parity with sensitivity control (#1154), and zero-friction AI auth discovery (#1176). Shipped the full searchable zero-CDN documentation website and in-app `/docs` portal (#1124), expanded with macOS & Offline-Pack guides (#1161), Astro-3DGS / 2D Maps / DS9 / Literature / CLOUDY `c23.01` / IFU documentation (#1202), community tone refresh & 1-command macOS DMG builder (#1143), and JOSS/Zenodo archival metadata (#1172).
-- **Google-Earth Progressive 3D LOD (`CGSPACK1`) & Offline Data Packs:** Added the `CGSPACK1` offline volume packfile engine in `cgs-core` (#1133), Python `64^3` preview pack builder (#1134), self-hosting simulation pack validator (#1189), server lookup endpoints (`/api/packfile/status`, `/api/packfile/entry`) (#1153), and Offline Data Packs & Local Cache Manager Settings UI (#1136). Added progressive multi-resolution 3D LOD streaming (#1141), non-center-fixed SVO refinement with an IGM-to-galaxy zoom-in LOD planner (#1178), and an adaptive 60/30/24 FPS device-tier governor with WebGPU fallback (#1174).
-- **Training-Free Moment-Conserving Hierarchical Astro-3DGS (`CGSSPLT1` — Strict `3D / 2D Only` Boundary):** Added the pure-Rust Astro-3DGS core engine and 64-byte `CGSSPLT1` binary format (#1191), training-free hierarchical moment-conserving merger (exact 0th mass, 1st center-of-mass, and 2nd anisotropic covariance conservation `< 1e-12` in `f64`) with prefix-streaming API (#1222), WebGPU WGSL compute EWA splatting pipeline with automatic WebGL2 hardware-accelerated instanced fallback (#1223, #1183), Render Engine Mode & Radiative Transfer selector UI (#1205), live viewport stage controller integration with dataset-bound pack selection & live reload (#1251), Python `CGSSPLT1` pack builder & exact analytical 1D sightline extractor (#1201), the reproducible Astro-3DGS vs. Grid/SPH benchmark harness (`scripts/benchmark_astro_3dgs.py`, #1214) with real FIRE-2 / TNG50 / EAGLE `--hdf5` snapshot mode (#1234), and the *Astronomy & Computing* methods manuscript draft (`paper/ac_astro3dgs/`, #1267). Astro-3DGS is 100% training-free and strictly scoped to real-time 3D & 2D rendering only; 1D QSO absorption spectroscopy remains 100% on native simulation particles and Voronoi cells.
-- **Crisp `yt`-Grade 2D Maps & SAOImage DS9 Parity:** Added real `256^3` simulation volume cube 2D `ProjectionPlot` & `SlicePlot` rendering (#1187) with Calm Graphite colorbar/scalebar contrast polish (#1236), plus SAOImage DS9 `.reg` region parser/exporter and multi-frame Blink comparator (#1157).
-- **Multi-Instrument Synthetic IFU, CLOUDY `c23.01`, Drishti 2D TF & 46-Toolkit Contracts:** Added the multi-instrument synthetic IFU spectroscopy data-cube engine (`MUSE`, `KCWI`, `JWST/NIRSpec`, `XRISM`) (#1163), CLOUDY `c23.01` / FG20 external HDF5 ionization grid loader and line-specific emissivity (#1175), Drishti-inspired 2D gradient-magnitude transfer function & scientific shading presets (#1181) wired into Render Studio (#1200), 3D TF histogram range drag & 20/45 deg/s orbit speed parity (#1160), X-ray/Cold-ISM scale presets & THOR/SALSA 2025 validation benchmarks (#1179), TNG API key persistence & SALSA catalog hardening (#1159), structured literature table ingestion (#1180), and 46-toolkit upstream scientific provenance & contract verification (#1188).
+- Bricked real cells over HTTP range reads (`cgs-bricked/1`)
+- Real upstream dsps and galapy-fit run end to end (r4-dsps-galapy)
+- Hosted real-cell bundles above 512 MiB
+- Batch builder and uploader for the real gas cells of every hosted CGM object
+- Real gas cells for hosted custom rays on TNG50-1 subhalo 488530
+- `cgs-cli` 2D/3D hosted CGM sightline grid sweeps and JSON summary export (#2395, #2498)
+- Pure-Python SDK astrophysics library integrity auditor and 6-domain catalog (#2532, #2559)
+- Remote/SSH anti-lag, TTL status caching, and transport verification (#2201, #2209, #2217, #2221, #2231, #2236)
+- 4-way Hosted Option B parity across MCP and Python SDK workflow examples (#2213, #2220)
+- Core physics hardening and cross-language/catalog/lockfile/route parity auditors (#2219, #2250, #2267, #2287, #2308)
+- Python SDK pure-Python astrophysics modules (`mypy --strict`) (#2237, #2248, #2254, #2262, #2269, #2279, ...)
+- UI Pro-Studio shimmer skeletons and semantic cursors across modals and panels (#2225, #2238, #2240, #2242, #2247, #2251, ...)
+- Pro-Studio & remote performance guide and docs-site sync (#2224, #2235)
+- Pro-Studio UX parity across 3D Viewport, Spectra, Analysis, and Shortcut Discovery (#2194, #2195, #2197, #2206)
+- Python SDK & CLI Hosted Option B raycast, gzip, and refresh parity (#2200, #2203)
+- Live upstream toolkit matrix & hosted raycast benchmark harness (#2193)
+- Hosted Option B HF CGS1 custom raycasting (#2172)
+- External local-binary execution bridges for RT, Spec/Morph, and Sim codes (#2161, #2163, #2165)
+- 2D Maps full-width canvas, aperture Undo/Redo/Clear, and 14-colormap colorbar studio (#2174, #2176, #2182)
+- Contextual action cursors and non-blocking loading UX (#2178, #2180)
+- CLI cookbook, MCP real-upstream parity for the same 35 of 46 toolkits, and Python SDK parity (#2146, #2153, #2166)
+- Physics & atomic accuracy regression suites (#2142, #2149, #2158, #2159)
+- Direct real `uv`-managed upstream execution for 35 of 46 toolkits; the other 11 stay on the analytical preview (#2109, #2115, #2118, #2120, #2122, #2127, ...)
+- 2D Maps L1–L4 untruncated hosted zoom and expanded `tng50-viz/2` cubes + hosted PV (#2074, #2098)
+- SPICE `salsa_compat` mode, explicit `--hi-model` provenance, and opt-in FG20 self-shielding (#2101, #2104, #2105)
+- Real-tools Wave 3g for Agama, Athena++/PLUTO, halox, RAMSES, and ROCKSTAR (#1792)
+- Real-tools Wave 3d for galpy/gala, PyNeb, linetools, pynbody/tangos, and Trident/yt (#1779)
+- Real-tools Wave 3f for rbcodes, VPFIT/VoigtFit, THOR, SMART, XSPEC/Sherpa, and Powderday/Firefly (#1793)
+- Real-tools Wave 3E for Bagpipes, Prospector, DSPS, GalaPy, grizli, and PIANISTpy (#1794)
+- RT & simulation toolkit real-data upload, honest provenance, and hand-off (#1728)
+- Real-tools Wave 3a for COLOSSUS, halotools/halomod, pyigm, CAMB/CLASS, and CIGALE (#1727)
+- CLI, MCP, and agentic tool bus parity for managed-env labs, 2-point sightlines, and FITS exports (#1712)
+- uv without a separate install (#1633)
+- Spectra: Fitted components (#1623)
+- Shared lab framework, PyNeb first (#1546)
+- Shell in the Terminal workbench
+- Install from Settings > Backends
+- Lossless binary responses for `/api/ray/cast`, `/api/spectrum`, `/api/ray/bundle`, `/api/maps/render` and `/api/projections/map` via `Accept
+- **3D Cartesian formats read through yt (FLASH, Gadget binary, AMReX, Tipsy, ytdata and others) now open in the 3D view, maps and spectra**, not only RAMSES and Enzo; ray parity against yt is tested on offline fixtures for FLASH, AMReX/BoxLib, Cholla, multi-file Gadget binary and ytdata only
+- `GET /api/splats/range?pack=&start=&count=` returns the pack header plus one record slice (at most 1,048,575 records, under the 64 MiB response cap)
+- `ScaleLinePreset::sightline_length_kpc` scale default sightline lengths and the THOR/SALSA validation note `docs/VALIDATION_THOR_SALSA.md` (also in the `/docs` portal)
+- Spectrum-by-spectrum comparison against published SALSA TNG50-1 spectra
 
 ### Changed
-- **Frontend Bundle & Modular CSS Diet:** Reduced entry JS bundle below 750 kB (#1120) and below 700 kB to `663.8 kB` with zero Vite chunk warnings (#1192). Continued modular CSS extraction for lazy-loaded modals across Parts 4–9 (#1216, #1229, #1238, #1249, #1253, #1269), splitting Studio styles across 56 CSS files.
-- **40+ `cgs-core` Performance Optimization Batches:** Completed 18 additional Core Perf batches since `v0.7.0` — Batches 26–42 & 44 (#1115, #1137, #1144, #1198, #1203, #1211, #1218, #1221, #1233, #1226, #1241, #1237, #1239, #1261, #1260, #1254, #1263, #1262) across `cgs-core` physics engines and toolkits while preserving `<= 1e-12` numerical parity.
+- Default TNG cutouts carry tracked metals (#1628, #2104)
+- `cgs-server` RFC 9110 `ETag`/`304 Not Modified` caching and health uptime telemetry (#2396)
+- Path-Filtered Tiered CI and `cargo-nextest` (#2184)
+- `cgs-core` hot-path and UI bundle/rAF performance optimizations (#2152, #2171)
+- Binary payload streaming encoder, remaining endpoints, and zero-copy typed arrays (#1522)
+- Persistent Python HDF5 bridge worker (#1547)
+- `scripts/sync_portals.sh` cannot destroy HaloSight portal work
+- Re-opening a native HDF5 snapshot with the same file, selection and bridge reuses the cached bridge output (`<cache_dir>/snapcache`, own LRU budget `CGS_SNAP_CACHE_MAX_MB`, default 8192, `0` disables)
+- `c23-fg20` now evaluates an embedded CLOUDY c23.01 / FG20 ionization table (102,480 single-zone models, same temet deck and axes as the c17.03 table, generated by `scripts/cloudy_c23_fg20_grid.py`) instead of hand-set offsets applied to the c17.03 table
+- The default server ray (`/api/spectrum` without `ray`), the UI live ray and the 3D View sightline overlay use the per-scale sightline length (2 R for CGM/ICM, one box crossing for ISM/IGM) instead of 1.1 x box
 
 ### Fixed
-- **P0 3D & UI/UX Clearance Fixes:** Eliminated 3D viewport HUD scalebar and LOD loading indicator overlap with a single unified LOD status pill (#1220), initialized and guarded `uBoxHalf` uniforms across the ICM, IGM, and ISM 3D portals (#1248), cleared IGM sub-halo popover (`.v3d-halo-hud`) and `.v3d-back-cosmic` layout/z-index collisions (#1259), and resolved Render Studio defaults, sticky user settings, and continuous orbit behavior (#1138).
-- **GPU Leaks, Concurrency & Security Audits:** Fixed 3D viewer GPU leaks, stale `requestAnimationFrame` callbacks, and async/camera races (#1156, Audit 59A); hardened server/UI concurrency, SSE caps/cleanup, `AbortController`, and timer/listener lifecycles (#1151, Audit 58A); completed security, memory & physics hardening (#1206, Audit 60A) and UI/UX overlap, WCAG contrast, state consistency & raw `title` cleanup (#1243, Audit 62A).
+- Exact CLOUDY c23.01 O II/O III/N II fractions replace the uncited O II/O III proxy (#2780)
+- CI gate fails on wrongly skipped jobs, Python tests run for UI and Tauri changes (#2773)
+- `cgs-core` numerical and physics invariant hardening across lensing, dust/SED, nebular, cooling, halo, outflow, Grackle, and absorber modules (#2368, #2522)
+- Release-readiness `title=` scanner and `FitsWorkspace` duplicate declaration fixes (#2187, #2189)
+- Morton (2003) atomic damping audit (#2158)
+- Python SDK WebSocket thread safety and retry/timeout hardening (#2145)
+- FITS, HDF5, CSV, JSON, LaTeX, and BibTeX upload validation and export escaping (#2156, #2170)
+- UI `ErrorBoundary` and actionable empty/offline recovery states (#2155)
+- 46/46 honest header provenance pills and 8 external binary env-var probes (#2125, #2131)
+- Feature-tree audit follow-ups and CLI/MCP/Python SDK parity fixes (#2073, #2081, #2083, #2085, #2086, #2089, ...)
+- Cross-platform macOS/Windows CI hardening and `DiskCache` APFS race fix (#2107, #2113)
+- Two 390 px phone fixes: `Pin Ref` button `aria-label` and StatusBar centre-button overlap in 2D Maps (#2111, #2116)
+- SIMBA pressurized-ISM separation, non-finite SPICE cell bridging, periodic full-box detection, and LUT clamp reporting (#2049, #2050, #2102, #2103)
+- CI `yt` ray-parity gating, cross-platform Rust/Tauri checks, MCP/sdist verification, and pinned CI dependencies (#1918)
+- Arepo/TNG HDF5 importer, zoom `R200c`, `GFM_Metals`, periodic wrapping, and TNG API retry resilience (#1862)
+- Reference docs, `GET /?token=` cookie login, Docker/HPC CORS defaults, and parity tests (#1993)
+- Toolkits & Labs Hub upload-inspect UTF-8 panics, starred sync, and modal lifecycle (#2025)
+- PV slit rendering, IFU spatial units, PA parity, async canvas races, and DS9 round-trip (#1984)
+- Python upstream worker stdout isolation, strict JSON (`allow_nan=False`), and PyPI package probe integrity (#2011)
+- Multi-file HDF5 shard discovery, `.cgs-idx` culling, cross-shard header checks, and bbox streaming (#2022)
+- Release pipeline guards, readiness checks, supply-chain pinning, and deployment docs (#1992)
+- Toolkit pop-out popup-blocker detection, URL sanitization, window routing, and companion sync/provenance (#2019)
+- Parity test suite, architecture/citation counts, and A&C manuscript version alignment (#1990)
+- Contributor docs, architecture diagrams, `DEMO.md` shortcuts, `SECURITY.md`, and parity tests (#1989)
+- AI Agent Dashboard, Astro-Orca DAG Studio, and Worker Supervisor fixes (#1902)
+- RAMSES import, volume deposition, cosmology, yt bridge, and confinement fixes (#1894)
+- Gadget-2/4 HDF5 classification, binary header decoding, API path support, and unit parity (#1864)
+- QA, E2E, a11y, UI invariant, and release-check script hardening (#1921)
+- PyNeb Wave 3d `[O II]`/`[Ar IV]` upstream diagnostics, `PROBE_CACHE` invalidation, preset deserialization, and modal UX/a11y (#1926)
+- 3D scene camera deep-zoom, orthographic export/restore, spherical transitions, keyboard a11y, and session round-trip (#1868)
+- PHOEBE toolkit managed env, upstream execution, LC/RV upload/export, outer Roche lobe, and UI sync (#1762)
+- Zero-friction AI auth, OpenRouter OAuth PKCE with desktop loopback callback, and `server_env_allowed` parity (#1889)
+- CGSPACK1 3D/2D packfile wiring, `SB_*`/`NaN` scaling, truncated LOD discovery, and validator/TOC parity (#1904)
+- Cosmology propagation, CGS1 trailer parity, and high-z/degenerate kernel guards (#1893)
+- ScaleRail focus preservation, filter state sync, ScaleLadderModal ARIA tablist, and catalog/unit polish (#1816)
+- `emcee`/`dynesty` real-upstream UI wiring, worker column/model/evidence fixes, and managed `cgm` status probing (#1865)
+- Desktop updater status honesty, async/install concurrency guards, and release verification (#1861)
+- Emission-line `c23-fg20` physics, `coreClient` ion density routing, LUT extrapolation/f32 underflow, and `SpectraPane`/portal parity (#1860)
+- UI theme & CSS cascade fixes (#1870)
+- MCP server protocol negotiation, HTTP resilience, JSON-RPC validation, schema parity, and packaging (#1798)
+- CGSPACK1 offline LOD packfiles, validation parity, and UI decoding (#1797)
+- Data pipeline schema parity, simulation inspect/open fixes, and cache concurrency (#1769)
+- UI shell lazy-import resilience and 3D pause/lifecycle cleanup (#1773)
+- Science core COS LSF observed-frame gating, `z=0` UVB warnings, `phase_space` virial scaling/dwarf quenching, and constant/kinematics parity (#1771)
+- Floating window z-order, Escape precedence, dblclick restore, pop-out lifecycle, and BroadcastChannel sync (#1801)
+- Portal JS consolidation, hosted viewer parity, and `local3d` bridges (#1748)
+- Spectra mobile context bar wrapping & WCAG 2.2 range slider targets (#1742)
+- `/docs` portal mobile layout, off-screen sidebar accessibility, WCAG AA contrast, and target sizes (#1741)
+- Real-data detection fixtures, `strided_by_budget` fallback, and inspect provenance (#1614)
+- VoigtFit toolkit observed fitting, upstream run, saturated errors, atomic data, and export (#1551)
+- CLOUDY grid parity in 2D Maps and 3D View (#1516, #1503)
+- Render audit follow-ups (#1509)
+- Generic yt formats follow-ups (#1505)
+- Notebook console bridge, drawer UX, and macro validation/replay (#1654)
+- Packaging follow-ups (#1552)
+- `cgs` CLI audit follow-ups (#1550)
+- Spectra noise and reported errors (#1639)
+- PIANISTpy toolkit (#1622)
+- Tracked element abundances in sightlines (#1448)
+- 3D integral columns no longer depend on zoom (#1624)
+- Snapshot import warnings reach the app; SWIFT smoothing lengths
+- 3D View layers (#1593)
+- FIRE-2 temperatures and slimmed cutouts
+- Radius crops with no centre
+- SIMBA / full-box HDF5 loads
+- `cgs` CLI output and exit codes
+- Athena++ `.athdf` loads in physical units
+- One H I rule and one ionization model across sightlines, maps and volumes (#1517)
+- UVB photon flux for log U (Bayesian absorber lab)
+- Ionization model names
+- 3D render artifacts (#1436)
+- UI owner rules and WCAG 2.2 AA
+- Guided mode has one explanation surface (#1527)
+- Command palette search and keys (#472)
+- Fe XVII 15.01 atomic data
+- CLOUDY c17.03 / FG11 provenance, model-aware sightline diagnostics, FG11/HM12 separation, and multi-redshift validation (#1802)
+- Slurm fresh `jobs_dir`, `sacct`/`sinfo` parsing, and bounded `.meta.json` I/O (#1979)
+
+### Security
+- `cgs-server` router: auth now also covers unmatched `/api/*`, `/ws*` and `/live*` paths (401, no SPA fallback); `/auth/embed` issues expiring, scoped session cookies that are refused on host, filesystem, cluster, exec and admin routes (and, since #2154, on upstream, upload, `mcmc-sim` and `wave3d` routes); `/portals/*` remote fallback needs auth when `CGS_AUTH_TOKEN` is set; `X-Forwarded-Proto` is honoured only from `CGS_TRUSTED_PROXIES`; non-loopback binds no longer allow localhost CORS origins by default; `serve()` refuses a non-loopback bind without `CGS_AUTH_TOKEN` unless `CGS_ALLOW_UNAUTHENTICATED_REMOTE=1`; request timeout, per-peer rate limit and bounded response buffering (#1770, #2154)
+- `GET /?token=` login sets an `HttpOnly; SameSite=Lax` cookie and redirects without the token in the URL; invalid tokens get 401 (#1993)
+- Path confinement: sensitive `$HOME` directories (`~/.ssh`, `~/.aws`, ...) are rejected by confined-path checks; Slurm submit confines flag values, working directory and symlinks and refuses DAG-node approval when the execution policy is off; local-binary bridges (CLOUDY, SKIRT, RASCAS, THOR, Enzo/Grackle, SWIFT, GALFIT) confine uploads and output reads, bound subprocesses and strip host paths from errors; CIGALE INI input can no longer redirect file paths (#1979, #2154, #2163, #2165)
+- Desktop shell: the CSP no longer trusts scripts from any loopback port, the launch token comes from the OS CSPRNG, external links and pop-outs are limited to an allowlist, capabilities are least-privilege and updater commands are restricted to the main window; cross-frame `postMessage` handlers check origin and source and `ui/index.html` gains a baseline CSP and referrer policy (#1568, #1773, #1861)
+- OpenRouter OAuth binds a random `state` value to the sign-in (#1889)
+- Managed environments: `CGS_ENVS_DIR` stays `0700` by default and world-writable roots are refused; group sharing is opt-in via `CGS_ENVS_SHARED=1`, which also refuses group-writable roots; the `uv` bootstrap is pinned and sha256-checked (#1587, #1633)
+- Packaging and CI: startup warning for off-loopback binds without a token, `0600` HPC session URL files, pinned toolchains and lockfiles, CI actions pinned to commit SHAs, Dependabot, and `cargo-deny`, `npm audit` and `pip-audit` jobs (#1552, #1918)
+- `POST /api/hosted/raycast` only downloads bundles under the project's Hugging Face dataset prefix (#2172)
+- Prevent reachable HTTP/upload panic paths (UTF-8 slice and `f64::clamp` panics) in `cgs-server` FITS/text inspection, Labs Hub upload-inspect and snapshot PV-slice (#2013, #2025)
+
+## [0.8.2] - 2026-12-03
+
+### Fixed
+- **Desktop `/docs` Documentation Portal End-to-End:** Resolved bundled `docs-site` directory lookup across all Tauri v2 `.app`/`.dmg`/Linux/Windows layouts (`resolve_docs_dir` + `.with_docs_dir(...)` on the embedded `cgs-server`), routed `openDocsPortal` and all fallback `/docs/` openers through `toServerAssetUrl` without appending bearer tokens to public `/docs` routes, wired `HaloSight Documentation` in the native macOS/desktop `Help` menu and `TopHeader` `Help` dropdown, allowed embedded sidecar origins in `FloatingWindowManager.buildPopOutUrl`, and wired `Back to HaloSight Workbench` inside floating `/docs` windows to close the floating window cleanly instead of hitting loopback root.
+
+### Added
+- **Live 3D Exposure & UI Brightness Controls:** Added a quick-access Brightness & Exposure popover on the 3D Viewport camera preset rail (`Viewport3D.ts`) and matching sliders in `Settings -> Appearance`, backed by persisted `viewportExposure` and `uiBrightness` preferences in `settingsStore` and expanded `[0.3, 4.0]` GPU post-FX exposure range across all 3D scale portals.
+
+## [0.8.1] - 2026-12-03
+
+### Fixed
+- **macOS Desktop `.dmg` 3D Viewport & WKWebView Auth/CSP (#1382):** Unblocked the embedded 3D WebGL2/WebGPU viewport iframe on macOS Apple Silicon and Intel `.dmg` builds by passing the session auth token cleanly across the WKWebView iframe boundary and updating Tauri's Content Security Policy (`frame-src` / `connect-src`) for local sidecar communication.
+
+### Changed
+- **Core Physics Performance Batches 70–71 (#1378, #1380):** Optimized `halotools_toolkit`, `pyigm_toolkit`, `swift_toolkit`, `mock_sps`, `eazy_sextractor_toolkit`, `chem_evo`, `habitability_ebm`, `gizmo_fire_toolkit`, `arepo_sublink_toolkit`, and `multisim_compare` in `cgs-core` while preserving strict numerical parity.
+
+## [0.8.0] - 2026-12-03
+
+See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full narrative release notes, benchmark summaries, and PR index covering all 114 pull requests merged since `v0.7.0`.
+
+### Added
+- **Calm Graphite Workbench UX & Zero-CDN `/docs` Portal:** Introduced Calm Graphite surfaces, quiet chrome, and surface-integrated default icons (#1117), predictable workspace navigation with an explicit Split View toggle (#1121), modal/floating-window cohesion (#1119), Home/Overview and left-rail declutter (#1139), remaining view polish (#1161), global Guided/Advanced experience mode with a dynamic status bar (#1155), desktop Hands-Free head/hand tracking parity with sensitivity control (#1154), and zero-friction AI auth discovery (#1176). Shipped the full searchable zero-CDN documentation website and in-app `/docs` portal (#1124), expanded with macOS & Offline-Pack guides (#1161), Astro-3DGS / 2D Maps / DS9 / Literature / CLOUDY `c23.01` / IFU documentation (#1202), community tone refresh & 1-command macOS DMG builder (#1143), public `README.md` release polish (#1314), `v0.8.0` version/packaging alignment & release notes (#1273, #1316), and JOSS/Zenodo archival metadata (#1172).
+- **Google-Earth Progressive 3D LOD (`CGSPACK1`) & Offline Data Packs:** Added the `CGSPACK1` offline volume packfile engine in `cgs-core` (#1133), Python `64^3` preview pack builder (#1134), self-hosting simulation pack validator (#1189), server lookup endpoints (`/api/packfile/status`, `/api/packfile/entry`) (#1153), and Offline Data Packs & Local Cache Manager Settings UI (#1136). Added progressive multi-resolution 3D LOD streaming (#1141), non-center-fixed SVO refinement with an IGM-to-galaxy zoom-in LOD planner (#1178), and an adaptive 60/30/24 FPS device-tier governor with WebGPU fallback (#1174).
+- **Training-Free Moment-Conserving Hierarchical Astro-3DGS (`CGSSPLT1` — Strict `3D / 2D Only` Boundary):** Added the pure-Rust Astro-3DGS core engine and 64-byte `CGSSPLT1` binary format (#1191), training-free hierarchical moment-conserving merger (exact 0th mass, 1st center-of-mass, and 2nd anisotropic covariance conservation `< 1e-12` in `f64`) with prefix-streaming API (#1222), WebGPU WGSL compute EWA splatting pipeline with automatic WebGL2 hardware-accelerated instanced fallback (#1223, #1183), Render Engine Mode & Radiative Transfer selector UI (#1205), live viewport stage controller integration with dataset-bound pack selection & live reload (#1251), Python `CGSSPLT1` pack builder & exact analytical 1D sightline extractor (#1201), the reproducible Astro-3DGS vs. Grid/SPH benchmark harness (`scripts/benchmark_astro_3dgs.py`, #1214) with real FIRE-2 / TNG50 / EAGLE `--hdf5` snapshot mode (#1234), `/api/splats/benchmark-summary` live server endpoint (#1266), automated scientific boundary tests (#1283), and the *Astronomy & Computing* `elsarticle` methods manuscript (`paper/ac_astro3dgs/`, #1267) with its reproducible figure & LaTeX table generator (#1274). Astro-3DGS is 100% training-free and strictly scoped to real-time 3D & 2D rendering only; 1D QSO absorption spectroscopy remains 100% on native simulation particles and Voronoi cells.
+- **Crisp `yt`-Grade 2D Maps & SAOImage DS9 Parity:** Added real `256^3` simulation volume cube 2D `ProjectionPlot` & `SlicePlot` rendering (#1187) with Calm Graphite colorbar/scalebar contrast polish (#1236), plus SAOImage DS9 `.reg` region parser/exporter and multi-frame Blink comparator (#1157).
+- **Multi-Instrument Synthetic IFU, CLOUDY `c23.01`, Drishti 2D TF & 46-Toolkit Contracts:** Added the multi-instrument synthetic IFU spectroscopy data-cube engine (`MUSE`, `KCWI`, `JWST/NIRSpec`, `XRISM`) (#1163), CLOUDY `c23.01` / FG20 external HDF5 ionization grid loader and line-specific emissivity (#1175), Drishti-inspired 2D gradient-magnitude transfer function & scientific shading presets (#1181) wired into Render Studio (#1200), 3D TF histogram range drag & 20/45 deg/s orbit speed parity (#1160), X-ray/Cold-ISM scale presets & THOR/SALSA 2025 validation benchmarks (#1179), TNG API key persistence & SALSA catalog hardening (#1159), structured literature table ingestion (#1180), and 46-toolkit upstream scientific provenance & contract verification (#1188).
+- **Public GitHub Actions CI Parity & `v0.8.0` Smoke Suite:** Unlocked full 4/4 green GitHub Actions CI matrix parity (#1294) and added the automated `v0.8.0` end-to-end smoke test suite (#1300).
+
+### Changed
+- **Frontend Bundle & Modular CSS Diet:** Reduced entry JS bundle below 750 kB (#1120) and below 700 kB to `663.8 kB` with zero Vite chunk warnings (#1192). Reduced entry CSS from `> 600 kB` down to **`162.30 kB`** (`24.95 kB` gzip, 0 Vite warnings) via lazy-loaded modular CSS extraction across Parts 4–16 (#1216, #1229, #1238, #1249, #1253, #1269, #1278, #1292, #1302, #1307, #1320, #1326), splitting Studio styles across 85 CSS files.
+- **50+ `cgs-core` Performance Optimization Batches:** Completed 33 additional Core Perf batches since `v0.7.0` — Batches 26–55 & 57–59 (#1115, #1137, #1144, #1198, #1203, #1211, #1218, #1221, #1233, #1226, #1241, #1237, #1239, #1261, #1260, #1254, #1263, #1262, #1282, #1281, #1289, #1291, #1296, #1298, #1310, #1312, #1318, #1322, #1324, #1330, #1334, #1338, #1345) across `cgs-core` physics engines and toolkits while preserving `<= 1e-12` numerical parity.
+
+### Fixed
+- **P0 3D & UI/UX Clearance Fixes:** Set **3D View** as the default workspace mode (#1284), compacted the StatusBar GPU label with hover hardware specifications (#1276), eliminated 3D viewport HUD scalebar and LOD loading indicator overlap with a single unified LOD status pill (#1220), initialized and guarded `uBoxHalf` uniforms across the ICM, IGM, and ISM 3D portals (#1248), cleared IGM sub-halo popover (`.v3d-halo-hud`) and `.v3d-back-cosmic` layout/z-index collisions (#1259), completed **Audit 64A** resolving all 14 cross-portal overlap, z-index, and WCAG AA contrast findings (#1308), and resolved Render Studio defaults, sticky user settings, and continuous orbit behavior (#1138).
+- **Astro-3DGS Hardening (Audit 63A):** Enforced byte-exact cross-language `CGSSPLT1` wire alignment, GPU Beer-Lambert `opacity_kappa` radiative transfer parity, and DoS/NaN/WebGPU leak fixes (#1286).
+- **GPU Leaks, Concurrency, Security & Hygiene Audits:** Fixed 3D viewer GPU leaks, stale `requestAnimationFrame` callbacks, and async/camera races (#1156, Audit 59A); hardened server/UI concurrency, SSE caps/cleanup, `AbortController`, and timer/listener lifecycles (#1151, Audit 58A); completed security, memory & physics hardening (#1206, Audit 60A), UI/UX overlap, WCAG contrast, state consistency & raw `title` cleanup (#1243, Audit 62A), and public-repo path hygiene cleanup (#1332, Audit 65A).
 - **Astrophysics Physics & Numerical Precision Audits:** Resolved physics and conservation-law findings across Toolkits 1–15 (#1116), core science labs (#1130), profiles & ionization (#1142, Audit 56C), and Audit 61A's 9-finding precision pass including `synthetic_ifu` joint absorption quadrature, uncapped narrow-line support partitioning, native throughput calibration, and dilated moment masking (#1240).
 
 ## [0.7.0] - 2026-12-02
@@ -84,7 +252,10 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/tanmay-starslab/halosight/compare/v0.8.2...v0.9.0
+[0.8.2]: https://github.com/tanmay-starslab/halosight/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/tanmay-starslab/halosight/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/tanmay-starslab/halosight/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/tanmay-starslab/halosight/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/tanmay-starslab/halosight/compare/v0.5.0...v0.6.0

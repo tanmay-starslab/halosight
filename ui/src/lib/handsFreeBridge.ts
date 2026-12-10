@@ -2,7 +2,7 @@
 // Bridges the Studio desktop shell (TopHeader / Viewport3D) cleanly to portals/shared/js/headctl.js
 // inside the active 3D viewport iframe via postMessage, while providing:
 //   - Smooth One-Euro + EMA damping utilities with dt clamping (zero orbit/zoom jitter or resume snap).
-//   - Compact Calm Graphite floating control card (top-right, never crowding the bottom bar).
+//   - Compact Calm Graphite floating control card (bottom-center above bottom badges, never overlapping top-right stage controls).
 //   - Properly styled sensitivity slider with live --pc track fill (zero blue-fill bug).
 //   - Graceful webcam/permission fallback messaging with Retry and Dismiss actions.
 //   - Strict UI invariants: data-tooltip only (zero raw title=), zero dot separators, zero emojis.
@@ -237,6 +237,7 @@ export class HandsFreeBridgeController {
   private controlsBodyEl: HTMLElement | null = null;
   private fallbackBoxEl: HTMLElement | null = null;
   private fallbackMsgEl: HTMLElement | null = null;
+  private stopBtnEl: HTMLButtonElement | null = null;
   private chipButtons = new Map<'window' | 'invert' | 'hands' | 'preview', HTMLButtonElement>();
   private listeners = new Set<(state: HandsFreeBridgeState) => void>();
 
@@ -265,6 +266,10 @@ export class HandsFreeBridgeController {
 
   toggle(): void {
     this.state.error = null;
+    if (!this.state.active && !this.state.starting) {
+      this.state.starting = true;
+      this.state.status = 'Starting camera...';
+    }
     this.host.postMessage({ type: 'cgs-toggle-handsfree' });
     this.emit();
   }
@@ -341,7 +346,7 @@ export class HandsFreeBridgeController {
       this.state.error = mapHandsFreeError(msg.error);
       this.state.active = false;
       this.state.starting = false;
-    } else if (this.state.active) {
+    } else if (msg.error === null || this.state.active) {
       this.state.error = null;
     }
     if (typeof msg.sensitivity === 'number' && Number.isFinite(msg.sensitivity)) {
@@ -456,7 +461,16 @@ export class HandsFreeBridgeController {
     recenterBtn?.addEventListener('click', () => this.recenter());
 
     const stopBtn = card.querySelector<HTMLButtonElement>('[data-hf-stop]');
+    this.stopBtnEl = stopBtn;
     stopBtn?.addEventListener('click', () => {
+      if (this.state.active || this.state.starting) this.stop();
+      else this.dismissError();
+    });
+
+    card.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
       if (this.state.active || this.state.starting) this.stop();
       else this.dismissError();
     });
@@ -538,7 +552,17 @@ export class HandsFreeBridgeController {
     }
 
     if (this.fallbackBoxEl && this.fallbackMsgEl) {
-      this.fallbackBoxEl.hidden = !hasError || this.state.active;
+      const hideFallback = !hasError || this.state.active;
+      if (
+        visible &&
+        hideFallback &&
+        typeof document !== 'undefined' &&
+        document.activeElement &&
+        this.fallbackBoxEl.contains(document.activeElement)
+      ) {
+        this.stopBtnEl?.focus();
+      }
+      this.fallbackBoxEl.hidden = hideFallback;
       this.fallbackMsgEl.textContent = this.state.error ?? '';
     }
 
@@ -570,6 +594,7 @@ export class HandsFreeBridgeController {
     this.controlsBodyEl = null;
     this.fallbackBoxEl = null;
     this.fallbackMsgEl = null;
+    this.stopBtnEl = null;
     this.chipButtons.clear();
     this.listeners.clear();
   }

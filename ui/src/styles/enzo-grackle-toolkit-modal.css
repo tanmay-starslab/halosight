@@ -6,7 +6,6 @@
 
 .enzo-backdrop {
   z-index: var(--z-modal);
-  padding: 20px;
 }
 
 .enzo-card {
@@ -61,10 +60,32 @@
   color: #38bdf8;
 }
 
+[data-theme='light'] .enzo-icon {
+  background: rgba(3, 105, 161, 0.12);
+  color: #0369a1;
+}
+
 .enzo-header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.enzo-provenance-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.28);
+  color: #e0f2fe;
+  white-space: nowrap;
+}
+
+[data-theme="light"] .enzo-provenance-badge {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
 }
 
 .enzo-btn {
@@ -128,13 +149,21 @@
   color: var(--text-muted, #a1a8b8);
 }
 
-.enzo-field select {
+.enzo-field select,
+.enzo-field input[type="text"],
+.enzo-field input[type="number"] {
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.18));
   background: var(--bg-input, rgba(255, 255, 255, 0.05));
   color: inherit;
   font-size: 12.5px;
+}
+
+.enzo-field-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .enzo-toggle-row {

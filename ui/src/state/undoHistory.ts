@@ -53,7 +53,7 @@ export function isEditableShortcutTarget(target: EventTarget | null): boolean {
 }
 
 /**
- * Bounded Undo / Redo history ring buffer (`maxDepth = 50`) for Cosmic Gas Studio workstation state.
+ * Bounded Undo / Redo history ring buffer (`maxDepth = 50`) for HaloSight workstation state.
  * Tracks object selection, sightline switches, cosmic scale switches, right-pane tab changes,
  * and split-pane layout changes with consecutive deduplication and re-entrant suppression.
  */

@@ -9,7 +9,7 @@
 
 #shortcuts-modal .shortcuts-card {
   width: min(700px, calc(100vw - 32px));
-  max-height: calc(100vh - 40px);
+  max-height: calc(var(--vh, 100vh) - 40px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -110,7 +110,7 @@
 @media (max-width: 1180px) {
   #shortcuts-modal .shortcuts-card {
     width: min(660px, calc(100vw - 24px));
-    max-height: calc(100vh - 28px);
+    max-height: calc(var(--vh, 100vh) - 28px);
   }
 
   #shortcuts-modal .shortcuts-body {

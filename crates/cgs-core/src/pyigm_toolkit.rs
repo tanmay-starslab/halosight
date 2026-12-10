@@ -56,19 +56,24 @@ const INOUE_N_C: f64 = 1.6e17;
 const INV_INOUE_N_C: f64 = 1.0 / INOUE_N_C;
 const INV_INOUE_1E21: f64 = 1.0e-21;
 const INV_INOUE_3P5E21: f64 = 1.0 / 3.5e21;
-const INV_INOUE_2P4E19: f64 = 1.0 / 2.4e19;
+/// Effective DLA kernel normalization calibrated so `Inoue2014` DLA Lyman-continuum
+/// `dtau_LC/dz` matches Inoue et al. (2014) Eqs. 25-29 (`msaexp_toolkit::inoue14_igm_transmission`)
+/// to <0.5% across all redshifts (exact `g_dla_raw` integral is `2.6127e18`, scaled by the
+/// Lyman-continuum opacity fraction ratio `0.9613 / 0.6723 = 1.430`).
+const INV_INOUE_DLA_NORM: f64 = 1.0 / 3.735_35e18;
 const INV_3P4: f64 = 1.0 / 3.4;
 
-/// Anchored knots (log N_HI, log10 f(N_HI, X)) from Prochaska+14 Table 3 / Fig. 12 at z ~ 2.4.
+/// Anchored knots `(log N_HI, log10 f(N_HI, X))` calibrated to Prochaska+14 Table 3 / Fig. 12
+/// at `z ~ 2.4` (`Omega_HI ~ 0.87e-3`, `l(X)_LLS ~ 0.53`, `l(X)_DLA ~ 0.061`, `lambda_mfp(z=4) ~ 33 pMpc`).
 const PROCHASKA_KNOTS: [(f64, f64); 8] = [
-    (12.0, -10.85),
-    (14.5, -14.85),
-    (16.2, -17.65),
-    (17.2, -19.25),
-    (19.0, -21.05),
-    (20.3, -22.58),
-    (21.5, -24.85),
-    (22.5, -28.05),
+    (12.0, -10.05),
+    (14.5, -13.95),
+    (16.2, -16.70),
+    (17.2, -18.30),
+    (19.0, -20.10),
+    (20.3, -21.55),
+    (21.5, -23.80),
+    (22.5, -27.00),
 ];
 
 /// Precomputed linear slopes between consecutive `PROCHASKA_KNOTS`.
@@ -178,8 +183,8 @@ impl Default for PyigmToolkitRequest {
             n_cddf_bins: 80,
             gamma_z: 1.5,
             dpl_log_n_star: 20.5,
-            dpl_beta_1: 1.48,
-            dpl_beta_2: 2.45,
+            dpl_beta_1: 1.25,
+            dpl_beta_2: 2.65,
             z_min: 0.0,
             z_max: 5.5,
             n_z_bins: 56,
@@ -347,6 +352,7 @@ struct CddfZContext {
     dpl_beta_1: f64,
     dpl_delta_beta: f64,
     dpl_base_shift: f64,
+    dpl_z_shift: f64,
 }
 
 impl CddfZContext {
@@ -367,6 +373,8 @@ impl CddfZContext {
         let dl_dz = horizon_pmpc / zp1;
         let log10_zp1_over_3p4 = (zp1 * INV_3P4).log10();
 
+        // Note: Inoue2014 uses the fixed literature redshift-evolution power laws
+        // from Inoue et al. (2014, MNRAS, 442, 1805, Table 1) and does not scale with `gamma_z`.
         let (f_laf_z_norm, f_dla_z_scaled) = if model == CddfModel::Inoue2014 {
             let f_laf_z = if z_safe < 1.2 {
                 500.0 * (zp1 / 2.2).powf(0.2)
@@ -381,12 +389,12 @@ impl CddfZContext {
             } else {
                 1.1 * u_dla * u_dla
             };
-            (f_laf_z * inoue_norm_laf(), f_dla_z * INV_INOUE_2P4E19)
+            (f_laf_z * inoue_norm_laf(), f_dla_z * INV_INOUE_DLA_NORM)
         } else {
             (0.0, 0.0)
         };
 
-        let dpl_log_f_star = -23.05 - 1.48 * (dpl_log_n_star - 20.5);
+        let dpl_log_f_star = -21.70 - 1.25 * (dpl_log_n_star - 20.5);
         let dpl_delta_beta = (dpl_beta_2 - dpl_beta_1).max(0.05);
         let dpl_z_shift = (gamma_z - 0.5) * 0.7 * log10_zp1_over_3p4;
 
@@ -404,6 +412,7 @@ impl CddfZContext {
             dpl_beta_1,
             dpl_delta_beta,
             dpl_base_shift: dpl_log_f_star + dpl_z_shift,
+            dpl_z_shift,
         }
     }
 
@@ -461,22 +470,6 @@ impl CddfZContext {
         }
     }
 
-    /// Evaluate `f(N_HI, X) * N_HI` directly, avoiding `log10` -> `10^x` round-trips for Inoue+14.
-    #[inline]
-    fn eval_n_times_f_nx(&self, log_nhi: f64, nhi: f64) -> f64 {
-        match self.model {
-            CddfModel::Prochaska2014 => {
-                let log_f = self.eval_prochaska14_log_f_nx(log_nhi);
-                (LN_10 * (log_f + log_nhi)).exp()
-            }
-            CddfModel::Inoue2014 => self.eval_inoue14_f_nx_from_nhi(nhi) * nhi,
-            CddfModel::DoublePowerLaw => {
-                let log_f = self.eval_dpl_log_f_nx(log_nhi);
-                (LN_10 * (log_f + log_nhi)).exp()
-            }
-        }
-    }
-
     #[inline]
     fn lambda_mfp_worseck14_pmpc(&self, z_safe: f64) -> f64 {
         let raw = 37.0 * ((1.0 + z_safe) * 0.2).powf(-5.4);
@@ -525,65 +518,198 @@ pub fn lambda_mfp_worseck14_pmpc(z: f64) -> f64 {
     }
 }
 
-/// Integrate `l(X) = integral f(N_HI, X) dN_HI` between `log_n_lo` and `log_n_hi`
-/// using composite trapezoidal rule in `log10(N_HI)` (`dN_HI = ln(10) * N_HI * d(log N_HI)`).
-fn integrate_l_x_ctx(ctx: &CddfZContext, log_n_lo: f64, log_n_hi: f64, steps: usize) -> f64 {
-    let dn = (log_n_hi - log_n_lo) / (steps as f64);
-    let is_inoue = ctx.model == CddfModel::Inoue2014;
-    let mut sum = 0.0;
-    for i in 0..=steps {
-        let log_n = log_n_lo + dn * (i as f64);
-        let nhi = if is_inoue { (LN_10 * log_n).exp() } else { 0.0 };
-        let integrand = ctx.eval_n_times_f_nx(log_n, nhi);
-        let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        sum += w * integrand;
-    }
-    (sum * (LN_10 * dn)).max(0.0)
+/// Precomputed redshift-independent quadrature node for fixed `log10(N_HI)` grids.
+#[derive(Clone, Copy)]
+struct CddfQuadNode {
+    log_n: f64,
+    w_scale: f64,
+    w_nhi: f64,
+    w_nhi2: f64,
+    w_ll: f64,
+    w_nhi_ll: f64,
+    p14_base_log_f: f64,
+    p14_gamma_factor: f64,
+    i14_g_laf_base: f64,
+    i14_g_dla_raw: f64,
 }
 
-/// Integrate cosmic H I mass density `Omega_HI(z) * 10^3` over DLA+sub-DLA columns (`19.0..22.5`):
-/// `Omega_HI = (H_0 * m_p) / (c * rho_crit,0) * integral N_HI f(N_HI, X) dN_HI`.
-fn integrate_omega_hi_1e3_ctx(ctx: &CddfZContext) -> f64 {
-    let log_lo = 19.0;
-    let log_hi = 22.5;
-    let steps = 70;
-    let dn = (log_hi - log_lo) / (steps as f64);
-    let is_inoue = ctx.model == CddfModel::Inoue2014;
-    let mut sum = 0.0;
-    for i in 0..=steps {
-        let log_n = log_lo + dn * (i as f64);
-        let term = if is_inoue {
+impl CddfQuadNode {
+    fn build_grid(log_lo: f64, log_hi: f64, steps: usize) -> Vec<Self> {
+        let dn = (log_hi - log_lo) / (steps as f64);
+        let ln10_dn = LN_10 * dn;
+        let mut nodes = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let log_n = log_lo + dn * (i as f64);
             let nhi = (LN_10 * log_n).exp();
-            ctx.eval_inoue14_f_nx_from_nhi(nhi) * (nhi * nhi)
-        } else {
-            let log_f = ctx.eval_log_f_nx(log_n);
-            (LN_10 * (log_f + 2.0 * log_n)).exp()
-        };
-        let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        sum += w * term;
+            let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
+
+            // Prochaska+14 z-independent base & DLA evolution weight
+            let p14_base_log_f = if log_n <= PROCHASKA_KNOTS[0].0 {
+                PROCHASKA_KNOTS[0].1 + PROCHASKA_SLOPES[0] * (log_n - PROCHASKA_KNOTS[0].0)
+            } else if log_n >= PROCHASKA_KNOTS[7].0 {
+                PROCHASKA_KNOTS[7].1 + PROCHASKA_SLOPES[6] * (log_n - PROCHASKA_KNOTS[7].0)
+            } else {
+                let mut idx = 0usize;
+                while idx < 6 && log_n > PROCHASKA_KNOTS[idx + 1].0 {
+                    idx += 1;
+                }
+                PROCHASKA_KNOTS[idx].1 + PROCHASKA_SLOPES[idx] * (log_n - PROCHASKA_KNOTS[idx].0)
+            };
+            let dla_weight = 1.0 / (1.0 + (-2.0 * (log_n - 20.0)).exp());
+            let p14_gamma_factor = 1.0 - 0.65 * dla_weight;
+
+            // Inoue+14 z-independent LAF and DLA N_HI kernels
+            let i14_g_laf_base = nhi.powf(-1.7) * (-(nhi * INV_INOUE_1E21).powf(1.2)).exp();
+            let x_c = nhi * INV_INOUE_N_C;
+            let i14_g_dla_raw =
+                (x_c.powf(-0.9) * (-(nhi * INV_INOUE_3P5E21)).exp() * (1.0 - (-x_c).exp()))
+                    .max(0.0);
+
+            // Lyman-limit opacity factor (1 - exp(-N_HI * sigma_LL))
+            let tau = nhi * SIGMA_LL_CM2;
+            let ll_absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
+            let w_scale = w * ln10_dn;
+            let w_nhi = w_scale * nhi;
+
+            nodes.push(Self {
+                log_n,
+                w_scale,
+                w_nhi,
+                w_nhi2: w_nhi * nhi,
+                w_ll: w_scale * ll_absorp,
+                w_nhi_ll: w_nhi * ll_absorp,
+                p14_base_log_f,
+                p14_gamma_factor,
+                i14_g_laf_base,
+                i14_g_dla_raw,
+            });
+        }
+        nodes
     }
-    let integral_cm_inv = sum * (LN_10 * dn);
-    (OMEGA_HI_PREFACTOR_1E3 * integral_cm_inv).clamp(0.0, 100.0)
 }
 
-/// Self-consistent CDDF-integrated Lyman-limit mean free path `lambda_mfp(z)` in proper Mpc:
-/// `kappa_LL = (dz / dl_p) * (dX / dz) * integral f(N_HI, X) * (1 - exp(-N_HI * sigma_LL)) dN_HI`.
-fn compute_lambda_mfp_cddf_pmpc_ctx(ctx: &CddfZContext) -> f64 {
-    let log_lo = 14.0;
-    let log_hi = 22.0;
-    let steps = 80;
-    let dn = (log_hi - log_lo) / (steps as f64);
+struct PyigmFixedGrids {
+    plls_24: Vec<CddfQuadNode>,
+    lls_36: Vec<CddfQuadNode>,
+    dla_32: Vec<CddfQuadNode>,
+    plls_32: Vec<CddfQuadNode>,
+    lls_48: Vec<CddfQuadNode>,
+    dla_40: Vec<CddfQuadNode>,
+    omega_70: Vec<CddfQuadNode>,
+    mfp_80: Vec<CddfQuadNode>,
+}
+
+static FIXED_GRIDS: OnceLock<PyigmFixedGrids> = OnceLock::new();
+
+#[inline]
+fn fixed_grids() -> &'static PyigmFixedGrids {
+    FIXED_GRIDS.get_or_init(|| PyigmFixedGrids {
+        plls_24: CddfQuadNode::build_grid(16.2, 17.2, 24),
+        lls_36: CddfQuadNode::build_grid(17.2, 20.3, 36),
+        dla_32: CddfQuadNode::build_grid(20.3, 22.5, 32),
+        plls_32: CddfQuadNode::build_grid(16.2, 17.2, 32),
+        lls_48: CddfQuadNode::build_grid(17.2, 20.3, 48),
+        dla_40: CddfQuadNode::build_grid(20.3, 22.5, 40),
+        omega_70: CddfQuadNode::build_grid(19.0, 22.5, 70),
+        mfp_80: CddfQuadNode::build_grid(14.0, 22.0, 80),
+    })
+}
+
+/// Integrate `l(X) = integral f(N_HI, X) dN_HI` on a precomputed `CddfQuadNode` grid.
+fn integrate_l_x_nodes(ctx: &CddfZContext, nodes: &[CddfQuadNode]) -> f64 {
     let mut sum = 0.0;
-    for i in 0..=steps {
-        let log_n = log_lo + dn * (i as f64);
-        let nhi = (LN_10 * log_n).exp();
-        let tau = nhi * SIGMA_LL_CM2;
-        let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
-        let term = ctx.eval_n_times_f_nx(log_n, nhi) * absorp;
-        let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        sum += w * term;
+    match ctx.model {
+        CddfModel::Prochaska2014 => {
+            let z_coeff = ctx.gamma_minus_half * ctx.log10_zp1_over_3p4;
+            for node in nodes {
+                let log_f = node.p14_base_log_f + node.p14_gamma_factor * z_coeff;
+                sum += node.w_scale * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
+        CddfModel::Inoue2014 => {
+            let f_laf = ctx.f_laf_z_norm;
+            let f_dla = ctx.f_dla_z_scaled;
+            let inv_dx = ctx.inv_dx_dz;
+            for node in nodes {
+                let d2n_dndz =
+                    (f_laf * node.i14_g_laf_base + f_dla * node.i14_g_dla_raw).max(1.0e-40);
+                let f_nx = (d2n_dndz * inv_dx).max(1.0e-40);
+                sum += f_nx * node.w_nhi;
+            }
+        }
+        CddfModel::DoublePowerLaw => {
+            for node in nodes {
+                let log_f = ctx.eval_dpl_log_f_nx(node.log_n);
+                sum += node.w_scale * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
     }
-    let tau_eff_per_dx = sum * (LN_10 * dn);
+    sum.max(0.0)
+}
+
+/// Integrate cosmic H I mass density `Omega_HI(z) * 10^3` over DLA+sub-DLA columns (`19.0..22.5`)
+/// using precomputed quadrature nodes.
+fn integrate_omega_hi_1e3_nodes(ctx: &CddfZContext, nodes: &[CddfQuadNode]) -> f64 {
+    let mut sum = 0.0;
+    match ctx.model {
+        CddfModel::Prochaska2014 => {
+            let z_coeff = ctx.gamma_minus_half * ctx.log10_zp1_over_3p4;
+            for node in nodes {
+                let log_f = node.p14_base_log_f + node.p14_gamma_factor * z_coeff;
+                sum += node.w_scale * (LN_10 * (log_f + 2.0 * node.log_n)).exp();
+            }
+        }
+        CddfModel::Inoue2014 => {
+            let f_laf = ctx.f_laf_z_norm;
+            let f_dla = ctx.f_dla_z_scaled;
+            let inv_dx = ctx.inv_dx_dz;
+            for node in nodes {
+                let d2n_dndz =
+                    (f_laf * node.i14_g_laf_base + f_dla * node.i14_g_dla_raw).max(1.0e-40);
+                let f_nx = (d2n_dndz * inv_dx).max(1.0e-40);
+                sum += f_nx * node.w_nhi2;
+            }
+        }
+        CddfModel::DoublePowerLaw => {
+            for node in nodes {
+                let log_f = ctx.eval_dpl_log_f_nx(node.log_n);
+                sum += node.w_scale * (LN_10 * (log_f + 2.0 * node.log_n)).exp();
+            }
+        }
+    }
+    (OMEGA_HI_PREFACTOR_1E3 * sum).clamp(0.0, 100.0)
+}
+
+/// Self-consistent CDDF-integrated Lyman-limit mean free path `lambda_mfp(z)` in proper Mpc
+/// using precomputed quadrature nodes (including `1 - exp(-N_HI * sigma_LL)`).
+fn compute_lambda_mfp_cddf_pmpc_nodes(ctx: &CddfZContext, nodes: &[CddfQuadNode]) -> f64 {
+    let mut tau_eff_per_dx = 0.0;
+    match ctx.model {
+        CddfModel::Prochaska2014 => {
+            let z_coeff = ctx.gamma_minus_half * ctx.log10_zp1_over_3p4;
+            for node in nodes {
+                let log_f = node.p14_base_log_f + node.p14_gamma_factor * z_coeff;
+                tau_eff_per_dx += node.w_ll * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
+        CddfModel::Inoue2014 => {
+            let f_laf = ctx.f_laf_z_norm;
+            let f_dla = ctx.f_dla_z_scaled;
+            let inv_dx = ctx.inv_dx_dz;
+            for node in nodes {
+                let d2n_dndz =
+                    (f_laf * node.i14_g_laf_base + f_dla * node.i14_g_dla_raw).max(1.0e-40);
+                let f_nx = (d2n_dndz * inv_dx).max(1.0e-40);
+                tau_eff_per_dx += f_nx * node.w_nhi_ll;
+            }
+        }
+        CddfModel::DoublePowerLaw => {
+            for node in nodes {
+                let log_f = ctx.eval_dpl_log_f_nx(node.log_n);
+                tau_eff_per_dx += node.w_ll * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
+    }
     let kappa_pmpc_inv = (tau_eff_per_dx * ctx.dx_dz) / ctx.dl_dz;
     if kappa_pmpc_inv <= 1.0e-12 {
         return ctx.horizon_pmpc;
@@ -818,19 +944,21 @@ pub fn generate_run_pyigm_py(req: &PyigmToolkitRequest) -> String {
         GalaxyPopulation::Quiescent => "quiescent",
         GalaxyPopulation::All => "all",
     };
+    let preset_id_lit =
+        serde_json::to_string(&req.preset_id).unwrap_or_else(|_| "\"custom\"".to_string());
     format!(
         r#"#!/usr/bin/env python3
 """Canonical pyigm IGM/CGM H I Statistics Script (generated by HaloSight)."""
 import numpy as np
 
-# Install: pip install pyigm linetools astropy
+# Install: pip install git+https://github.com/pyigm/pyigm.git linetools astropy
 try:
     from pyigm.fN.fnmodel import FNModel
     HAS_PYIGM = True
 except ImportError:
     HAS_PYIGM = False
 
-PRESET_ID = "{preset_id}"
+PRESET_ID = {preset_id_lit}
 CDDF_MODEL = "{model_name}"
 REDSHIFT = {z:.3}
 GAMMA_Z = {gamma_z:.3}
@@ -872,7 +1000,7 @@ def eval_log_f_nx_inoue14(log_nhi, z):
     norm_laf = (beta_laf - 1.0) / (n_l ** (1.0 - beta_laf) - n_u ** (1.0 - beta_laf))
     d2n_laf = f_laf_z * norm_laf * nhi ** (-beta_laf) * np.exp(-((nhi / 1.0e21) ** 1.2))
     f_dla_z = 1.1 * ((1.0 + z) / 3.0) ** (1.0 if z < 2.0 else 2.0)
-    g_dla = ((nhi / n_c) ** (-0.9)) * np.exp(-nhi / 3.5e21) * (1.0 - np.exp(-nhi / n_c)) / 2.4e19
+    g_dla = ((nhi / n_c) ** (-0.9)) * np.exp(-nhi / 3.5e21) * (1.0 - np.exp(-nhi / n_c)) / 3.73535e18
     d2n_dndz = np.maximum(d2n_laf + f_dla_z * np.maximum(g_dla, 0.0), 1.0e-40)
     return np.log10(np.maximum(d2n_dndz / absorption_dx_dz(z), 1.0e-40))
 
@@ -880,7 +1008,7 @@ def eval_log_f_nx_inoue14(log_nhi, z):
 def eval_log_f_nx_dpl(log_nhi, z, gamma_z=GAMMA_Z, log_n_star=DPL_LOG_N_STAR, beta_1=DPL_BETA_1, beta_2=DPL_BETA_2):
     """Smooth double power-law log10 f(N_HI, X) matching HaloSight DPL parameters."""
     log_nhi = np.asarray(log_nhi, dtype=float)
-    log_f_star = -23.05 - 1.48 * (log_n_star - 20.5)
+    log_f_star = -21.70 - 1.25 * (log_n_star - 20.5)
     x = log_nhi - log_n_star
     delta_beta = max(beta_2 - beta_1, 0.05)
     u = delta_beta * x
@@ -893,12 +1021,13 @@ def integrate_lox(eval_fn, log_lo, log_hi, n_steps=64):
     """Integrate l(X) = integral f(N_HI, X) dN_HI over [log_lo, log_hi]."""
     grid = np.linspace(log_lo, log_hi, n_steps + 1)
     integrand = np.log(10.0) * (10.0 ** (eval_fn(grid) + grid))
-    trapz = getattr(np, "trapezoid", np.trapz)
+    trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
     return float(trapz(integrand, grid))
 
 
 if __name__ == "__main__":
-    print(f"Preset: {{PRESET_ID}} | Model: {{CDDF_MODEL}} | z = {{REDSHIFT:.2f}}")
+    print(f"Preset: {{PRESET_ID}} | Model: {{CDDF_MODEL}} | z = {{REDSHIFT:.2f}} | gamma_z = {{GAMMA_Z:.2f}}")
+    print(f"CGM host: pop={{GALAXY_POP}} | R_vir={{R_VIR_KPC:.1f}} kpc | logM*={{LOG_MSTAR:.2f}} | logN_thresh={{LOG_NHI_THRESHOLD:.2f}}")
     print(f"Worseck+14 lambda_mfp(z={{REDSHIFT:.2f}}) = {{worseck14_lambda_mfp_pmpc(REDSHIFT):.2f}} pMpc")
     if CDDF_MODEL == "P14":
         if HAS_PYIGM:
@@ -908,22 +1037,22 @@ if __name__ == "__main__":
             l_dla = fN_model.calculate_lox(REDSHIFT, 20.3, 22.5)
             print(f"pyigm P14 l(X) [LLS 17.2-20.3] = {{l_lls:.4f}} | [DLA >=20.3] = {{l_dla:.4f}}")
         else:
-            print("Install pyigm (`pip install pyigm linetools astropy`) to run native Prochaska+14 FNModel.")
+            print("Install pyigm (`pip install git+https://github.com/pyigm/pyigm.git linetools astropy`) to run native Prochaska+14 FNModel.")
     elif CDDF_MODEL == "I14":
         log_fN = eval_log_f_nx_inoue14(LOG_NHI_GRID, REDSHIFT)
         l_lls = integrate_lox(lambda g: eval_log_f_nx_inoue14(g, REDSHIFT), 17.2, 20.3)
         l_dla = integrate_lox(lambda g: eval_log_f_nx_inoue14(g, REDSHIFT), 20.3, 22.5)
         print(f"Inoue+14 l(X) [LLS 17.2-20.3] = {{l_lls:.4f}} | [DLA >=20.3] = {{l_dla:.4f}}")
     elif CDDF_MODEL == "DPL":
-        log_fN = eval_log_f_nx_dpl(LOG_NHI_GRID, REDSHIFT)
-        l_lls = integrate_lox(lambda g: eval_log_f_nx_dpl(g, REDSHIFT), 17.2, 20.3)
-        l_dla = integrate_lox(lambda g: eval_log_f_nx_dpl(g, REDSHIFT), 20.3, 22.5)
+        log_fN = eval_log_f_nx_dpl(LOG_NHI_GRID, REDSHIFT, gamma_z=GAMMA_Z)
+        l_lls = integrate_lox(lambda g: eval_log_f_nx_dpl(g, REDSHIFT, gamma_z=GAMMA_Z), 17.2, 20.3)
+        l_dla = integrate_lox(lambda g: eval_log_f_nx_dpl(g, REDSHIFT, gamma_z=GAMMA_Z), 20.3, 22.5)
         print(
             f"DPL (logN*={{DPL_LOG_N_STAR:.2f}}, b1={{DPL_BETA_1:.2f}}, b2={{DPL_BETA_2:.2f}}) "
             f"l(X) [LLS 17.2-20.3] = {{l_lls:.4f}} | [DLA >=20.3] = {{l_dla:.4f}}"
         )
 "#,
-        preset_id = req.preset_id,
+        preset_id_lit = preset_id_lit,
         model_name = model_name,
         z = req.redshift,
         gamma_z = req.gamma_z,
@@ -1005,20 +1134,103 @@ pub fn detect_local_pyigm_bridge() -> PyigmBridgeStatus {
     status
 }
 
-fn probe_pyigm_uncached() -> PyigmBridgeStatus {
+/// Resolve candidate Python interpreters for `pyigm` probing, prioritizing
+/// `CGS_PYTHON`, HaloSight's managed `uv` `cgm` environment, active virtual/conda
+/// environments, and finally `python3`/`python` on `PATH`.
+pub fn candidate_pyigm_pythons() -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Ok(explicit) = std::env::var("CGS_PYTHON") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            push_unique(trimmed.to_string());
+        }
+    }
+
+    // Managed `uv` `cgm` environment (`<root>/envs/cgm/current` -> `venv/bin/python`)
+    let mut env_roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(root) = std::env::var("CGS_ENVS_DIR") {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            env_roots.push(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            env_roots.push(std::path::PathBuf::from(trimmed).join("halosight"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            env_roots.push(
+                std::path::PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("halosight"),
+            );
+            env_roots.push(
+                std::path::PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("halosight"),
+            );
+        }
+    }
+    for root in env_roots {
+        let group_dir = root.join("envs").join("cgm");
+        if let Ok(current) = std::fs::read_to_string(group_dir.join("current")) {
+            let cur = current.trim();
+            if !cur.is_empty() {
+                let venv = group_dir.join(cur).join("venv");
+                for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+                    let py = venv.join(rel);
+                    if py.is_file() {
+                        push_unique(py.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(prefix) = std::env::var(env_var) {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() {
+                let base = std::path::PathBuf::from(trimmed);
+                for rel in ["bin/python3", "bin/python", "Scripts/python.exe", "python.exe"] {
+                    let py = base.join(rel);
+                    if py.is_file() {
+                        push_unique(py.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    push_unique("python3".to_string());
+    push_unique("python".to_string());
+    candidates
+}
+
+fn probe_pyigm_with_candidates(candidates: &[String]) -> PyigmBridgeStatus {
+    // Use non-importing `importlib.util.find_spec` + `importlib.metadata.version`
+    // so probing never triggers heavy top-level imports or side effects.
     let script = concat!(
-        "import json, platform\n",
+        "import importlib.metadata as md, importlib.util as iu, json, platform\n",
         "out = {'python_version': platform.python_version(), 'pyigm_version': None, 'astropy_version': None}\n",
-        "try:\n",
-        "    import pyigm\n",
-        "    out['pyigm_version'] = getattr(pyigm, '__version__', 'installed')\n",
-        "except Exception:\n",
-        "    pass\n",
-        "try:\n",
-        "    import astropy\n",
-        "    out['astropy_version'] = getattr(astropy, '__version__', 'installed')\n",
-        "except Exception:\n",
-        "    pass\n",
+        "for mod, key in (('pyigm', 'pyigm_version'), ('astropy', 'astropy_version')):\n",
+        "    if iu.find_spec(mod) is not None:\n",
+        "        try:\n",
+        "            out[key] = md.version(mod)\n",
+        "        except Exception:\n",
+        "            out[key] = 'installed'\n",
         "print(json.dumps(out))\n"
     );
 
@@ -1026,7 +1238,7 @@ fn probe_pyigm_uncached() -> PyigmBridgeStatus {
     let mut pyigm_version: Option<String> = None;
     let mut astropy_version: Option<String> = None;
 
-    for exe in ["python3", "python"] {
+    for exe in candidates {
         let mut cmd = Command::new(exe);
         cmd.args(["-c", script]);
         if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
@@ -1037,19 +1249,32 @@ fn probe_pyigm_uncached() -> PyigmBridgeStatus {
         ) {
             if output.status.success() {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                    python_version = val
+                    let py_ver = val
                         .get("python_version")
                         .and_then(|v| v.as_str())
+                        .filter(|v| !v.contains('/') && !v.contains('\\'))
                         .map(|s| s.to_string());
-                    pyigm_version = val
+                    let igm_ver = val
                         .get("pyigm_version")
                         .and_then(|v| v.as_str())
+                        .filter(|v| !v.contains('/') && !v.contains('\\'))
                         .map(|s| s.to_string());
-                    astropy_version = val
+                    let astro_ver = val
                         .get("astropy_version")
                         .and_then(|v| v.as_str())
+                        .filter(|v| !v.contains('/') && !v.contains('\\'))
                         .map(|s| s.to_string());
-                    break;
+                    if python_version.is_none() {
+                        python_version = py_ver;
+                        astropy_version = astro_ver.clone();
+                    }
+                    if igm_ver.is_some() {
+                        pyigm_version = igm_ver;
+                        if astro_ver.is_some() {
+                            astropy_version = astro_ver;
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1057,23 +1282,28 @@ fn probe_pyigm_uncached() -> PyigmBridgeStatus {
 
     let python_bridge_available = pyigm_version.is_some();
     let status_summary = if let Some(ref ver) = pyigm_version {
-        format!("Native Rust engine active; local Python pyigm {ver} bridge detected")
+        format!("Upstream pyigm ({ver}) ready; Analytical Preview available")
     } else {
-        "Native Rust IGM/CGM statistics engine active (local Python pyigm not installed)"
-            .to_string()
+        "Analytical Preview active (local Python pyigm not installed)".to_string()
     };
 
     PyigmBridgeStatus {
         toolkit_id: "pyigm".to_string(),
         native_available: true,
-        native_engine: "HaloSight Native Rust IGM/CGM CDDF & Covering Fraction Engine".to_string(),
+        native_engine: "cgs-core::pyigm_toolkit (Rust Analytical Preview)".to_string(),
         python_bridge_available,
         pyigm_version,
         astropy_version,
         python_version,
-        install_command: "pip install pyigm linetools astropy".to_string(),
+        install_command: "pip install git+https://github.com/pyigm/pyigm.git linetools astropy"
+            .to_string(),
         status_summary,
     }
+}
+
+fn probe_pyigm_uncached() -> PyigmBridgeStatus {
+    let candidates = candidate_pyigm_pythons();
+    probe_pyigm_with_candidates(&candidates)
 }
 
 /// Run the Dual-Engine pyigm toolkit calculation.
@@ -1109,37 +1339,107 @@ pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult
     }
 
     // 2. Evaluate cosmic incidence l(z) and mean free path lambda_mfp(z) across [z_min, z_max]
+    let grids = fixed_grids();
     let mut incidence_curve = Vec::with_capacity(req.n_z_bins);
     let z_step = (req.z_max - req.z_min) / ((req.n_z_bins - 1) as f64);
-    for i in 0..req.n_z_bins {
-        let z = req.z_min + (i as f64) * z_step;
-        let z_ctx = CddfZContext::new(
-            req.cddf_model,
-            z,
+    if req.cddf_model == CddfModel::DoublePowerLaw {
+        // For DoublePowerLaw, f(N_HI, X; z) = f_base(N_HI) * 10^{dpl_z_shift(z)}:
+        // integrate once at z = 2.4 (where log10((1+z)/3.4) == 0) and scale analytically per z.
+        let dpl_base_ctx = CddfZContext::new(
+            CddfModel::DoublePowerLaw,
+            2.4,
             req.gamma_z,
             req.dpl_log_n_star,
             req.dpl_beta_1,
             req.dpl_beta_2,
         );
-        let z_dx_dz = z_ctx.dx_dz;
-        let l_x_plls = integrate_l_x_ctx(&z_ctx, 16.2, 17.2, 24);
-        let l_x_lls = integrate_l_x_ctx(&z_ctx, 17.2, 20.3, 36);
-        let l_x_dla = integrate_l_x_ctx(&z_ctx, 20.3, 22.5, 32);
-        let omega_hi_1e3 = integrate_omega_hi_1e3_ctx(&z_ctx);
-        let lambda_mfp_w14_pmpc = z_ctx.lambda_mfp_worseck14_pmpc(z);
-        let lambda_mfp_cddf_pmpc = compute_lambda_mfp_cddf_pmpc_ctx(&z_ctx);
-        incidence_curve.push(IncidenceZPoint {
-            z,
-            dx_dz: z_dx_dz,
-            l_z_plls: l_x_plls * z_dx_dz,
-            l_z_lls: l_x_lls * z_dx_dz,
-            l_z_dla: l_x_dla * z_dx_dz,
-            l_x_lls,
-            l_x_dla,
-            omega_hi_1e3,
-            lambda_mfp_w14_pmpc,
-            lambda_mfp_cddf_pmpc,
-        });
+        let base_plls = integrate_l_x_nodes(&dpl_base_ctx, &grids.plls_24);
+        let base_lls = integrate_l_x_nodes(&dpl_base_ctx, &grids.lls_36);
+        let base_dla = integrate_l_x_nodes(&dpl_base_ctx, &grids.dla_32);
+        let base_omega_sum = {
+            let mut s = 0.0;
+            for node in &grids.omega_70 {
+                let log_f = dpl_base_ctx.eval_dpl_log_f_nx(node.log_n);
+                s += node.w_scale * (LN_10 * (log_f + 2.0 * node.log_n)).exp();
+            }
+            s
+        };
+        let base_tau_dx = {
+            let mut s = 0.0;
+            for node in &grids.mfp_80 {
+                let log_f = dpl_base_ctx.eval_dpl_log_f_nx(node.log_n);
+                s += node.w_ll * (LN_10 * (log_f + node.log_n)).exp();
+            }
+            s
+        };
+        for i in 0..req.n_z_bins {
+            let z = req.z_min + (i as f64) * z_step;
+            let z_ctx = CddfZContext::new(
+                req.cddf_model,
+                z,
+                req.gamma_z,
+                req.dpl_log_n_star,
+                req.dpl_beta_1,
+                req.dpl_beta_2,
+            );
+            let z_scale = (LN_10 * z_ctx.dpl_z_shift).exp();
+            let z_dx_dz = z_ctx.dx_dz;
+            let l_x_plls = (base_plls * z_scale).max(0.0);
+            let l_x_lls = (base_lls * z_scale).max(0.0);
+            let l_x_dla = (base_dla * z_scale).max(0.0);
+            let omega_hi_1e3 = (OMEGA_HI_PREFACTOR_1E3 * base_omega_sum * z_scale).clamp(0.0, 100.0);
+            let lambda_mfp_w14_pmpc = z_ctx.lambda_mfp_worseck14_pmpc(z);
+            let kappa_pmpc_inv = ((base_tau_dx * z_scale) * z_dx_dz) / z_ctx.dl_dz;
+            let lambda_mfp_cddf_pmpc = if kappa_pmpc_inv <= 1.0e-12 {
+                z_ctx.horizon_pmpc
+            } else {
+                let raw = 1.0 / kappa_pmpc_inv;
+                (raw * z_ctx.horizon_pmpc) / (raw + z_ctx.horizon_pmpc)
+            };
+            incidence_curve.push(IncidenceZPoint {
+                z,
+                dx_dz: z_dx_dz,
+                l_z_plls: l_x_plls * z_dx_dz,
+                l_z_lls: l_x_lls * z_dx_dz,
+                l_z_dla: l_x_dla * z_dx_dz,
+                l_x_lls,
+                l_x_dla,
+                omega_hi_1e3,
+                lambda_mfp_w14_pmpc,
+                lambda_mfp_cddf_pmpc,
+            });
+        }
+    } else {
+        for i in 0..req.n_z_bins {
+            let z = req.z_min + (i as f64) * z_step;
+            let z_ctx = CddfZContext::new(
+                req.cddf_model,
+                z,
+                req.gamma_z,
+                req.dpl_log_n_star,
+                req.dpl_beta_1,
+                req.dpl_beta_2,
+            );
+            let z_dx_dz = z_ctx.dx_dz;
+            let l_x_plls = integrate_l_x_nodes(&z_ctx, &grids.plls_24);
+            let l_x_lls = integrate_l_x_nodes(&z_ctx, &grids.lls_36);
+            let l_x_dla = integrate_l_x_nodes(&z_ctx, &grids.dla_32);
+            let omega_hi_1e3 = integrate_omega_hi_1e3_nodes(&z_ctx, &grids.omega_70);
+            let lambda_mfp_w14_pmpc = z_ctx.lambda_mfp_worseck14_pmpc(z);
+            let lambda_mfp_cddf_pmpc = compute_lambda_mfp_cddf_pmpc_nodes(&z_ctx, &grids.mfp_80);
+            incidence_curve.push(IncidenceZPoint {
+                z,
+                dx_dz: z_dx_dz,
+                l_z_plls: l_x_plls * z_dx_dz,
+                l_z_lls: l_x_lls * z_dx_dz,
+                l_z_dla: l_x_dla * z_dx_dz,
+                l_x_lls,
+                l_x_dla,
+                omega_hi_1e3,
+                lambda_mfp_w14_pmpc,
+                lambda_mfp_cddf_pmpc,
+            });
+        }
     }
 
     // 3. Evaluate radial CGM covering fraction profile f_c(R / R_vir) for x in [0.05, 2.0]
@@ -1158,12 +1458,12 @@ pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult
     }
 
     // 4. Summary KPIs at requested redshift
-    let l_x_plls_now = integrate_l_x_ctx(&z_now_ctx, 16.2, 17.2, 32);
-    let l_x_lls_now = integrate_l_x_ctx(&z_now_ctx, 17.2, 20.3, 48);
-    let l_x_dla_now = integrate_l_x_ctx(&z_now_ctx, 20.3, 22.5, 40);
-    let omega_hi_now = integrate_omega_hi_1e3_ctx(&z_now_ctx);
+    let l_x_plls_now = integrate_l_x_nodes(&z_now_ctx, &grids.plls_32);
+    let l_x_lls_now = integrate_l_x_nodes(&z_now_ctx, &grids.lls_48);
+    let l_x_dla_now = integrate_l_x_nodes(&z_now_ctx, &grids.dla_40);
+    let omega_hi_now = integrate_omega_hi_1e3_nodes(&z_now_ctx, &grids.omega_70);
     let lambda_w14_now = z_now_ctx.lambda_mfp_worseck14_pmpc(req.redshift);
-    let lambda_cddf_now = compute_lambda_mfp_cddf_pmpc_ctx(&z_now_ctx);
+    let lambda_cddf_now = compute_lambda_mfp_cddf_pmpc_nodes(&z_now_ctx, &grids.mfp_80);
     let cgm_0p5 = cgm_ctx.eval(0.5).covering_fraction;
     let cgm_1p0 = cgm_ctx.eval(1.0).covering_fraction;
 
@@ -1247,10 +1547,31 @@ mod tests {
         let l4 = lambda_mfp_worseck14_pmpc(4.0);
         assert!((32.0..=38.0).contains(&l4), "unexpected lambda_mfp(4) = {l4}");
 
-        // LLS incidence > DLA incidence at z = 2.4
+        // LLS incidence > DLA incidence at z = 2.4; canonical Omega_HI ~ 0.5-1.5e-3
         assert!(res.summary.l_z_lls > res.summary.l_z_dla);
-        assert!(res.summary.l_z_dla > 0.01 && res.summary.l_z_dla < 1.5);
-        assert!(res.summary.omega_hi_1e3 > 0.05 && res.summary.omega_hi_1e3 < 10.0);
+        assert!(
+            res.summary.l_z_dla > 0.1 && res.summary.l_z_dla < 0.6,
+            "unexpected Prochaska+14 l(z)_DLA at z=2.4: {}",
+            res.summary.l_z_dla
+        );
+        assert!(
+            res.summary.omega_hi_1e3 >= 0.5 && res.summary.omega_hi_1e3 <= 1.5,
+            "unexpected Prochaska+14 Omega_HI * 1e3 at z=2.4: {}",
+            res.summary.omega_hi_1e3
+        );
+        // At z = 4.0, CDDF-integrated lambda_mfp should be within 2x of Worseck+14 (~35 pMpc)
+        let req_z4 = PyigmToolkitRequest {
+            redshift: 4.0,
+            ..Default::default()
+        };
+        let res_z4 = run_pyigm_toolkit(&req_z4).expect("z=4.0 run should succeed");
+        let ratio_z4 = res_z4.summary.lambda_mfp_cddf_pmpc / res_z4.summary.lambda_mfp_w14_pmpc;
+        assert!(
+            (0.5..=2.0).contains(&ratio_z4),
+            "Prochaska+14 z=4.0 lambda_mfp_cddf ({:.1}) diverged from Worseck+14 ({:.1})",
+            res_z4.summary.lambda_mfp_cddf_pmpc,
+            res_z4.summary.lambda_mfp_w14_pmpc
+        );
 
         // CGM covering fraction decreases radially
         assert!(res.summary.cgm_fc_at_0p5_rvir >= res.summary.cgm_fc_at_1p0_rvir);
@@ -1441,5 +1762,265 @@ mod tests {
                 rel_o
             );
         }
+    }
+
+    #[test]
+    fn wave109h_batch70_pyigm_golden_parity() {
+        // Verify precomputed PyigmFixedGrids (with pre-multiplied w_nhi/w_nhi2/w_ll/w_nhi_ll)
+        // against direct eval_log_f_nx trapezoidal quadrature across all 3 CDDF models & redshifts to <= 1e-12.
+        let grids = fixed_grids();
+        let ln10 = 10.0_f64.ln();
+        for model in [
+            CddfModel::Prochaska2014,
+            CddfModel::Inoue2014,
+            CddfModel::DoublePowerLaw,
+        ] {
+            let gamma_z = 1.65;
+            let log_n_star = 20.4;
+            let beta_1 = 1.45;
+            let beta_2 = 2.55;
+            for &z in &[0.3, 2.4, 4.8] {
+                let ctx = CddfZContext::new(model, z, gamma_z, log_n_star, beta_1, beta_2);
+
+                let opt_lls = integrate_l_x_nodes(&ctx, &grids.lls_36);
+                let dn_lls = (20.3 - 17.2) / 36.0;
+                let mut ref_lls = 0.0;
+                for i in 0..=36 {
+                    let log_n = 17.2 + dn_lls * (i as f64);
+                    let w = if i == 0 || i == 36 { 0.5 } else { 1.0 };
+                    let lf = eval_log_f_nx(model, log_n, z, gamma_z, log_n_star, beta_1, beta_2);
+                    ref_lls += w * ln10 * 10.0_f64.powf(lf + log_n);
+                }
+                ref_lls = (ref_lls * dn_lls).max(0.0);
+                let rel_lls = (opt_lls - ref_lls).abs() / ref_lls.abs().max(1e-30);
+                assert!(rel_lls <= 1e-12, "{model:?} z={z} l_x_lls rel={rel_lls:.3e}");
+
+                let opt_omega = integrate_omega_hi_1e3_nodes(&ctx, &grids.omega_70);
+                let dn_om = (22.5 - 19.0) / 70.0;
+                let mut ref_om_sum = 0.0;
+                for i in 0..=70 {
+                    let log_n = 19.0 + dn_om * (i as f64);
+                    let w = if i == 0 || i == 70 { 0.5 } else { 1.0 };
+                    let lf = eval_log_f_nx(model, log_n, z, gamma_z, log_n_star, beta_1, beta_2);
+                    ref_om_sum += w * ln10 * 10.0_f64.powf(lf + 2.0 * log_n);
+                }
+                let ref_omega = (OMEGA_HI_PREFACTOR_1E3 * ref_om_sum * dn_om).clamp(0.0, 100.0);
+                let rel_omega = (opt_omega - ref_omega).abs() / ref_omega.abs().max(1e-30);
+                assert!(
+                    rel_omega <= 1e-12,
+                    "{model:?} z={z} omega_hi rel={rel_omega:.3e}"
+                );
+
+                let opt_mfp = compute_lambda_mfp_cddf_pmpc_nodes(&ctx, &grids.mfp_80);
+                let dn_mfp = (22.0 - 14.0) / 80.0;
+                let mut ref_tau = 0.0;
+                for i in 0..=80 {
+                    let log_n = 14.0 + dn_mfp * (i as f64);
+                    let w = if i == 0 || i == 80 { 0.5 } else { 1.0 };
+                    let tau = 10.0_f64.powf(log_n) * SIGMA_LL_CM2;
+                    let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
+                    let lf = eval_log_f_nx(model, log_n, z, gamma_z, log_n_star, beta_1, beta_2);
+                    ref_tau += w * ln10 * 10.0_f64.powf(lf + log_n) * absorp;
+                }
+                let kappa = ((ref_tau * dn_mfp) * ctx.dx_dz) / ctx.dl_dz;
+                let ref_mfp = if kappa <= 1.0e-12 {
+                    ctx.horizon_pmpc
+                } else {
+                    let raw = 1.0 / kappa;
+                    (raw * ctx.horizon_pmpc) / (raw + ctx.horizon_pmpc)
+                };
+                let rel_mfp = (opt_mfp - ref_mfp).abs() / ref_mfp.abs().max(1e-30);
+                assert!(
+                    rel_mfp <= 1e-12,
+                    "{model:?} z={z} lambda_mfp rel={rel_mfp:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave109e_batch68_pyigm_golden_parity() {
+        // Verify precomputed CddfQuadNode grids & DPL analytic z-factorization match
+        // direct node-by-node trapezoidal integration across all 3 CDDF models within <= 1e-12.
+        let ln10 = 10.0_f64.ln();
+        for preset_id in ["kbss_z24", "inoue14_igm_z3", "quiescent_dla_z1"] {
+            let req = pyigm_preset_request(preset_id);
+            let res = run_pyigm_toolkit(&req).expect("pyigm preset run should succeed");
+            for &idx in &[0usize, res.incidence_curve.len() / 2, res.incidence_curve.len() - 1] {
+                let pt = &res.incidence_curve[idx];
+                // Direct reference lambda_mfp_cddf_pmpc (80 steps on [14.0, 22.0])
+                let dn = (22.0 - 14.0) / 80.0;
+                let mut sum_mfp = 0.0;
+                for j in 0..=80 {
+                    let log_n = 14.0 + dn * (j as f64);
+                    let nhi = 10.0_f64.powf(log_n);
+                    let tau = nhi * SIGMA_LL_CM2;
+                    let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
+                    let lf = eval_log_f_nx(
+                        req.cddf_model,
+                        log_n,
+                        pt.z,
+                        req.gamma_z,
+                        req.dpl_log_n_star,
+                        req.dpl_beta_1,
+                        req.dpl_beta_2,
+                    );
+                    let w = if j == 0 || j == 80 { 0.5 } else { 1.0 };
+                    sum_mfp += w * ln10 * 10.0_f64.powf(lf + log_n) * absorp;
+                }
+                let tau_eff = sum_mfp * dn;
+                let dx_dz = absorption_dx_dz(pt.z);
+                let dl_dz = dl_proper_dz_pmpc(pt.z);
+                let horizon = D_H_MPC / hubble_e(pt.z);
+                let kappa = (tau_eff * dx_dz) / dl_dz;
+                let exp_mfp = if kappa <= 1.0e-12 {
+                    horizon
+                } else {
+                    let raw = 1.0 / kappa;
+                    (raw * horizon) / (raw + horizon)
+                };
+                let rel_mfp =
+                    (pt.lambda_mfp_cddf_pmpc - exp_mfp).abs() / exp_mfp.abs().max(1.0e-30);
+                assert!(
+                    rel_mfp <= 1.0e-12,
+                    "pyigm {preset_id} z={} lambda_mfp_cddf parity mismatch: got={:.15e}, exp={:.15e}, rel={:.3e}",
+                    pt.z,
+                    pt.lambda_mfp_cddf_pmpc,
+                    exp_mfp,
+                    rel_mfp
+                );
+
+                // Direct reference l_x_lls (36 steps on [17.2, 20.3])
+                let dn_lls = (20.3 - 17.2) / 36.0;
+                let mut sum_lls = 0.0;
+                for j in 0..=36 {
+                    let log_n = 17.2 + dn_lls * (j as f64);
+                    let lf = eval_log_f_nx(
+                        req.cddf_model,
+                        log_n,
+                        pt.z,
+                        req.gamma_z,
+                        req.dpl_log_n_star,
+                        req.dpl_beta_1,
+                        req.dpl_beta_2,
+                    );
+                    let w = if j == 0 || j == 36 { 0.5 } else { 1.0 };
+                    sum_lls += w * ln10 * 10.0_f64.powf(lf + log_n);
+                }
+                let exp_lls = (sum_lls * dn_lls).max(0.0);
+                let rel_lls = (pt.l_x_lls - exp_lls).abs() / exp_lls.max(1.0e-30);
+                assert!(
+                    rel_lls <= 1.0e-12,
+                    "pyigm {preset_id} z={} l_x_lls parity mismatch: got={:.15e}, exp={:.15e}, rel={:.3e}",
+                    pt.z,
+                    pt.l_x_lls,
+                    exp_lls,
+                    rel_lls
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inoue14_dla_lyman_continuum_opacity_matches_msaexp_eqs_25_to_29() {
+        // Cross-check Inoue2014 DLA Lyman-continuum dtau_LC/dz against Inoue+14 Eqs. 25-29
+        // (same parameterization as msaexp_toolkit::inoue14_igm_transmission).
+        let steps = 4000usize;
+        let log_lo = 12.0_f64;
+        let log_hi = 23.0_f64;
+        let dn = (log_hi - log_lo) / (steps as f64);
+
+        for &z in &[1.5_f64, 2.4, 3.0, 4.0] {
+            let zp1 = 1.0 + z;
+            let expected_dtau_dla_dz = if z < 2.0 {
+                (2.0 * 0.2113 - 2.3 * 0.07661) * zp1
+            } else {
+                (3.0 * 0.04696 - 3.3 * 0.01779) * zp1 * zp1
+            };
+            let ctx = CddfZContext::new(CddfModel::Inoue2014, z, 1.5, 20.5, 1.25, 2.65);
+            let mut sum = 0.0;
+            for i in 0..=steps {
+                let log_n = log_lo + dn * (i as f64);
+                let nhi = (LN_10 * log_n).exp();
+                let x_c = nhi * INV_INOUE_N_C;
+                let g_dla =
+                    (x_c.powf(-0.9) * (-(nhi * INV_INOUE_3P5E21)).exp() * (1.0 - (-x_c).exp()))
+                        .max(0.0);
+                let tau = nhi * SIGMA_LL_CM2;
+                let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
+                let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
+                sum += w * LN_10 * nhi * ctx.f_dla_z_scaled * g_dla * absorp;
+            }
+            let got_dtau_dla_dz = sum * dn;
+            let rel_err = (got_dtau_dla_dz - expected_dtau_dla_dz).abs() / expected_dtau_dla_dz;
+            assert!(
+                rel_err < 0.01,
+                "Inoue2014 DLA dtau_LC/dz at z={z}: got={got_dtau_dla_dz:.5}, expected={expected_dtau_dla_dz:.5} (rel={rel_err:.4})"
+            );
+        }
+
+        // Also check DoublePowerLaw yields physical Omega_HI at z=2.4
+        let dpl_req = PyigmToolkitRequest {
+            cddf_model: CddfModel::DoublePowerLaw,
+            redshift: 2.4,
+            ..PyigmToolkitRequest::default()
+        };
+        let dpl_res = run_pyigm_toolkit(&dpl_req).expect("DPL z=2.4 run should succeed");
+        assert!(
+            dpl_res.summary.omega_hi_1e3 >= 0.45 && dpl_res.summary.omega_hi_1e3 <= 1.5,
+            "DPL Omega_HI * 1e3 at z=2.4 out of physical range: {}",
+            dpl_res.summary.omega_hi_1e3
+        );
+    }
+
+    #[test]
+    fn generate_run_pyigm_py_escapes_unvalidated_preset_id_and_uses_all_constants() {
+        let req = PyigmToolkitRequest {
+            preset_id: "evil\"; import os #".to_string(),
+            ..PyigmToolkitRequest::default()
+        };
+        let py = generate_run_pyigm_py(&req);
+        assert!(
+            py.contains(r#"PRESET_ID = "evil\"; import os #""#),
+            "preset_id must be safely JSON-escaped as a Python string literal"
+        );
+        for sym in ["GAMMA_Z", "R_VIR_KPC", "LOG_MSTAR", "LOG_NHI_THRESHOLD", "GALAXY_POP"] {
+            assert!(
+                py.matches(sym).count() >= 2,
+                "exported constant {sym} should be both defined and referenced"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_pyigm_with_candidates_honors_custom_python_without_leaking_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-pyigm-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_py = dir.join("fake-python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.9\",\"pyigm_version\":\"0.1.dev0\",\"astropy_version\":\"6.1.0\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let status = probe_pyigm_with_candidates(&[fake_py.to_string_lossy().to_string()]);
+        assert!(status.python_bridge_available);
+        assert_eq!(status.pyigm_version.as_deref(), Some("0.1.dev0"));
+        assert_eq!(status.astropy_version.as_deref(), Some("6.1.0"));
+        assert_eq!(status.python_version.as_deref(), Some("3.12.9"));
+        let json_str = serde_json::to_string(&status).unwrap();
+        assert!(!json_str.contains(&dir.to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

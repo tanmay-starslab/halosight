@@ -1,7 +1,6 @@
 # Rust / Cargo
 /target
 **/target
-Cargo.lock
 
 # Frontend / Node
 node_modules/
@@ -15,6 +14,10 @@ ui/dist/
 *.npz
 *.cgs-snap
 
+# scripts/sync_portals.sh: default sister-portal sources and an interrupted staging dir
+/portals-src/
+/portals/.sync-stage.*/
+
 # Python
 __pycache__/
 *.pyc
@@ -26,3 +29,7 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# Pinned uv archive fetched by scripts/fetch_uv.sh for desktop releases
+toolkits/envs/uv-*.tar.gz
+toolkits/envs/uv-*.zip

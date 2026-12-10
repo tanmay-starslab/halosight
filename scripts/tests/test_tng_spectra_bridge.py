@@ -41,7 +41,6 @@ def _write_synthetic_salsa_spectra_h5(
 ) -> None:
     n_spec = ray_pos.shape[0]
     lambda0_2796 = 2796.3543
-    lambda0_2803 = 2803.5315
     vel = np.linspace(-200.0, 200.0, 41, dtype=np.float64)
     wave = lambda0_2796 * (1.0 + redshift) * (1.0 + vel / C_LIGHT_KMS)
 
@@ -227,6 +226,22 @@ def test_match_subhalo_periodic_wrap_across_boxsize(tmp_path: Path) -> None:
     expected_b0 = math.hypot(20.0, 20.0) * scale
     assert math.isclose(matches[0]["b_kpc"], expected_b2, rel_tol=1e-5)
     assert math.isclose(matches[1]["b_kpc"], expected_b0, rel_tol=1e-5)
+
+
+
+@pytest.mark.parametrize("flag", ["--pos", "--center"])
+def test_match_subhalo_accepts_negative_first_coordinate_as_separate_token(tmp_path: Path, flag: str) -> None:
+    # #1412: "--pos -10,10,17500" used to be rejected by argparse as an unknown option.
+    # x = -10 is the periodic image of x = 34990 in BoxSize 35000, so the matches must be identical.
+    h5_path = tmp_path / "abs_spectra_TNG50-1_z0.7_n1000d2-fullbox_DESI_MgII.hdf5"
+    ray_pos = np.array([[10.0, 34_990.0, 0.0], [17_500.0, 17_500.0, 0.0], [34_995.0, 15.0, 0.0]], dtype=np.float32)
+    _write_synthetic_salsa_spectra_h5(h5_path, ray_pos=ray_pos, redshift=0.7, include_n_and_v90=True)
+    common = ["--match-subhalo", str(h5_path), "--box-size", "35000", "--max-b-kpc", "100", "--limit", "10"]
+
+    neg = json.loads(_run_bridge(*common, flag, "-10,10,17500").stdout)
+    pos = json.loads(_run_bridge(*common, flag, "34990,10,17500").stdout)
+    assert [m["ray_index"] for m in neg["matches"]] == [2, 0]
+    assert [m["b_kpc"] for m in neg["matches"]] == pytest.approx([m["b_kpc"] for m in pos["matches"]], rel=1e-9)
 
 
 @pytest.mark.parametrize("n_tiles", [1, 4])

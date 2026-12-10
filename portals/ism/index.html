@@ -1,9 +1,91 @@
 <!doctype html>
 <html lang="en">
 <head>
-<script src="js/cgs-hf-cache.js"></script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
+<script>
+/* HaloSight: Cookie-free Bearer token forwarding for same-origin /api/* requests inside cross-site desktop WebViews */
+(function () {
+  if (typeof window === "undefined" || window.__CGS_API_AUTH_HOOKED__) return;
+  var token = "";
+  try {
+    token = (new URLSearchParams(window.location.search).get("token") || "").trim();
+  } catch (_e) {
+    token = "";
+  }
+  if (!token) return;
+  window.__CGS_PORTAL_TOKEN__ = token;
+  window.__CGS_API_AUTH_HOOKED__ = true;
+
+  function isSameOriginApiUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+      var resolved = new URL(rawUrl, window.location.href);
+      return (
+        (resolved.protocol === "http:" || resolved.protocol === "https:") &&
+        resolved.origin === window.location.origin &&
+        (resolved.pathname === "/api" || resolved.pathname.indexOf("/api/") === 0)
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  if (typeof window.fetch === "function") {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      try {
+        var url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : (input && input.url) || "";
+        if (isSameOriginApiUrl(url)) {
+          var headers = new Headers(
+            (init && init.headers) ||
+              (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined)
+          );
+          if (!headers.has("Authorization")) {
+            headers.set("Authorization", "Bearer " + token);
+          }
+          var nextInit = init ? Object.assign({}, init, { headers: headers }) : { headers: headers };
+          return origFetch(input, nextInit);
+        }
+      } catch (_e) {}
+      return origFetch(input, init);
+    };
+  }
+
+  if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__cgsAuthApiUrl = isSameOriginApiUrl(typeof url === "string" ? url : String(url || ""));
+      this.__cgsHasAuthHeader = false;
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      if (typeof name === "string" && name.toLowerCase() === "authorization") {
+        this.__cgsHasAuthHeader = true;
+      }
+      return origSetHeader.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      if (this.__cgsAuthApiUrl && !this.__cgsHasAuthHeader) {
+        try {
+          origSetHeader.call(this, "Authorization", "Bearer " + token);
+          this.__cgsHasAuthHeader = true;
+        } catch (_e) {}
+      }
+      return origSend.apply(this, arguments);
+    };
+  }
+})();
+</script>
+<script src="js/cgs-hf-cache.js"></script>
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="img/icon/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="img/icon/icon-180.png">
@@ -119,7 +201,7 @@ body:has(>#chat-open.fab:not([hidden])) #bar{padding-right:104px}
 })(window);
 </script>
 <!-- perf R5: js/app.js and its static imports, fetched in parallel (after the import map; tests/js/ui_static.mjs keeps the list) -->
-<link rel="modulepreload" href="js/app.js?v=20261124c"><link rel="modulepreload" href="js/state.js?v=20261124c"><link rel="modulepreload" href="js/spectra.js?v=20261124c"><link rel="modulepreload" href="js/gallery.js?v=20261124c"><link rel="modulepreload" href="js/instrument.js?v=20261124c"><link rel="modulepreload" href="js/fit.js?v=20261124c"><link rel="modulepreload" href="js/tips.js?v=20261124c"><link rel="modulepreload" href="js/features.js?v=20261124c"><link rel="modulepreload" href="js/liquidtabs.js?v=20261124c"><link rel="modulepreload" href="js/liquidbg.js?v=20261124c"><link rel="modulepreload" href="js/uisound.js?v=20261124c"><link rel="modulepreload" href="js/galaxies.js?v=20261124c"><link rel="modulepreload" href="js/tier.js?v=20261124c">
+<link rel="modulepreload" href="js/app.js?v=20261124c"><link rel="modulepreload" href="js/state.js?v=20261124c"><link rel="modulepreload" href="js/spectra.js?v=20261124c"><link rel="modulepreload" href="js/gallery.js?v=20261124c"><link rel="modulepreload" href="js/instrument.js?v=20261124c"><link rel="modulepreload" href="js/fit.js?v=20261124c"><link rel="modulepreload" href="js/unifiedTooltip.js?v=20261124c"><link rel="modulepreload" href="js/features.js?v=20261124c"><link rel="modulepreload" href="js/liquidtabs.js?v=20261124c"><link rel="modulepreload" href="js/liquidbg.js?v=20261124c"><link rel="modulepreload" href="js/uisound.js?v=20261124c"><link rel="modulepreload" href="js/galaxies.js?v=20261124c"><link rel="modulepreload" href="js/tier.js?v=20261124c">
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"Seeing the Interstellar Medium & Multiphase Mixing Layers","url":"https://ism.tanmaysingh.uk/","applicationCategory":"EducationalApplication","operatingSystem":"Any (web browser)","description":"Explore 12-ion UV/EUV/X-ray absorption spectra and 3D WebGL2 radiative-transfer volumes across multiphase interstellar medium patches and sub-parsec radiative turbulent mixing layers, with a universal Bring-Your-Own-Simulation CLI.","author":{"@type":"Person","name":"Tanmay Singh","url":"https://tanmaysingh.uk/"},"isAccessibleForFree":true,"codeRepository":"https://github.com/tanmay-starslab/ism-absorber-explorer"}</script>
 </head>
 <body data-tab="spectra">
@@ -240,7 +322,7 @@ body:has(>#chat-open.fab:not([hidden])) #bar{padding-right:104px}
   <section><h4>Spectra &amp; Ionization</h4>
   <p id="lic-spectra">12-ion UV, EUV, and X-ray absorption sightline libraries (120 sightlines per volume, 720 total across Normal (+z), In-plane (xy), and Oblique 3D geometries) and browser-cast rays: Trident (Hummels, Smith &amp; Silvia 2017, <a href="https://doi.org/10.3847/1538-4357/aa7e2d" rel="noopener">ApJ 847, 59</a>) on yt (Turk et al. 2011, <a href="https://doi.org/10.1088/0067-0049/192/1/9" rel="noopener">ApJS 192, 9</a>) with CLOUDY (Ferland et al. 2017) photo+collisional ionization tables under the HM2012 radiation background (Haardt &amp; Madau 2012, <a href="https://doi.org/10.1088/0004-637X/746/2/125" rel="noopener">ApJ 746, 125</a>) and self-shielded neutral hydrogen.</p></section>
   <section><h4>Code, Universal Ingest CLI &amp; Sibling Portals</h4>
-  <p>Code: MIT, <a href="https://github.com/tanmay-starslab/multiphase-ism" rel="noopener">github.com/tanmay-starslab/multiphase-ism</a>; 3D cubes on Hugging Face: <a href="https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d" rel="noopener">tanmay-starslab/ism-atlas-3d</a>; universal Bring-Your-Own-Simulation CLI: <code>python -m tngsight.ingest</code> (<a href="https://github.com/tanmay-starslab/multiphase-ism/blob/main/BYO_SIMULATION.md" rel="noopener">BYO_SIMULATION.md</a>). Part of the 4-scale cosmic gas atlas: <a href="https://ism.tanmaysingh.uk" rel="noopener">ISM &amp; Mixing Layers</a> (31 AU–1 kpc), <a href="https://galaxies.tanmaysingh.uk" rel="noopener">CGM Atlas</a> (kpc–400 kpc), <a href="https://icm.tanmaysingh.uk" rel="noopener">ICM Galaxy Cluster Atlas</a> (1–4 Mpc), <a href="https://igm.tanmaysingh.uk" rel="noopener">IGM &amp; Cosmic Web Atlas</a> (35–303 Mpc); see <a href="https://github.com/tanmay-starslab/multiphase-ism/blob/main/THIRD_PARTY_LICENSES" rel="noopener">THIRD_PARTY_LICENSES</a>.</p>
+  <p>Code: MIT, <a href="https://github.com/tanmay-starslab/multiphase-ism" rel="noopener">github.com/tanmay-starslab/multiphase-ism</a>; 3D cubes on Hugging Face: <a href="https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d" rel="noopener">tanmay-starslab/ism-atlas-3d</a>; universal Bring-Your-Own-Simulation CLI: <code>python -m tngsight.ingest</code> (<a href="https://github.com/tanmay-starslab/multiphase-ism/blob/main/BYO_SIMULATION.md" rel="noopener">BYO_SIMULATION.md</a>). Part of the 4-scale cosmic gas atlas: <a href="https://ism.tanmaysingh.uk" rel="noopener">ISM &amp; Mixing Layers</a> (31 AU–1 kpc), <a href="https://galaxies.tanmaysingh.uk" rel="noopener">CGM Atlas</a> (kpc–400 kpc), <a href="https://icm.tanmaysingh.uk" rel="noopener">ICM Galaxy Cluster Atlas</a> (1–4 Mpc), <a href="https://igm.tanmaysingh.uk" rel="noopener">IGM &amp; Cosmic Web Atlas</a> (35–303 Mpc); see <a href="https://github.com/tanmay-starslab/halosight/blob/main/THIRD_PARTY_LICENSES.md" rel="noopener">THIRD_PARTY_LICENSES.md</a>.</p>
   <p>Privacy: head and tilt control are off until you start them, and run on your device; no camera frame is stored, uploaded or logged.</p></section></div>
 <div class="pop" id="gal-pop" role="dialog" aria-label="Sightlines" hidden>
   <div class="galcur"><span id="gal-id" class="slab"></span><button class="ib" id="gal-copy" type="button" aria-label="Copy the sightline id" data-tip="Copy this sightline's id"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 5.5V3.6c0-.6-.5-1.1-1.1-1.1H3.6c-.6 0-1.1.5-1.1 1.1v5.8c0 .6.5 1.1 1.1 1.1h1.9"/></svg></button></div>
@@ -289,15 +371,19 @@ window.TNG_DATA = DATA;
    galaxy) as #g=<subhalo>. Once the app is up its story-entry hook (js/app.js) owns these links and adds the sightline,
    lead ion, R and S/N of the current view (window.__storyEntry set). */
 (function () {
-  var BASE = "learn/how-a-spectrum-is-made/";
+  var BASE = location.pathname.indexOf("/portals/") === 0 ? "../learn/how-a-spectrum-is-made/" : "learn/how-a-spectrum-is-made/";
+  function storyQuery() {
+    var tok = (new URLSearchParams(location.search).get("token") || window.__CGS_PORTAL_TOKEN__ || "").trim();
+    return tok ? "?token=" + encodeURIComponent(tok) : "";
+  }
   function gal() {
     var h = new URLSearchParams(location.hash.replace(/^#/, "")), q = new URLSearchParams(location.search);
     var v = h.get("g") || q.get("g") || (((window.TNG_DATA || {}).galaxy) || {}).subhalo_id;
     var m = String(v == null ? "" : v).match(/(\d+)$/);
     return m ? m[1] : "";
   }
-  function all() { if (window.__storyEntry) return; var g = gal(), l = document.querySelectorAll("a[data-story]");
-    for (var i = 0; i < l.length; i++) l[i].setAttribute("href", BASE + (g ? "#g=" + g : "")); }
+  function all() { if (window.__storyEntry) return; var g = gal(), sq = storyQuery(), l = document.querySelectorAll("a[data-story]");
+    for (var i = 0; i < l.length; i++) l[i].setAttribute("href", BASE + sq + (g ? "#g=" + g : "")); }
   addEventListener("hashchange", all);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", all); else all();
 })();

@@ -317,7 +317,7 @@ pub async fn selection_evaluate_handler(
         SelectionEvaluateResponse {
             source_label,
             is_synthetic_fallback,
-            half_width_kpc: (snap.meta.box_size_kpc * 0.5).max(1.0),
+            half_width_kpc: (snap.meta.view_extent_kpc() * 0.5).max(1.0),
             combined: eval.combined,
             per_subset: eval.per_subset,
             ion_contributions: eval.ion_contributions,

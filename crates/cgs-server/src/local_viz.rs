@@ -16,10 +16,12 @@ use axum::{
     Json,
 };
 use cgs_core::{
+    ionization::IonizationModel,
     snapshot::GasSnapshot,
     stretch::{compute_stretch_limits, StretchMode},
     volume::{
-        voxelize_single_level_with_stretch, MultilevelVolumeRequest, VolumeField,
+        data_driven_velocity_cap_kms, evaluate_cell_linear_snapshot_with_lut,
+        voxelize_single_level_with_stretch_and_bounds, MultilevelVolumeRequest, VolumeField,
         MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
     },
 };
@@ -109,6 +111,9 @@ pub struct LocalVizQuery {
     pub box_size: Option<f64>,
     #[serde(default)]
     pub stretch: Option<String>,
+    /// CLOUDY ionization grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 struct FieldSpec {
@@ -143,6 +148,21 @@ const GAS_FIELD_SPECS: &[FieldSpec] = &[
         proj_vmin: 19.3,
         proj_vmax: 22.5,
         vol_window: [-4.4, 0.7],
+    },
+    FieldSpec {
+        key: "rho",
+        label: "rho",
+        units: "Msun kpc^-3",
+        kind: "density",
+        vmin: 0.0,
+        vmax: 10.0,
+        cmap: "tng_dusk",
+        proj_kind: "column",
+        proj_weight: None,
+        proj_units: "Msun kpc^-2",
+        proj_vmin: 4.0,
+        proj_vmax: 9.0,
+        vol_window: [2.0, 9.0],
     },
     FieldSpec {
         key: "T",
@@ -355,6 +375,51 @@ const GAS_FIELD_SPECS: &[FieldSpec] = &[
         vol_window: [-8.3, -4.4],
     },
     FieldSpec {
+        key: "OVIII",
+        label: "O VIII",
+        units: "cm^-3",
+        kind: "density",
+        vmin: -14.6,
+        vmax: -4.4,
+        cmap: "magma",
+        proj_kind: "column",
+        proj_weight: None,
+        proj_units: "cm^-2",
+        proj_vmin: 14.5,
+        proj_vmax: 16.8,
+        vol_window: [-8.3, -4.4],
+    },
+    FieldSpec {
+        key: "Pth",
+        label: "P_th / k_B",
+        units: "K cm^-3",
+        kind: "mass_weighted",
+        vmin: -1.0,
+        vmax: 7.0,
+        cmap: "inferno",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("rho"),
+        proj_units: "K cm^-3",
+        proj_vmin: 0.5,
+        proj_vmax: 5.5,
+        vol_window: [1.0, 6.0],
+    },
+    FieldSpec {
+        key: "K",
+        label: "K",
+        units: "keV cm^2",
+        kind: "mass_weighted",
+        vmin: -1.0,
+        vmax: 4.0,
+        cmap: "viridis",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("rho"),
+        proj_units: "keV cm^2",
+        proj_vmin: 0.0,
+        proj_vmax: 3.5,
+        vol_window: [0.5, 3.5],
+    },
+    FieldSpec {
         key: "Bmag",
         label: "|B|",
         units: "uG",
@@ -501,6 +566,18 @@ async fn ensure_active_snapshot(
     state: &AppState,
     q: &LocalVizQuery,
 ) -> Result<(Arc<crate::LoadedSnapshot>, u64), Box<Response>> {
+    if let Some(bs) = q.box_size {
+        if !bs.is_finite() || bs <= 0.0 {
+            return Err(Box::new(crate::api_helpers::bad_request(format!(
+                "Query parameter 'box_size' must be a finite positive number, got {bs}"
+            ))));
+        }
+    }
+    if q.n == Some(0) {
+        return Err(Box::new(crate::api_helpers::bad_request(
+            "Query parameter 'n' must be >= 1",
+        )));
+    }
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let ver = object_cache_version(oid, q.scale.as_deref(), q.suite.as_deref(), q.box_size);
         let entry = state
@@ -571,6 +648,10 @@ pub async fn manifest_v2_handler(
     State(state): State<AppState>,
     Query(q): Query<LocalVizQuery>,
 ) -> Response {
+    let model = match crate::routes_spectra::resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let (loaded, ver) = match ensure_active_snapshot(&state, &q).await {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -583,14 +664,17 @@ pub async fn manifest_v2_handler(
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
     let meta = &loaded.snapshot.meta;
-    let half_l0 = (meta.box_size_kpc * 0.5).max(1.0);
+    let half_l0 = (meta.view_extent_kpc() * 0.5).max(1.0);
     let raw_gas_bytes = n * n * n;
     let raw_star_bytes = 4 * n * n * n;
 
-    let mut qparts: Vec<String> = Vec::with_capacity(7);
+    let mut qparts: Vec<String> = Vec::with_capacity(8);
     qparts.push(format!("n={n}"));
     if stretch_mode != StretchMode::Manifest {
         qparts.push(format!("stretch={}", stretch_mode.as_str()));
+    }
+    if model != IonizationModel::Cloudy17Fg11 {
+        qparts.push(format!("model={}", model.id()));
     }
     qparts.push(format!("v={ver}"));
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -671,7 +755,9 @@ pub async fn manifest_v2_handler(
         );
     }
 
-    // Linear velocity components vx, vy, vz matching manifest_v2.json (`V = 600 km/s`, `tng_vel`)
+    // Data-driven linear velocity components vx, vy, vz and within-voxel velocity dispersions
+    // sigvx, sigvy, sigvz (derived from snapshot velocities so cluster-scale halos are not clipped).
+    let v_cap_kms = data_driven_velocity_cap_kms(&loaded.snapshot);
     for (vkey, comp) in [("vx", "x"), ("vy", "y"), ("vz", "z")] {
         let mut cubes = serde_json::Map::new();
         for i in 0..MULTILEVEL_HALF_FRACTIONS.len() {
@@ -679,8 +765,8 @@ pub async fn manifest_v2_handler(
             cubes.insert(
                 lvl.clone(),
                 serde_json::json!({
-                    "vmin": -VELOCITY_VMAX_KMS,
-                    "vmax": VELOCITY_VMAX_KMS,
+                    "vmin": -v_cap_kms,
+                    "vmax": v_cap_kms,
                     "raw_bytes": raw_gas_bytes,
                     "gz": {
                         "path": format!("gas/{lvl}/{vkey}.u8.gz{query_suffix}")
@@ -697,9 +783,48 @@ pub async fn manifest_v2_handler(
                 "encoding": "linear",
                 "component": comp,
                 "frame": "disk",
-                "vmin": -VELOCITY_VMAX_KMS,
-                "vmax": VELOCITY_VMAX_KMS,
+                "vmin": -v_cap_kms,
+                "vmax": v_cap_kms,
                 "cmap": "tng_vel",
+                "proj": {
+                    "kind": "weighted_mean",
+                    "weight": "rho",
+                    "units": "km/s",
+                    "vmin": -v_cap_kms,
+                    "vmax": v_cap_kms
+                },
+                "cubes": cubes
+            }),
+        );
+    }
+    for (skey, comp) in [("sigvx", "x"), ("sigvy", "y"), ("sigvz", "z")] {
+        let mut cubes = serde_json::Map::new();
+        for i in 0..MULTILEVEL_HALF_FRACTIONS.len() {
+            let lvl = format!("L{i}");
+            cubes.insert(
+                lvl.clone(),
+                serde_json::json!({
+                    "vmin": 0.0,
+                    "vmax": v_cap_kms,
+                    "raw_bytes": raw_gas_bytes,
+                    "gz": {
+                        "path": format!("gas/{lvl}/{skey}.u8.gz{query_suffix}")
+                    }
+                }),
+            );
+        }
+        gas_fields.insert(
+            skey.to_string(),
+            serde_json::json!({
+                "label": skey,
+                "units": "km/s",
+                "kind": "velocity_dispersion",
+                "encoding": "linear",
+                "component": comp,
+                "frame": "disk",
+                "vmin": 0.0,
+                "vmax": v_cap_kms,
+                "cmap": "inferno",
                 "cubes": cubes
             }),
         );
@@ -740,6 +865,9 @@ pub async fn manifest_v2_handler(
     let manifest = serde_json::json!({
         "schema": "tng50-viz/2",
         "created": "2026-11-24T00:00:00Z",
+        "ionization_model": model.id(),
+        "ionization_model_label": model.label(),
+        "hi_source": loaded.snapshot.hi_source(),
         "generator": {
             "deposit": "cgs-core.volume/2",
             "vizpack": "cgs-server.local_viz/2",
@@ -806,7 +934,7 @@ pub async fn manifest_v2_handler(
                     "components": ["vx", "vy", "vz"],
                     "units": "km/s",
                     "frame": "disk",
-                    "V": VELOCITY_VMAX_KMS
+                    "V": v_cap_kms
                 }
             }
         },
@@ -830,28 +958,14 @@ pub async fn manifest_v2_handler(
     });
 
     // Compute representative log10(nH) stretch limits for manifest x-cgs-z1/z2 headers
-    let nh_spec = &GAS_FIELD_SPECS[0];
-    let (z1, z2) = if stretch_mode == StretchMode::Manifest {
-        (nh_spec.vmin as f32, nh_spec.vmax as f32)
-    } else {
-        let log_nh: Vec<f32> = loaded
-            .snapshot
-            .nh_cm3
-            .iter()
-            .filter_map(|&v| {
-                if v.is_finite() && v > 0.0 {
-                    Some(v.log10())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        compute_stretch_limits(
-            &log_nh,
-            stretch_mode,
-            Some((nh_spec.vmin as f32, nh_spec.vmax as f32)),
-        )
-    };
+    let (z1, z2) = compute_local_viz_stretch_bounds(
+        &loaded.snapshot,
+        VolumeField::NH,
+        "nH",
+        stretch_mode,
+        model,
+    )
+    .unwrap_or((GAS_FIELD_SPECS[0].vmin as f32, GAS_FIELD_SPECS[0].vmax as f32));
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -870,6 +984,96 @@ fn gzip_fast(raw: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     enc.finish()
 }
 
+fn build_cache_field_key(
+    canonical_key: &str,
+    field: VolumeField,
+    stretch: StretchMode,
+    model: IonizationModel,
+) -> String {
+    let mut key = if stretch == StretchMode::Manifest {
+        canonical_key.to_string()
+    } else {
+        format!("{canonical_key}:{}", stretch.as_str())
+    };
+    if matches!(field, VolumeField::Ion(_)) && model != IonizationModel::Cloudy17Fg11 {
+        key.push_str(":model=");
+        key.push_str(model.id());
+    }
+    key
+}
+
+fn compute_local_viz_stretch_bounds(
+    snapshot: &GasSnapshot,
+    field: VolumeField,
+    canonical_key: &str,
+    stretch: StretchMode,
+    model: IonizationModel,
+) -> Option<(f32, f32)> {
+    if field == VolumeField::StarsGri {
+        return None;
+    }
+    if field.is_linear_velocity() {
+        let v_cap = data_driven_velocity_cap_kms(snapshot) as f32;
+        return Some((-v_cap, v_cap));
+    }
+    if field.is_velocity_dispersion() {
+        let v_cap = data_driven_velocity_cap_kms(snapshot) as f32;
+        return Some((0.0, v_cap));
+    }
+    let manifest_bounds =
+        field_spec_by_key(canonical_key).map(|spec| (spec.vmin as f32, spec.vmax as f32));
+    if stretch == StretchMode::Manifest {
+        return manifest_bounds;
+    }
+    let n_cells = snapshot.len();
+    if n_cells == 0 {
+        return manifest_bounds;
+    }
+    let max_samples = 200_000usize;
+    let stride = (n_cells / max_samples).max(1);
+    let mut values = Vec::with_capacity(n_cells.min(max_samples));
+    if field == VolumeField::NH {
+        for idx in (0..n_cells).step_by(stride) {
+            let v = snapshot.nh_cm3[idx];
+            if v.is_finite() && v > 0.0 {
+                values.push(v.log10());
+            }
+        }
+    } else {
+        let z_red = snapshot.meta.redshift;
+        let cloudy_lut = match field {
+            VolumeField::Ion(ion) => Some(cgs_core::ionization::FixedRedshiftCloudyLut::new(
+                z_red,
+                model,
+                &[ion],
+            )),
+            _ => None,
+        };
+        for idx in (0..n_cells).step_by(stride) {
+            let lin = evaluate_cell_linear_snapshot_with_lut(
+                field,
+                snapshot,
+                idx,
+                z_red,
+                cloudy_lut.as_ref(),
+            );
+            let val = if lin > 1e-55 && lin.is_finite() {
+                lin.log10()
+            } else {
+                continue;
+            };
+            if val.is_finite() {
+                values.push(val as f32);
+            }
+        }
+    }
+    if values.is_empty() {
+        manifest_bounds
+    } else {
+        Some(compute_stretch_limits(&values, stretch, manifest_bounds))
+    }
+}
+
 fn compute_single_level_gz(
     loaded: &crate::LoadedSnapshot,
     field: VolumeField,
@@ -877,16 +1081,32 @@ fn compute_single_level_gz(
     n: usize,
     level_idx: usize,
     stretch: StretchMode,
+    model: IonizationModel,
 ) -> Result<(CachedLocalVizLevel, f64), String> {
-    let half_width_kpc = (loaded.snapshot.meta.box_size_kpc * 0.5).max(1.0);
+    let half_width_kpc = (loaded.snapshot.meta.view_extent_kpc() * 0.5).max(1.0);
     let is_stars = field == VolumeField::StarsGri;
-    let is_vel = matches!(field, VolumeField::Vx | VolumeField::Vy | VolumeField::Vz);
+    let is_vel = field.is_linear_velocity();
+    let is_sig = field.is_velocity_dispersion();
+    let effective_stretch = if is_stars || is_vel || is_sig {
+        StretchMode::Manifest
+    } else {
+        stretch
+    };
     let fixed_gas_bounds = if is_stars {
         None
     } else if is_vel {
-        Some((-VELOCITY_VMAX_KMS as f32, VELOCITY_VMAX_KMS as f32))
+        let v_cap = data_driven_velocity_cap_kms(&loaded.snapshot) as f32;
+        Some((-v_cap, v_cap))
+    } else if is_sig {
+        let v_cap = data_driven_velocity_cap_kms(&loaded.snapshot) as f32;
+        Some((0.0, v_cap))
     } else {
         field_spec_by_key(canonical_key).map(|spec| (spec.vmin as f32, spec.vmax as f32))
+    };
+    let global_stretch_bounds = if effective_stretch != StretchMode::Manifest {
+        compute_local_viz_stretch_bounds(&loaded.snapshot, field, canonical_key, effective_stretch, model)
+    } else {
+        None
     };
     let fixed_star_bounds = if is_stars {
         Some(&STARS_LEVEL_BOUNDS)
@@ -900,15 +1120,17 @@ fn compute_single_level_gz(
         resolution: n,
         field,
         redshift: None,
+        model,
     };
-    let (lvl, elapsed_ms) = voxelize_single_level_with_stretch(
+    let (lvl, elapsed_ms) = voxelize_single_level_with_stretch_and_bounds(
         &loaded.snapshot,
         &loaded.index,
         &ml_req,
         level_idx,
         fixed_gas_bounds,
         fixed_star_bounds,
-        stretch,
+        effective_stretch,
+        global_stretch_bounds,
     )
     .ok_or_else(|| format!("Invalid voxel level index {level_idx}"))?;
     let gz = Bytes::from(gzip_fast(&lvl.data).map_err(|e| format!("gzip error: {e}"))?);
@@ -917,7 +1139,7 @@ fn compute_single_level_gz(
             gz,
             z1: lvl.lo,
             z2: lvl.hi,
-            stretch,
+            stretch: effective_stretch,
         },
         elapsed_ms,
     ))
@@ -989,12 +1211,12 @@ fn derived_query_for_level(
         let num_stars = loaded.snapshot.stars.as_ref().map_or(0, |s| s.len());
         format!(
             "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}|stars={num_stars}",
-            loaded.snapshot.meta.box_size_kpc
+            loaded.snapshot.meta.view_extent_kpc()
         )
     } else {
         format!(
             "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}",
-            loaded.snapshot.meta.box_size_kpc
+            loaded.snapshot.meta.view_extent_kpc()
         )
     }
 }
@@ -1007,6 +1229,7 @@ pub const MAX_CONCURRENT_LOCAL_VIZ_PREWARMS: usize = 2;
 /// (`L1..L4` or `S1,S2,S0,S3,S4`) so `L0` streams to the WebGL2 renderer immediately while finer
 /// zoom levels + star cubes warm up in memory and in persistent `derived_cache` disk LRU without
 /// duplicating work or saturating the Tokio blocking pool.
+#[allow(clippy::too_many_arguments)]
 fn maybe_spawn_prewarm_levels(
     state: &AppState,
     loaded: Arc<crate::LoadedSnapshot>,
@@ -1015,6 +1238,7 @@ fn maybe_spawn_prewarm_levels(
     canonical_key: String,
     n: usize,
     stretch: StretchMode,
+    model: IonizationModel,
 ) {
     let levels_order: &'static [usize] = if field == VolumeField::StarsGri {
         // viewPlan requests S1 first, then S2, then S0 (wide) / S3 / S4 (zoom)
@@ -1022,11 +1246,7 @@ fn maybe_spawn_prewarm_levels(
     } else {
         &[1, 2, 3, 4]
     };
-    let cache_field_key = if stretch == StretchMode::Manifest {
-        canonical_key.clone()
-    } else {
-        format!("{canonical_key}:{}", stretch.as_str())
-    };
+    let cache_field_key = build_cache_field_key(&canonical_key, field, stretch, model);
     let all_warm = state.local_viz_cache.read().ok().is_some_and(|cache| {
         levels_order
             .iter()
@@ -1112,8 +1332,15 @@ fn maybe_spawn_prewarm_levels(
                                 return Ok::<CachedLocalVizLevel, String>(decoded);
                             }
                         }
-                        let (entry, elapsed_ms) =
-                            compute_single_level_gz(&loaded_w, field, &canonical_w, n, li, stretch)?;
+                        let (entry, elapsed_ms) = compute_single_level_gz(
+                            &loaded_w,
+                            field,
+                            &canonical_w,
+                            n,
+                            li,
+                            stretch,
+                            model,
+                        )?;
                         let blob = encode_derived_level(&entry);
                         let _ = derived_cache_w.put(&derived_key, &blob);
                         counters_w.set_last_voxelize_ms(elapsed_ms);
@@ -1184,12 +1411,14 @@ async fn get_or_compute_cached_level(
     n: usize,
     level_idx: usize,
     stretch: StretchMode,
+    model: IonizationModel,
 ) -> Result<(Arc<CachedLocalVizLevel>, &'static str), Box<Response>> {
-    let cache_field_key = if stretch == StretchMode::Manifest {
-        canonical_key.clone()
+    let loaded = if field == VolumeField::StarsGri {
+        crate::star_hsml::ensure(state, loaded).await?
     } else {
-        format!("{canonical_key}:{}", stretch.as_str())
+        loaded
     };
+    let cache_field_key = build_cache_field_key(&canonical_key, field, stretch, model);
     let cache_key: LocalVizCacheKey = (ver, cache_field_key.clone(), n, level_idx);
 
     loop {
@@ -1201,7 +1430,7 @@ async fn get_or_compute_cached_level(
         if let Some(entry) = hit {
             state.inc_local_viz_hit();
             if should_trigger_prewarm(field, level_idx) {
-                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch, model);
             }
             return Ok((entry, "HIT"));
         }
@@ -1225,7 +1454,7 @@ async fn get_or_compute_cached_level(
         if let Some(entry) = hit {
             state.inc_local_viz_hit();
             if should_trigger_prewarm(field, level_idx) {
-                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch, model);
             }
             return Ok((entry, "HIT"));
         }
@@ -1262,6 +1491,7 @@ async fn get_or_compute_cached_level(
                     n,
                     level_idx,
                     stretch,
+                    model,
                 )?;
                 let blob = encode_derived_level(&entry);
                 let _ = derived_cache.put(&derived_key, &blob);
@@ -1310,7 +1540,7 @@ async fn get_or_compute_cached_level(
         }
 
         if should_trigger_prewarm(field, level_idx) {
-            maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+            maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch, model);
         }
 
         return Ok((entry, cache_status));
@@ -1323,6 +1553,10 @@ pub async fn gas_cube_handler(
     AxumPath((level, file)): AxumPath<(String, String)>,
     Query(q): Query<LocalVizQuery>,
 ) -> Response {
+    let model = match crate::routes_spectra::resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let level_idx = match level.as_str() {
         "L0" => 0usize,
         "L1" => 1usize,
@@ -1357,12 +1591,18 @@ pub async fn gas_cube_handler(
         Err(resp) => return *resp,
     };
 
+    let hi_source = loaded.snapshot.hi_source();
     let n = clamp_n(q.n);
-    let stretch_mode = q
+    let requested_stretch = q
         .stretch
         .as_deref()
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
+    let stretch_mode = if field == VolumeField::StarsGri || field.is_linear_encoding() {
+        StretchMode::Manifest
+    } else {
+        requested_stretch
+    };
     let canonical = field_spec_by_key(field_name)
         .map(|s| s.key.to_string())
         .unwrap_or_else(|| field.canonical_name());
@@ -1376,6 +1616,7 @@ pub async fn gas_cube_handler(
         n,
         level_idx,
         stretch_mode,
+        model,
     )
     .await
     {
@@ -1395,6 +1636,11 @@ pub async fn gas_cube_handler(
         "x-cgs-stretch",
         HeaderValue::from_static(level_entry.stretch.as_str()),
     );
+    headers.insert(
+        "x-cgs-ionization-model",
+        HeaderValue::from_static(model.id()),
+    );
+    headers.insert("x-cgs-hi-source", HeaderValue::from_static(hi_source));
     let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z1))
         .map(|v| headers.insert("x-cgs-z1", v));
     let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z2))
@@ -1446,6 +1692,7 @@ pub async fn stars_cube_handler(
         n,
         level_idx,
         StretchMode::Manifest,
+        IonizationModel::default(),
     )
     .await
     {
@@ -1579,6 +1826,7 @@ mod tests {
             16,
             0,
             StretchMode::Manifest,
+            IonizationModel::default(),
         )
         .await;
         assert!(res_b.is_ok(), "state_b L0 computation should succeed");
@@ -1622,6 +1870,7 @@ mod tests {
                 16,
                 0,
                 StretchMode::Manifest,
+                IonizationModel::default(),
             ),
             get_or_compute_cached_level(
                 &state_c,
@@ -1632,6 +1881,7 @@ mod tests {
                 16,
                 0,
                 StretchMode::Manifest,
+                IonizationModel::default(),
             ),
         );
         assert!(res_a.is_ok(), "state_a L0 computation should succeed");
@@ -1797,6 +2047,7 @@ mod tests {
             suite: None,
             box_size: None,
             stretch: None,
+            model: None,
         };
         let (active_after, active_ver) =
             ensure_active_snapshot(&state, &empty_query).await.unwrap();
@@ -1843,6 +2094,7 @@ mod tests {
             "nH".to_string(),
             16,
             StretchMode::Manifest,
+            IonizationModel::default(),
         );
         assert!(
             state.local_viz_prewarming.lock().unwrap().is_empty(),
@@ -1935,6 +2187,203 @@ mod tests {
 
         let missing_resp = serve_cgm_data_file(&state, "missing.json", "application/json").await;
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_viz_manifest_and_gas_cube_honour_selected_cloudy_model() {
+        use http_body_util::BodyExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-local-viz-model-parity-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new("ui/dist", &tmp);
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        let _ = state.load_snapshot_blocking(snap, "demo-cgm".to_string());
+
+        // 1. manifest_v2 propagates model=c23-fg20 into cube URLs and reports ionization_model
+        let m23 = manifest_v2_handler(
+            State(state.clone()),
+            Query(LocalVizQuery {
+                n: Some(16),
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size: None,
+                stretch: None,
+                model: Some("c23-fg20".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(m23.status(), StatusCode::OK);
+        let m23_json: serde_json::Value =
+            serde_json::from_slice(&m23.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(m23_json["ionization_model"], "c23-fg20");
+        assert_eq!(m23_json["hi_source"], "cloudy_table");
+        let ovi_path = m23_json["gas"]["fields"]["OVI"]["cubes"]["L0"]["gz"]["path"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ovi_path.contains("model=c23-fg20"),
+            "manifest gas cube path must propagate model=c23-fg20, got {ovi_path}"
+        );
+
+        // 2. Invalid model returns 400
+        let bad = manifest_v2_handler(
+            State(state.clone()),
+            Query(LocalVizQuery {
+                n: Some(16),
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size: None,
+                stretch: None,
+                model: Some("not-a-model".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // 3. gas_cube_handler for OVI returns distinct bytes and proper headers for c17-fg11 vs c23-fg20
+        let r17 = gas_cube_handler(
+            State(state.clone()),
+            AxumPath(("L0".to_string(), "OVI.u8.gz".to_string())),
+            Query(LocalVizQuery {
+                n: Some(16),
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size: None,
+                stretch: None,
+                model: Some("c17-fg11".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(r17.status(), StatusCode::OK);
+        assert_eq!(
+            r17.headers()
+                .get("x-cgs-ionization-model")
+                .and_then(|v| v.to_str().ok()),
+            Some("c17-fg11")
+        );
+        assert_eq!(
+            r17.headers()
+                .get("x-cgs-hi-source")
+                .and_then(|v| v.to_str().ok()),
+            Some("cloudy_table")
+        );
+        let b17 = r17.into_body().collect().await.unwrap().to_bytes();
+
+        let r23 = gas_cube_handler(
+            State(state.clone()),
+            AxumPath(("L0".to_string(), "OVI.u8.gz".to_string())),
+            Query(LocalVizQuery {
+                n: Some(16),
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size: None,
+                stretch: None,
+                model: Some("c23-fg20".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(r23.status(), StatusCode::OK);
+        assert_eq!(
+            r23.headers()
+                .get("x-cgs-ionization-model")
+                .and_then(|v| v.to_str().ok()),
+            Some("c23-fg20")
+        );
+        let b23 = r23.into_body().collect().await.unwrap().to_bytes();
+        assert_ne!(
+            b17, b23,
+            "local-viz OVI cube must differ between c17-fg11 and c23-fg20 (no cache collision)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn manifest_v2_exposes_rho_velsigma_oviii_pth_k_and_data_driven_velocity_cap() {
+        use http_body_util::BodyExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-local-viz-1496-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new("ui/dist", &tmp);
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+        // Inject cluster-scale velocities to verify u8 range is data-driven, not clipped to ±600 km/s.
+        snap.vz_kms[0] = 1400.0;
+        snap.vz_kms[1] = -1350.0;
+        let _ = state.load_snapshot_blocking(snap, "demo-cluster-vel".to_string());
+
+        let m_resp = manifest_v2_handler(
+            State(state.clone()),
+            Query(LocalVizQuery {
+                n: Some(16),
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size: None,
+                stretch: None,
+                model: None,
+            }),
+        )
+        .await;
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        let m_json: serde_json::Value =
+            serde_json::from_slice(&m_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+
+        let fields = m_json["gas"]["fields"].as_object().unwrap();
+        for key in [
+            "rho", "OVIII", "Pth", "K", "vx", "vy", "vz", "sigvx", "sigvy", "sigvz",
+        ] {
+            assert!(
+                fields.contains_key(key),
+                "manifest_v2.json must list gas.fields.{key}"
+            );
+        }
+        let vx_vmax = fields["vx"]["vmax"].as_f64().unwrap();
+        let vx_vmin = fields["vx"]["vmin"].as_f64().unwrap();
+        assert!(
+            vx_vmax >= 1450.0 && (vx_vmin + vx_vmax).abs() < 1e-6,
+            "velocity u8 range must be data-driven around cluster velocity, got [{vx_vmin}, {vx_vmax}]"
+        );
+        assert_eq!(fields["sigvz"]["encoding"].as_str(), Some("linear"));
+        assert_eq!(fields["sigvz"]["vmin"].as_f64(), Some(0.0));
+        assert_eq!(fields["sigvz"]["vmax"].as_f64(), Some(vx_vmax));
+
+        // Verify all new cubes are served cleanly by gas_cube_handler
+        for fname in ["rho.u8.gz", "OVIII.u8.gz", "Pth.u8.gz", "K.u8.gz", "sigvz.u8.gz"] {
+            let r = gas_cube_handler(
+                State(state.clone()),
+                AxumPath(("L0".to_string(), fname.to_string())),
+                Query(LocalVizQuery {
+                    n: Some(16),
+                    object_id: None,
+                    scale: None,
+                    suite: None,
+                    box_size: None,
+                    stretch: None,
+                    model: None,
+                }),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "failed to serve {fname}");
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            assert!(!body.is_empty(), "{fname} returned empty gzip payload");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,0 +1,123 @@
+/* Extracted from studio.css (Wave-106C lazy-loaded by dndOverlay.ts) */
+
+/* ===== Wave 5: Window-Wide HDF5 Drag-and-Drop Overlay & Compact 1024×700 Responsive Polish ===== */
+
+.cgs-dnd-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dnd);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--modal-scrim) 88%, transparent);
+  backdrop-filter: blur(14px) saturate(165%);
+  -webkit-backdrop-filter: blur(14px) saturate(165%);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 170ms var(--ease-flow),
+    visibility 170ms var(--ease-flow);
+}
+
+.cgs-dnd-overlay.visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.cgs-dnd-overlay * {
+  pointer-events: none;
+}
+
+.cgs-dnd-card {
+  width: min(560px, calc(100vw - 40px));
+  padding: 32px 28px;
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1.5px dashed var(--accent-border);
+  box-shadow:
+    var(--shadow-modal),
+    0 0 0 1px color-mix(in srgb, var(--gold) 18%, transparent),
+    0 0 42px color-mix(in srgb, var(--gold) 16%, transparent);
+  transform: translateY(8px) scale(0.975);
+  transition: transform 200ms var(--ease-flow);
+}
+
+.cgs-dnd-overlay.visible .cgs-dnd-card {
+  transform: translateY(0) scale(1);
+}
+
+.cgs-dnd-icon {
+  width: 54px;
+  height: 54px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--glass-specular);
+}
+
+.cgs-dnd-title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.cgs-dnd-sub {
+  font-size: 13px;
+  color: var(--text-secondary);
+  max-width: 440px;
+  line-height: 1.5;
+}
+
+.cgs-dnd-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.cgs-dnd-badges span {
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+[data-theme='light'] .cgs-dnd-overlay {
+  background: rgba(242, 242, 236, 0.56);
+}
+
+[data-theme='light'] .cgs-dnd-card {
+  background: rgba(255, 255, 253, 0.94);
+  border-color: rgba(154, 101, 8, 0.55);
+  box-shadow:
+    0 24px 60px rgba(15, 18, 26, 0.18),
+    0 0 0 1px rgba(154, 101, 8, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] .cgs-dnd-badges span {
+  background: rgba(17, 19, 24, 0.045);
+  border-color: rgba(17, 19, 24, 0.15);
+}

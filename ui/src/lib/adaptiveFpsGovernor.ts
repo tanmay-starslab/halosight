@@ -198,7 +198,7 @@ export const DEVICE_TIER_PROFILES: Readonly<Record<DeviceTier, DeviceTierProfile
 };
 
 const SOFTWARE_OR_LOW_POWER_GPU_RE =
-  /swiftshader|llvmpipe|softpipe|software|basic render|warp|mesa offscreen|mali-4|adreno\s*\(tm\)\s*[23]\d\d|powervr\s*sgx/i;
+  /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render|warp|mesa offscreen|mali-4|adreno\s*\(tm\)\s*[23]\d\d|powervr\s*sgx/i;
 
 const INTEGRATED_GPU_RE =
   /intel.*(?:uhd|hd\s*graphics|iris|arc\s*graphics)|amd\s*radeon(?:\(tm\))?\s*(?:graphics|vega\s*[36789]|7[468]0m|6[68]0m)|apple\s*m[1-4](?!\s*(?:pro|max|ultra))|adreno|mali|apple\s*gpu/i;
@@ -281,8 +281,15 @@ export function classifyDeviceTier(probe: DeviceCapabilityProbe = {}): DeviceCla
   const isDiscreteGpu = renderer.length > 0 && DISCRETE_GPU_RE.test(renderer);
   const isIntegratedGpu =
     renderer.length > 0 && !isDiscreteGpu && INTEGRATED_GPU_RE.test(renderer);
+  const hasWebGl2 = probe.hasWebGl2 !== false;
   const isConstrainedHardware =
-    powerSave || caveat || isSoftwareGpu || (isMobile && (cores <= 4 || memGb <= 4)) || cores <= 2 || memGb <= 2;
+    !hasWebGl2 ||
+    powerSave ||
+    caveat ||
+    isSoftwareGpu ||
+    (isMobile && (cores <= 4 || memGb <= 4)) ||
+    cores <= 2 ||
+    memGb <= 2;
 
   let backend: VolumeRenderBackend = 'webgl2';
   let fallbackFromWebGpu = false;
@@ -322,7 +329,11 @@ export function classifyDeviceTier(probe: DeviceCapabilityProbe = {}): DeviceCla
     if (backend === 'webgpu') {
       backend = 'webgl2';
       fallbackFromWebGpu = true;
-      fallbackReason = 'low-power device tier; fell back to WebGL2';
+      fallbackReason = !hasWebGl2
+        ? 'WebGL2 unavailable; clamped to low-power tier'
+        : 'low-power device tier; fell back to WebGL2';
+    } else if (!hasWebGl2 && !fallbackReason) {
+      fallbackReason = 'WebGL2 unavailable; clamped to low-power tier';
     }
   } else if (backend === 'webgpu' && isDiscreteGpu) {
     deviceTier = 'webgpu-high';
@@ -568,6 +579,7 @@ export class AdaptiveFpsGovernor {
   private overBudgetStreak = 0;
   private underBudgetStreak = 0;
   private cooldownRemaining = 0;
+  private preLossWebGpuAdapterAvailable: boolean | undefined;
 
   constructor(probe: DeviceCapabilityProbe = {}, config: GovernorConfig = {}) {
     this.probe = { ...probe };
@@ -751,6 +763,9 @@ export class AdaptiveFpsGovernor {
     const prevBackend = this.classification.backend;
     const prevTier = this.classification.deviceTier;
 
+    if (!this.probe.webGpuDeviceLost) {
+      this.preLossWebGpuAdapterAvailable = this.probe.webGpuAdapterAvailable;
+    }
     this.probe = {
       ...this.probe,
       webGpuDeviceLost: true,
@@ -789,6 +804,22 @@ export class AdaptiveFpsGovernor {
   }
 
   /**
+   * Clear a transient WebGPU device-lost latch (e.g. on iframe reload or explicit user
+   * preference reset) and re-evaluate tier/backend classification.
+   */
+  resetWebGpuDeviceLoss(adapterAvailable?: boolean): FrameStepResult {
+    const resolvedAdapter =
+      adapterAvailable !== undefined
+        ? adapterAvailable
+        : (this.preLossWebGpuAdapterAvailable ?? this.probe.webGpuAdapterAvailable ?? true);
+    this.preLossWebGpuAdapterAvailable = undefined;
+    return this.updateProbe({
+      webGpuDeviceLost: false,
+      webGpuAdapterAvailable: resolvedAdapter,
+    });
+  }
+
+  /**
    * Update runtime hardware/capability probe details (e.g. async WebGPU adapter
    * discovery or WebGL2 telemetry `UNMASKED_RENDERER_WEBGL`) without resetting
    * camera, orbit, or overlays.
@@ -797,7 +828,16 @@ export class AdaptiveFpsGovernor {
     const previousTargetFps = this.targetFps;
     const prevDirective = this.getDirective();
 
-    this.probe = { ...this.probe, ...patch };
+    const nextPatch: Partial<DeviceCapabilityProbe> = { ...patch };
+    if (nextPatch.webGpuDeviceLost === false) {
+      if (nextPatch.webGpuAdapterAvailable === undefined && this.probe.webGpuDeviceLost) {
+        nextPatch.webGpuAdapterAvailable = this.preLossWebGpuAdapterAvailable;
+      }
+      this.preLossWebGpuAdapterAvailable = undefined;
+      this.cooldownRemaining = 0;
+    }
+
+    this.probe = { ...this.probe, ...nextPatch };
     this.classification = classifyDeviceTier(this.probe);
 
     const tierChanged = prevDirective.deviceTier !== this.classification.deviceTier;
@@ -853,6 +893,16 @@ export class AdaptiveFpsGovernor {
       'rendererPreference' | 'fpsCap' | 'powerSaveMode' | 'devicePixelRatio' | 'rendererString'
     >,
   ): FrameStepResult {
+    const shouldClearLoss =
+      Boolean(this.probe.webGpuDeviceLost) &&
+      (patch.rendererPreference === 'webgpu' ||
+        (patch.rendererPreference === 'auto' && this.probe.rendererPreference !== 'auto'));
+    if (shouldClearLoss) {
+      return this.updateProbe({
+        ...patch,
+        webGpuDeviceLost: false,
+      });
+    }
     return this.updateProbe(patch);
   }
 }

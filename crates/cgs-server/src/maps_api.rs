@@ -14,6 +14,7 @@ use cgs_core::maps::{
     MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
     MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
 };
+use cgs_core::sph_deposit::Deposition;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -54,6 +55,12 @@ pub struct MapRenderRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn bad_request(msg: String) -> Box<Response> {
@@ -101,13 +108,25 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     if !(width_rvir.is_finite() && (0.01..=20.0).contains(&width_rvir)) {
         return Err(bad_request("width_rvir must be in [0.01, 20]".to_string()));
     }
+    let model = crate::routes_spectra::resolve_ionization_model(req.model.as_deref())?;
     let method_name = req.method.as_deref().unwrap_or("column");
     let loaded = pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref());
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
     let fallback_half = req
         .half_extent_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or(0.5 * width_rvir * snap_rvir.max(1.0));
+        .unwrap_or_else(|| {
+            if snap_rvir.is_finite() && snap_rvir > 0.0 {
+                0.5 * width_rvir * snap_rvir
+            } else if req.width_rvir.is_some()
+                && loaded.snapshot.meta.view_extent_kpc().is_finite()
+                && loaded.snapshot.meta.view_extent_kpc() > 0.0
+            {
+                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.view_extent_kpc()).max(1.0)
+            } else {
+                0.0
+            }
+        });
     let half = resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir)
         .map_err(bad_request)?;
     let depth_kpc = depth_fac.map(|f| f * 2.0 * half);
@@ -115,6 +134,12 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     let method = MapMethod::from_name(method_name, Some(depth_kpc.unwrap_or(0.2 * half)))
         .ok_or_else(|| bad_request(format!("Unsupported map method '{method_name}'")))?;
     let n_pix = req.n_pix.unwrap_or(256).clamp(16, MAX_MAP_PIX);
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let deposition = Deposition::from_name(dep_name).ok_or_else(|| {
+        bad_request(format!(
+            "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
+        ))
+    })?;
     let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
 
     let res = tokio::task::spawn_blocking(move || {
@@ -128,6 +153,8 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             box_rvir,
             depth_kpc,
             n_pix,
+            deposition,
+            model,
         };
         render_field_map(&loaded.snapshot, &map_req)
     })
@@ -148,10 +175,11 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
 /// `POST /api/maps/render` returns a [`FieldMap`] as JSON (NaN pixels serialise as `null`).
 pub async fn maps_render_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
     match render(&state, req).await {
-        Ok(map) => Json(map).into_response(),
+        Ok(map) => crate::binary_payload::respond(&headers, map),
         Err(resp) => *resp,
     }
 }
@@ -245,6 +273,12 @@ pub struct PanelGridApiRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn is_stars_gri_name(name: &str) -> bool {
@@ -258,6 +292,7 @@ fn is_stars_gri_name(name: &str) -> bool {
 /// sharing identical camera, halo-centric `box_rvir`/`half_extent_kpc`, and orientation.
 pub async fn maps_panel_grid_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<PanelGridApiRequest>,
 ) -> Response {
     if req.panels.is_empty() || req.panels.len() > MAX_PANEL_GRID_PANELS {
@@ -289,7 +324,18 @@ pub async fn maps_panel_grid_handler(
     let fallback_half = req
         .half_extent_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or(0.5 * width_rvir * snap_rvir.max(1.0));
+        .unwrap_or_else(|| {
+            if snap_rvir.is_finite() && snap_rvir > 0.0 {
+                0.5 * width_rvir * snap_rvir
+            } else if req.width_rvir.is_some()
+                && loaded.snapshot.meta.view_extent_kpc().is_finite()
+                && loaded.snapshot.meta.view_extent_kpc() > 0.0
+            {
+                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.view_extent_kpc()).max(1.0)
+            } else {
+                0.0
+            }
+        });
     let half = match resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir) {
         Ok(h) => h,
         Err(msg) => return *bad_request(msg),
@@ -349,6 +395,30 @@ pub async fn maps_panel_grid_handler(
         }
     }
 
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let deposition = match Deposition::from_name(dep_name) {
+        Some(d) => d,
+        None => {
+            return *bad_request(format!(
+                "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
+            ));
+        }
+    };
+    let loaded = if parsed_panels
+        .iter()
+        .any(|p| matches!(p, PanelKind::StarsGri { .. }))
+    {
+        match crate::star_hsml::ensure(&state, loaded).await {
+            Ok(l) => l,
+            Err(resp) => return *resp,
+        }
+    } else {
+        loaded
+    };
     let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
     let res = tokio::task::spawn_blocking(move || {
         let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
@@ -359,13 +429,15 @@ pub async fn maps_panel_grid_handler(
             box_rvir,
             depth_kpc,
             resolution,
+            deposition,
+            model,
         };
         render_panel_grid(&loaded.snapshot, &grid_req)
     })
     .await;
 
     match res {
-        Ok(Ok(grid)) => Json(grid).into_response(),
+        Ok(Ok(grid)) => crate::binary_payload::respond(&headers, grid),
         Ok(Err(msg)) => *bad_request(msg),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -456,6 +528,105 @@ mod tests {
         let (status, _) = post(
             "/api/maps/render",
             serde_json::json!({ "field": "nope", "demo_scale": "cgm" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn exact_deposition_is_selectable_and_validated() {
+        let (status, bytes) = post(
+            "/api/maps/render",
+            serde_json::json!({
+                "field": "nH", "method": "column", "n_pix": 32,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["deposition"], "exact_cubic");
+        let (status, _) = post(
+            "/api/maps/render",
+            serde_json::json!({ "n_pix": 16, "demo_scale": "cgm", "deposition": "nope" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // FITS provenance: fast omits DEPOSIT card; exact records DEPOSIT = 'exact_cubic'.
+        let (status, fast_fits) = post(
+            "/api/maps/fits",
+            serde_json::json!({ "field": "nH", "method": "column", "n_pix": 16, "demo_scale": "cgm" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&fast_fits[..2880]).contains("DEPOSIT "));
+
+        let (status, exact_fits) = post(
+            "/api/maps/fits",
+            serde_json::json!({
+                "field": "nH", "method": "column", "n_pix": 16,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&exact_fits[..2880]).contains("DEPOSIT = 'exact_cubic'"));
+
+        // Panel grid accepts deposition and rejects unknown names.
+        let (status, bytes) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nH", "T"], "resolution": 16,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let grid_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(grid_json["panels"][0]["deposition"], "exact_cubic");
+        assert_eq!(grid_json["panels"][1]["deposition"], "exact_cubic");
+
+        let (status, _) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nH"], "resolution": 16,
+                "demo_scale": "cgm", "deposition": "nope"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Projections endpoints accept deposition and record FITS provenance.
+        let (status, bytes) = post(
+            "/api/projections/map",
+            serde_json::json!({
+                "maps": ["hi_column"], "size": 32,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let proj_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(proj_json["deposition"], "exact_cubic");
+
+        let (status, proj_fits) = post(
+            "/api/projections/fits",
+            serde_json::json!({
+                "map": "hi_column", "size": 32,
+                "demo_scale": "cgm", "deposition": "exact_wendland"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&proj_fits[..2880]).contains("DEPOSIT = 'exact_wendland'"));
+
+        let (status, _) = post(
+            "/api/projections/map",
+            serde_json::json!({
+                "maps": ["hi_column"], "size": 32,
+                "demo_scale": "cgm", "deposition": "nope"
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -600,5 +771,73 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn maps_render_and_panel_grid_fallback_to_half_box_when_rvir_zero() {
+        let mut snap = cgs_core::GasSnapshot::load_preset("cgm", Some(512)).unwrap();
+        snap.meta.rvir_kpc = 0.0;
+        snap.meta.box_size_kpc = 240.0;
+        let idx = cgs_core::raycast::SpatialIndex::build(&snap);
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-maps-rvir0-test"),
+        );
+        state.set_loaded_snapshot_arc(std::sync::Arc::new(crate::LoadedSnapshot {
+            snapshot: snap,
+            index: idx,
+            source: "rvir-zero-test".to_string(),
+            version: 0,
+        }));
+        let app = build_router(state);
+
+        // /api/maps/render without half_extent_kpc or box_rvir should fall back to 0.5 * box_size_kpc = 120 kpc
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/maps/render")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "field": "nH",
+                    "method": "column",
+                    "n_pix": 32,
+                    "demo_scale": "active"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let half_ext = json["half_extent_kpc"].as_f64().unwrap();
+        assert!(
+            (half_ext - 120.0).abs() < 1e-6,
+            "expected half_extent_kpc = 120.0 (0.5 * box_size_kpc) when rvir_kpc == 0, got {half_ext}"
+        );
+
+        // /api/maps/panel-grid without half_extent_kpc or box_rvir should also resolve to 120 kpc
+        let req_grid = Request::builder()
+            .method("POST")
+            .uri("/api/maps/panel-grid")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "panels": ["nh"],
+                    "resolution": 32,
+                    "demo_scale": "active"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_grid = app.oneshot(req_grid).await.unwrap();
+        assert_eq!(resp_grid.status(), StatusCode::OK);
+        let bytes_grid = resp_grid.into_body().collect().await.unwrap().to_bytes();
+        let json_grid: serde_json::Value = serde_json::from_slice(&bytes_grid).unwrap();
+        let grid_half = json_grid["half_extent_kpc"].as_f64().unwrap();
+        assert!(
+            (grid_half - 120.0).abs() < 1e-6,
+            "expected panel-grid half_extent_kpc = 120.0 when rvir_kpc == 0, got {grid_half}"
+        );
     }
 }

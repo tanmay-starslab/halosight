@@ -814,6 +814,7 @@ export function buildTransferFunction2DLut(
 
   const baseLut = sampleColormapLut(config.baseColormap, valueBins);
   const sanitizedWidgets = config.widgets.map((w, idx) => sanitizeWidget(w, idx));
+  const enabledWidgets = sanitizedWidgets.filter((w) => w.enabled && w.opacity > 0);
   const rgba = new Uint8Array(valueBins * gradientBins * 4);
   const { gradientEmphasis, opacityScale, emissionBoost } = config.shading;
 
@@ -851,9 +852,55 @@ export function buildTransferFunction2DLut(
 
       // Apply gradient-magnitude emphasis and global opacity scale.
       const finalA = clamp(accumA * gradGain * opacityScale, 0, 1);
-      let finalR = accumA > 1e-6 ? premulR / accumA : baseR;
-      let finalG = accumA > 1e-6 ? premulG / accumA : baseG;
-      let finalB = accumA > 1e-6 ? premulB / accumA : baseB;
+      let finalR = baseR;
+      let finalG = baseG;
+      let finalB = baseB;
+      if (accumA > 1e-6) {
+        finalR = premulR / accumA;
+        finalG = premulG / accumA;
+        finalB = premulB / accumA;
+      } else if (enabledWidgets.length > 0) {
+        // Fill zero-alpha texels with the nearest enabled widget's color (like tf.js)
+        // so THREE.LinearFilter bilinear interpolation never bleeds black fringes at edges.
+        let bestDist = Infinity;
+        let nearestR = baseR;
+        let nearestG = baseG;
+        let nearestB = baseB;
+        for (let wIdx = 0; wIdx < enabledWidgets.length; wIdx++) {
+          const w = enabledWidgets[wIdx];
+          let dv: number;
+          let dg: number;
+          let wr: number;
+          let wg: number;
+          let wb: number;
+          if (w.kind === 'gaussian') {
+            dv = v - w.valueCenter;
+            dg = g - w.gradientCenter;
+            const c = w.edgeColor ?? w.color;
+            wr = c[0];
+            wg = c[1];
+            wb = c[2];
+          } else {
+            dv = v < w.valueMin ? w.valueMin - v : v > w.valueMax ? v - w.valueMax : 0;
+            dg = g < w.gradientMin ? w.gradientMin - g : g > w.gradientMax ? g - w.gradientMax : 0;
+            const spanV = Math.max(1e-6, w.valueMax - w.valueMin);
+            const t = clamp((v - w.valueMin) / spanV, 0, 1);
+            wr = w.colorLow[0] + (w.colorHigh[0] - w.colorLow[0]) * t;
+            wg = w.colorLow[1] + (w.colorHigh[1] - w.colorLow[1]) * t;
+            wb = w.colorLow[2] + (w.colorHigh[2] - w.colorLow[2]) * t;
+          }
+          const d2 = dv * dv + dg * dg;
+          if (d2 < bestDist) {
+            bestDist = d2;
+            nearestR = wr;
+            nearestG = wg;
+            nearestB = wb;
+          }
+        }
+        finalR = nearestR;
+        finalG = nearestG;
+        finalB = nearestB;
+      }
 
       // Optional optically thin emission luminance lift.
       if (emissionBoost > 0 && finalA > 0) {

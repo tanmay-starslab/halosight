@@ -72,11 +72,11 @@ export function formatAzimuthalPolarTooltip(input: AzimuthalPolarTooltipInput): 
   const bStr = formatPhysicalLength(pt.bPhys, unit, false);
   const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
   if (isClickConfirmation) {
-    return `${rayLabel} (${pt.id})  |  b = ${bStr}\nΦ = ${phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°)  |  log₁₀ N(${selectedIon}) = ${pt.logN.toFixed(2)}  |  ACTIVE`;
+    return `${rayLabel} (${pt.id})\nb = ${bStr}\nΦ = ${phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°)\nlog₁₀ N(${selectedIon}) = ${pt.logN.toFixed(2)}\nACTIVE`;
   }
   const zoneTag = formatAzimuthalZoneTag(phiDeg);
-  const activeTag = pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
-  return `${rayLabel} (${pt.id})  |  b = ${bStr}\nΦ = ${phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°, ${zoneTag})  |  log₁₀ N(${selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`;
+  const activeTag = pt.isActive ? '\nACTIVE' : '\nClick to jump';
+  return `${rayLabel} (${pt.id})\nb = ${bStr}\nΦ = ${phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°, ${zoneTag})\nlog₁₀ N(${selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`;
 }
 
 /**
@@ -93,7 +93,7 @@ export function formatAzimuthalBinTooltip(bin: AzimuthalBin): string {
     bin.n_rays > 0
       ? `f_c = ${bin.fc.toFixed(2)} (+${plusErr}/−${minusErr})  (${bin.n_detected}/${bin.n_rays})`
       : 'f_c = —';
-  return `Φ ∈ [${Math.round(bin.phi_lo)}°, ${Math.round(bin.phi_hi)}°]  |  ${bin.n_rays} rays\n${medTxt}  |  ${fcTxt}`;
+  return `Φ ∈ [${Math.round(bin.phi_lo)}°, ${Math.round(bin.phi_hi)}°]\n${bin.n_rays} rays\n${medTxt}\n${fcTxt}`;
 }
 
 /**
@@ -107,7 +107,7 @@ export function formatCoveringFractionBinTooltip(
   const bHiStr = formatPhysicalLength(bin.bHi, unit, false);
   const plusErr = Math.max(0, bin.hi - bin.fc);
   const minusErr = Math.max(0, bin.fc - bin.lo);
-  return `Annulus #${binIndex + 1}  |  b = ${bLoStr}–${bHiStr}  |  f_c = ${bin.fc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)})  (${bin.k}/${bin.n} > 10^${fcThreshold.toFixed(1)})`;
+  return `Annulus #${binIndex + 1}\nb = ${bLoStr}–${bHiStr}\nf_c = ${bin.fc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)})  (${bin.k}/${bin.n} > 10^${fcThreshold.toFixed(1)})`;
 }
 
 /**
@@ -129,13 +129,13 @@ export function formatIonIonHoverTooltip(input: IonIonTooltipInput): string {
   const sign = logRatio >= 0 ? '+' : '';
 
   if (isClickConfirmation) {
-    return `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log N(${selectedIonX}) = ${logNX.toFixed(2)}  |  log N(${selectedIonY}) = ${logNY.toFixed(2)}  |  log(Y/X) = ${sign}${logRatio.toFixed(2)}  |  ACTIVE`;
+    return `${rayLabel} (${pt.id})\nb = ${bStr}\nlog N(${selectedIonX}) = ${logNX.toFixed(2)}\nlog N(${selectedIonY}) = ${logNY.toFixed(2)}\nlog(Y/X) = ${sign}${logRatio.toFixed(2)}\nACTIVE`;
   }
 
   const regime = classifyIonRatioCloudyRegime(logRatio, activeCloudyRatio, showCloudyRatio);
-  const cloudyTag = regime ? `  |  CLOUDY ${regime}` : '';
-  const activeTag = pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
-  return `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log N(${selectedIonX}) = ${logNX.toFixed(2)}  |  log N(${selectedIonY}) = ${logNY.toFixed(2)}  |  log(Y/X) = ${sign}${logRatio.toFixed(2)}${cloudyTag}${activeTag}`;
+  const cloudyTag = regime ? `\nCLOUDY ${regime}` : '';
+  const activeTag = pt.isActive ? '\nACTIVE' : '\nClick to jump';
+  return `${rayLabel} (${pt.id})\nb = ${bStr}\nlog N(${selectedIonX}) = ${logNX.toFixed(2)}\nlog N(${selectedIonY}) = ${logNY.toFixed(2)}\nlog(Y/X) = ${sign}${logRatio.toFixed(2)}${cloudyTag}${activeTag}`;
 }
 
 /**
@@ -145,8 +145,8 @@ export function formatRadialPointTooltip(input: RadialPointTooltipInput): string
   const { pt, unit, selectedIon, isClickConfirmation = false } = input;
   const bStr = formatPhysicalLength(pt.bPhys, unit, false);
   const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
-  const activeTag = isClickConfirmation || pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
-  return `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log₁₀ N(${selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`;
+  const activeTag = isClickConfirmation || pt.isActive ? '\nACTIVE' : '\nClick to jump';
+  return `${rayLabel} (${pt.id})\nb = ${bStr}\nlog₁₀ N(${selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`;
 }
 
 /**
@@ -155,7 +155,7 @@ export function formatRadialPointTooltip(input: RadialPointTooltipInput): string
 export function formatPhaseParcelTooltip(input: PhaseParcelTooltipInput): string {
   const { parcel, phaseColorMode, activeCloudySlice } = input;
   const logP = parcel.logNh + parcel.logT;
-  const tag = parcel.ionTag ? `${parcel.ionTag}  |  ` : '';
+  const tag = parcel.ionTag ? `${parcel.ionTag}\n` : '';
   const modeDetail =
     phaseColorMode === 'phase'
       ? phaseName(parcel.logT)
@@ -164,12 +164,12 @@ export function formatPhaseParcelTooltip(input: PhaseParcelTooltipInput): string
   if (activeCloudySlice) {
     const fVal = sampleCloudyFion(activeCloudySlice, parcel.logNh, parcel.logT);
     if (fVal !== null) {
-      cloudyDetail = `  |  f(${activeCloudySlice.ion}) = ${fVal.toFixed(2)}`;
+      cloudyDetail = `\nf(${activeCloudySlice.ion}) = ${fVal.toFixed(2)}`;
     }
   }
   const vSign = parcel.vLosKms >= 0 ? '+' : '';
-  const line1 = `${tag}log nH = ${parcel.logNh.toFixed(2)}  |  log T = ${parcel.logT.toFixed(2)}${cloudyDetail}`;
-  const line2 = `${modeDetail}  |  log P/k = ${logP.toFixed(1)}  |  v_LOS = ${vSign}${Math.round(parcel.vLosKms)} km/s`;
+  const line1 = `${tag}log nH = ${parcel.logNh.toFixed(2)}\nlog T = ${parcel.logT.toFixed(2)}${cloudyDetail}`;
+  const line2 = `${modeDetail}\nlog P/k = ${logP.toFixed(1)}\nv_LOS = ${vSign}${Math.round(parcel.vLosKms)} km/s`;
   return `${line1}\n${line2}`;
 }
 

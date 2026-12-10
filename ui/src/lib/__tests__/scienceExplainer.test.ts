@@ -227,7 +227,7 @@ describe('First 60 Seconds starter missions and Physical Intuition strip wiring'
       'SpectraPane must HTML-escape card.observable in pill templates',
     );
     assert.ok(
-      spectraSrc.includes('toggleShowExplanationsPreference(uiMode)'),
+      spectraSrc.includes('toggleShowExplanationsPreference(uiMode, store.get().experienceMode)'),
       'SpectraPane must pass uiMode to toggleShowExplanationsPreference so Explorer mode toggles cleanly',
     );
     const directSelectedIonAssignments = spectraSrc.match(/\bthis\.selectedIonId\s*=(?!=)/g) ?? [];
@@ -241,12 +241,22 @@ describe('First 60 Seconds starter missions and Physical Intuition strip wiring'
     assert.ok(labsSrc.includes('data-slot="physical-intuition-strip"'), 'LabsHubModal must render Physical Intuition strip');
     assert.ok(labsSrc.includes('shouldDisplayPhysicalIntuition('), 'LabsHubModal must gate strip visibility by mode/toggle');
     assert.ok(
-      labsSrc.includes('toggleShowExplanationsPreference(uiMode)'),
+      labsSrc.includes('toggleShowExplanationsPreference(uiMode, store.get().experienceMode)'),
       'LabsHubModal must pass uiMode to toggleShowExplanationsPreference so Explorer mode toggles cleanly',
     );
     assert.ok(labsSrc.includes('data-slot="starter-missions"'), 'LabsHubModal must render First 60 Seconds starter missions');
 
     assert.ok(mainSrc.includes('onStartMissionBeginnerHalo'), 'main.ts must wire Beginner Halo starter mission');
     assert.ok(mainSrc.includes('onStartMissionFitsGalaxy'), 'main.ts must wire 2D FITS Galaxy starter mission');
+  });
+});
+
+describe('Show Explanations follows Guided / Advanced when no override is set', () => {
+  it('Guided shows explanations in Research; Advanced hides them; an override still wins', () => {
+    assert.equal(shouldDisplayPhysicalIntuition('research', null, 'guided'), true);
+    assert.equal(shouldDisplayPhysicalIntuition('research', null, 'advanced'), false);
+    assert.equal(shouldDisplayPhysicalIntuition('explorer', null, 'advanced'), true);
+    assert.equal(shouldDisplayPhysicalIntuition('research', false, 'guided'), false);
+    assert.equal(shouldDisplayPhysicalIntuition('research', true, 'advanced'), true);
   });
 });

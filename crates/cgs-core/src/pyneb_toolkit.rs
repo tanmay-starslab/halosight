@@ -53,12 +53,16 @@ pub struct FiveLevelAtom {
     pub omega_alpha: f64,
 }
 
-/// Temperature-cached collisional rate coefficients for a [`FiveLevelAtom`] at fixed `T_e`.
-/// Eliminates repeated `powf`, `sqrt`, and `exp` calls across density bisection loops.
+/// Temperature-cached statistical-equilibrium matrices for a [`FiveLevelAtom`] at fixed `T_e`.
+/// Precomputes the `n_e`-independent radiative and collisional equilibrium rows so each density
+/// evaluation reduces to `mat_rad + ne * mat_coll` followed by a 5x5 solve.
 struct AtomTempCache<'a> {
+    #[cfg(test)]
     atom: &'a FiveLevelAtom,
-    q_ij: [[f64; 5]; 5],
-    q_ji: [[f64; 5]; 5],
+    #[cfg(not(test))]
+    _phantom: std::marker::PhantomData<&'a FiveLevelAtom>,
+    mat_rad: [[f64; 5]; 4],
+    mat_coll: [[f64; 5]; 4],
 }
 
 impl<'a> AtomTempCache<'a> {
@@ -69,35 +73,69 @@ impl<'a> AtomTempCache<'a> {
         let coll_scale = COLL_PREFACTOR * t4_factor / sqrt_te;
         let neg_inv_kt = -1.0 / (KB_CM1_PER_K * te);
 
-        let mut q_ij = [[0.0_f64; 5]; 5];
-        let mut q_ji = [[0.0_f64; 5]; 5];
+        // Factor exp(-(E_j - E_i) / kT) = e_boltz[j] / e_boltz[i] (4 exp calls instead of 10).
+        let mut e_boltz = [1.0_f64; 5];
+        for k in 1..5 {
+            e_boltz[k] = (atom.energy_cm1[k] * neg_inv_kt).exp();
+        }
+
+        let mut mat_rad = [[0.0_f64; 5]; 4];
+        let mut mat_coll = [[0.0_f64; 5]; 4];
         for i in 0..5 {
             let inv_gi = 1.0 / atom.g[i];
+            let inv_eb_i = 1.0 / e_boltz[i];
             for j in (i + 1)..5 {
                 let q_down = coll_scale * atom.omega_10k[i][j] / atom.g[j];
-                let delta_e_cm1 = (atom.energy_cm1[j] - atom.energy_cm1[i]).max(0.0);
-                let boltz = (delta_e_cm1 * neg_inv_kt).exp();
+                let boltz = if atom.energy_cm1[j] > atom.energy_cm1[i] {
+                    e_boltz[j] * inv_eb_i
+                } else {
+                    1.0
+                };
                 let q_up = (atom.g[j] * inv_gi) * q_down * boltz;
-                q_ij[i][j] = q_up;
-                q_ji[j][i] = q_down;
+                let a_down = atom.a_ji[j][i];
+
+                // Transition i -> j (upward collisional): enters row j-1 at col i, leaves row i-1 (if i > 0)
+                if j >= 1 {
+                    mat_coll[j - 1][i] += q_up;
+                }
+                if i >= 1 {
+                    mat_coll[i - 1][i] -= q_up;
+                }
+                // Transition j -> i (downward radiative + collisional): enters row i-1 (if i > 0) at col j, leaves row j-1
+                if i >= 1 {
+                    mat_rad[i - 1][j] += a_down;
+                    mat_coll[i - 1][j] += q_down;
+                }
+                if j >= 1 {
+                    mat_rad[j - 1][j] -= a_down;
+                    mat_coll[j - 1][j] -= q_down;
+                }
             }
         }
-        Self { atom, q_ij, q_ji }
+        Self {
+            #[cfg(test)]
+            atom,
+            #[cfg(not(test))]
+            _phantom: std::marker::PhantomData,
+            mat_rad,
+            mat_coll,
+        }
     }
 
     #[inline]
     fn level_populations(&self, ne_cm3: f64) -> [f64; 5] {
         let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
-        let mut rate = [[0.0_f64; 5]; 5];
-        for i in 0..5 {
-            for j in (i + 1)..5 {
-                rate[i][j] = ne * self.q_ij[i][j];
-                rate[j][i] = self.atom.a_ji[j][i] + ne * self.q_ji[j][i];
+        let mut mat = [[0.0_f64; 5]; 5];
+        for row in 0..4 {
+            for col in 0..5 {
+                mat[row][col] = self.mat_rad[row][col] + ne * self.mat_coll[row][col];
             }
         }
-        solve_populations_from_rates(&rate)
+        mat[4] = [1.0; 5];
+        normalize_populations(solve_5x5(mat, [0.0, 0.0, 0.0, 0.0, 1.0]))
     }
 
+    #[cfg(test)]
     #[inline]
     fn line_ratio(&self, u1: usize, l1: usize, u2: usize, l2: usize, ne_cm3: f64) -> f64 {
         let pops = self.level_populations(ne_cm3);
@@ -108,25 +146,7 @@ impl<'a> AtomTempCache<'a> {
 }
 
 #[inline]
-fn solve_populations_from_rates(rate: &[[f64; 5]; 5]) -> [f64; 5] {
-    let mut mat = [[0.0_f64; 5]; 5];
-    let mut rhs = [0.0_f64; 5];
-    for row in 0..4 {
-        let lvl = row + 1;
-        let mut loss = 0.0;
-        for other in 0..5 {
-            if other != lvl {
-                mat[row][other] = rate[other][lvl];
-                loss += rate[lvl][other];
-            }
-        }
-        mat[row][lvl] = -loss;
-        rhs[row] = 0.0;
-    }
-    mat[4] = [1.0; 5];
-    rhs[4] = 1.0;
-
-    let sol = solve_5x5(mat, rhs);
+fn normalize_populations(sol: [f64; 5]) -> [f64; 5] {
     let mut out = [0.0_f64; 5];
     let mut sum = 0.0;
     for i in 0..5 {
@@ -155,22 +175,39 @@ impl FiveLevelAtom {
         let coll_scale = COLL_PREFACTOR * t4_factor / sqrt_te;
         let neg_inv_kt = -1.0 / (KB_CM1_PER_K * te);
 
-        // Build rate matrix R[from][to] = transition rate from level `from` to level `to` (s^-1).
-        let mut rate = [[0.0_f64; 5]; 5];
-        for i in 0..5 {
-            let inv_gi = 1.0 / self.g[i];
-            for j in (i + 1)..5 {
-                let q_ji = coll_scale * self.omega_10k[i][j] / self.g[j];
-                let delta_e_cm1 = (self.energy_cm1[j] - self.energy_cm1[i]).max(0.0);
-                let boltz = (delta_e_cm1 * neg_inv_kt).exp();
-                let q_ij = (self.g[j] * inv_gi) * q_ji * boltz;
-
-                rate[i][j] = ne * q_ij;
-                rate[j][i] = self.a_ji[j][i] + ne * q_ji;
-            }
+        let mut e_boltz = [1.0_f64; 5];
+        for k in 1..5 {
+            e_boltz[k] = (self.energy_cm1[k] * neg_inv_kt).exp();
         }
 
-        solve_populations_from_rates(&rate)
+        // Build equilibrium matrix directly without intermediate 5x5 rate table.
+        let mut mat = [[0.0_f64; 5]; 5];
+        for i in 0..5 {
+            let inv_gi = 1.0 / self.g[i];
+            let inv_eb_i = 1.0 / e_boltz[i];
+            for j in (i + 1)..5 {
+                let q_ji = coll_scale * self.omega_10k[i][j] / self.g[j];
+                let boltz = if self.energy_cm1[j] > self.energy_cm1[i] {
+                    e_boltz[j] * inv_eb_i
+                } else {
+                    1.0
+                };
+                let r_up = ne * (self.g[j] * inv_gi) * q_ji * boltz;
+                let r_down = self.a_ji[j][i] + ne * q_ji;
+
+                if j >= 1 {
+                    mat[j - 1][i] += r_up;
+                    mat[j - 1][j] -= r_down;
+                }
+                if i >= 1 {
+                    mat[i - 1][i] -= r_up;
+                    mat[i - 1][j] += r_down;
+                }
+            }
+        }
+        mat[4] = [1.0; 5];
+
+        normalize_populations(solve_5x5(mat, [0.0, 0.0, 0.0, 0.0, 1.0]))
     }
 
     /// Volume emissivity per ion per electron j_{ji}(T_e, n_e) in erg cm^3 s^-1
@@ -569,10 +606,24 @@ pub fn solve_te_at_ne(diag: TempDiagnostic, target_ratio: f64, ne_cm3: f64) -> O
     if !target_ratio.is_finite() || target_ratio <= 0.0 {
         return None;
     }
+    let atom = match diag {
+        TempDiagnostic::Oiii4363_5007 => &ATOM_O3,
+        TempDiagnostic::Nii5755_6584 => &ATOM_N2,
+    };
+    let ratio_pref = (atom.a_ji[4][3] * (atom.energy_cm1[4] - atom.energy_cm1[3]).max(0.0))
+        / (atom.a_ji[3][2] * (atom.energy_cm1[3] - atom.energy_cm1[2]).max(0.0));
+    let eval_ratio = |te: f64| -> f64 {
+        let pops = atom.level_populations(te, ne_cm3);
+        if pops[3] > 0.0 {
+            (pops[4] / pops[3]) * ratio_pref
+        } else {
+            0.0
+        }
+    };
     let mut lo = 2_500.0_f64;
     let mut hi = 45_000.0_f64;
-    let r_lo = diag.evaluate(lo, ne_cm3);
-    let r_hi = diag.evaluate(hi, ne_cm3);
+    let r_lo = eval_ratio(lo);
+    let r_hi = eval_ratio(hi);
     if target_ratio <= r_lo {
         return Some(lo);
     }
@@ -581,8 +632,7 @@ pub fn solve_te_at_ne(diag: TempDiagnostic, target_ratio: f64, ne_cm3: f64) -> O
     }
     for _ in 0..48 {
         let mid = 0.5 * (lo + hi);
-        let r_mid = diag.evaluate(mid, ne_cm3);
-        if r_mid < target_ratio {
+        if eval_ratio(mid) < target_ratio {
             lo = mid;
         } else {
             hi = mid;
@@ -593,7 +643,7 @@ pub fn solve_te_at_ne(diag: TempDiagnostic, target_ratio: f64, ne_cm3: f64) -> O
 
 /// Solve `diag.evaluate(te, ne) == target_ratio` for `log10(ne)` in `[0.5, 6.5]` at fixed `te`.
 /// Since `[S II] 6716/6731`, `[O II] 3729/3726`, and `[Ar IV] 4711/4740` are monotonically
-/// decreasing with `n_e`, bisection in `log10(n_e)` is unconditionally convergent.
+/// decreasing with `n_e`, geometric bisection in `n_e` is unconditionally convergent.
 pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> Option<f64> {
     if !target_ratio.is_finite() || target_ratio <= 0.0 {
         return None;
@@ -604,12 +654,20 @@ pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> 
         DensityDiagnostic::Ariv4711_4740 => (&ATOM_AR4, 2, 0, 1, 0),
     };
     let cache = AtomTempCache::new(atom, te_k);
-    let mut lo = 0.5_f64; // 3.16 cm^-3
-    let mut hi = 6.5_f64; // 3.16e6 cm^-3
-    let ne_lo = (LN_10 * lo).exp();
-    let ne_hi = (LN_10 * hi).exp();
-    let r_lo = cache.line_ratio(u1, l1, u2, l2, ne_lo);
-    let r_hi = cache.line_ratio(u1, l1, u2, l2, ne_hi);
+    let ratio_pref = (atom.a_ji[u1][l1] * (atom.energy_cm1[u1] - atom.energy_cm1[l1]).max(0.0))
+        / (atom.a_ji[u2][l2] * (atom.energy_cm1[u2] - atom.energy_cm1[l2]).max(0.0));
+    let eval_ratio = |ne: f64| -> f64 {
+        let pops = cache.level_populations(ne);
+        if pops[u2] > 0.0 {
+            (pops[u1] / pops[u2]) * ratio_pref
+        } else {
+            0.0
+        }
+    };
+    let mut ne_lo = (LN_10 * 0.5_f64).exp(); // 3.16 cm^-3
+    let mut ne_hi = (LN_10 * 6.5_f64).exp(); // 3.16e6 cm^-3
+    let r_lo = eval_ratio(ne_lo);
+    let r_hi = eval_ratio(ne_hi);
     if target_ratio >= r_lo {
         return Some(ne_lo);
     }
@@ -617,15 +675,14 @@ pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> 
         return Some(ne_hi);
     }
     for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        let r_mid = cache.line_ratio(u1, l1, u2, l2, (LN_10 * mid).exp());
-        if r_mid > target_ratio {
-            lo = mid;
+        let ne_mid = (ne_lo * ne_hi).sqrt();
+        if eval_ratio(ne_mid) > target_ratio {
+            ne_lo = ne_mid;
         } else {
-            hi = mid;
+            ne_hi = ne_mid;
         }
     }
-    Some((LN_10 * (0.5 * (lo + hi))).exp())
+    Some((ne_lo * ne_hi).sqrt())
 }
 
 /// Solve simultaneous `(T_e, n_e)` intersection for a temperature diagnostic and a density
@@ -700,56 +757,114 @@ fn sanitize_preset_label(raw: &str) -> String {
 }
 
 /// Request payload for `POST /api/toolkits/pyneb/run`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PynebToolkitRequest {
     /// Optional preset name (`orion`, `izw18`, `ngc7027`, `m101_ngc5471`, `custom`).
-    #[serde(default = "default_preset")]
     pub preset: String,
     /// Execution engine preference (`native_rust` or `external_pyneb`).
-    #[serde(default)]
     pub engine_mode: PynebEngineMode,
     /// Primary temperature diagnostic for cross-intersection.
-    #[serde(default = "default_temp_diag")]
     pub primary_temp_diag: TempDiagnostic,
     /// Primary density diagnostic for cross-intersection.
-    #[serde(default = "default_density_diag")]
     pub primary_density_diag: DensityDiagnostic,
     /// Observed de-reddened diagnostic line ratios.
-    #[serde(default = "default_r_o3")]
     pub ratio_o3_4363_5007: f64,
-    #[serde(default = "default_r_n2")]
     pub ratio_n2_5755_6584: f64,
-    #[serde(default = "default_r_s2")]
     pub ratio_s2_6716_6731: f64,
-    #[serde(default = "default_r_o2")]
     pub ratio_o2_3729_3726: f64,
-    #[serde(default = "default_r_ar4")]
     pub ratio_ar4_4711_4740: f64,
     /// De-reddened line intensities normalized to H-beta = 1.0.
-    #[serde(default = "default_i_o3_5007")]
     pub flux_o3_5007_hb: f64,
-    #[serde(default = "default_i_o2_3727")]
     pub flux_o2_3727_hb: f64,
-    #[serde(default = "default_i_n2_6584")]
     pub flux_n2_6584_hb: f64,
-    #[serde(default = "default_i_s2_6724")]
     pub flux_s2_6724_hb: f64,
     /// Optional He II 4686 / H-beta ratio for high-excitation O ICF correction (default 0.0).
-    #[serde(default)]
     pub flux_he2_4686_hb: f64,
     /// Grid resolution for contour curves (clamped 16..=64).
-    #[serde(default = "default_grid_points")]
     pub grid_points: usize,
+}
+
+/// Known preset names accepted by `PynebToolkitRequest`.
+pub const PYNEB_KNOWN_PRESETS: &[&str] = &["orion", "izw18", "ngc7027", "m101_ngc5471", "custom"];
+
+#[derive(Deserialize)]
+struct PynebToolkitRequestPartial {
+    preset: Option<String>,
+    engine_mode: Option<PynebEngineMode>,
+    primary_temp_diag: Option<TempDiagnostic>,
+    primary_density_diag: Option<DensityDiagnostic>,
+    ratio_o3_4363_5007: Option<f64>,
+    ratio_n2_5755_6584: Option<f64>,
+    ratio_s2_6716_6731: Option<f64>,
+    ratio_o2_3729_3726: Option<f64>,
+    ratio_ar4_4711_4740: Option<f64>,
+    flux_o3_5007_hb: Option<f64>,
+    flux_o2_3727_hb: Option<f64>,
+    flux_n2_6584_hb: Option<f64>,
+    flux_s2_6724_hb: Option<f64>,
+    flux_he2_4686_hb: Option<f64>,
+    grid_points: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for PynebToolkitRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let p = PynebToolkitRequestPartial::deserialize(deserializer)?;
+        let preset_id = p.preset.unwrap_or_else(default_preset);
+        let mut req = Self::preset(&preset_id);
+        // Preserve caller-supplied preset string (including "custom" or unknown names so server
+        // validation can reject invalid preset IDs cleanly).
+        req.preset = preset_id;
+        if let Some(v) = p.engine_mode {
+            req.engine_mode = v;
+        }
+        if let Some(v) = p.primary_temp_diag {
+            req.primary_temp_diag = v;
+        }
+        if let Some(v) = p.primary_density_diag {
+            req.primary_density_diag = v;
+        }
+        if let Some(v) = p.ratio_o3_4363_5007 {
+            req.ratio_o3_4363_5007 = v;
+        }
+        if let Some(v) = p.ratio_n2_5755_6584 {
+            req.ratio_n2_5755_6584 = v;
+        }
+        if let Some(v) = p.ratio_s2_6716_6731 {
+            req.ratio_s2_6716_6731 = v;
+        }
+        if let Some(v) = p.ratio_o2_3729_3726 {
+            req.ratio_o2_3729_3726 = v;
+        }
+        if let Some(v) = p.ratio_ar4_4711_4740 {
+            req.ratio_ar4_4711_4740 = v;
+        }
+        if let Some(v) = p.flux_o3_5007_hb {
+            req.flux_o3_5007_hb = v;
+        }
+        if let Some(v) = p.flux_o2_3727_hb {
+            req.flux_o2_3727_hb = v;
+        }
+        if let Some(v) = p.flux_n2_6584_hb {
+            req.flux_n2_6584_hb = v;
+        }
+        if let Some(v) = p.flux_s2_6724_hb {
+            req.flux_s2_6724_hb = v;
+        }
+        if let Some(v) = p.flux_he2_4686_hb {
+            req.flux_he2_4686_hb = v;
+        }
+        if let Some(v) = p.grid_points {
+            req.grid_points = v;
+        }
+        Ok(req)
+    }
 }
 
 fn default_preset() -> String {
     "orion".to_string()
-}
-fn default_temp_diag() -> TempDiagnostic {
-    TempDiagnostic::Oiii4363_5007
-}
-fn default_density_diag() -> DensityDiagnostic {
-    DensityDiagnostic::Sii6716_6731
 }
 fn default_r_o3() -> f64 {
     0.0036
@@ -778,9 +893,6 @@ fn default_i_n2_6584() -> f64 {
 fn default_i_s2_6724() -> f64 {
     0.11
 }
-fn default_grid_points() -> usize {
-    36
-}
 
 impl Default for PynebToolkitRequest {
     fn default() -> Self {
@@ -789,6 +901,11 @@ impl Default for PynebToolkitRequest {
 }
 
 impl PynebToolkitRequest {
+    /// Returns true if `id` is a supported benchmark preset or `"custom"`.
+    pub fn is_known_preset(id: &str) -> bool {
+        PYNEB_KNOWN_PRESETS.contains(&id)
+    }
+
     /// Construct a validated astrophysical benchmark preset.
     pub fn preset(id: &str) -> Self {
         match id {
@@ -1018,10 +1135,10 @@ print(f"T_e([O III]) = {{te_o3:.1f}} K | T_e([N II]) = {{te_n2:.1f}} K | n_e([O 
 # 4. Two-zone ionic abundances relative to H+ (de-reddened fluxes normalized to Hbeta = 100)
 te_high = {te_high_expr}
 te_low = {te_low_expr}
-ab_O2p = O3.getIonAbundance(int_ratio={i_o3:.4} * 100.0, tem=te_high, den=den, wave=5007)
-ab_Op = O2.getIonAbundance(int_ratio={i_o2:.4} * 100.0, tem=te_low, den=den, to_eval="L(3726)+L(3729)")
-ab_Np = N2.getIonAbundance(int_ratio={i_n2:.4} * 100.0, tem=te_low, den=den, wave=6584)
-ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.4} * 100.0, tem=te_low, den=den, to_eval="L(6716)+L(6731)")
+ab_O2p = O3.getIonAbundance(int_ratio={i_o3:.6e} * 100.0, tem=te_high, den=den, wave=5007)
+ab_Op = O2.getIonAbundance(int_ratio={i_o2:.6e} * 100.0, tem=te_low, den=den, to_eval="L(3726)+L(3729)")
+ab_Np = N2.getIonAbundance(int_ratio={i_n2:.6e} * 100.0, tem=te_low, den=den, wave=6584)
+ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.6e} * 100.0, tem=te_low, den=den, to_eval="L(6716)+L(6731)")
 
 # 5. Total elemental abundances with Ionization Correction Factors (ICFs)
 # Delgado-Inglada et al. (2014) / Peimbert & Costero (1969); S+-only scaling when [S III] is absent
@@ -1034,14 +1151,21 @@ icf_n = float(np.clip(o_h / ab_Op, 1.0, 50.0)) if ab_Op > 0 else 1.0
 n_h = ab_Np * icf_n
 icf_s = float(np.clip((o_h / ab_Op) ** 0.85, 1.0, 50.0)) if ab_Op > 0 else 1.0
 s_h = ab_Sp * icf_s
-print(f"O+/H+  = {{ab_Op:.3e}} | 12+log10(O+/H+)  = {{12.0 + np.log10(ab_Op):.3f}}")
-print(f"O2+/H+ = {{ab_O2p:.3e}} | 12+log10(O2+/H+) = {{12.0 + np.log10(ab_O2p):.3f}}")
-print(f"N+/H+  = {{ab_Np:.3e}} | 12+log10(N+/H+)  = {{12.0 + np.log10(ab_Np):.3f}}")
-print(f"S+/H+  = {{ab_Sp:.3e}} | 12+log10(S+/H+)  = {{12.0 + np.log10(ab_Sp):.3f}}")
+
+def _fmt_log12(val):
+    return f"{{12.0 + np.log10(val):.3f}}" if (np.isfinite(val) and val > 0) else "nan"
+
+def _fmt_log10_ratio(num, denom):
+    return f"{{np.log10(num / denom):.3f}}" if (np.isfinite(num) and np.isfinite(denom) and num > 0 and denom > 0) else "nan"
+
+print(f"O+/H+  = {{ab_Op:.3e}} | 12+log10(O+/H+)  = {{_fmt_log12(ab_Op)}}")
+print(f"O2+/H+ = {{ab_O2p:.3e}} | 12+log10(O2+/H+) = {{_fmt_log12(ab_O2p)}}")
+print(f"N+/H+  = {{ab_Np:.3e}} | 12+log10(N+/H+)  = {{_fmt_log12(ab_Np)}}")
+print(f"S+/H+  = {{ab_Sp:.3e}} | 12+log10(S+/H+)  = {{_fmt_log12(ab_Sp)}}")
 print(f"ICF(O) = {{icf_o:.3f}} | ICF(N) = {{icf_n:.3f}} | ICF(S) = {{icf_s:.3f}}")
-print(f"Total 12 + log10(O/H) = {{12.0 + np.log10(o_h):.3f}}")
-print(f"Total 12 + log10(N/H) = {{12.0 + np.log10(n_h):.3f}} | log10(N/O) = {{np.log10(n_h / o_h):.3f}}")
-print(f"Total 12 + log10(S/H) = {{12.0 + np.log10(s_h):.3f}}")
+print(f"Total 12 + log10(O/H) = {{_fmt_log12(o_h)}}")
+print(f"Total 12 + log10(N/H) = {{_fmt_log12(n_h)}} | log10(N/O) = {{_fmt_log10_ratio(n_h, o_h)}}")
+print(f"Total 12 + log10(S/H) = {{_fmt_log12(s_h)}}")
 "#,
         preset = preset,
         t_key = t_key,
@@ -1187,15 +1311,19 @@ pub fn run_pyneb_toolkit_with_primary_override(
     let te_min = 5_000.0_f64;
     let te_step = (25_000.0_f64 - te_min) / ((n_pts - 1) as f64);
 
+    let ne_step = (LN_10 * log_ne_step).exp();
+    let ne_start = (LN_10 * log_ne_min).exp();
     for (td, tr) in temp_specs {
         let mut lne_vec = Vec::with_capacity(n_pts);
         let mut te_vec = Vec::with_capacity(n_pts);
+        let mut ne_cur = ne_start;
         for k in 0..n_pts {
             let lne = log_ne_min + (k as f64) * log_ne_step;
-            if let Some(te) = solve_te_at_ne(td, tr, (LN_10 * lne).exp()) {
+            if let Some(te) = solve_te_at_ne(td, tr, ne_cur) {
                 lne_vec.push(lne);
                 te_vec.push(te);
             }
+            ne_cur *= ne_step;
         }
         curves.push(DiagnosticCurve {
             id: match td {
@@ -1626,6 +1754,157 @@ mod tests {
         assert!(
             (ngc7027.total_abundances.icf_o - exp_icf_o).abs() / exp_icf_o <= 1.0e-12,
             "ICF(O) parity mismatch"
+        );
+    }
+
+    #[test]
+    fn wave108g_batch65_pyneb_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Direct 4-exp equilibrium assembly + AtomTempCache (mat_rad + ne * mat_coll)
+        //    parity against unoptimized 10-exp rate-matrix reference
+        let ref_pops = |atom: &FiveLevelAtom, te_k: f64, ne_cm3: f64| -> [f64; 5] {
+            let te = te_k.clamp(1_000.0, 100_000.0);
+            let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
+            let coll_scale = COLL_PREFACTOR * (te * 1.0e-4).powf(atom.omega_alpha) / te.sqrt();
+            let mut rate = [[0.0_f64; 5]; 5];
+            for i in 0..5 {
+                for j in (i + 1)..5 {
+                    let q_ji = coll_scale * atom.omega_10k[i][j] / atom.g[j];
+                    let de = (atom.energy_cm1[j] - atom.energy_cm1[i]).max(0.0);
+                    let q_ij = (atom.g[j] / atom.g[i]) * q_ji * (-de / (KB_CM1_PER_K * te)).exp();
+                    rate[i][j] = ne * q_ij;
+                    rate[j][i] = atom.a_ji[j][i] + ne * q_ji;
+                }
+            }
+            let mut mat = [[0.0_f64; 5]; 5];
+            for (row, mat_row) in mat.iter_mut().enumerate().take(4) {
+                let lvl = row + 1;
+                let mut loss = 0.0;
+                for (other, rate_from) in rate.iter().enumerate() {
+                    if other != lvl {
+                        mat_row[other] = rate_from[lvl];
+                        loss += rate[lvl][other];
+                    }
+                }
+                mat_row[lvl] = -loss;
+            }
+            mat[4] = [1.0; 5];
+            normalize_populations(solve_5x5(mat, [0.0, 0.0, 0.0, 0.0, 1.0]))
+        };
+
+        for atom in [&ATOM_O3, &ATOM_N2, &ATOM_S2, &ATOM_O2, &ATOM_AR4] {
+            for &(te, ne) in &[(5_500.0, 25.0), (11_500.0, 800.0), (22_000.0, 6.0e4)] {
+                let expected = ref_pops(atom, te, ne);
+                let got_direct = atom.level_populations(te, ne);
+                let got_cached = AtomTempCache::new(atom, te).level_populations(ne);
+                for lvl in 0..5 {
+                    assert!(
+                        rel(got_direct[lvl], expected[lvl]) <= 1.0e-12,
+                        "direct pops mismatch for {} lvl={lvl} at (Te={te}, ne={ne})",
+                        atom.name
+                    );
+                    assert!(
+                        rel(got_cached[lvl], expected[lvl]) <= 1.0e-12,
+                        "cached pops mismatch for {} lvl={lvl} at (Te={te}, ne={ne})",
+                        atom.name
+                    );
+                }
+            }
+        }
+
+        // 2. Geometric-bisection solve_ne_at_te & hoisted solve_te_at_ne roundtrip parity
+        for diag in [
+            DensityDiagnostic::Sii6716_6731,
+            DensityDiagnostic::Oii3729_3726,
+            DensityDiagnostic::Ariv4711_4740,
+        ] {
+            let te = 11_000.0;
+            let ne_true = 1_250.0;
+            let target = diag.evaluate(te, ne_true);
+            let ne_solved = solve_ne_at_te(diag, target, te).expect("ne solution");
+            assert!(
+                rel(ne_solved, ne_true) <= 1.0e-12,
+                "solve_ne_at_te roundtrip mismatch for {:?}: got={ne_solved} ref={ne_true}",
+                diag
+            );
+        }
+        for diag in [TempDiagnostic::Oiii4363_5007, TempDiagnostic::Nii5755_6584] {
+            let te_true = 13_400.0;
+            let ne = 500.0;
+            let target = diag.evaluate(te_true, ne);
+            let te_solved = solve_te_at_ne(diag, target, ne).expect("te solution");
+            assert!(
+                rel(te_solved, te_true) <= 1.0e-12,
+                "solve_te_at_ne roundtrip mismatch for {:?}: got={te_solved} ref={te_true}",
+                diag
+            );
+        }
+    }
+
+    #[test]
+    fn partial_json_preset_deserialization_uses_preset_defaults_and_preserves_overrides() {
+        let izw18_partial: PynebToolkitRequest =
+            serde_json::from_str(r#"{"preset": "izw18"}"#).expect("izw18 partial JSON");
+        assert_eq!(izw18_partial.preset, "izw18");
+        assert!((izw18_partial.ratio_o3_4363_5007 - 0.0285).abs() < 1e-12);
+        assert!((izw18_partial.flux_n2_6584_hb - 0.012).abs() < 1e-12);
+        let res = run_pyneb_toolkit(&izw18_partial);
+        assert!(
+            res.te_primary_k > 15_000.0,
+            "I Zw 18 partial preset must yield hot Te > 15,000 K, got {}",
+            res.te_primary_k
+        );
+        assert!(
+            res.total_abundances.log12_o_h < 7.6,
+            "I Zw 18 partial preset must yield low metallicity < 7.6, got {}",
+            res.total_abundances.log12_o_h
+        );
+
+        // Partial preset with explicit field override preserves NGC 7027 base + override
+        let ngc_override: PynebToolkitRequest =
+            serde_json::from_str(r#"{"preset": "ngc7027", "ratio_o3_4363_5007": 0.021}"#)
+                .expect("ngc7027 partial override JSON");
+        assert_eq!(ngc_override.preset, "ngc7027");
+        assert_eq!(ngc_override.primary_density_diag, DensityDiagnostic::Ariv4711_4740);
+        assert!((ngc_override.flux_he2_4686_hb - 0.42).abs() < 1e-12);
+        assert!((ngc_override.ratio_o3_4363_5007 - 0.021).abs() < 1e-12);
+
+        // Unknown preset string is preserved so server validation can reject it with HTTP 400
+        let unknown: PynebToolkitRequest =
+            serde_json::from_str(r#"{"preset": "bogus_nebula"}"#).expect("unknown preset JSON");
+        assert_eq!(unknown.preset, "bogus_nebula");
+        assert!(!PynebToolkitRequest::is_known_preset(&unknown.preset));
+        for valid in PYNEB_KNOWN_PRESETS {
+            assert!(PynebToolkitRequest::is_known_preset(valid));
+        }
+    }
+
+    #[test]
+    fn generate_run_pyneb_script_preserves_tiny_fluxes_and_guards_log10() {
+        let mut req = PynebToolkitRequest::preset("izw18");
+        req.flux_n2_6584_hb = 0.0;
+        req.flux_s2_6724_hb = 1.0e-5;
+        let script = generate_run_pyneb_script(&req, 19_000.0, 100.0);
+        assert!(
+            !script.contains("int_ratio=0.0000"),
+            "zero/tiny fluxes must not be truncated to 0.0000 in run_pyneb.py"
+        );
+        assert!(
+            script.contains("int_ratio=1.000000e-6 * 100.0"),
+            "clamped zero flux should be formatted in scientific notation"
+        );
+        assert!(
+            script.contains("int_ratio=1.000000e-5 * 100.0"),
+            "tiny flux 1e-5 should be formatted in scientific notation"
+        );
+        assert!(
+            script.contains("def _fmt_log12(val):"),
+            "generated script must guard np.log10 against non-positive values"
+        );
+        assert!(
+            script.contains("def _fmt_log10_ratio(num, denom):"),
+            "generated script must guard log10(n_h / o_h) against non-positive values"
         );
     }
 }
