@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Synthetic IFU presets now match instrument handbooks: KCWI BM 3500-5500 A, NIRSpec IFU high-res gratings 0.81-5.27 um, XRISM Resolve 1.7-12 keV with the gate valve closed (#1455)
+
 ## [0.9.0] - 2026-12-09
 
 One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-notes.md](docs/releases/0.9.0-detailed-notes.md).
