@@ -1495,9 +1495,9 @@ export class AthenaToolkitModal {
       this.statusEl.classList.remove('is-warning');
     } else if (this.result) {
       const d = this.result.diagnostics;
-      const base = `${this.result.engine_mode} | ${d.steps_taken} steps | t = ${formatFinite(d.time_reached, 4)} | dt = ${formatSciFinite(d.last_dt, 2)}`;
+      const base = `${this.result.engine_mode}\u2003${d.steps_taken} steps\u2003t = ${formatFinite(d.time_reached, 4)}\u2003dt = ${formatSciFinite(d.last_dt, 2)}`;
       if (!d.reached_t_end) {
-        this.statusEl.textContent = `${base} | Warning: stopped at max_steps (${d.steps_taken}/${this.config.max_steps}) before t_end = ${formatFinite(this.config.t_end, 3)}`;
+        this.statusEl.textContent = `${base}\u2003Warning: stopped at max_steps (${d.steps_taken}/${this.config.max_steps}) before t_end = ${formatFinite(this.config.t_end, 3)}`;
         this.statusEl.classList.add('is-warning');
       } else {
         this.statusEl.textContent = base;
@@ -1917,7 +1917,7 @@ export class AthenaToolkitModal {
     ctx.fillStyle = mutedColor;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    const uploadNote = this.uploadedDataset ? ` | Upload: ${this.uploadedDataset.filename}` : '';
+    const uploadNote = this.uploadedDataset ? `\u2003Upload: ${this.uploadedDataset.filename}` : '';
     ctx.fillText(
       `2D ${fieldLabelMap[this.activeField2D]} (${snap.nx}x${snap.ny})${uploadNote}`,
       ox + size / 2,

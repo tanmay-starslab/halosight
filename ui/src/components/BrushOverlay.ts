@@ -816,7 +816,7 @@ export class SubsetPillTray {
         const sum = perMap.get(sub.id);
         const opSym = idx > 0 || sub.combine_op === 'invert' ? SUBSET_OP_SYMBOLS[sub.combine_op] : '';
         const kpi = sum
-          ? `${sum.cell_count.toLocaleString('en-US')} cells | f_M ${fmtPct(sum.mass_fraction)} | f_V ${fmtPct(sum.volume_fraction)}`
+          ? `${sum.cell_count.toLocaleString('en-US')} cells\u2003f_M ${fmtPct(sum.mass_fraction)}\u2003f_V ${fmtPct(sum.volume_fraction)}`
           : st.evaluating
             ? 'evaluating…'
             : 'active';
@@ -839,7 +839,7 @@ export class SubsetPillTray {
     const enabledCount = st.subsets.filter((s) => s.enabled).length;
     const combHtml =
       comb && enabledCount >= 2
-        ? `<span class="cgs-subset-combined-kpi mono" data-slot="subset-combined-kpi">Combined: ${comb.cell_count.toLocaleString('en-US')} / ${comb.total_cells.toLocaleString('en-US')} | f_M ${fmtPct(comb.mass_fraction)} | f_V ${fmtPct(comb.volume_fraction)}</span>`
+        ? `<span class="cgs-subset-combined-kpi mono" data-slot="subset-combined-kpi">Combined: ${comb.cell_count.toLocaleString('en-US')} / ${comb.total_cells.toLocaleString('en-US')}\u2003f_M ${fmtPct(comb.mass_fraction)}\u2003f_V ${fmtPct(comb.volume_fraction)}</span>`
         : '';
 
     this.chipsRowEl.innerHTML = `${chipsHtml}${combHtml}`;

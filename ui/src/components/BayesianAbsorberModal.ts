@@ -1217,7 +1217,7 @@ export class BayesianAbsorberModal {
       this.renderPredictiveTable();
       this.latexPreEl.textContent = data.apj_latex;
       this.setStatus(
-        `${data.model_label} | R̂max ${data.diagnostics.max_r_hat.toFixed(3)} | ${data.elapsed_ms.toFixed(0)} ms`,
+        `${data.model_label}\u2003R̂max ${data.diagnostics.max_r_hat.toFixed(3)}\u2003${data.elapsed_ms.toFixed(0)} ms`,
         'ok',
       );
       requestAnimationFrame(() => {
@@ -1891,7 +1891,7 @@ export class BayesianAbsorberModal {
 
       drawMathText(
         ctx,
-        `z = ${res.redshift.toFixed(2)}   |   ${res.cloudy_model_label}`,
+        `z = ${res.redshift.toFixed(2)}  \u2003  ${res.cloudy_model_label}`,
         bx + 12,
         ty,
         { size: 10.5, color: C.textMuted, maxWidth: boxW - 24 },
@@ -1995,7 +1995,7 @@ export class BayesianAbsorberModal {
         const info =
           c.row === c.col
             ? `${xp.label} = ${xVal.toFixed(2)} (median ${xp.median.toFixed(2)})`
-            : `${xp.label} = ${xVal.toFixed(2)}   |   ${yp.label} = ${yVal.toFixed(2)}   |   r = ${(c.corrR ?? 0).toFixed(2)}`;
+            : `${xp.label} = ${xVal.toFixed(2)}  \u2003  ${yp.label} = ${yVal.toFixed(2)}  \u2003  r = ${(c.corrR ?? 0).toFixed(2)}`;
         this.hoverCell = { row: c.row, col: c.col, xVal, yVal, info };
         this.hoverReadoutEl.textContent = info;
         this.drawCornerPlot();
@@ -2267,7 +2267,7 @@ export class BayesianAbsorberModal {
     const plotH = Math.max(120, h - padT - padB);
 
     // Header verdict banner
-    drawMathText(ctx, `Skilling (2004) Nested Sampling Model Selection  |  ${ev.verdict_summary}`, 16, 26, {
+    drawMathText(ctx, `Skilling (2004) Nested Sampling Model Selection \u2003 ${ev.verdict_summary}`, 16, 26, {
       size: 12.5,
       weight: 600,
       color: C.text,
