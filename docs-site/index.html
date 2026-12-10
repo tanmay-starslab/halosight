@@ -93,6 +93,8 @@
           <li><a class="toc-link" href="#offline-packs-lod">Offline-First Packs &amp; Progressive LOD</a></li>
           <li><a class="toc-link toc-sub" href="#lod-tier-architecture">3-Tier Google-Earth LOD</a></li>
           <li><a class="toc-link toc-sub" href="#cgspack1-format">CGSPACK1 Binary Cache</a></li>
+          <li><a class="toc-link" href="#dreams-project">DREAMS Project &amp; Globus</a></li>
+          <li><a class="toc-link toc-sub" href="#dreams-globus-transfer">Globus Transfer &amp; Local Import</a></li>
         </ul>
       </div>
 
@@ -502,6 +504,31 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
             Tier 2 local <code>256&sup3;</code> <code>.cgs-pack</code> bricks from SSD, and only reaches out to Tier 3
             Hugging Face streaming when a requested region is not yet cached locally.
           </div>
+        </section>
+
+        <!-- SECTION 1C: THE DREAMS PROJECT -->
+        <section id="dreams-project" class="doc-section" data-keywords="dreams project globus dark matter cdm wdm h-peak k-peak ethos atomic dm zoom-in mass-varied cosmobox garcia torrey 2026 arxiv 2612.02576 arepo ramses n-body snap hdf5 fof_subhalo_tab">
+          <h2>1C. DREAMS Project</h2>
+          <p>
+            The DREAMS datasets are private. Access is granted per user through the DREAMS Globus collection;
+            HaloSight hosts no DREAMS data. The collection endpoint ID and paths are listed in the
+            <a href="https://dreams-project.readthedocs.io/en/latest/data_access.html" target="_blank" rel="noopener noreferrer">DREAMS data access documentation</a>.
+            The suites and dark matter models (CDM, WDM, h-peak/k-peak, ETHOS, Atomic DM) are described in
+            <a href="https://arxiv.org/abs/2612.02576" target="_blank" rel="noopener noreferrer">Garcia, Torrey et al. 2026 (arXiv:2612.02576)</a>.
+          </p>
+
+          <h3 id="dreams-globus-transfer" data-keywords="globus transfer cli endpoint dreams snap hdf5 fof_subhalo_tab ramses importer">Globus transfer</h3>
+          <p>
+            Open Simulation &amp; Catalogs, then DREAMS, and enter the four values: the collection endpoint ID and path from the
+            DREAMS documentation, your own endpoint ID, and a local folder. The tab prints the command only when all four are set.
+          </p>
+          <div class="code-block" data-lang="bash">
+            <pre><code>globus transfer &lt;collection endpoint ID&gt;:&lt;path from the DREAMS docs&gt; \
+  &lt;your endpoint ID&gt;:&lt;local folder&gt; --recursive</code></pre>
+          </div>
+          <p>
+            Downloaded <code>snap_*.hdf5</code>, <code>fof_subhalo_tab_*.hdf5</code> and RAMSES outputs open in Local Files.
+          </p>
         </section>
 
         <!-- SECTION 2: 3D RENDER STUDIO & VOLUMETRIC RAYMARCHING -->

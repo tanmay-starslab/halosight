@@ -23,6 +23,7 @@ import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
 import { TngApiTab, type TngOpenCutoutPayload } from './TngApiTab';
+import { DreamsProjectTab } from './DreamsProjectTab';
 import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -960,7 +961,8 @@ export class Hdf5Modal {
   private fsEntriesEl!: HTMLElement;
   private localPanelEl!: HTMLElement;
   private tngTab!: TngApiTab;
-  private activeTab: 'local' | 'tng' | 'catalogs' = 'local';
+  private dreamsTab!: DreamsProjectTab;
+  private activeTab: 'local' | 'tng' | 'catalogs' | 'dreams' = 'local';
 
   // Wave 29A Supplementary Catalog tab elements
   private catalogsPaneEl!: HTMLElement;
@@ -1022,6 +1024,8 @@ export class Hdf5Modal {
             this.catPathInput.focus();
           } else if (this.activeTab === 'tng') {
             this.tngTab.focusPrimaryInput();
+          } else if (this.activeTab === 'dreams') {
+            this.dreamsTab.focusPrimaryInput();
           } else {
             this.pathInput.focus();
           }
@@ -1053,7 +1057,7 @@ export class Hdf5Modal {
     }
   }
 
-  open(tab?: 'local' | 'tng' | 'catalogs'): void {
+  open(tab?: 'local' | 'tng' | 'catalogs' | 'dreams'): void {
     if (tab) this.setActiveTab(tab);
     store.patch({ hdf5ModalOpen: true });
   }
@@ -1070,11 +1074,12 @@ export class Hdf5Modal {
     return store.get().hdf5ModalOpen;
   }
 
-  setActiveTab(tab: 'local' | 'tng' | 'catalogs'): void {
+  setActiveTab(tab: 'local' | 'tng' | 'catalogs' | 'dreams'): void {
     this.activeTab = tab;
     this.localPanelEl.hidden = tab !== 'local';
     this.tngTab.el.hidden = tab !== 'tng';
     this.catalogsPaneEl.hidden = tab !== 'catalogs';
+    this.dreamsTab.el.hidden = tab !== 'dreams';
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]')), (btn) => btn.dataset.simTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
       btn.classList.toggle('is-active', ((btn) => btn.dataset.simTab === tab)(btn));
@@ -1085,6 +1090,8 @@ export class Hdf5Modal {
     } else if (tab === 'tng') {
       void this.tngTab.refreshMetadata();
       requestAnimationFrame(() => this.tngTab.focusPrimaryInput());
+    } else if (tab === 'dreams') {
+      requestAnimationFrame(() => this.dreamsTab.focusPrimaryInput());
     } else {
       requestAnimationFrame(() => this.pathInput.focus());
     }
@@ -1164,6 +1171,19 @@ export class Hdf5Modal {
           >
             ${renderShellGlassIcon('rail-layers', 15)}
             <span>Supplementary Catalogs</span>
+          </button>
+          <button
+            type="button"
+            class="sim-modal-tab"
+            id="sim-tab-dreams"
+            role="tab"
+            tabindex="-1"
+            aria-selected="false"
+            aria-controls="sim-panel-dreams"
+            data-sim-tab="dreams"
+          >
+            ${renderShellGlassIcon('status-orbit', 15)}
+            <span>DREAMS</span>
           </button>
         </div>
 
@@ -1289,6 +1309,7 @@ export class Hdf5Modal {
         </div>
 
         <div data-slot="tng-tab-host"></div>
+        <div data-slot="dreams-tab-host"></div>
 
         <div class="sim-pane" id="sim-panel-catalogs" role="tabpanel" aria-labelledby="sim-tab-catalogs" data-sim-pane="catalogs" hidden>
           <div class="cat-intro-note">
@@ -1371,6 +1392,19 @@ export class Hdf5Modal {
     const tngHost = this.el.querySelector('[data-slot="tng-tab-host"]');
     tngHost?.replaceWith(this.tngTab.el);
 
+    this.dreamsTab = new DreamsProjectTab({
+      onOpenLocalDestination: (localPath) => {
+        this.pathInput.value = localPath;
+        this.setActiveTab('local');
+        void this.browseDir(localPath);
+      },
+    });
+    this.dreamsTab.el.id = 'sim-panel-dreams';
+    this.dreamsTab.el.setAttribute('role', 'tabpanel');
+    this.dreamsTab.el.setAttribute('aria-labelledby', 'sim-tab-dreams');
+    const dreamsHost = this.el.querySelector('[data-slot="dreams-tab-host"]');
+    dreamsHost?.replaceWith(this.dreamsTab.el);
+
     this.pathInput = this.el.querySelector('[data-slot="path-input"]')!;
     this.dropzone = this.el.querySelector('[data-slot="dropzone"]')!;
     this.inspectCardEl = this.el.querySelector('[data-sim-inspect-card]')!;
@@ -1402,8 +1436,14 @@ export class Hdf5Modal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const raw = btn.dataset.simTab;
-        const next: 'local' | 'tng' | 'catalogs' =
-          raw === 'catalogs' ? 'catalogs' : raw === 'tng' ? 'tng' : 'local';
+        const next: 'local' | 'tng' | 'catalogs' | 'dreams' =
+          raw === 'catalogs'
+            ? 'catalogs'
+            : raw === 'tng'
+              ? 'tng'
+              : raw === 'dreams'
+                ? 'dreams'
+                : 'local';
         uisfx.play('click');
         this.setActiveTab(next);
       });

@@ -196,7 +196,7 @@ describe('Hdf5Modal behavioral DOM, scale/unit, focus trap, ARIA, and TngApiTab 
       try {
         // 1. ARIA tabpanel & aria-controls / aria-labelledby
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]'));
-        assert.equal(tabs.length, 3);
+        assert.equal(tabs.length, 4);
         for (const tabBtn of tabs) {
           const ctrlId = tabBtn.getAttribute('aria-controls');
           assert.ok(tabBtn.id, 'tab button must have id');
