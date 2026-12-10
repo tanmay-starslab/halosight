@@ -1821,7 +1821,7 @@ export class ThorToolkitModal {
     ctx.fillStyle = pal.accent;
     drawMathText(
       ctx,
-      `log_{10} SB (erg s^{-1} cm^{-2} arcsec^{-2})  |  r_{s} = ${this.result.diagnostics.sb_scale_length_kpc.toFixed(1)} kpc`,
+      `log_{10} SB (erg s^{-1} cm^{-2} arcsec^{-2})   r_{s} = ${this.result.diagnostics.sb_scale_length_kpc.toFixed(1)} kpc`,
       padL + 8,
       padT + 14,
       { color: pal.accent, align: 'left' },
